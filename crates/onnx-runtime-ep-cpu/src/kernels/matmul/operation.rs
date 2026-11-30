@@ -126,8 +126,8 @@ impl OperationPlan {
         if geom.result_len == 0 || geom.k == 0 {
             return Ok(Self::EMPTY);
         }
-        // F32/mixed projections cannot use same-half panels. Avoid even ISA
-        // or experimental-config queries on their workspace preparation path.
+        // F32/mixed projections cannot use same-half panels. Resolve only
+        // their f32 route, without querying unused half ISA/crossover settings.
         if half_storage_format(a.dtype, b.dtype).is_none() {
             return Self::f32(geom, backend);
         }

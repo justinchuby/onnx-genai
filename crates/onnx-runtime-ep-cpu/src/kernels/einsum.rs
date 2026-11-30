@@ -146,8 +146,17 @@ mod concurrency_probe {
     static ARMED_GENERATION: AtomicU64 = AtomicU64::new(0);
     static STATE: OnceLock<(Mutex<State>, Condvar)> = OnceLock::new();
 
+    /// Observe serialized callers, or force two entries to prove that the
+    /// probe can detect overlap when its caller's contract permits it.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum ConcurrencyProbeMode {
+        Observe,
+        Rendezvous,
+    }
+
     struct State {
         generation: u64,
+        mode: ConcurrencyProbeMode,
         route: Option<usize>,
         arrivals: usize,
         released: bool,
@@ -161,6 +170,7 @@ mod concurrency_probe {
             (
                 Mutex::new(State {
                     generation: 0,
+                    mode: ConcurrencyProbeMode::Observe,
                     route: None,
                     arrivals: 0,
                     released: true,
@@ -194,13 +204,20 @@ mod concurrency_probe {
 
             let (_, ready) = shared();
             let mut state = lock_state();
-            if state.generation != generation || state.route != Some(route) || state.released {
+            if state.generation != generation
+                || state.route != Some(route)
+                || (state.mode == ConcurrencyProbeMode::Rendezvous && state.released)
+            {
                 return None;
             }
             state.active[route] += 1;
             state.max[route] = state.max[route].max(state.active[route]);
             state.arrivals += 1;
             ready.notify_all();
+            if state.mode == ConcurrencyProbeMode::Observe {
+                state.completed = true;
+                return Some(Self { generation, route });
+            }
             if state.arrivals >= 2 {
                 state.completed = true;
                 state.released = true;
@@ -240,7 +257,7 @@ mod concurrency_probe {
     }
 
     #[doc(hidden)]
-    pub fn begin(route: usize) -> u64 {
+    pub fn begin(route: usize, mode: ConcurrencyProbeMode) -> u64 {
         ARMED_GENERATION.store(0, Ordering::Release);
         let (_, ready) = shared();
         let mut state = lock_state();
@@ -248,6 +265,7 @@ mod concurrency_probe {
         state.released = true;
         ready.notify_all();
         state.generation = state.generation.wrapping_add(1).max(1);
+        state.mode = mode;
         state.route = (route < ROUTES).then_some(route);
         state.arrivals = 0;
         state.released = route >= ROUTES;
@@ -316,7 +334,7 @@ mod concurrency_probe {
         impl ScopedProbe {
             fn new(route: usize) -> Self {
                 Self {
-                    generation: begin(route),
+                    generation: begin(route, ConcurrencyProbeMode::Rendezvous),
                 }
             }
 
@@ -331,6 +349,27 @@ mod concurrency_probe {
                 let generation = std::mem::take(&mut self.generation);
                 let _ = finish(generation);
             }
+        }
+
+        #[test]
+        fn observation_records_every_serial_entry_and_detects_real_overlap() {
+            let _serial = lock_tests();
+            let route = super::super::CONCURRENCY_REDUCTION;
+            let generation = begin(route, ConcurrencyProbeMode::Observe);
+            for _ in 0..4 {
+                drop(Entry::enter(route).expect("observation stays armed for every entry"));
+            }
+            assert_eq!(lock_state().arrivals, 4);
+            assert_eq!(finish(generation)[route], 1);
+            let generation = begin(route, ConcurrencyProbeMode::Observe);
+            let first = Entry::enter(route).unwrap();
+            let second = Entry::enter(route).unwrap();
+            drop((first, second));
+            assert_eq!(
+                finish(generation)[route],
+                2,
+                "positive control must detect genuinely overlapping guards"
+            );
         }
 
         fn wait_for_arrival(generation: u64) {
@@ -402,10 +441,20 @@ mod concurrency_probe {
         #[test]
         fn stale_finish_cannot_disarm_a_new_probe() {
             let _serial = lock_tests();
-            assert_eq!(begin(ROUTES), 0, "invalid route must remain disarmed");
+            assert_eq!(
+                begin(ROUTES, ConcurrencyProbeMode::Rendezvous),
+                0,
+                "invalid route must remain disarmed"
+            );
 
-            let stale = begin(super::super::CONCURRENCY_REDUCTION);
-            let current = begin(super::super::CONCURRENCY_MATERIALIZED_GEMM);
+            let stale = begin(
+                super::super::CONCURRENCY_REDUCTION,
+                ConcurrencyProbeMode::Rendezvous,
+            );
+            let current = begin(
+                super::super::CONCURRENCY_MATERIALIZED_GEMM,
+                ConcurrencyProbeMode::Rendezvous,
+            );
             assert_ne!(stale, current);
             assert_eq!(finish(stale), [0; ROUTES]);
             assert_eq!(ARMED_GENERATION.load(Ordering::Acquire), current);
@@ -466,7 +515,9 @@ impl ConcurrencyProbeGuard {
 
 #[cfg(any(test, feature = "einsum_concurrency_probe"))]
 #[doc(hidden)]
-pub use concurrency_probe::{begin as begin_concurrency_probe, finish as finish_concurrency_probe};
+pub use concurrency_probe::{
+    ConcurrencyProbeMode, begin as begin_concurrency_probe, finish as finish_concurrency_probe,
+};
 
 /// Shape-specialized CPU Einsum kernel.
 pub struct EinsumKernel {

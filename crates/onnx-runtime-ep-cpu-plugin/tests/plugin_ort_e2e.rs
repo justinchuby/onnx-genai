@@ -2517,10 +2517,9 @@ unsafe fn run_concurrent_einsum_once(
     unsafe { ((*api).ReleaseValue.unwrap())(output) };
 }
 
-/// One ORT session shares one compiled CPU Einsum kernel across simultaneous
-/// `Run` callbacks. Exercise every scratch contract directly: reduction and
-/// output-permuted GEMM both need f32 workspace, while the view-copy route must
-/// remain lock-free and overlap too.
+/// Concurrent ORT Run submissions share Send-only compiled kernels, whose
+/// host execution must serialize. Exercise every scratch contract and verify
+/// complete, isolated results plus exactly one active kernel entry at a time.
 #[test]
 #[cfg(feature = "einsum_concurrency_probe")]
 fn concurrent_same_session_einsum_runs_are_isolated() {
@@ -2620,9 +2619,10 @@ fn concurrent_same_session_einsum_runs_are_isolated() {
             }
         });
         let max_overlap = probe.finish();
-        assert!(
-            max_overlap >= 2,
-            "{} route never overlapped inside the shared compiled kernel; max={max_overlap}",
+        assert_eq!(
+            max_overlap,
+            1,
+            "{} route must execute through the serialized Send-only compiled kernel boundary",
             route.label()
         );
         assert_eq!(

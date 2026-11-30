@@ -191,6 +191,10 @@ validated minimum region; final execution retains the full admitted owner loan.
 Default and CUDA providers may supply only minimum without changing capture,
 mapped-growth or physical-release rules.
 
+Compiled plugin kernels implement `Send`, so their shared compiled-info boundary
+serializes host execution. Concurrent ORT Run submissions still require isolated
+results and complete execution; they do not imply simultaneous kernel entry.
+
 Shared CPU MatMul helpers consume a mandatory bound operation capability.
 Half panels and optional native f32 NN packing are mutually exclusive phases;
 serial batches reuse the same loan without issuing quota requests. Missing
