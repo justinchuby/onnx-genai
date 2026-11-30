@@ -16,6 +16,10 @@ pub(super) struct FloatingWorkspace<'a> {
     pub(super) bias: Option<ProjectionInput<'a>>,
     pub(super) layout: WorkspaceLayout<8>,
     pub(super) decoder: Option<DecoderPlan>,
+    pub(super) can_prepack: bool,
+    pub(super) borrowed_int4: Option<super::BorrowedInt4<'a>>,
+    #[cfg(target_arch = "x86_64")]
+    pub(super) quant: Option<super::gebp_workspace::QuantWorkspace<'a>>,
     pub(super) weights: DenseInputSources<'a>,
     pub(super) direct_output: bool,
     pub(super) output_elements: usize,
@@ -122,6 +126,23 @@ impl<'a> FloatingWorkspace<'a> {
         } else {
             Some(DecoderPlan::new(output_elements / n, k, n)?)
         };
+        let can_prepack = kernel.can_prepack_inputs(inputs);
+        let borrowed_int4 = if output_elements == 0 || kernel.round_affine_weights {
+            None
+        } else {
+            super::BorrowedInt4::new(kernel, inputs, can_prepack)
+        };
+        #[cfg(target_arch = "x86_64")]
+        let quant = if output_elements == 0 {
+            None
+        } else {
+            super::gebp_workspace::QuantWorkspace::new(
+                kernel,
+                inputs,
+                output_elements / n,
+                borrowed_int4,
+            )?
+        };
         let layout = if output_elements == 0 {
             WorkspaceLayout::EMPTY
         } else {
@@ -131,6 +152,12 @@ impl<'a> FloatingWorkspace<'a> {
                 .map(DecoderPlan::region)
                 .transpose()?
                 .unwrap_or(Layout::new::<()>());
+            #[cfg(target_arch = "x86_64")]
+            let decoded_projection = {
+                let quant_bytes = quant.as_ref().map_or(0, |p| p.region().size());
+                Layout::array::<f32>(decoded_projection.size().max(quant_bytes) / std::mem::size_of::<f32>())
+                    .map_err(|_| error("decoder/GEBP phase exceeds addressable capacity; reduce projection dimensions"))?
+            };
             WorkspaceLayout::new([
                 region("A", activation.staging_elements())?,
                 region(
@@ -153,6 +180,10 @@ impl<'a> FloatingWorkspace<'a> {
             activation,
             bias,
             decoder,
+            can_prepack,
+            borrowed_int4,
+            #[cfg(target_arch = "x86_64")]
+            quant,
             weights,
             layout,
             direct_output,

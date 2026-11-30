@@ -42,8 +42,12 @@ use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
 
 mod dense_inputs;
 use dense_inputs::DenseInputWorkspace;
+#[cfg(test)]
+mod borrowed_storage_tests;
 mod decoder_workspace;
 mod floating_workspace;
+#[cfg(target_arch = "x86_64")]
+mod gebp_workspace;
 mod single_row_workspace;
 use crate::resources::{DerivedWeightGrant, IdleWeightCache, WeightAdmission};
 use crate::strided::numel;
@@ -1304,7 +1308,7 @@ static BORROWED_INT4_ASYMMETRIC_TEST_CALLS: AtomicUsize = AtomicUsize::new(0);
 ///
 /// The route it replaces produces the same numbers to the last bit, so a test
 /// comparing values cannot tell which one ran. Incremented once per `execute`
-/// that routes into [`x86_sgemm::quant_prefill_gebp`] with an
+/// that routes into [`x86_sgemm::QuantPlan`] with an
 /// [`x86_sgemm::Int8Weight`].
 #[cfg(all(test, target_arch = "x86_64"))]
 static INT8_PREFILL_GEBP_TEST_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -1317,7 +1321,7 @@ static INT8_PREFILL_GEBP_TEST_CALLS: AtomicUsize = AtomicUsize::new(0);
 /// which is how `matmulnbits_int4_prefill_gebp_matches_reference_and_stays_borrowed`
 /// came to claim a dispatch threshold of 4 for an L2-resident weight gated at
 /// 6. Incremented once per `execute` that routes into
-/// [`x86_sgemm::quant_prefill_gebp`] with an [`x86_sgemm::Int4Weight`].
+/// [`x86_sgemm::QuantPlan`] with an [`x86_sgemm::Int4Weight`].
 #[cfg(all(test, target_arch = "x86_64"))]
 static INT4_PREFILL_GEBP_TEST_CALLS: AtomicUsize = AtomicUsize::new(0);
 /// Counts entries into [`with_decode_pool_lazy`], so a test can assert *which*
@@ -1543,6 +1547,35 @@ impl PackedNBitsOperand<'_> {
             Self::View(view) => *view,
             Self::Prepared(weight) => weight.view(),
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BorrowedInt4<'a> {
+    packed: &'a [u8],
+    scales: BorrowedScales<'a>,
+    zero_points: Option<&'a [u8]>,
+}
+impl<'a> BorrowedInt4<'a> {
+    fn new(
+        kernel: &MatMulNBitsKernel,
+        inputs: &[TensorView<'a>],
+        can_prepack: bool,
+    ) -> Option<Self> {
+        if kernel.bits != 4
+            || kernel.accuracy_level != 0
+            || kernel.weight_prepacked
+            || optional_input(inputs, 4).is_some()
+            || kernel
+                .mlas_sqnbit_owns_fp32_compute(can_prepack, optional_input(inputs, 3).is_some())
+        {
+            return None;
+        }
+        Some(Self {
+            packed: contiguous_host_slice::<u8>(&inputs[1])?,
+            scales: borrowed_scales(&inputs[2])?,
+            zero_points: borrow_optional_packed_zero_points(optional_input(inputs, 3))?,
+        })
     }
 }
 
@@ -1959,6 +1992,13 @@ impl MatMulNBitsKernel {
         Ok(())
     }
 
+    fn can_prepack_inputs(&self, inputs: &[TensorView]) -> bool {
+        self.constant_inputs[1]
+            && self.constant_inputs[2]
+            && optional_input(inputs, 3).is_none_or(|_| self.constant_inputs[3])
+            && optional_input(inputs, 4).is_none_or(|_| self.constant_inputs[4])
+    }
+
     fn execute_with_float_workspace(
         &self,
         inputs: &[TensorView],
@@ -2068,10 +2108,7 @@ impl MatMulNBitsKernel {
             .map(|source| source.read(&mut bias_lane))
             .transpose()?;
 
-        let can_prepack = self.constant_inputs[1]
-            && self.constant_inputs[2]
-            && zero_points.is_none_or(|_| self.constant_inputs[3])
-            && group_indices.is_none_or(|_| self.constant_inputs[4]);
+        let can_prepack = prepared.can_prepack;
         let activations =
             mm_profile::time_widen(|| prepared.activation.read(&mut activation_lane))?;
         let m = if a_shape.contains(&0) {
@@ -2132,14 +2169,11 @@ impl MatMulNBitsKernel {
             };
         }
         let dot_kernel = selected_dot_kernel();
-        if self.bits == 4
-            && self.accuracy_level == 0
-            && !self.weight_prepacked
-            && group_indices.is_none()
-            && !self.mlas_sqnbit_owns_fp32_compute(can_prepack, zero_points.is_some())
-            && let Some(packed) = contiguous_host_slice::<u8>(&inputs[1])
-            && let Some(scales) = borrowed_scales(&inputs[2])
-            && let Some(borrowed_zero_points) = borrow_optional_packed_zero_points(zero_points)
+        if let Some(BorrowedInt4 {
+            packed,
+            scales,
+            zero_points: borrowed_zero_points,
+        }) = prepared.borrowed_int4
         {
             // Gate on *symmetry* explicitly, not on "a zero_points input happens
             // to exist". Symmetric int4 (no zero_points) has the implicit
@@ -2164,31 +2198,10 @@ impl MatMulNBitsKernel {
             // dense fallback's `sgemm_simd_packed`. Running it inside the
             // decode pool measured 2.4x slower purely from the narrower pool.
             #[cfg(target_arch = "x86_64")]
-            if m >= int4_prefill_gebp_min_rows(self.k * self.n / 2, self.block_size)
-                && self.block_size.is_multiple_of(2)
-                && crate::backend::has_simd_x86()
-                && int4_prefill_gebp_enabled()
-            {
-                let weight = crate::kernels::matmul::x86_sgemm::Int4Weight {
-                    packed,
-                    zero_points: borrowed_zero_points,
-                    block_size: self.block_size,
-                    block_count: self.k.div_ceil(self.block_size),
-                };
+            if let Some(plan) = prepared.quant.as_ref() {
+                plan.run(activations, bias, result, &mut decoded_lane)?;
                 #[cfg(test)]
                 INT4_PREFILL_GEBP_TEST_CALLS.fetch_add(1, Ordering::Relaxed);
-                // SAFETY (feature contract): `has_simd_x86()` above is the
-                // AVX2 + FMA check the packed microkernel requires.
-                crate::kernels::matmul::x86_sgemm::quant_prefill_gebp(
-                    activations,
-                    &weight,
-                    |index| scales.get(index),
-                    bias,
-                    result,
-                    m,
-                    self.k,
-                    self.n,
-                );
                 return if direct_result {
                     Ok(())
                 } else {
@@ -2650,14 +2663,11 @@ impl MatMulNBitsKernel {
             #[cfg(target_arch = "x86_64")]
             let used_gebp_first = !nt_keeps_weight_resident
                 && self.try_int8_prefill_gebp(
-                    &inputs[1],
-                    &inputs[2],
-                    zero_points,
-                    group_indices,
+                    prepared.quant.as_ref(),
+                    &mut decoded_lane,
                     activations,
-                    m,
                     result,
-                );
+                )?;
             #[cfg(not(target_arch = "x86_64"))]
             let used_gebp_first = false;
             let used_fast_nt = !used_gebp_first
@@ -2690,14 +2700,11 @@ impl MatMulNBitsKernel {
                 // replaces was full-f32 compute at every level, and so is this.
                 #[cfg(target_arch = "x86_64")]
                 let used_gebp = self.try_int8_prefill_gebp(
-                    &inputs[1],
-                    &inputs[2],
-                    zero_points,
-                    group_indices,
+                    prepared.quant.as_ref(),
+                    &mut decoded_lane,
                     activations,
-                    m,
                     result,
-                );
+                )?;
                 #[cfg(not(target_arch = "x86_64"))]
                 let used_gebp = false;
                 if !used_gebp {
@@ -2955,92 +2962,20 @@ impl MatMulNBitsKernel {
         })
     }
 
-    /// Fused-dequant GEBP for an 8-bit `MatMulNBits` prefill, or `false` if this
-    /// call is not one it can serve.
-    ///
-    /// Ordered against the NT route ([`Self::try_prefill_nk_nt`]) on whether
-    /// that route keeps its dequantized `Nk` weight **resident**. When it does
-    /// -- a constant weight and the #971 governor admitting the f32 cache -- NT
-    /// keeps priority and nothing measured there changes: it pays one dequant
-    /// for the session and then streams each weight row once.
-    ///
-    /// What this claims is the case where NT has no cache to amortize into and
-    /// so rebuilds the whole `k * n` f32 weight on *every* call: a non-constant
-    /// weight, or the governor declining the resident cache because the
-    /// expanded footprint did not fit the budget. Materializing ~51 MB per
-    /// prefill is worst precisely there, so this fused route is consulted first
-    /// in that configuration.
-    ///
-    /// Declines, in order: a non-x86-64 host or one without AVX2 + FMA (the
-    /// `6x16` microkernel's contract); `bits != 8`; per-row `g_idx`, which the
-    /// column-contiguous pack cannot express; too few rows to amortize the pack
-    /// ([`INT8_PREFILL_GEBP_MIN_ROWS`]); the kill switch; and any operand that
-    /// cannot be borrowed in place, since copying it would give back the
-    /// allocation this route exists to avoid.
     #[cfg(target_arch = "x86_64")]
-    #[allow(clippy::too_many_arguments)]
     fn try_int8_prefill_gebp(
         &self,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-        group_indices: Option<&TensorView>,
+        plan: Option<&gebp_workspace::QuantWorkspace<'_>>,
+        scratch: &mut super::decoded_projection::ProjectionScratch<'_>,
         activations: &[f32],
-        m: usize,
         result: &mut [f32],
-    ) -> bool {
-        if self.bits != 8
-            || group_indices.is_some()
-            || m < INT8_PREFILL_GEBP_MIN_ROWS
-            || !crate::backend::has_simd_x86()
-            || !int8_prefill_gebp_enabled()
-        {
-            return false;
-        }
-        let Some(packed) = contiguous_host_slice::<u8>(packed) else {
-            return false;
-        };
-        let Some(scales) = borrowed_scales(scales) else {
-            return false;
-        };
-        let Some(borrowed_zero_points) = borrow_optional_packed_zero_points(zero_points) else {
-            return false;
-        };
-        let block_count = self.k.div_ceil(self.block_size);
-        // The pack indexes `packed[col * block_count * block_size + depth]` and
-        // `zero_points[col * block_count + block]` directly, so a short operand
-        // would be an out-of-bounds read rather than a wrong answer. `k` need
-        // not divide `block_size`; the trailing partial block is still stored
-        // full width, which is why this is `block_count * block_size` and not
-        // `k`.
-        if packed.len() < self.n * block_count * self.block_size
-            || scales.len() < self.n * block_count
-            || borrowed_zero_points.is_some_and(|zp| zp.len() < self.n * block_count)
-        {
-            return false;
-        }
-        let weight = crate::kernels::matmul::x86_sgemm::Int8Weight {
-            packed,
-            zero_points: borrowed_zero_points,
-            block_size: self.block_size,
-            block_count,
-        };
+    ) -> Result<bool> {
+        let ran = gebp_workspace::try_int8(plan, scratch, activations, result)?;
         #[cfg(test)]
-        INT8_PREFILL_GEBP_TEST_CALLS.fetch_add(1, Ordering::Relaxed);
-        // SAFETY (feature contract): `has_simd_x86()` above is the AVX2 + FMA
-        // check the packed microkernel requires. Bias is added by the caller
-        // for every branch of this fallback, so it is not passed here.
-        crate::kernels::matmul::x86_sgemm::quant_prefill_gebp(
-            activations,
-            &weight,
-            |index| scales.get(index),
-            None,
-            result,
-            m,
-            self.k,
-            self.n,
-        );
-        true
+        if ran {
+            INT8_PREFILL_GEBP_TEST_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(ran)
     }
 
     /// Route the blockwise-quantized MatMul through MLAS's `MlasQNBitGemmBatch`
@@ -7928,13 +7863,21 @@ fn borrow_optional_packed_zero_points<'a>(
     }
 }
 
-fn contiguous_host_slice<'a, T>(view: &TensorView<'a>) -> Option<&'a [T]> {
-    if !view.device.is_host_accessible() || !view.is_contiguous() {
+fn contiguous_host_slice<'a, T: crate::dtype::NumericElem>(
+    view: &TensorView<'a>,
+) -> Option<&'a [T]> {
+    let geometry =
+        crate::strided::validate_host_storage::<T>("MatMulNBits", "borrowed operand", view).ok()?;
+    if geometry.elements() == 0 {
+        return Some(&[]);
+    }
+    if !crate::dtype::can_borrow_dense::<T>(view) {
         return None;
     }
-    // SAFETY: the executor guarantees the TensorView backing is valid for `'a`; callers validate
-    // the dtype before selecting T, and contiguous views contain exactly `numel` elements.
-    Some(unsafe { std::slice::from_raw_parts(view.data_ptr::<T>(), view.numel()) })
+    // SAFETY: descriptor validation proves typed Host geometry/addressability;
+    // the dense-borrow predicate proves alignment and contiguity. The executor
+    // guarantees valid initialized backing for the view's data lifetime.
+    Some(unsafe { std::slice::from_raw_parts(view.data_ptr::<T>(), geometry.elements()) })
 }
 
 /// Address of a contiguous host-visible tensor's first byte, for use as part of
@@ -11080,7 +11023,10 @@ pub(crate) fn output_chunk_len_for(threads: usize, n: usize, k: usize) -> usize 
     n.div_ceil(tasks).max(MIN_OUTPUTS_PER_TASK).min(n)
 }
 
-fn optional_input<'a>(inputs: &'a [TensorView<'a>], index: usize) -> Option<&'a TensorView<'a>> {
+fn optional_input<'v, 'd>(
+    inputs: &'v [TensorView<'d>],
+    index: usize,
+) -> Option<&'v TensorView<'d>> {
     inputs.get(index).filter(|input| !input.is_absent())
 }
 
@@ -22112,16 +22058,16 @@ mod tests {
                 .map(|i| ((i * 7 % 23) as f32 - 5.0) / 8.0)
                 .collect();
             let mut result = vec![0.0f32; m * n];
+            let a_tensor = Owned::f32(&[m, k], &activations);
+            let inputs = [a_tensor.view(), b.view(), scales_tensor.view()];
+            let plan = gebp_workspace::QuantWorkspace::new(&kernel, &inputs, m, None).unwrap();
+            let mut storage = vec![0.0f32; plan.as_ref().map_or(0, |p| p.region().size() / 4)];
+            let mut scratch =
+                super::super::decoded_projection::ProjectionScratch::test_binding(&mut storage);
             assert_eq!(
-                kernel.try_int8_prefill_gebp(
-                    &b.view(),
-                    &scales_tensor.view(),
-                    None,
-                    None,
-                    &activations,
-                    m,
-                    &mut result,
-                ),
+                kernel
+                    .try_int8_prefill_gebp(plan.as_ref(), &mut scratch, &activations, &mut result)
+                    .unwrap(),
                 expected,
                 "m={m}: the row gate must accept exactly m >= {INT8_PREFILL_GEBP_MIN_ROWS}"
             );

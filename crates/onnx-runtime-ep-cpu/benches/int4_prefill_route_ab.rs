@@ -124,6 +124,7 @@ fn checksum(out: &Tensor) -> (f64, u64) {
 }
 
 fn build_kernel(
+    provider: &CpuExecutionProvider,
     k: usize,
     n: usize,
     block_size: usize,
@@ -145,7 +146,7 @@ fn build_kernel(
     ] {
         node.attributes.insert(name.into(), value);
     }
-    let mut kernel = CpuExecutionProvider::new()
+    let mut kernel = provider
         .get_kernel(&node, &shapes, 1)
         .expect("CPU EP must register MatMulNBits");
     kernel.set_constant_inputs(&[false, true, true]);
@@ -153,6 +154,7 @@ fn build_kernel(
 }
 
 fn main() {
+    let provider = CpuExecutionProvider::new();
     // Match the decode thread topology a served session runs in (#1749).
     common::init_decode_topology();
     // Opened before anything else runs, so the window covers warmup too: a
@@ -226,7 +228,9 @@ fn main() {
             let cold = median(
                 (0..3)
                     .map(|_| {
-                        let kernel = build_kernel(k, n, block_size, m, acc, bits);
+                        let kernel = build_kernel(&provider, k, n, block_size, m, acc, bits);
+                        let mut kernel =
+                            common::PreparedKernel::new(&provider, kernel, &ins, &[out.view_mut()]);
                         let start = Instant::now();
                         kernel
                             .execute(&ins, &mut [out.view_mut()])
@@ -236,7 +240,9 @@ fn main() {
                     .collect(),
             );
 
-            let kernel = build_kernel(k, n, block_size, m, acc, bits);
+            let kernel = build_kernel(&provider, k, n, block_size, m, acc, bits);
+            let mut kernel =
+                common::PreparedKernel::new(&provider, kernel, &ins, &[out.view_mut()]);
             for _ in 0..2 {
                 kernel.execute(&ins, &mut [out.view_mut()]).expect("warmup");
             }

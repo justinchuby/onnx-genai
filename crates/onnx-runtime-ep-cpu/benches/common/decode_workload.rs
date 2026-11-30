@@ -101,6 +101,7 @@ pub fn packed_zero_points(blocks: usize, n: usize) -> Vec<u8> {
 }
 
 pub fn build_kernel(
+    provider: &CpuExecutionProvider,
     k: usize,
     n: usize,
     block_size: usize,
@@ -124,7 +125,7 @@ pub fn build_kernel(
     ] {
         node.attributes.insert(name.into(), value);
     }
-    let mut kernel = CpuExecutionProvider::new()
+    let mut kernel = provider
         .get_kernel(&node, &shapes, 1)
         .expect("CPU EP must register MatMulNBits");
     if zero_points {

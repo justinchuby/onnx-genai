@@ -13,49 +13,24 @@
 //! No new reduction or format dispatch is introduced by the scratch plan.
 use std::{alloc::Layout, mem::MaybeUninit};
 
-use onnx_runtime_ep_api::{EpError, Result, WorkspaceLayout, WorkspaceView};
+use onnx_runtime_ep_api::{EpError, Result, WorkspaceView};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use rayon::prelude::*;
 
-use super::{HalfFormat, KC, MR, NR, StripGrid};
+use super::packing_workspace::{PackingPlan, PackingStorage, SlotIndexing};
+use super::{HalfFormat, KC, MR, NR};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use crate::scoped_scratch::{DispatchFailure, ScratchSlots};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SlotIndexing {
-    Serial,
-    Task,
-    Worker,
-}
-
-/// Only immutable geometry; no allocator, grant, or payload owner.
 pub(crate) struct Plan {
     format: HalfFormat,
-    m: usize,
-    k: usize,
-    n: usize,
-    workers: usize,
-    m_panels: usize,
-    strip_cols: usize,
-    strip_count: usize,
-    indexing: SlotIndexing,
-    slots: usize,
-    panel_width: usize,
-    panel_elements: usize,
-    wide_elements: usize,
-    layout: WorkspaceLayout<2>,
+    packing: PackingPlan,
 }
 impl Plan {
     pub(crate) fn new(format: HalfFormat, m: usize, k: usize, n: usize) -> Result<Self> {
-        // Empty work must not create the lazily initialized global pool.
-        let workers = if m == 0 || k == 0 || n == 0 {
-            0
-        } else {
-            rayon::current_num_threads()
-        };
-        Self::with_workers(format, m, k, n, workers)
+        Self::prepare(format, m, k, n, None)
     }
-
+    #[cfg(test)]
     fn with_workers(
         format: HalfFormat,
         m: usize,
@@ -63,150 +38,78 @@ impl Plan {
         n: usize,
         workers: usize,
     ) -> Result<Self> {
+        Self::prepare(format, m, k, n, Some(workers))
+    }
+    fn prepare(
+        format: HalfFormat,
+        m: usize,
+        k: usize,
+        n: usize,
+        workers: Option<usize>,
+    ) -> Result<Self> {
         let fail = || {
             EpError::KernelFailed(format!(
-                "half GEBP [{m}, {k}] x [{k}, {n}] with {workers} workers exceeds addressable matrix/panel capacity; reduce dimensions or worker count"
+                "half GEBP [{m}, {k}] x [{k}, {n}] exceeds addressable half input capacity; reduce dimensions"
             ))
         };
-        Layout::array::<f32>(m.checked_mul(n).ok_or_else(fail)?).map_err(|_| fail())?;
-        if m == 0 || k == 0 || n == 0 {
-            return Ok(Self {
-                format,
-                m,
-                k,
-                n,
-                workers: 0,
-                m_panels: 0,
-                strip_cols: 0,
-                strip_count: 0,
-                indexing: SlotIndexing::Serial,
-                slots: 0,
-                panel_width: 0,
-                panel_elements: 0,
-                wide_elements: 0,
-                layout: WorkspaceLayout::EMPTY,
-            });
-        }
-        if workers == 0 {
-            return Err(EpError::KernelFailed(format!(
-                "half GEBP [{m}, {k}] x [{k}, {n}] requires a positive execution pool width; reprepare inside a valid Rayon pool"
-            )));
-        }
-        let wide_elements = m.checked_mul(k).ok_or_else(fail)?;
-        Layout::array::<u16>(wide_elements).map_err(|_| fail())?;
-        Layout::array::<u16>(k.checked_mul(n).ok_or_else(fail)?).map_err(|_| fail())?;
-        let m_panels = m.div_ceil(MR);
-        let packed_elements = m_panels
-            .checked_mul(k)
-            .and_then(|v| v.checked_mul(MR))
-            .ok_or_else(fail)?;
-        let grid = StripGrid::new(n, workers.saturating_mul(8).max(1));
-        let strip_cols = grid.columns();
-        let strip_count = grid.count();
-        let (indexing, slots) = if workers == 1 {
-            (SlotIndexing::Serial, 1)
-        } else if strip_count < workers {
-            (SlotIndexing::Task, strip_count)
+        let phase_elements = if m == 0 || k == 0 || n == 0 {
+            0
         } else {
-            (SlotIndexing::Worker, workers)
+            let a = m.checked_mul(k).ok_or_else(fail)?;
+            Layout::array::<u16>(a).map_err(|_| fail())?;
+            Layout::array::<u16>(k.checked_mul(n).ok_or_else(fail)?).map_err(|_| fail())?;
+            a
         };
-        // Keep the original fixed KC stride, including unused depth padding.
-        let panel_width = KC * strip_cols;
-        let panel_elements = panel_width.checked_mul(slots).ok_or_else(fail)?;
-        let layout = WorkspaceLayout::new([
-            Layout::array::<f32>(packed_elements).map_err(|_| fail())?,
-            Layout::array::<f32>(wide_elements.max(panel_elements)).map_err(|_| fail())?,
-        ])?;
-        Ok(Self {
-            format,
-            m,
-            k,
-            n,
-            workers,
-            m_panels,
-            strip_cols,
-            strip_count,
-            indexing,
-            slots,
-            panel_width,
-            panel_elements,
-            wide_elements,
-            layout,
-        })
+        let packing = match workers {
+            Some(workers) => {
+                PackingPlan::with_workers("half GEBP", m, k, n, workers, phase_elements)?
+            }
+            None => PackingPlan::new("half GEBP", m, k, n, phase_elements)?,
+        };
+        Ok(Self { format, packing })
     }
-
     pub(crate) fn allocation_layout(&self) -> Layout {
-        self.layout.allocation_layout()
+        self.packing.allocation_layout()
     }
-
-    fn validate_pool(&self) -> Result<()> {
-        if self.workers == 0 {
-            return Ok(());
-        }
-        let current = rayon::current_num_threads();
-        if current != self.workers {
-            return Err(EpError::KernelFailed(format!(
-                "half GEBP [{}, {}] x [{}, {}] was prepared for {} workers, but current Rayon pool has {current}; reprepare and admit the complete operation in its execution pool",
-                self.m, self.k, self.k, self.n, self.workers
-            )));
-        }
-        Ok(())
-    }
-
     fn validate_slices(&self, a: &[u16], b: &[u16], c: &[f32]) -> Result<()> {
-        if c.len() != self.m * self.n {
+        let p = &self.packing;
+        if c.len() != p.m * p.n {
             return Err(EpError::KernelFailed(format!(
                 "half GEBP output has {} values, expected {} for [{}, {}]; bind exactly the complete output matrix",
                 c.len(),
-                self.m * self.n,
-                self.m,
-                self.n
+                p.m * p.n,
+                p.m,
+                p.n
             )));
         }
-        if self.workers == 0 {
-            return Ok(());
-        }
-        if a.len() < self.wide_elements || b.len() < self.k * self.n {
+        if p.workers != 0 && (a.len() < p.wide_elements || b.len() < p.k * p.n) {
             return Err(EpError::KernelFailed(format!(
                 "half GEBP [{}, {}] x [{}, {}] received A={} and B={} values; bind at least {} and {} contiguous half values before execution",
-                self.m,
-                self.k,
-                self.k,
-                self.n,
+                p.m,
+                p.k,
+                p.k,
+                p.n,
                 a.len(),
                 b.len(),
-                self.wide_elements,
-                self.k * self.n
+                p.wide_elements,
+                p.k * p.n
             )));
         }
         Ok(())
     }
-
     /// # Safety
-    /// Caller lends exclusive, live Host storage disjoint from every input,
-    /// output and other lane until all blocking packing/compute callbacks join.
+    /// Caller lends exclusive live Host backing, disjoint from inputs/output
+    /// and other lanes, until every blocking callback and bound value retire.
     pub(crate) unsafe fn bind<'p, 's>(
         &'p self,
         workspace: Option<WorkspaceView>,
     ) -> Result<BoundPlan<'p, 's>> {
-        self.validate_pool()?;
-        let [packed, phase] = self.layout.bind(workspace)?;
-        // SAFETY: the complete checked layout proves exact, aligned, disjoint
-        // regions. Caller provides the exclusive lifetime. No values are read.
-        let raw = |region: WorkspaceView| unsafe {
-            if region.bytes() == 0 {
-                &mut [][..]
-            } else {
-                std::slice::from_raw_parts_mut(
-                    region.ptr().0.cast::<MaybeUninit<f32>>(),
-                    region.bytes() / 4,
-                )
-            }
-        };
+        // SAFETY: carry the complete caller loan unchanged into checked binding.
+        let PackingStorage { packed, phase } = unsafe { self.packing.bind(workspace) }?;
         Ok(BoundPlan {
             plan: self,
-            packed: raw(packed),
-            phase: raw(phase),
+            packed,
+            phase,
         })
     }
 }
@@ -227,26 +130,30 @@ impl BoundPlan<'_, '_> {
         // This sequential phase depends only on geometry. The public bind/run
         // boundaries validate the pool before any dispatch; do not query it
         // again while copying A.
-        if a.len() < self.plan.wide_elements {
+        if a.len() < self.plan.packing.wide_elements {
             return Err(EpError::KernelFailed(format!(
                 "half GEBP A packing received {} values, expected at least {}; bind the complete input before packing",
                 a.len(),
-                self.plan.wide_elements
+                self.plan.packing.wide_elements
             )));
         }
-        if self.plan.workers == 0 {
+        if self.plan.packing.workers == 0 {
             return Ok(PreparedA {
                 packed: &[],
                 panels: &mut [],
             });
         }
         {
-            let wide = &mut self.phase[..self.plan.wide_elements];
-            super::widen_half(self.plan.format, &a[..self.plan.wide_elements], wide);
+            let wide = &mut self.phase[..self.plan.packing.wide_elements];
+            super::widen_half(
+                self.plan.format,
+                &a[..self.plan.packing.wide_elements],
+                wide,
+            );
             // SAFETY: the canonical widener writes every destination element.
             let wide =
                 unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<f32>(), wide.len()) };
-            super::pack_a_uninit(wide, self.packed, self.plan.m, self.plan.k);
+            super::pack_a_uninit(wide, self.packed, self.plan.packing.m, self.plan.packing.k);
         }
         // SAFETY: pack_a_uninit writes all real AND padded MR rows. The wide
         // borrow above ended, so panel writes cannot alias a live wide slice.
@@ -255,7 +162,7 @@ impl BoundPlan<'_, '_> {
         };
         Ok(PreparedA {
             packed,
-            panels: &mut self.phase[..self.plan.panel_elements],
+            panels: &mut self.phase[..self.plan.packing.panel_elements],
         })
     }
 
@@ -264,9 +171,10 @@ impl BoundPlan<'_, '_> {
     /// route carries that capability; this backend does not probe or fall back.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     pub(crate) unsafe fn run(&mut self, a: &[u16], b: &[u16], c: &mut [f32]) -> Result<()> {
-        self.plan.validate_pool()?;
+        self.plan.packing.validate_pool()?;
         self.plan.validate_slices(a, b, c)?;
-        let plan = self.plan;
+        let owner = self.plan;
+        let plan = &owner.packing;
         if plan.m == 0 || plan.n == 0 {
             return Ok(());
         }
@@ -277,7 +185,7 @@ impl BoundPlan<'_, '_> {
         let PreparedA { packed, panels } = self.prepare_a(a)?;
         let slots = ScratchSlots::new("half GEBP B panels", panels, plan.panel_width, plan.slots)?;
         let failure = DispatchFailure::new();
-        let widen = super::select_half_widen(plan.format);
+        let widen = super::select_half_widen(owner.format);
         let cptr = super::CPtr(c.as_mut_ptr());
         // Preserve the original parallel iterator even at width=1. Slot
         // indexing changes backing ownership, never task count or grain.

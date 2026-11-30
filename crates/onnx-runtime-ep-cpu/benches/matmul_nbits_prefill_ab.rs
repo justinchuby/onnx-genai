@@ -84,7 +84,7 @@ fn zp_cols(bits: i64, blocks: usize) -> usize {
     }
 }
 
-fn build_kernel(case: &Case, m: usize) -> Box<dyn Kernel> {
+fn build_kernel(provider: &CpuExecutionProvider, case: &Case, m: usize) -> Box<dyn Kernel> {
     let blocks = case.k.div_ceil(case.block_size);
     let blob = if case.bits == 4 {
         case.block_size / 2
@@ -113,7 +113,7 @@ fn build_kernel(case: &Case, m: usize) -> Box<dyn Kernel> {
     ] {
         node.attributes.insert(name.into(), value);
     }
-    let mut kernel = CpuExecutionProvider::new()
+    let mut kernel = provider
         .get_kernel(&node, &shapes, 1)
         .expect("CPU EP must register MatMulNBits");
     // Weight, scales (and zero points / g_idx) are graph initializers in a real
@@ -132,6 +132,7 @@ fn median(mut samples: Vec<f64>) -> f64 {
 }
 
 fn main() {
+    let provider = CpuExecutionProvider::new();
     // Match the decode thread topology a served session runs in (#1749).
     common::init_decode_topology();
     // Opened before anything else runs, so the window covers warmup too: a
@@ -216,8 +217,10 @@ fn main() {
             let cold = median(
                 (0..3)
                     .map(|_| {
-                        let kernel = build_kernel(case, m);
+                        let kernel = build_kernel(&provider, case, m);
                         let ins = inputs(case.with_g_idx);
+                        let mut kernel =
+                            common::PreparedKernel::new(&provider, kernel, &ins, &[out.view_mut()]);
                         let start = Instant::now();
                         kernel
                             .execute(&ins, &mut [out.view_mut()])
@@ -228,8 +231,10 @@ fn main() {
             );
 
             // Steady: one kernel, warmed, so the weight cache is already built.
-            let kernel = build_kernel(case, m);
+            let kernel = build_kernel(&provider, case, m);
             let ins = inputs(case.with_g_idx);
+            let mut kernel =
+                common::PreparedKernel::new(&provider, kernel, &ins, &[out.view_mut()]);
             for _ in 0..2 {
                 kernel
                     .execute(&ins, &mut [out.view_mut()])

@@ -380,3 +380,42 @@ fn benchmark_adapter_runs_deferred_half_matmul_in_its_prepared_pool() {
         });
     }
 }
+
+#[test]
+fn benchmark_adapter_rebinds_the_same_nbits_kernel_in_its_decode_context() {
+    let provider = CpuExecutionProvider::new();
+    let (k, n, block) = (16usize, 3usize, 16usize);
+    let a = Tensor::floats(FloatDType::F32, &[1, k], &[1.; 16]);
+    let b = Tensor::u8(&[n, 1, block / 2], &[0x99; 24]);
+    let scales = Tensor::floats(FloatDType::F32, &[n, 1], &[1.; 3]);
+    let mut output = Tensor::zeros(FloatDType::F32, &[1, n]);
+    let first = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let kernel = first.install(|| {
+        let kernel = common::decode_workload::build_kernel(&provider, k, n, block, 0, false);
+        let inputs = [a.view(), b.view(), scales.view()];
+        let mut prepared = PreparedKernel::new(&provider, kernel, &inputs, &[output.view_mut()]);
+        prepared.execute(&inputs, &mut [output.view_mut()]).unwrap();
+        assert_eq!(output.to_f32(), vec![16.; n]);
+        prepared.into_kernel()
+    });
+    let a_next = Tensor::floats(FloatDType::F32, &[1, k], &[2.; 16]);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| {
+            let inputs = [a_next.view(), b.view(), scales.view()];
+            let mut prepared =
+                PreparedKernel::new(&provider, kernel, &inputs, &[output.view_mut()]);
+            prepared.execute(&inputs, &mut [output.view_mut()]).unwrap();
+            assert_eq!(output.to_f32(), vec![32.; n]);
+            let original = [a.view(), b.view(), scales.view()];
+            prepared
+                .execute(&original, &mut [output.view_mut()])
+                .unwrap();
+            assert_eq!(output.to_f32(), vec![16.; n]);
+        });
+}

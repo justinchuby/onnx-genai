@@ -52,6 +52,16 @@ mod strip_grid;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
 use strip_grid::StripGrid;
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
+#[path = "x86_sgemm/packing_workspace.rs"]
+mod packing_workspace;
+
+#[cfg(any(target_arch = "x86_64", test))]
+#[path = "x86_sgemm/quant_workspace.rs"]
+mod quant_workspace;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use quant_workspace::Plan as QuantPlan;
+
 /// Register-tile rows.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
 const MR: usize = 6;
@@ -746,7 +756,7 @@ unsafe fn micro_6x16(
 /// the innermost loop of the whole route, so it is a generic method rather than
 /// an object-safe one -- every call monomorphizes down to a shift, a subtract
 /// and a multiply with no indirect call.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", test))]
 pub(crate) trait BlockQuantWeight: Sync {
     /// Dequantize depths `[pc, pc + kc)` of column `col` into
     /// `dst[p * NR + slot]` for `p` in `0..kc`.
@@ -760,7 +770,7 @@ pub(crate) trait BlockQuantWeight: Sync {
         pc: usize,
         kc: usize,
         slot: usize,
-        dst: &mut [f32],
+        dst: &mut [MaybeUninit<f32>],
     );
 
     /// Fill a whole `kc x NR` panel: columns `[jcol, jcol + nr)` of depths
@@ -787,7 +797,7 @@ pub(crate) trait BlockQuantWeight: Sync {
         pc: usize,
         kc: usize,
         nr: usize,
-        dst: &mut [f32],
+        dst: &mut [MaybeUninit<f32>],
     ) {
         for slot in 0..nr {
             self.dequant_column(scale_at, jcol + slot, pc, kc, slot, dst);
@@ -802,7 +812,7 @@ pub(crate) trait BlockQuantWeight: Sync {
 /// bytes; two 4-bit values per byte, low nibble first. `zero_points`, when
 /// present, is one nibble per block in the same two-per-byte packing; absent
 /// means symmetric quantization with the implicit midpoint 8.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", test))]
 pub(crate) struct Int4Weight<'a> {
     pub packed: &'a [u8],
     pub zero_points: Option<&'a [u8]>,
@@ -810,7 +820,7 @@ pub(crate) struct Int4Weight<'a> {
     pub block_count: usize,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", test))]
 impl Int4Weight<'_> {
     #[inline]
     fn packed_row_len(&self) -> usize {
@@ -863,6 +873,7 @@ impl Int4Weight<'_> {
     /// AVX2 must be available. `dst` must be at least `kc * NR` long,
     /// `slot + DEQUANT_GROUP` must not exceed `NR`, and `self.block_size` must
     /// be a multiple of [`DEQUANT_GROUP`].
+    #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn dequant_panel_avx2<S: Fn(usize) -> f32>(
         &self,
@@ -871,7 +882,7 @@ impl Int4Weight<'_> {
         pc: usize,
         kc: usize,
         slot: usize,
-        dst: &mut [f32],
+        dst: &mut [MaybeUninit<f32>],
     ) {
         use std::arch::x86_64::*;
 
@@ -977,7 +988,10 @@ impl Int4Weight<'_> {
                     // SAFETY: `(p + q + step) * NR + slot + DEQUANT_GROUP <= kc * NR`,
                     // since `p + q + step < kc` and `slot + DEQUANT_GROUP <= NR`.
                     unsafe {
-                        _mm256_storeu_ps(dst.as_mut_ptr().add((p + q + step) * NR + slot), *vec)
+                        _mm256_storeu_ps(
+                            dst.as_mut_ptr().add((p + q + step) * NR + slot).cast(),
+                            *vec,
+                        )
                     };
                 }
                 q += DEQUANT_GROUP;
@@ -1001,7 +1015,8 @@ impl Int4Weight<'_> {
                     let index = offset_in_block + step;
                     let byte = self.packed[col * row_len + block * blob + index / 2];
                     let nibble = (byte >> (4 * (index % 2))) & 0x0f;
-                    dst[(q + step) * NR + slot + lane] = (f32::from(nibble) - zero_point) * scale;
+                    dst[(q + step) * NR + slot + lane]
+                        .write((f32::from(nibble) - zero_point) * scale);
                 }
                 q += run;
             }
@@ -1055,7 +1070,7 @@ unsafe fn transpose8x8_ps(v: &mut [std::arch::x86_64::__m256; 8]) {
     v[7] = _mm256_permute2f128_ps(b3, b7, 0x31);
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", test))]
 impl BlockQuantWeight for Int4Weight<'_> {
     fn dequant_column<S: Fn(usize) -> f32>(
         &self,
@@ -1064,7 +1079,7 @@ impl BlockQuantWeight for Int4Weight<'_> {
         pc: usize,
         kc: usize,
         slot: usize,
-        dst: &mut [f32],
+        dst: &mut [MaybeUninit<f32>],
     ) {
         let block_size = self.block_size;
         let blob = block_size / 2;
@@ -1084,7 +1099,7 @@ impl BlockQuantWeight for Int4Weight<'_> {
                 let index = offset_in_block + step;
                 let byte = block_bytes[index / 2];
                 let nibble = (byte >> (4 * (index % 2))) & 0x0f;
-                dst[(p + step) * NR + slot] = (f32::from(nibble) - zero_point) * scale;
+                dst[(p + step) * NR + slot].write((f32::from(nibble) - zero_point) * scale);
             }
             p += run;
         }
@@ -1101,13 +1116,14 @@ impl BlockQuantWeight for Int4Weight<'_> {
         pc: usize,
         kc: usize,
         nr: usize,
-        dst: &mut [f32],
+        dst: &mut [MaybeUninit<f32>],
     ) {
         // The vector path needs each eight-depth run to sit inside one block
         // (so scale and zero point are loop-invariant across it) and to start
         // on a byte boundary (so eight nibbles are four whole bytes). `pc` is a
         // multiple of `KC`, so both follow from the block being a multiple of
         // the group.
+        #[cfg(target_arch = "x86_64")]
         if self.block_size.is_multiple_of(DEQUANT_GROUP) && crate::backend::has_simd_x86() {
             let groups = nr / DEQUANT_GROUP;
             for g in 0..groups {
@@ -1140,7 +1156,7 @@ impl BlockQuantWeight for Int4Weight<'_> {
 /// The 8-bit case is the one where fusing matters most in absolute terms: the
 /// route it replaces materializes a full `k * n` f32 weight *per call*, which
 /// is four bytes out for every one byte in.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", test))]
 pub(crate) struct Int8Weight<'a> {
     pub packed: &'a [u8],
     pub zero_points: Option<&'a [u8]>,
@@ -1148,7 +1164,7 @@ pub(crate) struct Int8Weight<'a> {
     pub block_count: usize,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", test))]
 impl Int8Weight<'_> {
     #[inline]
     fn packed_row_len(&self) -> usize {
@@ -1165,7 +1181,7 @@ impl Int8Weight<'_> {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", test))]
 impl BlockQuantWeight for Int8Weight<'_> {
     fn dequant_column<S: Fn(usize) -> f32>(
         &self,
@@ -1174,7 +1190,7 @@ impl BlockQuantWeight for Int8Weight<'_> {
         pc: usize,
         kc: usize,
         slot: usize,
-        dst: &mut [f32],
+        dst: &mut [MaybeUninit<f32>],
     ) {
         let block_size = self.block_size;
         let packed_row_len = self.packed_row_len();
@@ -1189,133 +1205,11 @@ impl BlockQuantWeight for Int8Weight<'_> {
             let run = (block_size - offset_in_block).min(kc - p);
             let block_bytes = &packed_row[block * block_size + offset_in_block..][..run];
             for (step, &byte) in block_bytes.iter().enumerate() {
-                dst[(p + step) * NR + slot] = (f32::from(byte) - zero_point) * scale;
+                dst[(p + step) * NR + slot].write((f32::from(byte) - zero_point) * scale);
             }
             p += run;
         }
     }
-}
-
-/// Prefill GEMM for borrowed block-quantized weights: `c[m,n] = a[m,k] @
-/// dequant(B)[k,n]`, computed with the packed GEBP machinery above but with the
-/// dequantization **fused into B's pack step**.
-///
-/// The point is arithmetic intensity. The row-serial borrowed kernel (#1117)
-/// re-streams every packed weight byte once per activation row, so an `m`-token
-/// prefill does the memory traffic of `m` decodes and gains nothing from
-/// batching. Dequantizing the whole weight into a resident f32 `[n, k]` cache
-/// fixes the traffic but costs 8x the weight in RAM, which is exactly what #979
-/// removed. Fusing dequant into `pack_b` gets both: each packed byte is read
-/// once per call, expanded into an L1-resident `KC x NR` f32 panel, and then
-/// reused by every one of the `m` rows through the same `6x16` microkernel the
-/// f32 SGEMM uses. The only extra memory is the per-strip panel scratch —
-/// tens of KB, not gigabytes.
-///
-/// `scale_at(col * block_count + block)` supplies the scale, keeping the
-/// caller's scale dtype (f32/f16/bf16) out of this module; it is called once
-/// per block per column, not per element.
-///
-/// Generic over [`BlockQuantWeight`], so 4-bit and 8-bit share everything but
-/// the unpacking of a byte.
-///
-/// # Safety
-/// The caller must have verified AVX2 + FMA (i.e. [`crate::backend::has_simd_x86`]).
-#[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn quant_prefill_gebp<W, S>(
-    a: &[f32],
-    weight: &W,
-    scale_at: S,
-    bias: Option<&[f32]>,
-    c: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) where
-    W: BlockQuantWeight,
-    S: Fn(usize) -> f32 + Sync,
-{
-    if m == 0 || n == 0 {
-        return;
-    }
-    if k == 0 {
-        for (i, v) in c.iter_mut().enumerate() {
-            *v = bias.map_or(0.0, |b| b[i % n]);
-        }
-        return;
-    }
-
-    let m_panels = m.div_ceil(MR);
-    let mut apack = vec![0.0f32; m_panels * k * MR];
-    pack_a(a, &mut apack, m, k);
-
-    // Same strip policy as `sgemm_simd_packed`: NR-aligned, enough strips to
-    // balance the pool, narrow enough that a strip's packed panels stay warm.
-    let threads = rayon::current_num_threads().max(1);
-    let grid = StripGrid::new(n, threads.saturating_mul(8).max(1));
-    let (strip_cols, strip_count) = (grid.columns(), grid.count());
-
-    let cptr = CPtr(c.as_mut_ptr());
-    let apack = &apack;
-    let scale_at = &scale_at;
-
-    (0..strip_count).into_par_iter().for_each(|s| {
-        let j0 = s * strip_cols;
-        let nc = strip_cols.min(n - j0);
-        let strip_panels = nc.div_ceil(NR);
-        let mut bpack = vec![0.0f32; KC * strip_panels * NR];
-        // SAFETY: `cptr` addresses the caller's `c`; this task writes only
-        // columns [j0, j0+nc), disjoint from every other strip.
-        let c_base = cptr.get();
-
-        let mut pc = 0usize;
-        while pc < k {
-            let kc = KC.min(k - pc);
-            pack_b_quant(weight, scale_at, &mut bpack, pc, kc, j0, nc);
-            let first = pc == 0;
-
-            for ip in 0..m_panels {
-                let i0 = ip * MR;
-                let mr = MR.min(m - i0);
-                let apanel = &apack[ip * k * MR + pc * MR..ip * k * MR + pc * MR + kc * MR];
-                let mut jr = 0usize;
-                let mut jp = 0usize;
-                while jr < nc {
-                    let nr = NR.min(nc - jr);
-                    let bpanel = &bpack[jp * KC * NR..jp * KC * NR + kc * NR];
-                    // SAFETY: AVX2/FMA verified by the caller; `c_base` points
-                    // at valid `m*n` storage and (i0, j0+jr) with (mr, nr)
-                    // stays in bounds; this strip owns these columns.
-                    unsafe {
-                        micro_6x16(
-                            apanel.as_ptr(),
-                            bpanel.as_ptr(),
-                            c_base.add(i0 * n + j0 + jr),
-                            n,
-                            kc,
-                            mr,
-                            nr,
-                            first,
-                        );
-                    }
-                    jr += NR;
-                    jp += 1;
-                }
-            }
-            pc += KC;
-        }
-
-        if let Some(bias) = bias {
-            let bias_strip = &bias[j0..j0 + nc];
-            for i in 0..m {
-                // SAFETY: same disjoint-column ownership as the GEMM above.
-                let row = unsafe { std::slice::from_raw_parts_mut(c_base.add(i * n + j0), nc) };
-                for (v, b) in row.iter_mut().zip(bias_strip) {
-                    *v += b;
-                }
-            }
-        }
-    });
 }
 
 /// Dequantize the `kc x nc` block of a block-quantized weight (depths
@@ -1328,12 +1222,12 @@ pub(crate) fn quant_prefill_gebp<W, S>(
 /// pack cheap. Scale and zero point are hoisted per block by the
 /// [`BlockQuantWeight`] implementation, so the inner loop is an unpack, a
 /// subtract and a multiply.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", test))]
 #[allow(clippy::too_many_arguments)]
 fn pack_b_quant<W, S>(
     weight: &W,
     scale_at: &S,
-    bpack: &mut [f32],
+    bpack: &mut [MaybeUninit<f32>],
     pc: usize,
     kc: usize,
     j0: usize,
@@ -1351,7 +1245,7 @@ fn pack_b_quant<W, S>(
         // Zero-pad columns [nr, NR) so the microkernel needs no masking.
         if nr < NR {
             for p in 0..kc {
-                dst[p * NR + nr..p * NR + NR].fill(0.0);
+                dst[p * NR + nr..p * NR + NR].fill(MaybeUninit::new(0.0));
             }
         }
     }
@@ -1654,6 +1548,43 @@ mod tests {
         // These differential fixtures start with initialized zeros; packers only
         // overwrite valid floats, so even the deliberately unused KC gaps remain initialized.
         storage.iter().map(|v| unsafe { v.assume_init() }).collect()
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_quant_fixture<W, S>(
+        a: &[f32],
+        weight: &W,
+        scale_at: S,
+        bias: Option<&[f32]>,
+        c: &mut [f32],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) where
+        W: BlockQuantWeight,
+        S: Fn(usize) -> f32 + Sync,
+    {
+        let plan = QuantPlan::new(m, k, n).unwrap();
+        let bytes = plan.allocation_layout().size();
+        let mut storage = vec![MaybeUninit::<f32>::uninit(); bytes / 4];
+        let view = onnx_runtime_ep_api::WorkspaceView::new(
+            onnx_runtime_ep_api::DevicePtrMut(storage.as_mut_ptr().cast()),
+            bytes,
+        );
+        // SAFETY: numerical fixtures check ISA and complete packed descriptors,
+        // use direct non-yielding readers, and own disjoint exclusive backing.
+        unsafe {
+            plan.bind(Some(view))
+                .unwrap()
+                .run(a, weight, scale_at, bias, c)
+        }
+        .unwrap();
+    }
+    /// Reborrow a completely initialized fixture without changing its validity.
+    fn initialized_panel(values: &mut [f32]) -> &mut [MaybeUninit<f32>] {
+        // SAFETY: identical layout, exclusive short borrow; writers only store
+        // valid floats and never uninitialize untouched padding or panic tails.
+        unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast(), values.len()) }
     }
     use crate::backend::require_simd_x86;
 
@@ -2125,7 +2056,7 @@ mod tests {
             block_count: k.div_ceil(block_size),
         };
         let mut got = vec![0.0f32; m * n];
-        quant_prefill_gebp(
+        run_quant_fixture(
             &a,
             &weight,
             |index| scales[index],
@@ -2223,11 +2154,18 @@ mod tests {
                                     pc,
                                     kc,
                                     slot,
-                                    &mut expect,
+                                    initialized_panel(&mut expect),
                                 );
                             }
                             let mut got = vec![f32::NAN; kc * NR];
-                            weight.dequant_panel(&scale_at, jcol, pc, kc, nr, &mut got);
+                            weight.dequant_panel(
+                                &scale_at,
+                                jcol,
+                                pc,
+                                kc,
+                                nr,
+                                initialized_panel(&mut got),
+                            );
                             for p in 0..kc {
                                 for slot in 0..nr {
                                     let (e, g) = (expect[p * NR + slot], got[p * NR + slot]);
@@ -2279,11 +2217,11 @@ mod tests {
         };
         let bias = vec![1.5f32, -2.0];
         let mut c = vec![7.0f32; 2 * 2];
-        quant_prefill_gebp(&[], &weight, |_| 0.0, Some(&bias), &mut c, 2, 0, 2);
+        run_quant_fixture(&[], &weight, |_| 0.0, Some(&bias), &mut c, 2, 0, 2);
         assert_eq!(c, vec![1.5, -2.0, 1.5, -2.0], "k=0 leaves only the bias");
 
         let mut empty: Vec<f32> = Vec::new();
-        quant_prefill_gebp(&[], &weight, |_| 0.0, None, &mut empty, 0, 0, 0);
+        run_quant_fixture(&[], &weight, |_| 0.0, None, &mut empty, 0, 0, 0);
         assert!(empty.is_empty());
     }
 

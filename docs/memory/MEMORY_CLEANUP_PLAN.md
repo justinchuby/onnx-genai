@@ -4316,3 +4316,41 @@ exclusive row-decoder region using their maximum, while preserving current
 NT/cache priority, strip schedule, numerical packers and microkernel. This
 paragraph is the design boundary; quantized payload migration is not yet
 implemented or validated here.
+
+
+### Quantized GEBP borrows the operation's fallback phase
+
+The fused 4/8-bit GEBP driver now uses the shared checked packing plan with
+packed A plus bounded B slots. Half GEBP uses the same layout/pool/slot rules,
+adding its A-wide prefix to the maximum phase size. Quantized packing writes
+real and padded values into `MaybeUninit<f32>`; unconsumed fixed-KC depth gaps
+remain unread. The original strip iterator, KC/ip/jp order, dequant arithmetic,
+int4 vector override, microkernel and post-strip bias order are retained.
+The owning quantized driver is removed, including its diagnostic callers.
+
+MatMulNBits funds every potential quantized fallback from original input facts.
+Its operation loan covers the maximum of row-decoder and quantized-packing
+regions, since they execute sequentially. Cache retention or a current cache
+hit cannot reduce this bound: an NT cache-admission failure may still select
+fused packing. Execution retains the original cache/NT priority. Serialized
+MLAS-prepacked weights cannot fall back to the canonical wire-layout packer,
+so they reserve no quantized lane. The int4 borrowed-input proof is shared by
+planning and execution, including its MLAS-ownership decision; it is not queried
+again merely to classify the inner fused route.
+
+Typed input borrowing validates Host descriptor geometry, uses an empty slice
+for zero elements, and requires an aligned contiguous origin for nonempty
+storage. Unaligned float inputs retain their existing snapshot/fallback path.
+This check is required before planning can form a candidate input reference,
+even when retained NT weights would bypass that candidate during execution.
+
+The existing MatMulNBits probes now explicitly prepare their benchmark-owned
+workspace outside timers. The decode-loop probe preserves caller-context
+warmup, keeps the same warmed kernels, and rebinds scratch once in the actual
+decode context before its barrier and timed tokens. Live execution refinement
+still occurs during each launch. These adapters are not Session quota evidence
+and their old raw-execute timings are not a current latency baseline. No
+benchmark has been run for this change. First-touch/NUMA, actual AVX2 execution,
+quota cost, total allocation traffic and latency require separate evidence.
+Native dense NN/NT SGEMM payloads and optional MLAS removal remain subsequent
+work; the host-pool concurrency boundary described above is still unresolved.

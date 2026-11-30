@@ -80,7 +80,13 @@ fn digest(values: &[f32]) -> u64 {
     hash
 }
 
-fn build_kernel(k: usize, n: usize, block_size: usize, m: usize) -> Box<dyn Kernel> {
+fn build_kernel(
+    provider: &CpuExecutionProvider,
+    k: usize,
+    n: usize,
+    block_size: usize,
+    m: usize,
+) -> Box<dyn Kernel> {
     let blocks = k.div_ceil(block_size);
     // 8 bits is one byte per weight, so the blob is the block itself.
     let shapes = vec![vec![m, k], vec![n, blocks, block_size], vec![n, blocks]];
@@ -95,7 +101,7 @@ fn build_kernel(k: usize, n: usize, block_size: usize, m: usize) -> Box<dyn Kern
     ] {
         node.attributes.insert(name.into(), value);
     }
-    let mut kernel = CpuExecutionProvider::new()
+    let mut kernel = provider
         .get_kernel(&node, &shapes, 1)
         .expect("CPU EP must register MatMulNBits");
     kernel.set_constant_inputs(&[false, true, true]);
@@ -130,6 +136,7 @@ fn oracle_row(activations: &[f32], weight: &Weight<'_>, row: usize, col: usize) 
 }
 
 fn main() {
+    let provider = CpuExecutionProvider::new();
     // Match the decode thread topology a served session runs in (#1749).
     common::init_decode_topology();
     // Opened before anything else runs, so the window covers warmup too: a
@@ -179,7 +186,9 @@ fn main() {
             let cold = median(
                 (0..3)
                     .map(|_| {
-                        let kernel = build_kernel(k, n, block_size, m);
+                        let kernel = build_kernel(&provider, k, n, block_size, m);
+                        let mut kernel =
+                            common::PreparedKernel::new(&provider, kernel, &ins, &[out.view_mut()]);
                         let start = Instant::now();
                         kernel
                             .execute(&ins, &mut [out.view_mut()])
@@ -189,7 +198,9 @@ fn main() {
                     .collect(),
             );
 
-            let kernel = build_kernel(k, n, block_size, m);
+            let kernel = build_kernel(&provider, k, n, block_size, m);
+            let mut kernel =
+                common::PreparedKernel::new(&provider, kernel, &ins, &[out.view_mut()]);
             for _ in 0..2 {
                 kernel.execute(&ins, &mut [out.view_mut()]).expect("warmup");
             }
@@ -229,7 +240,13 @@ fn main() {
             // environment while this executes.
             unsafe { std::env::set_var("ONNX_GENAI_CPU_MM_INT8_GEBP", other_arm) };
             let mut other_out = Tensor::zeros(common::FloatDType::F32, &[m, n]);
-            build_kernel(k, n, block_size, m)
+            let mut other_kernel = common::PreparedKernel::new(
+                &provider,
+                build_kernel(&provider, k, n, block_size, m),
+                &ins,
+                &[other_out.view_mut()],
+            );
+            other_kernel
                 .execute(&ins, &mut [other_out.view_mut()])
                 .expect("execute");
             match gebp.as_str() {
