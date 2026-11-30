@@ -489,9 +489,19 @@ and missing bindings; unrelated symbol changes can hit the existing metadata
 memo. KV-capacity fallback records all participants in its maximum, including
 missing ones. Output and nested-site metadata use the same reader. This records
 metadata only during collection; validation compares the stored reads without
-creating a new dependency map. Provider context, external bindings, configuration
-and kernel-cache invalidation still apply. Per-site dirty refresh and narrowing
-kernel-instance invalidation remain unfinished.
+creating a new dependency map. Provider context, external bindings and
+configuration still guard reuse. Relevant compiled instances subscribe weakly to a collection's
+validity flag. Destruction and mutable reconfiguration invalidate that flag;
+a same-key recompile cannot reuse the old proof. Changing only the metadata key
+on the same fixed instance transfers its subscriptions. Validity checks read one
+atomic flag rather than polling every compiled site or global cache miss/eviction
+counts. Retirement and child-scope inheritance recheck it at use, so invalidation
+during a Run also revokes permission. Both use sites also compare the current
+provider workspace context against the collected context.
+Cold registration prunes abandoned subscriptions and deduplicates the current
+scope. The common one-scope subscription stays inline. These witnesses retain
+neither kernels nor their resources and issue no quota calls. Shape-fact updates
+continue to clear the scope memo. Per-site dirty refresh remains unfinished.
 Nested collection currently queries temporary compiled kernels. Their estimates
 remain available for reservation and Fit, but their destruction withholds shared
 lane retirement permission even when their metadata query returned Ready. A

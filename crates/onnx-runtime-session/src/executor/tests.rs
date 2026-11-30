@@ -2744,7 +2744,7 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
                 "kernel has not been warmed for the requested capture shape",
             ));
         };
-        kernel_capture_decline(plan.node_id, node, kernel.kernel.as_ref())
+        kernel_capture_decline(plan.node_id, node, kernel.kernel())
     }
 
     let mut graph = Graph::new();

@@ -1,6 +1,6 @@
 use super::*;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Global counters for kernel pre-binding path reachability.
 /// Incremented on the pre-bound fast path; read by tests to prove the path fires.
@@ -838,8 +838,48 @@ pub struct CacheStats {
 /// pointer, execution plan, workspace owner or admission proof enters this memo.
 /// Boxing the cold memo keeps entries without workspace metadata compact.
 pub(super) struct CachedKernel {
-    pub(super) kernel: Box<dyn Kernel>,
+    kernel: Box<dyn Kernel>,
     workspace: std::cell::RefCell<Option<Box<KernelWorkspaceMemo>>>,
+}
+
+/// Relevant compiled instances invalidate this scope on cold lifecycle events.
+/// Run reads one flag; no per-site lookup or kernel/resource retention is needed.
+pub(super) struct WorkspaceCollectionValidity(Arc<AtomicBool>);
+impl Default for WorkspaceCollectionValidity {
+    fn default() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+}
+impl WorkspaceCollectionValidity {
+    pub(super) fn is_current(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Default)]
+struct WorkspaceKernelSubscribers(SmallVec<[std::sync::Weak<AtomicBool>; 1]>);
+impl WorkspaceKernelSubscribers {
+    fn subscribe(&mut self, scope: &WorkspaceCollectionValidity) {
+        // Failed/abandoned candidates leave only weak subscriptions. Prune on
+        // cold registration so repeated preparation cannot accumulate them.
+        self.0.retain(|weak| {
+            weak.upgrade()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        });
+        let subscriber = Arc::downgrade(&scope.0);
+        if !self.0.iter().any(|weak| weak.ptr_eq(&subscriber)) {
+            self.0.push(subscriber);
+        }
+    }
+}
+impl Drop for WorkspaceKernelSubscribers {
+    fn drop(&mut self) {
+        for scope in &self.0 {
+            if let Some(flag) = scope.upgrade() {
+                flag.store(false, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 struct KernelWorkspaceInput {
@@ -848,6 +888,7 @@ struct KernelWorkspaceInput {
     present: bool,
 }
 struct KernelWorkspaceMemo {
+    subscribers: WorkspaceKernelSubscribers,
     context: onnx_runtime_ep_api::WorkspaceContextKey,
     inputs: Vec<KernelWorkspaceInput>,
     outputs: Vec<OutputMetadata<'static>>,
@@ -892,7 +933,16 @@ impl CachedKernel {
         // Never hold a RefCell loan across provider code, and never publish a
         // failed query. A previous successful metadata key may remain usable.
         let preparation = self.kernel.workspace_requirement(inputs, outputs)?;
+        // A new metadata key is still the same fixed compiled instance. Keep
+        // its witness; explicit kernel_mut reconfiguration clears the owner.
+        let subscribers = self
+            .workspace
+            .borrow_mut()
+            .as_mut()
+            .map(|memo| std::mem::take(&mut memo.subscribers))
+            .unwrap_or_default();
         *self.workspace.borrow_mut() = Some(Box::new(KernelWorkspaceMemo {
+            subscribers,
             context,
             inputs: inputs
                 .iter()
@@ -909,6 +959,27 @@ impl CachedKernel {
                 .collect(),
             preparation,
         }));
+        Ok(preparation)
+    }
+
+    pub(super) fn kernel(&self) -> &dyn Kernel {
+        self.kernel.as_ref()
+    }
+
+    pub(super) fn workspace_preparation_for_collection(
+        &self,
+        context: onnx_runtime_ep_api::WorkspaceContextKey,
+        inputs: &[TensorMetadata<'_>],
+        outputs: &[OutputMetadata<'_>],
+        validity: &WorkspaceCollectionValidity,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspacePreparation> {
+        let preparation = self.workspace_preparation(context, inputs, outputs)?;
+        self.workspace
+            .borrow_mut()
+            .as_mut()
+            .expect("successful workspace preparation installed metadata")
+            .subscribers
+            .subscribe(validity);
         Ok(preparation)
     }
 

@@ -947,6 +947,7 @@ pub(super) enum WorkspaceSitePreparation {
 pub(super) struct CollectedWorkspaceRequirements {
     /// Actual resolver reads, including symbols that were absent.
     pub(super) symbols: HashMap<SymbolId, Option<usize>>,
+    pub(super) validity: WorkspaceCollectionValidity,
     pub(super) persistent: WorkspaceRequirement,
     pub(super) step: WorkspaceRequirement,
     pub(super) pending: Vec<PendingWorkspaceSite>,
@@ -954,6 +955,10 @@ pub(super) struct CollectedWorkspaceRequirements {
 }
 
 impl CollectedWorkspaceRequirements {
+    pub(super) fn current_retirement(&self) -> Option<&WorkspaceRetirementPlan> {
+        self.validity.is_current().then_some(&self.retirement)
+    }
+
     pub(super) fn report(&self) -> WorkspacePreparationReport {
         let known = WorkspaceBounds::from_requirements([self.persistent, self.step]);
         if self.pending.is_empty() {
@@ -982,9 +987,19 @@ pub(super) struct WorkspaceCollectionMemo {
     pub(super) output_bindings: WorkspaceOutputBindings,
     pub(super) growing_symbols: HashSet<SymbolId>,
     pub(super) artifacts: ExecutorArtifactConfig,
-    pub(super) kernel_misses: u64,
-    pub(super) kernel_evictions: u64,
     pub(super) collected: CollectedWorkspaceRequirements,
+}
+
+impl WorkspaceCollectionMemo {
+    pub(super) fn current_retirement(
+        &self,
+        context: onnx_runtime_ep_api::WorkspaceContextKey,
+    ) -> Option<&WorkspaceRetirementPlan> {
+        if self.context != context {
+            return None;
+        }
+        self.collected.current_retirement()
+    }
 }
 
 #[derive(Default)]
@@ -1068,7 +1083,13 @@ impl Executor {
                 .filter(|_| self.workspace_collection_valid_for_run)
                 .map_or(
                     onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
-                    |memo| memo.collected.retirement.floor(None, lifetime),
+                    |memo| {
+                        memo.current_retirement(self.ep.workspace_preparation_context().read())
+                            .map_or(
+                                onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
+                                |plan| plan.floor(None, lifetime),
+                            )
+                    },
                 )
         };
         let inherit = |lifetime| -> Result<_> {

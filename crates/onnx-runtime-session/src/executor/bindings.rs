@@ -729,7 +729,6 @@ impl Executor {
         external: &ExternalBindings,
         workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
     ) -> bool {
-        let stats = self.cache.stats();
         self.overridable_inputs.is_empty()
             && self.workspace_collection_memo.as_ref().is_some_and(|memo| {
                 memo.context == workspace_context
@@ -741,8 +740,7 @@ impl Executor {
                     && memo.output_bindings.matches(external)
                     && memo.growing_symbols == self.capture_growing_symbols
                     && memo.artifacts == self.artifact_config
-                    && memo.kernel_misses == stats.misses
-                    && memo.kernel_evictions == stats.evictions
+                    && memo.collected.validity.is_current()
                     && std::env::var_os("ONNX_GENAI_LOG_WORKSPACE_BOUND").is_none()
             })
     }
@@ -753,14 +751,11 @@ impl Executor {
         context: onnx_runtime_ep_api::WorkspaceContextKey,
         collected: CollectedWorkspaceRequirements,
     ) {
-        let stats = self.cache.stats();
         self.workspace_collection_memo = Some(WorkspaceCollectionMemo {
             context,
             output_bindings: WorkspaceOutputBindings::from_external(external),
             growing_symbols: self.capture_growing_symbols.clone(),
             artifacts: self.artifact_config,
-            kernel_misses: stats.misses,
-            kernel_evictions: stats.evictions,
             collected,
         });
     }
@@ -783,13 +778,20 @@ impl Executor {
         let mut peak_step = WorkspaceRequirement::NONE;
         let mut pending = Vec::new();
         let mut retirement = WorkspaceRetirementPlan::default();
+        let validity = WorkspaceCollectionValidity::default();
 
         for pi in 0..self.plan.len() {
             if self.plan[pi].workspace_planning == onnx_runtime_ep_api::WorkspacePlanning::None {
                 continue;
             }
             let node_id = self.plan[pi].node_id;
-            match self.collect_workspace_site(pi, symbols, external, workspace_context)? {
+            match self.collect_workspace_site(
+                pi,
+                symbols,
+                external,
+                workspace_context,
+                &validity,
+            )? {
                 WorkspaceSitePreparation::Ready {
                     requirement,
                     exact_shape,
@@ -823,6 +825,7 @@ impl Executor {
             .collect::<Vec<_>>();
         let mut collected = CollectedWorkspaceRequirements {
             symbols: HashMap::new(),
+            validity,
             persistent: peak_persistent,
             step: peak_step,
             pending,
@@ -845,6 +848,7 @@ impl Executor {
         symbols: &impl WorkspaceSymbolBindings,
         external: &ExternalBindings,
         workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
+        validity: &WorkspaceCollectionValidity,
     ) -> Result<WorkspaceSitePreparation> {
         let node_id = self.plan[pi].node_id;
         let node = self.graph.node(node_id);
@@ -966,7 +970,7 @@ impl Executor {
             )
             .expect("workspace kernel resolved immediately before lookup");
         let compiled = kernel;
-        let kernel = compiled.kernel.as_ref();
+        let kernel = compiled.kernel();
         let metadata = input_shapes
             .iter()
             .zip(&self.plan[pi].input_dtypes)
@@ -978,21 +982,26 @@ impl Executor {
         } else {
             workspace_output_metadata(&self.graph, node, symbols, Some(external))
         };
-        let requirement =
-            match compiled.workspace_preparation(workspace_context, &metadata, &output_metadata)? {
-                onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement) => requirement,
-                onnx_runtime_ep_api::WorkspacePreparation::Deferred => {
-                    pending.push(PendingWorkspaceSite::node(
-                        &[],
-                        node.id,
-                        format!(
-                            "('{}::{}') requires live tensor bindings or runtime values",
-                            node.domain, node.op_type
-                        ),
-                    ));
-                    return Ok(WorkspaceSitePreparation::Deferred(pending));
-                }
-            };
+        let preparation = compiled.workspace_preparation_for_collection(
+            workspace_context,
+            &metadata,
+            &output_metadata,
+            validity,
+        )?;
+        let requirement = match preparation {
+            onnx_runtime_ep_api::WorkspacePreparation::Ready(requirement) => requirement,
+            onnx_runtime_ep_api::WorkspacePreparation::Deferred => {
+                pending.push(PendingWorkspaceSite::node(
+                    &[],
+                    node.id,
+                    format!(
+                        "('{}::{}') requires live tensor bindings or runtime values",
+                        node.domain, node.op_type
+                    ),
+                ));
+                return Ok(WorkspaceSitePreparation::Deferred(pending));
+            }
+        };
         Ok(WorkspaceSitePreparation::Ready {
             requirement,
             exact_shape: !bounded_shape,

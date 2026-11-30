@@ -640,11 +640,10 @@ impl Executor {
         let weights = &self.weights;
         let workspace_owners = self.workspaces.active_mut();
         let mut ctx = KernelDispatchContext {
-            retirement_floor: self
+            retirement_scope: self
                 .workspace_collection_memo
                 .as_ref()
-                .filter(|_| self.workspace_collection_valid_for_run)
-                .map(|memo| &memo.collected.retirement),
+                .filter(|_| self.workspace_collection_valid_for_run),
             executor: self.instance_id,
             ep: &ep,
             graph: &self.graph,
@@ -752,7 +751,7 @@ impl Executor {
                 )
                 .expect("kernel binding resolved immediately before lookup")
         };
-        let kernel = compiled.kernel.as_ref();
+        let kernel = compiled.kernel();
         // Preflight cannot compile a node whose inputs become concrete only
         // during runtime shape resolution. If lookup above created that
         // specialization, the cache publication chokepoint invalidated the
@@ -1792,7 +1791,7 @@ fn materialize_strided_inputs(
 /// order without ever borrowing `self` whole (which would collide with the
 /// resolved kernel's borrow of `self.cache`). No field is cloned.
 struct KernelDispatchContext<'a> {
-    retirement_floor: Option<&'a WorkspaceRetirementPlan>,
+    retirement_scope: Option<&'a WorkspaceCollectionMemo>,
     executor: ExecutorInstanceId,
     ep: &'a Arc<dyn ExecutionProvider>,
     graph: &'a Graph,
@@ -2016,7 +2015,7 @@ impl KernelDispatchContext<'_> {
         node: &Node,
         workspace_planning: onnx_runtime_ep_api::WorkspacePlanning,
     ) -> Result<onnx_runtime_ep_api::ResolvedWorkspace<'k>> {
-        let kernel = compiled.kernel.as_ref();
+        let kernel = compiled.kernel();
         let (output_metadata, output_views) = outputs;
         let metadata: SmallVec<[TensorMetadata<'_>; 16]> = views
             .iter()
@@ -2072,7 +2071,10 @@ impl KernelDispatchContext<'_> {
         };
         let floor = match preparation {
             onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(minimum) => self
-                .retirement_floor
+                .retirement_scope
+                .and_then(|memo| {
+                    memo.current_retirement(self.ep.workspace_preparation_context().read())
+                })
                 .map(|plan| plan.floor_for_root(node.id, minimum.requirement().lifetime))
                 .unwrap_or(onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved),
             _ => onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
@@ -2253,7 +2255,7 @@ impl KernelDispatchContext<'_> {
         views: &[TensorView],
         outs: &mut [TensorMut],
     ) -> Result<()> {
-        let kernel = compiled.kernel.as_ref();
+        let kernel = compiled.kernel();
         let output_metadata: SmallVec<[OutputMetadata<'_>; 8]> =
             outs.iter().map(OutputMetadata::from_view).collect();
         let kernel_inputs = has_lazy_inputs.then(|| {

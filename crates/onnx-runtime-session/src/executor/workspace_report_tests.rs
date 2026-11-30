@@ -815,3 +815,250 @@ fn temporary_nested_kernel_estimate_does_not_certify_retirement_for_the_root() {
     pool.trim_idle(u64::MAX).unwrap();
     assert_eq!(manager.process_used(Tier::Host), 0);
 }
+
+#[test]
+fn unrelated_dynamic_kernel_eviction_preserves_the_workspace_collection_memo() {
+    let (base, ep, books, pool, manager) = mixed_report_fixture();
+    drop(base);
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 17);
+    let rows = graph.create_symbol(None);
+    let input = graph.create_named_value("kv", DataType::Float32, vec![Dim::Symbolic(rows)]);
+    let output =
+        graph.create_named_value("kv_output", DataType::Float32, vec![Dim::Symbolic(rows)]);
+    let scratch_output =
+        graph.create_named_value("scratch_output", DataType::Float32, static_shape([3]));
+    graph.add_input(input);
+    graph.add_output(output);
+    graph.add_output(scratch_output);
+    let mut probe = Node::new(
+        NodeId(0),
+        "OutputWorkspaceProbe",
+        vec![],
+        vec![scratch_output],
+    );
+    probe
+        .attributes
+        .insert("workspace_known".into(), Attribute::Int(1));
+    graph.insert_node(probe);
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Identity",
+        vec![Some(input)],
+        vec![output],
+    ));
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+    assert_eq!(
+        executor
+            .plan
+            .iter()
+            .filter(
+                |node| node.workspace_planning == onnx_runtime_ep_api::WorkspacePlanning::Metadata
+            )
+            .count(),
+        1
+    );
+    let initial = completed_workspace_input(1);
+    executor
+        .prepare_with_device_bindings(&[("kv", &initial)], &mut [])
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    let context = executor.ep.workspace_preparation_context().read();
+    let plans = ep.plans.lock().unwrap().len();
+    for count in 1..=10 {
+        let input = completed_workspace_input(count);
+        let outputs = executor.run(&[("kv", &input)]).unwrap();
+        assert_eq!(outputs[0].as_bytes(), input.as_bytes());
+        drop(outputs);
+        let symbols = executor
+            .bind_symbols(&[("kv", &input)], &ExternalBindings::default())
+            .unwrap();
+        assert!(executor.workspace_collection_matches(
+            &symbols,
+            &ExternalBindings::default(),
+            context
+        ));
+        let before = books.callbacks();
+        executor
+            .prepare_with_device_bindings(&[("kv", &input)], &mut [])
+            .unwrap()
+            .require_complete()
+            .unwrap();
+        assert_eq!(
+            books.callbacks(),
+            before,
+            "memo validation and fitting reservation do not negotiate quota"
+        );
+        assert_eq!(
+            ep.plans.lock().unwrap().len(),
+            plans,
+            "unrelated changing shapes must not query workspace metadata again"
+        );
+    }
+    assert!(
+        executor.cache.stats().evictions > 0,
+        "the fixture must exercise real variant eviction"
+    );
+    let key = executor
+        .kernel_bindings
+        .iter()
+        .flatten()
+        .find(|key| key.node == 0)
+        .unwrap()
+        .clone();
+    drop(executor.cache.entries.remove(&key).unwrap());
+    assert!(
+        executor.workspace_collection_valid_for_run,
+        "the last Run validated the original memo"
+    );
+    assert!(
+        executor
+            .workspace_collection_memo
+            .as_ref()
+            .unwrap()
+            .collected
+            .current_retirement()
+            .is_none(),
+        "a within-Run invalidation must also revoke retirement at its use site"
+    );
+    assert!(matches!(
+        executor
+            .workspace_floors_for_children()
+            .unwrap()
+            .for_lifetime(WorkspaceLifetime::StepScoped),
+        onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved
+    ));
+    let symbols = executor
+        .bind_symbols(&[("kv", &initial)], &ExternalBindings::default())
+        .unwrap();
+    assert!(!executor.workspace_collection_matches(
+        &symbols,
+        &ExternalBindings::default(),
+        context
+    ));
+    executor
+        .prepare_with_device_bindings(&[("kv", &initial)], &mut [])
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    assert_eq!(
+        ep.plans.lock().unwrap().len(),
+        plans + 1,
+        "the relevant same-key recompile must be queried anew"
+    );
+    assert_eq!(executor.pin_fixed_capacity_kv_capture_symbols(), 0);
+    assert!(
+        executor.workspace_collection_memo.is_some(),
+        "a no-op pin request does not invalidate unchanged facts"
+    );
+    drop(executor);
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+}
+
+#[test]
+fn actual_capacity_pinning_revokes_the_previous_workspace_collection() {
+    let (base, ep, _books, pool, manager) = mixed_report_fixture();
+    drop(base);
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    let seq = graph.create_symbol(None);
+    let q = graph.create_named_value("q", DataType::Float32, static_shape([1]));
+    let mask = graph.create_named_value("mask", DataType::Float32, static_shape([1]));
+    let past = graph.create_named_value(
+        "past",
+        DataType::Float32,
+        vec![
+            Dim::Static(1),
+            Dim::Static(1),
+            Dim::Symbolic(seq),
+            Dim::Static(8),
+        ],
+    );
+    let out = graph.create_named_value("out", DataType::Float32, static_shape([1]));
+    for input in [q, mask, past] {
+        graph.add_input(input);
+    }
+    graph.add_output(out);
+    let mut node = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![
+            Some(q),
+            Some(q),
+            Some(q),
+            Some(mask),
+            Some(past),
+            Some(past),
+        ],
+        vec![out],
+    );
+    node.attributes
+        .insert("workspace_known".into(), Attribute::Int(1));
+    graph.insert_node(node);
+    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let external = ExternalBindings::default();
+    let context = executor.ep.workspace_preparation_context().read();
+    let symbols = HashMap::from([(seq, 16)]);
+    let collected = executor
+        .collect_workspace_requirements(&symbols, &external, context)
+        .unwrap();
+    assert!(collected.pending.is_empty());
+    executor.publish_workspace_collection(&external, context, collected);
+    assert!(executor.workspace_collection_matches(&symbols, &external, context));
+    let facts = executor.kernel_shape_facts.clone();
+    assert!(executor.pin_fixed_capacity_kv_capture_symbols() > 0);
+    assert_ne!(executor.kernel_shape_facts, facts);
+    assert!(executor.workspace_collection_memo.is_none());
+    assert!(!executor.workspace_collection_matches(&symbols, &external, context));
+    drop(executor);
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
+}
+
+#[test]
+fn retirement_and_child_inheritance_recheck_the_provider_context_at_use() {
+    let (mut executor, _ep, books, pool, manager) = mixed_report_fixture();
+    assert!(matches!(
+        executor.prepare_with_device_bindings(&[], &mut []).unwrap(),
+        WorkspacePreparationReport::Deferred { .. }
+    ));
+    let context = executor.ep.workspace_preparation_context().read();
+    let changed = if context == onnx_runtime_ep_api::WorkspaceContextKey::new(1) {
+        onnx_runtime_ep_api::WorkspaceContextKey::new(2)
+    } else {
+        onnx_runtime_ep_api::WorkspaceContextKey::new(1)
+    };
+    let callbacks = books.callbacks();
+    let memo = executor.workspace_collection_memo.as_mut().unwrap();
+    assert!(memo.collected.validity.is_current());
+    assert!(memo.current_retirement(context).is_some());
+    assert!(
+        memo.current_retirement(changed).is_none(),
+        "a live instance does not certify another ambient context"
+    );
+    memo.context = changed;
+    executor.workspace_collection_valid_for_run = true;
+    assert!(matches!(
+        executor
+            .workspace_floors_for_children()
+            .unwrap()
+            .for_lifetime(WorkspaceLifetime::StepScoped),
+        onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved
+    ));
+    executor.workspace_collection_memo.as_mut().unwrap().context = context;
+    assert!(
+        matches!(executor.workspace_floors_for_children().unwrap().for_lifetime(WorkspaceLifetime::StepScoped), onnx_runtime_ep_api::WorkspaceTightFloor::Retained(bound) if bound.capacity.minimum() == 24)
+    );
+    assert_eq!(
+        books.callbacks(),
+        callbacks,
+        "proof validation never negotiates quota"
+    );
+    drop(executor);
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
+}

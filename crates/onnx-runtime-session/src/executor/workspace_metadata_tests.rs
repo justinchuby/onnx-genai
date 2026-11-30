@@ -320,3 +320,141 @@ fn metadata_hit_never_reuses_a_consumed_live_plan_or_storage_origin() {
     assert_eq!(observed.queries.load(Ordering::Relaxed), 1);
     assert_eq!(observed.live_calls.load(Ordering::Relaxed), 5);
 }
+
+fn collection_evidence(cached: &CachedKernel) -> WorkspaceCollectionValidity {
+    let validity = WorkspaceCollectionValidity::default();
+    cached
+        .workspace_preparation_for_collection(
+            WorkspaceContextKey::STABLE,
+            &inputs(),
+            &outputs(),
+            &validity,
+        )
+        .unwrap();
+    validity
+}
+
+#[test]
+fn scope_evidence_is_lazy_and_survives_metadata_keys_without_retaining_kernels() {
+    let observed = Arc::new(Observations::default());
+    let cached = entry(WorkspacePreparation::Ready(requirement(64)), &observed);
+    cached
+        .workspace_preparation(WorkspaceContextKey::STABLE, &inputs(), &outputs())
+        .unwrap();
+    assert!(
+        cached
+            .workspace
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .subscribers
+            .0
+            .is_empty()
+    );
+    let witness = collection_evidence(&cached);
+    assert!(witness.is_current());
+    let new_inputs = [TensorMetadata::new(DataType::Float32, &[7], true)];
+    cached
+        .workspace_preparation(WorkspaceContextKey::STABLE, &new_inputs, &outputs())
+        .unwrap();
+    assert!(
+        witness.is_current(),
+        "different metadata on the same fixed instance does not retire its witness"
+    );
+    let second = collection_evidence(&cached);
+    assert!(second.is_current());
+    drop(cached);
+    assert_eq!(
+        observed.drops.load(Ordering::Relaxed),
+        1,
+        "a witness must not retain the kernel or its resources"
+    );
+    assert!(!witness.is_current());
+}
+
+#[test]
+fn scope_evidence_expires_on_same_key_rebuild_and_mutable_reconfiguration() {
+    let observed = Arc::new(Observations::default());
+    let mut cache = KernelCache::default();
+    let key = KernelKey {
+        node: 7,
+        shapes: vec![vec![2]],
+        shape_facts: KernelShapeFacts::default(),
+    };
+    cache.entries.insert(
+        key.clone(),
+        entry(WorkspacePreparation::Ready(requirement(64)), &observed),
+    );
+    let old = collection_evidence(&cache.entries[&key]);
+    drop(cache.entries.remove(&key).unwrap());
+    cache.entries.insert(
+        key.clone(),
+        entry(WorkspacePreparation::Ready(requirement(128)), &observed),
+    );
+    let new = collection_evidence(&cache.entries[&key]);
+    assert!(
+        !old.is_current(),
+        "same-key ABA cannot revive instance evidence"
+    );
+    assert!(new.is_current());
+    cache
+        .entries
+        .get_mut(&key)
+        .unwrap()
+        .kernel_mut()
+        .set_constant_inputs(&[true]);
+    assert!(!new.is_current());
+    let configured = collection_evidence(&cache.entries[&key]);
+    assert!(configured.is_current());
+    assert!(!old.is_current());
+    assert!(!new.is_current());
+}
+
+#[test]
+fn scope_subscriptions_prune_abandoned_candidates_and_deduplicate_registration() {
+    let observed = Arc::new(Observations::default());
+    let cached = entry(WorkspacePreparation::Ready(requirement(64)), &observed);
+    let current = collection_evidence(&cached);
+    for _ in 0..32 {
+        let abandoned = collection_evidence(&cached);
+        assert!(current.is_current());
+        assert!(abandoned.is_current());
+        assert_eq!(
+            cached
+                .workspace
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .subscribers
+                .0
+                .len(),
+            2
+        );
+    }
+    drop(current);
+    let current = collection_evidence(&cached);
+    for _ in 0..32 {
+        cached
+            .workspace_preparation_for_collection(
+                WorkspaceContextKey::STABLE,
+                &inputs(),
+                &outputs(),
+                &current,
+            )
+            .unwrap();
+        assert_eq!(
+            cached
+                .workspace
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .subscribers
+                .0
+                .len(),
+            1
+        );
+    }
+    drop(cached);
+    assert!(!current.is_current());
+    assert_eq!(observed.drops.load(Ordering::Relaxed), 1);
+}
