@@ -223,6 +223,16 @@ Output staging, input widening, BNNS internals and production MLAS Conv storage
 remain independent; this does not establish zero total allocations or latency
 improvement. Warm reuse adds no issuer request or return per batch or group.
 
+CPU DeformConv declares one operation lane containing typed output staging,
+sampled panels, tile results, neighbor metadata, bilinear stencils and optional
+native f32 NN packing. The required regions coexist; sequential groups, batches
+and spatial tiles reuse the complete loan. Full and tail matrix plans retain
+actual-N strides and share peak phase capacity. Native x86 packing explicitly
+uses serial scheduling, preserving caller-tiled execution. Incomplete optional
+packing offers select Generic GEMM, while f64 and single-row f32 keep direct-dot
+arithmetic. Input widening/copies remain independent. The contract removes
+per-tile workspace admission; it is not a latency or RSS measurement.
+
 CPU routed-MoE derives an optional tile preference from actual row layout, capped
 at 256 KiB above its original minimum. Cold native admission can now fund a tile;
 minimum-only budgets remain valid and warm minimum-fit lanes never grow just to

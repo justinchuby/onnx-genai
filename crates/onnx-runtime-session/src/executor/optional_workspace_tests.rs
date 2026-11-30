@@ -512,3 +512,112 @@ fn native_conv_session_funds_one_matrix_lane_and_reuses_it_without_warm_issuer_c
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
 }
+
+/// Real DeformConv registry admission covers staging, sampling and matrix scratch.
+#[test]
+fn deform_conv_session_reuses_one_whole_operation_without_warm_issuer_calls() {
+    use onnx_runtime_ir::Attribute;
+    let make_node = |a, b, offsets, y| {
+        let mut node = Node::new(
+            NodeId(0),
+            "DeformConv",
+            vec![Some(a), Some(b), Some(offsets)],
+            vec![y],
+        );
+        node.attributes.insert("group".into(), Attribute::Int(2));
+        node.attributes
+            .insert("offset_group".into(), Attribute::Int(3));
+        node
+    };
+    let make_graph = || {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 22);
+        let a = graph.create_named_value("a", DataType::Float32, static_shape([2, 6, 1, 131]));
+        let b = graph.create_named_value("b", DataType::Float32, static_shape([4, 3, 1, 1]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 4, 1, 131]));
+        let offsets =
+            graph.create_named_value("offsets", DataType::Float32, static_shape([2, 6, 1, 131]));
+        graph.add_input(offsets);
+        graph.add_input(a);
+        graph.add_input(b);
+        graph.add_output(y);
+        graph.insert_node(make_node(a, b, offsets, y));
+        graph
+    };
+    let graph = make_graph();
+    let node = graph.nodes.values().next().unwrap();
+    let probe = CpuExecutionProvider::new()
+        .get_kernel(
+            node,
+            &[vec![2, 6, 1, 131], vec![4, 3, 1, 1], vec![2, 6, 1, 131]],
+            22,
+        )
+        .unwrap();
+    let req = probe
+        .workspace_requirement(
+            &[
+                TensorMetadata::new(DataType::Float32, &[2, 6, 1, 131], true),
+                TensorMetadata::new(DataType::Float32, &[4, 3, 1, 1], true),
+                TensorMetadata::new(DataType::Float32, &[2, 6, 1, 131], true),
+            ],
+            &[],
+        )
+        .unwrap()
+        .require_ready()
+        .unwrap();
+    let minimum = req.capacity.minimum();
+    assert!(minimum > 2 * 4 * 131 * 4);
+    let mut budgets = vec![minimum - 1, minimum, req.capacity.preferred()];
+    budgets.sort_unstable();
+    budgets.dedup();
+    let expected = vec![3.; 2 * 4 * 131];
+    for budget in budgets {
+        let (resources, books, manager, pool) = resources(budget);
+        let ep = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
+        let mut executor =
+            Executor::build(make_graph(), Arc::new(WeightStore::new()), ep, None).unwrap();
+        let a = Tensor::from_f32(&[2, 6, 1, 131], &[1.; 2 * 6 * 131]).unwrap();
+        let b = Tensor::from_f32(&[4, 3, 1, 1], &[1.; 12]).unwrap();
+        let offsets = Tensor::from_f32(&[2, 6, 1, 131], &[0.; 2 * 6 * 131]).unwrap();
+        let result = executor
+            .prepare_with_device_bindings(&[("a", &a), ("b", &b), ("offsets", &offsets)], &mut []);
+        if budget < minimum {
+            assert!(
+                result.is_err(),
+                "real authority refusal must reject the required sampling/staging lane"
+            );
+            assert!(manager.snapshot().unwrap().allocations.is_empty());
+            assert_eq!(books.used(Tier::Host), 0);
+        } else {
+            let report = result.unwrap().require_complete().unwrap();
+            assert_eq!(report.step().capacity, req.capacity);
+            let snapshot = manager.snapshot().unwrap();
+            assert_eq!(snapshot.allocations.len(), 1);
+            let identity = snapshot.allocations[0].identity;
+            let warm = books.callbacks();
+            for _ in 0..32 {
+                assert_eq!(
+                    executor
+                        .run(&[("a", &a), ("b", &b), ("offsets", &offsets)])
+                        .unwrap()[0]
+                        .to_vec_f32(),
+                    expected
+                );
+                assert_eq!(
+                    books.callbacks(),
+                    warm,
+                    "all serial DeformConv groups, batches and tiles share the admitted lane"
+                );
+                assert_eq!(
+                    manager.snapshot().unwrap().allocations[0].identity,
+                    identity
+                );
+            }
+        }
+        drop(executor);
+        pool.trim_idle(u64::MAX).unwrap();
+        assert!(manager.snapshot().unwrap().allocations.is_empty());
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+}

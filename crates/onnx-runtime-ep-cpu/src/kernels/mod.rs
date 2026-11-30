@@ -1053,7 +1053,7 @@ register_operator_group!(register_cnn_ops, "ops-cnn", |registry| {
     for version in [19, 22] {
         registry.register(
             OpKey::new("DeformConv", "", version),
-            onnx_runtime_ep_api::WorkspacePlanning::None,
+            onnx_runtime_ep_api::WorkspacePlanning::Metadata,
             Box::new(deform_conv::Factory(version)),
         );
     }

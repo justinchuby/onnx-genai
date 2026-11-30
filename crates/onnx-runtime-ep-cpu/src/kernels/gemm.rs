@@ -291,6 +291,7 @@ impl GemmKernel {
                 geometry.rows,
                 geometry.k,
                 geometry.n,
+                matmul::dense_workspace::Scheduling::Parallel,
             )?
         } else {
             None

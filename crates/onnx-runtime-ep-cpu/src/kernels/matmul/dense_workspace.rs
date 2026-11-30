@@ -6,6 +6,11 @@ use crate::kernels::decoded_projection::ProjectionScratch;
 use onnx_runtime_ep_api::WorkspaceView;
 use std::alloc::Layout;
 
+pub(in crate::kernels) enum Scheduling {
+    Parallel,
+    Serial,
+}
+
 pub(in crate::kernels) struct Plan {
     backend: CpuBackend,
     m: usize,
@@ -20,6 +25,7 @@ impl Plan {
         m: usize,
         k: usize,
         n: usize,
+        scheduling: Scheduling,
     ) -> Result<Option<Self>> {
         for (name, count) in [
             ("A", m.checked_mul(k)),
@@ -46,7 +52,13 @@ impl Plan {
             }
             // M1's original GEMV does not pack either operand.
             if m > 1 {
-                let Some(plan) = x86_sgemm::DensePlan::optional(m, k, n, true)? else {
+                let Some(plan) = x86_sgemm::DensePlan::optional(
+                    m,
+                    k,
+                    n,
+                    matches!(scheduling, Scheduling::Parallel),
+                )?
+                else {
                     return Ok(None);
                 };
                 Some(plan)
@@ -56,6 +68,7 @@ impl Plan {
         } else {
             None
         };
+        let _ = scheduling;
         Ok(Some(Self {
             backend,
             m,
@@ -72,10 +85,11 @@ impl Plan {
         m: usize,
         k: usize,
         n: usize,
+        scheduling: Scheduling,
     ) -> Result<Self> {
-        match Self::optional(backend, m, k, n)? {
+        match Self::optional(backend, m, k, n, scheduling)? {
             Some(plan) => Ok(plan),
-            None => Self::optional(CpuBackend::Generic, m, k, n)?.ok_or_else(||
+            None => Self::optional(CpuBackend::Generic, m, k, n, Scheduling::Serial)?.ok_or_else(||
                 EpError::KernelFailed("portable dense GEMM unexpectedly requires packing; fix the zero-panel capability before executing".into())),
         }
     }
