@@ -62,6 +62,14 @@ pub enum WorkspacePoolError {
     },
 }
 
+// Ordinary execution retains its peak. Tight replacement is an explicit cold
+// admission operation, never a different interpretation of CapacityRange::exact.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReuseCapacity {
+    AtLeastMinimum,
+    ExactMinimum,
+}
+
 #[derive(Debug)]
 struct IdleSlot {
     owner: Box<ManagedAllocation>,
@@ -288,9 +296,38 @@ impl HostWorkspacePool {
     /// admitted warm checkout needs neither wrapper allocation nor authority callback.
     pub fn checkout(
         &self,
+        capacity: CapacityRange,
+        alignment: usize,
+        role: MemoryRole,
+    ) -> Result<Box<ManagedAllocation>, WorkspacePoolError> {
+        self.checkout_with_reuse(capacity, alignment, role, ReuseCapacity::AtLeastMinimum)
+    }
+
+    /// Obtain exactly the physical minimum for an explicit cold admission retry.
+    /// Unlike ordinary checkout, an oversized idle backing cannot be reused or
+    /// retained as the replacement peak. Only idle owners may be retired; an
+    /// active owner must be separately released by its exclusive caller first.
+    /// Replacement can fail after retiring idle backing; no old owner is promised.
+    pub fn checkout_tight(
+        &self,
+        minimum: u64,
+        alignment: usize,
+        role: MemoryRole,
+    ) -> Result<Box<ManagedAllocation>, WorkspacePoolError> {
+        self.checkout_with_reuse(
+            CapacityRange::exact(minimum),
+            alignment,
+            role,
+            ReuseCapacity::ExactMinimum,
+        )
+    }
+
+    fn checkout_with_reuse(
+        &self,
         mut capacity: CapacityRange,
         mut alignment: usize,
         role: MemoryRole,
+        reuse: ReuseCapacity,
     ) -> Result<Box<ManagedAllocation>, WorkspacePoolError> {
         let valid_layout = |capacity: CapacityRange, alignment| {
             usize::try_from(capacity.preferred())
@@ -322,7 +359,10 @@ impl HostWorkspacePool {
                 .enumerate()
                 .filter(|(_, slot)| {
                     slot.role == role
-                        && slot.owner.len() >= minimum
+                        && match reuse {
+                            ReuseCapacity::AtLeastMinimum => slot.owner.len() >= minimum,
+                            ReuseCapacity::ExactMinimum => slot.owner.len() == minimum,
+                        }
                         && slot.owner.alignment() >= alignment
                 })
                 .min_by_key(|(_, slot)| {
@@ -353,8 +393,10 @@ impl HostWorkspacePool {
                 })
         };
         if let Some(old) = replacement {
-            capacity = capacity.retaining_peak(old.owner.len() as u64);
-            alignment = alignment.max(old.owner.alignment());
+            if reuse == ReuseCapacity::AtLeastMinimum {
+                capacity = capacity.retaining_peak(old.owner.len() as u64);
+                alignment = alignment.max(old.owner.alignment());
+            }
             if !valid_layout(capacity, alignment) {
                 self.0
                     .idle
@@ -605,6 +647,74 @@ mod tests {
             );
         }
         assert_eq!(books.callbacks(), before);
+    }
+
+    #[test]
+    fn explicit_tight_retry_releases_peak_for_weights_and_keeps_warm_reuse() {
+        let (books, manager, _, pool) = fixture(64);
+        let peak = pool.checkout(CapacityRange::exact(48), 64, ROLE).unwrap();
+        let peak_id = peak.identity();
+        pool.recycle_completed(peak).unwrap();
+        let normal = pool.checkout(CapacityRange::exact(8), 16, ROLE).unwrap();
+        assert_eq!(normal.identity(), peak_id);
+        assert_eq!(normal.len(), 48);
+        assert!(
+            books
+                .reserve(Tier::Host, 40, MemoryRole::Weights, HolderId::new(99))
+                .is_err()
+        );
+        pool.recycle_completed(normal).unwrap();
+        let before = books.callbacks();
+        let tight = pool.checkout_tight(8, 16, ROLE).unwrap();
+        assert_ne!(tight.identity(), peak_id);
+        assert_eq!(tight.len(), 8);
+        assert_eq!(tight.alignment(), 16);
+        assert_eq!(books.callbacks(), (before.0 + 1, before.1 + 1));
+        let weight = books
+            .reserve(Tier::Host, 40, MemoryRole::Weights, HolderId::new(99))
+            .unwrap();
+        assert_eq!(books.used(Tier::Host), 48);
+        assert_eq!(manager.process_used(Tier::Host), 8);
+        let tight_id = tight.identity();
+        pool.recycle_completed(tight).unwrap();
+        let warm = books.callbacks();
+        for _ in 0..4096 {
+            let owner = pool.checkout(CapacityRange::exact(8), 16, ROLE).unwrap();
+            assert_eq!(owner.identity(), tight_id);
+            pool.recycle_completed(owner).unwrap();
+        }
+        assert_eq!(books.callbacks(), warm);
+        drop(weight);
+        assert_eq!(pool.trim_idle(u64::MAX).unwrap(), 8);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert!(manager.snapshot().unwrap().allocations.is_empty());
+    }
+
+    #[test]
+    fn tight_checkout_never_retires_active_or_invalid_request_backing() {
+        let (books, manager, _, pool) = fixture(64);
+        let active = pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap();
+        let identity = active.identity();
+        assert!(pool.checkout_tight(8, 16, ROLE).is_err());
+        assert_eq!(active.identity(), identity);
+        assert_eq!(books.used(Tier::Host), 64);
+        pool.recycle_completed(active).unwrap();
+        let before = books.callbacks();
+        for (minimum, alignment, role) in [
+            (0, 16, ROLE),
+            (8, 3, ROLE),
+            (8, 16, MemoryRole::Weights),
+            (u64::MAX, 16, ROLE),
+        ] {
+            assert!(pool.checkout_tight(minimum, alignment, role).is_err());
+        }
+        assert_eq!(books.callbacks(), before);
+        let owner = pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap();
+        assert_eq!(owner.identity(), identity);
+        pool.recycle_completed(owner).unwrap();
+        assert_eq!(manager.snapshot().unwrap().allocations.len(), 1);
+        assert_eq!(pool.trim_idle(u64::MAX).unwrap(), 64);
+        assert_eq!(books.used(Tier::Host), 0);
     }
 
     #[test]

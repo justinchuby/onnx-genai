@@ -6,7 +6,7 @@
 use smallvec::{SmallVec, smallvec};
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use onnx_runtime_ep_api::{EpError, Result};
 use onnx_runtime_memory_api::MemoryError;
@@ -170,13 +170,72 @@ pub(super) enum WeightLoad<P = Vec<f32>> {
     Declined(MemoryError),
 }
 
+/// A cold fill may outlive the admission callback, but never borrows a cache
+/// mutex guard. Hits bypass this gate entirely.
+#[derive(Default)]
+struct FillGate {
+    held: Mutex<bool>,
+    available: Condvar,
+}
+impl FillGate {
+    fn acquire(self: &Arc<Self>) -> FillPermit {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *held {
+            held = self
+                .available
+                .wait(held)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *held = true;
+        FillPermit(self.clone())
+    }
+}
+struct FillPermit(Arc<FillGate>);
+impl Drop for FillPermit {
+    fn drop(&mut self) {
+        *self
+            .0
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        self.0.available.notify_one();
+    }
+}
+
+struct OwnedWeightSpec<K> {
+    key: Option<K>,
+    bytes: usize,
+}
+
+/// Cold admission owns the grant and fill authority. Dropping an unused ticket
+/// returns its credit and wakes another fill; it never publishes partial data.
+pub(super) struct WeightBuildTicket<K, P> {
+    values: SmallVec<[Option<Arc<GrantedWeight<P>>>; 3]>,
+    specs: SmallVec<[OwnedWeightSpec<K>; 3]>,
+    inner: Arc<Mutex<CacheState<K, P>>>,
+    retain_new: bool,
+    keyed: bool,
+    grant: DerivedWeightGrant,
+    _fill: Option<FillPermit>,
+    _memory: DerivedWeightMemory,
+}
+
+pub(super) enum WeightPreparation<K, P> {
+    Ready(LoadedWeights<P>),
+    Build(WeightBuildTicket<K, P>),
+    Declined(MemoryError),
+}
+
 pub(super) struct WeightCache<K, P = Vec<f32>> {
     max_bytes: usize,
     memory: DerivedWeightMemory,
     inner: Arc<Mutex<CacheState<K, P>>>,
     // Cold fills serialize separately: accountant callbacks and decoding never
     // run under the payload lock. Warm hits do not acquire this gate.
-    fill: Mutex<()>,
+    fill: Arc<FillGate>,
 }
 
 struct CacheState<K, P> {
@@ -228,7 +287,7 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightCache<K, P> {
             max_bytes,
             memory,
             inner,
-            fill: Mutex::new(()),
+            fill: Arc::new(FillGate::default()),
         }
     }
 
@@ -320,22 +379,20 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightCache<K, P> {
         }
     }
 
-    fn ready_hits(values: SmallVec<[Option<Arc<GrantedWeight<P>>>; 3]>) -> WeightLoad<P> {
+    fn ready_hits(values: SmallVec<[Option<Arc<GrantedWeight<P>>>; 3]>) -> LoadedWeights<P> {
         let statuses = smallvec![WeightCacheStatus::Hit; values.len()];
-        WeightLoad::Ready(LoadedWeights {
+        LoadedWeights {
             weights: Self::complete_weights(values),
             statuses,
-        })
+        }
     }
 
-    /// Preflight construction peaks before any builder runs. Builders return
-    /// exactly sized final payloads; unused scratch allowance returns at the
-    /// end of this operation while each live payload keeps only its own grant.
-    pub(super) fn load_group_owned(
+    /// Admit the complete missing group before decoding any weight payload.
+    /// A hit is ownership-only and performs no issuer or fill-gate operation.
+    pub(super) fn prepare_group(
         &self,
         specs: &[WeightSpec<'_, K>],
-        mut build: impl FnMut(usize) -> Result<P>,
-    ) -> Result<WeightLoad<P>> {
+    ) -> Result<WeightPreparation<K, P>> {
         for (index, spec) in specs.iter().enumerate() {
             if spec.build_peak_bytes < spec.bytes {
                 return Err(EpError::KernelFailed(format!(
@@ -366,18 +423,14 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightCache<K, P> {
             smallvec![None; specs.len()]
         };
         if values.iter().all(Option::is_some) {
-            return Ok(Self::ready_hits(values));
+            return Ok(WeightPreparation::Ready(Self::ready_hits(values)));
         }
-        let _fill = keyed.then(|| {
-            self.fill
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-        });
+        let fill = keyed.then(|| self.fill.acquire());
         if keyed {
             values = self.lookup(specs);
         }
         if values.iter().all(Option::is_some) {
-            return Ok(Self::ready_hits(values));
+            return Ok(WeightPreparation::Ready(Self::ready_hits(values)));
         }
         let required = specs.iter().zip(&values).try_fold(0usize, |total, (spec, value)| {
             if value.is_some() { Ok(total) } else {
@@ -419,89 +472,41 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightCache<K, P> {
             Vec::new()
         };
         drop(evicted);
-        let mut grant = match self.memory.try_grant(required)? {
+        let grant = match self.memory.try_grant(required)? {
             WeightAdmission::Granted(grant) => grant,
-            WeightAdmission::Declined(reason) => return Ok(WeightLoad::Declined(reason)),
+            WeightAdmission::Declined(reason) => return Ok(WeightPreparation::Declined(reason)),
         };
-        let mut statuses = smallvec![WeightCacheStatus::Hit; specs.len()];
-        for (index, spec) in specs.iter().enumerate() {
-            if values[index].is_some() {
-                continue;
-            }
-            let child = grant.split_off(spec.bytes)?;
-            let payload = build(index)?;
-            if payload.payload_bytes() != Some(spec.bytes)
-                || payload.allocation_bytes() != Some(spec.bytes)
-            {
-                return Err(EpError::KernelFailed(format!(
-                    "dense projection {index} builder returned logical bytes {:?} and allocation bytes {:?} for {} admitted bytes; return an exactly sized typed payload",
-                    payload.payload_bytes(),
-                    payload.allocation_bytes(),
-                    spec.bytes
-                )));
-            }
-            values[index] = Some(Arc::new(GrantedWeight {
-                values: payload,
-                _grant: child,
-            }));
-            statuses[index] = if spec.key.is_some() && retain_new {
-                WeightCacheStatus::MissStored
-            } else {
-                WeightCacheStatus::MissNotStored
-            };
-            #[cfg(test)]
-            {
-                let mut inner = self
-                    .inner
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                inner.builds = inner.builds.saturating_add(1);
-            }
+        Ok(WeightPreparation::Build(WeightBuildTicket {
+            values,
+            specs: specs
+                .iter()
+                .map(|spec| OwnedWeightSpec {
+                    key: spec.key.cloned(),
+                    bytes: spec.bytes,
+                })
+                .collect(),
+            inner: self.inner.clone(),
+            retain_new,
+            keyed,
+            grant,
+            _fill: fill,
+            _memory: self.memory.clone(),
+        }))
+    }
+
+    /// Immediate callers use the same admission ticket as staged preparation.
+    /// Builders return exactly sized final payloads; scratch credit returns
+    /// after construction while each live payload keeps its own grant.
+    pub(super) fn load_group_owned(
+        &self,
+        specs: &[WeightSpec<'_, K>],
+        build: impl FnMut(usize) -> Result<P>,
+    ) -> Result<WeightLoad<P>> {
+        match self.prepare_group(specs)? {
+            WeightPreparation::Ready(loaded) => Ok(WeightLoad::Ready(loaded)),
+            WeightPreparation::Build(ticket) => ticket.build(build).map(WeightLoad::Ready),
+            WeightPreparation::Declined(reason) => Ok(WeightLoad::Declined(reason)),
         }
-        let weights = Self::complete_weights(values);
-        if keyed {
-            let mut inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for ((spec, value), status) in specs.iter().zip(&weights).zip(&statuses) {
-                inner.tick = inner.tick.wrapping_add(1);
-                let tick = inner.tick;
-                match status {
-                    WeightCacheStatus::Hit => {
-                        if let Some(entry) = spec.key.and_then(|key| inner.entries.get_mut(key)) {
-                            entry.last_used = tick;
-                        }
-                        #[cfg(test)]
-                        {
-                            inner.hits = inner.hits.saturating_add(1);
-                        }
-                    }
-                    WeightCacheStatus::MissStored => {
-                        let key = spec
-                            .key
-                            .expect("only keyed projections can be retained")
-                            .clone();
-                        inner.used_bytes =
-                            inner.used_bytes.checked_add(spec.bytes).ok_or_else(|| {
-                                EpError::KernelFailed(
-                                    "dense cache resident byte count overflow".into(),
-                                )
-                            })?;
-                        inner.entries.insert(
-                            key,
-                            CacheEntry {
-                                value: Arc::clone(value),
-                                bytes: spec.bytes,
-                                last_used: tick,
-                            },
-                        );
-                    }
-                    WeightCacheStatus::MissNotStored => {}
-                }
-            }
-        }
-        Ok(WeightLoad::Ready(LoadedWeights { weights, statuses }))
     }
 
     #[cfg(test)]
@@ -558,6 +563,96 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightCache<K, P> {
             }
             WeightLoad::Declined(reason) => Err(EpError::Memory(reason)),
         }
+    }
+}
+
+impl<K: WeightCacheKey, P: WeightPayload> WeightBuildTicket<K, P> {
+    pub(super) fn build(
+        mut self,
+        mut build: impl FnMut(usize) -> Result<P>,
+    ) -> Result<LoadedWeights<P>> {
+        let mut statuses = smallvec![WeightCacheStatus::Hit; self.specs.len()];
+        for (index, spec) in self.specs.iter().enumerate() {
+            if self.values[index].is_some() {
+                continue;
+            }
+            let child = self.grant.split_off(spec.bytes)?;
+            let payload = build(index)?;
+            if payload.payload_bytes() != Some(spec.bytes)
+                || payload.allocation_bytes() != Some(spec.bytes)
+            {
+                return Err(EpError::KernelFailed(format!(
+                    "dense projection {index} builder returned logical bytes {:?} and allocation bytes {:?} for {} admitted bytes; return an exactly sized typed payload",
+                    payload.payload_bytes(),
+                    payload.allocation_bytes(),
+                    spec.bytes
+                )));
+            }
+            self.values[index] = Some(Arc::new(GrantedWeight {
+                values: payload,
+                _grant: child,
+            }));
+            statuses[index] = if spec.key.is_some() && self.retain_new {
+                WeightCacheStatus::MissStored
+            } else {
+                WeightCacheStatus::MissNotStored
+            };
+            #[cfg(test)]
+            {
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                inner.builds = inner.builds.saturating_add(1);
+            }
+        }
+        let weights = WeightCache::<K, P>::complete_weights(self.values);
+        if self.keyed {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for ((spec, value), status) in self.specs.iter().zip(&weights).zip(&statuses) {
+                inner.tick = inner.tick.wrapping_add(1);
+                let tick = inner.tick;
+                match status {
+                    WeightCacheStatus::Hit => {
+                        if let Some(entry) =
+                            spec.key.as_ref().and_then(|key| inner.entries.get_mut(key))
+                        {
+                            entry.last_used = tick;
+                        }
+                        #[cfg(test)]
+                        {
+                            inner.hits = inner.hits.saturating_add(1);
+                        }
+                    }
+                    WeightCacheStatus::MissStored => {
+                        let key = spec
+                            .key
+                            .as_ref()
+                            .expect("only keyed projections can be retained")
+                            .clone();
+                        inner.used_bytes =
+                            inner.used_bytes.checked_add(spec.bytes).ok_or_else(|| {
+                                EpError::KernelFailed(
+                                    "dense cache resident byte count overflow".into(),
+                                )
+                            })?;
+                        inner.entries.insert(
+                            key,
+                            CacheEntry {
+                                value: Arc::clone(value),
+                                bytes: spec.bytes,
+                                last_used: tick,
+                            },
+                        );
+                    }
+                    WeightCacheStatus::MissNotStored => {}
+                }
+            }
+        }
+        Ok(LoadedWeights { weights, statuses })
     }
 }
 
@@ -674,6 +769,72 @@ mod tests {
             WeightLoad::Ready(ready) => ready,
             WeightLoad::Declined(reason) => panic!("expected grant: {reason}"),
         }
+    }
+
+    #[test]
+    fn staged_ticket_owns_credit_and_abandonment_reopens_cold_fill() {
+        let (governor, source) = memory(16);
+        let cache = WeightCache::<DenseWeightCacheKey>::new(source, 16);
+        let packed = Owned::u8(&[4], &[1; 4]);
+        let key = key(&packed);
+        let ticket = match cache.prepare_group(&[cached(&key)]).unwrap() {
+            WeightPreparation::Build(ticket) => ticket,
+            _ => panic!("cold miss must return an admitted build ticket"),
+        };
+        assert_eq!(governor.used(Tier::Host), 16);
+        assert_eq!(cache.stats(), (0, 0));
+        drop(ticket);
+        assert_eq!(governor.used(Tier::Host), 0);
+        let ticket = match cache.prepare_group(&[cached(&key)]).unwrap() {
+            WeightPreparation::Build(ticket) => ticket,
+            _ => panic!("abandonment must not publish or negatively cache the miss"),
+        };
+        let loaded = ticket.build(|_| Ok(vec![3.0; 4])).unwrap();
+        assert_eq!(loaded.weights[0].as_slice(), &[3.0; 4]);
+        assert_eq!(cache.stats(), (1, 16));
+        // Hold the cold gate deliberately: a real hit must bypass it, rather
+        // than merely pass because no competing cold preparation exists.
+        let _fill = cache.fill.acquire();
+        for _ in 0..32 {
+            let WeightPreparation::Ready(hit) = cache.prepare_group(&[cached(&key)]).unwrap()
+            else {
+                panic!("warm preparation must remain an ownership-only hit")
+            };
+            assert!(Arc::ptr_eq(&hit.weights[0], &loaded.weights[0]));
+        }
+        drop(_fill);
+        drop(loaded);
+        drop(cache);
+        assert_eq!(governor.used(Tier::Host), 0);
+    }
+
+    #[test]
+    fn staged_ticket_builder_unwind_refunds_credit_and_unblocks_future_admission() {
+        let (governor, source) = memory(16);
+        let cache = WeightCache::<DenseWeightCacheKey>::new(source, 16);
+        let packed = Owned::u8(&[4], &[1; 4]);
+        let key = key(&packed);
+        let WeightPreparation::Build(ticket) = cache.prepare_group(&[cached(&key)]).unwrap() else {
+            panic!("cold miss must be admitted")
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ticket.build(|_| -> Result<Vec<f32>> { panic!("test builder unwind") });
+        }));
+        assert!(result.is_err());
+        assert_eq!(governor.used(Tier::Host), 0);
+        assert_eq!(cache.stats(), (0, 0));
+        let loaded = ready(
+            cache
+                .load_group(&[cached(&key)], |_, row| {
+                    row.fill(7.);
+                    Ok(())
+                })
+                .unwrap(),
+        );
+        assert_eq!(loaded.weights[0].as_slice(), &[7.; 4]);
+        drop(loaded);
+        drop(cache);
+        assert_eq!(governor.used(Tier::Host), 0);
     }
 
     #[test]
