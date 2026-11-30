@@ -492,6 +492,12 @@ metadata only during collection; validation compares the stored reads without
 creating a new dependency map. Provider context, external bindings, configuration
 and kernel-cache invalidation still apply. Per-site dirty refresh and narrowing
 kernel-instance invalidation remain unfinished.
+Nested collection currently queries temporary compiled kernels. Their estimates
+remain available for reservation and Fit, but their destruction withholds shared
+lane retirement permission even when their metadata query returned Ready. A
+future certificate must be tied to the actual child execution cache instance;
+matching a shape/key across recompilation is insufficient under the fixed-kernel
+workspace contract.
 
 The Block execution plan owns the reader/ticket/refusal. Execution consumes it
 instead of admitting weights again, and builds payloads only after complete

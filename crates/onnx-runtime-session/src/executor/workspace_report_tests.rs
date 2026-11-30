@@ -765,3 +765,53 @@ fn collection_memo_invalidates_when_a_missing_root_or_nested_binding_appears() {
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
 }
+
+#[test]
+fn temporary_nested_kernel_estimate_does_not_certify_retirement_for_the_root() {
+    let (base, ep, books, pool, manager) = mixed_report_fixture();
+    drop(base);
+    let graph = |known: bool| {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 17);
+        let output = graph.create_named_value("output", DataType::Float32, static_shape([8]));
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), "OutputWorkspaceProbe", vec![], vec![output]);
+        if known {
+            node.attributes
+                .insert("workspace_known".into(), Attribute::Int(1));
+        }
+        graph.insert_node(node);
+        graph
+    };
+    let mut root = graph(false);
+    root.subgraphs
+        .insert((NodeId(0), "nested".into()), graph(true));
+    let mut executor = Executor::build(root, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let context = executor.ep.workspace_preparation_context().read();
+    let collected = executor
+        .collect_workspace_requirements(&HashMap::new(), &ExternalBindings::default(), context)
+        .unwrap();
+    assert_eq!(collected.step.capacity.minimum(), 64);
+    assert_eq!(
+        collected.pending.len(),
+        1,
+        "the root remains deferred; the nested estimate is usable for reservation"
+    );
+    for current in [None, Some(NodeId(0))] {
+        let onnx_runtime_ep_api::WorkspaceTightFloor::Retained(bound) = collected
+            .retirement
+            .floor(current, WorkspaceLifetime::StepScoped)
+        else {
+            panic!("a temporary nested kernel must not authorize retiring the shared owner")
+        };
+        assert_eq!(
+            bound.capacity.minimum(),
+            64,
+            "withholding retirement must retain the nested Fit estimate"
+        );
+    }
+    assert_eq!(books.used(Tier::Host), 0);
+    drop(executor);
+    pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
+}

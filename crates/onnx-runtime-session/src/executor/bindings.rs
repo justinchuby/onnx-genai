@@ -1218,6 +1218,11 @@ impl Executor {
                     continue;
                 }
             };
+            // This query used a temporary compiled instance, not the child's
+            // execution cache. Preserve its estimate without granting retirement
+            // across an unproven recompile; the child's live hook still admits
+            // the actual workspace before execution.
+            collected.retirement.record(scope, node_id, None);
             collected
                 .retirement
                 .record(scope, node_id, Some(requirement));
