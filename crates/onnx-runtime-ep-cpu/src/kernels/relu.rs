@@ -170,14 +170,9 @@ fn relu_contiguous_f32_mlas(input: &TensorView, output: &mut TensorMut) -> Resul
     {
         return Ok(false);
     }
-    if !super::dense_elementwise::dense_storage::<f32>(input, output)? {
-        return Ok(false);
-    }
-    let input_start = input.data_ptr::<u8>() as usize;
-    let input_end = input_start.saturating_add(input.byte_size());
-    let output_start = output.data_ptr_mut::<u8>() as usize;
-    let output_end = output_start.saturating_add(output.byte_size());
-    if output_start < input_end && input_start < output_end {
+    if super::dense_elementwise::dense_storage::<f32>(input, output)?
+        != Some(super::dense_elementwise::DenseAliasing::Disjoint)
+    {
         return Ok(false);
     }
     let input = to_dense_f32_widen("Relu", input)?;

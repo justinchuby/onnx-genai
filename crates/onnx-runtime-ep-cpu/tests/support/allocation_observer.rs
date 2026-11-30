@@ -2,8 +2,13 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+#[derive(Clone, Copy)]
+enum Filter {
+    Exact([usize; 2]),
+    AtLeast(usize),
+}
 thread_local! {
-    static SIZES: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
+    static FILTER: Cell<Filter> = const { Cell::new(Filter::Exact([0; 2])) };
     static WATCH: Cell<bool> = const { Cell::new(false) };
     static COUNTS: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
 }
@@ -13,9 +18,13 @@ fn observe(bytes: usize) {
         if watch.get() {
             let _ = COUNTS.try_with(|counts| {
                 let mut value = counts.get();
-                let sizes = SIZES.with(Cell::get);
-                value[0] += usize::from(bytes == sizes[0]);
-                value[1] += usize::from(bytes == sizes[1]);
+                match FILTER.with(Cell::get) {
+                    Filter::Exact(sizes) => {
+                        value[0] += usize::from(bytes == sizes[0]);
+                        value[1] += usize::from(bytes == sizes[1]);
+                    }
+                    Filter::AtLeast(minimum) => value[0] += usize::from(bytes >= minimum),
+                }
                 counts.set(value);
             });
         }
@@ -43,13 +52,22 @@ unsafe impl GlobalAlloc for Observer {
 #[global_allocator]
 static ALLOCATOR: Observer = Observer;
 pub fn watched<T>(sizes: [usize; 2], run: impl FnOnce() -> T) -> (T, [usize; 2]) {
+    measured(Filter::Exact(sizes), run)
+}
+// Other integration binaries intentionally use only the exact-size policy.
+#[allow(dead_code)]
+pub fn at_least<T>(minimum: usize, run: impl FnOnce() -> T) -> (T, usize) {
+    let (result, counts) = measured(Filter::AtLeast(minimum), run);
+    (result, counts[0])
+}
+fn measured<T>(filter: Filter, run: impl FnOnce() -> T) -> (T, [usize; 2]) {
     struct Stop;
     impl Drop for Stop {
         fn drop(&mut self) {
             WATCH.with(|watch| watch.set(false));
         }
     }
-    SIZES.with(|value| value.set(sizes));
+    FILTER.with(|value| value.set(filter));
     COUNTS.with(|counts| counts.set([0; 2]));
     WATCH.with(|watch| watch.set(true));
     let stop = Stop;
