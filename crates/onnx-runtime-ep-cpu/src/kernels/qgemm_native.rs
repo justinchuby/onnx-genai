@@ -75,18 +75,133 @@ impl Operand<'_> {
     }
 }
 
-/// Columns per register tile: two `__m256i` accumulators per row.
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+mod avx2_plan;
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
+use avx2_plan::NC;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-const NR: usize = 16;
-/// Rows per register tile. Four rows share every packed `B` load.
+use avx2_plan::{KC, MR, NR, SlotIndexing};
+use onnx_runtime_ep_api::{EpError, Result, WorkspaceView};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-const MR: usize = 4;
-/// Columns per packed panel.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-const NC: usize = 256;
-/// `k` rows per packed panel. Even, so `k` pairs never straddle two panels.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-const KC: usize = 512;
+use std::mem::MaybeUninit;
+use std::{alloc::Layout, marker::PhantomData};
+
+/// Resolved native backend and scratch facts for one matrix geometry.
+/// NEON and portable execution have no packing workspace.
+pub(crate) struct Plan {
+    m: usize,
+    k: usize,
+    n: usize,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    avx2: Option<avx2_plan::Plan>,
+}
+
+impl Plan {
+    pub(crate) fn new(m: usize, k: usize, n: usize) -> Result<Self> {
+        for (name, elements) in [
+            ("A", m.checked_mul(k)),
+            ("B", k.checked_mul(n)),
+            ("products", m.checked_mul(n)),
+        ] {
+            if elements.is_none_or(|elements| elements > isize::MAX as usize) {
+                return Err(EpError::KernelFailed(format!(
+                    "native QGEMM [{m}, {k}] x [{k}, {n}]: {name} element count exceeds addressable storage; reduce matrix dimensions"
+                )));
+            }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let avx2 = if m != 0 && k != 0 && n != 0 && std::arch::is_x86_feature_detected!("avx2") {
+            Some(avx2_plan::Plan::new(
+                m,
+                k,
+                n,
+                rayon::current_num_threads(),
+                fused_max_rows,
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            m,
+            k,
+            n,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            avx2,
+        })
+    }
+
+    pub(crate) fn allocation_layout(&self) -> Layout {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if let Some(plan) = &self.avx2 {
+            return plan.layout.allocation_layout();
+        }
+        Layout::new::<()>()
+    }
+
+    /// # Safety
+    /// The complete operation loan is exclusively live through the returned
+    /// bound execution; its region cannot overlap any input, output or other region.
+    /// No payload is read and no workspace is written during binding.
+    pub(crate) unsafe fn bind<'p, 's>(
+        &'p self,
+        region: WorkspaceView,
+    ) -> Result<BoundPlan<'p, 's>> {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if let Some(plan) = &self.avx2 {
+            plan.validate_pool()?;
+            let [pairs, panels] = plan.layout.bind(Some(region))?;
+            // SAFETY: the checked nested layout proves both aligned, disjoint
+            // exact regions. Caller lends exclusive backing for the operation.
+            let pairs = unsafe {
+                std::slice::from_raw_parts_mut(
+                    pairs.ptr().0.cast::<MaybeUninit<i32>>(),
+                    pairs.bytes() / 4,
+                )
+            };
+            let panels = if panels.bytes() == 0 {
+                &mut [][..]
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts_mut(
+                        panels.ptr().0.cast::<MaybeUninit<i16>>(),
+                        panels.bytes() / 2,
+                    )
+                }
+            };
+            return Ok(BoundPlan {
+                plan: self,
+                pairs,
+                panels,
+                _borrow: PhantomData,
+            });
+        }
+        if region.bytes() != 0 {
+            return Err(EpError::KernelFailed(format!(
+                "native QGEMM borrowed backend received {} packing bytes; bind its zero-sized planned region",
+                region.bytes()
+            )));
+        }
+        Ok(BoundPlan {
+            plan: self,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            pairs: &mut [],
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            panels: &mut [],
+            _borrow: PhantomData,
+        })
+    }
+}
+
+/// A borrow of one operation's storage, reused serially across batches.
+/// Inputs and output products are borrowed only for each run, never retained.
+pub(crate) struct BoundPlan<'p, 's> {
+    plan: &'p Plan,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    pairs: &'s mut [MaybeUninit<i32>],
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    panels: &'s mut [MaybeUninit<i16>],
+    _borrow: PhantomData<&'s mut [u8]>,
+}
 
 /// Smallest `m * k * n` worth splitting across the pool.
 ///
@@ -171,46 +286,68 @@ const FUSED_MAX_ROWS: usize = 2 * MR;
 /// Deterministic at every thread count: tasks own disjoint column blocks, and
 /// within a block the accumulation order is fixed by the blocking constants,
 /// not by the pool.
-pub(crate) fn qgemm(
-    a: Operand<'_>,
-    b: Operand<'_>,
-    a_zero_points: &[i32],
-    b_zero_points: &[i32],
-    m: usize,
-    k: usize,
-    n: usize,
-    products: &mut [i32],
-) {
-    debug_assert_eq!(products.len(), m * n);
-    debug_assert_eq!(a_zero_points.len(), m);
-    debug_assert_eq!(b_zero_points.len(), n);
-    if m == 0 || n == 0 {
-        return;
-    }
-    if k == 0 {
-        return;
-    }
-
-    accumulate_products(a, b, a_zero_points, m, k, n, products);
-
-    // The entire column compensation is zero for symmetric weights. Otherwise
-    // consume each row's modular sum immediately instead of materializing an
-    // m-element buffer. The K order within both reductions stays fixed; their
-    // phase ordering is independent arithmetic.
-    if b_zero_points.iter().all(|&zero| zero == 0) {
-        return;
-    }
-    for (row, out) in products.chunks_mut(n).enumerate() {
-        let zero = a_zero_points[row];
-        let sum = (row * k..row * k + k).fold(0i32, |acc, index| {
-            acc.wrapping_add(a.at(index).wrapping_sub(zero))
-        });
-        if sum == 0 {
-            continue;
+impl BoundPlan<'_, '_> {
+    pub(crate) fn run(
+        &mut self,
+        a: Operand<'_>,
+        b: Operand<'_>,
+        a_zero_points: &[i32],
+        b_zero_points: &[i32],
+        products: &mut [i32],
+    ) -> Result<()> {
+        let (m, k, n) = (self.plan.m, self.plan.k, self.plan.n);
+        debug_assert_eq!(products.len(), m * n);
+        debug_assert_eq!(a_zero_points.len(), m);
+        debug_assert_eq!(b_zero_points.len(), n);
+        if m == 0 || n == 0 {
+            return Ok(());
         }
-        for (value, &zero) in out.iter_mut().zip(b_zero_points) {
-            *value = value.wrapping_sub(sum.wrapping_mul(zero));
+        if k == 0 {
+            return Ok(());
         }
+
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if let Some(plan) = &self.plan.avx2 {
+            // SAFETY: Plan captured the runtime AVX2 capability; bind checked the
+            // pool and complete storage. Each batch exclusively borrows its lanes.
+            plan.validate_pool()?;
+            unsafe {
+                accumulate_products_avx2(
+                    a,
+                    b,
+                    a_zero_points,
+                    products,
+                    plan,
+                    self.pairs,
+                    self.panels,
+                )
+            }?;
+        } else {
+            accumulate_products(a, b, a_zero_points, m, k, n, products);
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        accumulate_products(a, b, a_zero_points, m, k, n, products);
+
+        // The entire column compensation is zero for symmetric weights. Otherwise
+        // consume each row's modular sum immediately instead of materializing an
+        // m-element buffer. The K order within both reductions stays fixed; their
+        // phase ordering is independent arithmetic.
+        if b_zero_points.iter().all(|&zero| zero == 0) {
+            return Ok(());
+        }
+        for (row, out) in products.chunks_mut(n).enumerate() {
+            let zero = a_zero_points[row];
+            let sum = (row * k..row * k + k).fold(0i32, |acc, index| {
+                acc.wrapping_add(a.at(index).wrapping_sub(zero))
+            });
+            if sum == 0 {
+                continue;
+            }
+            for (value, &zero) in out.iter_mut().zip(b_zero_points) {
+                *value = value.wrapping_sub(sum.wrapping_mul(zero));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -225,12 +362,6 @@ fn accumulate_products(
     n: usize,
     products: &mut [i32],
 ) {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: guarded by the runtime feature probe immediately above.
-        unsafe { accumulate_products_avx2(a, b, a_zero_points, m, k, n, products) };
-        return;
-    }
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("neon") {
         // SAFETY: the runtime probe establishes NEON availability.
@@ -450,24 +581,27 @@ unsafe impl Sync for ProductsPtr {}
 ///
 /// # Safety
 ///
-/// The host must support AVX2.
+/// The host must support AVX2. Operand/zero-point/product extents match the
+/// checked plan. Pair and panel storage are its complete, disjoint exclusive
+/// regions, and the prepared pool width is current. No callback may reenter
+/// scheduling while it holds a worker slot.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn accumulate_products_avx2(
     a: Operand<'_>,
     b: Operand<'_>,
     a_zero_points: &[i32],
-    m: usize,
-    k: usize,
-    n: usize,
     products: &mut [i32],
-) {
+    plan: &avx2_plan::Plan,
+    pair_storage: &mut [MaybeUninit<i32>],
+    panels: &mut [MaybeUninit<i16>],
+) -> Result<()> {
+    let (m, k, n) = (plan.m, plan.k, plan.n);
     // `A` centred and paired along `k`, once for the whole call: lane `p` of
     // row `i` holds `(a[i][2p] - za_i, a[i][2p+1] - za_i)` as two `i16` in one
     // `i32`, which is what `vpbroadcastd` + `vpmaddwd` consume. `2 * m * k`
     // bytes, against the `4 * k * n` this kernel stops materialising.
-    let pairs = k.div_ceil(2);
-    let mut a_pairs = vec![0i32; m * pairs];
+    let pairs = plan.pairs;
     for row in 0..m {
         let zero = a_zero_points[row];
         for pair in 0..pairs {
@@ -477,62 +611,28 @@ unsafe fn accumulate_products_avx2(
             } else {
                 0
             };
-            a_pairs[row * pairs + pair] = ((lo as u16 as u32) | ((hi as u16 as u32) << 16)) as i32;
+            pair_storage[row * pairs + pair]
+                .write(((lo as u16 as u32) | ((hi as u16 as u32) << 16)) as i32);
         }
     }
 
-    let parallel = rayon::current_num_threads() > 1 && m * n * k >= PARALLEL_MIN_WORK;
-    // Packing `B` pays for itself only by being re-read many times. Its traffic
-    // is `3 * k * n + ceil(m / MR) * 2 * k * n` -- it writes a widened panel and
-    // re-reads it per row block -- against the pack-free path's
-    // `ceil(m / MR) * k * n`. What it buys is density: a pre-widened,
-    // pre-interleaved panel costs `2 + 4 * R` uops per `R` rows of 32
-    // multiply-accumulates where the pack-free kernel costs `6 + 4 * R`, the
-    // difference being the load/widen/interleave the pack has already done.
-    // Density only repays the write once the panel is re-read enough times.
-    //
-    // How many times that is depends on whether the call is being split. Run
-    // serially, the pack is pure latency on the critical path and the pack-free
-    // kernel wins up to about ten rows. Split across the pool, every worker has
-    // its own compute but they all share one memory system, so the pack-free
-    // path's extra sweep of `B` per row block is what binds and the packed
-    // panel -- read from L2, written once -- wins from `MR + 1` upward. The
-    // same shape therefore wants opposite answers at one thread and at eight,
-    // which is why this reads `parallel` and not just `m`. See
-    // [`fused_max_rows`] for the measured crossover in both regimes.
-    let fused = m <= MR || (!parallel && m <= fused_max_rows());
-    // The packed path re-reads its panel per row block, so a panel that fits L2
-    // is what matters and `NC` is fixed. The fused path reads every byte of its
-    // block exactly once, so splitting the columns further only re-walks `B`:
-    // serially it takes the whole row at once, and in parallel it takes the
-    // widest block that still gives every worker something to do. Blocks stay a
-    // multiple of a cache line so no two workers share one.
-    let block_width = match (fused, parallel) {
-        (false, _) => NC,
-        (true, false) => n,
-        (true, true) => n
-            .div_ceil(rayon::current_num_threads())
-            .next_multiple_of(64)
-            .max(64),
+    // SAFETY: every exact pair was initialized above before shared consumers.
+    let a_pairs = unsafe {
+        std::slice::from_raw_parts(pair_storage.as_ptr().cast::<i32>(), pair_storage.len())
     };
-    let column_blocks = n.div_ceil(block_width);
-    // A column block owns a packed panel, so splitting the columns further to
-    // reach every worker would shrink the panel and re-walk `B`. Splitting the
-    // *rows* instead duplicates only the pack, which is around a percent of the
-    // GEMM it feeds -- so the row split is what grows to fill the pool, and it
-    // grows only as far as the pool needs. Left at one block, an `n` of 2048
-    // offers eight tasks and a sixteen-worker pool leaves half of itself idle
-    // and spinning, which measured *slower* than running the whole GEMM on one
-    // thread.
-    let row_blocks = if fused || !parallel {
-        1
-    } else {
-        rayon::current_num_threads()
-            .div_ceil(column_blocks)
-            .clamp(1, m.div_ceil(MR))
-    };
-    let block_height = m.div_ceil(row_blocks).next_multiple_of(MR);
-    let blocks = column_blocks * row_blocks;
+    let (fused, block_width, column_blocks, block_height, blocks) = (
+        plan.fused,
+        plan.block_width,
+        plan.column_blocks,
+        plan.block_height,
+        plan.blocks,
+    );
+    let slots = crate::scoped_scratch::ScratchSlots::new(
+        "native QGEMM AVX2 panels",
+        panels,
+        plan.panel_width,
+        plan.slots,
+    )?;
     let base = ProductsPtr(products.as_mut_ptr());
     let run_block = |block: usize| {
         let n0 = (block % column_blocks) * block_width;
@@ -588,66 +688,74 @@ unsafe fn accumulate_products_avx2(
             }
             return;
         }
-        // One panel per task, reused across every `k` block: `KC/2` pairs of
+        // One bounded slot per live callback, reused across every `k` block: `KC/2` pairs of
         // `NC` columns is 256 KiB, which stays in L2 while `A` sweeps it.
         let tiles = nc.div_ceil(NR);
-        let mut panel = vec![0i16; (KC / 2) * tiles * NR * 2];
-        let mut k0 = 0;
-        while k0 < k {
-            let kc = KC.min(k - k0);
-            let panel_pairs = kc.div_ceil(2);
-            // SAFETY: AVX2 is guaranteed by the caller. `panel` is sized for
-            // `KC/2 >= panel_pairs` pairs of `tiles * NR` columns, and the pack
-            // reads `b[(k0 + row) * n + n0 + column]` only for `row < kc` and
-            // `column < nc`, both in bounds.
-            unsafe {
-                if b.signed {
-                    pack_panel::<true>(b, &mut panel, n, n0, nc, k0, kc, tiles);
-                } else {
-                    pack_panel::<false>(b, &mut panel, n, n0, nc, k0, kc, tiles);
-                }
-            };
-            let mut r0 = m0;
-            while r0 < m0 + mc {
-                let rows = MR.min(m0 + mc - r0);
-                for tile in 0..tiles {
-                    let c0 = n0 + tile * NR;
-                    // From `nc`, as in `pack_panel`, so a `block_width` that is
-                    // not a multiple of `NR` cannot make the two disagree.
-                    let width = NR.min(nc - tile * NR);
-                    // SAFETY: AVX2 as above. The tile reads `panel_pairs`
-                    // pairs from tile `tile`, which `pack_panel` just wrote,
-                    // and `a_pairs[(r0 + r) * pairs + p]` for `r < rows <= MR`
-                    // and `p < panel_pairs`, in bounds because `k0 / 2 +
-                    // panel_pairs <= pairs`. It writes `products[(r0 + r) * n +
-                    // c0 .. + width]`, which lies inside this task's column
-                    // block and inside `products`.
-                    unsafe {
-                        accumulate_tile(
-                            panel.as_ptr().add(tile * (KC / 2) * NR * 2),
-                            a_pairs.as_ptr().add(r0 * pairs + k0 / 2),
-                            pairs,
-                            panel_pairs,
-                            rows,
-                            width,
-                            base.at(r0 * n + c0),
-                            n,
-                        );
+        let index = plan.slot_index(block);
+        // SAFETY: Serial callbacks are sequential; Task uses unique block IDs;
+        // Worker uses the actual worker ID. No pack/compute callback can yield
+        // to nested Rayon or user work while holding this slot. The blocking
+        // iterator joins every callback before these borrowed panels retire.
+        let compute = |panel: &mut [MaybeUninit<i16>]| {
+            let mut k0 = 0;
+            while k0 < k {
+                let kc = KC.min(k - k0);
+                let panel_pairs = kc.div_ceil(2);
+                // SAFETY: AVX2 is guaranteed by the caller. `panel` is sized for
+                // `KC/2 >= panel_pairs` pairs of `tiles * NR` columns, and the pack
+                // reads `b[(k0 + row) * n + n0 + column]` only for `row < kc` and
+                // `column < nc`, both in bounds.
+                unsafe {
+                    if b.signed {
+                        pack_panel::<true>(b, panel, n, n0, nc, k0, kc, tiles);
+                    } else {
+                        pack_panel::<false>(b, panel, n, n0, nc, k0, kc, tiles);
                     }
+                };
+                let mut r0 = m0;
+                while r0 < m0 + mc {
+                    let rows = MR.min(m0 + mc - r0);
+                    for tile in 0..tiles {
+                        let c0 = n0 + tile * NR;
+                        // From `nc`, as in `pack_panel`, so a `block_width` that is
+                        // not a multiple of `NR` cannot make the two disagree.
+                        let width = NR.min(nc - tile * NR);
+                        // SAFETY: AVX2 as above. The tile reads `panel_pairs`
+                        // pairs from tile `tile`, which `pack_panel` just wrote,
+                        // and `a_pairs[(r0 + r) * pairs + p]` for `r < rows <= MR`
+                        // and `p < panel_pairs`, in bounds because `k0 / 2 +
+                        // panel_pairs <= pairs`. It writes `products[(r0 + r) * n +
+                        // c0 .. + width]`, which lies inside this task's column
+                        // block and inside `products`.
+                        unsafe {
+                            accumulate_tile(
+                                panel.as_ptr().add(tile * (KC / 2) * NR * 2).cast::<i16>(),
+                                a_pairs.as_ptr().add(r0 * pairs + k0 / 2),
+                                pairs,
+                                panel_pairs,
+                                rows,
+                                width,
+                                base.at(r0 * n + c0),
+                                n,
+                            );
+                        }
+                    }
+                    r0 += MR;
                 }
-                r0 += MR;
+                k0 += KC;
             }
-            k0 += KC;
-        }
+        };
+        unsafe { slots.with_slot(index, compute) };
     };
 
-    if blocks <= 1 || !parallel {
+    if matches!(plan.indexing, SlotIndexing::Serial) {
         for block in 0..blocks {
             run_block(block);
         }
     } else {
         (0..blocks).into_par_iter().for_each(run_block);
     }
+    Ok(())
 }
 
 /// Packs `B[k0..k0+kc][n0..n0+nc]` into `k`-pair-interleaved 16-column tiles.
@@ -659,14 +767,17 @@ unsafe fn accumulate_products_avx2(
 ///
 /// # Safety
 ///
-/// AVX2 required. `panel` must hold `tiles * (KC/2) * NR * 2` `i16`, and
-/// `b` must address `(k0 + kc) * n` elements.
+/// AVX2 required. `panel` must hold `tiles * (KC/2) * NR * 2` slots, and
+/// `b` must address `(k0 + kc) * n` elements. No initialized i16 is assumed:
+/// every consumed pair of 32 elements is written, including odd-K and column
+/// padding, before its raw pointer is given to the microkernel. KC padding
+/// outside those pairs is not initialized and must never be read.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn pack_panel<const SIGNED: bool>(
     b: Operand<'_>,
-    panel: &mut [i16],
+    panel: &mut [MaybeUninit<i16>],
     n: usize,
     n0: usize,
     nc: usize,
@@ -719,8 +830,8 @@ unsafe fn pack_panel<const SIGNED: bool>(
                         } else {
                             (0, 0)
                         };
-                        *dst.add(column * 2) = lo;
-                        *dst.add(column * 2 + 1) = hi;
+                        dst.add(column * 2).write(MaybeUninit::new(lo));
+                        dst.add(column * 2 + 1).write(MaybeUninit::new(hi));
                     }
                 }
                 pair += 1;
@@ -1051,6 +1162,53 @@ unsafe fn tile<const R: usize>(
 }
 
 #[cfg(test)]
+fn qgemm_prepared(
+    a: Operand<'_>,
+    b: Operand<'_>,
+    az: &[i32],
+    bz: &[i32],
+    m: usize,
+    k: usize,
+    n: usize,
+    products: &mut [i32],
+) {
+    let plan = Plan::new(m, k, n).unwrap();
+    let mut backing = vec![0u128; plan.allocation_layout().size().div_ceil(16)];
+    let view = WorkspaceView::new(
+        onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+        plan.allocation_layout().size(),
+    );
+    // SAFETY: this test owns the aligned backing until the blocking call returns.
+    let mut bound = unsafe { plan.bind(view) }.unwrap();
+    bound.run(a, b, az, bz, products).unwrap();
+}
+
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
+fn avx2_accumulate_prepared(
+    a: Operand<'_>,
+    b: Operand<'_>,
+    az: &[i32],
+    m: usize,
+    k: usize,
+    n: usize,
+    products: &mut [i32],
+) {
+    let plan = Plan::new(m, k, n).unwrap();
+    assert!(
+        plan.avx2.is_some(),
+        "this oracle must execute the AVX2 backend"
+    );
+    let mut backing = vec![0u128; plan.allocation_layout().size().div_ceil(16)];
+    let view = WorkspaceView::new(
+        onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+        plan.allocation_layout().size(),
+    );
+    // SAFETY: this fixture exclusively owns the aligned admitted backing.
+    let mut bound = unsafe { plan.bind(view) }.unwrap();
+    bound.run(a, b, az, &vec![0; n], products).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1102,6 +1260,148 @@ mod tests {
             .collect()
     }
 
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_pack_writes_every_loaded_pair_and_preserves_unused_padding() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            eprintln!("SKIPPED: actual AVX2 pack execution requires AVX2");
+            return;
+        }
+        for k in [1usize, 511, 512, 513] {
+            for n in [1usize, 15, 16, 17, 255, 256, 257] {
+                for signed in [false, true] {
+                    let source = bytes(k * n, 0xb7c3_129d);
+                    let b = Operand {
+                        bytes: &source,
+                        signed,
+                    };
+                    let capacity = (KC / 2) * n.min(NC).div_ceil(NR) * NR * 2;
+                    let mut storage = vec![MaybeUninit::<i16>::uninit(); capacity + 16];
+                    storage[capacity..].fill(MaybeUninit::new(0x6d6d));
+                    for dirty in [false, true] {
+                        if dirty {
+                            storage[..capacity].fill(MaybeUninit::new(0x2b2b));
+                        }
+                        for k0 in (0..k).step_by(KC) {
+                            let kc = KC.min(k - k0);
+                            for n0 in (0..n).step_by(NC) {
+                                let nc = NC.min(n - n0);
+                                let tiles = nc.div_ceil(NR);
+                                // SAFETY: host AVX2 probe and complete planned panel capacity.
+                                unsafe {
+                                    if signed {
+                                        pack_panel::<true>(
+                                            b,
+                                            &mut storage[..capacity],
+                                            n,
+                                            n0,
+                                            nc,
+                                            k0,
+                                            kc,
+                                            tiles,
+                                        )
+                                    } else {
+                                        pack_panel::<false>(
+                                            b,
+                                            &mut storage[..capacity],
+                                            n,
+                                            n0,
+                                            nc,
+                                            k0,
+                                            kc,
+                                            tiles,
+                                        )
+                                    }
+                                };
+                                for tile in 0..tiles {
+                                    for pair in 0..kc.div_ceil(2) {
+                                        for col in 0..NR {
+                                            for partner in 0..2 {
+                                                let row = 2 * pair + partner;
+                                                let column = tile * NR + col;
+                                                let expected = if row < kc && column < nc {
+                                                    b.at((k0 + row) * n + n0 + column) as i16
+                                                } else {
+                                                    0
+                                                };
+                                                let index = tile * (KC / 2) * NR * 2
+                                                    + pair * NR * 2
+                                                    + col * 2
+                                                    + partner;
+                                                // SAFETY: precisely the 32-element pair that pack
+                                                // just wrote and the microkernel subsequently loads.
+                                                assert_eq!(
+                                                    unsafe { storage[index].assume_init() },
+                                                    expected,
+                                                    "K={k} N={n} tile={tile} pair={pair} dirty={dirty}"
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                assert!(
+                                    storage[capacity..]
+                                        .iter()
+                                        .all(|v| unsafe { v.assume_init() } == 0x6d6d)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_bound_loan_reuses_uninitialized_and_dirty_panels_across_batches() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            eprintln!("SKIPPED: actual bound AVX2 execution requires AVX2");
+            return;
+        }
+        for (workers, k, n, mode) in [
+            (1, 1, 17, SlotIndexing::Serial),
+            (1, 513, 17, SlotIndexing::Serial),
+            (8, 513, 17, SlotIndexing::Task),
+            (4, 513, 257, SlotIndexing::Worker),
+        ] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let m=12;
+                let plan=Plan::new(m,k,n).unwrap();
+                let avx2=plan.avx2.as_ref().expect("must execute AVX2");
+                assert!(!avx2.fused,"this packed-panel test requires the default fused-row threshold; unset ONNX_GENAI_CPU_QGEMM_FUSED_ROWS");
+                assert_eq!(avx2.indexing,mode);
+                let len=plan.allocation_layout().size();let words=len.div_ceil(16);
+                let mut backing=vec![MaybeUninit::<u128>::uninit();words+2];
+                backing[words..].fill(MaybeUninit::new(u128::MAX));
+                let view=WorkspaceView::new(onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),len);
+                // SAFETY: this fixture exclusively owns aligned storage through all batches.
+                {
+                let mut bound=unsafe{plan.bind(view)}.unwrap();
+                let mut a=bytes(m*k,0x1357_2468);let mut b=bytes(k*n,0xabcd_3421);
+                for batch in 0..4 {
+                    a.iter_mut().for_each(|v|*v=v.wrapping_add(17));
+                    b.iter_mut().for_each(|v|*v=v.wrapping_add(29));
+                    for (a_signed,b_signed) in [(false,false),(false,true),(true,false),(true,true)] {
+                        let a=Operand{bytes:&a,signed:a_signed};let b=Operand{bytes:&b,signed:b_signed};
+                        let az=zero_points(m,a_signed,0x5342_1fff);let bz=zero_points(n,b_signed,0x6677_1122);
+                        let expected=oracle(a,b,&az,&bz,m,k,n);
+                        let seed=i32::MAX.wrapping_sub(batch);
+                        let mut products=vec![seed;m*n];
+                        bound.run(a,b,&az,&bz,&mut products).unwrap();
+                        assert_eq!(products,expected.into_iter().map(|v|v.wrapping_add(seed)).collect::<Vec<_>>());
+                    }
+                }
+                }
+                assert!(backing[words..].iter().all(|v|unsafe{v.assume_init()}==u128::MAX));
+            });
+        }
+    }
+
     /// `qgemm` with SIMD dispatch forced off, so the portable path is covered
     /// even on a host with AVX2 or NEON.
     fn portable(
@@ -1142,7 +1442,7 @@ mod tests {
 
         let expect = oracle(a, b, &az, &bz, m, k, n);
         let mut got = vec![0i32; m * n];
-        qgemm(a, b, &az, &bz, m, k, n, &mut got);
+        qgemm_prepared(a, b, &az, &bz, m, k, n, &mut got);
         let label = format!("{m}x{k}x{n} a_signed={a_signed} b_signed={b_signed}");
         assert_eq!(got, expect, "{label}: qgemm disagrees with the oracle");
         assert_eq!(
@@ -1297,8 +1597,8 @@ mod tests {
             let az = zero_points(m, a_signed, 0x2222_3333);
 
             let mut simd = vec![0i32; m * n];
-            // SAFETY: guarded by the feature probe above.
-            unsafe { accumulate_products_avx2(a, b, &az, m, k, n, &mut simd) };
+            // The helper asserts AVX2 was selected by the production plan.
+            avx2_accumulate_prepared(a, b, &az, m, k, n, &mut simd);
             let mut portable = vec![0i32; m * n];
             accumulate_products_scalar(a, b, &az, m, k, n, &mut portable);
             assert_eq!(
@@ -1354,9 +1654,8 @@ mod tests {
                 accumulate_products_scalar(a, b, &az, m, k, n, &mut portable);
                 for (workers, label) in [(1usize, "row-blocked"), (0, "ambient")] {
                     let mut simd = vec![0i32; m * n];
-                    // SAFETY: guarded by the feature probe above.
-                    let mut run =
-                        || unsafe { accumulate_products_avx2(a, b, &az, m, k, n, &mut simd) };
+                    // The helper asserts the production plan selects AVX2.
+                    let mut run = || avx2_accumulate_prepared(a, b, &az, m, k, n, &mut simd);
                     if workers == 1 {
                         serial.install(&mut run);
                     } else {
@@ -1393,7 +1692,7 @@ mod tests {
         let bz = vec![-128i32; n];
         let expect = oracle(a, b, &az, &bz, m, k, n);
         let mut got = vec![0i32; m * n];
-        qgemm(a, b, &az, &bz, m, k, n, &mut got);
+        qgemm_prepared(a, b, &az, &bz, m, k, n, &mut got);
         assert_eq!(got, expect, "wrapping accumulation must survive blocking");
         assert!(
             expect.iter().any(|&value| value < 0),
@@ -1440,7 +1739,7 @@ mod tests {
                                     .zip(&seed)
                                     .map(|(sum, &initial)| initial.wrapping_add(sum))
                                     .collect();
-                                qgemm(a, b, &az, &bz, m, k, n, &mut actual);
+                                qgemm_prepared(a, b, &az, &bz, m, k, n, &mut actual);
                                 assert_eq!(
                                     actual, expected,
                                     "{m}x{k}x{n}, signed={a_signed}/{b_signed}, offsets={offset_case}"
@@ -1471,9 +1770,9 @@ mod tests {
         let az = vec![3i32; m];
         let bz = vec![9i32; n];
         let mut fresh = vec![0i32; m * n];
-        qgemm(a, b, &az, &bz, m, k, n, &mut fresh);
+        qgemm_prepared(a, b, &az, &bz, m, k, n, &mut fresh);
         let mut seeded = vec![100i32; m * n];
-        qgemm(a, b, &az, &bz, m, k, n, &mut seeded);
+        qgemm_prepared(a, b, &az, &bz, m, k, n, &mut seeded);
         for (seeded, fresh) in seeded.iter().zip(&fresh) {
             assert_eq!(*seeded, fresh.wrapping_add(100));
         }
@@ -1502,14 +1801,14 @@ mod tests {
                 .num_threads(1)
                 .build()
                 .unwrap()
-                .install(|| qgemm(a, b, &az, &bz, m, k, n, &mut reference));
+                .install(|| qgemm_prepared(a, b, &az, &bz, m, k, n, &mut reference));
             for threads in [2usize, 3, 8] {
                 let mut got = vec![0i32; m * n];
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
                     .build()
                     .unwrap()
-                    .install(|| qgemm(a, b, &az, &bz, m, k, n, &mut got));
+                    .install(|| qgemm_prepared(a, b, &az, &bz, m, k, n, &mut got));
                 assert_eq!(got, reference, "{threads} threads changed the result");
             }
         }
@@ -1518,7 +1817,7 @@ mod tests {
     /// `k == 0` contributes nothing, and `m == 0` / `n == 0` must not index.
     ///
     /// The zero-point slices are sized to `m` and `n` even in the cases that
-    /// return immediately. [`qgemm`] documents them as one entry per row of `A`
+    /// return immediately. [`BoundPlan::run`] documents them as one entry per row of `A`
     /// and per column of `B`, and asserts exactly that on entry; a caller whose
     /// `m` is zero still has `n` columns and still knows their zero points.
     /// Passing `&[]` for a non-zero `n` here tested the early return against a
@@ -1533,10 +1832,10 @@ mod tests {
             signed: false,
         };
         let mut out: Vec<i32> = Vec::new();
-        qgemm(a, a, &[], &[0, 0, 0, 0], 0, 4, 4, &mut out);
-        qgemm(a, a, &[1, 2], &[], 2, 4, 0, &mut out);
+        qgemm_prepared(a, a, &[], &[0, 0, 0, 0], 0, 4, 4, &mut out);
+        qgemm_prepared(a, a, &[1, 2], &[], 2, 4, 0, &mut out);
         let mut kept = vec![7i32; 6];
-        qgemm(a, a, &[1, 2], &[1, 2, 3], 2, 0, 3, &mut kept);
+        qgemm_prepared(a, a, &[1, 2], &[1, 2, 3], 2, 0, 3, &mut kept);
         assert_eq!(kept, vec![7i32; 6], "k == 0 must leave the buffer alone");
     }
 
