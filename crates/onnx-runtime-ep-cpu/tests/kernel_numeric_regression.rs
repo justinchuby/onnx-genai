@@ -1,7 +1,8 @@
 #[path = "../benches/common/mod.rs"]
 mod common;
 
-use common::{FloatDType, Tensor, assert_close, make_kernel};
+use common::{FloatDType, PreparedKernel, Tensor, assert_close, make_kernel};
+use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::Attribute;
 
 fn add_golden(dtype: FloatDType, tolerance: f32) {
@@ -47,9 +48,15 @@ fn matmul_golden(dtype: FloatDType, tolerance: f32) {
     let a = Tensor::floats(dtype, &[2, 3], &[1.0, 2.0, 3.0, -1.0, 0.5, 2.0]);
     let b = Tensor::floats(dtype, &[3, 2], &[2.0, -1.0, 0.0, 3.0, 4.0, 0.5]);
     let mut output = Tensor::zeros(dtype, &[2, 2]);
-    make_kernel("MatMul", [], &[vec![2, 3], vec![3, 2]], 13)
-        .execute(&[a.view(), b.view()], &mut [output.view_mut()])
-        .unwrap();
+    let provider = CpuExecutionProvider::new();
+    let inputs = [a.view(), b.view()];
+    let mut prepared = PreparedKernel::new(
+        &provider,
+        make_kernel("MatMul", [], &[vec![2, 3], vec![3, 2]], 13),
+        &inputs,
+        &[output.view_mut()],
+    );
+    prepared.execute(&inputs, &mut [output.view_mut()]).unwrap();
     assert_close(&output.to_f32(), &[14.0, 6.5, 6.0, 3.5], tolerance);
 }
 

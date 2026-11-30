@@ -1,10 +1,11 @@
 //! Production-path A/B harness for the `M == 1` **decode** MatMul routes on
 //! contiguous `f16`/`bf16` weights.
 //!
-//! Drives the real CPU EP kernel through `ExecutionProvider::get_kernel` +
-//! `Kernel::execute`, so what is timed is the path production takes — the
-//! dispatch decision and the narrowing of the output included — rather than a
-//! kernel function called directly.
+//! Creates the real CPU EP kernel through `ExecutionProvider::get_kernel` and
+//! prepares benchmark-owned workspace outside timing. Timed calls go through
+//! `common::PreparedKernel` live refinement + `Kernel::execute_with_workspace`,
+//! including dispatch and output narrowing. This is a kernel adapter interval,
+//! not governed admission or a complete Session run.
 //!
 //! Three arms, all reachable from one build by environment alone:
 //!
@@ -45,11 +46,15 @@
 //! ```
 //! `PROBE_SHAPE=mlp|lm_head|square` picks one shape.
 
+// Fixed scratch preparation is outside each timer. Measured calls use
+// common::PreparedKernel: live refinement plus execute_with_workspace, with
+// benchmark-owned (not governed) storage. Earlier raw-execute timings omit that
+// adapter work and are not automatically comparable to this repaired harness.
 mod common;
 
 use std::time::Instant;
 
-use common::{FloatDType, Tensor};
+use common::{FloatDType, PreparedKernel, Tensor};
 use onnx_runtime_ep_api::{ExecutionProvider, Kernel};
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{Attribute, Node, NodeId};
@@ -76,9 +81,9 @@ fn digest(values: &[f32]) -> u64 {
     hash
 }
 
-fn build_kernel(m: usize, k: usize, n: usize) -> Box<dyn Kernel> {
+fn build_kernel(provider: &CpuExecutionProvider, m: usize, k: usize, n: usize) -> Box<dyn Kernel> {
     let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
-    let mut kernel = CpuExecutionProvider::new()
+    let mut kernel = provider
         .get_kernel(&node, &[vec![m, k], vec![k, n]], 1)
         .expect("CPU EP must register MatMul");
     kernel.set_constant_inputs(&[false, true]);
@@ -91,10 +96,15 @@ fn build_kernel(m: usize, k: usize, n: usize) -> Box<dyn Kernel> {
 /// The `[K, N]` arm above cannot reach the `[N, K]` GEMV at all, so without
 /// this the transposed route had no benchmark row. That is the coverage gap
 /// that let a `bf16` decode sit on the blocked GEMM unmeasured.
-fn build_gemm_transb(m: usize, k: usize, n: usize) -> Box<dyn Kernel> {
+fn build_gemm_transb(
+    provider: &CpuExecutionProvider,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Box<dyn Kernel> {
     let mut node = Node::new(NodeId(0), "Gemm", vec![], vec![]);
     node.attributes.insert("transB".into(), Attribute::Int(1));
-    let mut kernel = CpuExecutionProvider::new()
+    let mut kernel = provider
         .get_kernel(&node, &[vec![m, k], vec![n, k]], 1)
         .expect("CPU EP must register Gemm");
     kernel.set_constant_inputs(&[false, true]);
@@ -110,13 +120,18 @@ fn build_gemm_transb(m: usize, k: usize, n: usize) -> Box<dyn Kernel> {
 /// so a reader would reasonably conclude every decode GEMV was measured, while
 /// the operator carrying most of a model's projections was not exercised at
 /// all. A gate with no row below/at/above it is not a measured gate.
-fn build_fused_matmul_bias(m: usize, k: usize, n: usize) -> Box<dyn Kernel> {
+fn build_fused_matmul_bias(
+    provider: &CpuExecutionProvider,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Box<dyn Kernel> {
     let mut node = Node::new(NodeId(0), "FusedMatMulBias", vec![], vec![]);
     // The fusion lives in `com.microsoft`, not the default domain -- a plain
     // `Node::new` gets `NoEpForOp` here, which is itself a small piece of
     // evidence that nothing had ever built this kernel from a bench.
     node.domain = "com.microsoft".to_string();
-    let mut kernel = CpuExecutionProvider::new()
+    let mut kernel = provider
         .get_kernel(&node, &[vec![m, k], vec![k, n], vec![n]], 1)
         .expect("CPU EP must register FusedMatMulBias");
     kernel.set_constant_inputs(&[false, true, true]);
@@ -130,7 +145,7 @@ fn reference(a: &Tensor, b: &Tensor, m: usize, k: usize, n: usize) -> Vec<f32> {
     let a32 = Tensor::floats(FloatDType::F32, &[m, k], &a.to_f32());
     let b32 = Tensor::floats(FloatDType::F32, &[k, n], &b.to_f32());
     let mut out = Tensor::zeros(FloatDType::F32, &[m, n]);
-    build_kernel(m, k, n)
+    build_kernel(&CpuExecutionProvider::new(), m, k, n)
         .execute(&[a32.view(), b32.view()], &mut [out.view_mut()])
         .expect("reference execute");
     out.to_f32()
@@ -240,7 +255,11 @@ fn main() {
             let cold = median(
                 (0..3)
                     .map(|_| {
-                        let kernel = build_kernel(m, k, n);
+                        let provider = CpuExecutionProvider::new();
+                        let kernel = build_kernel(&provider, m, k, n);
+                        // Prepare fixed scratch outside timing; execute below still live-refines.
+                        let mut kernel =
+                            PreparedKernel::new(&provider, kernel, &ins, &[out.view_mut()]);
                         let start = Instant::now();
                         kernel
                             .execute(&ins, &mut [out.view_mut()])
@@ -250,7 +269,10 @@ fn main() {
                     .collect(),
             );
 
-            let kernel = build_kernel(m, k, n);
+            let provider = CpuExecutionProvider::new();
+            let kernel = build_kernel(&provider, m, k, n);
+            // Prepare fixed scratch outside timing; execute below still live-refines.
+            let mut kernel = PreparedKernel::new(&provider, kernel, &ins, &[out.view_mut()]);
             for _ in 0..2 {
                 kernel.execute(&ins, &mut [out.view_mut()]).expect("warmup");
             }
@@ -305,7 +327,10 @@ fn run_transposed(dtype: FloatDType, label: &str, m: usize, k: usize, n: usize) 
     let cold = median(
         (0..3)
             .map(|_| {
-                let kernel = build_gemm_transb(m, k, n);
+                let provider = CpuExecutionProvider::new();
+                let kernel = build_gemm_transb(&provider, m, k, n);
+                // Prepare fixed scratch outside timing; execute below still live-refines.
+                let mut kernel = PreparedKernel::new(&provider, kernel, &ins, &[out.view_mut()]);
                 let start = Instant::now();
                 kernel
                     .execute(&ins, &mut [out.view_mut()])
@@ -315,7 +340,10 @@ fn run_transposed(dtype: FloatDType, label: &str, m: usize, k: usize, n: usize) 
             .collect(),
     );
 
-    let kernel = build_gemm_transb(m, k, n);
+    let provider = CpuExecutionProvider::new();
+    let kernel = build_gemm_transb(&provider, m, k, n);
+    // Prepare fixed scratch outside timing; execute below still live-refines.
+    let mut kernel = PreparedKernel::new(&provider, kernel, &ins, &[out.view_mut()]);
     for _ in 0..2 {
         kernel.execute(&ins, &mut [out.view_mut()]).expect("warmup");
     }
@@ -370,7 +398,10 @@ fn run_fused_bias(dtype: FloatDType, label: &str, m: usize, k: usize, n: usize) 
     let cold = median(
         (0..3)
             .map(|_| {
-                let kernel = build_fused_matmul_bias(m, k, n);
+                let provider = CpuExecutionProvider::new();
+                let kernel = build_fused_matmul_bias(&provider, m, k, n);
+                // Prepare fixed scratch outside timing; execute below still live-refines.
+                let mut kernel = PreparedKernel::new(&provider, kernel, &ins, &[out.view_mut()]);
                 let start = Instant::now();
                 kernel
                     .execute(&ins, &mut [out.view_mut()])
@@ -380,7 +411,10 @@ fn run_fused_bias(dtype: FloatDType, label: &str, m: usize, k: usize, n: usize) 
             .collect(),
     );
 
-    let kernel = build_fused_matmul_bias(m, k, n);
+    let provider = CpuExecutionProvider::new();
+    let kernel = build_fused_matmul_bias(&provider, m, k, n);
+    // Prepare fixed scratch outside timing; execute below still live-refines.
+    let mut kernel = PreparedKernel::new(&provider, kernel, &ins, &[out.view_mut()]);
     for _ in 0..2 {
         kernel.execute(&ins, &mut [out.view_mut()]).expect("warmup");
     }
