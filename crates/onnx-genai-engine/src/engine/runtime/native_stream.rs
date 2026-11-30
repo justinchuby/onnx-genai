@@ -129,6 +129,7 @@ impl Engine {
                 self.speculative_mode,
                 SpeculativeMode::NgramSimple(_)
                     | SpeculativeMode::NgramMap(_)
+                    | SpeculativeMode::NgramMod(_)
                     | SpeculativeMode::PromptLookup { .. }
             )
         {
@@ -165,6 +166,32 @@ impl Engine {
         };
         let id = target.id();
         let identity = self.ensure_native_session_dispatchable(id)?;
+        // Prepare the isolated proposer before workspace/prompt preparation can
+        // mutate a cached or named physical prefix. Failure needs no rollback.
+        let speculation = match plan.as_ref().map(|plan| (plan.kind, plan.width)) {
+            Some((NativeSpeculationKind::NgramSimple(config), width)) => Some(
+                crate::native_speculative::NativeSpeculativeExecution::ngram_simple(config, width),
+            ),
+            Some((NativeSpeculationKind::PromptLookup { ngram, max_tokens }, width)) => Some(
+                crate::native_speculative::NativeSpeculativeExecution::prompt_lookup(
+                    ngram, max_tokens, width,
+                )?,
+            ),
+            Some((
+                kind @ (NativeSpeculationKind::NgramMap(_) | NativeSpeculationKind::NgramMod(_)),
+                width,
+            )) => Some(self.prepare_native_ngram_execution(
+                kind,
+                width,
+                identity,
+                &prompt,
+                chain.allocation_scope().clone(),
+            )?),
+            Some((NativeSpeculationKind::Mtp, _)) => anyhow::bail!(
+                "committed MTP blocks have no admitted resumable proposer participant; select --spec-type none for streaming"
+            ),
+            None => None,
+        };
         let scheduled = self.admit_generate_request_with_scheduler(
             id,
             prompt.len(),
@@ -187,11 +214,17 @@ impl Engine {
         };
         self.last_speculative_stats = SpeculativeStats::default();
         let result = (|| -> anyhow::Result<GenerateResult> {
-            self.native_session
-                .as_mut()
-                .context("Native streaming decoder session is unavailable")?
-                .prepare_generation_workspace_preserving_state(&prompt)
-                .map(crate::native_decode::accept_eager_workspace_preparation)?;
+            {
+                let native = self
+                    .native_session
+                    .as_mut()
+                    .context("Native streaming decoder session is unavailable")?;
+                // The admitted turn owns rollback before conditioning may reset KV.
+                native.prepare_request_conditioning()?;
+                native
+                    .prepare_generation_workspace_preserving_state(&prompt)
+                    .map(crate::native_decode::accept_eager_workspace_preparation)?;
+            }
             let mut quantum = authority.begin_quantum()?;
             let prepared = if options.cold_start {
                 let native = self
@@ -228,31 +261,6 @@ impl Engine {
                     native.rewind(resume)?;
                 }
             }
-            let speculation = match plan.as_ref().map(|plan| (plan.kind, plan.width)) {
-                Some((NativeSpeculationKind::NgramSimple(config), width)) => Some(
-                    crate::native_speculative::NativeSpeculativeExecution::ngram_simple(
-                        config, width,
-                    ),
-                ),
-                Some((NativeSpeculationKind::PromptLookup { ngram, max_tokens }, width)) => Some(
-                    crate::native_speculative::NativeSpeculativeExecution::prompt_lookup(
-                        ngram, max_tokens, width,
-                    )?,
-                ),
-                Some((NativeSpeculationKind::NgramMap(config), width)) => {
-                    Some(self.prepare_native_map_execution(
-                        config,
-                        width,
-                        identity,
-                        &prompt,
-                        chain.allocation_scope().clone(),
-                    )?)
-                }
-                Some((NativeSpeculationKind::Mtp, _)) => anyhow::bail!(
-                    "committed MTP blocks have no admitted resumable proposer participant; select --spec-type none for streaming"
-                ),
-                None => None,
-            };
             if let Some(admitted) = admission_callback.as_mut() {
                 admitted();
             }
@@ -323,7 +331,7 @@ impl Engine {
                     .expect("the exclusive streaming response retains its admitted session");
                 state.tokens = history;
                 if let Some(map) = map {
-                    state.ngram_map = Some(map);
+                    state.ngram_checkpoint = Some(map);
                 }
                 state.last_access = stamp;
                 self.native_active_session = Some(id);
@@ -450,6 +458,121 @@ mod tests {
         request.options.cold_start = cold;
         request
     }
+    #[test]
+    fn native_conditioning_changes_precede_workspace_on_all_engine_entry_paths()
+    -> anyhow::Result<()> {
+        use crate::native_decode::{NativeDecodeSession, NativeRequestInputValues};
+        use onnx_runtime_session::Tensor;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("inference_metadata.yaml"))?)?;
+        let shape = metadata["pipeline"]["workflow"]["inputs"]["request.audio_features"]
+            ["contract"]["shape"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| usize::try_from(n.as_u64().unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        let vocabulary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("tokenizer.json"))?)?;
+        let id = |word: &str| {
+            u32::try_from(vocabulary["model"]["vocab"][word].as_u64().unwrap()).unwrap()
+        };
+        let prompt = vec![id("hello"), id("tok22")];
+        for route in 0..8 {
+            let mut engine = Engine::from_dir(
+                &root,
+                EngineConfig {
+                    decode_backend: EngineDecodeBackend::Native,
+                    native_device: Some(NativeDecodeDevice::Cpu),
+                    ..Default::default()
+                },
+            )?;
+            let named = matches!(route, 2 | 5)
+                .then(|| engine.create_session())
+                .transpose()?;
+            let mut observed = Vec::new();
+            for level in [-20.0, 0.0, -20.0] {
+                let inputs = || -> anyhow::Result<Vec<(String, Tensor)>> {
+                    Ok(vec![(
+                        "audio_features".into(),
+                        Tensor::from_f32(&shape, &vec![level; shape.iter().product()])?,
+                    )])
+                };
+                // Independent fresh physical decoder oracle: no Engine cache,
+                // transaction, request-static scope or workspace helper.
+                let mut oracle = NativeDecodeSession::load_with_resolved_io(
+                    root.join("model.onnx.textproto"),
+                    NativeDecodeDevice::Cpu,
+                )?;
+                let mut logits = oracle.decode_with_step_inputs(&prompt, 0, &inputs()?)?;
+                let expected = u32::try_from(
+                    logits
+                        .row_mut(0)?
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .unwrap()
+                        .0,
+                )?;
+                let values = NativeRequestInputValues::new(inputs()?);
+                let actual = engine.with_native_request_inputs(&values, |engine| {
+                    let request = request(prompt.clone(), 1, route == 0 || route == 3);
+                    match route {
+                        0 | 1 => engine.generate(request),
+                        2 => engine.generate_in_session(named.unwrap(), request),
+                        3..=5 => {
+                            let mut sink = RecordedBatchSink {
+                                batches: Arc::new(std::sync::Mutex::new(Vec::new())),
+                                cancel: None,
+                                reserve_count: 0,
+                                fail_at: None,
+                            };
+                            engine.generate_committed_batches_with_tool_policy_sink(
+                                named,
+                                request,
+                                ToolCallPolicy::Disabled,
+                                StreamingGenerationControl::new(),
+                                None,
+                                &mut sink,
+                            )
+                        }
+                        6 => {
+                            let chain =
+                                engine.build_governed_processor_chain(&request.options, false)?;
+                            let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
+                            engine.generate_native_from_token_ids(
+                                &prompt,
+                                &request.options,
+                                &chain,
+                                &tokenizer,
+                            )
+                        }
+                        7 => {
+                            let result = engine.prefill(crate::PrefillRequest {
+                                prompt: GeneratePrompt::TokenIds(prompt.clone()),
+                                max_context: None,
+                                cold_start: false,
+                            })?;
+                            assert_eq!(result.prompt_tokens, prompt.len());
+                            engine.generate(request)
+                        }
+                        _ => unreachable!(),
+                    }
+                })?;
+                assert_eq!(actual.token_ids, [expected], "route={route} level={level}");
+                observed.push(expected);
+            }
+            assert_ne!(
+                observed[0], observed[1],
+                "fixture must detect stale conditioning"
+            );
+            assert_eq!(observed[0], observed[2]);
+        }
+        Ok(())
+    }
+
     fn same_physical_state(left: &mut Engine, right: &mut Engine) -> anyhow::Result<()> {
         let left = left.native_session.as_mut().unwrap().snapshot_past()?;
         let right = right.native_session.as_mut().unwrap().snapshot_past()?;
@@ -908,6 +1031,19 @@ mod tests {
         ))
     }
     fn ngram_map_engine(root: &Path, mode: SpeculativeMode) -> anyhow::Result<Engine> {
+        ngram_engine_with_proposer_budget(root, mode.clone(), &mode)
+    }
+    fn ngram_engine_with_proposer_budget(
+        root: &Path,
+        mode: SpeculativeMode,
+        admitted: &SpeculativeMode,
+    ) -> anyhow::Result<Engine> {
+        let table_peak = if matches!(admitted, SpeculativeMode::NgramMod(_)) {
+            2 * crate::NgramModConfig::TABLE_PAYLOAD_BYTES as u64
+        } else {
+            0
+        };
+
         Engine::from_dir(
             root,
             EngineConfig {
@@ -915,7 +1051,7 @@ mod tests {
                 native_device: Some(NativeDecodeDevice::Cpu),
                 speculative_mode: mode,
                 limits: crate::ResourceLimits {
-                    host_ram_limit: crate::ResourceLimit::Bytes(32 * 1024 * 1024),
+                    host_ram_limit: crate::ResourceLimit::Bytes(32 * 1024 * 1024 + table_peak),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -923,21 +1059,32 @@ mod tests {
         )
     }
     #[test]
-    fn native_ngram_map_public_engine_routes_publish_matching_persistent_history()
+    fn native_stateful_ngram_public_engine_routes_publish_matching_persistent_history()
     -> anyhow::Result<()> {
         let (root, cycle) = ngram_cycle_fixture()?;
-        for kind in [crate::NgramMapKind::Key, crate::NgramMapKind::KeyFourValues] {
-            let config = ngram_map_config(kind)?;
+        for config in [
+            SpeculativeMode::NgramMap(ngram_map_config(crate::NgramMapKind::Key)?),
+            SpeculativeMode::NgramMap(ngram_map_config(crate::NgramMapKind::KeyFourValues)?),
+            SpeculativeMode::NgramMod(crate::NgramModConfig::new(
+                crate::NgramModMatchWidth::new(1)?,
+                crate::NgramModMinimumDraft::new(0)?,
+                crate::NgramModMaximumDraft::new(2)?,
+            )),
+        ] {
             for inherited in [false, true] {
                 for named in [false, true] {
                     for cold in [false, true] {
                         for stream in [false, true] {
                             let mode = if inherited {
-                                SpeculativeMode::NgramMap(config)
+                                config.clone()
                             } else {
                                 SpeculativeMode::None
                             };
-                            let mut engine = ngram_map_engine(root.path(), mode.clone())?;
+                            let mut engine = ngram_engine_with_proposer_budget(
+                                root.path(),
+                                mode.clone(),
+                                &config,
+                            )?;
                             assert_eq!(engine.resolved_speculative_mode(), &mode);
                             let session = named.then(|| engine.create_session()).transpose()?;
                             let mut prompt =
@@ -945,8 +1092,7 @@ mod tests {
                             for response in 0..2 {
                                 let mut generation = request(prompt.clone(), 4, cold);
                                 if !inherited {
-                                    generation.options.speculative_mode =
-                                        Some(SpeculativeMode::NgramMap(config));
+                                    generation.options.speculative_mode = Some(config.clone());
                                 }
                                 let mut plain = generation.clone();
                                 plain.options.speculative_mode = Some(SpeculativeMode::None);
@@ -974,13 +1120,13 @@ mod tests {
                                 };
                                 assert_eq!(
                                     result.token_ids, expected.token_ids,
-                                    "{kind:?} inherited={inherited} named={named} cold={cold} stream={stream} response={response}"
+                                    "{config:?} inherited={inherited} named={named} cold={cold} stream={stream} response={response}"
                                 );
                                 assert_eq!(result.text, expected.text);
                                 let stats = engine.last_speculative_stats();
                                 assert!(
                                     stats.proposed_tokens > 0 && stats.accepted_tokens > 0,
-                                    "public {kind:?} must execute actual verified drafts: {stats:?}"
+                                    "public {config:?} must execute actual verified drafts: {stats:?}"
                                 );
                                 if stream {
                                     let batches = batches.lock().unwrap();
@@ -997,7 +1143,7 @@ mod tests {
                                     .unwrap_or_else(|| engine.native_default_session.unwrap());
                                 let identity = engine.ensure_native_session_dispatchable(id)?;
                                 let state = &engine.native_sessions[&id];
-                                let map = state.ngram_map.as_ref().expect(
+                                let map = state.ngram_checkpoint.as_ref().expect(
                                     "the public map path must install a committed checkpoint",
                                 );
                                 assert!(
@@ -1021,6 +1167,361 @@ mod tests {
     }
 
     #[test]
+    fn native_ngram_strategy_changes_keep_algorithm_and_physical_history_bound()
+    -> anyhow::Result<()> {
+        let (root, cycle) = ngram_cycle_fixture()?;
+        ngram_fixture::extend_context(root.path(), 18)?;
+        let modulo = SpeculativeMode::NgramMod(crate::NgramModConfig::new(
+            crate::NgramModMatchWidth::new(1)?,
+            crate::NgramModMinimumDraft::new(0)?,
+            crate::NgramModMaximumDraft::new(2)?,
+        ));
+        let mut engine = ngram_map_engine(root.path(), modulo.clone())?;
+        let session = engine.create_session()?;
+        let mut prompt = cycle.iter().copied().cycle().take(9).collect::<Vec<_>>();
+        for mode in [
+            SpeculativeMode::NgramMap(ngram_map_config(crate::NgramMapKind::Key)?),
+            modulo,
+            SpeculativeMode::NgramMap(ngram_map_config(crate::NgramMapKind::KeyFourValues)?),
+        ] {
+            let mut generation = request(prompt.clone(), 3, false);
+            generation.options.speculative_mode = Some(mode.clone());
+            let mut plain = generation.clone();
+            plain.options.speculative_mode = Some(SpeculativeMode::None);
+            let expected = ngram_engine(root.path(), false)?.generate(plain)?;
+            let result = engine.generate_in_session(session, generation)?;
+            assert_eq!(result.token_ids, expected.token_ids, "{mode:?}");
+            assert_eq!(result.text, expected.text);
+            let stats = engine.last_speculative_stats();
+            assert!(
+                stats.proposed_tokens > 0 && stats.accepted_tokens > 0,
+                "{mode:?}: {stats:?}"
+            );
+            let identity = engine.ensure_native_session_dispatchable(session)?;
+            let state = &engine.native_sessions[&session];
+            let checkpoint = state
+                .ngram_checkpoint
+                .as_ref()
+                .unwrap()
+                .matching_checkpoint(identity, engine.native_session.as_ref().unwrap())
+                .unwrap();
+            assert_eq!(
+                checkpoint.as_mod().is_some(),
+                matches!(mode, SpeculativeMode::NgramMod(_))
+            );
+            assert_eq!(
+                checkpoint.as_map().is_some(),
+                matches!(mode, SpeculativeMode::NgramMap(_))
+            );
+            prompt.extend_from_slice(&result.token_ids);
+            assert_eq!(state.tokens.as_ref(), prompt);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_modulo_clone_quota_error_preserves_history_and_plain_retry() -> anyhow::Result<()> {
+        let (root, cycle) = ngram_cycle_fixture()?;
+        let mode = SpeculativeMode::NgramMod(crate::NgramModConfig::new(
+            crate::NgramModMatchWidth::new(1)?,
+            crate::NgramModMinimumDraft::new(0)?,
+            crate::NgramModMaximumDraft::new(2)?,
+        ));
+        // Deliberately admit only one table plus normal execution overhead.
+        // The second response must refuse its full old+new table peak.
+        let mut engine = ngram_engine_with_proposer_budget(
+            root.path(),
+            SpeculativeMode::None,
+            &SpeculativeMode::None,
+        )?;
+        let mut prompt = cycle.iter().copied().cycle().take(6).collect::<Vec<_>>();
+        let mut first = request(prompt.clone(), 3, false);
+        first.options.speculative_mode = Some(mode.clone());
+        let first = engine.generate(first)?;
+        assert!(engine.last_speculative_stats().accepted_tokens > 0);
+        prompt.extend_from_slice(&first.token_ids);
+        let id = engine.native_default_session.unwrap();
+        let baseline = engine.native_sessions[&id].tokens.clone();
+        let active = engine.native_active_session;
+        let before = engine.native_session.as_mut().unwrap().snapshot_past()?;
+        let mut refused = request(prompt.clone(), 3, false);
+        refused.options.speculative_mode = Some(mode);
+        let error = engine
+            .generate(refused)
+            .expect_err("a second full table cannot fit in 32 MiB");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("ngram-mod") && message.contains("cannot reserve 16777216 bytes"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("ONNX_GENAI_BACKEND=ort"),
+            "a Host quota refusal must not recommend an unsupported backend: {message}"
+        );
+        assert_eq!(engine.native_sessions[&id].tokens, baseline);
+        assert_eq!(engine.native_active_session, active);
+        let after = engine.native_session.as_mut().unwrap().snapshot_past()?;
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.host_contents(), after.host_contents());
+        assert_eq!(before.cpu_kv_snapshot(), after.cpu_kv_snapshot());
+        let mut plain = request(prompt, 3, false);
+        plain.options.speculative_mode = Some(SpeculativeMode::None);
+        let expected = ngram_engine(root.path(), false)?.generate(plain.clone())?;
+        let actual = engine.generate(plain)?;
+        assert_eq!(actual.token_ids, expected.token_ids);
+        assert_eq!(actual.text, expected.text);
+        assert_eq!(engine.last_speculative_stats(), SpeculativeStats::default());
+        Ok(())
+    }
+
+    #[test]
+    fn native_cold_postcommit_callback_error_keeps_committed_cache_and_checkpoint()
+    -> anyhow::Result<()> {
+        let (root, cycle) = ngram_cycle_fixture()?;
+        let mode = SpeculativeMode::NgramMod(crate::NgramModConfig::new(
+            crate::NgramModMatchWidth::new(1)?,
+            crate::NgramModMinimumDraft::new(0)?,
+            crate::NgramModMaximumDraft::new(2)?,
+        ));
+        let mut engine = ngram_map_engine(root.path(), mode.clone())?;
+        let mut reference = ngram_engine(root.path(), false)?;
+        let prompt = cycle.iter().copied().cycle().take(6).collect::<Vec<_>>();
+        let mut generation = request(prompt.clone(), 3, true);
+        generation.options.speculative_mode = Some(mode);
+        let mut plain = generation.clone();
+        plain.options.speculative_mode = Some(SpeculativeMode::None);
+        let expected = reference.generate(plain)?;
+        let mut delivered = 0;
+        let error = engine
+            .generate_with_tool_policy_callbacks(
+                generation,
+                ToolCallPolicy::Disabled,
+                None,
+                None,
+                Some(&mut |_| {
+                    delivered += 1;
+                    anyhow::bail!("intentional buffered postcommit callback failure")
+                }),
+            )
+            .expect_err(
+                "delivery failure must report an error after the whole buffered turn commits",
+            );
+        assert!(format!("{error:#}").contains("intentional buffered postcommit callback failure"));
+        assert_eq!(delivered, 1);
+        let id = engine.native_default_session.unwrap();
+        assert_eq!(engine.native_active_session, Some(id));
+        let mut history = prompt;
+        history.extend_from_slice(&expected.token_ids);
+        assert_eq!(engine.native_sessions[&id].tokens.as_ref(), history);
+        assert!(engine.native_sessions[&id].poison.is_none());
+        let identity = engine.ensure_native_session_dispatchable(id)?;
+        assert!(
+            engine.native_sessions[&id]
+                .ngram_checkpoint
+                .as_ref()
+                .unwrap()
+                .matching_checkpoint(identity, engine.native_session.as_ref().unwrap())
+                .unwrap()
+                .as_mod()
+                .is_some()
+        );
+        assert!(engine.last_speculative_stats().accepted_tokens > 0);
+        let mut continuation = request(history, 3, false);
+        continuation.options.speculative_mode = Some(SpeculativeMode::None);
+        let actual = engine.generate(continuation.clone())?;
+        let expected = reference.generate(continuation)?;
+        assert_eq!(actual.token_ids, expected.token_ids);
+        assert_eq!(actual.text, expected.text);
+        Ok(())
+    }
+
+    #[test]
+    fn native_modulo_clone_quota_preflight_preserves_named_and_streamed_physical_state()
+    -> anyhow::Result<()> {
+        let (root, cycle) = ngram_cycle_fixture()?;
+        let mode = SpeculativeMode::NgramMod(crate::NgramModConfig::new(
+            crate::NgramModMatchWidth::new(1)?,
+            crate::NgramModMinimumDraft::new(0)?,
+            crate::NgramModMaximumDraft::new(2)?,
+        ));
+        for (named, streaming, cold) in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let mut engine = ngram_engine_with_proposer_budget(
+                root.path(),
+                SpeculativeMode::None,
+                &SpeculativeMode::None,
+            )?;
+            let session = named.then(|| engine.create_session()).transpose()?;
+            let mut prompt = cycle.iter().copied().cycle().take(6).collect::<Vec<_>>();
+            let mut first = request(prompt.clone(), 3, false);
+            first.options.speculative_mode = Some(mode.clone());
+            let first = match session {
+                Some(id) => engine.generate_in_session(id, first)?,
+                None => engine.generate(first)?,
+            };
+            assert!(engine.last_speculative_stats().accepted_tokens > 0);
+            prompt.extend_from_slice(&first.token_ids);
+            let id = session.unwrap_or_else(|| engine.native_default_session.unwrap());
+            let baseline = engine.native_sessions[&id].tokens.clone();
+            let active = engine.native_active_session;
+            let statistics = engine.last_speculative_stats();
+            let identity = engine.ensure_native_session_dispatchable(id)?;
+            let before = engine.native_session.as_mut().unwrap().snapshot_past()?;
+            let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut sink = RecordedBatchSink {
+                batches: batches.clone(),
+                cancel: None,
+                reserve_count: 0,
+                fail_at: None,
+            };
+            let mut refused = request(prompt.clone(), 3, cold);
+            refused.options.speculative_mode = Some(mode.clone());
+            let error = if streaming {
+                engine.generate_committed_batches_with_tool_policy_sink(
+                    session,
+                    refused,
+                    ToolCallPolicy::Disabled,
+                    StreamingGenerationControl::new(),
+                    None,
+                    &mut sink,
+                )
+            } else {
+                engine.generate_in_session(id, refused)
+            }
+            .expect_err("isolated working table cannot fit beside the committed modulo table");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("ngram-mod") && message.contains("cannot reserve 16777216 bytes"),
+                "named={named} streaming={streaming} cold={cold}: {message}"
+            );
+            assert!(!message.contains("ONNX_GENAI_BACKEND=ort"), "{message}");
+            assert_eq!(
+                sink.reserve_count, 0,
+                "preflight must precede queue admission"
+            );
+            assert!(batches.lock().unwrap().is_empty());
+            assert_eq!(engine.native_active_session, active);
+            assert_eq!(engine.last_speculative_stats(), statistics);
+            let state = &engine.native_sessions[&id];
+            assert_eq!(state.tokens, baseline);
+            assert!(state.poison.is_none());
+            assert!(
+                state
+                    .ngram_checkpoint
+                    .as_ref()
+                    .unwrap()
+                    .matching_checkpoint(identity, engine.native_session.as_ref().unwrap())
+                    .unwrap()
+                    .as_mod()
+                    .is_some(),
+                "preflight rejection must retain the committed healthy proposer"
+            );
+            let after = engine.native_session.as_mut().unwrap().snapshot_past()?;
+            assert_eq!(before.len(), after.len());
+            assert_eq!(before.host_contents(), after.host_contents());
+            assert_eq!(before.cpu_kv_snapshot(), after.cpu_kv_snapshot());
+            let mut plain = request(prompt, 3, false);
+            plain.options.speculative_mode = Some(SpeculativeMode::None);
+            let expected = ngram_engine(root.path(), false)?.generate(plain.clone())?;
+            let actual = match session {
+                Some(id) => engine.generate_in_session(id, plain)?,
+                None => engine.generate(plain)?,
+            };
+            assert_eq!(actual.token_ids, expected.token_ids);
+            assert_eq!(actual.text, expected.text);
+            assert_eq!(engine.last_speculative_stats(), SpeculativeStats::default());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_ngram_mod_reset_none_and_zero_maximum_keep_ordinary_selection() -> anyhow::Result<()>
+    {
+        let (root, cycle) = ngram_cycle_fixture()?;
+        let config = crate::NgramModConfig::new(
+            crate::NgramModMatchWidth::new(1)?,
+            crate::NgramModMinimumDraft::new(0)?,
+            crate::NgramModMaximumDraft::new(2)?,
+        );
+        let mut engine = ngram_map_engine(root.path(), SpeculativeMode::NgramMod(config))?;
+        let session = engine.create_session()?;
+        let generation = request(cycle.iter().copied().cycle().take(6).collect(), 3, false);
+        engine.generate_in_session(session, generation.clone())?;
+        assert!(engine.native_sessions[&session].ngram_checkpoint.is_some());
+        engine.reset_session(session)?;
+        assert!(engine.native_sessions[&session].ngram_checkpoint.is_none());
+        let zero = crate::NgramModConfig::new(
+            crate::NgramModMatchWidth::new(1)?,
+            crate::NgramModMinimumDraft::new(1024)?,
+            crate::NgramModMaximumDraft::new(0)?,
+        );
+        for mode in [SpeculativeMode::None, SpeculativeMode::NgramMod(zero)] {
+            let mut actual_request = generation.clone();
+            actual_request.options.speculative_mode = Some(mode);
+            let mut plain = actual_request.clone();
+            plain.options.speculative_mode = Some(SpeculativeMode::None);
+            let expected = ngram_engine(root.path(), false)?.generate(plain)?;
+            let actual = engine.generate_in_session(session, actual_request)?;
+            assert_eq!(actual.token_ids, expected.token_ids);
+            assert_eq!(actual.text, expected.text);
+            assert_eq!(engine.last_speculative_stats(), SpeculativeStats::default());
+            assert!(engine.native_sessions[&session].ngram_checkpoint.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn modulo_ort_request_refuses_before_admission_and_keeps_ordinary_retry() -> anyhow::Result<()>
+    {
+        let (root, cycle) = ngram_cycle_fixture()?;
+        let mode = SpeculativeMode::NgramMod(crate::NgramModConfig::default());
+        let load = Engine::from_dir(
+            root.path(),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Ort,
+                speculative_mode: mode.clone(),
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("ORT cannot own a Native modulo table");
+        assert!(format!("{load:#}").contains("ngram-mod requires an ordinary Native decoder"));
+        let mut engine = Engine::from_dir(
+            root.path(),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Ort,
+                ..Default::default()
+            },
+        )?;
+        let mut generation = request(cycle.iter().copied().cycle().take(6).collect(), 3, false);
+        generation.options.speculative_mode = Some(mode);
+        let mut admissions = 0;
+        let error = engine
+            .generate_with_callbacks(generation.clone(), Some(&mut || admissions += 1), None)
+            .expect_err("a request override must refuse before the callback");
+        assert!(format!("{error:#}").contains("ngram-mod requires an ordinary Native decoder"));
+        assert_eq!(admissions, 0);
+        generation.options.speculative_mode = Some(SpeculativeMode::None);
+        let expected = Engine::from_dir(
+            root.path(),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Ort,
+                ..Default::default()
+            },
+        )?
+        .generate(generation.clone())?;
+        let actual = engine.generate(generation)?;
+        assert_eq!(actual.token_ids, expected.token_ids);
+        assert_eq!(actual.text, expected.text);
+        Ok(())
+    }
+
+    #[test]
     fn native_ngram_map_explicit_none_and_reset_preserve_ordinary_execution() -> anyhow::Result<()>
     {
         let (root, cycle) = ngram_cycle_fixture()?;
@@ -1032,16 +1533,16 @@ mod tests {
             let id = engine.create_session()?;
             let generation = request(cycle.iter().copied().cycle().take(6).collect(), 4, false);
             engine.generate_in_session(id, generation.clone())?;
-            assert!(engine.native_sessions[&id].ngram_map.is_some());
+            assert!(engine.native_sessions[&id].ngram_checkpoint.is_some());
             engine.reset_session(id)?;
-            assert!(engine.native_sessions[&id].ngram_map.is_none());
+            assert!(engine.native_sessions[&id].ngram_checkpoint.is_none());
             let mut ordinary = generation;
             ordinary.options.speculative_mode = Some(SpeculativeMode::None);
             let expected = ngram_engine(root.path(), false)?.generate(ordinary.clone())?;
             let actual = engine.generate_in_session(id, ordinary)?;
             assert_eq!(actual.token_ids, expected.token_ids);
             assert_eq!(engine.last_speculative_stats(), SpeculativeStats::default());
-            assert!(engine.native_sessions[&id].ngram_map.is_none());
+            assert!(engine.native_sessions[&id].ngram_checkpoint.is_none());
         }
         Ok(())
     }
@@ -1287,6 +1788,17 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn native_ngram_mod_intermediate_budget_refusal_restores_state_and_verifies_healthy_retry()
+    -> anyhow::Result<()> {
+        assert_native_ngram_publication_pressure(SpeculativeMode::NgramMod(
+            crate::NgramModConfig::new(
+                crate::NgramModMatchWidth::new(1)?,
+                crate::NgramModMinimumDraft::new(0)?,
+                crate::NgramModMaximumDraft::new(2)?,
+            ),
+        ))
+    }
     fn assert_native_ngram_publication_pressure(mode: SpeculativeMode) -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let token = ngram_fixture::build(
@@ -1402,13 +1914,13 @@ mod tests {
             if let Some(id) = session {
                 assert_eq!(engine.native_sessions[&id].tokens, baseline.unwrap());
                 assert!(engine.native_sessions[&id].poison.is_none());
-                assert!(engine.native_sessions[&id].ngram_map.is_none());
+                assert!(engine.native_sessions[&id].ngram_checkpoint.is_none());
             } else {
                 assert!(
                     engine
                         .native_sessions
                         .values()
-                        .all(|state| state.tokens.is_empty() && state.ngram_map.is_none())
+                        .all(|state| state.tokens.is_empty() && state.ngram_checkpoint.is_none())
                 );
             }
             drop(pressure.lock().unwrap().take());
@@ -1434,11 +1946,14 @@ mod tests {
                 stats.proposed_tokens > 0 && stats.accepted_tokens > 0,
                 "healthy retry must execute the configured strategy {mode:?}: {stats:?}"
             );
-            if matches!(mode, SpeculativeMode::NgramMap(_)) {
+            if matches!(
+                mode,
+                SpeculativeMode::NgramMap(_) | SpeculativeMode::NgramMod(_)
+            ) {
                 let id = session.unwrap_or_else(|| engine.native_default_session.unwrap());
                 let identity = engine.ensure_native_session_dispatchable(id)?;
                 let map = engine.native_sessions[&id]
-                    .ngram_map
+                    .ngram_checkpoint
                     .as_ref()
                     .expect("healthy map retry must install its real committed checkpoint");
                 assert!(
@@ -1755,7 +2270,7 @@ mod tests {
             let pointer = history.as_ptr();
             let prepared =
                 NativeBufferedExecution::Speculative(Box::new(pending)).prepare_history(history)?;
-            assert!(engine.native_sessions[&id].ngram_map.is_none());
+            assert!(engine.native_sessions[&id].ngram_checkpoint.is_none());
             let (result, history, map) = prepared.complete(turn.commit()?)?;
             assert_eq!(
                 history.as_ptr(),
@@ -1773,7 +2288,7 @@ mod tests {
             assert_eq!(&history[prompt.len()..], result.token_ids.as_ref());
             let state = engine.native_sessions.get_mut(&id).unwrap();
             state.tokens = history;
-            state.ngram_map = Some(map);
+            state.ngram_checkpoint = Some(map);
             assert_eq!(state.tokens.len(), prompt.len() + 4);
         }
         Ok(())

@@ -10,8 +10,6 @@
 pub(crate) mod checkpoint;
 #[cfg(feature = "native-backend")]
 pub(crate) mod proposer;
-#[cfg(feature = "native-backend")]
-pub(crate) mod publication;
 mod storage;
 
 use crate::{NgramDraftWidth, NgramKeyWidth, NgramMapConfig, NgramMapKind};

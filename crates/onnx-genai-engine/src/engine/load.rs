@@ -629,7 +629,7 @@ impl Engine {
         session_options: SessionOptions,
         provider: Option<Arc<dyn MemoryAuthorityProvider>>,
     ) -> anyhow::Result<Self> {
-        admit_ngram_map_backend(&config.speculative_mode, false)?;
+        admit_stateful_ngram_backend(&config.speculative_mode, false)?;
         anyhow::ensure!(
             config.native_state_files != crate::NativeStateFilePolicy::Required,
             "native_state_files requires a runtime-owned Native decoder; this package executes through interpreted workflow state, whose portable snapshot participant is not implemented"
@@ -708,7 +708,7 @@ impl Engine {
                 !metadata.graph_weights.is_empty(),
             )?
         };
-        admit_ngram_map_backend(
+        admit_stateful_ngram_backend(
             &config.speculative_mode,
             decode_backend == EngineDecodeBackend::Native,
         )?;
@@ -1684,7 +1684,8 @@ impl Engine {
         let shared_kv_mode = match &config.speculative_mode {
             SpeculativeMode::PromptLookup { .. }
             | SpeculativeMode::NgramSimple(_)
-            | SpeculativeMode::NgramMap(_) => config.speculative_mode.clone(),
+            | SpeculativeMode::NgramMap(_)
+            | SpeculativeMode::NgramMod(_) => config.speculative_mode.clone(),
             _ => SpeculativeMode::None,
         };
         if matches!(&config.speculative_mode, SpeculativeMode::Mtp(_))

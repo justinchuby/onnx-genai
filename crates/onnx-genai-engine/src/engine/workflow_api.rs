@@ -345,7 +345,7 @@ impl Engine {
     ) -> anyhow::Result<GenerateResult> {
         self.require_workflow_execution_admitted()?;
         self.validate_adapter_request(&request.request.options)?;
-        self.admit_ngram_map_request(&request.request.options)?;
+        self.admit_stateful_ngram_request(&request.request.options)?;
         anyhow::ensure!(
             request.session_id.is_none()
                 || self.adapter_service().is_none()
@@ -391,7 +391,7 @@ impl Engine {
                 ),
             };
         }
-        super::admit_ngram_map_backend(
+        super::admit_stateful_ngram_backend(
             request
                 .request
                 .options

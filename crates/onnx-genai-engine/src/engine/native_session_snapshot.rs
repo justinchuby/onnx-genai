@@ -143,7 +143,7 @@ impl Engine {
             .get_mut(&target)
             .expect("exclusive restore admission retains destination");
         logical.tokens = snapshot.tokens;
-        logical.ngram_map = None;
+        logical.ngram_checkpoint = None;
         logical.generation = next_generation;
         logical.last_access = stamp;
         self.native_access_counter = stamp;
