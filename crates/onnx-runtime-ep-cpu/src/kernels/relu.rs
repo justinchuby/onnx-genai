@@ -170,6 +170,9 @@ fn relu_contiguous_f32_mlas(input: &TensorView, output: &mut TensorMut) -> Resul
     {
         return Ok(false);
     }
+    if !super::dense_elementwise::dense_storage::<f32>(input, output)? {
+        return Ok(false);
+    }
     let input_start = input.data_ptr::<u8>() as usize;
     let input_end = input_start.saturating_add(input.byte_size());
     let output_start = output.data_ptr_mut::<u8>() as usize;
@@ -192,6 +195,86 @@ mod tests {
     use super::*;
     use crate::kernels::testutil::Owned;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn relu_fast_paths_validate_host_spans_before_payload_access() {
+        let kernel = ReluKernel::default();
+        let source = Owned::f32(&[4], &[-2., 0.5, 3., -1.]);
+        let mut target = Owned::f32(&[4], &[77.; 4]);
+        let mut input = source.view();
+        input.device = onnx_runtime_ir::DeviceId::cuda(0);
+        input.data = onnx_runtime_ep_api::DevicePtr(4usize as *const std::ffi::c_void);
+        let error = kernel
+            .execute(&[input], &mut [target.view_mut()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("input") && error.contains("Host-accessible"),
+            "{error}"
+        );
+        // An invalid destination must be rejected before even a metadata-valid
+        // source pointer can be read, in both native and reference builds.
+        input.device = onnx_runtime_ir::DeviceId::cpu();
+        let mut output = target.view_mut();
+        output.device = onnx_runtime_ir::DeviceId::cuda(0);
+        output.data = onnx_runtime_ep_api::DevicePtrMut(4usize as *mut std::ffi::c_void);
+        let error = kernel
+            .execute(&[input], &mut [output])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("output") && error.contains("Host-accessible"),
+            "{error}"
+        );
+        assert_eq!(target.to_f32(), [77.; 4]);
+    }
+
+    #[test]
+    fn relu_fast_paths_keep_reversed_and_unaligned_views_in_the_typed_path() {
+        let kernel = ReluKernel::default();
+        let input = Owned::f32(&[8], &[-2., 0.5, 3., -1., 99., 99., 99., 99.]);
+        let mut output = Owned::f32(&[8], &[77.; 8]);
+        let mut source = input.view();
+        source.shape = &[4];
+        source.strides = &[-1];
+        source.byte_offset = 12;
+        let mut target = output.view_mut();
+        target.shape = &[4];
+        target.strides = &[-1];
+        target.byte_offset = 12;
+        kernel.execute(&[source], &mut [target]).unwrap();
+        assert_eq!(output.to_f32(), [0., 0.5, 3., 0., 77., 77., 77., 77.]);
+        let mut source_bytes = [0u8; 20];
+        let source_prefix = 1 + (0usize.wrapping_sub(source_bytes.as_ptr() as usize) & 3);
+        source_bytes[source_prefix..source_prefix + 16].copy_from_slice(&input.bytes[..16]);
+        let mut target_bytes = [77u8; 20];
+        let target_prefix = 1 + (0usize.wrapping_sub(target_bytes.as_ptr() as usize) & 3);
+        let source = TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(
+                source_bytes.as_ptr().wrapping_add(source_prefix).cast(),
+            ),
+            onnx_runtime_ir::DataType::Float32,
+            &[4],
+            &[1],
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        let target = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(
+                target_bytes.as_mut_ptr().wrapping_add(target_prefix).cast(),
+            ),
+            onnx_runtime_ir::DataType::Float32,
+            &[4],
+            &[1],
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        kernel.execute(&[source], &mut [target]).unwrap();
+        assert_eq!(target_bytes[0], 77);
+        let actual: Vec<f32> = target_bytes[target_prefix..target_prefix + 16]
+            .chunks_exact(4)
+            .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(actual, [0., 0.5, 3., 0.]);
+    }
 
     #[test]
     fn relu_clamps_negatives() {

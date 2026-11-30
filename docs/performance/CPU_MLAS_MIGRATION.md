@@ -166,6 +166,7 @@ work. No shipped build reaches any of these.
 | `MlasGemmPackB` / `PackedGemm` | `MatMulF32` | packed-B reuse for repeated weights |
 | `MlasQGemm` (i32, packed) | `QLinearMatMul` | integer GEMM with i32 accumulation |
 | `MlasQGemmRequantize` | `QLinearMatMul` | requantize inside MLAS, as ORT does (#1125) |
+| `MlasActivation` (Relu/Clip) | `Activations` | optional contiguous f32 research route; shared Host/span/slice guard |
 | `MlasComputeSoftmax` (in place) | `Softmax` | contiguous last-axis rows |
 | `MlasComputeErf` / `GeluErf` | `Activations` | `len >= SIMD_MIN_LEN` |
 | `MlasComputeLogistic` / `SiLU` | `Activations` | with native repair outside ±18 |
@@ -182,6 +183,20 @@ work. No shipped build reaches any of these.
 | `MlasComputeTanh` | native beat MLAS-plus-clamp by up to **1.39×** at 256 Ki (#1121) — de-graduated from MLAS deliberately |
 | `MlasComputeLogistic` for `Sigmoid` | same measurement as Tanh; the route was removed |
 | `MlasComputeActivation` (fused) | our fusions cover more op pairs and keep the epilogue native |
+
+### Unary storage contract during migration
+
+Clip validates all present descriptors, homogeneous bound types and scalar
+cardinality, plus exact output type/shape, before reading bounds in either
+configuration. Native dense unary loops and the optional Relu/Clip references
+share the Host-span and typed-slice eligibility guard. Dense permutations are
+accepted, but nontrivial reversed axes and unaligned origins use the ordinary
+strided conversion. Empty storage never forms a typed dense slice. Half/bfloat
+overlap uses the caller's complete snapshot; f32 retains its existing snapshot.
+These are correctness guards, not graduation or latency/RSS evidence. Exact
+half in-place execution still needs a separately verified primitive accepting
+one mutable slice to avoid the whole-tensor snapshot without aliasing Rust
+references. No additional quota operation or public EP API is introduced.
 
 ### QLinearMatMul reference packing ownership
 

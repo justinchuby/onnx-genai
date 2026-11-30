@@ -5,16 +5,16 @@
 //! A per-element operation (Relu, Clip, Abs, Neg, …) does not depend on logical
 //! axis order — only on visiting every element exactly once. The traditional
 //! "contiguity guard" (`is_contiguous()`) unnecessarily rejects dense-but-permuted
-//! tensors (e.g. NHWC layout in an NCHW model). This module provides dispatch
-//! that accepts any tensor whose backing memory is **dense** (all elements packed
-//! without holes) and whose input/output strides match, regardless of logical
-//! layout.
+//! tensors (e.g. NHWC layout in an NCHW model). This module dispatches forward
+//! **dense** storage (all elements packed without holes) with matching traversal
+//! and aligned Host origins, regardless of logical axis order. Dense reversed
+//! views still require strided conversion from their logical origin.
 //!
 //! Three tiers:
 //! 1. **Dense SIMD** — input & output are both dense with matching strides.
 //!    Process the entire backing buffer with NEON/scalar bulk loops.
-//! 2. **Strided** — non-dense strides. Falls to the caller's generic path
-//!    (widen/narrow). Counted for observability.
+//! 2. **Snapshot/strided** — gaps, reversed axes, unaligned origins or half
+//!    overlap use the caller's generic path. Non-dense gaps are counted.
 //! 3. **Scalar fallback** — last resort (covered by caller's widen path).
 //!
 //! ## Dtype coverage
@@ -84,7 +84,9 @@ pub trait ElementwiseOp {
 ///   corresponding elements).
 /// - Both are **dense** (backing memory has no holes).
 /// - Dtype is f32, f16, or bf16.
-/// - No pointer aliasing between input and output (or handled via alloc).
+/// - Nonempty, Host-accessible, representable spans with aligned origins.
+/// - Nontrivial axes have forward strides; reversed layouts use strided conversion.
+/// - Half/bfloat storage is disjoint; f32 overlap uses the existing snapshot.
 pub fn try_dense_elementwise(
     op: &dyn ElementwiseOp,
     input: &TensorView,
@@ -109,22 +111,64 @@ pub fn try_dense_elementwise(
     // Dtype dispatch.
     match (input.dtype, output.dtype) {
         (DataType::Float32, DataType::Float32) => {
+            if !dense_storage::<f32>(input, output)? {
+                return Ok(false);
+            }
             dispatch_dense_f32(op, input, output)?;
             DENSE_ELEM_F32_HITS.fetch_add(1, Ordering::Relaxed);
             Ok(true)
         }
         (DataType::Float16, DataType::Float16) => {
+            if !dense_storage::<half::f16>(input, output)? {
+                return Ok(false);
+            }
             dispatch_dense_f16(op, input, output)?;
             DENSE_ELEM_F16_HITS.fetch_add(1, Ordering::Relaxed);
             Ok(true)
         }
         (DataType::BFloat16, DataType::BFloat16) => {
+            if !dense_storage::<half::bf16>(input, output)? {
+                return Ok(false);
+            }
             dispatch_dense_bf16(op, input, output)?;
             DENSE_ELEM_BF16_HITS.fetch_add(1, Ordering::Relaxed);
             Ok(true)
         }
         _ => Ok(false),
     }
+}
+
+/// Raw dense slices require their physical span to start at an aligned origin.
+/// A dense reversed view has no holes but its origin is at the far end; ordinary
+/// strided conversion must handle it. Half loops additionally require disjoint
+/// storage, while the f32 loop already snapshots overlapping input.
+// Callers establish equal shapes and either matching dense strides or
+// row-major contiguity for both views before using this shared slice guard.
+pub(super) fn dense_storage<T: crate::dtype::NumericElem>(
+    input: &TensorView,
+    output: &TensorMut,
+) -> Result<bool> {
+    let source =
+        crate::strided::validate_host_storage::<T>("CPU dense elementwise", "input", input)?;
+    let target = TensorView::new(
+        onnx_runtime_ep_api::DevicePtr(output.data.0.cast_const()),
+        output.dtype,
+        output.shape,
+        output.strides,
+        output.device,
+    )
+    .with_byte_offset(output.byte_offset);
+    let destination =
+        crate::strided::validate_host_storage::<T>("CPU dense elementwise", "output", &target)?;
+    Ok(source.elements() != 0
+        && input
+            .shape
+            .iter()
+            .zip(input.strides)
+            .all(|(&dim, &stride)| dim <= 1 || stride >= 0)
+        && input.data_ptr::<T>().is_aligned()
+        && target.data_ptr::<T>().is_aligned()
+        && (T::DTYPE == DataType::Float32 || !source.overlaps(destination)))
 }
 
 // ─── f32 dispatch ───────────────────────────────────────────────────────────
@@ -543,6 +587,92 @@ pub fn clamp_nan_propagating(x: f32, minimum: f32, maximum: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_storage_declines_half_overlap_and_empty_views() {
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let mut storage = [0u16; 5];
+            let ptr = storage.as_mut_ptr();
+            for offset in [0, 2] {
+                let input = TensorView::new(
+                    onnx_runtime_ep_api::DevicePtr(ptr.cast()),
+                    dtype,
+                    &[4],
+                    &[1],
+                    onnx_runtime_ir::DeviceId::cpu(),
+                );
+                let mut output = TensorMut::new(
+                    onnx_runtime_ep_api::DevicePtrMut(ptr.cast()),
+                    dtype,
+                    &[4],
+                    &[1],
+                    onnx_runtime_ir::DeviceId::cpu(),
+                )
+                .with_byte_offset(offset);
+                assert!(
+                    !try_dense_elementwise(&ReluOp, &input, &mut output).unwrap(),
+                    "half overlap must reach the caller's snapshot path"
+                );
+            }
+        }
+        for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+            let input = TensorView::new(
+                onnx_runtime_ep_api::DevicePtr(std::ptr::dangling::<std::ffi::c_void>()),
+                dtype,
+                &[0],
+                &[1],
+                onnx_runtime_ir::DeviceId::cpu(),
+            );
+            let mut output = TensorMut::new(
+                onnx_runtime_ep_api::DevicePtrMut(std::ptr::dangling_mut::<std::ffi::c_void>()),
+                dtype,
+                &[0],
+                &[1],
+                onnx_runtime_ir::DeviceId::cpu(),
+            );
+            assert!(
+                !try_dense_elementwise(&ReluOp, &input, &mut output).unwrap(),
+                "empty storage must not form a typed slice"
+            );
+        }
+    }
+
+    #[test]
+    fn dense_storage_rejects_unreadable_descriptors_before_slice_construction() {
+        use crate::kernels::testutil::Owned;
+        let source = Owned::f32(&[4], &[1., 2., 3., 4.]);
+        let mut target = Owned::f32(&[4], &[77.; 4]);
+        let mut input = source.view();
+        input.device = onnx_runtime_ir::DeviceId::cuda(0);
+        input.data = onnx_runtime_ep_api::DevicePtr(4usize as *const std::ffi::c_void);
+        let error = try_dense_elementwise(&ReluOp, &input, &mut target.view_mut())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("input") && error.contains("Host-accessible"),
+            "{error}"
+        );
+        let mut output = target.view_mut();
+        output.device = onnx_runtime_ir::DeviceId::cuda(0);
+        output.data = onnx_runtime_ep_api::DevicePtrMut(4usize as *mut std::ffi::c_void);
+        let error = try_dense_elementwise(&ReluOp, &source.view(), &mut output)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("output") && error.contains("Host-accessible"),
+            "{error}"
+        );
+        let mut wrapped = source.view();
+        wrapped.data = onnx_runtime_ep_api::DevicePtr((usize::MAX - 3) as *const std::ffi::c_void);
+        let error = try_dense_elementwise(&ReluOp, &wrapped, &mut target.view_mut())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("input") && error.contains("unaddressable span"),
+            "{error}"
+        );
+        assert_eq!(target.to_f32(), [77.; 4]);
+    }
 
     #[test]
     fn is_dense_basic_cases() {

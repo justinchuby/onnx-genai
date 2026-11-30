@@ -1497,41 +1497,43 @@ mod tests {
         }
     }
 
-    /// A dispatcher that outruns its own slot must record the wait.
-    ///
-    /// `straggler_waits` is what distinguishes "this fan-out was absorbed by
-    /// the dispatcher" from "the dispatcher finished its share and then blocked
-    /// on someone else's task", and only the second shape can put a scheduler
-    /// timeslice into the tail -- which is why the counter exists.
-    ///
-    /// Which thread ends up holding the last task is genuinely the scheduler's
-    /// choice, so a single fan-out cannot be forced into the second shape. The
-    /// property under test is therefore the aggregate one: over many fan-outs
-    /// wide enough to require every worker, the dispatcher must at some point
-    /// have been the one left waiting. Retrying rather than sleeping keeps this
-    /// deterministic in the sense that matters -- it cannot pass for the wrong
-    /// reason, and it does not encode a timing assumption.
+    /// Hold an actual peer task until the dispatcher records its remaining
+    /// work. The dispatcher cannot consume every task before a worker joins,
+    /// and peers cannot all finish before the observation. Scheduler luck and
+    /// an arbitrary number of retries are not evidence that the counter works.
     #[test]
     fn a_dispatcher_waiting_for_a_straggler_records_it() {
         let pool = TaskPool::new(4);
+        let before = pool.shared.counters.snapshot().straggler_waits;
         if pool.width() < 2 {
+            assert!(!pool.dispatch(1, &|_| panic!("a width-one pool must decline")));
+            assert_eq!(pool.shared.counters.snapshot().straggler_waits, before);
             return;
         }
-        let before = pool.shared.counters.snapshot().straggler_waits;
-        let wanted = pool.width();
-        for _ in 0..200 {
-            let arrived = AtomicUsize::new(0);
-            assert!(
-                pool.dispatch(wanted, &|_| rendezvous(&arrived, wanted)),
-                "pool declined a width-sized fan-out"
-            );
-            if pool.shared.counters.snapshot().straggler_waits > before {
-                return;
+        let dispatcher = thread::current().id();
+        let peer_started = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(pool.dispatch(pool.width(), &|_| {
+            if thread::current().id() == dispatcher {
+                while !peer_started.load(Ordering::Acquire) {
+                    assert!(Instant::now() < deadline,
+                        "straggler-counter fixture could not schedule a peer within 10s; inspect worker startup or host contention");
+                    thread::yield_now();
+                }
+            } else {
+                peer_started.store(true, Ordering::Release);
+                while pool.shared.counters.snapshot().straggler_waits == before {
+                    assert!(Instant::now() < deadline,
+                        "dispatcher failed to record its live straggler within 10s; restore the counter before waiting for outstanding tasks");
+                    thread::yield_now();
+                }
             }
-        }
-        panic!(
-            "200 fan-outs that every worker had to join, and the dispatcher was \
-             never recorded as waiting for one of them"
+        }), "pool declined the width-sized straggler fixture");
+        assert!(peer_started.load(Ordering::Acquire));
+        assert_eq!(
+            pool.shared.counters.snapshot().straggler_waits,
+            before + 1,
+            "the single forced straggler dispatch must be recorded exactly once"
         );
     }
 
