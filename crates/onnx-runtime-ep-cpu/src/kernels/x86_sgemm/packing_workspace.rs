@@ -15,6 +15,7 @@ pub(super) enum SlotIndexing {
 /// Only immutable geometry; no allocator, grant, or payload owner.
 pub(super) struct PackingPlan {
     context: &'static str,
+    serial: bool,
     pub(super) m: usize,
     pub(super) k: usize,
     pub(super) n: usize,
@@ -28,6 +29,19 @@ pub(super) struct PackingPlan {
     pub(super) panel_elements: usize,
     pub(super) wide_elements: usize,
     pub(super) layout: WorkspaceLayout<2>,
+}
+// Capacity decline is distinct from invalid execution configuration. Optional
+// algorithms may decline only the former; required algorithms keep its error.
+enum PreparationFailure {
+    Capacity(EpError),
+    Configuration(EpError),
+}
+impl PreparationFailure {
+    fn into_error(self) -> EpError {
+        match self {
+            Self::Capacity(error) | Self::Configuration(error) => error,
+        }
+    }
 }
 impl PackingPlan {
     pub(super) fn new(
@@ -46,6 +60,11 @@ impl PackingPlan {
         Self::with_workers(context, m, k, n, workers, phase_elements)
     }
 
+    #[cfg(test)]
+    pub(super) fn serial(context: &'static str, m: usize, k: usize, n: usize) -> Result<Self> {
+        Self::prepare(context, m, k, n, 1, 0, true).map_err(PreparationFailure::into_error)
+    }
+
     pub(super) fn with_workers(
         context: &'static str,
         m: usize,
@@ -54,15 +73,52 @@ impl PackingPlan {
         workers: usize,
         phase_elements: usize,
     ) -> Result<Self> {
+        Self::prepare(context, m, k, n, workers, phase_elements, false)
+            .map_err(PreparationFailure::into_error)
+    }
+
+    /// Capacity is an optional-algorithm decline, never a swallowed pool error.
+    pub(super) fn optional(
+        context: &'static str,
+        m: usize,
+        k: usize,
+        n: usize,
+        parallel: bool,
+    ) -> Result<Option<Self>> {
+        let workers = if m == 0 || k == 0 || n == 0 {
+            0
+        } else if parallel {
+            rayon::current_num_threads()
+        } else {
+            1
+        };
+        match Self::prepare(context, m, k, n, workers, 0, !parallel) {
+            Ok(plan) => Ok(Some(plan)),
+            Err(PreparationFailure::Capacity(_)) => Ok(None),
+            Err(error) => Err(error.into_error()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        context: &'static str,
+        m: usize,
+        k: usize,
+        n: usize,
+        workers: usize,
+        phase_elements: usize,
+        serial: bool,
+    ) -> std::result::Result<Self, PreparationFailure> {
         let fail = || {
-            EpError::KernelFailed(format!(
+            PreparationFailure::Capacity(EpError::KernelFailed(format!(
                 "{context} [{m}, {k}] x [{k}, {n}] with {workers} workers exceeds addressable matrix/panel capacity; reduce dimensions or worker count"
-            ))
+            )))
         };
         Layout::array::<f32>(m.checked_mul(n).ok_or_else(fail)?).map_err(|_| fail())?;
         if m == 0 || k == 0 || n == 0 {
             return Ok(Self {
                 context,
+                serial,
                 m,
                 k,
                 n,
@@ -79,8 +135,10 @@ impl PackingPlan {
             });
         }
         if workers == 0 {
-            return Err(EpError::KernelFailed(format!(
-                "{context} [{m}, {k}] x [{k}, {n}] requires a positive execution pool width; reprepare inside a valid Rayon pool"
+            return Err(PreparationFailure::Configuration(EpError::KernelFailed(
+                format!(
+                    "{context} [{m}, {k}] x [{k}, {n}] requires a positive execution pool width; reprepare inside a valid Rayon pool"
+                ),
             )));
         }
         let wide_elements = m.checked_mul(k).ok_or_else(fail)?;
@@ -90,7 +148,14 @@ impl PackingPlan {
             .checked_mul(k)
             .and_then(|v| v.checked_mul(MR))
             .ok_or_else(fail)?;
-        let grid = StripGrid::new(n, workers.saturating_mul(8).max(1));
+        let grid = StripGrid::new(
+            n,
+            if serial {
+                1
+            } else {
+                workers.saturating_mul(8).max(1)
+            },
+        );
         let strip_cols = grid.columns();
         let strip_count = grid.count();
         let (indexing, slots) = if workers == 1 {
@@ -106,9 +171,11 @@ impl PackingPlan {
         let layout = WorkspaceLayout::new([
             Layout::array::<f32>(packed_elements).map_err(|_| fail())?,
             Layout::array::<f32>(phase_elements.max(panel_elements)).map_err(|_| fail())?,
-        ])?;
+        ])
+        .map_err(PreparationFailure::Capacity)?;
         Ok(Self {
             context,
+            serial,
             m,
             k,
             n,
@@ -125,13 +192,17 @@ impl PackingPlan {
         })
     }
 
+    pub(super) fn is_parallel(&self) -> bool {
+        !self.serial
+    }
+
     pub(super) fn allocation_layout(&self) -> Layout {
         self.layout.allocation_layout()
     }
 
     pub(super) fn validate_pool(&self) -> Result<()> {
         let context = self.context;
-        if self.workers == 0 {
+        if self.serial || self.workers == 0 {
             return Ok(());
         }
         let current = rayon::current_num_threads();

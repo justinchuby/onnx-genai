@@ -62,6 +62,12 @@ mod quant_workspace;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use quant_workspace::Plan as QuantPlan;
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
+#[path = "x86_sgemm/dense_workspace.rs"]
+mod dense_workspace;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub(crate) use dense_workspace::Plan as DensePlan;
+
 /// Register-tile rows.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
 const MR: usize = 6;
@@ -215,55 +221,25 @@ fn sgemm_simd_packed_impl(
     let grid = StripGrid::new(n, target_tasks);
     let (strip_cols, strip_count) = (grid.columns(), grid.count());
 
-    let cptr = CPtr(c.as_mut_ptr());
-    let apack = &apack;
-
+    let compute = dense_workspace::NnStrip {
+        packed: &apack,
+        b,
+        c: CPtr(c.as_mut_ptr()),
+        m,
+        k,
+        n,
+        m_panels,
+        strip_cols,
+    };
     let run_strip = |s| {
         let j0 = s * strip_cols;
         let nc = strip_cols.min(n - j0);
-        // Scratch for this strip's packed B panels: [KC][NR] per NR sub-panel.
-        let strip_panels = nc.div_ceil(NR);
-        let mut bpack = vec![0.0f32; KC * strip_panels * NR];
-        // SAFETY: `cptr` addresses the caller's `c`; this task only writes
-        // columns [j0, j0+nc), disjoint from every other strip.
-        let c_base = cptr.get();
-
-        let mut pc = 0usize;
-        while pc < k {
-            let kc = KC.min(k - pc);
-            pack_b(b, &mut bpack, k, n, pc, kc, j0, nc);
-            let first = pc == 0;
-
-            for ip in 0..m_panels {
-                let i0 = ip * MR;
-                let mr = MR.min(m - i0);
-                let apanel = &apack[ip * k * MR + pc * MR..ip * k * MR + pc * MR + kc * MR];
-                let mut jr = 0usize;
-                let mut jp = 0usize;
-                while jr < nc {
-                    let nr = NR.min(nc - jr);
-                    let bpanel = &bpack[jp * KC * NR..jp * KC * NR + kc * NR];
-                    // SAFETY: AVX2/FMA verified by the caller; `c_base` points at
-                    // valid `m*n` storage and (i0,j0+jr) with (mr,nr) stays in
-                    // bounds; this strip owns these columns exclusively.
-                    unsafe {
-                        micro_6x16(
-                            apanel.as_ptr(),
-                            bpanel.as_ptr(),
-                            c_base.add(i0 * n + j0 + jr),
-                            n,
-                            kc,
-                            mr,
-                            nr,
-                            first,
-                        );
-                    }
-                    jr += NR;
-                    jp += 1;
-                }
-            }
-            pc += KC;
-        }
+        // Existing callers retain their initialized owning strip storage until
+        // their operation loans are migrated. Both drivers use one traversal.
+        let mut bpack = vec![MaybeUninit::new(0.0f32); KC * nc.div_ceil(NR) * NR];
+        // SAFETY: original caller proves AVX2/FMA and complete matrix geometry;
+        // this callback owns its B storage and disjoint output columns.
+        unsafe { compute.run(s, &mut bpack) };
     };
     if parallel {
         (0..strip_count).into_par_iter().for_each(run_strip);
@@ -624,13 +600,13 @@ fn pack_a_uninit(a: &[f32], apack: &mut [MaybeUninit<f32>], m: usize, k: usize) 
 
 /// Pack a `kc x nc` block of B (rows `[pc,pc+kc)`, cols `[j0,j0+nc)`) into
 /// `NR`-column panels: `bpack[panel][p*NR + c] = b[(pc+p)*n + j0+panel*NR+c]`,
-/// zero-padding columns past `nc`. Uses the full `KC` panel stride so unused
-/// tail rows of the scratch simply stay zero.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+/// zero-padding columns past `nc`. Uses the full `KC` panel stride; unused
+/// depth gaps are never read and may remain uninitialized.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
 #[allow(clippy::too_many_arguments)]
 fn pack_b(
     b: &[f32],
-    bpack: &mut [f32],
+    bpack: &mut [MaybeUninit<f32>],
     _k: usize,
     n: usize,
     pc: usize,
@@ -646,8 +622,10 @@ fn pack_b(
         for p in 0..kc {
             let src = &b[(pc + p) * n + jcol..(pc + p) * n + jcol + nr];
             let out = &mut dst[p * NR..p * NR + NR];
-            out[..nr].copy_from_slice(src);
-            out[nr..NR].fill(0.0);
+            // SAFETY: equal-sized disjoint scalar storage; the copy fully writes
+            // every real column before the packed prefix is consumed.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_ptr().cast(), nr) };
+            out[nr..NR].fill(MaybeUninit::new(0.0));
         }
     }
 }

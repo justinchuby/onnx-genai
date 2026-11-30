@@ -35,7 +35,7 @@ use onnx_runtime_ir::{Attribute, DataType, Graph, Node};
 use rayon::prelude::*;
 
 use super::int4_nibble;
-use super::matmul::gemm;
+
 use super::weight_cache::{GrantedWeight, WeightCache, WeightCacheKey, WeightLoad, WeightSpec};
 use super::{check_arity, to_dense_bytes, to_dense_f32, write_dense_f32};
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
@@ -2027,7 +2027,7 @@ impl MatMulNBitsKernel {
         ] = unsafe {
             super::decoded_projection::ProjectionScratch::bind_layout(
                 "MatMulNBits float workspace binding",
-                prepared.layout,
+                prepared.layout_for_offer(workspace),
                 workspace,
             )?
         };
@@ -2708,9 +2708,21 @@ impl MatMulNBitsKernel {
                 #[cfg(not(target_arch = "x86_64"))]
                 let used_gebp = false;
                 if !used_gebp {
-                    match self.load_dense_weight(&mut dense_inputs, false, WeightLayout::Kn)? {
-                        Some(weight) => {
-                            gemm(activations, weight.as_slice(), result, m, self.k, self.n)?
+                    // A baseline-only offer deliberately disables optional NN
+                    // before a Kn materialization can spend weight quota/copies.
+                    let funded_dense = prepared
+                        .dense
+                        .as_ref()
+                        .filter(|plan| plan.region().size() <= decoded_lane.capacity_bytes());
+                    let dense_weight = if let Some(plan) = funded_dense {
+                        self.load_dense_weight(&mut dense_inputs, false, WeightLayout::Kn)?
+                            .map(|weight| (plan, weight))
+                    } else {
+                        None
+                    };
+                    match dense_weight {
+                        Some((plan, weight)) => {
+                            plan.run(activations, weight.as_slice(), result, &mut decoded_lane)?
                         }
                         None => decoder_workspace::project(
                             prepared.decoder.as_ref(),

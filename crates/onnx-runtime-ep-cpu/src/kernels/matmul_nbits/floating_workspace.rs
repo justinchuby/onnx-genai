@@ -15,8 +15,10 @@ pub(super) struct FloatingWorkspace<'a> {
     pub(super) activation: ProjectionInput<'a>,
     pub(super) bias: Option<ProjectionInput<'a>>,
     pub(super) layout: WorkspaceLayout<8>,
+    preferred_layout: WorkspaceLayout<8>,
     pub(super) decoder: Option<DecoderPlan>,
     pub(super) can_prepack: bool,
+    pub(super) dense: Option<crate::kernels::matmul::dense_workspace::Plan>,
     pub(super) borrowed_int4: Option<super::BorrowedInt4<'a>>,
     #[cfg(target_arch = "x86_64")]
     pub(super) quant: Option<super::gebp_workspace::QuantWorkspace<'a>>,
@@ -143,8 +145,40 @@ impl<'a> FloatingWorkspace<'a> {
                 borrowed_int4,
             )?
         };
-        let layout = if output_elements == 0 {
-            WorkspaceLayout::EMPTY
+        let mut dense = if output_elements == 0
+            || output_elements / n <= 1
+            || kernel.k == 0
+            || kernel.round_affine_weights
+            || kernel.weight_prepacked
+            // A cache miss may stream rows even when the expanded full f32 B
+            // cannot form a Rust slice. Do not reject that reachable decoder
+            // merely to plan an impossible dense materialization.
+            || k.checked_mul(n).is_none_or(|elements| Layout::array::<f32>(elements).is_err())
+            || borrowed_int4.is_some()
+            || (kernel.bits == 2 && inputs.get(4).is_none_or(|v| v.is_absent()))
+            || (kernel.bits == 4
+                && kernel.accuracy_level == 4
+                && inputs.get(4).is_none_or(|v| v.is_absent()))
+        {
+            None
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            let quant_completes = quant.as_ref().is_some_and(|p| p.is_int8());
+            #[cfg(not(target_arch = "x86_64"))]
+            let quant_completes = false;
+            if quant_completes {
+                None
+            } else {
+                crate::kernels::matmul::dense_workspace::Plan::optional(
+                    crate::backend::CpuBackend::auto_detect(),
+                    output_elements / n,
+                    k,
+                    n,
+                )?
+            }
+        };
+        let (layout, preferred_layout) = if output_elements == 0 {
+            (WorkspaceLayout::EMPTY, WorkspaceLayout::EMPTY)
         } else {
             let [packed, scales, zero_points, groups] = weights.regions()?;
             let decoded_projection = decoder
@@ -158,7 +192,7 @@ impl<'a> FloatingWorkspace<'a> {
                 Layout::array::<f32>(decoded_projection.size().max(quant_bytes) / std::mem::size_of::<f32>())
                     .map_err(|_| error("decoder/GEBP phase exceeds addressable capacity; reduce projection dimensions"))?
             };
-            WorkspaceLayout::new([
+            let regions = [
                 region("A", activation.staging_elements())?,
                 region(
                     "bias",
@@ -174,21 +208,58 @@ impl<'a> FloatingWorkspace<'a> {
                 zero_points,
                 groups,
                 decoded_projection,
-            ])?
+            ];
+            let layout = WorkspaceLayout::new(regions)?;
+            let mut preferred_regions = regions;
+            preferred_regions[7] = Layout::array::<f32>(
+                decoded_projection
+                    .size()
+                    .max(dense.as_ref().map_or(0, |p| p.region().size()))
+                    / std::mem::size_of::<f32>(),
+            )
+            .map_err(|_| {
+                error("preferred dense GEMM phase exceeds capacity; reduce projection dimensions")
+            })?;
+            // All regions already have valid Layouts. This constructor can
+            // fail only when their aggregate exceeds addressable capacity;
+            // optional packing must not invalidate the executable minimum.
+            let preferred = match WorkspaceLayout::new(preferred_regions) {
+                Ok(preferred) => preferred,
+                Err(_) => {
+                    dense = None;
+                    layout
+                }
+            };
+            (layout, preferred)
         };
         Ok(Self {
             activation,
             bias,
             decoder,
             can_prepack,
+            dense,
             borrowed_int4,
             #[cfg(target_arch = "x86_64")]
             quant,
             weights,
             layout,
+            preferred_layout,
             direct_output,
             output_elements,
         })
+    }
+
+    /// Select one complete funded layout before reading any input. Intermediate
+    /// offers retain the baseline; no NN owner is allocated or re-requested.
+    pub(super) fn layout_for_offer(
+        &self,
+        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+    ) -> WorkspaceLayout<8> {
+        if workspace.map_or(0, |v| v.bytes()) >= self.preferred_layout.bytes() {
+            self.preferred_layout
+        } else {
+            self.layout
+        }
     }
 
     pub(super) fn requirement(&self) -> WorkspaceRequirement {
@@ -196,7 +267,11 @@ impl<'a> FloatingWorkspace<'a> {
             return WorkspaceRequirement::NONE;
         }
         WorkspaceRequirement {
-            capacity: onnx_runtime_ep_api::CapacityRange::exact(self.layout.bytes() as u64),
+            capacity: onnx_runtime_ep_api::CapacityRange::new(
+                self.layout.bytes() as u64,
+                self.preferred_layout.bytes() as u64,
+            )
+            .expect("optional NN phase extends the executable minimum"),
             alignment: self.layout.alignment(),
             ..WorkspaceRequirement::NONE
         }
