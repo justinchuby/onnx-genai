@@ -662,6 +662,8 @@ impl Executor {
             step_workspace: &mut workspace_owners.step,
             workspace_replacement,
             owns_workspace_lane,
+            persistent_workspace_upgrades: &mut self.persistent_workspace_upgrades,
+            step_workspace_upgrades: &mut self.step_workspace_upgrades,
         };
 
         // Build the (possibly strided) input views once; they feed both the
@@ -1813,6 +1815,8 @@ struct KernelDispatchContext<'a> {
     step_workspace: &'a mut Option<PreparedWorkspace>,
     workspace_replacement: WorkspaceReplacement,
     owns_workspace_lane: bool,
+    persistent_workspace_upgrades: &'a mut onnx_runtime_ep_api::WorkspaceUpgradeAttempts,
+    step_workspace_upgrades: &'a mut onnx_runtime_ep_api::WorkspaceUpgradeAttempts,
 }
 
 impl KernelDispatchContext<'_> {
@@ -2138,7 +2142,18 @@ impl KernelDispatchContext<'_> {
                 && !self.capturing
                 && matches!(self.workspace_replacement, WorkspaceReplacement::Allowed)
             {
-                Executor::upgrade_prepared_workspace(self.ep.as_ref(), prepared, preferred)?;
+                let attempts = match requirement.lifetime {
+                    WorkspaceLifetime::SessionPersistent => {
+                        &mut *self.persistent_workspace_upgrades
+                    }
+                    WorkspaceLifetime::StepScoped => &mut *self.step_workspace_upgrades,
+                };
+                Executor::upgrade_prepared_workspace(
+                    self.ep.as_ref(),
+                    prepared,
+                    preferred,
+                    attempts,
+                )?;
             }
             let needs_replacement = prepared.as_ref().is_none_or(|workspace| {
                 required > workspace.bytes || requirement.alignment > workspace.alignment

@@ -32,6 +32,8 @@ impl OrderedWorkspace {
 pub(crate) struct WorkspaceLane {
     backing: Option<WorkspaceAllocation>,
     step_backing: Option<WorkspaceAllocation>,
+    persistent_upgrades: onnx_runtime_ep_api::WorkspaceUpgradeAttempts,
+    step_upgrades: onnx_runtime_ep_api::WorkspaceUpgradeAttempts,
     step_enabled: bool,
     failure: Option<String>,
     ordering: Option<OrderedWorkspace>,
@@ -44,6 +46,8 @@ impl WorkspaceLane {
         Self {
             backing: None,
             step_backing: None,
+            persistent_upgrades: Default::default(),
+            step_upgrades: Default::default(),
             step_enabled: false,
             failure: None,
             ordering,
@@ -146,9 +150,15 @@ impl WorkspaceLane {
             onnx_runtime_ep_api::WorkspaceLifetime::StepScoped => &mut self.step_backing,
             onnx_runtime_ep_api::WorkspaceLifetime::SessionPersistent => &mut self.backing,
         };
+        let attempts = match requirement.lifetime {
+            onnx_runtime_ep_api::WorkspaceLifetime::StepScoped => &mut self.step_upgrades,
+            onnx_runtime_ep_api::WorkspaceLifetime::SessionPersistent => {
+                &mut self.persistent_upgrades
+            }
+        };
         let result = provider.with(|ep| {
             let service = ep.synchronous_host_workspace().ok_or_else(|| onnx_runtime_ep_api::EpError::KernelFailed("optional Host workspace upgrade requires the originating provider's resource service".into()))?;
-            service.try_upgrade(slot, requirement.capacity.minimum(), requirement.alignment, requirement.role())
+            attempts.try_upgrade(service,slot,preferred)
         });
         if let Err(error) = result {
             let error = format!("optional Host workspace upgrade failed: {error}");
@@ -485,6 +495,12 @@ mod host_admission_lane_tests {
             );
             assert_eq!(books.used(Tier::Host), 48);
             drop(weight);
+            assert_eq!(
+                compute.try_upgrade(minimum(), preferred).unwrap().bytes(),
+                8,
+                "unrelated capacity return does not implicitly re-arm this epoch"
+            );
+            compute.step_upgrades.reset();
             assert_eq!(
                 compute.try_upgrade(minimum(), preferred).unwrap().bytes(),
                 32

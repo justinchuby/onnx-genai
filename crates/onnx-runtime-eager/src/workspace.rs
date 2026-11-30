@@ -126,6 +126,8 @@ impl Drop for WorkspaceOwner {
 pub(crate) struct PreparedKernel {
     kernel: Box<dyn Kernel>,
     persistent: Option<WorkspaceOwner>,
+    persistent_upgrades: onnx_runtime_ep_api::WorkspaceUpgradeAttempts,
+    step_upgrades: onnx_runtime_ep_api::WorkspaceUpgradeAttempts,
 }
 
 impl PreparedKernel {
@@ -133,6 +135,8 @@ impl PreparedKernel {
         Self {
             kernel,
             persistent: None,
+            persistent_upgrades: Default::default(),
+            step_upgrades: Default::default(),
         }
     }
 
@@ -189,9 +193,12 @@ impl PreparedKernel {
                 };
                 if let Some(preferred) = preferred {
                     let workspace = owner.as_mut().ok_or_else(|| EpError::KernelFailed("optional eager upgrade requires its mandatory workspace owner".into()))?;
-                    let preference = preferred.requirement();
                     let service = provider.0.synchronous_host_workspace().ok_or_else(|| EpError::KernelFailed("optional eager upgrade requires synchronous Host resource support".into()))?;
-                    service.try_upgrade(&mut workspace.allocation, preference.capacity.minimum(), preference.alignment, preference.role())?;
+                    let attempts=match requirement.lifetime {
+                        WorkspaceLifetime::StepScoped=>&mut self.step_upgrades,
+                        WorkspaceLifetime::SessionPersistent=>&mut self.persistent_upgrades,
+                    };
+                    attempts.try_upgrade(service,&mut workspace.allocation,preferred)?;
                     return workspace.view(requirement).map(Some);
                 }
                 if let Some(minimum) = tight {

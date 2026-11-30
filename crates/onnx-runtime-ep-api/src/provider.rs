@@ -1319,6 +1319,71 @@ pub trait SynchronousHostWorkspace: Send + Sync {
     ) -> Result<WorkspaceAllocation>;
 }
 
+/// Caller-local, best-effort optional attempts for one physical owner epoch.
+/// This owns no memory authority and never polls quota. Refused layouts suppress
+/// identical or more demanding layouts until the owner changes or `reset` runs.
+/// Smaller/incomparable layouts can still try. The nondominated frontier has at
+/// most one entry per power-of-two alignment, not one entry per kernel/token.
+/// Explicit preparation resets the epoch; unrelated capacity returns do not.
+#[derive(Debug, Default)]
+pub struct WorkspaceUpgradeAttempts {
+    owner: Option<AllocationIdentity>,
+    declined: Vec<crate::WorkspaceRequirement>,
+}
+
+impl WorkspaceUpgradeAttempts {
+    pub fn reset(&mut self) {
+        self.owner = None;
+        self.declined.clear();
+    }
+
+    pub fn try_upgrade(
+        &mut self,
+        service: &dyn SynchronousHostWorkspace,
+        current: &mut Option<WorkspaceAllocation>,
+        preferred: crate::HostAdmissionRequirement,
+    ) -> Result<bool> {
+        let identity = current
+            .as_ref()
+            .and_then(|owner| owner.bound_owner())
+            .map(|owner| owner.identity());
+        if identity != self.owner {
+            self.reset();
+            self.owner = identity;
+        }
+        let requirement = preferred.requirement();
+        if identity.is_some()
+            && self
+                .declined
+                .iter()
+                .any(|failed| Self::dominates(*failed, requirement))
+        {
+            return Ok(false);
+        }
+        let upgraded = service.try_upgrade(
+            current,
+            requirement.capacity.minimum(),
+            requirement.alignment,
+            requirement.role(),
+        )?;
+        if !upgraded && identity.is_some() {
+            self.declined
+                .retain(|failed| !Self::dominates(requirement, *failed));
+            self.declined.push(requirement);
+        }
+        Ok(upgraded)
+    }
+
+    fn dominates(
+        failed: crate::WorkspaceRequirement,
+        requested: crate::WorkspaceRequirement,
+    ) -> bool {
+        failed.lifetime == requested.lifetime
+            && failed.capacity.minimum() <= requested.capacity.minimum()
+            && failed.alignment <= requested.alignment
+    }
+}
+
 /// The core EP interface. Every backend crate implements this (§4.1).
 pub trait ExecutionProvider: Send + Sync {
     /// EP identifier (snake_case, e.g. `"cpu_ep"`, `"cuda_ep"`).
@@ -2719,6 +2784,141 @@ mod tests {
         unsafe {
             drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, size)));
         }
+    }
+
+    #[test]
+    fn workspace_upgrade_attempts_follow_owner_identity_and_keep_errors_visible() {
+        struct Refuse {
+            calls: std::sync::atomic::AtomicUsize,
+            error: std::sync::atomic::AtomicBool,
+        }
+        impl SynchronousHostWorkspace for Refuse {
+            fn try_upgrade(
+                &self,
+                _: &mut Option<WorkspaceAllocation>,
+                _: u64,
+                _: usize,
+                _: MemoryRole,
+            ) -> Result<bool> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if self.error.load(Ordering::Relaxed) {
+                    return Err(EpError::KernelFailed("injected context failure".into()));
+                }
+                Ok(false)
+            }
+            fn replace_tight(
+                &self,
+                _: &mut Option<WorkspaceAllocation>,
+                _: u64,
+                _: usize,
+                _: MemoryRole,
+            ) -> Result<WorkspaceAllocation> {
+                panic!("attempt suppression must not request mandatory replacement")
+            }
+        }
+        fn demand(bytes: u64, alignment: usize) -> crate::HostAdmissionRequirement {
+            crate::HostAdmissionRequirement::new(crate::WorkspaceRequirement {
+                capacity: crate::CapacityRange::exact(bytes),
+                alignment,
+                lifetime: crate::WorkspaceLifetime::StepScoped,
+            })
+            .unwrap()
+        }
+        fn release(workspace: WorkspaceAllocation) {
+            let BoundBufferOwnership::Binding(owner) =
+                workspace.into_buffer().into_bound_ownership().unwrap()
+            else {
+                panic!("real binding owner required")
+            };
+            assert!(owner.release_now().unwrap().is_complete());
+        }
+        let binding = host_binding();
+        let allocate = || {
+            WorkspaceAllocation::new(DeviceBuffer::from_owning_allocation(
+                binding.allocate_owning(16, 16).unwrap(),
+                DeviceId::cpu(),
+            ))
+        };
+        let mut current = Some(allocate());
+        let first = current.as_ref().unwrap().bound_owner().unwrap().identity();
+        let service = Refuse {
+            calls: Default::default(),
+            error: Default::default(),
+        };
+        let mut attempts = WorkspaceUpgradeAttempts::default();
+        assert!(
+            !attempts
+                .try_upgrade(&service, &mut current, demand(64, 16))
+                .unwrap()
+        );
+        for _ in 0..128 {
+            assert!(
+                !attempts
+                    .try_upgrade(&service, &mut current, demand(64, 16))
+                    .unwrap()
+            );
+            assert!(
+                !attempts
+                    .try_upgrade(&service, &mut current, demand(128, 32))
+                    .unwrap()
+            );
+        }
+        assert_eq!(service.calls.load(Ordering::Relaxed), 1);
+        assert!(
+            !attempts
+                .try_upgrade(&service, &mut current, demand(32, 16))
+                .unwrap()
+        );
+        assert!(
+            !attempts
+                .try_upgrade(&service, &mut current, demand(16, 64))
+                .unwrap()
+        );
+        assert_eq!(
+            service.calls.load(Ordering::Relaxed),
+            3,
+            "smaller/incomparable candidates retain an opportunity"
+        );
+        assert_eq!(attempts.declined.len(), 2);
+        attempts.reset();
+        assert!(
+            !attempts
+                .try_upgrade(&service, &mut current, demand(64, 16))
+                .unwrap()
+        );
+        assert_eq!(service.calls.load(Ordering::Relaxed), 4);
+        release(current.take().unwrap());
+        current = Some(allocate());
+        assert_ne!(
+            current.as_ref().unwrap().bound_owner().unwrap().identity(),
+            first
+        );
+        assert!(
+            !attempts
+                .try_upgrade(&service, &mut current, demand(64, 16))
+                .unwrap()
+        );
+        assert_eq!(
+            service.calls.load(Ordering::Relaxed),
+            5,
+            "new ownership re-arms even if an allocator reuses the address"
+        );
+        service.error.store(true, Ordering::Relaxed);
+        for _ in 0..2 {
+            assert!(
+                attempts
+                    .try_upgrade(&service, &mut current, demand(8, 16))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("injected context failure")
+            );
+        }
+        assert_eq!(
+            service.calls.load(Ordering::Relaxed),
+            7,
+            "context errors must never become cached capacity refusal"
+        );
+        release(current.take().unwrap());
     }
 
     #[test]

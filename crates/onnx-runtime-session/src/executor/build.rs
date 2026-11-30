@@ -1565,6 +1565,8 @@ impl Executor {
             kernel_bindings: vec![None; plan_len],
             provider_artifact_readiness: ProviderArtifactReadiness::default(),
             workspaces: WorkspaceLane::default(),
+            persistent_workspace_upgrades: Default::default(),
+            step_workspace_upgrades: Default::default(),
             workspace_completion: WorkspaceCompletion::Pending,
             pin_workspace_lane: false,
             parent_workspace_policy: None,

@@ -767,6 +767,8 @@ pub(crate) struct Executor {
     /// capture, and replay path must observe `Complete` before enqueuing work.
     pub(super) provider_artifact_readiness: ProviderArtifactReadiness,
     pub(super) workspaces: WorkspaceLane,
+    pub(super) persistent_workspace_upgrades: onnx_runtime_ep_api::WorkspaceUpgradeAttempts,
+    pub(super) step_workspace_upgrades: onnx_runtime_ep_api::WorkspaceUpgradeAttempts,
     pub(super) workspace_completion: WorkspaceCompletion,
     /// When set, [`Executor::release_workspaces`] retains both lifetime peaks
     /// across runs. A captured graph bakes physical scratch addresses; if that

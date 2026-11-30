@@ -666,6 +666,8 @@ impl Executor {
         // a failed reservation keeps the previous memo rather than publishing
         // a new candidate or manufacturing a complete preparation report.
         self.reserve_prepared_workspaces(persistent, step)?;
+        self.persistent_workspace_upgrades.reset();
+        self.step_workspace_upgrades.reset();
         if let Some(collected) = candidate {
             self.publish_workspace_collection(&symbols, &external, workspace_context, collected);
         }
@@ -1011,18 +1013,11 @@ impl Executor {
         ep: &dyn ExecutionProvider,
         slot: &mut Option<PreparedWorkspace>,
         preferred: onnx_runtime_ep_api::HostAdmissionRequirement,
+        attempts: &mut onnx_runtime_ep_api::WorkspaceUpgradeAttempts,
     ) -> Result<()> {
-        let requirement = preferred.requirement();
         let service = ep.synchronous_host_workspace().ok_or_else(|| EpError::KernelFailed(format!("provider '{}' has no synchronous Host upgrade service; retain its mandatory workspace", ep.name())))?;
         Self::mutate_prepared_workspace(slot, |owner| {
-            service
-                .try_upgrade(
-                    owner,
-                    requirement.capacity.minimum(),
-                    requirement.alignment,
-                    requirement.role(),
-                )
-                .map(|_| ())
+            attempts.try_upgrade(service, owner, preferred).map(|_| ())
         })
     }
 

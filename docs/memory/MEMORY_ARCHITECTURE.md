@@ -7101,8 +7101,22 @@ reconstructs physical metadata even when retirement reports an error after a
 candidate was installed. Protocol tests and real governed adapter fixtures cover
 success and refusal; ordinary Block NN preference activation remains unfinished.
 
-Before enabling ordinary NN preferences, refused upgrades still need caller-local
-attempt suppression for each stable owner/target/cold preparation epoch. Do not
-turn a transient refusal into a permanent kernel/cache decision or probe the
-issuer every warm token. Re-arm at explicit preparation/profile or owner changes;
-this policy does not promise immediate discovery of unrelated capacity returns.
+Refused upgrades now use caller-local `WorkspaceUpgradeAttempts`. It tracks the
+binding-issued physical owner identity and a nondominated frontier of refused
+layouts. The same or more demanding layout skips the resource service; smaller
+or incomparable layouts may try. The frontier is bounded by power-of-two
+alignments, rather than the number of operators or tokens. Context/ownership
+errors remain errors and never enter the refusal frontier.
+
+Session keeps this metadata in Executor, independently of the allocation wrapper:
+normal CPU Run teardown may return the buffer to its pool and later recreate a
+wrapper for the same physical owner. Eager keeps it in PreparedKernel and plugin
+in WorkspaceLane, separately for each workspace lifetime. A changed owner resets
+the state. Successful explicit Session preparation also re-arms it, including a
+metadata memo hit. New eager prepared kernels and new plugin lanes start fresh.
+Unrelated capacity returns do not trigger immediate retries; this is best effort
+within a cold preparation epoch, not an availability notification protocol.
+Real unpinned CPU Session tests run 128 warm iterations with stable issuer counts,
+then release external pressure and explicitly prepare before a successful retry.
+This is callback evidence, not a latency or RSS measurement. Ordinary Block NN
+preference activation remains the next integration step.

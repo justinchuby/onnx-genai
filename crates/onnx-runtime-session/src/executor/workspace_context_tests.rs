@@ -89,6 +89,9 @@ impl onnx_runtime_ep_api::SynchronousHostWorkspace for ContextCountingCpu {
         alignment: usize,
         role: MemoryRole,
     ) -> onnx_runtime_ep_api::Result<bool> {
+        if let Some(state) = &self.host_probe {
+            state.upgrade_calls.fetch_add(1, Ordering::Relaxed);
+        }
         self.cpu
             .synchronous_host_workspace()
             .expect("CPU has explicit Host workspace support")
@@ -932,6 +935,7 @@ fn partial_collection_memo_skips_deferred_queries_until_execution_context_change
 struct HostAdmissionProbeState {
     unknown_later: bool,
     preference: Option<u64>,
+    upgrade_calls: AtomicUsize,
     executed_bytes: std::sync::Mutex<Vec<usize>>,
     books: Arc<WorkspaceCountingAuthority>,
     pending: std::sync::Mutex<Option<onnx_runtime_memory_governor::MemoryLease>>,
@@ -947,6 +951,20 @@ struct HostAdmissionProbeKernel {
     cold_site: bool,
 }
 impl HostAdmissionProbeKernel {
+    fn ready_decision(
+        &self,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::HostAdmissionDecision> {
+        use onnx_runtime_ep_api::{HostAdmissionDecision, HostAdmissionRequirement};
+        Ok(match self.state.preference {
+            Some(bytes) => HostAdmissionDecision::ReadyWithPreference(
+                HostAdmissionRequirement::new(WorkspaceRequirement {
+                    capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes),
+                    ..self.requirement()
+                })?,
+            ),
+            None => HostAdmissionDecision::Ready,
+        })
+    }
     fn requirement(&self) -> WorkspaceRequirement {
         WorkspaceRequirement {
             capacity: onnx_runtime_ep_api::CapacityRange::exact(if self.cold_site {
@@ -1001,7 +1019,7 @@ impl Kernel for HostAdmissionProbeKernel {
                 .map(|t| t.requirement().capacity.minimum()),
         ));
         if self.state.cached.lock().unwrap().is_some() {
-            return Ok(HostAdmissionDecision::Ready);
+            return self.ready_decision();
         }
         assert!(self.state.pending.lock().unwrap().is_none());
         match self.state.books.reserve(
@@ -1012,15 +1030,7 @@ impl Kernel for HostAdmissionProbeKernel {
         ) {
             Ok(lease) => {
                 *self.state.pending.lock().unwrap() = Some(lease);
-                Ok(match self.state.preference {
-                    Some(bytes) => HostAdmissionDecision::ReadyWithPreference(
-                        onnx_runtime_ep_api::HostAdmissionRequirement::new(WorkspaceRequirement {
-                            capacity: onnx_runtime_ep_api::CapacityRange::exact(bytes),
-                            ..self.requirement()
-                        })?,
-                    ),
-                    None => HostAdmissionDecision::Ready,
-                })
+                self.ready_decision()
             }
             Err(
                 onnx_runtime_memory_api::MemoryError::TierExhausted { .. }
@@ -1129,6 +1139,7 @@ fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota
         let state = Arc::new(HostAdmissionProbeState {
             unknown_later,
             preference: None,
+            upgrade_calls: Default::default(),
             executed_bytes: Default::default(),
             books: books.clone(),
             pending: Default::default(),
@@ -1254,11 +1265,12 @@ fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
     use onnx_runtime_memory_governor::{
         HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
     };
-    for (budget, borrowed) in [
-        (256, None),
-        (512, None),
-        (512, Some(WorkspaceReplacement::Allowed)),
-        (512, Some(WorkspaceReplacement::CapturePinned)),
+    for (budget, borrowed, pressure_bytes) in [
+        (256, None, 0),
+        (512, None, 0),
+        (512, None, 200),
+        (512, Some(WorkspaceReplacement::Allowed), 0),
+        (512, Some(WorkspaceReplacement::CapturePinned), 0),
     ] {
         let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
             inner: LedgerGovernor::new(LeaseLedger::new_for_device(
@@ -1270,6 +1282,16 @@ fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
             claims: AtomicUsize::new(0),
             returns: AtomicUsize::new(0),
         })));
+        let mut pressure = (pressure_bytes != 0).then(|| {
+            books
+                .reserve(
+                    Tier::Host,
+                    pressure_bytes,
+                    MemoryRole::Weights,
+                    HolderId::new(92),
+                )
+                .unwrap()
+        });
         let manager = ProcessMemoryManager::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
@@ -1283,6 +1305,7 @@ fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
         let state = Arc::new(HostAdmissionProbeState {
             unknown_later: false,
             preference: Some(128),
+            upgrade_calls: Default::default(),
             executed_bytes: Default::default(),
             books: books.clone(),
             pending: Default::default(),
@@ -1396,7 +1419,7 @@ fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
                 .flat_map(|v| v.to_le_bytes())
                 .collect::<Vec<_>>()
         );
-        let bytes = if budget == 256 || borrowed.is_some() {
+        let bytes = if budget == 256 || borrowed.is_some() || pressure_bytes != 0 {
             64
         } else {
             128
@@ -1406,9 +1429,57 @@ fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
             [bytes, bytes],
             "both cold site and later site retain the complete execution scope"
         );
-        assert_eq!(books.used(Tier::Host), bytes as u64 + 160);
+        assert_eq!(books.used(Tier::Host), bytes as u64 + 160 + pressure_bytes);
         assert_eq!(manager.process_used(Tier::Host), bytes as u64);
         assert!(state.pending.lock().unwrap().is_none());
+        if borrowed.is_none() {
+            assert!(
+                !executor.pin_workspace_lane,
+                "exercise ordinary unpinned CPU pool recycling"
+            );
+            let callbacks = books.callbacks();
+            let calls = state.upgrade_calls.load(Ordering::Relaxed);
+            assert_eq!(calls, 1);
+            for _ in 0..128 {
+                assert_eq!(
+                    executor.run(&[("input", &input)]).unwrap()[0].as_bytes(),
+                    [3f32, 4., 5., 6.]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>()
+                );
+            }
+            assert_eq!(
+                state.upgrade_calls.load(Ordering::Relaxed),
+                calls,
+                "stable refusal must not reach the provider each token"
+            );
+            assert_eq!(
+                books.callbacks(),
+                callbacks,
+                "stable runs must not negotiate or return any weight/workspace quota"
+            );
+            if pressure.take().is_some() {
+                let report = executor
+                    .prepare_with_device_bindings(&[("input", &input)], &mut [])
+                    .unwrap();
+                assert!(matches!(
+                    report,
+                    WorkspacePreparationReport::Deferred { .. }
+                ));
+                drop(executor.run(&[("input", &input)]).unwrap());
+                assert_eq!(
+                    state.upgrade_calls.load(Ordering::Relaxed),
+                    calls + 1,
+                    "explicit preparation re-arms the same owner's optional negotiation"
+                );
+                assert_eq!(manager.process_used(Tier::Host), 128);
+                assert_eq!(books.used(Tier::Host), 288);
+            }
+        } else {
+            assert_eq!(state.upgrade_calls.load(Ordering::Relaxed), 0);
+        }
+        drop(pressure);
         if let Some(parent) = parent_step.take() {
             ep.deallocate_workspace(parent.buffer).unwrap();
         }
