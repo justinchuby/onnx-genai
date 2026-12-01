@@ -849,8 +849,8 @@ fn shared_peers_survive_request_local_private_fallback() {
     let (departed_key, departed_value, departed_bytes) =
         shared_ptrs[0].take().expect("peer 0 exits once");
     unsafe {
-        shared_alloc.deallocate(departed_key, departed_bytes, granule);
-        shared_alloc.deallocate(departed_value, departed_bytes, granule);
+        assert!((shared_alloc.release(departed_key, departed_bytes, granule)).is_complete());
+        assert!((shared_alloc.release(departed_value, departed_bytes, granule)).is_complete());
     }
     assert_eq!(
         shared_stats.snapshot().mapped_bytes,
@@ -955,15 +955,15 @@ fn shared_peers_survive_request_local_private_fallback() {
     for (key_ptr, value_ptr) in indep_ptrs {
         // SAFETY: live allocations from `indep_alloc`, no CUDA work in flight.
         unsafe {
-            indep_alloc.deallocate(key_ptr, alloc_bytes, granule);
-            indep_alloc.deallocate(value_ptr, alloc_bytes, granule);
+            assert!((indep_alloc.release(key_ptr, alloc_bytes, granule)).is_complete());
+            assert!((indep_alloc.release(value_ptr, alloc_bytes, granule)).is_complete());
         }
     }
     for (key_ptr, value_ptr, bytes) in shared_ptrs.into_iter().flatten() {
         // SAFETY: live allocations from `shared_alloc`, no CUDA work in flight.
         unsafe {
-            shared_alloc.deallocate(key_ptr, bytes, granule);
-            shared_alloc.deallocate(value_ptr, bytes, granule);
+            assert!((shared_alloc.release(key_ptr, bytes, granule)).is_complete());
+            assert!((shared_alloc.release(value_ptr, bytes, granule)).is_complete());
         }
     }
     drop(key_prefix);

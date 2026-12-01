@@ -55,7 +55,7 @@ fn cycle<A: DeviceAllocator>(alloc: &A, bytes: usize, align: usize) {
             off += 4096;
         }
         black_box(base);
-        alloc.deallocate(ptr, bytes, align);
+        assert!((alloc.release(ptr, bytes, align)).is_complete());
     }
 }
 
@@ -72,7 +72,7 @@ fn bench_single_size(c: &mut Criterion) {
         // A budget large enough that nothing is ever rejected, and a floor of 1
         // so the cache retains every size under test rather than only those
         // above the shipped constant.
-        let cached = LargeAllocCache::with_floor(HostAllocator, 4 << 30, 1);
+        let cached = LargeAllocCache::with_floor(4 << 30, 1);
         // Prime the free list so the measured iterations are hits.
         cycle(&cached, bytes, 64);
         group.bench_with_input(BenchmarkId::new("cached", label(bytes)), &bytes, |b, &n| {
@@ -100,7 +100,7 @@ fn bench_interleaved(c: &mut Criterion) {
                 }
             });
         });
-        let cached = LargeAllocCache::with_floor(HostAllocator, 4 << 30, 1);
+        let cached = LargeAllocCache::with_floor(4 << 30, 1);
         for &n in &mix {
             cycle(&cached, n, 64);
         }
@@ -130,7 +130,7 @@ fn bench_threaded(c: &mut Criterion) {
                 });
             });
         });
-        let cached = Arc::new(LargeAllocCache::with_floor(HostAllocator, 4 << 30, 1));
+        let cached = Arc::new(LargeAllocCache::with_floor(4 << 30, 1));
         for _ in 0..8 {
             cycle(cached.as_ref(), bytes, 64);
         }

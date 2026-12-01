@@ -120,7 +120,7 @@ fn an_allocation_commits_a_granule_and_the_ledger_sees_it() {
     );
 
     // SAFETY: the pointer came from this allocator and is still live.
-    unsafe { allocator.deallocate(pointer, 4096, 256) };
+    unsafe { assert!((allocator.release(pointer, 4096, 256)).is_complete()) };
 
     assert_eq!(
         allocator.committed_and_reserved().0,
@@ -328,7 +328,7 @@ fn late_committed_ranges_hold_their_own_granule_reference() {
 
     let probe = allocator.allocate(4096, 256).expect("probe allocation");
     let granularity = allocator.committed_and_reserved().0;
-    unsafe { allocator.deallocate(probe, 4096, 256) };
+    unsafe { assert!((allocator.release(probe, 4096, 256)).is_complete()) };
     assert!(granularity >= 4096, "probe reveals a real granule");
 
     let kv_len = granularity + 4096;
@@ -343,14 +343,14 @@ fn late_committed_ranges_hold_their_own_granule_reference() {
     allocator
         .commit_allocation_range(kv, kv_len, 256, granularity, 4096)
         .expect("KV commits into the shared tail granule");
-    unsafe { allocator.deallocate(workspace, 4096, 256) };
+    unsafe { assert!((allocator.release(workspace, 4096, 256)).is_complete()) };
     assert_eq!(
         allocator.committed_and_reserved().0,
         granularity,
         "freeing the workspace must not unmap the KV-owned tail granule"
     );
 
-    unsafe { allocator.deallocate(kv, kv_len, 256) };
+    unsafe { assert!((allocator.release(kv, kv_len, 256)).is_complete()) };
     assert_eq!(allocator.committed_and_reserved().0, 0);
     assert_eq!(
         governor.used(Tier::Device),
@@ -374,7 +374,7 @@ fn partially_committed_free_does_not_release_neighbor_granules() {
 
     let probe = allocator.allocate(4096, 256).expect("probe allocation");
     let granularity = allocator.committed_and_reserved().0;
-    unsafe { allocator.deallocate(probe, 4096, 256) };
+    unsafe { assert!((allocator.release(probe, 4096, 256)).is_complete()) };
     assert!(granularity >= 4096, "probe reveals a real granule");
 
     let kv_len = granularity + 4096;
@@ -387,7 +387,7 @@ fn partially_committed_free_does_not_release_neighbor_granules() {
         .expect("workspace lands in KV's uncommitted tail granule");
     assert_eq!(allocator.committed_and_reserved().0, granularity * 2);
 
-    unsafe { allocator.deallocate(kv, kv_len, 256) };
+    unsafe { assert!((allocator.release(kv, kv_len, 256)).is_complete()) };
     assert_eq!(
         allocator.committed_and_reserved().0,
         granularity,
@@ -395,7 +395,7 @@ fn partially_committed_free_does_not_release_neighbor_granules() {
     );
     assert_eq!(governor.used(Tier::Device) as usize, granularity);
 
-    unsafe { allocator.deallocate(workspace, 4096, 256) };
+    unsafe { assert!((allocator.release(workspace, 4096, 256)).is_complete()) };
     assert_eq!(allocator.committed_and_reserved().0, 0);
     assert_eq!(governor.used(Tier::Device), 0);
 }
@@ -418,7 +418,7 @@ fn decommit_range_rolls_back_late_commits_without_releasing_prefix() {
 
     let probe = allocator.allocate(4096, 256).expect("probe allocation");
     let granularity = allocator.committed_and_reserved().0;
-    unsafe { allocator.deallocate(probe, 4096, 256) };
+    unsafe { assert!((allocator.release(probe, 4096, 256)).is_complete()) };
 
     let len = granularity * 3;
     let prefix = 0..granularity;
@@ -445,7 +445,7 @@ fn decommit_range_rolls_back_late_commits_without_releasing_prefix() {
     );
     assert_eq!(governor.used(Tier::Device) as usize, granularity);
 
-    unsafe { allocator.deallocate(pointer, len, 256) };
+    unsafe { assert!((allocator.release(pointer, len, 256)).is_complete()) };
     assert_eq!(allocator.committed_and_reserved().0, 0);
     assert_eq!(governor.used(Tier::Device), 0);
 }
@@ -463,7 +463,7 @@ fn decommit_misaligned_growth_tail_releases_new_granules_only() {
 
     let probe = allocator.allocate(4096, 256).expect("probe allocation");
     let granularity = allocator.committed_and_reserved().0;
-    unsafe { allocator.deallocate(probe, 4096, 256) };
+    unsafe { assert!((allocator.release(probe, 4096, 256)).is_complete()) };
 
     let old_bytes = 4096;
     let len = granularity * 3;
@@ -491,7 +491,7 @@ fn decommit_misaligned_growth_tail_releases_new_granules_only() {
     );
     assert_eq!(governor.used(Tier::Device) as usize, granularity);
 
-    unsafe { allocator.deallocate(pointer, len, 256) };
+    unsafe { assert!((allocator.release(pointer, len, 256)).is_complete()) };
     assert_eq!(allocator.committed_and_reserved().0, 0);
     assert_eq!(governor.used(Tier::Device), 0);
 }
@@ -546,7 +546,7 @@ fn committed_ranges_do_not_map_the_whole_virtual_allocation() {
     );
 
     // SAFETY: the pointer came from this allocator and is still live.
-    unsafe { allocator.deallocate(pointer, reserved, 256) };
+    unsafe { assert!((allocator.release(pointer, reserved, 256)).is_complete()) };
     assert_eq!(allocator.committed_and_reserved().0, 0);
     assert_eq!(governor.used(Tier::Device), 0);
 }
@@ -596,7 +596,7 @@ fn disjoint_tiny_ranges_report_and_commit_granule_rounded_bytes() {
         .expect("commit both granules");
     assert_eq!(allocator.committed_and_reserved().0 as u64, mapped);
     // SAFETY: whole-allocation release remains on the selected allocator.
-    unsafe { selected.deallocate(ptr, allocation_bytes, 256) };
+    unsafe { assert!((selected.release(ptr, allocation_bytes, 256)).is_complete()) };
 }
 
 /// Many small allocations share granules rather than each taking one.
@@ -634,7 +634,7 @@ fn small_allocations_share_granules_instead_of_each_taking_one() {
 
     for pointer in pointers {
         // SAFETY: each pointer came from this allocator and is live exactly once.
-        unsafe { allocator.deallocate(pointer, size, 256) };
+        unsafe { assert!((allocator.release(pointer, size, 256)).is_complete()) };
     }
     assert_eq!(allocator.committed_and_reserved().0, 0);
     assert_eq!(governor.used(Tier::Device), 0);
@@ -672,7 +672,7 @@ fn repeated_allocation_cycles_leak_neither_granules_nor_ledger_bytes() {
             .allocate(size, 256)
             .unwrap_or_else(|error| panic!("round {round} of {size} B: {error}"));
         // SAFETY: from this allocator, live, freed exactly once.
-        unsafe { allocator.deallocate(pointer, size, 256) };
+        unsafe { assert!((allocator.release(pointer, size, 256)).is_complete()) };
 
         assert_eq!(
             allocator.committed_and_reserved().0,
@@ -717,7 +717,7 @@ fn out_of_order_frees_return_every_granule() {
         let (pointer, size) = live[index];
         // SAFETY: from this allocator, live, freed exactly once -- each index
         // appears once in the order above.
-        unsafe { allocator.deallocate(pointer, size, 256) };
+        unsafe { assert!((allocator.release(pointer, size, 256)).is_complete()) };
     }
     live.clear();
 
@@ -761,7 +761,7 @@ fn live_allocations_do_not_overlap() {
 
     for (pointer, size) in pointers {
         // SAFETY: from this allocator, live, freed once.
-        unsafe { allocator.deallocate(pointer, size, 256) };
+        unsafe { assert!((allocator.release(pointer, size, 256)).is_complete()) };
     }
 }
 
@@ -830,7 +830,7 @@ fn adoption_records_committed_bytes_even_when_the_tier_is_over_limit() {
     );
 
     // SAFETY: the pointer came from this allocator and is still live.
-    unsafe { allocator.deallocate(pointer, 3 << 20, 256) };
+    unsafe { assert!((allocator.release(pointer, 3 << 20, 256)).is_complete()) };
     drop(existing);
 }
 
@@ -874,7 +874,7 @@ fn a_refused_allocation_commits_nothing() {
 
     for pointer in pointers {
         // SAFETY: from this allocator, live, freed once.
-        unsafe { allocator.deallocate(pointer, 1 << 20, 256) };
+        unsafe { assert!((allocator.release(pointer, 1 << 20, 256)).is_complete()) };
     }
     assert_eq!(governor.used(Tier::Device), 0);
 }

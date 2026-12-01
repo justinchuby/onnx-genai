@@ -1235,9 +1235,14 @@ impl DeviceAllocator for DenySecondSlotAllocator {
         }
         self.inner.allocate(bytes, align)
     }
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+    unsafe fn release(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
         // SAFETY: forwarding the exact allocation/layout originally issued here.
-        unsafe { self.inner.deallocate(ptr, bytes, align) };
+        unsafe { self.inner.release(ptr, bytes, align) }
     }
 }
 

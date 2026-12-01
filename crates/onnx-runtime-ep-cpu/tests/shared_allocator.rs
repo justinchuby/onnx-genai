@@ -34,11 +34,22 @@ impl DeviceAllocator for CountingAllocator {
         Ok(ptr)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+    unsafe fn release(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
         // SAFETY: forwarded unchanged from this method's own contract.
-        unsafe { self.inner.deallocate(ptr, bytes, align) };
-        self.deallocations.fetch_add(1, Ordering::Relaxed);
-        self.live_bytes.fetch_sub(bytes as u64, Ordering::Relaxed);
+        let outcome = unsafe { self.inner.release(ptr, bytes, align) };
+        if matches!(
+            outcome,
+            onnx_runtime_memory_api::AllocationReleaseOutcome::Complete { .. }
+        ) {
+            self.deallocations.fetch_add(1, Ordering::Relaxed);
+            self.live_bytes.fetch_sub(bytes as u64, Ordering::Relaxed);
+        }
+        outcome
     }
 
     fn device(&self) -> DeviceKey {
@@ -185,7 +196,12 @@ fn a_refusal_from_the_supplied_allocator_keeps_its_reason() {
             })
         }
 
-        unsafe fn deallocate(&self, _ptr: NonNull<u8>, _bytes: usize, _align: usize) {
+        unsafe fn release(
+            &self,
+            _ptr: NonNull<u8>,
+            _bytes: usize,
+            _align: usize,
+        ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
             unreachable!("nothing was ever allocated");
         }
 
@@ -233,9 +249,14 @@ fn a_third_party_provider_can_put_its_standing_pool_on_the_governor() {
         fn allocate(&self, bytes: usize, align: usize) -> Result<NonNull<u8>, MemoryError> {
             HostAllocator.allocate(bytes, align)
         }
-        unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+        unsafe fn release(
+            &self,
+            ptr: NonNull<u8>,
+            bytes: usize,
+            align: usize,
+        ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
             // SAFETY: forwarded unchanged from this method's own contract.
-            unsafe { HostAllocator.deallocate(ptr, bytes, align) };
+            unsafe { HostAllocator.release(ptr, bytes, align) }
         }
         fn device(&self) -> DeviceKey {
             DeviceKey::HOST

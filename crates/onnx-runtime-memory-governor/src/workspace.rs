@@ -1199,10 +1199,7 @@ mod tests {
             *self.0.lock().unwrap() = Some((ptr.as_ptr() as usize, bytes, alignment));
             Ok(ptr)
         }
-        unsafe fn deallocate(&self, ptr: std::ptr::NonNull<u8>, bytes: usize, alignment: usize) {
-            unsafe { HostAllocator.deallocate(ptr, bytes, alignment) };
-            self.0.lock().unwrap().take();
-        }
+
         unsafe fn release(
             &self,
             _: std::ptr::NonNull<u8>,
@@ -1268,10 +1265,13 @@ mod tests {
             // production settlement is fabricated and no later operation uses it.
             if let Some((ptr, bytes, alignment)) = allocator.0.lock().unwrap().take() {
                 unsafe {
-                    HostAllocator.deallocate(
-                        std::ptr::NonNull::new(ptr as *mut u8).unwrap(),
-                        bytes,
-                        alignment,
+                    assert!(
+                        (HostAllocator.release(
+                            std::ptr::NonNull::new(ptr as *mut u8).unwrap(),
+                            bytes,
+                            alignment,
+                        ))
+                        .is_complete()
                     )
                 };
             }

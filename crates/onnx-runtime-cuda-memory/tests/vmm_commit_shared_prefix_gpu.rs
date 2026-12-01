@@ -323,7 +323,7 @@ fn n_sequences_share_one_pinned_prefix_charged_once_alive_until_last() {
     while sequences.len() > 1 {
         let ptr = sequences.pop().unwrap();
         // SAFETY: from this allocator, still live, no CUDA work in flight.
-        unsafe { allocator.deallocate(ptr, granule * SEQ_GRANULES, granule) };
+        unsafe { assert!((allocator.release(ptr, granule * SEQ_GRANULES, granule)).is_complete()) };
     }
     let survivor = sequences[0];
     let last_read = read_host(survivor.as_ptr() as u64, PROBE_LEN);
@@ -332,7 +332,9 @@ fn n_sequences_share_one_pinned_prefix_charged_once_alive_until_last() {
         "the final sharer must still read the shared prefix"
     );
     // SAFETY: last live sharer from this allocator.
-    unsafe { allocator.deallocate(survivor, granule * SEQ_GRANULES, granule) };
+    unsafe {
+        assert!((allocator.release(survivor, granule * SEQ_GRANULES, granule)).is_complete())
+    };
 
     drop(allocator);
     let torn_down = stats.snapshot();
@@ -415,7 +417,7 @@ fn admitting_a_sharer_costs_only_private_bytes() {
 
     drop(prefix);
     // SAFETY: live pointer from this allocator, no CUDA work in flight.
-    unsafe { allocator.deallocate(ptr, bytes, granule) };
+    unsafe { assert!((allocator.release(ptr, bytes, granule)).is_complete()) };
 }
 
 /// A stray write into a shared prefix faults loudly and non-stickily (Q3
@@ -508,7 +510,7 @@ fn a_write_into_a_shared_prefix_faults_and_the_context_survives() {
     }));
 
     // SAFETY: live pointer from this allocator, no CUDA work in flight.
-    unsafe { allocator.deallocate(ptr, bytes, granule) };
+    unsafe { assert!((allocator.release(ptr, bytes, granule)).is_complete()) };
     drop(prefix);
     result.unwrap();
 }
@@ -638,10 +640,10 @@ fn unsupported_shared_prefix_requests_error_rather_than_mismap() {
 
     // SAFETY: live pointers from this allocator, no CUDA work in flight.
     unsafe {
-        allocator.deallocate(a, bytes, granule);
-        allocator.deallocate(b, bytes, granule);
-        allocator.deallocate(c, bytes, granule);
-        allocator.deallocate(healthy, bytes, granule);
+        assert!((allocator.release(a, bytes, granule)).is_complete());
+        assert!((allocator.release(b, bytes, granule)).is_complete());
+        assert!((allocator.release(c, bytes, granule)).is_complete());
+        assert!((allocator.release(healthy, bytes, granule)).is_complete());
     }
     drop(prefix);
     drop(allocator);
@@ -710,7 +712,7 @@ fn repeated_precommitted_fallback_reuses_without_leaking() {
             "cycle {cycle} private fallback must not contaminate the shared prefix"
         );
 
-        unsafe { allocator.deallocate(private, bytes, granule) };
+        unsafe { assert!((allocator.release(private, bytes, granule)).is_complete()) };
         let after = stats.snapshot();
         assert_eq!(
             after.mapped_bytes, granule as u64,
@@ -801,7 +803,7 @@ fn one_and_two_granule_prefix_boundaries_map_and_cleanup() {
             "the final bytes of the {prefix_granules}-granule prefix must be shared"
         );
 
-        unsafe { allocator.deallocate(sequence, bytes, granule) };
+        unsafe { assert!((allocator.release(sequence, bytes, granule)).is_complete()) };
         drop(prefix);
         assert_eq!(stats.snapshot().quarantined_bytes, 0);
     }
@@ -906,7 +908,7 @@ fn foreign_device_and_authority_prefixes_are_not_free_and_are_rejected() {
         "foreign-device and foreign-authority refusals must not disturb a healthy peer"
     );
 
-    unsafe { allocator_a.deallocate(healthy, 2 * granule, granule) };
+    unsafe { assert!((allocator_a.release(healthy, 2 * granule, granule)).is_complete()) };
     drop(prefix);
     drop(wrong_authority);
     drop(wrong_device);

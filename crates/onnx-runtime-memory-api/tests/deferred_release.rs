@@ -123,12 +123,6 @@ impl DeviceAllocator for RecordingAllocator {
         Ok(ptr)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
-        self.record(ptr.as_ptr() as usize);
-        // SAFETY: forwarded unchanged from this method's contract.
-        unsafe { HostAllocator.deallocate(ptr, bytes, align) };
-    }
-
     unsafe fn release(
         &self,
         ptr: NonNull<u8>,
@@ -143,13 +137,13 @@ impl DeviceAllocator for RecordingAllocator {
             ReleaseMode::Complete => {
                 self.record(address);
                 // SAFETY: the exact live allocation prepared for release.
-                unsafe { HostAllocator.deallocate(ptr, bytes, align) };
+                unsafe { assert!((HostAllocator.release(ptr, bytes, align)).is_complete()) };
                 AllocationReleaseOutcome::complete(ReleaseAccounting::eager(bytes as u64))
             }
             ReleaseMode::CompleteWithUnmapped(unmapped) => {
                 self.record(address);
                 // SAFETY: the exact live allocation prepared for release.
-                unsafe { HostAllocator.deallocate(ptr, bytes, align) };
+                unsafe { assert!((HostAllocator.release(ptr, bytes, align)).is_complete()) };
                 AllocationReleaseOutcome::complete(ReleaseAccounting::new(bytes as u64, unmapped))
             }
             ReleaseMode::PartialQuarantine { unmapped, retained } => {
@@ -355,7 +349,9 @@ impl Fixture {
             // SAFETY: the exact address, size and alignment the recording
             // allocator handed out; the runtime has stopped tracking it as live
             // and quarantined ownership is by construction unaliased.
-            unsafe { self.allocator.deallocate(ptr, record.bytes, record.align) };
+            unsafe {
+                assert!((HostAllocator.release(ptr, record.bytes, record.align)).is_complete())
+            };
         }
         retained.len()
     }
@@ -440,7 +436,7 @@ fn a_dropped_adopted_allocation_is_quarantined_not_freed() {
     // Give the host allocation back so the test leaks nothing.
     // SAFETY: the quarantined allocation was never released, and nothing else
     // can reach it now.
-    unsafe { HostAllocator.deallocate(ptr, 256, 32) };
+    unsafe { assert!((HostAllocator.release(ptr, 256, 32)).is_complete()) };
 }
 
 #[test]
@@ -925,7 +921,7 @@ fn device_loss_refuses_preparation_and_keeps_the_owner() {
     drop(owning);
     // SAFETY: the exact address, size and alignment the recording allocator
     // handed out; the runtime has given up ownership and no handle survives.
-    unsafe { fixture.allocator.deallocate(abandoned, 4096, 64) };
+    unsafe { assert!((HostAllocator.release(abandoned, 4096, 64)).is_complete()) };
 }
 
 #[test]

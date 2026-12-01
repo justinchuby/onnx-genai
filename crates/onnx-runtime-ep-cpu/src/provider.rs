@@ -1220,8 +1220,15 @@ impl ExecutionProvider for CpuExecutionProvider {
         // from `self.context.memory` in `allocate` (invariant #2); `into_raw` consumed
         // the owning handle so no alias remains, and this is the single free of
         // that allocation.
-        unsafe { self.context.memory.deallocate(ptr, size, align) };
-        Ok(())
+        let outcome = unsafe { self.context.memory.release(ptr, size, align) };
+        if outcome.is_complete() {
+            Ok(())
+        } else {
+            std::mem::forget(std::sync::Arc::clone(&self.context.memory));
+            Err(EpError::KernelFailed(format!(
+                "CPU raw Host allocation at {ptr:p} retained {size} bytes after release: {outcome:?}; allocator/context remain pinned because physical release was not proven"
+            )))
+        }
     }
 
     /// Host upload, parallelised above a calibrated size.

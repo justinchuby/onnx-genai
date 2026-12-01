@@ -2588,8 +2588,17 @@ impl CudaVmmAllocator {
             Ok(commit) => commit,
             Err(error) => {
                 // SAFETY: this exact live allocation has not escaped.
-                unsafe { self.deallocate(ptr, bytes, align) };
-                return Err(error);
+                let outcome = unsafe { self.release(ptr, bytes, align) };
+                return if outcome.is_complete() {
+                    Err(error)
+                } else {
+                    Err(MemoryError::AllocationOwnershipRetained {
+                        tier: self.device.tier.name(),
+                        requested: bytes as u64,
+                        reason: format!("mapped allocation failed: {error}"),
+                        outcome: Box::new(outcome),
+                    })
+                };
             }
         };
         Ok(onnx_runtime_memory_api::MappedAllocation {
@@ -2613,7 +2622,7 @@ impl CudaVmmAllocator {
 // SAFETY: every pointer handed out lies inside this allocator's reservation,
 // in a span removed from the free list and recorded in `live`, so no two live
 // allocations overlap. The granules under a span stay mapped while its
-// reference count is non-zero, so the memory remains valid until `deallocate`.
+// reference count is non-zero, so the memory remains valid until terminal release.
 // `device` names the CUDA device the reservation belongs to.
 impl DeviceAllocator for CudaVmmAllocator {
     fn allocate(&self, bytes: usize, align: usize) -> Result<NonNull<u8>, MemoryError> {
@@ -2624,21 +2633,6 @@ impl DeviceAllocator for CudaVmmAllocator {
             align,
             std::slice::from_ref(&full),
         )
-    }
-
-    /// Migration adapter. Delegates to [`release`](Self::release) so a
-    /// quarantined address can never come back through the shorter path.
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
-        // SAFETY: forwarded under this method's identical contract.
-        let _ = unsafe { self.release(ptr, bytes, align) };
-    }
-
-    /// Migration adapter reporting only the mapped-axis refund. Zero is a
-    /// valid answer and never means the release failed; use
-    /// [`release`](Self::release) to tell complete from quarantined.
-    unsafe fn deallocate_with_unmapped(&self, ptr: NonNull<u8>, bytes: usize, align: usize) -> u64 {
-        // SAFETY: forwarded under this method's identical contract.
-        unsafe { self.release(ptr, bytes, align) }.unmapped_bytes()
     }
 
     /// Whole-allocation release with honest terminal state.

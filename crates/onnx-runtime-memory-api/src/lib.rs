@@ -142,6 +142,17 @@ pub enum MemoryError {
         /// What the backing allocator said.
         reason: String,
     },
+    /// Physical ownership may remain after an allocation/rollback failure.
+    /// Callers must retain provisional funding and the allocating mechanism.
+    #[error(
+        "allocation of {requested} {tier} bytes retained ownership after {reason}: {outcome:?}; retain capacity and the allocator/context until physical release is proven"
+    )]
+    AllocationOwnershipRetained {
+        tier: &'static str,
+        requested: u64,
+        reason: String,
+        outcome: Box<AllocationReleaseOutcome>,
+    },
     /// A valid request obtained no backing because storage or address space was
     /// unavailable. No ownership was created and the allocator context remains
     /// usable. Optional optimizations may retain their existing allocation.

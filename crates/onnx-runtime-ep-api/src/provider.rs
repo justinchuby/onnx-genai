@@ -3199,7 +3199,7 @@ mod tests {
                 .contains("allocate capture workspace through this provider")
         );
         drop(pin);
-        owner.release_now().unwrap();
+        assert!(owner.release_now().unwrap().is_complete());
     }
 
     /// Give back the host bytes a test deliberately left quarantined.
@@ -3224,7 +3224,9 @@ mod tests {
             // `HostAllocator` handed out, the runtime has stopped tracking it as
             // live, and quarantined ownership is by construction not aliased by
             // any surviving handle.
-            unsafe { HostAllocator.deallocate(ptr, record.bytes, record.align) };
+            unsafe {
+                assert!((HostAllocator.release(ptr, record.bytes, record.align)).is_complete())
+            };
         }
         quarantined.len()
     }
@@ -3337,7 +3339,7 @@ mod tests {
             assert_eq!(governor.used(Tier::Host), 128);
             owner = returned;
         }
-        (*owner).release_now().unwrap();
+        assert!((*owner).release_now().unwrap().is_complete());
         assert_eq!(governor.used(Tier::Host), 0);
     }
 
@@ -3528,7 +3530,7 @@ mod tests {
                 // No synthetic release outcome or early quota refund is used.
                 // SAFETY: raw preserves the original allocation's provenance;
                 // neither the consumed owner nor any view can access it again.
-                unsafe { HostAllocator.deallocate(raw, 64, 16) };
+                unsafe { assert!((HostAllocator.release(raw, 64, 16)).is_complete()) };
                 assert_eq!(books.used(Tier::Host), 64);
                 manager
                     .invalidate_device(DeviceKey::HOST, "test backing physically released")

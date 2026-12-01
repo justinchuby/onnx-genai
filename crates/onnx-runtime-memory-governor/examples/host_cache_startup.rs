@@ -1,6 +1,6 @@
 //! Isolated-process startup probe: run under `/usr/bin/time -l` on macOS.
 //! Copy this same source into the baseline tree for an identical control.
-use onnx_runtime_memory_api::{DeviceAllocator, HostAllocator};
+use onnx_runtime_memory_api::DeviceAllocator;
 use onnx_runtime_memory_governor::LargeAllocCache;
 use std::hint::black_box;
 
@@ -10,9 +10,9 @@ fn main() {
     );
     let budget = 64 * 1024 * 1024;
     let cache = match mode.as_str() {
-        "construct" | "small" => LargeAllocCache::new(HostAllocator, budget),
-        "disabled" => LargeAllocCache::new(HostAllocator, 0),
-        "explicit" => LargeAllocCache::with_floor(HostAllocator, budget, 4096),
+        "construct" | "small" => LargeAllocCache::new(budget),
+        "disabled" => LargeAllocCache::new(0),
+        "explicit" => LargeAllocCache::with_floor(budget, 4096),
         _ => panic!("unknown mode {mode:?}; use construct, disabled, small or explicit"),
     };
     if mode != "construct" {
@@ -25,7 +25,7 @@ fn main() {
             unsafe {
                 std::ptr::write_volatile(ptr.as_ptr(), 0x5a);
                 std::ptr::write_volatile(ptr.as_ptr().add(bytes - 1), 0xa5);
-                cache.deallocate(ptr, bytes, 64);
+                assert!((cache.release(ptr, bytes, 64)).is_complete());
             }
         }
     }

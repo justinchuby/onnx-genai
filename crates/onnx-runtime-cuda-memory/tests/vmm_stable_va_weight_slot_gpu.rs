@@ -263,12 +263,12 @@ fn captured_read_from_stable_va_tracks_repaged_physical_granules() {
         );
 
         // SAFETY: `filler` came from this allocator and is unused by CUDA work.
-        unsafe { allocator.deallocate(filler, GRANULE, 256) };
+        unsafe { assert!((allocator.release(filler, GRANULE, 256)).is_complete()) };
     }));
 
     // SAFETY: both came from this allocator; all copies were synchronous.
-    unsafe { allocator.deallocate(slot, GRANULE, 256) };
-    unsafe { allocator.deallocate(output, GRANULE, 256) };
+    unsafe { assert!((allocator.release(slot, GRANULE, 256)).is_complete()) };
+    unsafe { assert!((allocator.release(output, GRANULE, 256)).is_complete()) };
     destroy_stream(stream);
     let _ = &governor;
     result.unwrap();

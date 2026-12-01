@@ -242,7 +242,7 @@ fn shared_granule_is_charged_once_and_freed_to_zero_in_the_real_ledger() {
 
     for ptr in live {
         // SAFETY: each pointer came from this allocator and is still live.
-        unsafe { allocator.deallocate(ptr, ALLOC_BYTES, 256) };
+        unsafe { assert!((allocator.release(ptr, ALLOC_BYTES, 256)).is_complete()) };
     }
 
     // The mapping refcount returned to zero: no granule is mapped any more, so

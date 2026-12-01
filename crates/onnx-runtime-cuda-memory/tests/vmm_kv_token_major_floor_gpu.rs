@@ -150,7 +150,7 @@ fn token_major_reservation_commits_one_granule_per_sequence() {
     );
 
     // SAFETY: `ptr` came from this arena; no CUDA work references it.
-    unsafe { arena.deallocate(ptr, reservation, GRANULE) };
+    unsafe { assert!((arena.release(ptr, reservation, GRANULE)).is_complete()) };
     let (after, _) = arena.committed_and_reserved();
     assert_eq!(
         after, 0,
@@ -245,7 +245,7 @@ fn head_major_fixed_stride_commits_one_granule_per_object() {
 
     for ptr in ptrs {
         // SAFETY: each `ptr` came from this arena; no CUDA work references it.
-        unsafe { arena.deallocate(ptr, per_object_stride, GRANULE) };
+        unsafe { assert!((arena.release(ptr, per_object_stride, GRANULE)).is_complete()) };
     }
     let (after, _) = arena.committed_and_reserved();
     assert_eq!(after, 0, "releasing every object returns every granule");

@@ -16,8 +16,13 @@ impl DeviceAllocator for ThirdPartyVirtual {
         self.ordinary.allocate(bytes, align)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
-        unsafe { self.ordinary.deallocate(ptr, bytes, align) };
+    unsafe fn release(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
+        unsafe { self.ordinary.release(ptr, bytes, align) }
     }
 
     fn device(&self) -> DeviceKey {
@@ -92,8 +97,13 @@ impl DeviceAllocator for ThirdPartyShared {
         self.ordinary.allocate(bytes, align)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
-        unsafe { self.ordinary.deallocate(ptr, bytes, align) };
+    unsafe fn release(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
+        unsafe { self.ordinary.release(ptr, bytes, align) }
     }
 
     fn device(&self) -> DeviceKey {
@@ -162,7 +172,7 @@ fn third_party_capabilities_are_independently_discoverable_after_erasure() {
     let ptr = backing
         .allocate_committed(64, 16, std::slice::from_ref(&initial))
         .expect("third-party virtual allocation");
-    unsafe { virtual_allocator.deallocate(ptr, 64, 16) };
+    unsafe { assert!((virtual_allocator.release(ptr, 64, 16)).is_complete()) };
 
     let shared_allocator: Arc<dyn DeviceAllocator> = Arc::new(ThirdPartyShared {
         ordinary: HostAllocator,

@@ -1126,16 +1126,6 @@ impl DeviceAllocator for TeardownTrackedAllocator {
         self.inner.allocate(bytes, align)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
-        // SAFETY: delegated under the identical allocator contract.
-        unsafe { self.inner.deallocate(ptr, bytes, align) };
-    }
-
-    unsafe fn deallocate_with_unmapped(&self, ptr: NonNull<u8>, bytes: usize, align: usize) -> u64 {
-        // SAFETY: delegated under the identical allocator contract.
-        unsafe { self.inner.deallocate_with_unmapped(ptr, bytes, align) }
-    }
-
     unsafe fn release(
         &self,
         ptr: NonNull<u8>,
@@ -1548,17 +1538,28 @@ impl CudaAllocationDomain {
                     requested,
                 ),
                 |context| {
-                    let allocation = {
+                    let result = {
                         let mut grant = grant.borrow_mut();
                         let grant = grant.as_mut().expect("growth grant is live until commit");
-                        arena
-                            .allocate_committed_with_capacity(
-                                size,
-                                alignment,
-                                std::slice::from_ref(&full),
-                                grant.physical_capacity(),
-                            )
-                            .map_err(AllocationStepError::from)?
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| arena.allocate_committed_with_capacity(
+                            size, alignment, std::slice::from_ref(&full), grant.physical_capacity(),
+                        ))).unwrap_or_else(|_| Err(onnx_runtime_memory_api::MemoryError::AllocationOwnershipRetained {
+                            tier: onnx_runtime_memory_api::Tier::Device.name(), requested: size as u64,
+                            reason: "CUDA mapped backing allocator panicked before publication".into(),
+                            outcome: Box::new(AllocationReleaseOutcome::completion_unknown(0, size, alignment)),
+                        }))
+                    };
+                    let allocation = match result {
+                        Ok(allocation) => allocation,
+                        Err(error @ onnx_runtime_memory_api::MemoryError::AllocationOwnershipRetained { .. }) => {
+                            grant.borrow_mut().take().expect("growth grant remains provisional").retain_unknown();
+                            // This unpublished allocation has no observer that
+                            // can settle its attribution. Pin the actual zone
+                            // owner as well as the manager's provisional funds.
+                            std::mem::forget(Arc::clone(&self.attribution));
+                            return Err(AllocationStepError::from(error));
+                        }
+                        Err(error) => return Err(AllocationStepError::from(error)),
                     };
                     additional_owned.set(allocation.additional_owned_bytes);
                     newly_mapped.set(allocation.newly_mapped_bytes);
@@ -1573,8 +1574,10 @@ impl CudaAllocationDomain {
                             // releasing the growth-operation guard.
                             // SAFETY: this is the exact unique allocation just
                             // returned by `arena`.
-                            let outcome =
-                                unsafe { arena.release(allocation.allocation, size, alignment) };
+                            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                // SAFETY: this exact allocation has no other owner.
+                                unsafe { arena.release(allocation.allocation, size, alignment) }
+                            })).unwrap_or_else(|_| AllocationReleaseOutcome::completion_unknown(allocation.allocation.as_ptr() as usize, size, alignment));
                             if outcome.is_complete() {
                                 Err(error)
                             } else {
@@ -1586,6 +1589,7 @@ impl CudaAllocationDomain {
                                     .newly_mapped_bytes
                                     .saturating_sub(outcome.unmapped_bytes());
                                 let settlement = grant.settle_retained_bytes(retained_mapped);
+                                std::mem::forget(Arc::clone(&self.attribution));
                                 Err(AllocationStepError::retained(format!(
                                     "could not publish mapped-capacity ownership ({error}); \
                                      structured rollback left {} byte(s) retained and {} byte(s) \
@@ -6758,9 +6762,14 @@ extern "C" __global__ void spin_delay(long long spin) {
         ) -> std::result::Result<NonNull<u8>, onnx_runtime_memory_api::MemoryError> {
             onnx_runtime_memory_api::HostAllocator.allocate(bytes, align)
         }
-        unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+        unsafe fn release(
+            &self,
+            ptr: NonNull<u8>,
+            bytes: usize,
+            align: usize,
+        ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
             // SAFETY: this allocator delegates each exact live layout to HostAllocator.
-            unsafe { onnx_runtime_memory_api::HostAllocator.deallocate(ptr, bytes, align) };
+            unsafe { onnx_runtime_memory_api::HostAllocator.release(ptr, bytes, align) }
         }
     }
 
@@ -7565,7 +7574,7 @@ extern "C" __global__ void write_after_delay(unsigned int* out, long long spin) 
             }
             // SAFETY: `ptr` is this arena's live SCRATCH_BYTES/256 allocation,
             // freed exactly once here.
-            unsafe { arena.deallocate(ptr, SCRATCH_BYTES, 256) };
+            unsafe { assert!((arena.release(ptr, SCRATCH_BYTES, 256)).is_complete()) };
         };
 
         // Warm up: the first cycle creates and maps the granule, then retains

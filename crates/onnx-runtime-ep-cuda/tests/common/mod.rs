@@ -732,14 +732,31 @@ impl DeviceAllocator for ExternalEagerAllocator {
             })
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, _bytes: usize, _align: usize) {
-        let _ = self.context.bind_to_thread();
-        // SAFETY: the pointer came from `allocate` on this allocator and the
-        // caller's contract guarantees a single free.
-        let _ = unsafe {
+    unsafe fn release(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        _align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
+        if let Err(error) = self.context.bind_to_thread() {
+            return onnx_runtime_memory_api::AllocationReleaseOutcome::failed(format!(
+                "CUDA context binding before release failed: {error}; retain this allocation and retry in its device context"
+            ));
+        }
+        // SAFETY: the caller passes the unique live allocation issued here.
+        match unsafe {
             cudarc::driver::result::free_sync(ptr.as_ptr() as cudarc::driver::sys::CUdeviceptr)
-        };
-        self.frees.fetch_add(1, Ordering::Relaxed);
+        } {
+            Ok(()) => {
+                self.frees.fetch_add(1, Ordering::Relaxed);
+                onnx_runtime_memory_api::AllocationReleaseOutcome::complete(
+                    onnx_runtime_memory_api::ReleaseAccounting::eager(bytes as u64),
+                )
+            }
+            Err(error) => onnx_runtime_memory_api::AllocationReleaseOutcome::failed(format!(
+                "CUDA free failed: {error}; retain the allocation until device release succeeds"
+            )),
+        }
     }
 
     fn device(&self) -> DeviceKey {
