@@ -93,7 +93,7 @@ pub use provider::{
     GraphKernelClaims, GraphKernelCompiler, GraphKernelRequest, GraphKernelScope,
     HostPayloadFunding, HostToDeviceCopier, HostWorkspaceExecutionProof, NestedGraphPolicy,
     RawDeviceAllocationSiteStats, SealedDeviceAllocation, StructuralCaptureDecline,
-    SynchronousHostWorkspace, WorkspaceAllocation, WorkspaceUpgradeAttempts,
+    SynchronousHostWorkspace, TensorBodyRequest, WorkspaceAllocation, WorkspaceUpgradeAttempts,
 };
 pub use registry::{EpRegistry, KernelFactory, OpKey, OpRegistry};
 pub use tensor::{

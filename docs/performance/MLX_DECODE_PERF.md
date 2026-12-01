@@ -124,3 +124,28 @@ is about memory safety on long prompts, not throughput.)
 The EP-side `mlx_compile` (onnxruntime-mlx) lands independently and removes most
 of the host graph-build overhead; these onnx-genai items address the KV/boundary/
 sampling/speculative side that the EP cannot own.
+
+
+## Tensor-body GPU validation (2026-12-01)
+
+The explicit tensor-body compiler can now use an ORT plugin EP directly. A
+complete body must be claimed as one region; CPU fallback and split claims are
+rejected. On Apple M1 Max, the real MLX plugin executed a FLOAT gate/up MatMul,
+standard SwiGLU and down MatMul body, changing weights and group rows (1/3/2)
+after one compilation. Reversed input/output boundaries were checked against
+CPU with a relative/absolute tolerance of 1e-5. This is a small arithmetic/ABI
+correctness probe; model throughput, mixed CPU/GPU layer execution and overlap
+have not been measured by this test.
+
+Use an MLX plugin compiled against headers compatible with the native host and
+run where Metal devices are accessible:
+
+```sh
+NXRT_MLX_PLUGIN_PATH=/path/to/libonnxruntime_mlx_ep.dylib \
+  cargo test -p onnx-runtime-session --lib \
+  executor::native_graph_tests::mlx_tensor_body_executes_runtime_experts_without_cpu_fallback \
+  -- --ignored --exact --test-threads=1
+```
+
+The test is explicitly ignored in GPU-less runs and requires the real plugin
+path when selected. It never substitutes a CPU-typed mock for this GPU check.

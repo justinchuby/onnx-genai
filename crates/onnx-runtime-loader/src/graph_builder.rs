@@ -5,6 +5,7 @@
 //! initializers, and interning symbolic dims that share a protobuf name.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use onnx_runtime_ir::{
     Attribute, DataType, Dim, Graph, ModelFunction, ModelFunctionKey, Node, NodeId, Shape,
@@ -54,7 +55,8 @@ pub(crate) fn build_graph(
     model: &ModelProto,
     function_loading: FunctionLoading<'_>,
 ) -> Result<BuiltGraph, LoaderError> {
-    let model_functions = build_model_function_catalog(model)?;
+    let model_metadata: Arc<[onnx::StringStringEntryProto]> = model.metadata_props.clone().into();
+    let model_functions = build_model_function_catalog(model, &model_metadata)?;
     // Runtime loading explicitly lowers function calls. Fidelity loading keeps
     // the source call graph intact and carries the declarations in the IR.
     let inlined = match function_loading {
@@ -68,6 +70,7 @@ pub(crate) fn build_graph(
 
     let mut graph = Graph::new();
     graph.ir_version = Some(model.ir_version);
+    graph.model_metadata_props = model_metadata;
     graph.model_functions = model_functions;
 
     graph.opset_imports = import_opsets(&model.opset_import, "model")?;
@@ -84,6 +87,7 @@ pub(crate) fn build_graph(
 
 fn build_model_function_catalog(
     model: &ModelProto,
+    model_metadata: &Arc<[onnx::StringStringEntryProto]>,
 ) -> Result<HashMap<ModelFunctionKey, ModelFunction>, LoaderError> {
     let mut functions: HashMap<ModelFunctionKey, ModelFunction> = HashMap::new();
     for func in &model.functions {
@@ -133,7 +137,7 @@ fn build_model_function_catalog(
             node: func.node.clone(),
             ..Default::default()
         };
-        let mut body = build_subgraph(&gp, Some(model.ir_version))?;
+        let mut body = build_subgraph(&gp, Some(model.ir_version), model_metadata.clone())?;
         body.opset_imports = import_opsets(&func.opset_import, &function_label(&key))?;
         onnx_runtime_ir::pattern::MatchSession::new(&body).map_err(|error| {
             LoaderError::GraphBuild(format!(
@@ -671,13 +675,19 @@ pub(crate) fn convert_attribute(
                 .collect::<Result<_, _>>()?,
         ),
         AT::Graph => match ap.g.as_ref() {
-            Some(g) => Attribute::Graph(Box::new(build_subgraph(g, graph.ir_version)?)),
+            Some(g) => Attribute::Graph(Box::new(build_subgraph(
+                g,
+                graph.ir_version,
+                graph.model_metadata_props.clone(),
+            )?)),
             None => return Ok(None),
         },
         AT::Graphs => Attribute::Graphs(
             ap.graphs
                 .iter()
-                .map(|body| build_subgraph(body, graph.ir_version))
+                .map(|body| {
+                    build_subgraph(body, graph.ir_version, graph.model_metadata_props.clone())
+                })
                 .collect::<Result<_, _>>()?,
         ),
         AT::TypeProto => match ap.tp.as_ref() {
@@ -698,12 +708,22 @@ pub(crate) fn convert_attribute(
         // Field-presence fallback when `type` is UNDEFINED.
         AT::Undefined => {
             if let Some(g) = ap.g.as_ref() {
-                Attribute::Graph(Box::new(build_subgraph(g, graph.ir_version)?))
+                Attribute::Graph(Box::new(build_subgraph(
+                    g,
+                    graph.ir_version,
+                    graph.model_metadata_props.clone(),
+                )?))
             } else if !ap.graphs.is_empty() {
                 Attribute::Graphs(
                     ap.graphs
                         .iter()
-                        .map(|body| build_subgraph(body, graph.ir_version))
+                        .map(|body| {
+                            build_subgraph(
+                                body,
+                                graph.ir_version,
+                                graph.model_metadata_props.clone(),
+                            )
+                        })
                         .collect::<Result<_, _>>()?,
                 )
             } else if let Some(t) = ap.t.as_ref() {
@@ -728,9 +748,14 @@ pub(crate) fn convert_attribute(
     Ok(Some((ap.name.clone(), attr)))
 }
 
-fn build_subgraph(gp: &GraphProto, ir_version: Option<i64>) -> Result<Graph, LoaderError> {
+fn build_subgraph(
+    gp: &GraphProto,
+    ir_version: Option<i64>,
+    model_metadata: Arc<[onnx::StringStringEntryProto]>,
+) -> Result<Graph, LoaderError> {
     let mut graph = Graph::new();
     graph.ir_version = ir_version;
+    graph.model_metadata_props = model_metadata;
     build_graph_proto(&mut graph, gp, false)?;
     Ok(graph)
 }

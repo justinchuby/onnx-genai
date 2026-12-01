@@ -2,6 +2,7 @@
 //! topological ordering, and validation (see `docs/architecture/ORT2.md` §3.3 and §3.5).
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::arena::Arena;
 use crate::dtype::DataType;
@@ -22,6 +23,9 @@ pub struct Graph {
     /// Model IR version, inherited by nested bodies; `None` for graphs built
     /// without a ModelProto. IR versions before 4 forbid initializer overrides.
     pub ir_version: Option<i64>,
+    /// Original model-level custom properties, in source order. Graph-backed
+    /// compilers retain these through extraction; nested ABI scopes inherit them.
+    pub model_metadata_props: Arc<[crate::onnx::StringStringEntryProto]>,
     pub nodes: Arena<NodeId, Node>,
     pub values: Arena<ValueId, Value>,
     /// Graph inputs, in order. These have no producer.

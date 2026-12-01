@@ -530,6 +530,7 @@ pub(super) struct HostNode {
 #[repr(C)]
 pub(super) struct HostGraph {
     ir_version: i64,
+    model_metadata: Arc<[onnx_runtime_ir::onnx::StringStringEntryProto]>,
     opsets: Vec<(CString, i64)>,
     parent: *const ort::OrtNode,
     values: HashMap<ValueId, Box<HostValueInfo>>,
@@ -611,6 +612,7 @@ struct HostGraphScope<'a> {
     opsets: &'a HashMap<String, u64>,
     values: &'a HashMap<String, *const ort::OrtValueInfo>,
     ir_version: Option<i64>,
+    model_metadata: Arc<[onnx_runtime_ir::onnx::StringStringEntryProto]>,
 }
 
 impl HostGraph {
@@ -628,6 +630,7 @@ impl HostGraph {
                 opsets: &HashMap::new(),
                 values: &HashMap::new(),
                 ir_version: None,
+                model_metadata: graph.model_metadata_props.clone(),
             },
         )
     }
@@ -655,6 +658,7 @@ impl HostGraph {
                 opsets: &HashMap::new(),
                 values: &HashMap::new(),
                 ir_version: None,
+                model_metadata: graph.model_metadata_props.clone(),
             },
         )
     }
@@ -809,6 +813,7 @@ impl HostGraph {
                             opsets: &scope_opsets,
                             values: &lexical_values,
                             ir_version,
+                            model_metadata: inherited.model_metadata.clone(),
                         },
                     )
                     .map_err(|reason| format!("node {node_id:?} subgraph {attribute}: {reason}"))?,
@@ -856,6 +861,7 @@ impl HostGraph {
         opsets.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(Self {
             ir_version: ir_version.unwrap_or(0),
+            model_metadata: inherited.model_metadata,
             opsets,
             parent: ptr::null(),
             values,
@@ -1013,6 +1019,10 @@ pub(super) fn ort_api() -> *const ort::OrtApi {
         ValueInfo_IsConstantInitializer: Some(host_value_info_is_constant_initializer),
         ValueInfo_GetValueProducer: Some(host_value_info_get_value_producer),
         Graph_GetOnnxIRVersion: Some(host_graph_ir_version),
+        Graph_GetModelMetadata: Some(host_graph_model_metadata),
+        ReleaseModelMetadata: Some(host_release_model_metadata),
+        GetAllocatorWithDefaultOptions: Some(host_default_allocator),
+        ModelMetadataLookupCustomMetadataMap: Some(host_model_metadata_lookup),
         Graph_GetNumOperatorSets: Some(host_graph_num_opsets),
         Graph_GetOperatorSets: Some(host_graph_opsets),
         Graph_GetNumInputs: Some(host_graph_get_num_inputs),
@@ -1060,6 +1070,143 @@ fn ort_ep_api() -> *const ort::OrtEpApi {
         EpGraphSupportInfo_AddNodesToFuse: Some(host_ep_graph_support_info_add_nodes_to_fuse),
         ..Default::default()
     })
+}
+
+// ORT's default allocator here serves small ABI metadata strings only.
+// Inference scratch continues through the configured, funded HostScratch seam.
+// A size header avoids an unbounded pointer registry and keeps Alloc/Free paired.
+const ABI_ALLOC_ALIGNMENT: usize = 16;
+const ABI_ALLOC_HEADER: usize = 16;
+unsafe extern "C" fn metadata_alloc(_: *mut ort::OrtAllocator, bytes: usize) -> *mut c_void {
+    let Some(size) = bytes.max(1).checked_add(ABI_ALLOC_HEADER) else {
+        return ptr::null_mut();
+    };
+    let Ok(layout) = std::alloc::Layout::from_size_align(size, ABI_ALLOC_ALIGNMENT) else {
+        return ptr::null_mut();
+    };
+    // SAFETY: nonzero, addressable layout; the header and payload fit this allocation.
+    unsafe {
+        let memory = std::alloc::alloc(layout);
+        if memory.is_null() {
+            return ptr::null_mut();
+        }
+        memory.cast::<usize>().write(size);
+        memory.add(ABI_ALLOC_HEADER).cast()
+    }
+}
+unsafe extern "C" fn metadata_free(_: *mut ort::OrtAllocator, memory: *mut c_void) {
+    if memory.is_null() {
+        return;
+    }
+    // SAFETY: the allocator ABI requires a live pointer from metadata_alloc.
+    unsafe {
+        let base = memory.cast::<u8>().sub(ABI_ALLOC_HEADER);
+        let size = base.cast::<usize>().read();
+        let layout = std::alloc::Layout::from_size_align_unchecked(size, ABI_ALLOC_ALIGNMENT);
+        std::alloc::dealloc(base, layout);
+    }
+}
+unsafe extern "C" fn metadata_allocator_info(
+    _: *const ort::OrtAllocator,
+) -> *const ort::OrtMemoryInfo {
+    (&HOST_CPU_MEMORY_INFO as *const u8).cast()
+}
+unsafe extern "C" fn host_default_allocator(out: *mut *mut ort::OrtAllocator) -> ort::OrtStatusPtr {
+    if out.is_null() {
+        return status_error(
+            "GetAllocatorWithDefaultOptions: null output; supply allocator output storage",
+        );
+    }
+    static ALLOCATOR: OnceLock<ort::OrtAllocator> = OnceLock::new();
+    let allocator = ALLOCATOR.get_or_init(|| ort::OrtAllocator {
+        version: ort::ORT_API_VERSION,
+        Alloc: Some(metadata_alloc),
+        Free: Some(metadata_free),
+        Info: Some(metadata_allocator_info),
+        Reserve: Some(metadata_alloc),
+        ..Default::default()
+    });
+    // SAFETY: static callback table remains live; plugins must not mutate it.
+    unsafe { *out = (allocator as *const ort::OrtAllocator).cast_mut() };
+    ptr::null_mut()
+}
+struct HostModelMetadata(Arc<[onnx_runtime_ir::onnx::StringStringEntryProto]>);
+unsafe extern "C" fn host_graph_model_metadata(
+    graph: *const ort::OrtGraph,
+    out: *mut *mut ort::OrtModelMetadata,
+) -> ort::OrtStatusPtr {
+    if graph.is_null() || out.is_null() {
+        return status_error(
+            "Graph_GetModelMetadata: null graph/output; supply a live graph and metadata output",
+        );
+    }
+    // SAFETY: graph belongs to this Host projection; the Arc makes the returned
+    // metadata independent of graph teardown, as required by the release ABI.
+    unsafe {
+        *out = Box::into_raw(Box::new(HostModelMetadata(
+            graph_from_ptr(graph).model_metadata.clone(),
+        )))
+        .cast()
+    };
+    ptr::null_mut()
+}
+unsafe extern "C" fn host_release_model_metadata(metadata: *mut ort::OrtModelMetadata) {
+    if !metadata.is_null() {
+        // SAFETY: paired with this host's Graph_GetModelMetadata allocation.
+        unsafe { drop(Box::from_raw(metadata.cast::<HostModelMetadata>())) };
+    }
+}
+unsafe extern "C" fn host_model_metadata_lookup(
+    metadata: *const ort::OrtModelMetadata,
+    allocator: *mut ort::OrtAllocator,
+    key: *const c_char,
+    out: *mut *mut c_char,
+) -> ort::OrtStatusPtr {
+    if metadata.is_null() || allocator.is_null() || key.is_null() || out.is_null() {
+        return status_error(
+            "ModelMetadataLookupCustomMetadataMap: null metadata, allocator, key or output; supply live ABI handles",
+        );
+    }
+    // SAFETY: all handles are borrowed for this call; the caller owns the output
+    // using the allocator it supplied. Missing keys are represented by null.
+    unsafe {
+        *out = ptr::null_mut();
+        let key = CStr::from_ptr(key).to_bytes();
+        let properties = &(*metadata.cast::<HostModelMetadata>()).0;
+        let mut matches = properties
+            .iter()
+            .filter(|entry| entry.key.as_bytes() == key);
+        let Some(property) = matches.next() else {
+            return ptr::null_mut();
+        };
+        if matches.next().is_some() {
+            return status_error(
+                "ModelMetadataLookupCustomMetadataMap: duplicate custom metadata key; provide unique model metadata keys",
+            );
+        }
+        let value = match CString::new(property.value.as_str()) {
+            Ok(value) => value,
+            Err(_) => {
+                return status_error(
+                    "ModelMetadataLookupCustomMetadataMap: custom metadata value contains NUL and cannot be returned as a C string; use a NUL-free value",
+                );
+            }
+        };
+        let Some(allocate) = (*allocator).Alloc else {
+            return status_error(
+                "ModelMetadataLookupCustomMetadataMap: allocator has no Alloc callback; supply a valid allocator",
+            );
+        };
+        let destination = allocate(allocator, value.as_bytes_with_nul().len()).cast::<c_char>();
+        if destination.is_null() {
+            return status_error(
+                "ModelMetadataLookupCustomMetadataMap: allocator declined metadata string storage; free memory or provide a working allocator",
+            );
+        }
+        ptr::copy_nonoverlapping(value.as_ptr(), destination, value.as_bytes_with_nul().len());
+        *out = destination;
+    }
+    ptr::null_mut()
 }
 
 unsafe extern "C" fn host_get_ep_api() -> *const ort::OrtEpApi {
@@ -2510,6 +2657,86 @@ unsafe extern "C" fn host_ep_graph_support_info_add_nodes_to_fuse(
 mod tests {
     use super::*;
     use onnx_runtime_ir::{Node, static_shape};
+
+    #[test]
+    fn model_metadata_callbacks_preserve_owner_lookup_and_allocator_contracts() {
+        let mut graph = Graph::new();
+        graph.model_metadata_props = [
+            ("unicode", "专家"),
+            ("empty", ""),
+            ("invalid", "a\0b"),
+            ("duplicate", "1"),
+            ("duplicate", "2"),
+        ]
+        .into_iter()
+        .map(
+            |(key, value)| onnx_runtime_ir::onnx::StringStringEntryProto {
+                key: key.into(),
+                value: value.into(),
+            },
+        )
+        .collect();
+        let host = HostGraph::new(&graph).unwrap();
+        // SAFETY: use only this host's valid API handles; every returned status,
+        // metadata owner and allocation is released by its paired callback.
+        unsafe {
+            let api = &*host_get_api(ort::ORT_API_VERSION);
+            let mut metadata = ptr::null_mut();
+            assert!(
+                (api.Graph_GetModelMetadata.unwrap())(host.as_ort_graph(), &mut metadata).is_null()
+            );
+            drop(host);
+            drop(graph);
+            let mut allocator = ptr::null_mut();
+            assert!((api.GetAllocatorWithDefaultOptions.unwrap())(&mut allocator).is_null());
+            for (key, expected) in [
+                (c"unicode", Some("专家")),
+                (c"empty", Some("")),
+                (c"missing", None),
+            ] {
+                let mut value = ptr::null_mut();
+                assert!(
+                    (api.ModelMetadataLookupCustomMetadataMap.unwrap())(
+                        metadata,
+                        allocator,
+                        key.as_ptr(),
+                        &mut value
+                    )
+                    .is_null()
+                );
+                if let Some(expected) = expected {
+                    assert_eq!(CStr::from_ptr(value).to_str().unwrap(), expected);
+                    ((*allocator).Free.unwrap())(allocator, value.cast());
+                } else {
+                    assert!(value.is_null());
+                }
+            }
+            for key in [c"invalid", c"duplicate"] {
+                let mut value = ptr::null_mut();
+                let status = (api.ModelMetadataLookupCustomMetadataMap.unwrap())(
+                    metadata,
+                    allocator,
+                    key.as_ptr(),
+                    &mut value,
+                );
+                assert!(!status.is_null());
+                assert!(value.is_null());
+                (api.ReleaseStatus.unwrap())(status);
+            }
+            for bytes in [0, 1, 17, 4096] {
+                let memory = ((*allocator).Alloc.unwrap())(allocator, bytes);
+                assert!(!memory.is_null());
+                assert_eq!(memory as usize % ABI_ALLOC_ALIGNMENT, 0);
+                if bytes != 0 {
+                    ptr::write_bytes(memory, 0xa5, bytes);
+                }
+                ((*allocator).Free.unwrap())(allocator, memory);
+            }
+            assert!(((*allocator).Alloc.unwrap())(allocator, usize::MAX).is_null());
+            ((*allocator).Free.unwrap())(allocator, ptr::null_mut());
+            (api.ReleaseModelMetadata.unwrap())(metadata);
+        }
+    }
 
     #[test]
     fn initializer_constness_uses_ir_mutability_semantics() {

@@ -1,6 +1,8 @@
 use super::native_graph::{NativeGraphCompiler, NativeGraphKernel};
 use super::*;
-use onnx_runtime_ep_api::{EpConfig, GraphKernelRequest, GraphKernelScope, KernelSizedOutput};
+use onnx_runtime_ep_api::{
+    EpConfig, GraphKernelRequest, GraphKernelScope, KernelSizedOutput, TensorBodyRequest,
+};
 use onnx_runtime_ir::{TensorData, static_shape};
 
 fn provider(weights: Arc<WeightStore>) -> Arc<CpuExecutionProvider> {
@@ -871,26 +873,55 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
     let combined = graph.create_named_value("combined", DataType::Float32, static_shape([2, 2]));
     graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![combined]));
     graph.add_output(combined);
-    let mut body = graph
-        .isolate_region(
-            &[down, first, activation],
-            &[x, first_weight, down_weight],
-            &[y],
-        )
-        .unwrap();
-    // Single-expert operands are runtime views, never initializers that could
-    // materialize or upload a complete bank during graph compilation.
-    for program in [&mut body, &mut graph] {
-        program.initializers.remove(&first_weight);
-        program.initializers.remove(&down_weight);
-        program.set_inputs(vec![x, first_weight, down_weight]);
+    // Deliberately unavailable whole-bank declarations: a tensor-body
+    // compiler must not read or materialize these runtime boundary operands.
+    for (id, shape) in [(first_weight, vec![2, 3]), (down_weight, vec![3, 2])] {
+        graph.set_initializer(
+            id,
+            onnx_runtime_ir::WeightRef::External {
+                path: std::path::PathBuf::from("/nonexistent/nxrt-runtime-expert-bank.bin"),
+                offset: 0,
+                length: 24,
+                dtype: DataType::Float32,
+                dims: shape,
+            },
+        );
     }
-    let mut cpu = CpuExecutionProvider::new();
-    cpu.initialize(&EpConfig::default()).unwrap();
-    let ep: Arc<dyn ExecutionProvider> = Arc::new(cpu);
     let weights = Arc::new(WeightStore::new());
-    let mut full = Executor::build(graph, weights.clone(), ep.clone(), None).unwrap();
-    let mut expert = Executor::build(body, weights, ep, None).unwrap();
+    let ep = provider(weights.clone());
+    // Reorder runtime slots independently from source node operands.
+    let expert = ep
+        .get_tensor_body_kernel(TensorBodyRequest {
+            scope: GraphKernelScope::Unscoped,
+            graph: &graph,
+            nodes: &[down, first, activation],
+            inputs: &[down_weight, x, first_weight],
+            outputs: &[y],
+        })
+        .unwrap();
+    {
+        let native = expert
+            .as_ref()
+            .as_any()
+            .downcast_ref::<NativeGraphKernel>()
+            .unwrap();
+        let executor = native.executor.lock().unwrap();
+        assert!(executor.graph.initializers.is_empty());
+        assert!(
+            !executor
+                .graph
+                .nodes
+                .values()
+                .any(|node| node.op_type == "Neg" || node.op_type == "If")
+        );
+        assert!(Arc::ptr_eq(&executor.weights, &weights));
+    }
+    for value in [first_weight, down_weight] {
+        graph.initializers.remove(&value);
+    }
+    graph.set_inputs(vec![x, first_weight, down_weight]);
+    let leaf = ep.fork_for_native_execution().unwrap();
+    let mut full = Executor::build(graph, weights, leaf, None).unwrap();
     for (values, first_values, down_values) in [
         (
             [1., 2., -3., 4.],
@@ -911,11 +942,240 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
             ("first_weight", &first_tensor),
             ("down_weight", &down_tensor),
         ];
-        let actual = expert.run(&bindings).unwrap()[0].to_vec_f32();
+        assert!(
+            expert
+                .execute_kernel_sized(
+                    &[
+                        view(&down_tensor, &[2, 1]),
+                        view(&first_tensor, &[3, 1]),
+                        view(&first_tensor, &[3, 1])
+                    ],
+                    &[true],
+                    None,
+                )
+                .is_err(),
+            "bad activation geometry must fail without retaining its scoped input views"
+        );
+        let actual = floats(
+            &expert
+                .execute_kernel_sized(
+                    &[
+                        view(&down_tensor, &[2, 1]),
+                        view(&input, &[2, 1]),
+                        view(&first_tensor, &[3, 1]),
+                    ],
+                    &[true],
+                    None,
+                )
+                .unwrap(),
+        );
         let expected = full.run(&bindings).unwrap()[0].to_vec_f32();
         assert_eq!(
             actual.iter().map(|x| (-x).to_bits()).collect::<Vec<_>>(),
             expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
         );
+    }
+}
+
+#[test]
+fn tensor_body_compilation_rejects_invalid_regions_and_missing_compilers() {
+    let ep = provider(Arc::new(WeightStore::new()));
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    graph.add_input(x);
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+    let node = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+    graph.add_output(y);
+    fn error(ep: &dyn ExecutionProvider, request: TensorBodyRequest<'_>) -> String {
+        match ep.get_tensor_body_kernel(request) {
+            Ok(_) => panic!("invalid tensor body unexpectedly compiled"),
+            Err(error) => error.to_string(),
+        }
+    }
+    let missing = error(
+        ep.as_ref(),
+        TensorBodyRequest {
+            scope: GraphKernelScope::Unscoped,
+            graph: &graph,
+            nodes: &[node],
+            inputs: &[],
+            outputs: &[y],
+        },
+    );
+    assert!(
+        missing.contains("boundary omits dependency") && missing.contains("tensor body"),
+        "{missing}"
+    );
+    graph.node_mut(node).op_type = "UnsupportedExpertBody".into();
+    let unsupported = error(
+        ep.as_ref(),
+        TensorBodyRequest {
+            scope: GraphKernelScope::Unscoped,
+            graph: &graph,
+            nodes: &[node],
+            inputs: &[x],
+            outputs: &[y],
+        },
+    );
+    assert!(
+        unsupported.contains("UnsupportedExpertBody") && unsupported.contains("opset 24"),
+        "{unsupported}"
+    );
+    let cpu = CpuExecutionProvider::new();
+    let unsupported = match cpu.get_tensor_body_kernel(TensorBodyRequest {
+        scope: GraphKernelScope::Unscoped,
+        graph: &graph,
+        nodes: &[node],
+        inputs: &[x],
+        outputs: &[y],
+    }) {
+        Ok(_) => panic!("provider has no compiler"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        unsupported.contains("no compiler") && unsupported.contains("GraphKernelCompiler"),
+        "{unsupported}"
+    );
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH and a real Apple GPU"]
+fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH")
+        .expect("set NXRT_MLX_PLUGIN_PATH to the real MLX plugin library");
+    let host = provider(Arc::new(WeightStore::new()));
+    let ep =
+        crate::PluginExecutionProvider::new(path.into(), None, "mlx_test", "mlx", host.clone())
+            .unwrap();
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 29);
+    let rows = graph.intern_symbol("expert_rows");
+    let shape = vec![Dim::Symbolic(rows), Dim::Static(2)];
+    let x = graph.create_named_value("x", DataType::Float32, shape.clone());
+    let first = graph.create_named_value("first_weight", DataType::Float32, static_shape([2, 2]));
+    let up = graph.create_named_value("up_weight", DataType::Float32, static_shape([2, 2]));
+    let down = graph.create_named_value("down_weight", DataType::Float32, static_shape([2, 2]));
+    graph.set_inputs(vec![x, first, up, down]);
+    let gate = graph.create_named_value("gate", DataType::Float32, shape.clone());
+    let gate_node = graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(x), Some(first)],
+        vec![gate],
+    ));
+    let linear = graph.create_named_value("linear", DataType::Float32, shape.clone());
+    let up_node = graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(x), Some(up)],
+        vec![linear],
+    ));
+    let activated = graph.create_named_value("activated", DataType::Float32, shape.clone());
+    let mut activation = Node::new(
+        NodeId(0),
+        "SwiGLU",
+        vec![Some(gate), Some(linear)],
+        vec![activated],
+    );
+    activation
+        .attributes
+        .insert("alpha".into(), Attribute::Float(1.3));
+    let activation = graph.insert_node(activation);
+    let y = graph.create_named_value("y", DataType::Float32, shape);
+    let down_node = graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(activated), Some(down)],
+        vec![y],
+    ));
+    graph.set_outputs(vec![y, activated]);
+    let mut rejected = graph.clone();
+    let unsupported = rejected.create_named_value(
+        "unsupported_output",
+        DataType::Float32,
+        rejected.value(y).shape.clone(),
+    );
+    let unsupported_node = rejected.insert_node(Node::new(
+        NodeId(0),
+        "UnsupportedExpertBody",
+        vec![Some(y)],
+        vec![unsupported],
+    ));
+    rejected.set_outputs(vec![unsupported, activated]);
+    let refusal = match ep.get_tensor_body_kernel(TensorBodyRequest {
+        scope: GraphKernelScope::Unscoped,
+        graph: &rejected,
+        nodes: &[gate_node, up_node, activation, down_node, unsupported_node],
+        inputs: &[down, x, up, first],
+        outputs: &[unsupported, activated],
+    }) {
+        Ok(_) => panic!("partial MLX coverage must not fall back to CPU"),
+        Err(error) => error.to_string(),
+    };
+    assert!(refusal.contains("requires one complete claim"), "{refusal}");
+    let body = ep
+        .get_tensor_body_kernel(TensorBodyRequest {
+            scope: GraphKernelScope::Unscoped,
+            graph: &graph,
+            nodes: &[gate_node, up_node, activation, down_node],
+            inputs: &[down, x, up, first],
+            outputs: &[y, activated],
+        })
+        .unwrap();
+    let leaf = host.fork_for_native_execution().unwrap();
+    let mut reference = Executor::build(graph, Arc::new(WeightStore::new()), leaf, None).unwrap();
+    for (expert, count) in [1usize, 3, 2].into_iter().enumerate() {
+        let values: Vec<f32> = (0..count * 2).map(|i| (i as f32 - 2.) * 0.2).collect();
+        let x = Tensor::from_f32(&[count, 2], &values).unwrap();
+        let scale = expert as f32 + 1.;
+        let first = Tensor::from_f32(&[2, 2], &[scale, -0.4, 0.3, 0.8]).unwrap();
+        let up = Tensor::from_f32(&[2, 2], &[0.7, scale, -0.2, 0.5]).unwrap();
+        let down = Tensor::from_f32(&[2, 2], &[-0.6, 0.9, scale, 0.4]).unwrap();
+        let expected = reference
+            .run(&[
+                ("x", &x),
+                ("first_weight", &first),
+                ("up_weight", &up),
+                ("down_weight", &down),
+            ])
+            .unwrap();
+        let mut actual = vec![f32::NAN; count * 2];
+        let mut intermediate = vec![f32::NAN; count * 2];
+        let shape = [count, 2];
+        let output = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(actual.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &[2, 1],
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        let activated_output = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(intermediate.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &[2, 1],
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        body.execute(
+            &[
+                view(&down, &[2, 1]),
+                view(&x, &[2, 1]),
+                view(&up, &[2, 1]),
+                view(&first, &[2, 1]),
+            ],
+            &mut [output, activated_output],
+        )
+        .unwrap();
+        for (actual, reference) in [actual, intermediate].iter().zip(&expected) {
+            let expected = reference.to_vec_f32();
+            for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+                assert!(
+                    actual.is_finite()
+                        && (actual - expected).abs() <= 1e-5 * expected.abs().max(1.),
+                    "expert {expert} row-width index {index}: MLX {actual} vs CPU {expected}"
+                );
+            }
+        }
     }
 }

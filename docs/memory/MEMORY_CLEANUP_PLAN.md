@@ -4700,3 +4700,36 @@ claims control-flow owners, not arbitrary CUDA tensor bodies. Next work must
 preserve recognized GroupedMatMul activation mathematics, expose the factory's
 complete body with selected expert slices, and execute it through operation-wide
 resources before heterogeneous placement/overlap can be claimed.
+
+
+### Explicit CPU and plugin tensor-body compilation, including MLX
+
+`TensorBodyRequest` sends the complete source graph plus explicit region nodes,
+runtime input slots and ordered outputs. Its shared `isolate` rule checks closure
+and fixed-width boundaries and strips runtime initializer declarations before
+source capability checks or compilation. The native compiler reuses its existing
+Executor, WeightStore and hook-free provider context; control-flow and tensor
+bodies share compilation helpers without synthesizing a control-flow owner.
+
+Plugin bodies use the existing ORT graph ABI. Before plugin Compile, require one
+claim covering every body node; partial/split coverage fails explicitly. Each
+returned kernel owns an independent plan and compiled slot permutation, leaving
+the parent plan intact. Static output views are exclusive reborrows; dynamic
+output requests/results preserve the same explicit ordering.
+
+Real MLX validation on M1 Max runs FLOAT MatMul gate/up -> standard SwiGLU -> down
+with changing runtime weights and row counts 1/3/2, reversed input slots and two
+outputs in reversed order. Results match CPU within the declared tolerance, and
+partial MLX claims are rejected. This validates a synchronous GPU body. Factory
+export of recognized GroupedMatMul bodies, routed-layer driver integration,
+operation-wide Host/device scratch, staging and overlap remain outstanding.
+MLX's internal GPU allocation is still managed by MLX; this change does not
+claim governor coverage for plugin payloads.
+
+The MLX probe exposed missing native Graph_GetModelMetadata ABI support. Model
+custom properties now survive load/default encoding/extraction and share one
+immutable owner across nested scopes and function bodies. The graph metadata
+handle has independent lifetime, and lookup uses the caller's allocator. The
+small default metadata allocator implements paired Alloc/Reserve/Free without a
+pointer registry. Inference scratch retains the existing funded HostScratch
+route; no metadata lookup or new quota request is added to routed execution.

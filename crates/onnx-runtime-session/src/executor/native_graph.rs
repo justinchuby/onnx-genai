@@ -1,7 +1,9 @@
 //! General graph kernels reuse the native executor and its control-flow engine.
 //! No provider-local interpreter or foreign pointer owner is introduced here.
 use super::*;
-use onnx_runtime_ep_api::{GraphKernelCompiler, GraphKernelRequest, KernelSizedOutput};
+use onnx_runtime_ep_api::{
+    GraphKernelCompiler, GraphKernelRequest, KernelSizedOutput, TensorBodyRequest,
+};
 
 /// Compile tensor-boundary native control flow over an explicit immutable source.
 /// The source is retained verbatim; unavailable body-local storage is declined,
@@ -86,6 +88,14 @@ impl NativeGraphCompiler {
             program.sparse_initializers.remove(value);
         }
         program.set_inputs(runtime);
+        self.prepare_program(program, provider)
+    }
+
+    fn prepare_program(
+        &self,
+        program: Graph,
+        provider: &dyn ExecutionProvider,
+    ) -> onnx_runtime_ep_api::Result<PreparedGraph> {
         if program.inputs.iter().chain(&program.outputs).any(|&value| {
             program
                 .value(value)
@@ -261,7 +271,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                 shapes.len()
             )));
         }
-        let mut graph = match self.prepare(request.graph, request.node, leaf_provider.as_ref())? {
+        let graph = match self.prepare(request.graph, request.node, leaf_provider.as_ref())? {
             PreparedGraph::Ready(graph) => *graph,
             PreparedGraph::Declined(reason) => {
                 return Err(EpError::KernelFailed(format!(
@@ -270,9 +280,55 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                 )));
             }
         };
+        self.compile_program(
+            graph,
+            request.inputs,
+            request.node.outputs.len(),
+            leaf_provider,
+            &format!("native graph node #{}", request.node.id.0),
+        )
+    }
+
+    fn compile_tensor_body(
+        &self,
+        request: TensorBodyRequest<'_>,
+        leaf_provider: Arc<dyn ExecutionProvider>,
+    ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
+        if !leaf_provider.device_id().is_host_accessible() {
+            return Err(EpError::KernelFailed("native tensor-body compilation requires a host-accessible provider; use a device tensor-body compiler for device execution".into()));
+        }
+        let graph = request.isolate()?;
+        let graph = match self.prepare_program(graph, leaf_provider.as_ref())? {
+            PreparedGraph::Ready(graph) => *graph,
+            PreparedGraph::Declined(reason) => {
+                return Err(EpError::KernelFailed(format!(
+                    "compile native tensor body: {reason}"
+                )));
+            }
+        };
+        let boundary: Vec<_> = request.inputs.iter().copied().map(Some).collect();
+        self.compile_program(
+            graph,
+            &boundary,
+            request.outputs.len(),
+            leaf_provider,
+            "native tensor body",
+        )
+    }
+}
+
+impl NativeGraphCompiler {
+    fn compile_program(
+        &self,
+        mut graph: Graph,
+        input_boundary: &[Option<ValueId>],
+        output_slots: usize,
+        leaf_provider: Arc<dyn ExecutionProvider>,
+        context: &str,
+    ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
         let mut inputs = Vec::new();
         for &value in &graph.inputs.clone() {
-            let slot = request.inputs.iter().position(|&input| input == Some(value)).ok_or_else(|| EpError::KernelFailed(format!("native graph node #{} has no ABI slot for capture {:?} (value#{}); send the complete graph and lexical input boundary", request.node.id.0, graph.value(value).name, value.0)))?;
+            let slot = input_boundary.iter().position(|&input| input == Some(value)).ok_or_else(|| EpError::KernelFailed(format!("{context} has no ABI slot for capture {:?} (value#{}); send the complete graph and lexical input boundary", graph.value(value).name, value.0)))?;
             let name = if let Some(name) = graph
                 .value(value)
                 .name
@@ -302,20 +358,15 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             false,
             Some(leaf_provider),
         )
-        .map_err(|error| {
-            EpError::KernelFailed(format!(
-                "compile native graph node #{}: {error}",
-                request.node.id.0
-            ))
-        })?;
+        .map_err(|error| EpError::KernelFailed(format!("compile {context}: {error}")))?;
         if executor.execution_provider_fallback_report().is_some() {
             return Err(EpError::KernelFailed("native graph compilation changed execution providers; decline this claim instead of switching resource contexts".into()));
         }
         Ok(Box::new(NativeGraphKernel {
             executor: std::sync::Mutex::new(executor),
             inputs,
-            input_slots: request.inputs.len(),
-            output_slots: request.node.outputs.len(),
+            input_slots: input_boundary.len(),
+            output_slots,
         }))
     }
 }
@@ -335,7 +386,7 @@ pub(super) struct NativeGraphKernel {
 }
 impl Kernel for NativeGraphKernel {
     fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> onnx_runtime_ep_api::Result<()> {
-        Err(EpError::KernelFailed("native control-flow graph requires kernel-sized output dispatch; invoke execute_kernel_sized with actual host input geometry".into()))
+        Err(EpError::KernelFailed("native graph requires kernel-sized output dispatch; invoke execute_kernel_sized with actual host input geometry".into()))
     }
     fn has_kernel_sized_outputs(&self) -> bool {
         true
@@ -386,9 +437,9 @@ impl Kernel for NativeGraphKernel {
             ));
         }
         let mut executor = self.executor.lock().map_err(|_| EpError::KernelFailed("native graph execution was poisoned by an earlier panic; rebuild the session before executing it again".into()))?;
-        let outputs = executor.run_scoped_host_inputs(&inputs).map_err(|error| {
-            EpError::KernelFailed(format!("execute native control-flow graph: {error}"))
-        })?;
+        let outputs = executor
+            .run_scoped_host_inputs(&inputs)
+            .map_err(|error| EpError::KernelFailed(format!("execute native graph: {error}")))?;
         if outputs.len() != requested.len() {
             return Err(EpError::KernelFailed(
                 "native graph output arity changed; preserve graph output slots during compilation"

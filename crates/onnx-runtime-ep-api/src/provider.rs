@@ -1186,6 +1186,48 @@ pub struct GraphKernelRequest<'a> {
     pub inputs: &'a [Option<ValueId>],
 }
 
+/// Explicit tensor computation region, with a runtime-only ordered input
+/// boundary. Send the complete original graph for topology inspection; `nodes`
+/// and `outputs` identify the closed body. Initializer declarations on `inputs`
+/// are removed before compilation: selected expert slices are rebound per call,
+/// never materialized as whole banks by a body compiler.
+pub struct TensorBodyRequest<'a> {
+    pub scope: GraphKernelScope,
+    pub graph: &'a Graph,
+    pub nodes: &'a [NodeId],
+    pub inputs: &'a [ValueId],
+    pub outputs: &'a [ValueId],
+}
+
+impl TensorBodyRequest<'_> {
+    /// Extract the source region with a fixed-width runtime boundary. Both
+    /// native and plugin compilers consume this one preparation rule.
+    pub fn isolate(&self) -> Result<Graph> {
+        let mut graph = self
+            .graph
+            .isolate_region(self.nodes, self.inputs, self.outputs)
+            .map_err(|error| EpError::KernelFailed(format!("compile tensor body: {error}")))?;
+        for value in self.inputs {
+            graph.initializers.remove(value);
+            graph.sparse_initializers.remove(value);
+        }
+        for &value in graph.inputs.iter().chain(&graph.outputs) {
+            if graph
+                .value(value)
+                .tensor_dtype()
+                .is_none_or(|dtype| dtype.bit_size() == 0)
+            {
+                return Err(EpError::KernelFailed(format!(
+                    "tensor body boundary value {value:?} ({:?}) requires fixed-width tensor metadata, got {:?}; bind a supported numeric tensor boundary",
+                    graph.value(value).name,
+                    graph.value(value).dtype
+                )));
+            }
+        }
+        Ok(graph)
+    }
+}
+
 /// Whether the host may partition nested bodies before querying their owner.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NestedGraphPolicy {
@@ -1213,6 +1255,21 @@ pub trait GraphKernelCompiler: Send + Sync {
         graph: &Graph,
         leaf_provider: &dyn ExecutionProvider,
     ) -> Result<Vec<NodeId>>;
+
+    /// Compile an explicitly requested, no-owner tensor body. This is distinct
+    /// from claiming a control-flow node; do not manufacture a synthetic owner.
+    /// Use the supplied leaf context and its existing allocation authorities.
+    fn compile_tensor_body(
+        &self,
+        request: TensorBodyRequest<'_>,
+        leaf_provider: Arc<dyn ExecutionProvider>,
+    ) -> Result<Box<dyn Kernel>> {
+        Err(EpError::KernelFailed(format!(
+            "provider '{}' graph compiler does not compile tensor body nodes {:?}; implement compile_tensor_body or select a compiler with this capability",
+            leaf_provider.name(),
+            request.nodes
+        )))
+    }
 
     fn compile(
         &self,
@@ -2714,6 +2771,16 @@ pub trait ExecutionProvider: Send + Sync {
             request.node.id.0,
             request.node.domain,
             request.node.op_type,
+        )))
+    }
+
+    /// Compile an explicit tensor region in this provider's existing context.
+    /// The compiler validates the complete region before preparing artifacts.
+    fn get_tensor_body_kernel(&self, request: TensorBodyRequest<'_>) -> Result<Box<dyn Kernel>> {
+        Err(EpError::KernelFailed(format!(
+            "provider '{}' has no tensor-body compiler for nodes {:?}; install a supporting graph compiler or select a provider with tensor-body compilation",
+            self.name(),
+            request.nodes
         )))
     }
 
