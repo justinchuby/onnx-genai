@@ -3244,7 +3244,7 @@ impl MatMulKernel {
         // SAFETY: the executor lends complete exclusive Host workspace, disjoint
         // from all views, for this blocking operation and its serial batches.
         let mut execution = unsafe { operation_plan.bind(workspace) }?;
-        let phase_bytes = operation_plan.selected_bytes(workspace);
+        let phase_bytes = execution.bytes();
         crate::trace::record_kernel_metrics(inputs, outputs, || {
             (numel(&geom.batch_shape) as u64)
                 .saturating_mul(geom.m as u64)
@@ -12979,9 +12979,11 @@ mod weight_cache_accounting {
             "AffineQuantizedGroupedMatMul" | "PackedGroupedMatMul" => NoWeightCache(
                 "decodes packed weights on demand in the dot product without prepacking",
             ),
-            onnx_runtime_ir::routed_moe::OP => NoWeightCache(
-                "borrows expert banks and decodes dot products into execution-local scratch without retaining transposes",
-            ),
+            onnx_runtime_ir::routed_moe::OP | onnx_runtime_ir::routed_moe::softmax_first::OP => {
+                NoWeightCache(
+                    "borrows expert banks and decodes dot products into execution-local scratch without retaining transposes",
+                )
+            }
 
             // Attention/MoE fusions call the shared GEMM on *activations*
             // (Q·K^T, ·V), whose operands are not graph-constant, so no
