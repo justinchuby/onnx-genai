@@ -5949,8 +5949,12 @@
       "additionalProperties": false,
       "description": "One package-relative tokenizer artifact.",
       "properties": {
+        "format": {
+          "$ref": "#/$defs/TokenizerArtifactFormat",
+          "description": "Explicit representation; a filename never selects a tokenizer parser."
+        },
         "location": {
-          "description": "Package-relative path of the artifact.",
+          "description": "Package-relative path of the artifact or containing GGUF file.",
           "minLength": 1,
           "type": "string"
         }
@@ -5959,6 +5963,21 @@
         "location"
       ],
       "type": "object"
+    },
+    "TokenizerArtifactFormat": {
+      "description": "Representation of a package tokenizer asset.\n\nGGUF embedded Hugging Face JSON is distinct from a GGML vocabulary: this\nselector does not authorize synthesizing another algorithm from token text.",
+      "oneOf": [
+        {
+          "const": "hugging_face_json",
+          "description": "A standalone Hugging Face tokenizer JSON document.",
+          "type": "string"
+        },
+        {
+          "const": "gguf_hugging_face_json",
+          "description": "The string value of `tokenizer.huggingface.json` in a GGUF container.",
+          "type": "string"
+        }
+      ]
     },
     "TokenizerFacts": {
       "additionalProperties": false,

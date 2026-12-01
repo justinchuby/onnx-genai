@@ -171,3 +171,38 @@ All alpha policies remain finite and nonzero; ordinary application preserves
 legacy declarations still work. GGUF zero/missing header alpha still requires
 explicit `scale_encoding: baked` unity; it never makes a zero manifest marker
 valid. GGUF and HF PEFT retain their existing loader identities.
+
+## Tokenizer source representations
+
+Schema `v1.23` adds an explicit `format` to `package.tokenizer.artifacts`.
+A standalone Hugging Face tokenizer JSON uses `hugging_face_json`; omission
+retains that representation for existing packages. The path extension does
+not select a parser.
+
+To load Hugging Face JSON embedded in a GGUF container, declare exactly one
+canonical tokenizer artifact:
+
+```yaml
+schema_version: v1.23
+package:
+  tokenizer:
+    byte_level: false
+    artifacts:
+    - location: assets/weights.gguf
+      format: gguf_hugging_face_json
+```
+
+This fragment describes the tokenizer source; the package must still declare
+its executable workflow and all other required metadata. The loader resolves
+the package-contained path, scans the GGUF header, and requires a STRING
+`tokenizer.huggingface.json`. It constructs the tokenizer directly from those
+bytes. Missing keys, other value types and invalid JSON fail with the source
+path. No temporary `tokenizer.json` is written, and container-side legacy EOS
+configuration files are not consulted. Declare numeric model/control token
+facts in `package.tokenizer.special_tokens`.
+
+The tokenizer owns its parsed model after loading. Header staging and opaque
+third-party tokenizer construction do not yet provide complete Host/process
+allocation accounting. This source format does not synthesize a tokenizer
+from `tokenizer.ggml.*` vocabularies or infer an executable graph from GGUF
+weights; those remain separate compatibility requirements.

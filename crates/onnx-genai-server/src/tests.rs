@@ -17318,3 +17318,6 @@ async fn model_props_total_slots_reports_real_owner_pool_and_native_slot_capabil
     .unwrap();
     check(state, 2, false).await;
 }
+
+#[cfg(feature = "native-backend")]
+mod tokenizer_source;
