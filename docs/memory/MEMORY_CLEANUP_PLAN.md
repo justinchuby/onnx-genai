@@ -4679,3 +4679,24 @@ This removes premature full-bank paging for explicit Host delivery; it does not
 implement selective GPU transfers, independently compiled GPU expert bodies,
 double buffering, GPU overlap, or performance validation. Ordinary strided Host
 sources can still require existing charged input snapshots.
+
+
+### Complete source-region extraction for compiled expert bodies
+
+`Graph::isolate_region` replaces the single-node extraction API with one explicit
+node/input/output boundary. Native control-flow compilation uses the same path.
+It keeps original operator attributes, internal data and lexical edges, nested
+bodies, output ordering and shared initializer owners. External dependencies
+must be explicit, including immutable constants; extraction never guesses extra
+producers or reads weight payloads. Its closure proof does not authorize source
+node deletion: fusion still needs its own escaping-use check.
+
+The CPU integration test compiles a complete first-projection/activation/down
+region with runtime single-expert operands, changes those operands after
+compilation and compares with the original surrounding graph. This is a source
+region/CPU execution prerequisite, not factory-exported expert compilation or
+integration into the routed layer driver. Current NativeGraphCompiler still
+claims control-flow owners, not arbitrary CUDA tensor bodies. Next work must
+preserve recognized GroupedMatMul activation mathematics, expose the factory's
+complete body with selected expert slices, and execute it through operation-wide
+resources before heterogeneous placement/overlap can be claimed.

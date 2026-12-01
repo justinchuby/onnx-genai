@@ -63,7 +63,11 @@ impl NativeGraphCompiler {
             }
         }
         let mut program = graph
-            .isolate_node(node.id, &boundary)
+            .isolate_region(
+                &[node.id],
+                &boundary,
+                &node.output_values().collect::<Vec<_>>(),
+            )
             .map_err(|error| EpError::KernelFailed(error.to_string()))?;
         let runtime: Vec<_> = boundary
             .into_iter()

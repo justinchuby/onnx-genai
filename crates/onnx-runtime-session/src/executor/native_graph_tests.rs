@@ -823,3 +823,99 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
         }
     }
 }
+
+#[test]
+fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
+    // The surrounding router/combine are intentionally outside this boundary.
+    // An expert body is a real closed graph, not a fabricated control-flow op.
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 24);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
+    graph.add_input(x);
+    let mut constant = |name: &str, shape: Vec<usize>, values: &[f32]| {
+        let id =
+            graph.create_named_value(name, DataType::Float32, static_shape(shape.iter().copied()));
+        graph.set_initializer(
+            id,
+            onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                shape,
+                values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            ))),
+        );
+        id
+    };
+    let first_weight = constant("first_weight", vec![2, 3], &[1., -2., 3., 4., 5., -6.]);
+    let down_weight = constant("down_weight", vec![3, 2], &[2., -1., 3., 4., -5., 6.]);
+    let first_result = graph.create_named_value("first", DataType::Float32, static_shape([2, 3]));
+    let first = graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(x), Some(first_weight)],
+        vec![first_result],
+    ));
+    let activated = graph.create_named_value("activated", DataType::Float32, static_shape([2, 3]));
+    let activation = graph.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(first_result)],
+        vec![activated],
+    ));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
+    let down = graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(activated), Some(down_weight)],
+        vec![y],
+    ));
+    let combined = graph.create_named_value("combined", DataType::Float32, static_shape([2, 2]));
+    graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![combined]));
+    graph.add_output(combined);
+    let mut body = graph
+        .isolate_region(
+            &[down, first, activation],
+            &[x, first_weight, down_weight],
+            &[y],
+        )
+        .unwrap();
+    // Single-expert operands are runtime views, never initializers that could
+    // materialize or upload a complete bank during graph compilation.
+    for program in [&mut body, &mut graph] {
+        program.initializers.remove(&first_weight);
+        program.initializers.remove(&down_weight);
+        program.set_inputs(vec![x, first_weight, down_weight]);
+    }
+    let mut cpu = CpuExecutionProvider::new();
+    cpu.initialize(&EpConfig::default()).unwrap();
+    let ep: Arc<dyn ExecutionProvider> = Arc::new(cpu);
+    let weights = Arc::new(WeightStore::new());
+    let mut full = Executor::build(graph, weights.clone(), ep.clone(), None).unwrap();
+    let mut expert = Executor::build(body, weights, ep, None).unwrap();
+    for (values, first_values, down_values) in [
+        (
+            [1., 2., -3., 4.],
+            [1., -2., 3., 4., 5., -6.],
+            [2., -1., 3., 4., -5., 6.],
+        ),
+        (
+            [0., -1., 2., 3.],
+            [-7., 2., 1., 3., -4., 5.],
+            [1., 3., -2., 4., 6., -5.],
+        ),
+    ] {
+        let input = Tensor::from_f32(&[2, 2], &values).unwrap();
+        let first_tensor = Tensor::from_f32(&[2, 3], &first_values).unwrap();
+        let down_tensor = Tensor::from_f32(&[3, 2], &down_values).unwrap();
+        let bindings = [
+            ("x", &input),
+            ("first_weight", &first_tensor),
+            ("down_weight", &down_tensor),
+        ];
+        let actual = expert.run(&bindings).unwrap()[0].to_vec_f32();
+        let expected = full.run(&bindings).unwrap()[0].to_vec_f32();
+        assert_eq!(
+            actual.iter().map(|x| (-x).to_bits()).collect::<Vec<_>>(),
+            expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+    }
+}
