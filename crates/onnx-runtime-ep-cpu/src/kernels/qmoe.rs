@@ -359,6 +359,10 @@ impl QMoEKernel {
 }
 
 impl Kernel for QMoEKernel {
+    fn routed_program(&self) -> Option<&dyn onnx_runtime_ep_api::routed_execution::RoutedProgram> {
+        Some(self)
+    }
+
     fn workspace_requirement(
         &self,
         inputs: &[TensorMetadata<'_>],
@@ -418,6 +422,38 @@ impl Kernel for QMoEKernel {
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
         workspace: Option<WorkspaceView>,
+    ) -> Result<()> {
+        self.run_with_driver(
+            inputs,
+            outputs,
+            workspace,
+            &mut onnx_runtime_ep_api::routed_execution::ProviderLocalRoutedDriver,
+        )
+    }
+
+    fn supports_strided_input(&self, _input_idx: usize) -> bool {
+        true
+    }
+}
+
+impl onnx_runtime_ep_api::routed_execution::RoutedProgram for QMoEKernel {
+    fn execute_routed(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<WorkspaceView>,
+        driver: &mut dyn onnx_runtime_ep_api::routed_execution::RoutedDriver,
+    ) -> Result<()> {
+        self.run_with_driver(inputs, outputs, workspace, driver)
+    }
+}
+impl QMoEKernel {
+    fn run_with_driver(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<WorkspaceView>,
+        driver: &mut dyn onnx_runtime_ep_api::routed_execution::RoutedDriver,
     ) -> Result<()> {
         let projection_plan = self.prepared_projection.take();
         check_arity("QMoE", inputs, outputs, 7, 21, 1)?;
@@ -649,8 +685,14 @@ impl Kernel for QMoEKernel {
         };
         if empty {
             let routes = ExpertRoutes::empty(self.attributes.k)?;
-            drop(self.begin_route_operation(&fc1, &fc2, fc3.as_ref(), routes.counts())?);
-            return write_dense_f32(&mut outputs[0], &[]);
+            return onnx_runtime_ep_api::routed_execution::dispatch_routed(
+                &routes,
+                &mut || {
+                    drop(self.begin_route_operation(&fc1, &fc2, fc3.as_ref(), routes.counts())?);
+                    write_dense_f32(&mut outputs[0], &[])
+                },
+                driver,
+            );
         }
         let mut snapshot_lanes = [
             s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14,
@@ -755,99 +797,103 @@ impl Kernel for QMoEKernel {
                 .write_weighted(contributions)
         };
 
-        if let Some(cache_operation) = self.begin_route_operation(
-            fc1.metadata,
-            fc2.metadata,
-            fc3.as_ref().map(|weights| weights.metadata),
-            tasks.counts(),
-        )? {
-            // Every bank with an active operation or retained entry participates
-            // in the capacity proof. The operation freezes that registry until
-            // its worker finishes, so another layer cannot invalidate the proof
-            // by registering and admitting a previously unseen bank midway.
-            let prefetch_memory = if self.prefetch_experts && tasks.counts().len() > 1 {
-                cache_operation.prefetch_memory(tasks.counts())?
-            } else {
-                None
-            };
-            if let Some(prefetch_memory) = prefetch_memory {
-                // Single-ahead prefetch pipeline: a dedicated worker leases
-                // (and, on a miss, dequantizes) expert `n+1` while the main
-                // thread computes expert `n`, overlapping the host-side
-                // transfer with compute. Leases are still issued strictly in
-                // ascending expert order (one request in flight). Combined with
-                // the eviction-neutrality guard above, the existing cache
-                // admission order and access-counter contract are preserved.
-                // Concurrent payload-residency peaks may reflect the overlap.
-                run_prefetched_expert_groups(
-                    tasks.groups().map(|group| (group.expert(), group)),
-                    |expert| {
-                        lease_route_first_expert(
+        let mut execute = || -> Result<()> {
+            if let Some(cache_operation) = self.begin_route_operation(
+                fc1.metadata,
+                fc2.metadata,
+                fc3.as_ref().map(|weights| weights.metadata),
+                tasks.counts(),
+            )? {
+                // Every bank with an active operation or retained entry participates
+                // in the capacity proof. The operation freezes that registry until
+                // its worker finishes, so another layer cannot invalidate the proof
+                // by registering and admitting a previously unseen bank midway.
+                let prefetch_memory = if self.prefetch_experts && tasks.counts().len() > 1 {
+                    cache_operation.prefetch_memory(tasks.counts())?
+                } else {
+                    None
+                };
+                if let Some(prefetch_memory) = prefetch_memory {
+                    // Single-ahead prefetch pipeline: a dedicated worker leases
+                    // (and, on a miss, dequantizes) expert `n+1` while the main
+                    // thread computes expert `n`, overlapping the host-side
+                    // transfer with compute. Leases are still issued strictly in
+                    // ascending expert order (one request in flight). Combined with
+                    // the eviction-neutrality guard above, the existing cache
+                    // admission order and access-counter contract are preserved.
+                    // Concurrent payload-residency peaks may reflect the overlap.
+                    run_prefetched_expert_groups(
+                        tasks.groups().map(|group| (group.expert(), group)),
+                        |expert| {
+                            lease_route_first_expert(
+                                &cache_operation,
+                                expert,
+                                &fc1,
+                                &fc2,
+                                fc3.as_ref(),
+                                &prefetch_memory,
+                            )
+                        },
+                        |_expert, expert_tasks, weights| {
+                            compute(expert_tasks, weights.view(), contributions)
+                        },
+                    )?;
+                } else {
+                    let mut window = cache_operation.serial_streaming_window(
+                        tasks.counts().len(),
+                        &fc1,
+                        &fc2,
+                        fc3.as_ref(),
+                    );
+                    for expert_tasks in tasks.groups() {
+                        let expert = expert_tasks.expert();
+                        if let Some(window) = &mut window {
+                            window.with_expert(expert, |weights| {
+                                compute(expert_tasks, weights, contributions)
+                            })?;
+                            continue;
+                        }
+                        let weights = lease_route_first_expert(
                             &cache_operation,
                             expert,
                             &fc1,
                             &fc2,
                             fc3.as_ref(),
-                            &prefetch_memory,
-                        )
-                    },
-                    |_expert, expert_tasks, weights| {
-                        compute(expert_tasks, weights.view(), contributions)
-                    },
-                )?;
+                            &ExpertMemoryScope::OnDemand(self.host_cache.memory()),
+                        )?;
+                        compute(expert_tasks, weights.view(), contributions)?;
+                    }
+                }
             } else {
-                let mut window = cache_operation.serial_streaming_window(
+                let mut window = SerialStreamingWindow::for_transient(
                     tasks.counts().len(),
+                    self.host_cache.memory(),
                     &fc1,
                     &fc2,
                     fc3.as_ref(),
-                );
+                )?;
                 for expert_tasks in tasks.groups() {
                     let expert = expert_tasks.expert();
                     if let Some(window) = &mut window {
                         window.with_expert(expert, |weights| {
                             compute(expert_tasks, weights, contributions)
                         })?;
-                        continue;
+                    } else {
+                        let weights = load_transient_expert(
+                            expert,
+                            &fc1,
+                            &fc2,
+                            fc3.as_ref(),
+                            self.host_cache.memory(),
+                            false,
+                        )?;
+                        compute(expert_tasks, weights.view(), contributions)?;
                     }
-                    let weights = lease_route_first_expert(
-                        &cache_operation,
-                        expert,
-                        &fc1,
-                        &fc2,
-                        fc3.as_ref(),
-                        &ExpertMemoryScope::OnDemand(self.host_cache.memory()),
-                    )?;
-                    compute(expert_tasks, weights.view(), contributions)?;
                 }
             }
-        } else {
-            let mut window = SerialStreamingWindow::for_transient(
-                tasks.counts().len(),
-                self.host_cache.memory(),
-                &fc1,
-                &fc2,
-                fc3.as_ref(),
-            )?;
-            for expert_tasks in tasks.groups() {
-                let expert = expert_tasks.expert();
-                if let Some(window) = &mut window {
-                    window.with_expert(expert, |weights| {
-                        compute(expert_tasks, weights, contributions)
-                    })?;
-                } else {
-                    let weights = load_transient_expert(
-                        expert,
-                        &fc1,
-                        &fc2,
-                        fc3.as_ref(),
-                        self.host_cache.memory(),
-                        false,
-                    )?;
-                    compute(expert_tasks, weights.view(), contributions)?;
-                }
-            }
-        }
+            Ok(())
+        };
+        onnx_runtime_ep_api::routed_execution::dispatch_routed(&tasks, &mut execute, driver)?;
         // All expert reads and the prefetch scope have ended. Bank A is at
         // least rows*hidden and is dead until it becomes the zero accumulator.
         // Keep the original +0 start and route-slot += order, including -0/NaN.
@@ -878,10 +924,6 @@ impl Kernel for QMoEKernel {
         }
         debug_assert_eq!(slot, route_slots);
         write_dense_f32(&mut outputs[0], output)
-    }
-
-    fn supports_strided_input(&self, _input_idx: usize) -> bool {
-        true
     }
 }
 
@@ -8081,5 +8123,108 @@ mod tests {
         );
 
         assert_kernel_failure_contains(result, "input 2 element count overflow");
+    }
+    #[test]
+    fn scoped_routed_program_runs_one_snapshot_and_never_publishes_driver_failures() {
+        use onnx_runtime_ep_api::routed_execution::{RoutedDriver, RoutedOperation};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        struct Probe {
+            mode: usize,
+            calls: usize,
+        }
+        impl RoutedDriver for Probe {
+            fn execute(&mut self, operation: RoutedOperation<'_>) -> Result<()> {
+                self.calls += 1;
+                assert_eq!(operation.routes().selected_experts(), &[0, 2]);
+                assert_eq!(operation.routes().route_count(), 4);
+                assert_eq!(operation.routes().groups().len(), 2);
+                match self.mode {
+                    1 => return Ok(()),
+                    2 => return Err(error("injected driver rejection before compute")),
+                    _ => {}
+                }
+                operation.run()?;
+                match self.mode {
+                    3 => Err(error("injected driver rejection after compute")),
+                    4 => panic!("injected driver unwind after compute"),
+                    _ => Ok(()),
+                }
+            }
+        }
+        const H: usize = 16;
+        const E: usize = 4;
+        let attrs = attributes(4, 16, 2, true);
+        let (graph, node) = model_node("QMoE", &[], &[2, H], &attrs);
+        let first = quantize(E, H, H, 4, 16, false);
+        let down = quantize(E, H, H, 4, 16, false);
+        let x = Owned::f32(&[2, H], &pseudo_random_values(2 * H, 13));
+        let router = Owned::f32(&[2, E], &[3., -10., 1., -20., 1., -10., 3., -20.]);
+        let w1 = Owned::u8(&[E, H, H / 2], &first.packed);
+        let s1 = Owned::f32(&[E, H, 1], &first.scales);
+        let w2 = Owned::u8(&[E, H, H / 2], &down.packed);
+        let s2 = Owned::f32(&[E, H, 1], &down.scales);
+        let inputs = [
+            x.view(),
+            router.view(),
+            w1.view(),
+            s1.view(),
+            TensorView::absent(DataType::Float32),
+            w2.view(),
+            s2.view(),
+        ];
+        let mut expected = Owned::zeros_f32(&[2, H]);
+        kernel(&graph, node)
+            .unwrap()
+            .execute_prepared(&inputs, &mut [expected.view_mut()])
+            .unwrap();
+        let expected = expected.to_f32();
+        for mode in 0..6 {
+            let compiled = kernel(&graph, node).unwrap();
+            let program = compiled
+                .routed_program()
+                .expect("factory declares a routed program");
+            let mut output = Owned::f32(&[2, H], &[91.; 2 * H]);
+            let metadata = inputs
+                .iter()
+                .map(|v| TensorMetadata::new(v.dtype, v.shape, !v.is_absent()))
+                .collect::<Vec<_>>();
+            let view = output.view_mut();
+            let facts = [onnx_runtime_ep_api::OutputMetadata::from_view(&view)];
+            let requirement = compiled
+                .workspace_requirement_for_execution(&inputs, &[view], &metadata, &facts, None)
+                .unwrap()
+                .require_ready()
+                .unwrap();
+            let mut backing = vec![0u128; (requirement.capacity.minimum() as usize).div_ceil(16)];
+            let workspace = (mode != 5).then(|| {
+                WorkspaceView::new(
+                    onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+                    backing.len() * 16,
+                )
+            });
+            let mut driver = Probe { mode, calls: 0 };
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                program.execute_routed(&inputs, &mut [output.view_mut()], workspace, &mut driver)
+            }));
+            assert_eq!(driver.calls, usize::from(mode != 5));
+            if mode == 0 {
+                result.unwrap().unwrap();
+                assert_eq!(
+                    output
+                        .to_f32()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+            } else {
+                if mode == 4 {
+                    assert!(result.is_err());
+                } else {
+                    assert!(result.unwrap().is_err());
+                }
+                assert_eq!(output.to_f32(), [91.; 2 * H]);
+            }
+        }
     }
 }

@@ -1137,4 +1137,7 @@ pub use native_graph::NativeGraphCompiler;
 #[cfg(test)]
 mod native_graph_tests;
 
+#[cfg(test)]
+mod routed_program_tests;
+
 mod scoped_bindings;

@@ -4153,15 +4153,14 @@ impl ExecutionProvider for CudaExecutionProvider {
     /// `Ok(None)` when offload is disabled (nothing pages lazily, so nothing
     /// needs a guard against a resize the executor's default path never
     /// initiates); when offload is enabled this always proves whole-bank
-    /// today, because no QMoE or BlockQuantizedMoE kernel in this codebase
-    /// surfaces `selected_experts` to the host before or during dispatch —
-    /// see [`onnx_runtime_ep_api::prove_routed_residency`] for why that makes
-    /// [`onnx_runtime_ep_api::RoutedResidencyRequirement::HostKnownExperts`]
-    /// structurally unreachable from here as shipped.
+    /// for shipped CUDA fused-routing kernels: they expose no host snapshot
+    /// before weight consumption. CPU scoped routed programs can request an
+    /// exact set, but that capability does not authorize a CUDA kernel that
+    /// internally reroutes. See [`onnx_runtime_ep_api::prove_routed_residency`].
     fn acquire_routed_residency(
         &self,
         _key: u64,
-        requirement: onnx_runtime_ep_api::RoutedResidencyRequirement,
+        requirement: onnx_runtime_ep_api::RoutedResidencyRequirement<'_>,
         catalog: &onnx_runtime_loader::WeightRegionCatalog,
     ) -> Result<Option<Box<dyn onnx_runtime_ep_api::RoutedResidencyGuardHandle>>> {
         let Some(residency) = self.residency.as_ref() else {
@@ -4178,7 +4177,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         &self,
         executor: ExecutorInstanceId,
         key: u64,
-        requirement: onnx_runtime_ep_api::RoutedResidencyRequirement,
+        requirement: onnx_runtime_ep_api::RoutedResidencyRequirement<'_>,
         catalog: &onnx_runtime_loader::WeightRegionCatalog,
     ) -> Result<Option<Box<dyn onnx_runtime_ep_api::RoutedResidencyGuardHandle>>> {
         let Some(residency) = self.residency.as_ref() else {

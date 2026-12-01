@@ -229,12 +229,14 @@ Upstream comparison, inspected at fixed revisions:
 The remaining PolyStrata integration boundary is runtime expert placement inside
 one layer, not basic multi-EP session support. The current
 [provider residency contract](../../crates/onnx-runtime-ep-api/src/provider.rs)
-still receives `FusedRoutingUnknown`; shipped fused GPU kernels select and
-consume experts within their launch. `HostKnownExperts` exists in the
-[shared weight contract](../../crates/onnx-runtime-ep-api/src/weight.rs), but no
-production kernel currently produces it. A new path must compute routing once,
-feed that exact snapshot to expert execution and residency, and reuse existing
-transfer/compute fences. It cannot acquire an exact-set guard and then launch
+uses `HostKnownExperts` for native scoped CPU QMoE tensor-view execution,
+borrowing the same immutable snapshot consumed by expert bodies. Shipped fused
+GPU kernels still select and consume experts within their launch and retain
+`FusedRoutingUnknown`. The
+[shared weight contract](../../crates/onnx-runtime-ep-api/src/weight.rs)
+normalizes an owning proof only when requested by a provider. Same-layer
+heterogeneous execution must continue from this consumed snapshot and reuse
+existing transfer/compute fences. It cannot acquire an exact-set guard and then launch
 an unrelated kernel that recomputes routing.
 
 The next executable boundary should group complete first/activation/down expert
@@ -4542,3 +4544,57 @@ session driver must bind operation-wide host/device resources and existing
 completion fences before splitting any layer between providers. CUDA capture,
 load/compute overlap, device numeric correctness and end-to-end performance
 remain unverified without a CUDA device.
+
+
+### Compiled scoped routed capability in native dispatch
+
+The already selected compiled `Kernel` may now declare a `RoutedProgram`.
+Discovery is read-only and does not reparse operator metadata or construct a
+second kernel/compiler. Native tensor-view dispatch queries that capability
+inside the existing workspace/admission lifetime, with no operator-name check
+for the new branch. Other kernels keep ordinary execution; the dedicated
+`KernelInput` weight-delivery seam keeps its existing protocol and unknown-route
+guard until it has an equivalent consumed-snapshot capability.
+
+CPU QMoE declares this entry and prepares its existing validated Host sources,
+complete arena and routing exactly once. It lends a `RoutedOperation` containing
+that immutable snapshot and the associated provider-local computation. Private
+fields prevent substituting a rerouting callback. `run(self)` consumes the borrow;
+a private completion flag prevents a driver returning success without execution
+from enabling Y publication. A default provider-local driver gives direct
+callers the same path. The ordinary workspace/query protocol remains canonical.
+No extra payload owner, pool, task queue, per-group virtual call or per-expert
+workspace request is added by this scope.
+
+The native driver borrows active IDs from the operation for an existing
+executor-scoped routed-residency request and holds any returned guard across
+weight loading, body compute, prefetch worker joining, errors and unwinding.
+`HostKnownExperts` now borrows its ID slice rather than making every caller clone
+it, including providers whose default acquisition returns None. A retained
+`RoutedResidencyProof` still independently owns its validated normalized set.
+The existing first-acquired guard per node policy is unchanged. After the driver
+returns, QMoE folds only its contribution workspace and publishes Y; expert
+weights are no longer accessed. Earlier Host source snapshots retain their
+original input/operation owners and are not device-residency attestations.
+
+Tests exercise the real factory-created QMoE capability, identical result bits,
+missing workspace before driver dispatch, a skipped operation, driver errors
+before and after compute, and unwind after compute without Y publication. A
+native executor fixture uses real external packed QMoE banks and an observing
+provider: changing routers must request [0,2], then [1,3], from the actually
+consumed snapshots; a refused guard request must cleanly recover on retry.
+The shared dispatch tests separately hold guards through callback error/unwind.
+Existing ordinary-kernel, route/cache/refill/prefetch and workspace ownership
+suites remain relevant. Unchanged issuer counts do not establish zero total
+runtime overhead; scope dispatch and identity metadata are not timed here.
+
+This scoped capability exposes a completed route set and wraps one complete
+provider-local execution. It does not yet expose an independently compilable or
+placeable device expert subset, split experts between providers, or implement
+GPU staging/overlap. CUDA fused-routing kernels do not declare this capability;
+borrowing a CPU snapshot cannot authorize their internal rerouting launches.
+The next implementation must add actual provider-local subset bodies plus
+operation-wide device resources and existing completion/fence ownership, while
+preserving the distinct standard-graph routed arithmetic contracts.
+
+Existing lazy paging still binds complete weight tensors before this scope; an exact requested set alone does not implement selective expert page-in or establish VRAM savings. Stock CPU does not mint a new residency guard.

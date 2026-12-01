@@ -4505,7 +4505,7 @@ impl CudaWeightResidency {
     /// what this dispatch was just promised is resident.
     pub fn acquire_routed_residency(
         self: &Arc<Self>,
-        requirement: onnx_runtime_ep_api::RoutedResidencyRequirement,
+        requirement: onnx_runtime_ep_api::RoutedResidencyRequirement<'_>,
         catalog: &onnx_runtime_loader::WeightRegionCatalog,
     ) -> RoutedResidencyGuard {
         let proof = onnx_runtime_ep_api::prove_routed_residency(requirement, catalog);
@@ -4521,7 +4521,7 @@ impl CudaWeightResidency {
         self: &Arc<Self>,
         executor: ExecutorInstanceId,
         device_ordinal: u32,
-        requirement: onnx_runtime_ep_api::RoutedResidencyRequirement,
+        requirement: onnx_runtime_ep_api::RoutedResidencyRequirement<'_>,
         catalog: &onnx_runtime_loader::WeightRegionCatalog,
         health: Arc<RouteReservationHealth>,
     ) -> Result<RoutedResidencyGuard, String> {
@@ -9773,7 +9773,7 @@ mod tests {
         let catalog = expert_catalog(false);
 
         let guard = residency.acquire_routed_residency(
-            onnx_runtime_ep_api::RoutedResidencyRequirement::HostKnownExperts { experts: vec![0] },
+            onnx_runtime_ep_api::RoutedResidencyRequirement::HostKnownExperts { experts: &[0] },
             &catalog,
         );
         assert!(matches!(

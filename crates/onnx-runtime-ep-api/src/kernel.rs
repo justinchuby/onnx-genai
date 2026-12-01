@@ -1401,6 +1401,14 @@ pub enum HostKernelData {
 
 /// A kernel ready to execute a specific op with specific shapes (§4.2).
 pub trait Kernel: Send + KernelType {
+    /// Optional scoped routed execution for resident tensor-view delivery.
+    /// Discovery returns only a compiled capability; it must not route inputs,
+    /// allocate storage or obtain memory grants. Other delivery seams remain
+    /// governed by their existing execute hooks.
+    fn routed_program(&self) -> Option<&dyn crate::routed_execution::RoutedProgram> {
+        None
+    }
+
     /// Execute a managed-string node using borrowed host operands.
     fn execute_managed_host(
         &self,

@@ -5947,7 +5947,7 @@ impl ExecutionProvider for WeightDeliveryEp {
     fn acquire_routed_residency(
         &self,
         _key: u64,
-        requirement: onnx_runtime_ep_api::RoutedResidencyRequirement,
+        requirement: onnx_runtime_ep_api::RoutedResidencyRequirement<'_>,
         catalog: &onnx_runtime_loader::WeightRegionCatalog,
     ) -> onnx_runtime_ep_api::Result<Option<Box<dyn onnx_runtime_ep_api::RoutedResidencyGuardHandle>>>
     {

@@ -1052,12 +1052,12 @@ pub fn plan_resize(
 /// CUDA kernel) select experts entirely on-device inside the same launch that
 /// consumes their weights — the host never sees `selected_experts` before or
 /// during dispatch. [`RoutedResidencyRequirement::FusedRoutingUnknown`] names
-/// that honestly. [`RoutedResidencyRequirement::HostKnownExperts`] exists for
-/// a future (or non-fused) kernel that computes routing host-side, or on a
-/// separate pre-pass, before the weight-touching sub-kernels launch; no
-/// kernel in this codebase constructs it today.
+/// that contract. Scoped CPU QMoE programs instead provide
+/// [`RoutedResidencyRequirement::HostKnownExperts`] from the immutable snapshot
+/// consumed by their expert bodies, before those bodies execute. The request
+/// borrows IDs; any retained proof must own its normalized expert set.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RoutedResidencyRequirement {
+pub enum RoutedResidencyRequirement<'a> {
     /// The caller cannot name the routed set before launch. The only lawful
     /// proof for this requirement is [`RoutedResidencyCoverage::WholeBank`].
     FusedRoutingUnknown,
@@ -1065,7 +1065,7 @@ pub enum RoutedResidencyRequirement {
     /// touch (e.g. a host-side or pre-pass routing step ran first).
     /// `experts` need not be sorted or deduplicated; [`prove_routed_residency`]
     /// normalizes and validates it.
-    HostKnownExperts { experts: Vec<usize> },
+    HostKnownExperts { experts: &'a [usize] },
 }
 
 /// Why a [`RoutedResidencyProof`] covers the whole bank instead of an exact
@@ -1159,7 +1159,7 @@ pub trait RoutedResidencyGuardHandle: Send + Sync {
 ///   degrades to [`RoutedResidencyCoverage::WholeBank`] with
 ///   [`WholeBankReason::InvalidExactSet`].
 pub fn prove_routed_residency(
-    requirement: RoutedResidencyRequirement,
+    requirement: RoutedResidencyRequirement<'_>,
     catalog: &onnx_runtime_loader::WeightRegionCatalog,
 ) -> RoutedResidencyProof {
     let coverage = match requirement {
@@ -1174,7 +1174,7 @@ pub fn prove_routed_residency(
                     ),
                 }
             } else {
-                let mut sorted = experts;
+                let mut sorted = experts.to_vec();
                 sorted.sort_unstable();
                 sorted.dedup();
                 match sorted
@@ -1937,7 +1937,7 @@ mod tests {
         let catalog = pageable_catalog();
         let proof = prove_routed_residency(
             RoutedResidencyRequirement::HostKnownExperts {
-                experts: vec![2, 0, 0, 1],
+                experts: &[2, 0, 0, 1],
             },
             &catalog,
         );
@@ -1953,7 +1953,7 @@ mod tests {
     fn host_known_experts_over_a_non_pageable_catalog_degrades_to_whole_bank_with_reason() {
         let catalog = non_pageable_catalog();
         let proof = prove_routed_residency(
-            RoutedResidencyRequirement::HostKnownExperts { experts: vec![0] },
+            RoutedResidencyRequirement::HostKnownExperts { experts: &[0] },
             &catalog,
         );
         let RoutedResidencyCoverage::WholeBank {
@@ -1970,9 +1970,7 @@ mod tests {
         let catalog = pageable_catalog();
         // `expert_layout()` has 3 experts (indices 0..=2); 99 is out of range.
         let proof = prove_routed_residency(
-            RoutedResidencyRequirement::HostKnownExperts {
-                experts: vec![0, 99],
-            },
+            RoutedResidencyRequirement::HostKnownExperts { experts: &[0, 99] },
             &catalog,
         );
         let RoutedResidencyCoverage::WholeBank {
