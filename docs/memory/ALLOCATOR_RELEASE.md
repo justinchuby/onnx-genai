@@ -21,6 +21,15 @@ so identity exhaustion cannot create an unidentified allocation to roll back.
 The exceptional unidentified path conservatively pins capacity until process
 exit; it does not manufacture a successful settlement.
 
+A commit callback panic is not proof that submitted provider work finished.
+The manager catches the unwind and quarantines the known allocation and both
+charges without invoking physical release. An explicit
+`AllocationStepError::retained` during commit has the same meaning. Confirmed
+provider-context termination can settle that identified ownership. Ordinary
+callback errors still use structured rollback; a complete physical release is
+required before refund. Escaped owned views can refuse release preparation and
+still keep the original ownership and funding visible.
+
 A failed mapped-growth transaction can have unknown residual mappings. Its
 requested upper bound remains `reserved_growth_bytes`, separate from observed
 `mapped_bytes`. Only unused physical capacity is returned. The operation gate is

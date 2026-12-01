@@ -668,6 +668,160 @@ fn reserve_allocate_commit_and_publish_failures_roll_back_exactly() {
 }
 
 #[test]
+fn commit_panic_and_retained_error_quarantine_without_calling_allocator() {
+    for panic_commit in [false, true] {
+        let fixture = Fixture::new(
+            DeviceKey::HOST,
+            256,
+            ProcessMemoryLimits {
+                host_bytes: 256,
+                ..unlimited()
+            },
+        );
+        let binding = fixture.manager.bind_registered(&fixture.mechanism).unwrap();
+        let request = || {
+            AllocationRequest::managed(
+                256,
+                64,
+                Tier::Host,
+                MemoryRole::Weights,
+                fixture.holder.clone(),
+                256,
+            )
+        };
+        let error = binding
+            .allocate_with(
+                request(),
+                |context| context.allocate_owning(),
+                |owner| {
+                    // Simulate provider work that has acquired the payload but has
+                    // not established completion. Physical release is not safe.
+                    // SAFETY: this newly allocated owner has exclusive writable Host backing.
+                    unsafe { owner.as_ptr().as_ptr().write(7) };
+                    if panic_commit {
+                        panic!("injected commit unwind after submission");
+                    }
+                    Err(AllocationStepError::retained(
+                        "provider completion is unproven",
+                    ))
+                },
+            )
+            .unwrap_err();
+        let AllocationTransactionError::RollbackQuarantined {
+            stage,
+            reason,
+            outcome,
+        } = error
+        else {
+            panic!("commit failure must retain a known funded owner")
+        };
+        assert_eq!(stage, "commit");
+        assert!(reason.contains(if panic_commit {
+            "commit callback panicked"
+        } else {
+            "completion is unproven"
+        }));
+        let residual = outcome.residual().unwrap();
+        assert_eq!(residual.reason, QuarantineReason::CompletionUnknown);
+        assert_eq!(residual.retained_bytes, 256);
+        assert_eq!(fixture.allocator.releases.load(Ordering::Relaxed), 0);
+        assert_eq!(fixture.governor.used(Tier::Host), 256);
+        assert_eq!(fixture.manager.process_used(Tier::Host), 256);
+        let snapshot = fixture.manager.snapshot().unwrap();
+        assert_eq!(snapshot.allocations.len(), 1);
+        assert_eq!(
+            snapshot.allocations[0].state,
+            onnx_runtime_memory_governor::ManagedAllocationState::Quarantined
+        );
+        assert_eq!(snapshot.allocations[0].physical_bytes, None);
+        assert!(
+            binding
+                .allocate(request(), AllocationPublication::exclusive(256, 256, 256))
+                .is_err()
+        );
+        assert_eq!(fixture.allocator.allocations.load(Ordering::Relaxed), 1);
+        assert!(
+            fixture
+                .manager
+                .remove_mechanism(&fixture.mechanism)
+                .is_err()
+        );
+        // Only the fake provider's actual backing teardown proves termination.
+        assert!(
+            fixture
+                .manager
+                .confirm_context_terminated(&fixture.context)
+                .is_err()
+        );
+        fixture
+            .manager
+            .invalidate_device(DeviceKey::HOST, "fake provider teardown")
+            .unwrap();
+        fixture.allocator.cleanup();
+        fixture
+            .manager
+            .confirm_context_terminated(&fixture.context)
+            .unwrap();
+        fixture
+            .manager
+            .confirm_context_terminated(&fixture.context)
+            .unwrap();
+        assert_eq!(fixture.governor.used(Tier::Host), 0);
+        assert_eq!(fixture.manager.process_used(Tier::Host), 0);
+        assert!(fixture.manager.snapshot().unwrap().allocations.is_empty());
+    }
+}
+
+#[test]
+fn retained_commit_with_an_escaped_view_keeps_funding_after_preparation_refusal() {
+    let fixture = Fixture::new(DeviceKey::HOST, 256, unlimited());
+    let binding = fixture.manager.bind_registered(&fixture.mechanism).unwrap();
+    let mut escaped = None;
+    let error = binding
+        .allocate_with(
+            AllocationRequest::managed(
+                256,
+                64,
+                Tier::Host,
+                MemoryRole::Activation,
+                fixture.holder.clone(),
+                256,
+            ),
+            |context| context.allocate_owning(),
+            |owner| {
+                escaped = Some(owner.view(0, 16).unwrap());
+                Err(AllocationStepError::retained(
+                    "submitted view has no completion proof",
+                ))
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        AllocationTransactionError::RollbackPreparation {
+            stage: "commit",
+            ..
+        }
+    ));
+    assert_eq!(fixture.allocator.releases.load(Ordering::Relaxed), 0);
+    assert_eq!(fixture.governor.used(Tier::Host), 256);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 256);
+    drop(escaped);
+    assert_eq!(fixture.governor.used(Tier::Host), 256);
+    fixture
+        .manager
+        .invalidate_device(DeviceKey::HOST, "fake provider teardown")
+        .unwrap();
+    fixture.allocator.cleanup();
+    fixture
+        .manager
+        .confirm_context_terminated(&fixture.context)
+        .unwrap();
+    assert_eq!(fixture.governor.used(Tier::Host), 0);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 0);
+}
+
+#[test]
 fn transaction_rejects_owner_issued_by_another_binding() {
     let fixture = Fixture::new(DeviceKey::HOST, 4096, unlimited());
     let foreign_registry = BindingRegistry::new().unwrap();
