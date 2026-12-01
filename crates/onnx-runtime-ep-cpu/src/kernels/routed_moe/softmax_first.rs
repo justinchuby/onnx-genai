@@ -269,10 +269,18 @@ impl<'a> ExpertGroups<'a> {
 }
 
 pub(crate) fn admits(
-    g: onnx_runtime_ir::routed_moe::softmax_first::DispatchGeometry,
+    g: onnx_runtime_ir::routed_moe::softmax_first::DispatchGeometry<onnx_runtime_ir::Dim>,
     banks: [&BankFormat; 2],
 ) -> bool {
-    phase_plan(g, g.hidden, g.experts, banks).is_ok()
+    // Compile-time admission of dynamic tokens proves only row/bank geometry.
+    // Workspace preparation binds the full concrete phase before payload reads.
+    phase_plan(
+        g.with_tokens(g.tokens.as_static().unwrap_or(1)),
+        g.hidden,
+        g.experts,
+        banks,
+    )
+    .is_ok()
 }
 fn phase_plan(
     g: onnx_runtime_ir::routed_moe::softmax_first::DispatchGeometry,
@@ -324,7 +332,10 @@ mod tests {
 
     fn admits_geometry(g: DispatchGeometry) -> bool {
         let bank = BankFormat::Affine { block: 1, zero: 7 };
-        admits(g, [&bank, &bank])
+        admits(
+            g.with_tokens(onnx_runtime_ir::Dim::Static(g.tokens)),
+            [&bank, &bank],
+        )
     }
     fn kernel() -> RoutedMoe<SoftmaxFirst> {
         RoutedMoe {
@@ -380,6 +391,46 @@ mod tests {
             intermediate: 4
         }));
     }
+    #[test]
+    fn symbolic_admission_does_not_certify_a_concrete_batch_workspace() {
+        let config = kernel();
+        let bank = &config.first;
+        assert!(admits(
+            DispatchGeometry {
+                tokens: onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
+                k: 2,
+                experts: 3,
+                hidden: 4,
+                intermediate: 2
+            },
+            [bank, &config.down]
+        ));
+        let f = super::super::workspace_tests::fixture();
+        let mut metadata = f
+            .iter()
+            .map(|v| TensorMetadata::new(v.dtype, &v.shape, true))
+            .collect::<Vec<_>>();
+        let t = isize::MAX as usize / 32;
+        let x_shape = [t, 4];
+        let router_shape = [t, 3];
+        metadata[0].shape = &x_shape;
+        metadata[1].shape = &router_shape;
+        let message = config
+            .workspace_requirement(
+                &metadata,
+                &[OutputMetadata::tensor(DataType::Float32, &x_shape)],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(OP), "{message}");
+        assert!(
+            message.contains("workspace")
+                || message.contains("capacity")
+                || message.contains("overflow"),
+            "{message}"
+        );
+    }
+
     #[test]
     fn complete_workspace_refusal_precedes_payload_and_preserves_backing() {
         let f = super::super::workspace_tests::fixture();

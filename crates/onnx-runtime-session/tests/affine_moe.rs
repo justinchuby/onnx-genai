@@ -660,6 +660,204 @@ mod softmax_first {
         Fusion::new(|_, _| true).run(graph, &ctx).unwrap();
     }
 
+    fn dynamic_softmax_fixture(k: usize, formats: [Option<Format>; 2]) -> Fixture {
+        use onnx_runtime_ir::{Dim, SymbolConstraints, SymbolId};
+        let mut f = fixture(5, k, 32, 32, 16, formats);
+        for (id, name) in [(0, "tokens"), (1, "routes")] {
+            f.graph.symbol_constraints.insert(
+                SymbolId(id),
+                SymbolConstraints::new(SymbolId(id), Some(name.into())),
+            );
+        }
+        for id in f.graph.values.iter().map(|(id, _)| id).collect::<Vec<_>>() {
+            let value = f.graph.value_mut(id);
+            value
+                .name
+                .get_or_insert_with(|| format!("dynamic_softmax_{}", id.0));
+            for dim in &mut value.shape {
+                *dim = match *dim {
+                    Dim::Static(5) => Dim::Symbolic(SymbolId(0)),
+                    Dim::Static(n) if n == 5 * k => Dim::Symbolic(SymbolId(1)),
+                    dim => dim,
+                };
+            }
+        }
+        f
+    }
+
+    #[test]
+    fn dynamic_softmax_first_reuses_source_and_private_sessions_across_token_counts() {
+        for k in [1, 2] {
+            for formats in [
+                [None, None],
+                [Some(Format::Q4_0), None],
+                [None, Some(Format::Q8_0)],
+                [Some(Format::Q4_0), Some(Format::Q8_0)],
+            ] {
+                for unit_axis in [None, Some(0), Some(1)] {
+                    let Fixture {
+                        mut graph, banks, ..
+                    } = dynamic_softmax_fixture(k, formats);
+                    let softmax = graph
+                        .nodes
+                        .values()
+                        .find(|n| n.op_type == "Softmax")
+                        .unwrap()
+                        .clone();
+                    let mut shape = vec![
+                        onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
+                        onnx_runtime_ir::Dim::Static(3),
+                    ];
+                    if let Some(axis) = unit_axis {
+                        shape.insert(axis, onnx_runtime_ir::Dim::Static(1));
+                    }
+                    graph.value_mut(graph.inputs[1]).shape = shape.clone();
+                    graph.value_mut(softmax.outputs[0].unwrap()).shape = shape;
+                    let mut reference =
+                        InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
+                    let bytes =
+                        onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph))
+                            .unwrap();
+                    let mut fused = InferenceSession::from_graph(
+                        onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+                    )
+                    .unwrap();
+                    assert!(
+                        fused.graph().nodes.values().any(|n| n.op_type == OP),
+                        "k={k} banks={formats:?}"
+                    );
+                    let bytes = onnx_runtime_loader::encode_model(
+                        &onnx_runtime_loader::Model::new(fused.graph()),
+                    )
+                    .unwrap();
+                    let mut reloaded = InferenceSession::from_graph(
+                        onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+                    )
+                    .unwrap();
+                    for t in [0, 1, 4, 7, 2, 0] {
+                        let mut tensors = encoded_inputs(t, 32, 32, formats);
+                        tensors[0].1 =
+                            Tensor::from_f32(&[t, 32], &tensors[0].1.to_vec_f32()).unwrap();
+                        let mut shape = vec![t, 3];
+                        if let Some(axis) = unit_axis {
+                            shape.insert(axis, 1);
+                        }
+                        tensors[1].1 =
+                            Tensor::from_f32(&shape, &tensors[1].1.to_vec_f32()).unwrap();
+                        let inputs = tensors
+                            .iter()
+                            .map(|(name, tensor)| (name.as_str(), tensor))
+                            .collect::<Vec<_>>();
+                        let want = reference.run(&inputs).unwrap();
+                        assert_eq!(want[0].shape, [t, 32]);
+                        let expected = want[0].to_vec_f32();
+                        assert_eq!(expected.len(), t * 32);
+                        for session in [&mut fused, &mut reloaded] {
+                            let got = session.run(&inputs).unwrap();
+                            assert_eq!(got[0].shape, [t, 32]);
+                            let values = got[0].to_vec_f32();
+                            assert_eq!(values.len(), expected.len());
+                            for (a, b) in values.iter().zip(&expected) {
+                                assert!(
+                                    a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
+                                    "T={t} k={k} banks={formats:?}: {a:?} != {b:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_softmax_first_rejects_inconsistent_symbols_and_unproved_products() {
+        use onnx_runtime_ir::{Dim, SymbolId};
+        for k in [1, 2] {
+            for case in 0..9 {
+                let mut graph = dynamic_softmax_fixture(k, [None; 2]).graph;
+                let symbol = Dim::Symbolic(SymbolId(9));
+                let first_grouped = graph
+                    .nodes
+                    .values()
+                    .find(|n| {
+                        n.op_type == "GroupedMatMul"
+                            && n.inputs.first() == Some(&Some(graph.inputs[0]))
+                    })
+                    .unwrap()
+                    .id;
+                let down_grouped = graph
+                    .nodes
+                    .values()
+                    .find(|n| n.op_type == "GroupedMatMul" && n.id != first_grouped)
+                    .unwrap()
+                    .id;
+                let down = graph.node(down_grouped).clone();
+                match case {
+                    0 => graph.value_mut(graph.inputs[0]).shape[0] = symbol,
+                    1 => graph.value_mut(down.inputs[0].unwrap()).shape[0] = symbol,
+                    2 => graph.value_mut(down.outputs[0].unwrap()).shape[0] = Dim::Static(5 * k),
+                    3 | 8 => {
+                        let softmax = graph
+                            .nodes
+                            .values()
+                            .find(|n| n.op_type == "Softmax")
+                            .unwrap()
+                            .clone();
+                        let leading = if case == 3 {
+                            Dim::Static(2)
+                        } else {
+                            Dim::Symbolic(SymbolId(0))
+                        };
+                        graph.value_mut(graph.inputs[1]).shape[0] = leading;
+                        graph.value_mut(softmax.outputs[0].unwrap()).shape[0] = leading;
+                    }
+                    4 => {
+                        let reshape = graph.value(down.inputs[0].unwrap()).producer.unwrap();
+                        let wrong = ints(&mut graph, &[1, 32]);
+                        graph.replace_input(reshape, 1, Some(wrong));
+                    }
+                    5 => graph.value_mut(graph.outputs[0]).shape[0] = symbol,
+                    6 => {
+                        if k == 1 {
+                            for value in [
+                                down.inputs[0].unwrap(),
+                                down.inputs[2].unwrap(),
+                                down.outputs[0].unwrap(),
+                            ] {
+                                graph.value_mut(value).shape[0] = symbol;
+                            }
+                        } else {
+                            graph
+                                .value_mut(graph.node(first_grouped).outputs[0].unwrap())
+                                .shape[0] = symbol;
+                        }
+                    }
+                    _ => {
+                        let wrong_rows = if k == 1 {
+                            Dim::Symbolic(SymbolId(1))
+                        } else {
+                            Dim::Symbolic(SymbolId(0))
+                        };
+                        for value in [
+                            down.inputs[0].unwrap(),
+                            down.inputs[2].unwrap(),
+                            down.outputs[0].unwrap(),
+                        ] {
+                            graph.value_mut(value).shape[0] = wrong_rows;
+                        }
+                    }
+                }
+                rewrite(&mut graph);
+                assert!(
+                    !graph.nodes.values().any(|n| n.op_type == OP),
+                    "k={k} case={case}"
+                );
+                assert!(graph.nodes.values().any(|n| n.op_type == "TopK"));
+            }
+        }
+    }
+
     #[test]
     fn cpu_softmax_first_moe_matches_source_and_private_reload() {
         for (t, k, h, i, block, logits) in [

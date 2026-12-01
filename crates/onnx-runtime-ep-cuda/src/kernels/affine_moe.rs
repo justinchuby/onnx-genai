@@ -411,11 +411,17 @@ fn error(message: impl std::fmt::Display) -> EpError {
 
 /// The native combine assigns selected routes to one device warp.
 pub(crate) const MAX_ROUTES_PER_TOKEN: usize = 32;
-pub(crate) fn admits(geometry: DispatchGeometry, banks: [&BankEncoding; 2]) -> bool {
+pub(crate) fn admits(
+    geometry: DispatchGeometry<onnx_runtime_ir::Dim>,
+    banks: [&BankEncoding; 2],
+) -> bool {
     banks
         .iter()
         .all(|bank| matches!(bank, BankEncoding::Affine { .. }))
-        && route_extent(geometry).is_some()
+        && geometry
+            .tokens
+            .as_static()
+            .is_some_and(|tokens| route_extent(geometry.with_tokens(tokens)).is_some())
 }
 fn route_extent(geometry: DispatchGeometry) -> Option<usize> {
     geometry.checked_routes()?;
@@ -458,7 +464,10 @@ mod admission_tests {
     use super::*;
     fn admits_geometry(g: DispatchGeometry) -> bool {
         let bank = BankEncoding::Affine { block: 1, zero: 7 };
-        admits(g, [&bank, &bank])
+        admits(
+            g.with_tokens(onnx_runtime_ir::Dim::Static(g.tokens)),
+            [&bank, &bank],
+        )
     }
     #[test]
     fn warp_and_empty_admission_remain_cuda_specific() {
@@ -469,6 +478,11 @@ mod admission_tests {
             hidden: 16,
             intermediate: 16,
         };
+        let bank = BankEncoding::Affine { block: 1, zero: 7 };
+        assert!(!admits(
+            g.with_tokens(onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0))),
+            [&bank, &bank]
+        ));
         assert!(admits_geometry(g));
         assert!(!admits_geometry(DispatchGeometry { k: 33, ..g }));
         assert!(!admits_geometry(DispatchGeometry { hidden: 5, ..g }));
@@ -537,7 +551,10 @@ mod admission_tests {
                 hidden: 32,
                 intermediate: 32,
             };
-            assert!(!admits(geometry, [&attributes.first, &attributes.down]));
+            assert!(!admits(
+                geometry.with_tokens(onnx_runtime_ir::Dim::Static(geometry.tokens)),
+                [&attributes.first, &attributes.down]
+            ));
             let mut node = Node::new(NodeId(0), OP, vec![], vec![]);
             attributes.write_attributes(&mut node).unwrap();
             let Err(error) = KernelConfig::parse(&node) else {

@@ -276,6 +276,15 @@ symbols and nonunit symbolic factors are not inferred by this matcher.
 The CPU also fuses the full-axis-Softmax-first grouped topology into
 `pkg.nxrt._private::SoftmaxFirstRoutedMoE`. Full-axis Softmax remains outside;
 the fused operation ranks its rounded probabilities without renormalizing.
+Rank-two X/probabilities/Y may share a symbolic token axis. Router Softmax may
+have one or two leading axes whose row count is proved by checked static
+multiplication or elimination of static unit axes around that same symbol.
+The closed TopK/projection/reshape topology proves the flattened `T*k` rows;
+shared route annotations check consistency rather than invent symbolic algebra.
+CPU symbolic admission qualifies this topology and row geometry only. Actual
+metadata and live bindings still plan the complete concrete phase before reading
+bank payloads, including zero-token and capacity-overflow guards. CUDA currently
+declines symbolic whole-region admission.
 The two banks use the same explicit affine or canonical FLOAT packed encoding
 contracts as routed MoE, including mixed pairs. It shares geometry, bank
 preparation, complete binding and final Y

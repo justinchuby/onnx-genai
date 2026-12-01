@@ -7,12 +7,14 @@ use super::*;
 use onnx_runtime_ir::routed_moe::softmax_first::{DispatchGeometry, OP};
 
 pub struct Fusion {
-    admit: fn(DispatchGeometry, [&BankEncoding; 2]) -> bool,
+    admit: fn(DispatchGeometry<Dim>, [&BankEncoding; 2]) -> bool,
 }
 impl Fusion {
     /// Targets declare physical resource/launch admission; the shared matcher
     /// always validates logical geometry before consulting this capability.
-    pub fn new(admit: fn(DispatchGeometry, [&BankEncoding; 2]) -> bool) -> Self {
+    /// Symbolic tokens require an explicit backend capability; accepting them
+    /// qualifies the topology, never a whole-batch workspace capacity.
+    pub fn new(admit: fn(DispatchGeometry<Dim>, [&BankEncoding; 2]) -> bool) -> Self {
         Self { admit }
     }
 }
@@ -86,7 +88,7 @@ fn candidate(
     g: &Graph,
     ctx: &PassContext,
     root: &Node,
-    admit: fn(DispatchGeometry, [&BankEncoding; 2]) -> bool,
+    admit: fn(DispatchGeometry<Dim>, [&BankEncoding; 2]) -> bool,
 ) -> std::result::Result<(HashSet<NodeId>, Node, ValueId), &'static str> {
     require(root, "ReduceSum", &[("keepdims", 0)])?;
     let [Some(out)] = root.outputs.as_slice() else {
@@ -113,7 +115,10 @@ fn candidate(
     let strip_cast = |v, n: &Node| {
         require(n, "Cast", &[("to", 1)])?;
         let [source] = inputs(n)?;
-        if !float(v) || !float(source) || dims(v) != dims(source) {
+        if !float(v)
+            || !float(source)
+            || g.value(v).tensor_shape() != g.value(source).tensor_shape()
+        {
             return Err("routing and activation casts must preserve FLOAT");
         }
         Ok(source)
@@ -151,12 +156,15 @@ fn candidate(
         return Err("expected largest, sorted TopK over the full expert axis");
     }
     let [probabilities, kv] = inputs(top)?;
-    let &[tokens, experts] = dims(probabilities)
-        .as_deref()
-        .ok_or("expected static router geometry")?
+    let [tokens, Dim::Static(experts)] = g
+        .value(probabilities)
+        .tensor_shape()
+        .ok_or("expected known router rank")?
+        .as_slice()
     else {
-        return Err("TopK probabilities must be [tokens, experts]");
+        return Err("TopK probabilities must be [tokens, static experts]");
     };
+    let (tokens, experts) = (*tokens, *experts);
     let e = i64::try_from(experts).map_err(|_| "expert count exceeds INT64")?;
     // Expert-axis-preserving router reshapes may be surrounded by identity FLOAT casts.
     // These nodes remain live, preserving the exact values read by the standard TopK.
@@ -173,15 +181,19 @@ fn candidate(
     };
     let softmax = producer(g, source, "Softmax")?;
     let [logits] = inputs(softmax)?;
-    let sd = dims(source).ok_or("expected static Softmax geometry")?;
+    let sd = g
+        .value(source)
+        .tensor_shape()
+        .ok_or("expected known Softmax rank")?;
     let Some((&axis_width, leading)) = sd.split_last() else {
         return Err("missing Softmax expert axis");
     };
     if !(1..=2).contains(&leading.len())
-        || axis_width != experts
-        || leading.iter().try_fold(1usize, |a, b| a.checked_mul(*b)) != Some(tokens)
+        || axis_width != Dim::Static(experts)
+        || row_product(leading) != Some(tokens)
         || !axis(softmax, sd.len() as i64, sd.len() as i64 - 1, Some(-1))
         || softmax.attributes.keys().any(|key| key != "axis")
+        || g.value(logits).tensor_shape() != Some(sd)
         || !float(logits)
         || !float(source)
         || !float(probabilities)
@@ -245,10 +257,13 @@ fn candidate(
         hidden: h,
         intermediate: i,
     };
-    let routes = geometry
+    geometry
+        .with_tokens(tokens.as_static().unwrap_or(1))
         .checked_routes()
-        .filter(|_| admit(geometry, [&p1.encoding, &p2.encoding]))
-        .ok_or("invalid logical geometry or target resource/launch admission")?;
+        .ok_or("invalid logical expert geometry")?;
+    if !admit(geometry, [&p1.encoding, &p2.encoding]) {
+        return Err("target does not admit this token extent, resource layout or launch geometry");
+    }
     let (kh, hh, ih) = (
         i64::try_from(k).map_err(|_| "TopK K exceeds INT64")?,
         i64::try_from(h).map_err(|_| "hidden exceeds INT64")?,
@@ -272,22 +287,45 @@ fn candidate(
     {
         return Err("expert dispatch, activation or unmasked combine topology differs");
     }
+    // The reshape constants above prove flattened route count T*k. With
+    // symbolic T, require a shared symbolic annotation on all flattened rows;
+    // do not pretend that an arbitrary static count equals a symbolic product.
+    let routes = match tokens {
+        Dim::Static(t) => Dim::Static(t.checked_mul(k).ok_or("route count overflows")?),
+        _ if k == 1 => tokens,
+        _ => match g
+            .value(down_proj)
+            .tensor_shape()
+            .and_then(|s| s.first())
+            .copied()
+        {
+            Some(dim @ Dim::Symbolic(_)) if dim != tokens => dim,
+            _ => return Err("dynamic routes require a shared symbolic flattened row count"),
+        },
+    };
     for (v, expected) in [
-        (x, &[tokens, h][..]),
-        (*out, &[tokens, h]),
-        (routing, &[tokens, k]),
-        (first_proj, &[tokens, k, inter2]),
-        (down_proj, &[routes, 1, h]),
-        (gate, &[tokens, k, i]),
-        (up, &[tokens, k, i]),
-        (act, &[tokens, k, i]),
+        (x, vec![tokens, Dim::Static(h)]),
+        (*out, vec![tokens, Dim::Static(h)]),
+        (routing, vec![tokens, Dim::Static(k)]),
+        (
+            first_proj,
+            vec![tokens, Dim::Static(k), Dim::Static(inter2)],
+        ),
+        (down_proj, vec![routes, Dim::Static(1), Dim::Static(h)]),
+        (p2.activation, vec![routes, Dim::Static(i)]),
+        (gate, vec![tokens, Dim::Static(k), Dim::Static(i)]),
+        (up, vec![tokens, Dim::Static(k), Dim::Static(i)]),
+        (act, vec![tokens, Dim::Static(k), Dim::Static(i)]),
     ] {
-        if !float(v) || dims(v).as_deref() != Some(expected) {
+        if !float(v) || g.value(v).tensor_shape() != Some(&expected) {
             return Err("incompatible FLOAT geometry in expert dispatch");
         }
     }
-    if dims(*selected).as_deref() != Some(&[tokens, k]) {
-        return Err("incompatible TopK expert IDs");
+    if g.value(*selected).dtype != DataType::Int64
+        || g.value(*selected).tensor_shape() != Some(&vec![tokens, Dim::Static(k)])
+        || g.value(p2.routes).tensor_shape() != Some(&vec![routes, Dim::Static(1)])
+    {
+        return Err("incompatible TopK or flattened expert IDs");
     }
     for (p, width) in [(&p1, inter2), (&p2, h)] {
         match &p.encoding {
