@@ -4,6 +4,146 @@ use onnx_genai_engine::{
 };
 use onnx_genai_ort::{DataType, Value};
 use std::path::PathBuf;
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn native_preemphasis_waveform_and_validity_reach_the_authored_head() {
+    fn package(mode: &str) -> tempfile::TempDir {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/audio_waveform");
+        let package = tempfile::tempdir().unwrap();
+        for name in ["tokenizer.json", "model.onnx.textproto"] {
+            std::fs::copy(source.join(name), package.path().join(name)).unwrap();
+        }
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(source.join("inference_metadata.yaml")).unwrap())
+                .unwrap();
+        let audio = &mut metadata["preprocessing"]["audio"];
+        for transform in audio["transforms"].as_array_mut().unwrap() {
+            if transform["op"] == "zero_mean_unit_variance" {
+                *transform = serde_json::json!({"op":"preemphasis", "coefficient":0.5, "mode":mode, "inputs":["mono"], "outputs":["emphasized"]});
+            } else if transform["op"] == "pad" {
+                transform["inputs"] = serde_json::json!(["emphasized"]);
+            }
+        }
+        for output in audio["outputs"].as_array_mut().unwrap() {
+            if output["name"] == "normalized" {
+                output["name"] = serde_json::json!("emphasized");
+                output["source"] = serde_json::json!("emphasized");
+            }
+        }
+        let workflow = &mut metadata["pipeline"]["workflow"];
+        let ports = workflow["components"]["audio"]["ports"]["outputs"]
+            .as_object_mut()
+            .unwrap();
+        let contract = ports.remove("normalized").unwrap();
+        ports.insert("emphasized".into(), contract);
+        let bindings = workflow["steps"][0]["outputs"].as_object_mut().unwrap();
+        bindings.remove("normalized").unwrap();
+        bindings.insert("emphasized".into(), serde_json::json!("audio.emphasized"));
+        let outputs = workflow["outputs"].as_object_mut().unwrap();
+        let declaration = outputs.remove("audio.normalized").unwrap();
+        outputs.insert("audio.emphasized".into(), declaration);
+        for step in workflow["steps"].as_array_mut().unwrap() {
+            if step["kind"] == "emit" && step["value"] == "audio.normalized" {
+                step["value"] = serde_json::json!("audio.emphasized");
+                step["output"] = serde_json::json!("audio.emphasized");
+            }
+        }
+        std::fs::write(
+            package.path().join("inference_metadata.yaml"),
+            serde_json::to_vec_pretty(&metadata).unwrap(),
+        )
+        .unwrap();
+        package
+    }
+
+    for mode in ["zero_history", "replicate_first"] {
+        let package = package(mode);
+        let mut engine = Engine::from_dir(
+            package.path(),
+            EngineConfig {
+                decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+                native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        for (samples, mut expected) in [
+            (vec![0.5, 0.25, -0.5, 0.125], vec![0.5, 0.0, -0.625, 0.375]),
+            (vec![-0.5, 0.125], vec![-0.5, 0.375]),
+            (vec![0.5, 0.25, -0.5, 0.125], vec![0.5, 0.0, -0.625, 0.375]),
+        ] {
+            if mode == "replicate_first" {
+                expected[0] *= 0.5;
+            }
+            let encoded =
+                onnx_genai_preprocess::audio::encode_wav_pcm16(&samples, 16000, 1).unwrap();
+            let length = encoded.len() as i64;
+            let request = PipelineGenerateRequest::new(GenerateRequest {
+                prompt: GeneratePrompt::TokenIds(vec![]),
+                options: GenerateOptions {
+                    max_new_tokens: 0,
+                    ..Default::default()
+                },
+            })
+            .with_input(
+                "encoded",
+                Value::from_raw_bytes(encoded, &[length], DataType::Uint8).unwrap(),
+            );
+            let before = engine.native_component_run_count().unwrap();
+            let output = engine.run_pipeline_outputs(request).unwrap();
+            assert_eq!(
+                engine.native_component_run_count().unwrap(),
+                before + 1,
+                "the actual Native head executes"
+            );
+            assert_eq!(
+                output.aggregate("audio.raw").unwrap().to_vec_f32().unwrap(),
+                samples
+            );
+            assert_eq!(
+                output
+                    .aggregate("audio.emphasized")
+                    .unwrap()
+                    .to_vec_f32()
+                    .unwrap(),
+                expected
+            );
+            let mut padded = expected.clone();
+            padded.resize(8, 0.75);
+            assert_eq!(
+                output
+                    .aggregate("audio.features")
+                    .unwrap()
+                    .to_vec_f32()
+                    .unwrap(),
+                padded
+            );
+            assert_eq!(
+                output
+                    .aggregate("audio.valid_samples")
+                    .unwrap()
+                    .to_vec_i64()
+                    .unwrap(),
+                [samples.len() as i64]
+            );
+            assert_eq!(
+                output
+                    .aggregate("audio.mask")
+                    .unwrap()
+                    .to_vec_i64()
+                    .unwrap(),
+                (0..8)
+                    .map(|index| i64::from(index < samples.len()))
+                    .collect::<Vec<_>>()
+            );
+            let score = output.aggregate("score").unwrap().to_vec_f32().unwrap()[0];
+            assert!((score - padded.iter().sum::<f32>() / 8.0).abs() < 1e-6);
+        }
+    }
+}
+
 #[test]
 fn native_waveform_branches_normalization_padding_and_masks_reach_the_head() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

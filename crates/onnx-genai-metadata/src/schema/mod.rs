@@ -418,6 +418,7 @@ mod schema_vocabulary {
             "resample",
             "downmix",
             "rescale",
+            "preemphasis",
             "zero_mean_unit_variance",
             "normalize",
             "pad",

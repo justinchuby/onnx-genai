@@ -31,6 +31,10 @@ enum Op {
     Resample(u32),
     Downmix,
     Rescale(f32),
+    Preemphasis {
+        coefficient: f32,
+        boundary: PreemphasisBoundary,
+    },
     UnitVariance(f64),
     Pad {
         target: Option<usize>,
@@ -45,6 +49,11 @@ enum Op {
     Samples,
     Frames(Option<NonZeroUsize>),
     Mask,
+}
+#[derive(Debug, Clone, Copy)]
+enum PreemphasisBoundary {
+    ZeroHistory,
+    ReplicateFirst,
 }
 #[derive(Debug)]
 struct Step {
@@ -162,6 +171,26 @@ impl AudioProgram {
                         let scale = finite(t.scale, "scale")?;
                         (Op::Rescale(scale), Kind::Wave(rate))
                     }
+                    "preemphasis" => {
+                        let rate = wave_rate()?;
+                        let coefficient = finite(t.coefficient, "coefficient")?;
+                        let boundary = match t.mode.as_deref() {
+                            None | Some("zero_history") => PreemphasisBoundary::ZeroHistory,
+                            Some("replicate_first") => PreemphasisBoundary::ReplicateFirst,
+                            Some(mode) => {
+                                return Err(invalid(format!(
+                                    "preemphasis mode '{mode}' is unsupported; select zero_history or replicate_first to declare the first-sample boundary"
+                                )));
+                            }
+                        };
+                        (
+                            Op::Preemphasis {
+                                coefficient,
+                                boundary,
+                            },
+                            Kind::Wave(rate),
+                        )
+                    }
                     "zero_mean_unit_variance" => {
                         let rate = wave_rate()?;
                         (Op::UnitVariance(epsilon(t)?), Kind::Wave(rate))
@@ -240,6 +269,14 @@ impl AudioProgram {
                             positive(t.win_length, "win_length")?,
                             projection,
                             window,
+                            AnalysisFrames {
+                                center_padding: CenterPadding::from_declared(
+                                    t.center_padding.as_deref(),
+                                )?,
+                                frame_count: AnalysisFrameCount::from_declared(
+                                    t.frame_count.as_deref(),
+                                )?,
+                            },
                         )?;
                         (Op::Spectrum(Box::new(extractor)), Kind::Spectrum)
                     }
@@ -260,6 +297,12 @@ impl AudioProgram {
                         let fft = t.n_fft.unwrap_or(WHISPER_N_FFT);
                         let config = LogMelConfig {
                             window,
+                            center_padding: CenterPadding::from_declared(
+                                t.center_padding.as_deref(),
+                            )?,
+                            frame_count: AnalysisFrameCount::from_declared(
+                                t.frame_count.as_deref(),
+                            )?,
                             n_mels: positive(t.num_mel_bins, "num_mel_bins")?,
                             sample_rate: rate,
                             n_fft: fft,
@@ -549,6 +592,28 @@ fn epsilon(t: &AudioTransform) -> Result<f64, AudioPreprocessError> {
     }
     Ok(v)
 }
+fn copy_waveforms(source: &[Wave]) -> Result<Vec<Wave>, AudioPreprocessError> {
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(source.len()).map_err(|error| {
+        invalid(format!(
+            "allocate {} waveform branch rows: {error}; reduce the audio batch or free Host memory",
+            source.len()
+        ))
+    })?;
+    for (index, row) in source.iter().enumerate() {
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(row.samples.len()).map_err(|error| invalid(format!(
+            "copy waveform branch row {index} with {} samples: {error}; shorten the clip or free Host memory", row.samples.len()
+        )))?;
+        samples.extend_from_slice(&row.samples);
+        rows.push(Wave {
+            samples,
+            rate: row.rate,
+            valid: row.valid.clone(),
+        });
+    }
+    Ok(rows)
+}
 fn execute(
     op: &Op,
     input: Option<&Data>,
@@ -590,9 +655,9 @@ fn execute(
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Data::Wave(rows))
         }
-        Op::Downmix => Ok(input.clone()),
+        Op::Downmix => Ok(Data::Wave(copy_waveforms(input.waves()?)?)),
         Op::Rescale(scale) => {
-            let mut rows = input.waves()?.to_vec();
+            let mut rows = copy_waveforms(input.waves()?)?;
             for row in &mut rows {
                 for value in &mut row.samples {
                     *value *= scale;
@@ -605,8 +670,48 @@ fn execute(
             }
             Ok(Data::Wave(rows))
         }
+        Op::Preemphasis {
+            coefficient,
+            boundary,
+        } => {
+            let mut rows = copy_waveforms(input.waves()?)?;
+            for row in &mut rows {
+                // Filtering does not move the sample clock or invent real
+                // samples in padding. Each row owns its independent history;
+                // an earlier branch retains its original PCM and padding.
+                let samples = &mut row.samples[row.valid.clone()];
+                if samples.iter().any(|sample| !sample.is_finite()) {
+                    return Err(invalid(
+                        "preemphasis received nonfinite real samples; supply finite PCM or correct an earlier waveform transform",
+                    ));
+                }
+                let Some(first) = samples.first_mut() else {
+                    continue;
+                };
+                let mut previous = *first;
+                if matches!(boundary, PreemphasisBoundary::ReplicateFirst) {
+                    *first *= 1.0 - coefficient;
+                    if !first.is_finite() {
+                        return Err(invalid(
+                            "preemphasis first-sample scaling overflowed; reduce coefficient or waveform amplitude",
+                        ));
+                    }
+                }
+                for sample in &mut samples[1..] {
+                    let current = *sample;
+                    *sample = current - coefficient * previous;
+                    previous = current;
+                    if !sample.is_finite() {
+                        return Err(invalid(
+                            "preemphasis produced nonfinite samples; reduce coefficient or waveform amplitude",
+                        ));
+                    }
+                }
+            }
+            Ok(Data::Wave(rows))
+        }
         Op::UnitVariance(epsilon) => {
-            let mut rows = input.waves()?.to_vec();
+            let mut rows = copy_waveforms(input.waves()?)?;
             for row in &mut rows {
                 let values = &row.samples[row.valid.clone()];
                 if values.is_empty() {
@@ -633,7 +738,7 @@ fn execute(
             let source = input.waves()?;
             let target =
                 target.unwrap_or_else(|| source.iter().map(|r| r.samples.len()).max().unwrap_or(0));
-            let mut rows = source.to_vec();
+            let mut rows = copy_waveforms(source)?;
             for row in &mut rows {
                 if *trim {
                     row.samples.truncate(target);
@@ -657,7 +762,7 @@ fn execute(
             Ok(Data::Wave(rows))
         }
         Op::Trim(target) => {
-            let mut rows = input.waves()?.to_vec();
+            let mut rows = copy_waveforms(input.waves()?)?;
             for row in &mut rows {
                 row.samples.truncate(*target);
                 row.valid.start = row.valid.start.min(*target);
@@ -737,6 +842,7 @@ fn execute(
         Op::Decode => unreachable!("decode handled before unary input admission"),
     }
 }
+
 fn frame_range(valid: &Range<usize>, frames: usize, hop: usize) -> Range<usize> {
     let start = (valid.start / hop).min(frames);
     let end = if valid.is_empty() {

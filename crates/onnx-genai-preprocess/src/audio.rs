@@ -158,11 +158,59 @@ pub struct DecodedAudio {
 pub struct LogMelConfig {
     /// Window coefficients and periodic/symmetric sampling, separate from FFT padding.
     pub window: AnalysisWindow,
+    /// Samples outside the clip use this explicit centered boundary.
+    pub center_padding: CenterPadding,
+    /// Determines whether the final complete centered window is retained.
+    pub frame_count: AnalysisFrameCount,
     pub n_mels: usize,
     pub sample_rate: u32,
     pub n_fft: usize,
     pub hop_length: usize,
     pub win_length: usize,
+}
+
+/// Centered FFT boundary independent of the analysis window coefficients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CenterPadding {
+    Reflect,
+    Zero,
+}
+impl CenterPadding {
+    fn from_declared(value: Option<&str>) -> Result<Self, AudioPreprocessError> {
+        match value {
+            None | Some("reflect") => Ok(Self::Reflect),
+            Some("zero") => Ok(Self::Zero),
+            other => Err(AudioPreprocessError::InvalidConfig(format!(
+                "center_padding {other:?} is unsupported; declare reflect or zero"
+            ))),
+        }
+    }
+}
+
+/// Frame selection is separate from how out-of-clip samples are filled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnalysisFrameCount {
+    /// Retain floor(clip samples / hop) frames, as in the existing frontend.
+    HopFloor,
+    /// Retain every complete window in the symmetrically padded clip.
+    CompleteWindows,
+}
+impl AnalysisFrameCount {
+    fn from_declared(value: Option<&str>) -> Result<Self, AudioPreprocessError> {
+        match value {
+            None | Some("hop_floor") => Ok(Self::HopFloor),
+            Some("complete_windows") => Ok(Self::CompleteWindows),
+            other => Err(AudioPreprocessError::InvalidConfig(format!(
+                "frame_count {other:?} is unsupported; declare hop_floor or complete_windows"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AnalysisFrames {
+    center_padding: CenterPadding,
+    frame_count: AnalysisFrameCount,
 }
 
 /// A compiled, explicit projection of the one-sided complex FFT.
@@ -244,12 +292,14 @@ impl AnalysisWindow {
     }
 }
 
-/// Shared centered/reflected FFT analysis. The compiled window and projection
+/// Shared centered FFT analysis. The compiled window, boundary and projection
 /// are explicit; log-mel keeps its power projection and declared window.
 struct SpectrumAnalysis {
     n_fft: usize,
     hop_length: usize,
     window: Vec<f32>,
+    center_padding: CenterPadding,
+    frame_count: AnalysisFrameCount,
     fft: Arc<dyn Fft<f32>>,
 }
 impl fmt::Debug for SpectrumAnalysis {
@@ -257,6 +307,8 @@ impl fmt::Debug for SpectrumAnalysis {
         f.debug_struct("SpectrumAnalysis")
             .field("n_fft", &self.n_fft)
             .field("hop_length", &self.hop_length)
+            .field("center_padding", &self.center_padding)
+            .field("frame_count", &self.frame_count)
             .finish_non_exhaustive()
     }
 }
@@ -266,6 +318,8 @@ impl SpectrumAnalysis {
         hop_length: usize,
         win_length: usize,
         window_kind: AnalysisWindow,
+        center_padding: CenterPadding,
+        frame_count: AnalysisFrameCount,
     ) -> Result<Self, AudioPreprocessError> {
         if n_fft < 2
             || hop_length == 0
@@ -292,6 +346,8 @@ impl SpectrumAnalysis {
             n_fft,
             hop_length,
             window,
+            center_padding,
+            frame_count,
             fft: FftPlanner::<f32>::new().plan_fft_forward(n_fft),
         })
     }
@@ -299,7 +355,19 @@ impl SpectrumAnalysis {
         self.n_fft / 2 + 1
     }
     fn frames(&self, samples: &[f32]) -> usize {
-        samples.len() / self.hop_length
+        match self.frame_count {
+            AnalysisFrameCount::HopFloor => samples.len() / self.hop_length,
+            AnalysisFrameCount::CompleteWindows => {
+                // Padding is floor(n_fft / 2) on each side. An odd FFT
+                // therefore has one fewer available sample than an even FFT.
+                let missing = self.n_fft % 2;
+                if samples.len() < missing {
+                    0
+                } else {
+                    (samples.len() - missing) / self.hop_length + 1
+                }
+            }
+        }
     }
     fn for_each_frame(
         &self,
@@ -329,6 +397,15 @@ impl SpectrumAnalysis {
         projection: SpectrumProjection,
         mut consume: impl FnMut(usize, &[f32]),
     ) -> Result<(), AudioPreprocessError> {
+        if samples
+            .len()
+            .checked_add(self.n_fft)
+            .is_none_or(|n| n > isize::MAX as usize)
+        {
+            return Err(AudioPreprocessError::InvalidConfig(
+                "centered analysis sample coordinates exceed signed indexing; shorten the clip or reduce n_fft".into(),
+            ));
+        }
         let mut fft_buffer = Vec::new();
         fft_buffer.try_reserve_exact(self.n_fft).map_err(|e| {
             AudioPreprocessError::InvalidConfig(format!(
@@ -350,7 +427,15 @@ impl SpectrumAnalysis {
             for (index, value) in fft_buffer.iter_mut().enumerate() {
                 let sample_index =
                     frame_start as isize + index as isize - (self.n_fft / 2) as isize;
-                value.re = reflected_sample(samples, sample_index) * self.window[index];
+                let sample = match self.center_padding {
+                    CenterPadding::Reflect => reflected_sample(samples, sample_index),
+                    CenterPadding::Zero => usize::try_from(sample_index)
+                        .ok()
+                        .and_then(|index| samples.get(index))
+                        .copied()
+                        .unwrap_or(0.0),
+                };
+                value.re = sample * self.window[index];
                 value.im = 0.0;
             }
             self.fft.process(&mut fft_buffer);
@@ -418,14 +503,26 @@ impl SpectrogramExtractor {
         win_length: usize,
         projection: SpectrumProjection,
         window: AnalysisWindow,
+        frames: AnalysisFrames,
     ) -> Result<Self, AudioPreprocessError> {
+        let AnalysisFrames {
+            center_padding,
+            frame_count,
+        } = frames;
         if sample_rate == 0 {
             return Err(AudioPreprocessError::InvalidSampleRate);
         }
         Ok(Self {
             sample_rate,
             projection,
-            analysis: SpectrumAnalysis::new(n_fft, hop_length, win_length, window)?,
+            analysis: SpectrumAnalysis::new(
+                n_fft,
+                hop_length,
+                win_length,
+                window,
+                center_padding,
+                frame_count,
+            )?,
         })
     }
     fn extract(&self, samples: &[f32]) -> Result<FrequencyFeatures, AudioPreprocessError> {
@@ -457,6 +554,8 @@ impl LogMelExtractor {
     /// Mel bins and target sample rate remain caller supplied.
     pub fn new(n_mels: usize, sample_rate: u32) -> Result<Self, AudioPreprocessError> {
         Self::from_config(LogMelConfig {
+            center_padding: CenterPadding::Reflect,
+            frame_count: AnalysisFrameCount::HopFloor,
             window: AnalysisWindow {
                 function: WindowFunction::Hann,
                 sampling: WindowSampling::Periodic,
@@ -473,6 +572,8 @@ impl LogMelExtractor {
     pub fn from_config(config: LogMelConfig) -> Result<Self, AudioPreprocessError> {
         let LogMelConfig {
             window,
+            center_padding,
+            frame_count,
             n_mels,
             sample_rate,
             n_fft,
@@ -494,7 +595,14 @@ impl LogMelExtractor {
         // Reject overflowing/unallocatable mel dimensions before constructing
         // the FFT analysis plan and its scratch/window allocations.
         let mel_filters = create_mel_filterbank(n_mels, sample_rate, n_fft)?;
-        let analysis = SpectrumAnalysis::new(n_fft, hop_length, win_length, window)?;
+        let analysis = SpectrumAnalysis::new(
+            n_fft,
+            hop_length,
+            win_length,
+            window,
+            center_padding,
+            frame_count,
+        )?;
         Ok(Self {
             n_mels,
             sample_rate,
@@ -509,8 +617,9 @@ impl LogMelExtractor {
 
     /// Extracts a dynamically sized `[1, n_mels, n_frames]` tensor.
     ///
-    /// Frame count is `floor(resampled_samples / hop_length)`, using centered
-    /// reflected windows centered at each `frame * hop_length`.
+    /// Uses the declared centered sample boundary and frame selection. The
+    /// default retains `floor(resampled_samples / hop_length)` reflected frames;
+    /// each frame is centered at `frame * hop_length`.
     pub fn extract(
         &self,
         samples: &[f32],
@@ -535,7 +644,7 @@ impl LogMelExtractor {
                     "30-second sample window overflows; reduce sample_rate".into(),
                 )
             })?;
-        self.extract_sample_window(samples, input_sample_rate, target)
+        self.extract_sample_window(samples, input_sample_rate, target.get())
     }
     /// Pad/truncate the waveform at this extractor's analysis rate so its
     /// actual hop produces exactly the requested number of normalized frames.
@@ -554,29 +663,51 @@ impl LogMelExtractor {
     fn sample_window_for_frames(
         &self,
         frames: std::num::NonZeroUsize,
-    ) -> Result<std::num::NonZeroUsize, AudioPreprocessError> {
-        frames.get().checked_mul(self.analysis.hop_length).and_then(std::num::NonZeroUsize::new)
-            .ok_or_else(|| AudioPreprocessError::InvalidConfig("requested frames times analysis hop overflows the waveform window; reduce the frame count or hop".into()))
+    ) -> Result<usize, AudioPreprocessError> {
+        let samples = frames.get().checked_mul(self.analysis.hop_length)
+            .ok_or_else(|| AudioPreprocessError::InvalidConfig(
+                "requested frames times analysis hop overflows the waveform window; reduce the frame count or hop".into()
+            ))?;
+        let samples = match self.analysis.frame_count {
+            AnalysisFrameCount::HopFloor => samples,
+            // Choose the largest nonnegative clip producing exactly this many
+            // complete windows: L = frames * hop + (n_fft % 2) - 1.
+            AnalysisFrameCount::CompleteWindows if self.analysis.n_fft.is_multiple_of(2) => {
+                samples - 1
+            }
+            AnalysisFrameCount::CompleteWindows => samples,
+        };
+        Ok(samples)
     }
     /// Exact source clip bound for fixed-frame extraction, through the same
     /// compiled waveform-window admission used by authored audio programs.
+    /// Zero means the requested complete frame contains only centered padding.
     pub fn maximum_input_samples_for_frames(
         &self,
         source_rate: u32,
         frames: std::num::NonZeroUsize,
-    ) -> Result<std::num::NonZeroUsize, AudioPreprocessError> {
-        AudioProgram::fixed_waveform_window(self.sample_rate, self.sample_window_for_frames(frames)?)
+    ) -> Result<usize, AudioPreprocessError> {
+        if source_rate == 0 {
+            return Err(AudioPreprocessError::InvalidConfig(
+                "fixed-frame source_rate=0 is invalid; supply a positive source sample rate".into(),
+            ));
+        }
+        let window = self.sample_window_for_frames(frames)?;
+        let Some(window) = std::num::NonZeroUsize::new(window) else {
+            return Ok(0);
+        };
+        AudioProgram::fixed_waveform_window(self.sample_rate, window)
             .maximum_input_samples(source_rate)?
+            .map(std::num::NonZeroUsize::get)
             .ok_or_else(|| AudioPreprocessError::InvalidConfig("fixed analysis window lost its clipping bound; report this runtime invariant failure".into()))
     }
     fn extract_sample_window(
         &self,
         samples: &[f32],
         input_sample_rate: u32,
-        target: std::num::NonZeroUsize,
+        target: usize,
     ) -> Result<LogMelFeatures, AudioPreprocessError> {
         let mut resampled = resample(samples, input_sample_rate, self.sample_rate)?;
-        let target = target.get();
         if target > resampled.len() {
             resampled.try_reserve_exact(target-resampled.len()).map_err(|e|AudioPreprocessError::InvalidConfig(format!("allocate {target}-sample analysis window: {e}; reduce the target frame count or free host memory")))?;
         }
@@ -1904,6 +2035,8 @@ mod geometry_tests {
             (32, 7, 17, 44100, 9),
         ] {
             let extractor = LogMelExtractor::from_config(LogMelConfig {
+                center_padding: CenterPadding::Reflect,
+                frame_count: AnalysisFrameCount::HopFloor,
                 window: AnalysisWindow {
                     function: WindowFunction::Hann,
                     sampling: WindowSampling::Periodic,
@@ -1975,6 +2108,8 @@ mod geometry_tests {
             (4, 8000, 16, 4, 0),
         ] {
             let error = LogMelExtractor::from_config(LogMelConfig {
+                center_padding: CenterPadding::Reflect,
+                frame_count: AnalysisFrameCount::HopFloor,
                 window: AnalysisWindow {
                     function: WindowFunction::Hann,
                     sampling: WindowSampling::Periodic,
@@ -2001,6 +2136,8 @@ mod geometry_tests {
         // reported error also pins mel admission before analysis construction.
         for n_fft in [16, isize::MAX as usize] {
             let error = LogMelExtractor::from_config(LogMelConfig {
+                center_padding: CenterPadding::Reflect,
+                frame_count: AnalysisFrameCount::HopFloor,
                 window: AnalysisWindow {
                     function: WindowFunction::Hann,
                     sampling: WindowSampling::Periodic,
@@ -2021,6 +2158,8 @@ mod geometry_tests {
     #[test]
     fn thirty_second_padding_uses_the_declared_target_rate() {
         let extractor = LogMelExtractor::from_config(LogMelConfig {
+            center_padding: CenterPadding::Reflect,
+            frame_count: AnalysisFrameCount::HopFloor,
             window: AnalysisWindow {
                 function: WindowFunction::Hann,
                 sampling: WindowSampling::Periodic,
@@ -2132,19 +2271,44 @@ mod window_sampling_tests {
         for function in [WindowFunction::Hann, WindowFunction::Hamming] {
             for sampling in [WindowSampling::Periodic, WindowSampling::Symmetric] {
                 let window = AnalysisWindow { function, sampling };
-                let error = SpectrumAnalysis::new(4, 1, 0, window)
-                    .unwrap_err()
-                    .to_string();
+                let error = SpectrumAnalysis::new(
+                    4,
+                    1,
+                    0,
+                    window,
+                    CenterPadding::Reflect,
+                    AnalysisFrameCount::HopFloor,
+                )
+                .unwrap_err()
+                .to_string();
                 assert!(
                     error.contains("win_length=0")
                         && error.contains("correct the declared analysis geometry"),
                     "{error}"
                 );
-                let analysis = SpectrumAnalysis::new(4, 1, 1, window).unwrap();
+                let analysis = SpectrumAnalysis::new(
+                    4,
+                    1,
+                    1,
+                    window,
+                    CenterPadding::Reflect,
+                    AnalysisFrameCount::HopFloor,
+                )
+                .unwrap();
                 assert_eq!(analysis.window, [0.0, 1.0, 0.0, 0.0]);
-                let extractor =
-                    SpectrogramExtractor::new(8000, 4, 1, 1, SpectrumProjection::Power, window)
-                        .unwrap();
+                let extractor = SpectrogramExtractor::new(
+                    8000,
+                    4,
+                    1,
+                    1,
+                    SpectrumProjection::Power,
+                    window,
+                    AnalysisFrames {
+                        center_padding: CenterPadding::Reflect,
+                        frame_count: AnalysisFrameCount::HopFloor,
+                    },
+                )
+                .unwrap();
                 let empty = extractor.extract(&[]).unwrap();
                 assert_eq!((empty.bins, empty.frames), (3, 0));
                 assert!(empty.data.is_empty());

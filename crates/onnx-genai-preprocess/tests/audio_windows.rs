@@ -139,6 +139,8 @@ fn fixed_feature_windows_follow_configured_hops_without_a_special_frame_count() 
     use std::num::NonZeroUsize;
     for (hop, frames) in [(53, 5), (64, 4), (97, 3)] {
         let extractor = LogMelExtractor::from_config(LogMelConfig {
+            center_padding: onnx_genai_preprocess::audio::CenterPadding::Reflect,
+            frame_count: onnx_genai_preprocess::audio::AnalysisFrameCount::HopFloor,
             window: onnx_genai_preprocess::audio::AnalysisWindow {
                 function: onnx_genai_preprocess::audio::WindowFunction::Hann,
                 sampling: onnx_genai_preprocess::audio::WindowSampling::Periodic,
@@ -166,8 +168,7 @@ fn fixed_feature_windows_follow_configured_hops_without_a_special_frame_count() 
         for source_rate in [8000, 11025, 16000, 44100] {
             let maximum = extractor
                 .maximum_input_samples_for_frames(source_rate, NonZeroUsize::new(frames).unwrap())
-                .unwrap()
-                .get();
+                .unwrap();
             let counter = program(
                 json!([
                     {"op":"decode","outputs":["raw"]},

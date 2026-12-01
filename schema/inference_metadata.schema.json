@@ -780,6 +780,13 @@
     "AudioTransform": {
       "description": "One generic audio transform operation.\n\n`op` selects the operation from a generic vocabulary; the remaining fields\nare the parameters that operation reads (only the relevant ones are set).\nEvery parameter is model DATA — concrete sample rates, channel counts, mel\nbin counts, and so on live in a model's fixture, never as constants baked\ninto this schema.",
       "properties": {
+        "center_padding": {
+          "description": "Centered spectral sample boundary: `reflect` (default) or `zero`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "channels": {
           "description": "Target channel count for a `downmix` operation.",
           "format": "uint",
@@ -789,11 +796,26 @@
             "null"
           ]
         },
+        "coefficient": {
+          "description": "Lag-one coefficient for `preemphasis`: y[n] = x[n] - coefficient*x[n-1].\nThe operation's mode declares its first-sample boundary convention.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "epsilon": {
           "description": "Numerical stabilizer added to the variance for `zero_mean_unit_variance`.",
           "format": "double",
           "type": [
             "number",
+            "null"
+          ]
+        },
+        "frame_count": {
+          "description": "Spectral frame selection: `hop_floor` (default) or `complete_windows`.",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -827,7 +849,7 @@
           ]
         },
         "mode": {
-          "description": "Padding side / normalization mode selector — generic string data\n(e.g. `right`, `left`, `fixed_window`).",
+          "description": "Padding side / normalization mode selector — generic string data\n(e.g. `right`, `left`, `fixed_window`). Preemphasis accepts\n`zero_history` (default, preserves the first real sample) or\n`replicate_first` (scales that sample by 1-coefficient).",
           "minLength": 1,
           "type": [
             "string",
@@ -934,6 +956,7 @@
             "resample",
             "downmix",
             "rescale",
+            "preemphasis",
             "zero_mean_unit_variance",
             "normalize",
             "pad",
@@ -956,6 +979,7 @@
               "resample",
               "downmix",
               "rescale",
+              "preemphasis",
               "zero_mean_unit_variance",
               "normalize",
               "pad",

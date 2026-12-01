@@ -387,8 +387,15 @@ pub struct AudioTransform {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<f64>,
 
+    /// Lag-one coefficient for `preemphasis`: y[n] = x[n] - coefficient*x[n-1].
+    /// The operation's mode declares its first-sample boundary convention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coefficient: Option<f64>,
+
     /// Padding side / normalization mode selector — generic string data
-    /// (e.g. `right`, `left`, `fixed_window`).
+    /// (e.g. `right`, `left`, `fixed_window`). Preemphasis accepts
+    /// `zero_history` (default, preserves the first real sample) or
+    /// `replicate_first` (scales that sample by 1-coefficient).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub mode: Option<String>,
@@ -426,6 +433,14 @@ pub struct AudioTransform {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub window: Option<String>,
+
+    /// Centered spectral sample boundary: `reflect` (default) or `zero`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub center_padding: Option<String>,
+
+    /// Spectral frame selection: `hop_floor` (default) or `complete_windows`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_count: Option<String>,
 
     /// Mel scale convention — generic string data (e.g. `slaney`, `htk`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

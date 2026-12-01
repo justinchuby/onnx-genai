@@ -82,7 +82,7 @@ not a guessed rank-3 mel output or a fixed hop/rate formula.
 ## Linear spectrograms
 
 `spectrogram` consumes its named waveform and publishes a float32 tensor with
-shape `[batch, n_fft / 2 + 1, floor(samples / hop_length)]`, in frequency-major
+default shape `[batch, n_fft / 2 + 1, floor(samples / hop_length)]`, in frequency-major
 order. Declare `mode: power` or `mode: magnitude`, and `window: hann`,
 `window: hamming`, `window: hann_symmetric`, `window: hamming_symmetric` or
 `window: rectangular`. Both selectors are required; unknown
@@ -110,7 +110,7 @@ periodic coefficients for lengths above one remain unchanged. The upstream C++
 helper's literal length-one formula differs; no singleton bit-parity with that
 helper is claimed. Window sampling and placement in
 the FFT are independent: shortening a symmetric window does not change the FFT
-length or turn the zero padding into reflection. Sample boundaries use
+length or turn the zero padding into reflection. Sample boundaries default to
 centered reflection, the forward FFT is unnormalized, and only its nonnegative
 frequency bins are emitted without doubling. Power is `re² + im²`; magnitude is
 `hypot(re, im)` directly, preserving representable finite magnitudes when squaring
@@ -152,8 +152,9 @@ an `AnalysisWindow` with independent `WindowFunction` and `WindowSampling`.
 It does **not** implicitly resample:
 its analysis rate must match the input; insert `resample` explicitly when needed.
 A preceding `resample` supplies the rate if the analysis transform omits it.
-Centered reflected analysis uses `floor(samples / hop_length)` frames and Slaney
-filters. Its output is raw base-10 log-mel energy. To apply dynamic-range clipping
+The default geometry uses centered reflection and `floor(samples / hop_length)`
+frames; `center_padding` and `frame_count` select the alternatives below. Slaney
+filters produce raw base-10 log-mel energy. To apply dynamic-range clipping
 and the established `(log_energy + 4) / 4` scaling, declare a separate
 `normalize` transform with `mode: whisper_log_mel`. Earlier raw outputs remain
 available even after normalization, so branches retain their own values.
@@ -167,11 +168,33 @@ Sample and frame length output roles are checked as different units.
 The public `LogMelExtractor` convenience API still returns normalized features;
 the executable program applies only the transforms it actually declares.
 Unsupported operations fail explicitly instead of being accepted as no-ops.
+
+`preemphasis` applies the lag-one waveform filter
+`y[n] = x[n] - coefficient * x[n-1]`. Supply a finite float32 `coefficient` in
+metadata. Negative values and values above one are accepted when their output
+remains finite. `mode: zero_history` preserves the first real sample and is the
+default; `mode: replicate_first` scales it by `1 - coefficient`. For example:
+
+```yaml
+- op: preemphasis
+  coefficient: 0.97
+  mode: zero_history
+  inputs: [samples]
+  outputs: [emphasized]
+```
+
+Each clip has independent history. Filtering operates on its real sample
+interval, leaving authored padding unchanged; sample rate, length and validity
+stay aligned with the source timeline. Earlier branches keep their original
+PCM. An interval containing only padding remains unchanged. A nonfinite input
+or arithmetic overflow returns an actionable error before publishing the
+transform result. This per-clip operation provides no cross-chunk streaming
+history or complete FFT-workspace governance.
+
 Symmetric Hann is required by [llama.cpp's actual Conformer
 frontend](https://github.com/ggml-org/llama.cpp/blob/9fde456d34a7b617cd6b3b5a5a25a8674a0fc2a0/tools/mtmd/mtmd-audio.cpp#L1430-L1444).
-This window increment does not implement that entire frontend: centered **zero**
-padding, preemphasis, natural-log/additive-floor variants and per-feature
-normalization still require explicit capabilities. More DSP operations, window functions/scales,
+Centered **zero** padding is available through the explicit selector below.
+Natural-log/additive-floor variants and per-feature normalization remain open. Additional DSP operations, window functions/scales,
 codecs and the server's remaining legacy feature-input path remain open.
 Declared pure-waveform CTC/greedy packages execute through the
 [file transcription API](TRANSCRIPTION.md).
@@ -350,3 +373,32 @@ For example, `transcription_features` binds `request.features` after its authore
 encoded-input `transcription_tokens` package produce matching buffered/SSE
 transcripts and usage from the same waveform. Missing programs, output-name or
 dtype mismatches, and actual feature-shape mismatches fail with repair guidance.
+
+## Centered spectral boundaries and frame selection
+
+`spectrogram` and `log_mel` accept `center_padding: reflect` (default) or
+`center_padding: zero`. This controls samples outside the analyzed waveform;
+window coefficient padding remains a separate operation.
+
+`frame_count: hop_floor` (default) retains `floor(samples / hop_length)` frames.
+`frame_count: complete_windows` retains every complete window after adding
+`floor(n_fft / 2)` samples at each end. Its count is
+`max(0, floor((samples + 2 * floor(n_fft / 2) - n_fft) / hop_length) + 1)`;
+when the padded input is shorter than the FFT, there are zero complete windows.
+Odd and even FFT lengths can therefore produce different final-frame counts.
+Published frame counts and masks mark hop bins that intersect the real sample
+interval, clamped to the emitted frame count. An extra retained window can
+overlap real samples while its hop bin is outside that interval; allocating or
+computing a frame does not by itself make that frame valid.
+
+These options do not select natural logarithms, additive mel floors, feature-wise
+normalization or persistent chunk history. Those remain separate DSP contracts.
+
+`LogMelExtractor::extract_fixed_frames` derives its waveform window from the
+selected frame strategy so its normalized result still has the requested frame
+count. With `complete_windows`, that window is
+`frames * hop_length + (n_fft % 2) - 1` samples. The input clipping bound uses
+the same derivation. One frame with an even FFT and hop one uses an empty
+waveform window and analyzes only centered padding; its source clip bound is
+zero. Fixed-frame extraction therefore supports this geometry without claiming
+that the padding-only frame contains any real audio.
