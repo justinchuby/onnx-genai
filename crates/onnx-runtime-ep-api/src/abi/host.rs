@@ -615,6 +615,48 @@ struct HostGraphScope<'a> {
     model_metadata: Arc<[onnx_runtime_ir::onnx::StringStringEntryProto]>,
 }
 
+// ORT reserves an empty value name for an absent optional input. Every live
+// IR value needs a stable nonempty ABI identity, including compiler-created
+// intermediates. Compute names from the whole source scope so GetCapability,
+// each claim graph and the fused boundary see exactly the same identities.
+fn projected_value_names<'a>(
+    graph: &Graph,
+    outer_names: impl Iterator<Item = &'a String>,
+) -> std::result::Result<HashMap<ValueId, CString>, String> {
+    let mut used = HashSet::new();
+    let mut names = HashMap::new();
+    for (id, value) in graph.values.iter() {
+        if let Some(name) = value.name.as_ref().filter(|name| !name.is_empty()) {
+            if !used.insert(name.clone()) {
+                return Err(format!(
+                    "cannot expose value {id:?}: duplicate value name {name:?}; give distinct values unique names in this graph scope"
+                ));
+            }
+            names.insert(
+                id,
+                CString::new(name.as_str())
+                    .map_err(|_| format!("value {id:?} name contains an interior NUL byte"))?,
+            );
+        }
+    }
+    used.extend(outer_names.cloned());
+    for (id, _) in graph.values.iter() {
+        if names.contains_key(&id) {
+            continue;
+        }
+        let mut name = format!("__nxrt_value_{}", id.0);
+        while used.contains(&name) {
+            name.push('_');
+        }
+        used.insert(name.clone());
+        names.insert(
+            id,
+            CString::new(name).expect("generated value identity contains no NUL"),
+        );
+    }
+    Ok(names)
+}
+
 impl HostGraph {
     pub(super) fn new(graph: &Graph) -> std::result::Result<Self, String> {
         let order = graph.topological_order().map_err(|err| {
@@ -680,6 +722,7 @@ impl HostGraph {
         let ir_version = graph.ir_version.or(inherited.ir_version);
         let mut scope_opsets = inherited.opsets.clone();
         scope_opsets.extend(graph.opset_imports.clone());
+        let names = projected_value_names(graph, inherited.values.keys())?;
         let mut values: HashMap<ValueId, Box<HostValueInfo>> = HashMap::new();
         for (value_id, value) in graph.values.iter() {
             let initializer = graph
@@ -690,9 +733,7 @@ impl HostGraph {
                 value_id,
                 Box::new(HostValueInfo {
                     id: value_id,
-                    name: CString::new(value.name.clone().unwrap_or_default()).map_err(|_| {
-                        format!("value {value_id:?} name contains an interior NUL byte")
-                    })?,
+                    name: names[&value_id].clone(),
                     type_info: HostTypeInfo::for_value(graph, value)?,
                     initializer,
                     producer: None,
@@ -703,7 +744,7 @@ impl HostGraph {
 
         let mut lexical_values = inherited.values.clone();
         for (id, value) in graph.values.iter() {
-            if let Some(name) = &value.name
+            if let Some(name) = value.name.as_ref().filter(|name| !name.is_empty())
                 && (value.producer.is_some()
                     || graph.inputs.contains(&id)
                     || graph.is_initializer(id)
@@ -733,7 +774,7 @@ impl HostGraph {
                     .iter()
                     .map(|slot| {
                         slot.and_then(|v| {
-                            graph.value(v).name.as_ref().and_then(|name| lexical_values.get(name).copied())
+                            graph.value(v).name.as_ref().filter(|name| !name.is_empty()).and_then(|name| lexical_values.get(name).copied())
                                 .or_else(|| values.get(&v).map(|value| value_ptr(value)))
                         }).unwrap_or(ptr::null())
                     })
@@ -902,18 +943,14 @@ impl HostNode {
                     .ok_or_else(|| format!("fused plugin output value {value:?} is not live"))
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let names = projected_value_names(graph, std::iter::empty())?;
         let mut inputs = Vec::with_capacity(value_ptrs.len());
         let mut outputs = Vec::with_capacity(output_value_ptrs.len());
         let mut owned_values = Vec::new();
         for value in value_ptrs.into_iter().chain(output_value_ptrs) {
             owned_values.push(Box::new(HostValueInfo {
                 id: value.id,
-                name: CString::new(value.name.clone().unwrap_or_default()).map_err(|_| {
-                    format!(
-                        "fused value {:?} name contains an interior NUL byte",
-                        value.id
-                    )
-                })?,
+                name: names[&value.id].clone(),
                 type_info: HostTypeInfo::for_value(graph, value)?,
                 initializer: None,
                 producer: None,
@@ -2657,6 +2694,161 @@ unsafe extern "C" fn host_ep_graph_support_info_add_nodes_to_fuse(
 mod tests {
     use super::*;
     use onnx_runtime_ir::{Node, static_shape};
+
+    #[test]
+    fn live_unnamed_values_have_unique_stable_ort_identities_across_claims() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 29);
+        let x = graph.create_named_value("__nxrt_value_1", DataType::Float32, static_shape([2]));
+        let middle = graph.create_value(DataType::Float32, static_shape([2]));
+        let y = graph.create_named_value("", DataType::Float32, static_shape([2]));
+        graph.add_input(x);
+        let first = graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(x), Some(x)],
+            vec![middle],
+        ));
+        let last = graph.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(middle)],
+            vec![y],
+        ));
+        graph.add_output(y);
+        let claim = SubgraphClaim {
+            ep_id: EpId(0),
+            node_ids: vec![first, last],
+            input_values: vec![x],
+            output_values: vec![y],
+            meta_def: None,
+        };
+        let host = HostGraph::new(&graph).unwrap();
+        let selected = HostGraph::new_for_claim(&graph, &claim).unwrap();
+        let fused = HostNode::fused(&graph, &claim, 0).unwrap();
+        let names: HashSet<_> = host
+            .values
+            .values()
+            .map(|value| value.name.as_c_str())
+            .collect();
+        assert_eq!(names.len(), 3);
+        assert!(names.iter().all(|name| !name.is_empty()));
+        assert_eq!(host.values[&x].name, c"__nxrt_value_1");
+        for id in [x, middle, y] {
+            assert_eq!(host.values[&id].name, selected.values[&id].name);
+        }
+        // SAFETY: fused owns these boundary descriptors throughout this scope.
+        unsafe {
+            assert_eq!(
+                (*fused.inputs[0].cast::<HostValueInfo>()).name,
+                host.values[&x].name
+            );
+            assert_eq!(
+                (*fused.outputs[0].cast::<HostValueInfo>()).name,
+                host.values[&y].name
+            );
+            assert_eq!(
+                (*host.nodes[1].inputs[0].cast::<HostValueInfo>()).name,
+                host.values[&middle].name
+            );
+        }
+        assert!(
+            graph.value(middle).name.is_none(),
+            "ABI naming must not mutate source IR"
+        );
+        assert_eq!(graph.value(y).name.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn empty_named_values_bind_by_id_instead_of_aliasing_the_last_empty_name() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(String::new(), 29);
+        let x = graph.create_named_value("", DataType::Float32, static_shape([1]));
+        let y = graph.create_named_value("", DataType::Float32, static_shape([1]));
+        let z = graph.create_value(DataType::Float32, static_shape([1]));
+        graph.add_input(x);
+        graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(x)], vec![y]));
+        graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(y)], vec![z]));
+        graph.add_output(z);
+        let host = HostGraph::new(&graph).unwrap();
+        assert_eq!(host.nodes[0].inputs[0], value_ptr(&host.values[&x]));
+        assert_eq!(host.nodes[1].inputs[0], value_ptr(&host.values[&y]));
+        assert_ne!(host.values[&x].name, host.values[&y].name);
+    }
+
+    #[test]
+    fn anonymous_scope_values_do_not_shadow_names_captured_by_nested_bodies() {
+        let mut root = Graph::new();
+        let outer = root.create_named_value("__nxrt_value_0", DataType::Float32, static_shape([1]));
+        root.add_input(outer);
+        let root_host = HostGraph::new(&root).unwrap();
+        let lexical = HashMap::from([(
+            "__nxrt_value_0".into(),
+            value_ptr(&root_host.values[&outer]),
+        )]);
+        let mut grandchild = Graph::new();
+        let capture =
+            grandchild.create_named_value("__nxrt_value_0", DataType::Float32, static_shape([1]));
+        let result = grandchild.create_value(DataType::Float32, static_shape([1]));
+        grandchild.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(capture)],
+            vec![result],
+        ));
+        grandchild.add_output(result);
+        let mut child = Graph::new();
+        child.opset_imports.insert(String::new(), 29);
+        let anonymous = child.create_value(DataType::Float32, static_shape([1]));
+        child.add_input(anonymous);
+        let condition = child.create_named_value("condition", DataType::Bool, static_shape([]));
+        child.add_input(condition);
+        let output = child.create_value(DataType::Float32, static_shape([1]));
+        let owner = child.insert_node(Node::new(
+            NodeId(0),
+            "If",
+            vec![Some(condition)],
+            vec![output],
+        ));
+        child
+            .subgraphs
+            .insert((owner, "then_branch".into()), grandchild.clone());
+        child
+            .subgraphs
+            .insert((owner, "else_branch".into()), grandchild);
+        child.add_output(output);
+        let child_host = HostGraph::new_with_order(
+            &child,
+            child.topological_order().unwrap(),
+            child.inputs.clone(),
+            child.outputs.clone(),
+            1,
+            HostGraphScope {
+                opsets: &root.opset_imports,
+                values: &lexical,
+                ir_version: None,
+                model_metadata: root.model_metadata_props.clone(),
+            },
+        )
+        .unwrap();
+        assert_ne!(
+            child_host.values[&anonymous].name,
+            root_host.values[&outer].name
+        );
+        assert_eq!(
+            child_host.nodes[0].implicit_inputs,
+            [value_ptr(&root_host.values[&outer])]
+        );
+    }
+
+    #[test]
+    fn duplicate_named_values_fail_before_plugin_topology_can_be_aliased() {
+        let mut graph = Graph::new();
+        graph.create_named_value("same", DataType::Float32, static_shape([1]));
+        graph.create_named_value("same", DataType::Float32, static_shape([1]));
+        let reason = HostGraph::new(&graph).err().unwrap();
+        assert!(reason.contains("duplicate value name \"same\""), "{reason}");
+    }
 
     #[test]
     fn model_metadata_callbacks_preserve_owner_lookup_and_allocator_contracts() {
