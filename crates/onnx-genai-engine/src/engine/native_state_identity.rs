@@ -558,13 +558,15 @@ mod tests {
         let directory = onnx_genai_ort::ModelDirectory {
             root: root.path().into(),
             model_path,
-            tokenizer_path: fixture.join("tokenizer.json"),
+            tokenizer_asset: onnx_genai_ort::TokenizerAsset::json_file(
+                fixture.join("tokenizer.json"),
+            ),
             metadata_path: Some(fixture.join("inference_metadata.yaml")),
             genai_config_path: None,
         };
         let metadata =
             onnx_genai_metadata::load_metadata(directory.metadata_path.as_ref().unwrap())?;
-        let tokenizer = Tokenizer::from_file(&directory.tokenizer_path)?;
+        let tokenizer = directory.tokenizer_asset.load()?;
         let graph = onnx_runtime_ir::Graph::new();
         let hash = || {
             identity(

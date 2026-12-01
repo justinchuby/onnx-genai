@@ -109,12 +109,12 @@ impl Backend {
         let audio_decode_limits = config.audio_decode_limits;
         match multimodal::load(model_dir)? {
             Some(setup) => {
-                let tokenizer = Tokenizer::from_file(&setup.tokenizer_path).map_err(|error| {
+                let tokenizer = setup.tokenizer_asset.load().map_err(|error| {
                     anyhow::anyhow!(
                         "What: the pipeline's prompt tokenizer could not be loaded from {}. \
                          Why: {error}. \
                          How: verify the package ships a valid tokenizer.json.",
-                        setup.tokenizer_path.display()
+                        setup.tokenizer_asset.path.display()
                     )
                 })?;
                 let engine =

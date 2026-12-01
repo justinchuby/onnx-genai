@@ -13,7 +13,7 @@ use onnx_genai_engine::{
     DeviceCompatibilityDomain, DeviceMemoryAuthority, KvDType, MappedGrowthMetrics,
     MemoryAuthorityProvider, ProcessMemoryManager, ResourceLimit,
 };
-use onnx_genai_ort::{ChatTemplate, ModelDirectory, PipelineModelDirectory, Tokenizer};
+use onnx_genai_ort::{ChatTemplate, ModelDirectory, PipelineModelDirectory};
 
 #[cfg(test)]
 use onnx_genai_engine::FimConfig;
@@ -1074,7 +1074,7 @@ fn build_selected_handle(
         .map_or(model_dir, |directory| directory.root.as_path());
     let tokenizer_root = package
         .as_ref()
-        .and_then(|directory| directory.tokenizer_path.parent())
+        .and_then(|directory| directory.tokenizer_asset.path.parent())
         .unwrap_or(asset_root);
     let prompt_contracts = load_prompt_contracts(&[asset_root, tokenizer_root])?;
     // Executor topology and request media are independent declarations: one
@@ -1140,7 +1140,9 @@ fn build_selected_handle(
     validate_preset_context(spec, model_max_context)?;
     let (tool_protocol, tool_protocol_metadata_path) =
         load_tool_protocol(model_directory.metadata_path.as_deref())?;
-    let tokenizer = Tokenizer::from_file(&model_directory.tokenizer_path)
+    let tokenizer = model_directory
+        .tokenizer_asset
+        .load()
         .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?;
     let generation_defaults = None;
     let requested_max_batch = config.max_batch.unwrap_or(DEFAULT_MAX_BATCH);
@@ -1258,8 +1260,9 @@ fn build_pipeline_handle(
     let metadata_path = onnx_genai_metadata::find_metadata_path(model_dir);
     let (tool_protocol, tool_protocol_metadata_path) =
         resolve_tool_protocol(directory.metadata.as_ref(), metadata_path.as_deref())?;
-    let tokenizer_path = crate::multimodal::tokenizer_path(model_dir, &directory)?;
-    let tokenizer = Tokenizer::from_file(&tokenizer_path)
+    let tokenizer_asset = crate::multimodal::tokenizer_asset(model_dir, &directory)?;
+    let tokenizer = tokenizer_asset
+        .load()
         .map_err(|e| anyhow::anyhow!("Failed to load pipeline tokenizer: {e}"))?;
     let multimodal = crate::multimodal::build(&directory)?;
     // Resolve one exact speech capability at load time: bind the single

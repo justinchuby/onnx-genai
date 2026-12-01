@@ -877,6 +877,14 @@ parity. These upstream capabilities remain incomplete:
   new packages declare their numeric special-token facts separately. This
   input API is a prerequisite; GGML vocabulary conversion and raw GGUF graph
   admission remain separate work.
+  Schema `v1.23` additionally resolves an explicitly declared
+  `gguf_hugging_face_json` tokenizer artifact through the real Native/ORT,
+  server and CLI asset paths. It scans the canonical GGUF header and loads
+  `tokenizer.huggingface.json` without creating a temporary file. Native CPU
+  generation and HTTP tokenization/completion match standalone JSON after
+  source removal. This format does not implement `tokenizer.ggml.*` profiles
+  or bare GGUF graph import; header/third-party construction allocation
+  accounting remains qualified. See [tokenizer sources](genai/MODEL_METADATA.md#tokenizer-source-representations).
 
 `/v1/systemone` executes text/structured-state decision profiles, with explicit
 model-authored prompting, calibration outputs, variants and answer policies.

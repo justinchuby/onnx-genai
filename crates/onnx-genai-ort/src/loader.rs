@@ -9,7 +9,7 @@ use onnx_model_package::{ModelPackage, SelectionRequest, is_model_package_direct
 
 use crate::{
     DataType, Environment, GraphIo, GraphIoMetadata, OrtError, Result, Session, SessionOptions,
-    TensorInfo, Tokenizer,
+    TensorInfo, Tokenizer, TokenizerAsset,
 };
 
 /// The canonical error for a model-load entry point invoked on a path that is
@@ -35,7 +35,7 @@ pub struct ModelPackageMetadata {
 pub struct ModelDirectory {
     pub root: PathBuf,
     pub model_path: PathBuf,
-    pub tokenizer_path: PathBuf,
+    pub tokenizer_asset: TokenizerAsset,
     /// Optional Phase 1 metadata path. Missing metadata is tolerated.
     pub metadata_path: Option<PathBuf>,
     /// Resolved compatibility configuration path, including package references.
@@ -62,22 +62,28 @@ impl ModelDirectory {
     }
 
     fn load_flat(root: &Path) -> Result<Self> {
-        let tokenizer_path = root.join("tokenizer.json");
-        if !tokenizer_path.is_file() {
-            return Err(OrtError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("tokenizer.json not found in {}", root.display()),
-            )));
-        }
-
         let model_path = resolve_model_path(root)?;
         let metadata_path = find_metadata_path(root);
+        let tokenizer_asset = declared_tokenizer_from_file(metadata_path.as_deref(), |location| {
+            onnx_genai_metadata::resolve_package_artifact(root, location, "package tokenizer")
+                .map_err(|error| OrtError::InvalidArgument(error.to_string()))
+        })?
+        .unwrap_or_else(|| TokenizerAsset::json_file(root.join("tokenizer.json")));
+        if !tokenizer_asset.path.is_file() {
+            return Err(OrtError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "tokenizer source not found: {}; restore the declared asset",
+                    tokenizer_asset.path.display()
+                ),
+            )));
+        }
         let genai_config_path = onnx_genai_genai_config::find_in_dir(root);
 
         Ok(Self {
             root: root.to_path_buf(),
             model_path,
-            tokenizer_path,
+            tokenizer_asset,
             metadata_path,
             genai_config_path,
         })
@@ -124,18 +130,72 @@ impl ModelDirectory {
         let selected = index
             .resolve()
             .map_err(|error| OrtError::InvalidArgument(error.to_string()))?;
-        let tokenizer_path = index.tokenizer_artifact("tokenizer.json")
-            .map_err(|error| OrtError::InvalidArgument(format!("resolve selected package tokenizer.json: {error}; restore its declared tokenizer assets")))?;
         let metadata_path = selected_native_metadata(index)?;
+        let tokenizer_asset = match declared_tokenizer_from_file(metadata_path.as_deref(), |location| {
+            index.resolve_artifact(location).map_err(|error| OrtError::InvalidArgument(format!("package tokenizer: {error}")))
+        })? {
+            Some(asset) => asset,
+            None => TokenizerAsset::json_file(index.tokenizer_artifact("tokenizer.json")
+                .map_err(|error| OrtError::InvalidArgument(format!("resolve selected package tokenizer.json: {error}; restore its declared tokenizer assets")))?),
+        };
         let genai_config_path = selected_genai_config(index)?;
         Ok(Self {
             root: selected.variant_directory,
             model_path: selected.model_path,
-            tokenizer_path,
+            tokenizer_asset,
             metadata_path,
             genai_config_path,
         })
     }
+}
+
+fn declared_tokenizer_from_file(
+    metadata_path: Option<&Path>,
+    resolve: impl FnMut(&str) -> Result<PathBuf>,
+) -> Result<Option<TokenizerAsset>> {
+    let Some(path) = metadata_path else {
+        return Ok(None);
+    };
+    let metadata = load_metadata(path).map_err(|error| {
+        OrtError::InvalidArgument(format!(
+            "read tokenizer source declaration in '{}': {error}",
+            path.display()
+        ))
+    })?;
+    resolve_declared_tokenizer(&metadata, resolve)
+}
+
+fn resolve_declared_tokenizer(
+    metadata: &InferenceMetadata,
+    mut resolve: impl FnMut(&str) -> Result<PathBuf>,
+) -> Result<Option<TokenizerAsset>> {
+    use onnx_genai_metadata::TokenizerArtifactFormat;
+    let Some(tokenizer) = metadata.package.as_ref().and_then(|p| p.tokenizer.as_ref()) else {
+        return Ok(None);
+    };
+    if tokenizer.artifacts.is_empty() {
+        return Ok(None);
+    }
+    let mut assets = Vec::with_capacity(tokenizer.artifacts.len());
+    for artifact in &tokenizer.artifacts {
+        assets.push(TokenizerAsset {
+            path: resolve(&artifact.location)?,
+            format: artifact.format,
+        });
+    }
+    if assets
+        .iter()
+        .any(|asset| asset.format == TokenizerArtifactFormat::GgufHuggingFaceJson)
+    {
+        if assets.len() != 1 {
+            return Err(OrtError::InvalidArgument("GGUF embedded tokenizer requires exactly one package.tokenizer.artifacts entry; declare the canonical container without competing standalone tokenizer assets".into()));
+        }
+        return Ok(assets.pop());
+    }
+    let canonical = assets.iter().find(|asset| asset.path.file_name().is_some_and(|name| name == "tokenizer.json"))
+        .or_else(|| (assets.len() == 1).then(|| &assets[0]))
+        .ok_or_else(|| OrtError::InvalidArgument("package.tokenizer.artifacts must identify one canonical tokenizer.json artifact when multiple standalone tokenizer files are declared".into()))?;
+    Ok(Some(canonical.clone()))
 }
 
 fn selected_native_metadata(
@@ -282,20 +342,17 @@ fn model_weight_file_bytes(model_path: &Path) -> u64 {
     graph_bytes.saturating_add(external)
 }
 
-/// Resolved tokenizer files for a pipeline model directory.
+/// Resolved tokenizer sources for a pipeline model directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PipelineTokenizerPaths {
-    pub shared: Option<PathBuf>,
-    pub per_component: BTreeMap<String, PathBuf>,
+pub struct PipelineTokenizerAssets {
+    pub shared: Option<TokenizerAsset>,
+    pub per_component: BTreeMap<String, TokenizerAsset>,
 }
 
-impl PipelineTokenizerPaths {
-    /// Return a component-specific tokenizer path, falling back to the shared tokenizer.
-    pub fn for_component(&self, component: &str) -> Option<&Path> {
-        self.per_component
-            .get(component)
-            .or(self.shared.as_ref())
-            .map(PathBuf::as_path)
+impl PipelineTokenizerAssets {
+    /// Return a component-specific tokenizer source, falling back to the shared tokenizer.
+    pub fn for_component(&self, component: &str) -> Option<&TokenizerAsset> {
+        self.per_component.get(component).or(self.shared.as_ref())
     }
 }
 
@@ -323,7 +380,7 @@ pub struct PipelineModelDirectory {
     /// Typed preprocessing synthesized from compatibility config or loaded natively.
     pub preprocessing: Option<PreprocessingSpec>,
     pub model_paths: BTreeMap<String, PathBuf>,
-    pub tokenizer_paths: PipelineTokenizerPaths,
+    pub tokenizer_assets: PipelineTokenizerAssets,
 }
 
 impl PipelineModelDirectory {
@@ -503,59 +560,35 @@ impl PipelineModelDirectory {
             )));
         }
 
-        let declared_tokenizer = metadata
-            .package
-            .as_ref()
-            .and_then(|package| package.tokenizer.as_ref())
-            .filter(|tokenizer| !tokenizer.artifacts.is_empty());
-        let shared_tokenizer = if let Some(tokenizer) = declared_tokenizer {
-            let mut resolved = Vec::with_capacity(tokenizer.artifacts.len());
-            for artifact in &tokenizer.artifacts {
-                resolved.push(match &index {
-                    Some(index) => index
-                        .resolve_artifact(&artifact.location)
-                        .map_err(|error| {
-                            OrtError::InvalidArgument(format!("package tokenizer: {error}"))
-                        })?,
-                    None => onnx_genai_metadata::resolve_package_artifact(
-                        root,
-                        &artifact.location,
-                        "package tokenizer",
-                    )
-                    .map_err(|error| OrtError::InvalidArgument(error.to_string()))?,
-                });
+        let shared_tokenizer = resolve_declared_tokenizer(&metadata, |location| match &index {
+            Some(index) => index
+                .resolve_artifact(location)
+                .map_err(|error| OrtError::InvalidArgument(format!("package tokenizer: {error}"))),
+            None => {
+                onnx_genai_metadata::resolve_package_artifact(root, location, "package tokenizer")
+                    .map_err(|error| OrtError::InvalidArgument(error.to_string()))
             }
-            let canonical = resolved
-                .iter()
-                .find(|path| {
-                    path.file_name()
-                        .is_some_and(|name| name == "tokenizer.json")
-                })
-                .or_else(|| (resolved.len() == 1).then(|| &resolved[0]))
-                .ok_or_else(|| {
-                    OrtError::InvalidArgument(
-                        "package.tokenizer.artifacts must identify one canonical tokenizer.json \
-                         artifact when multiple tokenizer files are declared"
-                            .to_string(),
-                    )
-                })?;
-            Some(canonical.clone())
-        } else if let Some(selected) = &selected {
-            Some(selected.tokenizer_path.clone())
-        } else {
-            let legacy = root.join("tokenizer.json");
-            legacy.is_file().then_some(legacy)
-        };
+        })?
+        .or_else(|| {
+            selected
+                .as_ref()
+                .map(|selected| selected.tokenizer_asset.clone())
+        })
+        .or_else(|| {
+            let path = root.join("tokenizer.json");
+            path.is_file().then(|| TokenizerAsset::json_file(path))
+        });
         if let (Some(selected), Some(shared)) = (&selected, &shared_tokenizer)
-            && shared.canonicalize()? != selected.tokenizer_path.canonicalize()?
+            && (shared.path.canonicalize()? != selected.tokenizer_asset.path.canonicalize()?
+                || shared.format != selected.tokenizer_asset.format)
         {
             return Err(OrtError::InvalidArgument(format!(
-                "selected model-package tokenizer '{}' conflicts with workflow tokenizer '{}'; declare one canonical tokenizer in both contracts",
-                selected.tokenizer_path.display(),
-                shared.display()
+                "selected model-package tokenizer '{}' conflicts with workflow tokenizer '{}'; declare one canonical source and format in both contracts",
+                selected.tokenizer_asset.path.display(),
+                shared.path.display()
             )));
         }
-        let tokenizer_paths = PipelineTokenizerPaths {
+        let tokenizer_assets = PipelineTokenizerAssets {
             shared: shared_tokenizer,
             per_component: BTreeMap::new(),
         };
@@ -574,7 +607,7 @@ impl PipelineModelDirectory {
             metadata: Some(metadata),
             preprocessing,
             model_paths,
-            tokenizer_paths,
+            tokenizer_assets,
         })
     }
 }
@@ -721,16 +754,16 @@ impl PipelineModels {
         }
 
         let shared_tokenizer = directory
-            .tokenizer_paths
+            .tokenizer_assets
             .shared
             .as_ref()
-            .map(Tokenizer::from_file)
+            .map(TokenizerAsset::load)
             .transpose()?;
         let tokenizers = directory
-            .tokenizer_paths
+            .tokenizer_assets
             .per_component
             .iter()
-            .map(|(name, path)| Ok((name.clone(), Tokenizer::from_file(path)?)))
+            .map(|(name, path)| Ok((name.clone(), path.load()?)))
             .collect::<Result<_>>()?;
 
         Ok(Self {
@@ -1131,7 +1164,7 @@ mod model_package_tests {
             root.join("cpu-fp32/model.onnx.textproto")
         );
         assert_eq!(
-            directory.tokenizer_path,
+            directory.tokenizer_asset.path,
             root.join(format!(
                 "shared_assets/sha256-{}/tokenizer.json",
                 "a".repeat(64)
@@ -1433,7 +1466,7 @@ mod model_package_tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm-scatter");
         let directory = ModelDirectory::load(&root).unwrap();
         assert_eq!(directory.model_path, root.join("model.onnx.textproto"));
-        assert_eq!(directory.tokenizer_path, root.join("tokenizer.json"));
+        assert_eq!(directory.tokenizer_asset.path, root.join("tokenizer.json"));
     }
 }
 
@@ -1533,6 +1566,65 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_loads_declared_gguf_json_without_a_standalone_tokenizer() {
+        use onnx_genai_metadata::TokenizerArtifactFormat;
+        let root = staged_pipeline("embedded-gguf", "assets/vocabulary.data");
+        let metadata_path = root.join("inference_metadata.yaml");
+        let mut document: serde_json::Value =
+            serde_yaml::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
+        document["schema_version"] = serde_json::json!("v1.23");
+        document["package"]["tokenizer"]["artifacts"][0]["format"] =
+            serde_json::json!("gguf_hugging_face_json");
+        document["pipeline"]["workflow"]["publication_mode"] = serde_json::json!("commit_only");
+        for output in document["pipeline"]["workflow"]["outputs"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            output["family"] = serde_json::json!({"kind":"materialized"});
+        }
+        fs::write(&metadata_path, serde_yaml::to_string(&document).unwrap()).unwrap();
+        let json = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny-tokenizer.json"),
+        )
+        .unwrap();
+        let string = |value: &[u8]| {
+            let mut bytes = (value.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(value);
+            bytes
+        };
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(string(b"tokenizer.huggingface.json"));
+        bytes.extend(8u32.to_le_bytes());
+        bytes.extend(string(&json));
+        write_tokenizer(&root, "assets/vocabulary.data", &bytes);
+        assert!(!root.join("tokenizer.json").exists());
+        let directory = PipelineModelDirectory::load(&root).unwrap();
+        assert_eq!(
+            directory.tokenizer_assets.shared.as_ref().unwrap().format,
+            TokenizerArtifactFormat::GgufHuggingFaceJson
+        );
+        let models = PipelineModels::load_resolved_with_ort_session_filter(
+            directory,
+            SessionOptions::default(),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(
+            models
+                .shared_tokenizer
+                .as_ref()
+                .unwrap()
+                .encode("hello world")
+                .unwrap(),
+            [2, 3]
+        );
+    }
+
+    #[test]
     fn pipeline_resolves_nested_declared_tokenizer_artifact() {
         let root = staged_pipeline("nested", "assets/tokenizers/tokenizer.json");
         write_tokenizer(&root, "assets/tokenizers/tokenizer.json", TOKENIZER_BYTES);
@@ -1543,7 +1635,11 @@ mod tests {
             .canonicalize()
             .unwrap();
         assert_eq!(
-            directory.tokenizer_paths.shared.as_deref(),
+            directory
+                .tokenizer_assets
+                .shared
+                .as_ref()
+                .map(|asset| asset.path.as_path()),
             Some(expected.as_path())
         );
     }
@@ -1600,7 +1696,7 @@ mod tests {
         fs::write(root.join("tokenizer.json"), b"{\"replacement\":true}").unwrap();
         let directory = PipelineModelDirectory::load(&root).unwrap();
         assert_eq!(
-            directory.tokenizer_paths.shared,
+            directory.tokenizer_assets.shared.map(|asset| asset.path),
             Some(root.join("tokenizer.json").canonicalize().unwrap())
         );
     }
@@ -1665,7 +1761,7 @@ mod tests {
 
         let directory = PipelineModelDirectory::load(&root).unwrap();
         assert_eq!(
-            directory.tokenizer_paths.shared,
+            directory.tokenizer_assets.shared.map(|asset| asset.path),
             Some(root.join("nested/tokenizer.json").canonicalize().unwrap())
         );
     }
@@ -1677,7 +1773,7 @@ mod tests {
 
         let directory = PipelineModelDirectory::load(&root).unwrap();
         assert_eq!(
-            directory.tokenizer_paths.shared,
+            directory.tokenizer_assets.shared.map(|asset| asset.path),
             Some(root.join("tokenizer.json"))
         );
     }

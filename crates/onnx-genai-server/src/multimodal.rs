@@ -1,6 +1,6 @@
 //! Generic media binding for workflow package inputs.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Context;
 use onnx_genai_engine::PipelineGenerateRequest;
@@ -321,7 +321,7 @@ pub fn expansion_token_budget(
 
 #[derive(Debug, Clone)]
 pub struct PipelineSetup {
-    pub tokenizer_path: PathBuf,
+    pub tokenizer_asset: onnx_genai_ort::TokenizerAsset,
     pub multimodal: MultimodalSpecs,
     /// Sampling regime the package declares for itself, if any.
     ///
@@ -371,22 +371,23 @@ pub fn load(model_dir: &Path) -> anyhow::Result<Option<PipelineSetup>> {
             .as_ref()
             .and_then(|metadata| metadata.generation.as_ref())
             .and_then(|generation| generation.defaults.clone()),
-        tokenizer_path: tokenizer_path(model_dir, &directory)?,
+        tokenizer_asset: tokenizer_asset(model_dir, &directory)?,
         multimodal,
     }))
 }
 
-pub fn tokenizer_path(
+pub fn tokenizer_asset(
     model_dir: &Path,
     directory: &PipelineModelDirectory,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<onnx_genai_ort::TokenizerAsset> {
     directory
-        .tokenizer_paths
+        .tokenizer_assets
         .shared
         .clone()
         .or_else(|| {
             let path = model_dir.join("tokenizer.json");
-            path.is_file().then_some(path)
+            path.is_file()
+                .then(|| onnx_genai_ort::TokenizerAsset::json_file(path))
         })
         .context("workflow package requires tokenizer.json for text convenience APIs")
 }

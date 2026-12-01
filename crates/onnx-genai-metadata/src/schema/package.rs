@@ -115,9 +115,36 @@ pub struct TokenizerFacts {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TokenizerArtifact {
-    /// Package-relative path of the artifact.
+    /// Package-relative path of the artifact or containing GGUF file.
     #[schemars(length(min = 1))]
     pub location: String,
+
+    /// Explicit representation; a filename never selects a tokenizer parser.
+    #[serde(
+        default,
+        skip_serializing_if = "TokenizerArtifactFormat::is_standalone_json"
+    )]
+    pub format: TokenizerArtifactFormat,
+}
+
+/// Representation of a package tokenizer asset.
+///
+/// GGUF embedded Hugging Face JSON is distinct from a GGML vocabulary: this
+/// selector does not authorize synthesizing another algorithm from token text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenizerArtifactFormat {
+    /// A standalone Hugging Face tokenizer JSON document.
+    #[default]
+    HuggingFaceJson,
+    /// The string value of `tokenizer.huggingface.json` in a GGUF container.
+    GgufHuggingFaceJson,
+}
+
+impl TokenizerArtifactFormat {
+    fn is_standalone_json(&self) -> bool {
+        *self == Self::HuggingFaceJson
+    }
 }
 
 /// Numeric model and control-token facts.
