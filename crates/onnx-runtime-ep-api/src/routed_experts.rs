@@ -1,0 +1,448 @@
+//! Immutable routed decisions shared by provider-local expert programs.
+//!
+//! Route selection stays with the operator that defines its semantics. This
+//! module only groups an already completed snapshot: it never reruns TopK,
+//! softmax, normalization or expert placement. Contribution slots retain the
+//! original row/selection order independently of expert execution order.
+//!
+//! All grouping storage is borrowed from one admitted operation. The returned
+//! snapshot freezes those buffers until every consumer has finished; grouping
+//! and iteration allocate no payload, task queue or per-expert resource grant.
+use crate::{EpError, Result};
+use std::{mem::MaybeUninit, num::NonZeroUsize};
+
+fn error(message: impl Into<String>) -> EpError {
+    EpError::KernelFailed(format!("routed expert snapshot: {}", message.into()))
+}
+
+/// One already selected expert in original row/selection order. The weight is
+/// opaque: preserve its bits, including signed zero and non-finite values.
+/// A consumer applies its declared arithmetic contract; this layer must not
+/// skip a selected expert merely because its weight compares equal to zero.
+#[derive(Clone, Copy, Debug)]
+pub struct RouteDecision {
+    pub expert: usize,
+    pub weight: f32,
+}
+
+/// Distinct ascending expert membership and assignment counts. Private fields
+/// preserve validated membership. The standalone checked constructor also allows
+/// zero counts for accounting; executable snapshots expose only active experts.
+pub struct ExpertGroupCounts<'a> {
+    experts: &'a [usize],
+    counts: &'a [usize],
+    assignments: usize,
+}
+impl ExpertGroupCounts<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.experts.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.experts.len()
+    }
+    pub fn assignments(&self) -> usize {
+        self.assignments
+    }
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (usize, usize)> + Clone {
+        self.experts
+            .iter()
+            .copied()
+            .zip(self.counts.iter().copied())
+    }
+    pub fn expert_ids(&self) -> impl ExactSizeIterator<Item = usize> + Clone {
+        self.experts.iter().copied()
+    }
+    /// Validate an accounting view, including zero-count membership. This does
+    /// not prove an execution set: use `ExpertRoutes::selected_experts` from the
+    /// snapshot actually consumed by expert bodies for precise residency.
+    pub fn checked<'a>(experts: &'a [usize], counts: &'a [usize]) -> Result<ExpertGroupCounts<'a>> {
+        if experts.len() != counts.len() || experts.windows(2).any(|p| p[0] >= p[1]) {
+            return Err(error(
+                "expert count membership must be distinct, ascending and match count lengths; supply one count per expert",
+            ));
+        }
+        let assignments = counts
+            .iter()
+            .try_fold(0usize, |n, &c| n.checked_add(c))
+            .ok_or_else(|| error("expert assignment count exceeds addressable capacity; reduce the per-expert counts"))?;
+        Ok(ExpertGroupCounts {
+            experts,
+            counts,
+            assignments,
+        })
+    }
+}
+
+/// A completed immutable routing snapshot. Both residency selection and expert
+/// execution must consume this value; obtaining a precise residency proof and
+/// then invoking a kernel that reroutes internally is not a valid use.
+pub struct ExpertRoutes<'a> {
+    decisions: &'a [RouteDecision],
+    order: &'a [usize],
+    starts: &'a [usize],
+    fanout: NonZeroUsize,
+    counts: ExpertGroupCounts<'a>,
+}
+impl<'a> ExpertRoutes<'a> {
+    /// Group a completed row-major decision snapshot into stable expert buckets.
+    ///
+    /// `order` has one uninitialized index per decision. The other three scratch
+    /// slices have respectively E, E+1 and E entries for E experts. Only active
+    /// prefixes are exposed. Errors may dirty scratch but never publish a plan.
+    /// No consumer can mutate decisions or grouping buffers while the plan lives.
+    pub fn group(
+        decisions: &'a [RouteDecision],
+        order: &'a mut [MaybeUninit<usize>],
+        counts: &'a mut [usize],
+        starts: &'a mut [usize],
+        active_experts: &'a mut [usize],
+        fanout: NonZeroUsize,
+    ) -> Result<Self> {
+        let experts = counts.len();
+        if experts == 0
+            || fanout.get() > experts
+            || !decisions.len().is_multiple_of(fanout.get())
+            || order.len() != decisions.len()
+            || experts.checked_add(1) != Some(starts.len())
+            || active_experts.len() != experts
+        {
+            return Err(error(format!(
+                "grouping requires E>0, 0<k<=E, complete k-wide rows and scratch lengths [routes,E,E+1,E]; got routes={}, k={}, order={}, counts={}, starts={}, active={}; admit buffers for the current routing geometry",
+                decisions.len(),
+                fanout,
+                order.len(),
+                experts,
+                starts.len(),
+                active_experts.len()
+            )));
+        }
+        counts.fill(0);
+        for (slot, decision) in decisions.iter().enumerate() {
+            let count = counts.get_mut(decision.expert).ok_or_else(|| error(format!(
+                "decision slot {slot} selects expert {}, outside 0..{experts}; validate routed IDs before executing expert programs", decision.expert
+            )))?;
+            *count += 1; // bounded by the addressable decision slice
+        }
+        starts[0] = 0;
+        let mut active = 0;
+        for expert in 0..experts {
+            if counts[expert] != 0 {
+                active_experts[active] = expert;
+                active += 1;
+            }
+            starts[expert + 1] = starts[expert] + counts[expert];
+            counts[expert] = starts[expert];
+        }
+        for (slot, decision) in decisions.iter().enumerate() {
+            order[counts[decision.expert]].write(slot);
+            counts[decision.expert] += 1;
+        }
+        // SAFETY: the prefix counts partition all decision indices. Each index
+        // increments exactly one cursor; every bucket slot is initialized once.
+        // The exclusive input loan becomes immutable for the returned lifetime.
+        let order =
+            unsafe { std::slice::from_raw_parts(order.as_ptr().cast::<usize>(), order.len()) };
+        for (ordinal, &expert) in active_experts[..active].iter().enumerate() {
+            counts[ordinal] = starts[expert + 1] - starts[expert];
+        }
+        Ok(Self {
+            decisions,
+            order,
+            starts,
+            fanout,
+            counts: ExpertGroupCounts {
+                experts: &active_experts[..active],
+                counts: &counts[..active],
+                assignments: decisions.len(),
+            },
+        })
+    }
+
+    pub fn empty(k: usize) -> Result<Self> {
+        let fanout = NonZeroUsize::new(k).ok_or_else(|| error("routing k must be positive"))?;
+        Ok(Self {
+            decisions: &[],
+            order: &[],
+            starts: &[0],
+            fanout,
+            counts: ExpertGroupCounts {
+                experts: &[],
+                counts: &[],
+                assignments: 0,
+            },
+        })
+    }
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+    pub fn route_count(&self) -> usize {
+        self.order.len()
+    }
+    /// Exact ascending active expert IDs from the same snapshot as `groups`.
+    /// This borrowed set is suitable for a pre-launch residency decision; it
+    /// does not itself prove weights resident or authorize a rerouting kernel.
+    pub fn selected_experts(&self) -> &[usize] {
+        self.counts.experts
+    }
+    pub fn counts(&self) -> &ExpertGroupCounts<'_> {
+        &self.counts
+    }
+    pub fn row_selections(
+        &self,
+        row: usize,
+    ) -> Result<impl ExactSizeIterator<Item = (usize, f32)> + Clone> {
+        let start = row
+            .checked_mul(self.fanout.get())
+            .ok_or_else(|| error("routing row offset overflow"))?;
+        let end = start
+            .checked_add(self.fanout.get())
+            .ok_or_else(|| error("routing row end overflow"))?;
+        let decisions = self.decisions.get(start..end).ok_or_else(|| {
+            error(format!(
+                "routing row {row} is outside the prepared decision plan; use a valid input row"
+            ))
+        })?;
+        Ok(decisions.iter().map(|d| (d.expert, d.weight)))
+    }
+    pub fn groups(&self) -> impl ExactSizeIterator<Item = (usize, ExpertTasks<'_>)> + Clone {
+        self.counts.expert_ids().map(move |expert| {
+            (
+                expert,
+                ExpertTasks {
+                    decisions: self.decisions,
+                    order: &self.order[self.starts[expert]..self.starts[expert + 1]],
+                    fanout: self.fanout,
+                },
+            )
+        })
+    }
+}
+#[derive(Clone, Copy)]
+pub struct RoutedTask {
+    pub row: usize,
+    pub slot: usize,
+    pub weight: f32,
+}
+#[derive(Clone, Copy)]
+pub struct ExpertTasks<'a> {
+    decisions: &'a [RouteDecision],
+    order: &'a [usize],
+    fanout: NonZeroUsize,
+}
+impl ExpertTasks<'_> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = RoutedTask> + Clone + '_ {
+        self.order.iter().map(move |&slot| RoutedTask {
+            row: slot / self.fanout.get(),
+            slot,
+            weight: self.decisions[slot].weight,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_consumers_execute_the_same_snapshot_in_independent_group_order() {
+        // Per-row original selection order differs from ascending expert order.
+        // A regrouped reduction would lose the small contribution in row zero.
+        let decisions = [
+            RouteDecision {
+                expert: 2,
+                weight: 1.0e20,
+            },
+            RouteDecision {
+                expert: 0,
+                weight: -1.0e20,
+            },
+            RouteDecision {
+                expert: 1,
+                weight: 3.25,
+            },
+            RouteDecision {
+                expert: 1,
+                weight: -0.0,
+            },
+            RouteDecision {
+                expert: 2,
+                weight: 0.5,
+            },
+            RouteDecision {
+                expert: 0,
+                weight: -2.0,
+            },
+        ];
+        let mut order = [MaybeUninit::uninit(); 6];
+        let mut counts = [usize::MAX; 4];
+        let mut starts = [usize::MAX; 5];
+        let mut active = [usize::MAX; 4];
+        let plan = ExpertRoutes::group(
+            &decisions,
+            &mut order,
+            &mut counts,
+            &mut starts,
+            &mut active,
+            NonZeroUsize::new(3).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan.selected_experts(), &[0, 1, 2]);
+        assert_eq!(
+            plan.counts().iter().collect::<Vec<_>>(),
+            [(0, 2), (1, 2), (2, 2)]
+        );
+        assert_eq!(plan.route_count(), 6);
+        assert_eq!(
+            plan.row_selections(1)
+                .unwrap()
+                .map(|(e, w)| (e, w.to_bits()))
+                .collect::<Vec<_>>(),
+            [
+                (1, (-0.0f32).to_bits()),
+                (2, 0.5f32.to_bits()),
+                (0, (-2.0f32).to_bits())
+            ]
+        );
+        let mut contributions = [f32::NAN; 6];
+        let mut writes = [0; 6];
+        let mut calls = [0; 2];
+        // Two synchronous test consumers execute different complete expert
+        // bodies, with consumer 1 preceding consumer 0. No consumer routes.
+        // This verifies the shared contract, not real CPU/GPU execution.
+        for consumer in [1, 0] {
+            for (expert, tasks) in plan.groups() {
+                if expert % 2 != consumer {
+                    continue;
+                }
+                calls[consumer] += 1;
+                for task in tasks.iter() {
+                    let x = [1.0f32, 2.0][task.row];
+                    let first = x * (expert + 1) as f32;
+                    let activated = first.max(0.0);
+                    let down = activated / (expert + 1) as f32;
+                    contributions[task.slot] = down * task.weight;
+                    writes[task.slot] += 1;
+                }
+            }
+        }
+        assert_eq!(calls, [2, 1]);
+        assert_eq!(writes, [1; 6]);
+        let result: Vec<_> = contributions
+            .chunks_exact(3)
+            .map(|row| row.iter().fold(0.0f32, |sum, &v| sum + v))
+            .collect();
+        assert_eq!(result, [3.25, -3.0]);
+        assert_eq!(contributions[3].to_bits(), (-0.0f32).to_bits());
+        assert!(plan.row_selections(2).is_err());
+        assert!(plan.row_selections(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn group_rejects_bad_geometry_and_expert_ids_without_publishing_a_plan() {
+        let good = [RouteDecision {
+            expert: 0,
+            weight: 1.0,
+        }];
+        let bad = [RouteDecision {
+            expert: 2,
+            weight: 1.0,
+        }];
+        for case in 0..7 {
+            let mut order = [MaybeUninit::uninit(); 2];
+            let mut counts = [0; 2];
+            let mut starts = [0; 3];
+            let mut active = [0; 2];
+            let (decisions, olen, clen, slen, alen, k) = match case {
+                0 => (&good[..], 1, 0, 1, 0, 1),
+                1 => (&good[..], 1, 2, 3, 2, 3),
+                2 => (&good[..], 1, 2, 3, 2, 2),
+                3 => (&good[..], 0, 2, 3, 2, 1),
+                4 => (&good[..], 1, 2, 2, 2, 1),
+                5 => (&good[..], 1, 2, 3, 1, 1),
+                _ => (&bad[..], 1, 2, 3, 2, 1),
+            };
+            let error = match ExpertRoutes::group(
+                decisions,
+                &mut order[..olen],
+                &mut counts[..clen],
+                &mut starts[..slen],
+                &mut active[..alen],
+                NonZeroUsize::new(k).unwrap(),
+            ) {
+                Ok(_) => panic!("invalid case {case} published a snapshot"),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains("routed expert snapshot"), "{error}");
+            if case == 6 {
+                assert!(
+                    error.contains("slot 0 selects expert 2, outside 0..2"),
+                    "{error}"
+                );
+            } else {
+                assert!(error.contains("admit buffers"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_group_and_dirty_scratch_reuse_publish_only_live_prefixes() {
+        let mut order = [MaybeUninit::new(usize::MAX); 2];
+        let mut counts = [usize::MAX; 3];
+        let mut starts = [usize::MAX; 4];
+        let mut active = [usize::MAX; 3];
+        for decisions in [
+            &[
+                RouteDecision {
+                    expert: 2,
+                    weight: f32::from_bits(0x7fc00032),
+                },
+                RouteDecision {
+                    expert: 2,
+                    weight: f32::NEG_INFINITY,
+                },
+            ][..],
+            &[],
+            &[RouteDecision {
+                expert: 0,
+                weight: -0.0,
+            }][..],
+        ] {
+            let plan = ExpertRoutes::group(
+                decisions,
+                &mut order[..decisions.len()],
+                &mut counts,
+                &mut starts,
+                &mut active,
+                NonZeroUsize::new(1).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(plan.route_count(), decisions.len());
+            assert_eq!(plan.is_empty(), decisions.is_empty());
+            assert_eq!(plan.counts().assignments(), decisions.len());
+            let actual = plan
+                .groups()
+                .flat_map(|(expert, tasks)| {
+                    tasks
+                        .iter()
+                        .map(move |task| (expert, task.row, task.slot, task.weight.to_bits()))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            let expected = decisions
+                .iter()
+                .enumerate()
+                .map(|(slot, d)| (d.expert, slot, slot, d.weight.to_bits()))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                plan.selected_experts().len(),
+                usize::from(!decisions.is_empty())
+            );
+        }
+        assert!(ExpertRoutes::empty(0).is_err());
+        let empty = ExpertRoutes::empty(2).unwrap();
+        assert!(empty.selected_experts().is_empty());
+        assert_eq!(empty.groups().len(), 0);
+        assert!(empty.row_selections(0).is_err());
+    }
+}

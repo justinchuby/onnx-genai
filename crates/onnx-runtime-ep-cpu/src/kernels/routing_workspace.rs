@@ -1,17 +1,14 @@
 //! One admitted arena for routing scratch and stable expert grouping.
 use super::{decoded_projection::ProjectionScratch, moe::RoutingBuffers};
-use onnx_runtime_ep_api::EpError;
+use onnx_runtime_ep_api::{
+    EpError,
+    routed_experts::{ExpertRoutes, RouteDecision},
+};
 fn error(message: impl Into<String>) -> EpError {
     EpError::KernelFailed(format!("MoE routing workspace: {}", message.into()))
 }
 use onnx_runtime_ep_api::{DevicePtrMut, Result, WorkspaceLayout, WorkspaceView};
 use std::{alloc::Layout, mem::MaybeUninit, num::NonZeroUsize};
-
-#[derive(Clone, Copy)]
-struct Decision {
-    expert: usize,
-    weight: f32,
-}
 
 #[derive(Clone, Copy)]
 struct Geometry {
@@ -47,7 +44,7 @@ impl Geometry {
             Layout::array::<usize>(n).map_err(|_| error(format!("routing {kind} array of {n} entries exceeds addressable capacity; reduce batch/expert dimensions")))
         };
         WorkspaceLayout::new([
-            Layout::array::<Decision>(self.routes).map_err(|_| {
+            Layout::array::<RouteDecision>(self.routes).map_err(|_| {
                 error("routing decisions exceed addressable capacity; reduce batch or k")
             })?,
             layout(self.routes, "bucket indices")?,
@@ -66,7 +63,7 @@ impl Geometry {
 
 pub(super) struct RoutingArena<'a> {
     geometry: Geometry,
-    decisions: &'a mut [MaybeUninit<Decision>],
+    decisions: &'a mut [MaybeUninit<RouteDecision>],
     order: &'a mut [MaybeUninit<usize>],
     cursors: &'a mut [usize],
     starts: &'a mut [usize],
@@ -182,8 +179,7 @@ impl<'a> RoutingArena<'a> {
             // Preserve score-order decision indices as contribution slots.
             // Stable bucketing changes access order, never slot identity.
             for &(expert, weight) in route.iter() {
-                self.decisions[written].write(Decision { expert, weight });
-                self.cursors[expert] += 1;
+                self.decisions[written].write(RouteDecision { expert, weight });
                 written += 1;
             }
         }
@@ -196,177 +192,14 @@ impl<'a> RoutingArena<'a> {
         // SAFETY: each exact-prefix entry was written once above; failed builds
         // never publish a plan. The arena cannot be reused while this plan lives.
         let decisions = unsafe { assume_init(self.decisions) };
-        let mut active = 0;
-        for expert in 0..g.experts {
-            if self.cursors[expert] != 0 {
-                // TopK indices are dead after every row has been routed.
-                self.indices[active] = expert;
-                active += 1;
-            }
-            self.starts[expert + 1] = self.starts[expert]
-                .checked_add(self.cursors[expert])
-                .ok_or_else(|| error("routing prefix overflow; reduce batch or k"))?;
-            self.cursors[expert] = self.starts[expert];
-        }
-        if self.starts[g.experts] != g.routes {
-            return Err(error(
-                "routing counts do not cover the prepared routes; rebuild the routing plan",
-            ));
-        }
-        for (index, decision) in decisions.iter().enumerate() {
-            let target = self.cursors[decision.expert];
-            self.order[target].write(index);
-            self.cursors[decision.expert] += 1;
-        }
-        // SAFETY: counts partition [0,routes). Every decision advances exactly
-        // one cursor, writing every slot of every bucket once, in row order.
-        let order = unsafe { assume_init(self.order) };
-        // Bucket cursors are now dead. Publish counts from immutable prefixes,
-        // not from the cursors that advanced while writing bucket indices.
-        for (ordinal, &expert) in self.indices[..active].iter().enumerate() {
-            self.cursors[ordinal] = self.starts[expert + 1] - self.starts[expert];
-        }
-        let counts = ExpertGroupCounts {
-            experts: &self.indices[..active],
-            counts: &self.cursors[..active],
-            assignments: g.routes,
-        };
-        Ok(ExpertRoutes {
+        ExpertRoutes::group(
             decisions,
-            order,
-            starts: self.starts,
-            fanout: g.fanout,
-            counts,
-        })
-    }
-}
-
-/// Distinct ascending expert membership and assignment counts. Private fields
-/// make production construction exclusive to a completed arena build. Zero-count
-/// membership is supported by the checked test constructor for metrics fixtures.
-pub(crate) struct ExpertGroupCounts<'a> {
-    experts: &'a [usize],
-    counts: &'a [usize],
-    assignments: usize,
-}
-impl ExpertGroupCounts<'_> {
-    pub(crate) fn len(&self) -> usize {
-        self.experts.len()
-    }
-    pub(crate) fn assignments(&self) -> usize {
-        self.assignments
-    }
-    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = (usize, usize)> + Clone {
-        self.experts
-            .iter()
-            .copied()
-            .zip(self.counts.iter().copied())
-    }
-    pub(crate) fn expert_ids(&self) -> impl ExactSizeIterator<Item = usize> + Clone {
-        self.experts.iter().copied()
-    }
-    #[cfg(test)]
-    pub(crate) fn checked<'a>(
-        experts: &'a [usize],
-        counts: &'a [usize],
-    ) -> Result<ExpertGroupCounts<'a>> {
-        if experts.len() != counts.len() || experts.windows(2).any(|p| p[0] >= p[1]) {
-            return Err(error(
-                "expert count membership must be distinct, ascending and match count lengths; supply one count per expert",
-            ));
-        }
-        let assignments = counts
-            .iter()
-            .try_fold(0usize, |n, &c| n.checked_add(c))
-            .ok_or_else(|| error("expert assignment count overflow"))?;
-        Ok(ExpertGroupCounts {
-            experts,
-            counts,
-            assignments,
-        })
-    }
-}
-
-pub(super) struct ExpertRoutes<'a> {
-    decisions: &'a [Decision],
-    order: &'a [usize],
-    starts: &'a [usize],
-    fanout: NonZeroUsize,
-    counts: ExpertGroupCounts<'a>,
-}
-impl ExpertRoutes<'_> {
-    pub(super) fn empty(k: usize) -> Result<Self> {
-        let fanout = NonZeroUsize::new(k).ok_or_else(|| error("routing k must be positive"))?;
-        Ok(Self {
-            decisions: &[],
-            order: &[],
-            starts: &[0],
-            fanout,
-            counts: ExpertGroupCounts {
-                experts: &[],
-                counts: &[],
-                assignments: 0,
-            },
-        })
-    }
-    pub(super) fn is_empty(&self) -> bool {
-        self.order.is_empty()
-    }
-    pub(super) fn route_count(&self) -> usize {
-        self.order.len()
-    }
-    pub(super) fn counts(&self) -> &ExpertGroupCounts<'_> {
-        &self.counts
-    }
-    pub(super) fn row_selections(
-        &self,
-        row: usize,
-    ) -> Result<impl ExactSizeIterator<Item = (usize, f32)> + Clone> {
-        let start = row
-            .checked_mul(self.fanout.get())
-            .ok_or_else(|| error("routing row offset overflow"))?;
-        let end = start
-            .checked_add(self.fanout.get())
-            .ok_or_else(|| error("routing row end overflow"))?;
-        let decisions = self.decisions.get(start..end).ok_or_else(|| {
-            error(format!(
-                "routing row {row} is outside the prepared decision plan; use a valid input row"
-            ))
-        })?;
-        Ok(decisions.iter().map(|d| (d.expert, d.weight)))
-    }
-    pub(super) fn groups(&self) -> impl ExactSizeIterator<Item = (usize, ExpertTasks<'_>)> + Clone {
-        self.counts.expert_ids().map(move |expert| {
-            (
-                expert,
-                ExpertTasks {
-                    decisions: self.decisions,
-                    order: &self.order[self.starts[expert]..self.starts[expert + 1]],
-                    fanout: self.fanout,
-                },
-            )
-        })
-    }
-}
-#[derive(Clone, Copy)]
-pub(super) struct RoutedTask {
-    pub(super) row: usize,
-    pub(super) slot: usize,
-    pub(super) weight: f32,
-}
-#[derive(Clone, Copy)]
-pub(super) struct ExpertTasks<'a> {
-    decisions: &'a [Decision],
-    order: &'a [usize],
-    fanout: NonZeroUsize,
-}
-impl ExpertTasks<'_> {
-    pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = RoutedTask> + Clone + '_ {
-        self.order.iter().map(move |&slot| RoutedTask {
-            row: slot / self.fanout.get(),
-            slot,
-            weight: self.decisions[slot].weight,
-        })
+            self.order,
+            self.cursors,
+            self.starts,
+            self.indices,
+            g.fanout,
+        )
     }
 }
 
@@ -374,6 +207,7 @@ impl ExpertTasks<'_> {
 mod tests {
     use super::*;
     use crate::kernels::moe::reference_routing_weights;
+    use onnx_runtime_ep_api::routed_experts::ExpertGroupCounts;
     use std::collections::BTreeMap;
 
     #[test]

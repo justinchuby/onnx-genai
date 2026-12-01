@@ -4450,3 +4450,43 @@ these checks claims zero RSS or zero total allocation.
 ORT's non-provider-owned device scratch retains its explicit minimum-only
 policy. Optional-only demand there declines before placement FFI or scratch
 allocation; it does not add per-node preferred allocation or swallow failures.
+
+
+### Shared immutable expert-route snapshot
+
+The production CPU QMoE and BlockQuantizedMoE route arena now publishes
+`onnx_runtime_ep_api::routed_experts::ExpertRoutes` instead of a CPU-private
+representation. Operator-specific selection remains in its existing routing
+code. Shared grouping takes completed decisions and operation-borrowed scratch,
+validates the complete geometry and expert IDs, and exposes immutable ascending
+expert groups. Each task keeps its original row, contribution slot and weight
+bits; executing groups in another order must still reduce in original slot
+order. Zero probabilities, signed zero and NaNs are not generic skip rules:
+threshold masking and SoftmaxFirst multiplication retain distinct contracts.
+
+The active set returned by `selected_experts()` and the bodies' tasks come from
+that same snapshot. `ExpertGroupCounts::checked` remains an accounting-only
+constructor, permits zero-count entries and is not an execution-set proof.
+A future precise residency acquisition must use the consumed snapshot rather
+than a separately recomputed set. It cannot authorize a fused kernel that
+internally routes again. Rust borrows freeze the decision and grouping buffers
+while consumers hold their views; asynchronous device consumers will additionally
+need their existing provider completion/fence ownership before backing release.
+
+Grouping retains the existing arena extents and creates no payload owner, task
+queue, pool or per-expert quota call. The checked shared constructor counts the
+completed decisions in an additional linear pass; previously counting was fused
+with CPU routing writes. This is not a zero-overhead or speedup claim.
+
+API tests cover two synchronous test consumers evaluating complete expert bodies
+in different group order, cancellation-sensitive original-slot reduction, opaque
+weight bits, invalid geometry/IDs, empty routes and dirty scratch reuse. These
+are contract tests, not CPU/GPU overlap evidence. Existing CPU routing reference,
+QMoE cache/prefetch/governed ownership and BlockQuantizedMoE tests remain in place.
+The standard-graph QuantizedRoutedMoE/SoftmaxFirstRoutedMoE implementations still
+have their own route storage and arithmetic; they have not yet migrated here.
+Neither the shared snapshot nor its two test consumers implement production
+heterogeneous expert placement, GPU expert execution or load/compute overlap.
+The next boundary is an actual first/activation/down expert body that consumes
+these tasks without rerouting, with operation-wide resources and provider-owned
+completion, before wiring both providers into the session driver.

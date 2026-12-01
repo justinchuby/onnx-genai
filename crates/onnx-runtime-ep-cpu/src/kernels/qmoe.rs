@@ -31,10 +31,11 @@ use onnx_runtime_loader::{
 use super::decoded_projection::{DecodedProjectionPlan, ProjectionScratch};
 use super::matmul_nbits::dequantize_nbits_row;
 use super::moe::{DenseExpertWeights, ExpertProjection, MoeAttributes, MoeWorkspace};
-use super::routing_workspace::{
-    ExpertGroupCounts, ExpertRoutes, ExpertTasks, RoutedTask, RoutingArena,
-};
+use super::routing_workspace::RoutingArena;
 use super::{check_arity, write_dense_f32};
+use onnx_runtime_ep_api::routed_experts::{
+    ExpertGroupCounts, ExpertRoutes, ExpertTasks, RoutedTask,
+};
 mod input_workspace;
 use crate::DerivedWeightMemory;
 use crate::resources::{DerivedWeightGrant, WeightAdmission};

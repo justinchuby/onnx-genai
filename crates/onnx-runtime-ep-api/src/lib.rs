@@ -55,6 +55,7 @@ pub mod random;
 pub mod registry;
 pub mod reverse_sequence;
 pub mod rnn;
+pub mod routed_experts;
 pub mod standard_activation;
 pub mod standard_math;
 pub mod tensor;
