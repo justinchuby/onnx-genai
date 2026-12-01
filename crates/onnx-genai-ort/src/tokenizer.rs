@@ -86,11 +86,53 @@ impl Tokenizer {
                 path.display()
             ))
         })?;
-        let inner = tokenizers::Tokenizer::from_bytes(&source)
-            .map_err(|err| OrtError::Tokenizer(format!("parse tokenizer JSON at {}: {err}; repair the tokenizer configuration or use a matching tokenizers format",path.display())))?;
+        let origin = format!("at {}", path.display());
+        let inner = Self::parse_json(&source, &origin)?;
         let legacy_eos_token_ids = load_legacy_eos_token_ids(path, &inner)?;
-        let maximum_stored_string_bytes = string_bound::maximum(&source);
-        let canonical_serialized_bytes=canonical_size(&inner).map_err(|error|OrtError::Tokenizer(format!("count exact canonical tokenizer JSON at {} during load: {error}; repair the tokenizer or reduce its vocabulary/merge table",path.display())))?;
+        Self::from_parsed_json(&source, inner, legacy_eos_token_ids, &origin)
+    }
+
+    /// Construct from admitted in-memory HF tokenizer JSON without filesystem
+    /// reads or temporary files. `source_label` identifies the container/key
+    /// in load errors. The model declares numeric special-token facts separately;
+    /// this source has no file-side legacy EOS inference.
+    ///
+    /// Parsing owns the resulting model. The borrowed source can be dropped or
+    /// changed after construction; clones share the immutable parsed model and
+    /// its cached facts. Third-party load/serialization scratch remains the same
+    /// opaque load boundary as file construction, not full managed RSS.
+    pub fn from_json_bytes(source: &[u8], source_label: &str) -> Result<Self> {
+        if source_label.trim().is_empty() {
+            return Err(OrtError::InvalidArgument(
+                "tokenizer JSON source_label is empty; identify the container and metadata key"
+                    .into(),
+            ));
+        }
+        let origin = format!("from {source_label}");
+        let inner = Self::parse_json(source, &origin)?;
+        Self::from_parsed_json(source, inner, Vec::new(), &origin)
+    }
+
+    fn parse_json(source: &[u8], origin: &str) -> Result<tokenizers::Tokenizer> {
+        tokenizers::Tokenizer::from_bytes(source).map_err(|error| {
+            OrtError::Tokenizer(format!(
+                "parse tokenizer JSON {origin}: {error}; repair the tokenizer configuration or use a matching tokenizers format"
+            ))
+        })
+    }
+
+    fn from_parsed_json(
+        source: &[u8],
+        inner: tokenizers::Tokenizer,
+        legacy_eos_token_ids: Vec<u32>,
+        origin: &str,
+    ) -> Result<Self> {
+        let maximum_stored_string_bytes = string_bound::maximum(source);
+        let canonical_serialized_bytes = canonical_size(&inner).map_err(|error| {
+            OrtError::Tokenizer(format!(
+                "count exact canonical tokenizer JSON {origin} during load: {error}; repair the tokenizer or reduce its vocabulary/merge table"
+            ))
+        })?;
         let contiguous_token_id_prefix_len = compute_token_id_prefix(&inner)?;
         Ok(Self {
             contiguous_token_id_prefix_len,
@@ -272,7 +314,13 @@ fn load_legacy_eos_token_ids(path: &Path, tokenizer: &tokenizers::Tokenizer) -> 
 }
 
 fn read_json_file(path: &Path) -> Result<Value> {
-    let text = std::fs::read_to_string(path)?;
+    let text = std::fs::read_to_string(path).map_err(|source| OrtError::Context {
+        operation: format!(
+            "read tokenizer metadata JSON at {}; verify the sidecar exists and is readable",
+            path.display()
+        ),
+        source: Box::new(OrtError::Io(source)),
+    })?;
     serde_json::from_str(&text).map_err(|err| {
         OrtError::InvalidArgument(format!("invalid JSON in {}: {err}", path.display()))
     })
@@ -505,5 +553,157 @@ mod tokenization_policy_tests {
             2,
             "a later file edit cannot rewrite the active immutable tokenizer's authority"
         );
+    }
+}
+
+#[cfg(test)]
+mod in_memory_source_tests {
+    use super::*;
+
+    #[test]
+    fn in_memory_json_preserves_policy_and_cached_facts_after_source_drop() {
+        let mut document: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/tiny-llm/tokenizer.json"
+        )))
+        .unwrap();
+        document["added_tokens"] = serde_json::json!([{"id":31,"content":"tok31","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]);
+        let mut source = serde_json::to_vec(&document).unwrap();
+        let tokenizer =
+            Tokenizer::from_json_bytes(&source, "model.gguf#tokenizer.huggingface.json").unwrap();
+        let clone = tokenizer.clone();
+        assert!(Arc::ptr_eq(&tokenizer.inner, &clone.inner));
+        assert!(tokenizer.legacy_eos_token_ids().is_empty());
+        assert_eq!(tokenizer.contiguous_token_id_prefix_len(), 32);
+        assert_eq!(
+            tokenizer.maximum_stored_string_bytes(),
+            string_bound::maximum(&source)
+        );
+        let canonical = tokenizer.canonical_serialized_bytes();
+        assert_eq!(
+            canonical,
+            serde_json::to_vec(tokenizer.inner()).unwrap().len() as u64
+        );
+        source.fill(b'?');
+        drop(source);
+        drop(document);
+        assert_eq!(
+            tokenizer
+                .encode_with_options("hellotok31world", TokenizationOptions::default())
+                .unwrap(),
+            [4, 31, 5]
+        );
+        assert_eq!(
+            tokenizer
+                .encode_with_options(
+                    "hello world",
+                    TokenizationOptions {
+                        add_special: true,
+                        parse_special: true
+                    }
+                )
+                .unwrap(),
+            [2, 4, 5, 3]
+        );
+        let literal = tokenizer
+            .encode_with_options(
+                "hellotok31world",
+                TokenizationOptions {
+                    add_special: false,
+                    parse_special: false,
+                },
+            )
+            .unwrap();
+        assert!(!literal.contains(&31));
+        assert_eq!(
+            clone
+                .encode_with_options("hellotok31world", TokenizationOptions::default())
+                .unwrap(),
+            [4, 31, 5]
+        );
+        assert_eq!(clone.canonical_serialized_bytes(), canonical);
+        assert!(Arc::ptr_eq(&tokenizer.inner, &clone.inner));
+    }
+
+    #[test]
+    fn in_memory_json_never_uses_file_sidecars_or_legacy_eos_spellings() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tokenizer.json");
+        let source = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/tiny-llm/tokenizer.json"
+        ));
+        std::fs::write(&path, source).unwrap();
+        std::fs::write(
+            root.path().join("generation_config.json"),
+            br#"{"eos_token_id":[31,3]}"#,
+        )
+        .unwrap();
+        let file = Tokenizer::from_file(&path).unwrap();
+        assert_eq!(file.legacy_eos_token_ids(), [31, 3]);
+        let bytes = Tokenizer::from_json_bytes(source, &path.display().to_string()).unwrap();
+        assert!(bytes.legacy_eos_token_ids().is_empty());
+        assert_eq!(
+            bytes.encode("hello world").unwrap(),
+            file.encode("hello world").unwrap()
+        );
+        assert_eq!(
+            bytes.canonical_serialized_bytes(),
+            file.canonical_serialized_bytes()
+        );
+        // A label is diagnostic context, not permission to touch a path.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(root.path().join("generation_config.json"), b"invalid JSON").unwrap();
+        let fresh = Tokenizer::from_json_bytes(source, &path.display().to_string()).unwrap();
+        assert_eq!(fresh.encode("hello world").unwrap(), [2, 4, 5, 3]);
+        assert!(!path.exists());
+        assert!(fresh.legacy_eos_token_ids().is_empty());
+    }
+
+    #[test]
+    fn in_memory_json_errors_name_source_and_allow_a_valid_retry() {
+        let label = "broken.gguf#tokenizer.huggingface.json";
+        let error = Tokenizer::from_json_bytes(b"not JSON", label)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains(label)
+                && error.contains("parse tokenizer JSON")
+                && error.contains("repair"),
+            "{error}"
+        );
+        let source = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/tiny-llm/tokenizer.json"
+        ));
+        for label in ["", " \n "] {
+            let error = Tokenizer::from_json_bytes(source, label)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                error.contains("source_label") && error.contains("container"),
+                "{error}"
+            );
+        }
+        let valid = Tokenizer::from_json_bytes(source, label).unwrap();
+        assert_eq!(valid.encode("hello world").unwrap(), [2, 4, 5, 3]);
+    }
+
+    #[test]
+    fn tokenizer_sidecar_read_error_retains_path_and_original_io_cause() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("missing-generation-config.json");
+        let error = read_json_file(&path).unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(error.to_string().contains("readable"));
+        let OrtError::Context { source, .. } = error else {
+            panic!("path context")
+        };
+        let OrtError::Io(source) = *source else {
+            panic!("original IO cause")
+        };
+        assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
     }
 }
