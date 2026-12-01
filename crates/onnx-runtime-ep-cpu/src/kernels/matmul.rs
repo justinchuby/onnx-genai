@@ -30,6 +30,9 @@ pub(crate) mod wide;
 #[path = "matmul/dense_workspace.rs"]
 pub(super) mod dense_workspace;
 
+#[path = "matmul/half_source.rs"]
+mod half_source;
+
 #[path = "matmul/half_workspace.rs"]
 mod half_workspace;
 #[path = "matmul/operation.rs"]
@@ -1045,13 +1048,9 @@ impl MatMulPrepack {
         {
             return Ok(None);
         }
-        view.validate()?;
-        if !view.device.is_host_accessible() {
-            return Err(EpError::KernelFailed(format!(
-                "MatMul constant half transpose cannot read {:?} storage on {:?}; explicitly transfer the matrix to host-accessible storage before preparing CPU weights",
-                view.dtype, view.device
-            )));
-        }
+        let Some(source) = half_source::contiguous("MatMul constant half transpose", view)? else {
+            return Ok(None);
+        };
         let Some(elements) = k.checked_mul(n) else {
             return Ok(None);
         };
@@ -1071,10 +1070,6 @@ impl MatMulPrepack {
             .weights
             .half_transposes
             .load_group(&[WeightSpec::cached(&key)?], |_, output| {
-                // SAFETY: validated host-accessible contiguous half storage, with
-                // exactly the checked matrix extent, stays live for this build.
-                let source =
-                    unsafe { std::slice::from_raw_parts(view.data_ptr::<u16>(), elements) };
                 weight_transpose::transpose_row_major_into(source, k, n, output)
             })
             .map_err(|source| EpError::Backend {
@@ -2950,13 +2945,9 @@ pub(super) fn untransposed_f16_decode(
     if b.dtype != DataType::Float16 || !b.is_contiguous() {
         return Ok(None);
     }
-    b.validate()?;
-    if !b.device.is_host_accessible() {
-        return Err(EpError::KernelFailed(format!(
-            "CPU half decode cannot read weights on {:?}; explicitly transfer B to host-accessible storage",
-            b.device
-        )));
-    }
+    let Some(bits) = half_source::contiguous("CPU half decode B", b)? else {
+        return Ok(None);
+    };
     if !operation::apple_decode_metadata(a, b, k, n) {
         return Ok(None);
     }
@@ -2964,8 +2955,6 @@ pub(super) fn untransposed_f16_decode(
     if activation.len() != k {
         return Ok(None);
     }
-    // SAFETY: validated contiguous host half storage has exactly k*n elements.
-    let bits = unsafe { std::slice::from_raw_parts(b.data_ptr::<u16>(), b.numel()) };
     let mut result = vec![0.0; n];
     result
         .par_chunks_mut(64)
@@ -3264,6 +3253,7 @@ impl MatMulKernel {
             && numel(&geom.batch_shape) <= 1
             && geom.b_promoted_rank == 2
             && inputs[1].dtype == onnx_runtime_ir::DataType::Float16
+            && half_source::aligned_host(&inputs[1])
         {
             // Try the transposed-B cache first (contiguous weights).
             if let Some(bt_f16) =
@@ -3300,9 +3290,8 @@ impl MatMulKernel {
                 #[cfg(all(test, target_arch = "aarch64"))]
                 GEMV_F16_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let a_dense = self.prepack.dense(0, &inputs[0])?;
-                let bt_f16 = unsafe {
-                    std::slice::from_raw_parts(b_view.data_ptr::<u16>(), geom.k * geom.n)
-                };
+                let bt_f16 = half_source::column_major("MatMul column-major decode B", b_view)?
+                    .ok_or_else(|| EpError::KernelFailed("MatMul column-major decode lost its aligned dense Host layout; prepare the matching B view".into()))?;
                 let mut result = vec![0.0f32; geom.n];
                 accelerate_gemm::neon_gemv_f16_col_parallel(
                     &a_dense,
@@ -3430,6 +3419,8 @@ impl MatMulKernel {
             && self.prepack.constant_inputs[1]
             && geom.m >= 2
             && inputs[0].is_contiguous()
+            && half_source::aligned_host(&inputs[0])
+            && half_source::aligned_host(&inputs[1])
         {
             #[cfg(test)]
             NONCONTIG_RESCUE_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3437,9 +3428,8 @@ impl MatMulKernel {
             let b_shape = b_view.shape;
             let b_strides = b_view.strides;
 
-            let a_len = inputs[0].numel();
-            let a_bits = unsafe { std::slice::from_raw_parts(inputs[0].data_ptr::<u16>(), a_len) };
-            let b_len = b_view.numel();
+            let a_bits = half_source::contiguous("MatMul constant-layout rescue A", &inputs[0])?
+                .ok_or_else(|| EpError::KernelFailed("MatMul constant-layout rescue needs aligned contiguous Host A; prepare the matching activation view".into()))?;
             let mut out = vec![0.0f32; geom.result_len];
 
             // Check for column-major: 2-D with strides [1, K] (stride-0 = 1,
@@ -3459,8 +3449,8 @@ impl MatMulKernel {
                     if is_column_major && trivial_batch {
                         // B is column-major [K,N]: memory is row-major B^T[N,K].
                         // Pass the raw data and let BNNS transpose internally.
-                        let bt_bits =
-                            unsafe { std::slice::from_raw_parts(b_view.data_ptr::<u16>(), b_len) };
+                        let bt_bits = half_source::column_major("MatMul constant-layout rescue B", b_view)?
+                            .ok_or_else(|| EpError::KernelFailed("MatMul constant-layout rescue lost its aligned dense Host B layout; prepare the matching weight view".into()))?;
                         if !accelerate_gemm::bnns_matmul_f16_trans_b(
                             a_bits, bt_bits, &mut out, geom.m, geom.k, geom.n,
                         ) {
@@ -3895,16 +3885,13 @@ fn try_matmul_half(
     let tile=tile.ok_or_else(|| EpError::KernelFailed(format!(
         "half MatMul [{}, {}] x [{}, {}] reached execution without its prepared tile lane; prepare and pass the operation workspace before reading payloads",geom.m,geom.k,geom.k,geom.n
     )))?;
-    a.validate()?;
-    b.validate()?;
+    let Some(a_bits) = half_source::contiguous("half MatMul A", a)? else {
+        return Ok(None);
+    };
+    let Some(b_bits) = half_source::contiguous("half MatMul B", b)? else {
+        return Ok(None);
+    };
     let mut out = vec![0.0f32; geom.result_len];
-    let a_len = a.numel();
-    let b_len = b.numel();
-    // SAFETY: validated contiguous Float16/BFloat16 views address exactly
-    // `a_len`/`b_len` two-byte elements. Both half types are transparent over
-    // `u16`, so reading their storage as raw bit patterns is sound.
-    let a_bits = unsafe { std::slice::from_raw_parts(a.data_ptr::<u16>(), a_len) };
-    let b_bits = unsafe { std::slice::from_raw_parts(b.data_ptr::<u16>(), b_len) };
 
     {
         // BNNS fp16→f32 path for M≥2 on macOS: reaches AMX, ~15–25× faster than
@@ -4301,7 +4288,9 @@ pub(crate) fn try_half_decode_gemv(
     let Some(format) = operation::x86_decode_format(a, b, geom) else {
         return Ok(None);
     };
-    b.validate()?;
+    let Some(b_bits) = half_source::contiguous("half decode B", b)? else {
+        return Ok(None);
+    };
     let a_dense = prepack.dense(0, a)?;
     if a_dense.len() != k {
         return Err(EpError::KernelFailed(format!(
@@ -4310,11 +4299,6 @@ pub(crate) fn try_half_decode_gemv(
         )));
     }
 
-    // SAFETY: `b` was just validated as a contiguous Float16/BFloat16 view
-    // whose element count equals `k * n`. Both are transparent over `u16`, so
-    // reading their storage as raw bit patterns is sound, and the view
-    // outlives this call.
-    let b_bits = unsafe { std::slice::from_raw_parts(b.data_ptr::<u16>(), k * n) };
     let mut result = vec![0.0f32; n];
     count_half_decode_gemv();
     half_decode_gemv_dispatch(
