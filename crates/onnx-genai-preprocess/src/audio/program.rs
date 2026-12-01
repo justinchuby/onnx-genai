@@ -46,6 +46,7 @@ enum Op {
     Mel(Box<LogMelExtractor>),
     Spectrum(Box<SpectrogramExtractor>),
     NormalizeMel,
+    NormalizeFeatures(FeatureNormalization),
     Samples,
     Frames(Option<NonZeroUsize>),
     Mask,
@@ -54,6 +55,23 @@ enum Op {
 enum PreemphasisBoundary {
     ZeroHistory,
     ReplicateFirst,
+}
+#[derive(Debug, Clone, Copy)]
+enum EpsilonPlacement {
+    InsideSqrt,
+    AfterSqrt,
+}
+#[derive(Debug, Clone, Copy)]
+enum StatisticsFrames {
+    Intersecting,
+    Complete,
+}
+#[derive(Debug, Clone, Copy)]
+struct FeatureNormalization {
+    epsilon: f64,
+    correction: usize,
+    placement: EpsilonPlacement,
+    frames: StatisticsFrames,
 }
 #[derive(Debug)]
 struct Step {
@@ -78,10 +96,25 @@ struct Wave {
     rate: u32,
     valid: Range<usize>,
 }
+/// Frame intervals cannot be substituted for Wave's sample interval.
+#[derive(Clone, Debug)]
+struct FrameRange(Range<usize>);
+impl FrameRange {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn contains(&self, frame: &usize) -> bool {
+        self.0.contains(frame)
+    }
+    fn range(&self) -> Range<usize> {
+        self.0.clone()
+    }
+}
 #[derive(Clone, Debug)]
 struct Features {
     features: FrequencyFeatures,
-    valid: Range<usize>,
+    valid: FrameRange,
+    complete: FrameRange,
 }
 #[derive(Clone, Debug)]
 enum Data {
@@ -200,6 +233,42 @@ impl AudioProgram {
                             let rate = wave_rate()?;
                             (Op::UnitVariance(epsilon(t)?), Kind::Wave(rate))
                         }
+                        "per_feature" => {
+                            if !matches!(kind, Kind::Mel | Kind::Spectrum) {
+                                return Err(invalid(
+                                    "per_feature normalization requires spectrogram or log_mel features; bind the authored feature output",
+                                ));
+                            }
+                            let placement = match t.epsilon_placement.as_deref() {
+                                None | Some("inside_sqrt") => EpsilonPlacement::InsideSqrt,
+                                Some("after_sqrt") => EpsilonPlacement::AfterSqrt,
+                                other => {
+                                    return Err(invalid(format!(
+                                        "epsilon_placement {other:?} is unsupported; declare inside_sqrt or after_sqrt"
+                                    )));
+                                }
+                            };
+                            let frames = match t.frame_selection.as_deref() {
+                                None | Some("intersecting_hop_bins") => {
+                                    StatisticsFrames::Intersecting
+                                }
+                                Some("complete_hop_bins") => StatisticsFrames::Complete,
+                                other => {
+                                    return Err(invalid(format!(
+                                        "frame_selection {other:?} is unsupported; declare intersecting_hop_bins or complete_hop_bins"
+                                    )));
+                                }
+                            };
+                            (
+                                Op::NormalizeFeatures(FeatureNormalization {
+                                    epsilon: epsilon(t)?,
+                                    correction: t.variance_correction.unwrap_or(0),
+                                    placement,
+                                    frames,
+                                }),
+                                kind,
+                            )
+                        }
                         "whisper_log_mel" => {
                             if !matches!(kind, Kind::Mel) {
                                 return Err(invalid(
@@ -210,7 +279,7 @@ impl AudioProgram {
                         }
                         mode => {
                             return Err(invalid(format!(
-                                "normalization mode '{mode}' is unsupported; use zero_mean_unit_variance for waveform or whisper_log_mel for log-mel"
+                                "normalization mode '{mode}' is unsupported; use zero_mean_unit_variance for waveform, whisper_log_mel for log-mel or per_feature for frequency features"
                             )));
                         }
                     },
@@ -296,6 +365,14 @@ impl AudioProgram {
                         }
                         let fft = t.n_fft.unwrap_or(WHISPER_N_FFT);
                         let config = LogMelConfig {
+                            projection: SpectrumProjection::from_declared(Some(
+                                t.projection.as_deref().unwrap_or("power"),
+                            ))?,
+                            logarithm: MelLogarithm::new(
+                                MelLogBase::from_declared(t.log_base.as_deref())?,
+                                MelFloorMode::from_declared(t.mel_floor_mode.as_deref())?,
+                                finite(Some(t.mel_floor.unwrap_or(1e-10)), "mel_floor")?,
+                            )?,
                             window,
                             center_padding: CenterPadding::from_declared(
                                 t.center_padding.as_deref(),
@@ -777,7 +854,8 @@ fn execute(
                 }
                 let features = extractor.extract_log_resampled(&row.samples)?;
                 let valid = frame_range(&row.valid, features.n_frames, extractor.analysis.hop_length);
-                Ok(Features { features: features.into(), valid })
+                let complete = complete_frame_range(&row.valid, features.n_frames, extractor.analysis.hop_length);
+                Ok(Features { features: features.into(), valid, complete })
             }).collect::<Result<Vec<_>, _>>()?;
             Ok(Data::Features(rows))
         }
@@ -788,14 +866,77 @@ fn execute(
                 }
                 let features = extractor.extract(&row.samples)?;
                 let valid = frame_range(&row.valid,features.frames,extractor.analysis.hop_length);
-                Ok(Features { features, valid })
+                let complete = complete_frame_range(&row.valid,features.frames,extractor.analysis.hop_length);
+                Ok(Features { features, valid, complete })
             }).collect::<Result<Vec<_>, _>>()?;
             Ok(Data::Features(rows))
         }
         Op::NormalizeMel => {
-            let mut rows = input.features()?.to_vec();
+            let mut rows = copy_feature_rows(input.features()?)?;
             for row in &mut rows {
                 normalize_log_mel(&mut row.features.data);
+            }
+            Ok(Data::Features(rows))
+        }
+        Op::NormalizeFeatures(config) => {
+            let mut rows = copy_feature_rows(input.features()?)?;
+            for (index, row) in rows.iter_mut().enumerate() {
+                let selected = match config.frames {
+                    StatisticsFrames::Intersecting => row.valid.clone(),
+                    StatisticsFrames::Complete => intersect_ranges(&row.valid, &row.complete),
+                };
+                let count = selected.len();
+                if count <= config.correction {
+                    return Err(invalid(format!(
+                        "per_feature row {index} has {count} selected frames with variance_correction {}; statistics require more frames than the correction; provide a longer real clip, select intersecting_hop_bins or reduce variance_correction",
+                        config.correction
+                    )));
+                }
+                let frames = row.features.frames;
+                for bin in 0..row.features.bins {
+                    let values = &mut row.features.data[bin * frames..(bin + 1) * frames];
+                    if values[selected.range()].iter().any(|v| !v.is_finite()) {
+                        return Err(invalid(format!(
+                            "per_feature row {index} bin {bin} contains nonfinite selected features; correct an earlier transform"
+                        )));
+                    }
+                    let mean = values[selected.range()]
+                        .iter()
+                        .map(|&v| f64::from(v))
+                        .sum::<f64>()
+                        / count as f64;
+                    let variance = values[selected.range()]
+                        .iter()
+                        .map(|&v| {
+                            let difference = f64::from(v) - mean;
+                            difference * difference
+                        })
+                        .sum::<f64>()
+                        / (count - config.correction) as f64;
+                    let denominator = match config.placement {
+                        EpsilonPlacement::InsideSqrt => (variance + config.epsilon).sqrt(),
+                        EpsilonPlacement::AfterSqrt => variance.sqrt() + config.epsilon,
+                    };
+                    if !denominator.is_finite() || denominator <= 0.0 {
+                        return Err(invalid(format!(
+                            "per_feature row {index} bin {bin} has a nonfinite or zero normalization denominator; choose a representable positive epsilon and finite features"
+                        )));
+                    }
+                    for (frame, value) in values.iter_mut().enumerate() {
+                        *value = if selected.contains(&frame) {
+                            ((f64::from(*value) - mean) / denominator) as f32
+                        } else {
+                            0.0
+                        };
+                        if !value.is_finite() {
+                            return Err(invalid(format!(
+                                "per_feature row {index} bin {bin} produced a nonfinite float32 feature; increase epsilon or rescale the input"
+                            )));
+                        }
+                    }
+                }
+                row.valid = selected;
+                row.complete = intersect_ranges(&row.valid, &row.complete);
             }
             Ok(Data::Features(rows))
         }
@@ -842,15 +983,51 @@ fn execute(
         Op::Decode => unreachable!("decode handled before unary input admission"),
     }
 }
-
-fn frame_range(valid: &Range<usize>, frames: usize, hop: usize) -> Range<usize> {
+fn intersect_ranges(a: &FrameRange, b: &FrameRange) -> FrameRange {
+    let start = a.0.start.max(b.0.start);
+    FrameRange(start..a.0.end.min(b.0.end).max(start))
+}
+fn complete_frame_range(valid: &Range<usize>, frames: usize, hop: usize) -> FrameRange {
+    let start = valid.start.div_ceil(hop).min(frames);
+    let end = if valid.is_empty() {
+        start
+    } else {
+        (valid.end / hop).min(frames).max(start)
+    };
+    FrameRange(start..end)
+}
+fn copy_feature_rows(source: &[Features]) -> Result<Vec<Features>, AudioPreprocessError> {
+    let mut result = Vec::new();
+    result.try_reserve_exact(source.len()).map_err(|e| {
+        invalid(format!(
+            "allocate {} feature branch rows: {e}; reduce the audio batch or free Host memory",
+            source.len()
+        ))
+    })?;
+    for (index, row) in source.iter().enumerate() {
+        let mut data = Vec::new();
+        data.try_reserve_exact(row.features.data.len()).map_err(|e|invalid(format!("copy feature branch row {index} with {} values: {e}; shorten the clip or reduce spectral geometry",row.features.data.len())))?;
+        data.extend_from_slice(&row.features.data);
+        result.push(Features {
+            features: FrequencyFeatures {
+                data,
+                bins: row.features.bins,
+                frames: row.features.frames,
+            },
+            valid: row.valid.clone(),
+            complete: row.complete.clone(),
+        });
+    }
+    Ok(result)
+}
+fn frame_range(valid: &Range<usize>, frames: usize, hop: usize) -> FrameRange {
     let start = (valid.start / hop).min(frames);
     let end = if valid.is_empty() {
         start
     } else {
         valid.end.div_ceil(hop).min(frames)
     };
-    start..end
+    FrameRange(start..end)
 }
 fn tensor(name: &str, data: &Data) -> Result<NamedAudioTensor, AudioPreprocessError> {
     let rectangular = |sizes: Vec<usize>| -> Result<usize, AudioPreprocessError> {

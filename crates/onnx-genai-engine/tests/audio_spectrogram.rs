@@ -180,6 +180,15 @@ fn native_window_golden(windows: &[&str]) {
 
 fn audio_request(samples: &[f32], rate: u32) -> PipelineGenerateRequest {
     let bytes = onnx_genai_preprocess::audio::encode_wav_pcm16(samples, rate, 1).unwrap();
+    audio_request_bytes(bytes)
+}
+
+fn float_audio_request(samples: &[f32], rate: u32) -> PipelineGenerateRequest {
+    let bytes = onnx_genai_preprocess::audio::encode_wav_f32(samples, rate, 1).unwrap();
+    audio_request_bytes(bytes)
+}
+
+fn audio_request_bytes(bytes: Vec<u8>) -> PipelineGenerateRequest {
     let length = bytes.len() as i64;
     PipelineGenerateRequest::new(GenerateRequest {
         prompt: GeneratePrompt::TokenIds(vec![]),
@@ -422,6 +431,258 @@ fn native_centered_padding_and_extra_frame_reach_the_actual_head() {
             );
             let score = outputs.aggregate("score").unwrap().to_vec_f32().unwrap()[0];
             assert!((score - expected.iter().sum::<f32>() / expected.len() as f32).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn native_raw_logarithm_and_floor_metadata_reach_the_actual_head() {
+    fn filters() -> Vec<[f64; 3]> {
+        let step = 6.4f64.ln() / 27.0;
+        let max = 15.0 + 8.0f64.ln() / step;
+        let hz: Vec<f64> = (0..5)
+            .map(|i| {
+                let m = max * i as f64 / 4.0;
+                if m < 15.0 {
+                    m * (200.0 / 3.0)
+                } else {
+                    1000.0 * ((m - 15.0) * step).exp()
+                }
+            })
+            .collect();
+        (0..3)
+            .map(|m| {
+                std::array::from_fn(|bin| {
+                    let frequency = 4000.0 * bin as f64;
+                    ((frequency - hz[m]) / (hz[m + 1] - hz[m]))
+                        .min((hz[m + 2] - frequency) / (hz[m + 2] - hz[m + 1]))
+                        .max(0.0)
+                        * 2.0
+                        / (hz[m + 2] - hz[m])
+                })
+            })
+            .collect()
+    }
+    let weights = filters();
+    for projection in ["power", "magnitude"] {
+        for base in ["natural", "base10"] {
+            for mode in ["add", "clamp"] {
+                let package = spectrum_package("power", "rectangular");
+                let path = package.path().join("inference_metadata.yaml");
+                let mut metadata: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                let analysis = metadata["preprocessing"]["audio"]["transforms"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|t| t["op"] == "spectrogram")
+                    .unwrap();
+                analysis["op"] = json!("log_mel");
+                analysis.as_object_mut().unwrap().remove("mode");
+                analysis["num_mel_bins"] = json!(3);
+                analysis["log_base"] = json!(base);
+                analysis["projection"] = json!(projection);
+                analysis["mel_floor_mode"] = json!(mode);
+                analysis["mel_floor"] = json!(0.25);
+                analysis["center_padding"] = json!("zero");
+                analysis["frame_count"] = json!("complete_windows");
+                std::fs::write(&path, serde_json::to_vec_pretty(&metadata).unwrap()).unwrap();
+                let mut engine = Engine::from_dir(
+                    package.path(),
+                    EngineConfig {
+                        decode_backend: EngineDecodeBackend::Native,
+                        native_device: Some(NativeDecodeDevice::Cpu),
+                        ..EngineConfig::default()
+                    },
+                )
+                .unwrap();
+                for (amplitude, length) in [(0.0f32, 3), (0.5, 5), (0.5, 3)] {
+                    let before = engine.native_component_run_count().unwrap();
+                    let outputs = engine
+                        .run_pipeline_outputs(float_audio_request(&vec![amplitude; length], 16000))
+                        .unwrap();
+                    assert_eq!(engine.native_component_run_count().unwrap(), before + 1);
+                    let frames = length + 1;
+                    let mut expected = vec![0.0f64; 3 * frames];
+                    for frame in 0..frames {
+                        let x: [f64; 4] = std::array::from_fn(|i| {
+                            let sample = frame as isize + i as isize - 2;
+                            if (0..length as isize).contains(&sample) {
+                                f64::from(amplitude)
+                            } else {
+                                0.0
+                            }
+                        });
+                        let power = [
+                            x.iter().sum::<f64>().powi(2),
+                            (x[0] - x[2]).powi(2) + (x[3] - x[1]).powi(2),
+                            (x[0] - x[1] + x[2] - x[3]).powi(2),
+                        ];
+                        for mel in 0..3 {
+                            let energy: f64 = power
+                                .iter()
+                                .zip(weights[mel])
+                                .map(|(p, w)| {
+                                    w * if projection == "magnitude" {
+                                        p.sqrt()
+                                    } else {
+                                        *p
+                                    }
+                                })
+                                .sum();
+                            let value = if mode == "add" {
+                                energy + 0.25
+                            } else {
+                                energy.max(0.25)
+                            };
+                            expected[mel * frames + frame] = if base == "natural" {
+                                value.ln()
+                            } else {
+                                value.log10()
+                            };
+                        }
+                    }
+                    let spectrum = outputs.aggregate("audio.spectrum").unwrap();
+                    assert_eq!(spectrum.shape(), [1, 3, frames as i64]);
+                    for (actual, expected) in spectrum.to_vec_f32().unwrap().iter().zip(&expected) {
+                        assert!(
+                            (f64::from(*actual) - expected).abs() < 1e-6,
+                            "{projection}/{base}/{mode}: {actual} != {expected}"
+                        );
+                    }
+                    let score = outputs.aggregate("score").unwrap().to_vec_f32().unwrap()[0];
+                    let mean = expected.iter().sum::<f64>() / expected.len() as f64;
+                    assert!(
+                        (f64::from(score) - mean).abs() < 1e-6,
+                        "{projection}/{base}/{mode}: {score} != {mean}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn native_per_feature_statistics_and_validity_reach_a_squared_feature_head() {
+    for correction in [0, 1] {
+        for placement in ["inside_sqrt", "after_sqrt"] {
+            let package = spectrum_package("power", "rectangular");
+            let model_path = package.path().join("model.onnx.textproto");
+            let model = std::fs::read_to_string(&model_path).unwrap();
+            let original = "node { input: \"features\" output: \"score\" op_type: \"ReduceMean\"";
+            assert!(model.contains(original));
+            std::fs::write(&model_path,model.replace(original,
+                "node { input: \"features\" input: \"features\" output: \"squared\" op_type: \"Mul\" }\nnode { input: \"squared\" output: \"score\" op_type: \"ReduceMean\""
+            )).unwrap();
+            let path = package.path().join("inference_metadata.yaml");
+            let mut metadata: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let program = &mut metadata["preprocessing"]["audio"];
+            let transforms = program["transforms"].as_array_mut().unwrap();
+            let index = transforms
+                .iter()
+                .position(|t| t["op"] == "spectrogram")
+                .unwrap();
+            transforms[index]["center_padding"] = json!("zero");
+            transforms[index]["frame_count"] = json!("complete_windows");
+            transforms.insert(index+1,json!({"op":"normalize","mode":"per_feature","inputs":["power"],"outputs":["normalized_spectrum"],"epsilon":0.125,"variance_correction":correction,"epsilon_placement":placement,"frame_selection":"complete_hop_bins"}));
+            for transform in transforms {
+                if matches!(
+                    transform["op"].as_str(),
+                    Some("emit_valid_frames" | "emit_validity_mask")
+                ) && transform["inputs"] == json!(["power"])
+                {
+                    transform["inputs"] = json!(["normalized_spectrum"]);
+                }
+            }
+            for output in program["outputs"].as_array_mut().unwrap() {
+                if output["name"] == "spectrum" {
+                    output["source"] = json!("normalized_spectrum");
+                }
+            }
+            std::fs::write(&path, serde_json::to_vec_pretty(&metadata).unwrap()).unwrap();
+            let mut engine = Engine::from_dir(
+                package.path(),
+                EngineConfig {
+                    decode_backend: EngineDecodeBackend::Native,
+                    native_device: Some(NativeDecodeDevice::Cpu),
+                    ..EngineConfig::default()
+                },
+            )
+            .unwrap();
+            for (amplitude, length) in [(0.5f32, 3), (0.25, 5)] {
+                let frames = length + 1;
+                let mut expected = vec![0.0f64; 3 * frames];
+                for frame in 0..length {
+                    let x: [f64; 4] = std::array::from_fn(|i| {
+                        let position = frame as isize + i as isize - 2;
+                        if (0..length as isize).contains(&position) {
+                            f64::from(amplitude)
+                        } else {
+                            0.0
+                        }
+                    });
+                    expected[frame] = x.iter().sum::<f64>().powi(2);
+                    expected[frames + frame] = (x[0] - x[2]).powi(2) + (x[3] - x[1]).powi(2);
+                    expected[2 * frames + frame] = (x[0] - x[1] + x[2] - x[3]).powi(2);
+                }
+                for bin in 0..3 {
+                    let row = &mut expected[bin * frames..(bin + 1) * frames];
+                    let (mut mean, mut m2) = (0.0f64, 0.0f64);
+                    for (n, &value) in row[..length].iter().enumerate() {
+                        let delta = value - mean;
+                        mean += delta / (n + 1) as f64;
+                        m2 += delta * (value - mean);
+                    }
+                    let variance = m2 / (length - correction) as f64;
+                    let denominator = if placement == "after_sqrt" {
+                        variance.sqrt() + 0.125
+                    } else {
+                        (variance + 0.125).sqrt()
+                    };
+                    for value in &mut row[..length] {
+                        *value = (*value - mean) / denominator;
+                    }
+                }
+                let before = engine.native_component_run_count().unwrap();
+                let outputs = engine
+                    .run_pipeline_outputs(float_audio_request(&vec![amplitude; length], 16000))
+                    .unwrap();
+                assert_eq!(engine.native_component_run_count().unwrap(), before + 1);
+                let actual = outputs.aggregate("audio.spectrum").unwrap();
+                assert_eq!(actual.shape(), [1, 3, frames as i64]);
+                for (&actual, &reference) in actual.to_vec_f32().unwrap().iter().zip(&expected) {
+                    assert!(
+                        (f64::from(actual) - reference).abs() < 2e-5,
+                        "{correction}/{placement}: {actual} != {reference}"
+                    );
+                }
+                assert_eq!(
+                    outputs
+                        .aggregate("audio.power_frames")
+                        .unwrap()
+                        .to_vec_i64()
+                        .unwrap(),
+                    [length as i64]
+                );
+                let mut mask = vec![1; length];
+                mask.push(0);
+                assert_eq!(
+                    outputs
+                        .aggregate("audio.power_mask")
+                        .unwrap()
+                        .to_vec_i64()
+                        .unwrap(),
+                    mask
+                );
+                let score = outputs.aggregate("score").unwrap().to_vec_f32().unwrap()[0];
+                let expected_score =
+                    expected.iter().map(|v| v * v).sum::<f64>() / expected.len() as f64;
+                assert!(
+                    (f64::from(score) - expected_score).abs() < 2e-5,
+                    "squared head: {score} != {expected_score}"
+                );
+            }
         }
     }
 }

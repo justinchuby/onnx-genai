@@ -383,6 +383,18 @@ pub struct AudioTransform {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epsilon: Option<f64>,
 
+    /// Per-feature variance denominator is selected frames minus this correction (default0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variance_correction: Option<usize>,
+
+    /// Per-feature epsilon placement: `inside_sqrt` (default) or `after_sqrt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epsilon_placement: Option<String>,
+
+    /// Per-feature statistics frame extent: `intersecting_hop_bins` (default) or `complete_hop_bins`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_selection: Option<String>,
+
     /// Scalar multiplier for a `rescale` operation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<f64>,
@@ -446,6 +458,22 @@ pub struct AudioTransform {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub mel_scale: Option<String>,
+
+    /// Raw mel logarithm: `base10` (default) or `natural`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_base: Option<String>,
+
+    /// Positive finite float32 mel energy floor (default 1e-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mel_floor: Option<f64>,
+
+    /// Mel floor arithmetic: `clamp` (default) or `add`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mel_floor_mode: Option<String>,
+
+    /// Spectrum used by `log_mel`: `power` (default) or `magnitude`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<String>,
 }
 
 /// One named tensor output produced by an audio preprocessing program.

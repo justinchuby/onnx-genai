@@ -154,7 +154,7 @@ its analysis rate must match the input; insert `resample` explicitly when needed
 A preceding `resample` supplies the rate if the analysis transform omits it.
 The default geometry uses centered reflection and `floor(samples / hop_length)`
 frames; `center_padding` and `frame_count` select the alternatives below. Slaney
-filters produce raw base-10 log-mel energy. To apply dynamic-range clipping
+filters produce raw log-mel energy, with base ten as the default. To apply dynamic-range clipping
 and the established `(log_energy + 4) / 4` scaling, declare a separate
 `normalize` transform with `mode: whisper_log_mel`. Earlier raw outputs remain
 available even after normalization, so branches retain their own values.
@@ -165,7 +165,8 @@ another branch. Frame validity maps the surviving sample interval to hop bins,
 clamped to the emitted frame count; empty real intervals have zero valid frames.
 Sample and frame length output roles are checked as different units.
 
-The public `LogMelExtractor` convenience API still returns normalized features;
+The public `LogMelExtractor::extract`, `extract_padded` and `extract_fixed_frames`
+APIs return normalized features; `extract_log` returns raw log-mel energy;
 the executable program applies only the transforms it actually declares.
 Unsupported operations fail explicitly instead of being accepted as no-ops.
 
@@ -193,8 +194,7 @@ history or complete FFT-workspace governance.
 
 Symmetric Hann is required by [llama.cpp's actual Conformer
 frontend](https://github.com/ggml-org/llama.cpp/blob/9fde456d34a7b617cd6b3b5a5a25a8674a0fc2a0/tools/mtmd/mtmd-audio.cpp#L1430-L1444).
-Centered **zero** padding is available through the explicit selector below.
-Natural-log/additive-floor variants and per-feature normalization remain open. Additional DSP operations, window functions/scales,
+These primitives do not implement that entire frontend. Further DSP operations, window functions/scales,
 codecs and the server's remaining legacy feature-input path remain open.
 Declared pure-waveform CTC/greedy packages execute through the
 [file transcription API](TRANSCRIPTION.md).
@@ -402,3 +402,55 @@ the same derivation. One frame with an even FFT and hop one uses an empty
 waveform window and analyzes only centered padding; its source clip bound is
 zero. Fixed-frame extraction therefore supports this geometry without claiming
 that the padding-only frame contains any real audio.
+
+## Raw mel logarithm and floor arithmetic
+
+`log_mel` supports `log_base: base10` (default) or `natural`, independently of
+`mel_floor_mode: clamp` (default) or `add`. The positive finite float32
+`mel_floor` defaults to `1e-10`. Clamp computes `log(max(energy, floor))`;
+add computes `log(energy + floor)`. This is raw log-mel output: a subsequent
+normalization transform remains a separate authored operation.
+
+The low-level `LogMelConfig` stores a validated `MelLogarithm` value. Its new
+`extract_log` entry point returns those unnormalized features; the existing
+`extract`, `extract_padded` and `extract_fixed_frames` entry points additionally
+apply their documented feature normalization. Per-feature statistics and their frame policies are described below.
+
+`log_mel` also accepts `projection: power` (default) or `magnitude`.
+This selects the existing complex-FFT projection before mel filtering, rather
+than taking a square root after mixing frequency bins. Geometry, logarithm,
+floor arithmetic and normalization remain independent choices.
+
+## Per-feature statistics and frame provenance
+
+`normalize` with `mode: per_feature` normalizes each frequency row independently
+inside each clip. It uses float64 statistics over explicitly selected frames,
+then emits finite float32 features. `variance_correction` defaults to zero
+(population variance); the denominator is selected frames minus that correction.
+`epsilon_placement` selects `inside_sqrt` (default) or `after_sqrt` with a positive
+finite `epsilon`. A sample/unbiased configuration can be authored explicitly:
+
+```yaml
+- op: normalize
+  mode: per_feature
+  inputs: [raw_mel]
+  outputs: [normalized_mel]
+  variance_correction: 1
+  epsilon: 1.0e-5
+  epsilon_placement: after_sqrt
+  frame_selection: complete_hop_bins
+```
+
+`frame_selection: intersecting_hop_bins` (default) uses the current valid feature
+range. `complete_hop_bins` uses only hop intervals fully inside the surviving
+real waveform interval. That provenance is recorded during projection, including
+left padding and partial trailing hops. It is not reconstructed from rounded
+frame counts or feature tensor width. Selected frames receive normalization;
+other frames become zero, and the new branch's validity/count follows the
+selected range. The earlier raw feature branch remains unchanged.
+
+Statistics require more selected frames than `variance_correction`; insufficient
+frames fail with clip/correction guidance. Constant rows with enough frames are
+well-defined through epsilon. There is no cross-clip or persistent cross-chunk
+statistics, and the underlying FFT/intermediate memory admission remains separate
+work.

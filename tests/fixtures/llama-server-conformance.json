@@ -825,7 +825,16 @@
         "audio_centered_contracts",
         "audio_centered_mel",
         "native_audio_centered_geometry",
-        "audio_centered_fixed_frames"
+        "audio_centered_fixed_frames",
+        "audio_logarithm_reference",
+        "audio_logarithm_contracts",
+        "audio_logarithm_retry",
+        "native_audio_logarithm",
+        "audio_feature_statistics",
+        "audio_feature_statistics_retry",
+        "audio_feature_statistics_contracts",
+        "native_audio_feature_statistics",
+        "audio_composed_feature_statistics"
       ],
       "remaining": [
         "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 nonunit-rate/composition/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
@@ -8176,6 +8185,105 @@
       "test": "jinja_string_negative_indices_survive_concatenation_and_trailing_newline_guards",
       "execution_contract": "Actual production ChatTemplate rendering; source definition until fresh revision-bound execution. No ONNX inference, browser, arbitrary-template or all-model parity claim.",
       "assertions": "Actual runtime concatenation supports negative indices in loops and trailing-newline guards preserve exactly one existing newline, append one when absent, and preserve empty input.",
+      "source_markers": []
+    },
+    "audio_logarithm_reference": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_logarithm.rs",
+      "target": "test:audio_logarithm",
+      "test": "authored_logarithms_and_floor_arithmetic_match_independent_impulse_reference",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU DSP/Native workflow, not complete frontend, stream history, device or HTTP acceptance.",
+      "assertions": "Independent f64 Slaney-filter/analytical impulse power and magnitude energies across natural/base10, additive/clamped floors,24 configurations; default bit-identity.",
+      "source_markers": []
+    },
+    "audio_logarithm_contracts": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_logarithm.rs",
+      "target": "test:audio_logarithm",
+      "test": "invalid_logarithm_contracts_are_rejected_before_decoding",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU DSP/Native workflow, not complete frontend, stream history, device or HTTP acceptance.",
+      "assertions": "Invalid logarithm/floor strategy and zero/negative/underflow/overflow/nonfinite floor rejected before decode.",
+      "source_markers": []
+    },
+    "audio_logarithm_retry": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_logarithm.rs",
+      "target": "test:audio_logarithm",
+      "test": "additive_floor_overflow_is_actionable_and_same_program_retry_succeeds",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU DSP/Native workflow, not complete frontend, stream history, device or HTTP acceptance.",
+      "assertions": "Finite FFT energy plus finite additive floor can overflow; contextual refusal and same-program zero-waveform retry.",
+      "source_markers": []
+    },
+    "native_audio_logarithm": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/audio_spectrogram.rs",
+      "target": "test:audio_spectrogram",
+      "test": "native_raw_logarithm_and_floor_metadata_reach_the_actual_head",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU DSP/Native workflow, not complete frontend, stream history, device or HTTP acceptance.",
+      "assertions": "Native CPU actual head with independent f64 triangular mel filters and analytical four-point DFT for zero/nonzero PCM across both projections, bases and floor modes; raw features, run counters and head scores.",
+      "source_markers": []
+    },
+    "audio_feature_statistics": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_feature_normalization.rs",
+      "target": "test:audio_feature_normalization",
+      "test": "feature_statistics_match_online_reference_and_keep_frame_provenance",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU DSP/Native workflow, not full frontend/stream/device/transport/memory-governance acceptance.",
+      "assertions": "Independent online Welford statistics across24 padding/frame/correction/epsilon-placement combinations, raw branch and full/intersecting validity.",
+      "source_markers": []
+    },
+    "audio_feature_statistics_retry": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_feature_normalization.rs",
+      "target": "test:audio_feature_normalization",
+      "test": "feature_normalization_is_per_clip_and_insufficient_statistics_do_not_poison_retry",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU DSP/Native workflow, not full frontend/stream/device/transport/memory-governance acceptance.",
+      "assertions": "Batch rows equal independent per-clip runs; insufficient frame count refusal and same-program valid retry.",
+      "source_markers": []
+    },
+    "audio_feature_statistics_contracts": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_feature_normalization.rs",
+      "target": "test:audio_feature_normalization",
+      "test": "invalid_feature_normalization_parameters_fail_before_decode",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU DSP/Native workflow, not full frontend/stream/device/transport/memory-governance acceptance.",
+      "assertions": "Unknown frame/epsilon policies, nonpositive epsilon and waveform input rejected before decoding.",
+      "source_markers": []
+    },
+    "native_audio_feature_statistics": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/audio_spectrogram.rs",
+      "target": "test:audio_spectrogram",
+      "test": "native_per_feature_statistics_and_validity_reach_a_squared_feature_head",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU DSP/Native workflow, not full frontend/stream/device/transport/memory-governance acceptance.",
+      "assertions": "Native CPU squared-feature head verifies correction/epsilon placement, analytical four-point DFT+Welford tensors, selected validity/masks and forward counters.",
+      "source_markers": []
+    },
+    "audio_composed_feature_statistics": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_feature_normalization.rs",
+      "target": "test:audio_feature_normalization",
+      "test": "composed_preemphasis_log_mel_sample_statistics_match_independent_references",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU DSP/Native workflow, not full frontend/stream/device/transport/memory-governance acceptance.",
+      "assertions": "Complete preemphasis\u2192symmetric Hann/zero-centered FFT\u2192natural log/additive floor\u2192sample-variance normalization across three odd/even FFT/window/hop geometries and two clip lengths, independent NumPy preemphasis bits plus f64 direct DFT/Slaney/Welford references; unchanged raw branches, masks and counts.",
       "source_markers": []
     }
   },
