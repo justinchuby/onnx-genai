@@ -3932,7 +3932,7 @@ mod tests {
         assert!(
             !passes
                 .iter()
-                .any(|pass| pass.name() == "AffineSoftmaxFirstMoeFusion")
+                .any(|pass| pass.name() == "SoftmaxFirstMoeFusion")
         );
     }
 

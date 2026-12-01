@@ -273,13 +273,20 @@ also fuse when removing a static unit axis leaves exactly the router's token
 dimension, as in `[1,T,H]` or `[T,1,H]`. General symbolic products, repeated
 symbols and nonunit symbolic factors are not inferred by this matcher.
 
-The CPU also fuses the full-axis-Softmax-first affine grouped topology into
-`pkg.nxrt._private::AffineSoftmaxFirstMoE`. Full-axis Softmax remains outside;
+The CPU also fuses the full-axis-Softmax-first grouped topology into
+`pkg.nxrt._private::SoftmaxFirstRoutedMoE`. Full-axis Softmax remains outside;
 the fused operation ranks its rounded probabilities without renormalizing.
-It shares routed-MoE geometry, bank preparation, complete binding and final Y
+The two banks use the same explicit affine or canonical FLOAT packed encoding
+contracts as routed MoE, including mixed pairs. It shares geometry, bank
+preparation, complete binding and final Y
 publication, with a separate typed mathematical policy. Its one operation lane
 holds three complete `T*k*I` float phases, `T*k` selected weights, staged Y,
-required activation/probability row snapshots and `E+T*k` indices. Keeping the
+required activation/probability row snapshots and `E+T*k` indices. Multi-token
+packed banks add `T*k` occurrence indices in the same lane. These group routes
+by expert for shared block decoding without copying routed inputs. Nonborrowable
+activation rows retain the snapshot path for the first projection. Dead phase
+prefixes hold grouped sums, then down results are reduced in original slot order;
+no extra float phase or per-expert resource request is introduced. Keeping the
 whole activation phase lets it invoke the source CPU Exp primitive with the
 same SIMD dispatch length and tail. The negated gate is retained across Exp and
 negated back exactly for the source division numerator. This avoids substituting
@@ -287,7 +294,8 @@ a different sigmoid or adding a fourth activation buffer.
 
 This topology uses contiguous gate/up halves and an unmasked, slot-ordered
 combine from +0: zero probability still multiplies a nonfinite expert result.
-CUDA declares its existing warp/footprint bounds inside the CUDA backend; CPU
+CUDA explicitly admits affine/affine banks only and declares its existing
+warp/footprint bounds inside the CUDA backend; CPU
 admits its own phase layout and has no warp-sized route limit. Affine logical
 depths may be odd on CPU; a trailing packed high nibble is padding. CUDA keeps
 its even-depth constraint in its own admission and runtime preparation. No token or

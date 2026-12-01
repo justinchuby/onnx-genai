@@ -90,6 +90,7 @@ impl<'a> Prepared<'a> {
 /// Tile rows are either direct immutable input loans or already admitted dense
 /// snapshots/activations. Occurrence IDs are local to this tile.
 pub(super) trait Dot {
+    const REUSES_DECODED_BLOCKS: bool = false;
     fn dot(&self, row: usize, x: &[f32], scratch: &mut [f32; 256]) -> f32;
     fn dot_many(
         &self,
@@ -113,6 +114,7 @@ impl Dot for affine_bank::AffineBank<'_> {
     }
 }
 impl Dot for packed_bank::Bank<'_> {
+    const REUSES_DECODED_BLOCKS: bool = true;
     fn dot(&self, row: usize, x: &[f32], scratch: &mut [f32; 256]) -> f32 {
         self.dot(row, x, scratch)
     }

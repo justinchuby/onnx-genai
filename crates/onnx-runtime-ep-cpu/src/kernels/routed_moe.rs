@@ -209,12 +209,7 @@ impl<S: Semantics> RoutedMoe<S> {
         workspace: Option<WorkspaceView>,
         output: &mut TensorMut,
     ) -> Result<()> {
-        let plan = S::plan(
-            g,
-            self.k,
-            actual.x.scratch_len(),
-            actual.router.scratch_len(),
-        )?;
+        let plan = S::plan(self, g, actual.x.scratch_len(), actual.router.scratch_len())?;
         // SAFETY: execution owner supplies exclusive Host workspace disjoint
         // from tensors. Complete binding precedes every source value read.
         unsafe {
@@ -402,7 +397,7 @@ impl<S: Semantics> Kernel for RoutedMoe<S> {
         if g.tokens == 0 {
             return Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE));
         }
-        S::plan(&g, self.k, g.hidden, g.experts)?;
+        S::plan(self, &g, g.hidden, g.experts)?;
         Ok(WorkspacePreparation::Deferred)
     }
     fn workspace_requirement_for_execution(
@@ -450,7 +445,7 @@ impl<S: Semantics> Kernel for RoutedMoe<S> {
             ));
         }
         Ok(WorkspaceExecutionPreparation::Ready(
-            S::plan(&g, self.k, g.hidden, g.experts)?.requirement(),
+            S::plan(self, &g, g.hidden, g.experts)?.requirement(),
         ))
     }
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
@@ -477,8 +472,8 @@ trait Semantics: Sized + Send + Sync + 'static {
     const OP: &'static str;
     const ACTIVATION_RANKS: &'static [usize];
     fn plan(
+        config: &RoutedMoe<Self>,
         g: &Geometry,
-        k: usize,
         x_row: usize,
         router_row: usize,
     ) -> Result<super::typed_workspace::ValueIndexWorkspace<f32, 6>>;
@@ -488,7 +483,7 @@ trait Semantics: Sized + Send + Sync + 'static {
         x_row: usize,
         router_row: usize,
     ) -> Result<WorkspaceRequirement> {
-        Ok(Self::plan(g, config.k, x_row, router_row)?.requirement())
+        Ok(Self::plan(config, g, x_row, router_row)?.requirement())
     }
     fn execute(
         config: &RoutedMoe<Self>,
@@ -510,12 +505,12 @@ impl Semantics for SelectedLogits {
     const OP: &'static str = OP;
     const ACTIVATION_RANKS: &'static [usize] = &[2, 3];
     fn plan(
+        config: &RoutedMoe<Self>,
         g: &Geometry,
-        k: usize,
         x_row: usize,
         router_row: usize,
     ) -> Result<super::typed_workspace::ValueIndexWorkspace<f32, 6>> {
-        g.plan(k, x_row, router_row)
+        g.plan(config.k, x_row, router_row)
     }
     fn requirement(
         config: &RoutedMoe<Self>,

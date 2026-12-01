@@ -1,6 +1,7 @@
 //! Full-axis rounded probabilities, contiguous gate/up, explicit SiLU and
 //! unmasked slot-ordered combine. Resource ownership is shared with routed MoE.
 use super::*;
+use crate::kernels::host_rows::TileRows;
 use crate::kernels::typed_workspace::ValueIndexWorkspace;
 use onnx_runtime_ir::routed_moe::softmax_first::OP;
 
@@ -27,14 +28,8 @@ impl RoutedMoe<SoftmaxFirst> {
             .map_err(Self::error)?;
         Ok(Self {
             k: attributes.k.get(),
-            first: BankFormat::Affine {
-                block: attributes.first.block().get(),
-                zero: attributes.first.zero(),
-            },
-            down: BankFormat::Affine {
-                block: attributes.down.block().get(),
-                zero: attributes.down.zero(),
-            },
+            first: attributes.first,
+            down: attributes.down,
             semantics: SoftmaxFirst,
         })
     }
@@ -44,21 +39,22 @@ impl Semantics for SoftmaxFirst {
     const OP: &'static str = OP;
     const ACTIVATION_RANKS: &'static [usize] = &[2];
     fn plan(
+        config: &RoutedMoe<Self>,
         g: &Geometry,
-        k: usize,
         x_row: usize,
         router_row: usize,
     ) -> Result<ValueIndexWorkspace<f32, 6>> {
         phase_plan(
             onnx_runtime_ir::routed_moe::softmax_first::DispatchGeometry {
                 tokens: g.tokens,
-                k,
+                k: config.k,
                 experts: g.experts,
                 hidden: g.hidden,
                 intermediate: g.intermediate,
             },
             x_row,
             router_row,
+            [&config.first, &config.down],
         )
     }
     fn execute(
@@ -88,7 +84,8 @@ impl Semantics for SoftmaxFirst {
         ] = buffers;
         let routes = g.tokens * config.k;
         let (up, weights) = up_and_weights.split_at_mut(activated.len());
-        let (candidates, selected) = indices.split_at_mut(g.experts);
+        let (candidates, rest) = indices.split_at_mut(g.experts);
+        let (selected, grouped) = rest.split_at_mut(routes);
         for (id, index) in candidates.iter_mut().enumerate() {
             *index = id;
         }
@@ -110,19 +107,67 @@ impl Semantics for SoftmaxFirst {
                 candidates.select_nth_unstable_by(config.k - 1, order);
             }
             candidates[..config.k].sort_unstable_by(order);
-            let token = x.get(row, x_scratch)?;
+
             for (slot, &expert) in candidates[..config.k].iter().enumerate() {
                 let occurrence = row * config.k + slot;
                 selected[occurrence] = expert;
                 weights[occurrence] = probabilities[expert];
+            }
+        }
+        let reuse_first = A::REUSES_DECODED_BLOCKS && g.tokens > 1 && x.scratch_len() == 0;
+        let reuse_down = B::REUSES_DECODED_BLOCKS && g.tokens > 1;
+        let grouped = if reuse_first || reuse_down {
+            grouped
+        } else {
+            &mut []
+        };
+        let groups = ExpertGroups::new(selected, grouped, candidates);
+        if reuse_first {
+            let repeated = TileRows::Repeated {
+                rows: x,
+                repeat: config.k,
+                width: g.hidden,
+            };
+            for (expert, occurrences) in groups.iter() {
+                let sums = &mut exponential[..occurrences.len()];
                 for col in 0..g.intermediate {
-                    let offset = occurrence * g.intermediate + col;
-                    let gate = first.dot(expert * g.inter2 + col, token, &mut decode);
-                    // Negation is exact, including signed zero; retain this as
-                    // the numerator's reversible representation across Exp.
-                    activated[offset] = -gate;
-                    up[offset] =
-                        first.dot(expert * g.inter2 + g.intermediate + col, token, &mut decode);
+                    first.dot_many(
+                        expert * g.inter2 + col,
+                        &repeated,
+                        occurrences,
+                        sums,
+                        &mut decode,
+                    )?;
+                    for (&occurrence, &sum) in occurrences.iter().zip(sums.iter()) {
+                        activated[occurrence * g.intermediate + col] = -sum;
+                    }
+                    first.dot_many(
+                        expert * g.inter2 + g.intermediate + col,
+                        &repeated,
+                        occurrences,
+                        sums,
+                        &mut decode,
+                    )?;
+                    for (&occurrence, &sum) in occurrences.iter().zip(sums.iter()) {
+                        up[occurrence * g.intermediate + col] = sum;
+                    }
+                }
+            }
+        } else {
+            for row in 0..g.tokens {
+                let token = x.get(row, x_scratch)?;
+                for slot in 0..config.k {
+                    let occurrence = row * config.k + slot;
+                    let expert = selected[occurrence];
+                    for col in 0..g.intermediate {
+                        let offset = occurrence * g.intermediate + col;
+                        let gate = first.dot(expert * g.inter2 + col, token, &mut decode);
+                        // Negation is exact, including signed zero; retain this as
+                        // the numerator's reversible representation across Exp.
+                        activated[offset] = -gate;
+                        up[offset] =
+                            first.dot(expert * g.inter2 + g.intermediate + col, token, &mut decode);
+                    }
                 }
             }
         }
@@ -132,17 +177,45 @@ impl Semantics for SoftmaxFirst {
         for ((act, &exp), &up) in activated.iter_mut().zip(exponential.iter()).zip(up.iter()) {
             *act = (-*act / (1.0 + exp)) * up;
         }
-        for (row, output) in y.chunks_exact_mut(g.hidden).enumerate() {
-            for slot in 0..config.k {
-                let occurrence = row * config.k + slot;
-                let expert = selected[occurrence];
-                let start = occurrence * g.intermediate;
-                let act = &activated[start..start + g.intermediate];
-                for (col, sum) in output.iter_mut().enumerate() {
-                    // No threshold/mask: zero probability must still multiply
-                    // NaN. ReduceSum starts at +0 and visits selected slots.
-                    *sum +=
-                        down.dot(expert * g.hidden + col, act, &mut decode) * weights[occurrence];
+        if reuse_down {
+            let rows = TileRows::Dense {
+                values: activated,
+                width: g.intermediate,
+            };
+            // Up is dead after activation. Reuse its first R values for one
+            // output column, then reduce in the original selected-slot order.
+            let weighted = &mut up[..routes];
+            for col in 0..g.hidden {
+                for (expert, occurrences) in groups.iter() {
+                    let sums = &mut exponential[..occurrences.len()];
+                    down.dot_many(
+                        expert * g.hidden + col,
+                        &rows,
+                        occurrences,
+                        sums,
+                        &mut decode,
+                    )?;
+                    for (&occurrence, &sum) in occurrences.iter().zip(sums.iter()) {
+                        weighted[occurrence] = sum * weights[occurrence];
+                    }
+                }
+                for (row, slots) in weighted.chunks_exact(config.k).enumerate() {
+                    y[row * g.hidden + col] = slots.iter().fold(0.0, |sum, &value| sum + value);
+                }
+            }
+        } else {
+            for (row, output) in y.chunks_exact_mut(g.hidden).enumerate() {
+                for slot in 0..config.k {
+                    let occurrence = row * config.k + slot;
+                    let expert = selected[occurrence];
+                    let start = occurrence * g.intermediate;
+                    let act = &activated[start..start + g.intermediate];
+                    for (col, sum) in output.iter_mut().enumerate() {
+                        // No threshold/mask: zero probability must still multiply
+                        // NaN. ReduceSum starts at +0 and visits selected slots.
+                        *sum += down.dot(expert * g.hidden + col, act, &mut decode)
+                            * weights[occurrence];
+                    }
                 }
             }
         }
@@ -151,13 +224,61 @@ impl Semantics for SoftmaxFirst {
     }
 }
 
-pub(crate) fn admits(g: onnx_runtime_ir::routed_moe::softmax_first::DispatchGeometry) -> bool {
-    phase_plan(g, g.hidden, g.experts).is_ok()
+/// Sorted occurrence IDs retain selected-slot identity while sharing decoded
+/// weight blocks. Candidate storage becomes group ends after TopK completes.
+struct ExpertGroups<'a> {
+    selected: &'a [usize],
+    order: &'a [usize],
+    ends: &'a [usize],
+}
+impl<'a> ExpertGroups<'a> {
+    fn new(selected: &'a [usize], order: &'a mut [usize], ends: &'a mut [usize]) -> Self {
+        if order.is_empty() {
+            return Self {
+                selected,
+                order,
+                ends: &[],
+            };
+        }
+        for (occurrence, value) in order.iter_mut().enumerate() {
+            *value = occurrence;
+        }
+        order.sort_unstable_by_key(|&occurrence| (selected[occurrence], occurrence));
+        let mut groups = 0;
+        for position in 1..=order.len() {
+            if position == order.len() || selected[order[position]] != selected[order[position - 1]]
+            {
+                ends[groups] = position;
+                groups += 1;
+            }
+        }
+        Self {
+            selected,
+            order,
+            ends: &ends[..groups],
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = (usize, &[usize])> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let occurrences = &self.order[start..end];
+            start = end;
+            (self.selected[occurrences[0]], occurrences)
+        })
+    }
+}
+
+pub(crate) fn admits(
+    g: onnx_runtime_ir::routed_moe::softmax_first::DispatchGeometry,
+    banks: [&BankFormat; 2],
+) -> bool {
+    phase_plan(g, g.hidden, g.experts, banks).is_ok()
 }
 fn phase_plan(
     g: onnx_runtime_ir::routed_moe::softmax_first::DispatchGeometry,
     x_row: usize,
     router_row: usize,
+    banks: [&BankFormat; 2],
 ) -> Result<ValueIndexWorkspace<f32, 6>> {
     let fail = || {
         error_for(
@@ -168,7 +289,15 @@ fn phase_plan(
     let routes = g.checked_routes().ok_or_else(fail)?;
     let activated = routes.checked_mul(g.intermediate).ok_or_else(fail)?;
     let up_and_weights = activated.checked_add(routes).ok_or_else(fail)?;
-    let indices = g.experts.checked_add(routes).ok_or_else(fail)?;
+    let grouped = g.tokens > 1
+        && banks
+            .iter()
+            .any(|bank| matches!(bank, BankFormat::Packed(_)));
+    let indices = g
+        .experts
+        .checked_add(routes)
+        .and_then(|v| v.checked_add(if grouped { routes } else { 0 }))
+        .ok_or_else(fail)?;
     ValueIndexWorkspace::new(
         OP,
         [
@@ -179,7 +308,10 @@ fn phase_plan(
             ("gate exponential phase", activated),
             ("negated gate and activated projection phase", activated),
         ],
-        ("TopK candidates and selected expert IDs", indices),
+        (
+            "TopK candidates, selected expert IDs and grouped occurrences",
+            indices,
+        ),
     )
 }
 
@@ -190,6 +322,10 @@ mod tests {
     use onnx_runtime_ep_api::DevicePtrMut;
     use onnx_runtime_ir::{DeviceId, routed_moe::softmax_first::DispatchGeometry};
 
+    fn admits_geometry(g: DispatchGeometry) -> bool {
+        let bank = BankFormat::Affine { block: 1, zero: 7 };
+        admits(g, [&bank, &bank])
+    }
     fn kernel() -> RoutedMoe<SoftmaxFirst> {
         RoutedMoe {
             k: 2,
@@ -222,21 +358,21 @@ mod tests {
     }
     #[test]
     fn cpu_dispatch_has_no_warp_limit_and_rejects_unaddressable_phases() {
-        assert!(admits(DispatchGeometry {
+        assert!(admits_geometry(DispatchGeometry {
             tokens: 2,
             k: 65,
             experts: 70,
             hidden: 4,
             intermediate: 4
         }));
-        assert!(admits(DispatchGeometry {
+        assert!(admits_geometry(DispatchGeometry {
             tokens: 0,
             k: 2,
             experts: 3,
             hidden: 4,
             intermediate: 4
         }));
-        assert!(!admits(DispatchGeometry {
+        assert!(!admits_geometry(DispatchGeometry {
             tokens: usize::MAX,
             k: 2,
             experts: 3,
@@ -357,6 +493,64 @@ mod tests {
         );
     }
     #[test]
+    fn grouped_packed_down_preserves_cancellation_sensitive_slot_order() {
+        use onnx_runtime_ir::{Attribute, NodeId, dequantize_packed::Metadata};
+        let mut node = Node::new(NodeId(0), "DequantizePacked", vec![], vec![]);
+        node.attributes
+            .insert("format".into(), Attribute::String("gguf:q8_0".into()));
+        node.attributes
+            .insert("shape".into(), Attribute::Ints(vec![3, 2, 32]));
+        let kernel = RoutedMoe {
+            k: 3,
+            semantics: SoftmaxFirst,
+            first: BankFormat::Affine { block: 1, zero: 7 },
+            down: BankFormat::Packed(Metadata::from_node(&node).unwrap()),
+        };
+        let x = Owned::f32(&[2, 2], &[1., 0., 1., 0.]);
+        let router = Owned::f32(&[2, 3], &[1. / 3., 1. / 6., 0.5, 1. / 3., 1. / 6., 0.5]);
+        let w1 = Owned::u8(&[3, 64, 1], &[0x78; 192]);
+        let s1 = Owned::f32(&[3, 64, 2], &[65536.; 384]);
+        let mut bytes = Vec::new();
+        for (scale, quant) in [(49152., 255), (2f32.powi(-15), 1), (32768., 1)] {
+            for _ in 0..2 {
+                bytes.extend_from_slice(&half::f16::from_f32(scale).to_bits().to_le_bytes());
+                bytes.extend_from_slice(&[quant; 32]);
+            }
+        }
+        let w2 = Owned::u8(&[bytes.len()], &bytes);
+        let inputs = [
+            x.view(),
+            router.view(),
+            w1.view(),
+            s1.view(),
+            TensorView::absent(DataType::Uint8),
+            w2.view(),
+            TensorView::absent(DataType::Float32),
+            TensorView::absent(DataType::Uint8),
+        ];
+        let mut output = Owned::zeros_f32(&[2, 2]);
+        kernel
+            .execute_prepared(&inputs, &mut [output.view_mut()])
+            .unwrap();
+        let small = 2f32.powi(22) * (1f32 / 6.);
+        assert!(small > 0.);
+        assert_eq!(
+            output
+                .to_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            vec![small.to_bits(); 4]
+        );
+        let large = 2f32.powi(51);
+        assert_eq!(
+            (-large + small) + large,
+            0.,
+            "expert order loses the small slot"
+        );
+    }
+
+    #[test]
     fn snapshots_and_strided_banks_keep_exact_phase_values() {
         use crate::kernels::testutil::Repacked;
         let f = super::super::workspace_tests::fixture();
@@ -475,6 +669,122 @@ mod tests {
                     _ => assert!(value.is_nan()),
                 }
             }
+        }
+    }
+    #[test]
+    fn packed_and_mixed_complete_phase_stages_aliases_and_refuses_before_reads() {
+        use onnx_runtime_ir::dequantize_packed::Format;
+        for packed in [[true, false], [false, true], [true, true]] {
+            let make = || {
+                let (selected, f) = super::super::packed_tests::fixture_with(
+                    packed,
+                    [Format::Q4_0, Format::Q8_0],
+                    2,
+                );
+                (
+                    RoutedMoe {
+                        k: selected.k,
+                        first: selected.first,
+                        down: selected.down,
+                        semantics: SoftmaxFirst,
+                    },
+                    f,
+                )
+            };
+            let (kernel, f) = make();
+            let inputs = super::super::packed_tests::views(&f, packed);
+            let shape = f[0].shape.clone();
+            let bytes = shape.iter().product::<usize>() * 4;
+            let mut expected = Owned::zeros_f32(&shape);
+            kernel
+                .execute_prepared(&inputs, &mut [expected.view_mut()])
+                .unwrap();
+            let expected = expected
+                .to_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>();
+            for mode in 1..=5 {
+                let x = crate::kernels::testutil::Repacked::new(&f[0], mode);
+                let router = crate::kernels::testutil::Repacked::new(&f[1], mode);
+                let mut inputs = super::super::packed_tests::views(&f, packed);
+                inputs[0] = x.view();
+                inputs[1] = router.view();
+                let mut output = Owned::zeros_f32(&shape);
+                kernel
+                    .execute_prepared(&inputs, &mut [output.view_mut()])
+                    .unwrap();
+                assert_eq!(
+                    output
+                        .to_f32()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    expected,
+                    "packed={packed:?} row layout={mode}"
+                );
+            }
+            for source in 0..8 {
+                let (kernel, mut f) = make();
+                if (packed[0] && matches!(source, 3 | 4)) || (packed[1] && matches!(source, 6 | 7))
+                {
+                    continue;
+                }
+                let size = f[source].bytes.len().max(bytes);
+                f[source].bytes.resize(size, 0);
+                let pointer = f[source].bytes.as_mut_ptr();
+                let inputs = super::super::packed_tests::views(&f, packed);
+                let mut output = TensorMut::new(
+                    DevicePtrMut(pointer.cast()),
+                    DataType::Float32,
+                    &shape,
+                    &f[0].strides,
+                    DeviceId::cpu(),
+                );
+                let request = requirement(&kernel, &inputs, &output);
+                let mut storage = vec![0u64; (request.capacity.minimum() as usize).div_ceil(8)];
+                kernel
+                    .execute_with_workspace(
+                        &inputs,
+                        std::slice::from_mut(&mut output),
+                        Some(WorkspaceView::new(
+                            DevicePtrMut(storage.as_mut_ptr().cast()),
+                            request.capacity.minimum() as usize,
+                        )),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    f[source].bytes[..bytes]
+                        .chunks_exact(4)
+                        .map(|v| u32::from_ne_bytes(v.try_into().unwrap()))
+                        .collect::<Vec<_>>(),
+                    expected,
+                    "packed={packed:?} source={source}"
+                );
+            }
+            let (kernel, f) = make();
+            let mut inputs = super::super::packed_tests::views(&f, packed);
+            let mut output = Owned::f32(&shape, &vec![123.; bytes / 4]);
+            let index = if packed[0] { 2 } else { 5 };
+            inputs[index].data = DevicePtr(4usize as *const std::ffi::c_void);
+            let request = requirement(&kernel, &inputs, &output.view_mut());
+            let mut storage =
+                vec![0x6a6a6a6a6a6a6a6au64; (request.capacity.minimum() as usize).div_ceil(8)];
+            let original = storage.clone();
+            assert!(
+                kernel
+                    .execute_with_workspace(
+                        &inputs,
+                        &mut [output.view_mut()],
+                        Some(WorkspaceView::new(
+                            DevicePtrMut(storage.as_mut_ptr().cast()),
+                            request.capacity.minimum() as usize - 1
+                        ))
+                    )
+                    .is_err()
+            );
+            assert_eq!(storage, original);
+            assert!(output.to_f32().iter().all(|&v| v == 123.));
         }
     }
 }
