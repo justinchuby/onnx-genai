@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/ggml-org/llama.cpp.git",
-  "commit": "918fe468dbaae80bcdaf975c1b368023f2578ead",
+  "commit": "e89795bf78b5642f851d208c18e80de01eabbc3a",
   "patch_sha256": "8893fec7942909e05b4220616fa9d0891d13aa29fc3561a90b230972962bbdbf",
   "upstream_ui_version": "0.4.0",
   "static_server_sha256": "a274db452983d4e71e541f95bfc0a0310ef95f61d0e16bd4eb600de5c4b5dc63",
