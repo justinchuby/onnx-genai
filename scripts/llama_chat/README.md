@@ -1,15 +1,18 @@
 # Official Llama Chat on a separate origin
 
-The frontend and route inventory are pinned to llama.cpp nightly `b12843`
-(`918fe468dbaae80bcdaf975c1b368023f2578ead`, 2026-11-28), including Llama Chat
-0.4.0. The latest stable release checked during this refresh was v1.1.0
-(2026-11-26). Nightly source and stable release versions are distinct.
+The frontend is pinned to llama.cpp nightly `b12887`
+(`e89795bf78b5642f851d208c18e80de01eabbc3a`, 2026-12-01), including Llama Chat
+0.4.0. The same revision was parsed for the static route inventory: 60 source
+registrations give 55 distinct method/path contracts. Its registration source
+bytes match the previous b12843 audit. The stable release checked during this
+refresh was v1.1.0 (2026-11-26).
 
-A [source comparison from b12843 to b12855](https://github.com/ggml-org/llama.cpp/compare/b12843...b12855)
-contains no changes under `tools/server/webui/`. The embedded assets therefore
-retain their actual b12843 provenance. The newer server changes apply startup
-JSON Schema to chat parsing and add Anthropic response timings; source review
-alone does not establish browser acceptance of the integrated server.
+The [b12843-to-b12887 source comparison](https://github.com/ggml-org/llama.cpp/compare/b12843...b12887)
+includes editor code-fence, SVG display and chat-tab shortcut changes under
+`ui/apps/chat/`. This refresh rebuilds those actual sources, applies the existing
+server-address patch, and records the dependency lock and generated asset hashes.
+Source review, unit tests and a successful build require separate browser/server
+acceptance; they do not establish complete protocol or model parity.
 
 The application reads its upstream `config.json` before starting. Embedded
 assets contain `{}`, so APIs remain on the nxrt server origin. A static host

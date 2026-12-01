@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "upstream_commit": "918fe468dbaae80bcdaf975c1b368023f2578ead",
+  "upstream_commit": "e89795bf78b5642f851d208c18e80de01eabbc3a",
   "acceptance": [
     {
       "id": "frontend_cli",

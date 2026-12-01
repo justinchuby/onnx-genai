@@ -22,12 +22,15 @@ their Python packages or preloading their libraries. The default wheel has no
 ORT dependency; `ort` and `ort-cuda` extras supply explicit test/reference runs.
 
 The server embeds official Llama Chat 0.4.0 from
-[llama.cpp nightly b12843](https://github.com/ggml-org/llama.cpp/tree/918fe468dbaae80bcdaf975c1b368023f2578ead/ui/apps/chat)
+[llama.cpp nightly b12887](https://github.com/ggml-org/llama.cpp/tree/e89795bf78b5642f851d208c18e80de01eabbc3a/ui/apps/chat)
 with a small patch connecting direct chat/control/replay fetches to upstream
 `config.json` server routing. The official static server can host the same
 application separately; it forwards no inference. See the
 [deployment instructions](../scripts/llama_chat/README.md).
-The baseline was refreshed after the v1.1.0 stable release. Detailed behavior
+The frontend and static route inventory reference b12887. Its 60 source
+registrations resolve to 55 distinct method/path contracts, unchanged from the
+previous audited source. The refresh includes upstream editor code-fence, SVG
+display and chat-tab shortcut changes. Detailed behavior
 citations below retain the source revisions where each implementation was
 reviewed; a refreshed route inventory does not itself prove complete behavioral
 parity. The patch and its hash are recorded with asset provenance.
