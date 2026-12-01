@@ -6,74 +6,14 @@
 //! Device work with pending fences must keep its owner outside this Host pool.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
+use crate::host_idle::{HostIdleOwners, HostPoolError, IdlePressure, release_host_owner};
 use crate::{
     AllocationTransactionError, CapacityRange, ManagedAllocation, MemoryAuthorityId,
-    PressureResponder, ProcessMemoryManager, RegisteredMemoryAuthority, RegisteredMemoryHolder,
-    ScopedMemoryBinding,
+    ProcessMemoryManager, RegisteredMemoryAuthority, RegisteredMemoryHolder, ScopedMemoryBinding,
 };
-use onnx_runtime_memory_api::{
-    AllocationIdentity, AllocationReleaseOutcome, MemoryError, MemoryRole, Tier,
-};
-
-#[derive(Debug, thiserror::Error)]
-pub enum WorkspacePoolError {
-    #[error(
-        "Host workspace rejects capacity {capacity:?} aligned to {alignment} for {role:?}; use nonempty addressable capacity bounds, power-of-two alignment and a Workspace role"
-    )]
-    InvalidRequest {
-        capacity: CapacityRange,
-        alignment: usize,
-        role: MemoryRole,
-    },
-    #[error(
-        "Host workspace requires one Host domain, got authority {authority:?} ({authority_device:?}) and binding authority {binding_authority:?} ({binding_device:?}); bind both to the same registered Host authority"
-    )]
-    DomainMismatch {
-        authority: crate::ProcessAuthorityId,
-        binding_authority: crate::ProcessAuthorityId,
-        authority_device: onnx_runtime_memory_api::DeviceKey,
-        binding_device: onnx_runtime_memory_api::DeviceKey,
-    },
-    #[error("Host workspace transaction failed: {0}")]
-    Transaction(#[from] AllocationTransactionError),
-    #[error(
-        "Host workspace release could not be prepared: {0}; the error retains its unchanged, funded allocation"
-    )]
-    ReleasePreparation(#[source] Box<crate::ManagedReleaseError>),
-    #[error(
-        "Host workspace {identity:?} release was incomplete ({outcome:?}); retained backing remains charged and cannot be reused"
-    )]
-    IncompleteRelease {
-        identity: AllocationIdentity,
-        outcome: Box<AllocationReleaseOutcome>,
-    },
-    #[error(
-        "Host cold replacement requires an active backing mechanism, got {lifecycle:?}; retain the original owner and recreate or reactivate the Host resource domain"
-    )]
-    ColdReplacementUnavailable {
-        lifecycle: onnx_runtime_memory_api::MechanismLifecycle,
-    },
-    #[error(
-        "Host workspace {identity:?} cannot begin cold replacement: {reason}; the caller retains its unchanged owner"
-    )]
-    ReplacementPreflight {
-        identity: AllocationIdentity,
-        reason: String,
-    },
-    #[error(
-        "Host workspace return belongs to a different binding, holder or resource role; return it to its original pool"
-    )]
-    ForeignReturn { allocation: Box<ManagedAllocation> },
-    #[error(
-        "Host workspace still has {views} owned view(s); release those views before returning its slot"
-    )]
-    BorrowedReturn {
-        views: usize,
-        allocation: Box<ManagedAllocation>,
-    },
-}
+use onnx_runtime_memory_api::{MemoryRole, Tier};
 
 struct WorkspaceRequest {
     capacity: CapacityRange,
@@ -85,12 +25,12 @@ impl WorkspaceRequest {
         capacity: CapacityRange,
         alignment: usize,
         role: MemoryRole,
-    ) -> Result<Self, WorkspacePoolError> {
+    ) -> Result<Self, HostPoolError> {
         if capacity.is_empty()
             || !matches!(role, MemoryRole::Workspace { .. })
             || !valid_layout(capacity, alignment)
         {
-            return Err(WorkspacePoolError::InvalidRequest {
+            return Err(HostPoolError::InvalidRequest {
                 capacity,
                 alignment,
                 role,
@@ -114,11 +54,7 @@ fn valid_layout(capacity: CapacityRange, alignment: usize) -> bool {
 /// Construct this before consuming the previous workspace owner.
 pub struct TightWorkspaceRequest(WorkspaceRequest);
 impl TightWorkspaceRequest {
-    pub fn new(
-        minimum: u64,
-        alignment: usize,
-        role: MemoryRole,
-    ) -> Result<Self, WorkspacePoolError> {
+    pub fn new(minimum: u64, alignment: usize, role: MemoryRole) -> Result<Self, HostPoolError> {
         WorkspaceRequest::new(CapacityRange::exact(minimum), alignment, role).map(Self)
     }
 
@@ -157,52 +93,13 @@ struct IdleSlot {
 struct IdleSlots {
     slots: Mutex<VecDeque<IdleSlot>>,
 }
-impl IdleSlots {
-    fn release(&self, want: u64) -> Result<u64, WorkspacePoolError> {
-        let mut released = 0u64;
-        while released < want {
-            let slot = {
-                let mut slots = self
-                    .slots
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // Pop in the same logical order without shifting all remaining
-                // owners for every physical release in a pressure sweep.
-                slots.pop_front()
-            };
-            let Some(slot) = slot else { break };
-            released = released.saturating_add(self.release_slot(slot)?);
-        }
-        Ok(released)
-    }
-    fn release_slot(&self, slot: IdleSlot) -> Result<u64, WorkspacePoolError> {
-        let identity = slot.owner.identity();
-        let bytes = slot.owner.len() as u64;
-        match (*slot.owner).release_now() {
-            Ok(outcome) if outcome.is_complete() => Ok(bytes),
-            Ok(outcome) => Err(WorkspacePoolError::IncompleteRelease {
-                identity,
-                outcome: Box::new(outcome),
-            }),
-            Err(error) => Err(WorkspacePoolError::ReleasePreparation(Box::new(error))),
-        }
-    }
-}
-#[derive(Debug)]
-struct IdlePressure(Weak<IdleSlots>);
-impl PressureResponder for IdlePressure {
-    fn on_pressure(&self, tier: Tier, want: u64) -> Result<u64, MemoryError> {
-        if tier != Tier::Host || want == 0 {
-            return Ok(0);
-        }
-        self.0.upgrade().map_or(Ok(0), |idle| {
-            idle.release(want)
-                .map_err(|source| MemoryError::ReclaimFailed {
-                    tier: tier.name(),
-                    requested: want,
-                    source: Box::new(source),
-                })
-        })
+impl HostIdleOwners for IdleSlots {
+    fn take_for_release(&self) -> Option<Box<ManagedAllocation>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+            .map(|slot| slot.owner)
     }
 }
 
@@ -269,12 +166,12 @@ impl HostWorkspacePool {
         manager: &ProcessMemoryManager,
         authority: &RegisteredMemoryAuthority,
         binding: ScopedMemoryBinding,
-    ) -> Result<Self, WorkspacePoolError> {
+    ) -> Result<Self, HostPoolError> {
         if authority.device().tier != Tier::Host
             || binding.identity().device().tier != Tier::Host
             || binding.authority() != authority.identity()
         {
-            return Err(WorkspacePoolError::DomainMismatch {
+            return Err(HostPoolError::DomainMismatch {
                 authority: authority.identity(),
                 binding_authority: binding.authority(),
                 authority_device: authority.device(),
@@ -282,7 +179,8 @@ impl HostWorkspacePool {
             });
         }
         let idle = Arc::new(IdleSlots::default());
-        let pressure = Arc::new(IdlePressure(Arc::downgrade(&idle)));
+        let reclaimer: Arc<dyn HostIdleOwners> = idle.clone();
+        let pressure = Arc::new(IdlePressure::new(Arc::downgrade(&reclaimer)));
         let holder =
             manager.register_holder(authority, "execution workspace", Some(pressure.clone()))?;
         let context_scope = binding.context_scope();
@@ -302,7 +200,7 @@ impl HostWorkspacePool {
     pub fn governed(
         manager: &ProcessMemoryManager,
         governor: Arc<dyn crate::MemoryGovernor + Send + Sync>,
-    ) -> Result<Self, WorkspacePoolError> {
+    ) -> Result<Self, HostPoolError> {
         let authority = manager.register_authority(
             onnx_runtime_memory_api::DeviceKey::HOST,
             "Host workspace authority",
@@ -314,7 +212,7 @@ impl HostWorkspacePool {
 
     /// Explicitly ungoverned Host workspace. The manager reports physical bytes
     /// as unattributed rather than inventing a private unlimited budget.
-    pub fn ungoverned() -> Result<Self, WorkspacePoolError> {
+    pub fn ungoverned() -> Result<Self, HostPoolError> {
         let manager = ProcessMemoryManager::new().map_err(AllocationTransactionError::Binding)?;
         let authority = manager.register_compatibility_authority(
             onnx_runtime_memory_api::DeviceKey::HOST,
@@ -326,7 +224,7 @@ impl HostWorkspacePool {
     fn with_host_backing(
         manager: &ProcessMemoryManager,
         authority: &RegisteredMemoryAuthority,
-    ) -> Result<Self, WorkspacePoolError> {
+    ) -> Result<Self, HostPoolError> {
         let context = manager
             .register_provider_context(
                 onnx_runtime_memory_api::DeviceKey::HOST,
@@ -377,7 +275,7 @@ impl HostWorkspacePool {
         capacity: CapacityRange,
         alignment: usize,
         role: MemoryRole,
-    ) -> Result<Box<ManagedAllocation>, WorkspacePoolError> {
+    ) -> Result<Box<ManagedAllocation>, HostPoolError> {
         self.checkout_with_reuse(
             WorkspaceRequest::new(capacity, alignment, role)?,
             ReuseCapacity::AtLeastMinimum,
@@ -392,7 +290,7 @@ impl HostWorkspacePool {
     pub fn checkout_tight(
         &self,
         request: TightWorkspaceRequest,
-    ) -> Result<Box<ManagedAllocation>, WorkspacePoolError> {
+    ) -> Result<Box<ManagedAllocation>, HostPoolError> {
         self.checkout_with_reuse(request.0, ReuseCapacity::ExactMinimum)
     }
 
@@ -400,7 +298,7 @@ impl HostWorkspacePool {
         &self,
         request: WorkspaceRequest,
         reuse: ReuseCapacity,
-    ) -> Result<Box<ManagedAllocation>, WorkspacePoolError> {
+    ) -> Result<Box<ManagedAllocation>, HostPoolError> {
         let WorkspaceRequest {
             mut capacity,
             mut alignment,
@@ -465,13 +363,13 @@ impl HostWorkspacePool {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push_back(old);
-                return Err(WorkspacePoolError::InvalidRequest {
+                return Err(HostPoolError::InvalidRequest {
                     capacity,
                     alignment,
                     role,
                 });
             }
-            self.0.idle.release_slot(old)?;
+            release_host_owner(old.owner)?;
         }
         self.0
             .binding
@@ -485,7 +383,7 @@ impl HostWorkspacePool {
     pub fn recycle_completed(
         &self,
         allocation: Box<ManagedAllocation>,
-    ) -> Result<(), WorkspacePoolError> {
+    ) -> Result<(), HostPoolError> {
         let allocation = self.validate_return(allocation)?;
         let (_, role) = allocation.holder_and_role();
         self.0
@@ -514,11 +412,11 @@ impl HostWorkspacePool {
     fn validate_return(
         &self,
         allocation: Box<ManagedAllocation>,
-    ) -> Result<Box<ManagedAllocation>, WorkspacePoolError> {
+    ) -> Result<Box<ManagedAllocation>, HostPoolError> {
         match self.return_rejection(&allocation) {
-            Some(ReturnRejection::Foreign) => Err(WorkspacePoolError::ForeignReturn { allocation }),
+            Some(ReturnRejection::Foreign) => Err(HostPoolError::ForeignReturn { allocation }),
             Some(ReturnRejection::Borrowed(views)) => {
-                Err(WorkspacePoolError::BorrowedReturn { views, allocation })
+                Err(HostPoolError::BorrowedReturn { views, allocation })
             }
             None => Ok(allocation),
         }
@@ -532,12 +430,11 @@ impl HostWorkspacePool {
         &self,
         old: &mut Option<Box<ManagedAllocation>>,
         request: TightWorkspaceRequest,
-    ) -> Result<Box<ManagedAllocation>, WorkspacePoolError> {
+    ) -> Result<Box<ManagedAllocation>, HostPoolError> {
         let _operation = self.0.context_scope.enter()?;
         self.validate_replacement(old.as_deref(), request.0.role)?;
         if let Some(owner) = old.take() {
-            let (_, role) = owner.holder_and_role();
-            self.0.idle.release_slot(IdleSlot { owner, role })?;
+            release_host_owner(owner)?;
         }
         self.checkout_tight(request)
     }
@@ -546,10 +443,10 @@ impl HostWorkspacePool {
         &self,
         old: Option<&ManagedAllocation>,
         role: MemoryRole,
-    ) -> Result<(), WorkspacePoolError> {
+    ) -> Result<(), HostPoolError> {
         let lifecycle = self.0.binding.mechanism_snapshot()?.lifecycle;
         if lifecycle != onnx_runtime_memory_api::MechanismLifecycle::Active {
-            return Err(WorkspacePoolError::ColdReplacementUnavailable { lifecycle });
+            return Err(HostPoolError::ColdReplacementUnavailable { lifecycle });
         }
         if let Some(owner) = old {
             let reason = match self.return_rejection(owner) {
@@ -567,7 +464,7 @@ impl HostWorkspacePool {
                 None => None,
             };
             if let Some(reason) = reason {
-                return Err(WorkspacePoolError::ReplacementPreflight {
+                return Err(HostPoolError::ReplacementPreflight {
                     identity: owner.identity(),
                     reason,
                 });
@@ -585,7 +482,7 @@ impl HostWorkspacePool {
         &self,
         old: &mut Option<Box<ManagedAllocation>>,
         target: TightWorkspaceRequest,
-    ) -> Result<bool, WorkspacePoolError> {
+    ) -> Result<bool, HostPoolError> {
         let _operation = self.0.context_scope.enter()?;
         self.validate_replacement(old.as_deref(), target.0.role)?;
         let Some(current) = old.as_ref() else {
@@ -613,14 +510,13 @@ impl HostWorkspacePool {
         };
         let previous = old.replace(Box::new(candidate));
         if let Some(owner) = previous {
-            let (_, role) = owner.holder_and_role();
-            self.0.idle.release_slot(IdleSlot { owner, role })?;
+            release_host_owner(owner)?;
         }
         Ok(true)
     }
 
     /// Release idle backing and settle only verified physical release outcomes.
-    pub fn trim_idle(&self, want: u64) -> Result<u64, WorkspacePoolError> {
+    pub fn trim_idle(&self, want: u64) -> Result<u64, HostPoolError> {
         self.0.idle.release(want)
     }
 }
@@ -632,7 +528,9 @@ mod tests {
         HolderId, LeaseAccounting, LeaseLedger, LedgerGovernor, MemoryGovernor, MemoryLease,
         PressureRegistry,
     };
-    use onnx_runtime_memory_api::{DeviceAllocator, DeviceKey, HostAllocator};
+    use onnx_runtime_memory_api::{
+        AllocationReleaseOutcome, DeviceAllocator, DeviceKey, HostAllocator, MemoryError,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Debug)]
@@ -1088,7 +986,7 @@ mod tests {
         let wrapper = std::ptr::from_ref(aligned.as_ref());
         let view = aligned.view(0, 16).unwrap();
         let error = pool.recycle_completed(aligned).unwrap_err();
-        let WorkspacePoolError::BorrowedReturn { allocation, .. } = error else {
+        let HostPoolError::BorrowedReturn { allocation, .. } = error else {
             panic!("owned views must keep the slot active")
         };
         assert_eq!(std::ptr::from_ref(allocation.as_ref()), wrapper);
@@ -1172,7 +1070,7 @@ mod tests {
         let (_, _, _, foreign) = fixture(128);
         let wrapper = std::ptr::from_ref(owner.as_ref());
         let error = foreign.recycle_completed(owner).unwrap_err();
-        let WorkspacePoolError::ForeignReturn { allocation } = error else {
+        let HostPoolError::ForeignReturn { allocation } = error else {
             panic!("return must preserve its original owner")
         };
         assert_eq!(std::ptr::from_ref(allocation.as_ref()), wrapper);
@@ -1254,7 +1152,7 @@ mod tests {
             };
             assert!(matches!(
                 failure,
-                Err(WorkspacePoolError::IncompleteRelease { .. })
+                Err(HostPoolError::IncompleteRelease { .. })
             ));
             assert_eq!(books.used(Tier::Host), 64);
             assert_eq!(books.callbacks(), (1, 0));

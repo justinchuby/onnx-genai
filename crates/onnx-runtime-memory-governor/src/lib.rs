@@ -94,19 +94,24 @@
 //! use onnx_runtime_memory_governor::DeviceAllocator;
 //! ```
 
+mod host_idle;
 pub mod large_alloc_cache;
 pub mod manager;
+mod payload_cache;
 pub mod shareability;
 pub mod shared_prefix;
+pub use host_idle::HostPoolError;
+pub use payload_cache::HostPayloadCache;
 pub mod workspace;
-pub use workspace::{HostWorkspacePool, TightWorkspaceRequest, WorkspacePoolError};
+pub use workspace::{HostWorkspacePool, TightWorkspaceRequest};
 
 mod pressure;
 pub use pressure::{PressureRegistration, PressureRegistry};
 
 pub use large_alloc_cache::{
-    DEFAULT_CACHE_BUDGET_BYTES, FALLBACK_FLOOR_BYTES, LargeAllocCache, LargeAllocCacheStats,
-    MAX_CACHED_BYTES, calibrate_floor_bytes, calibrated_floor_bytes, default_budget_bytes,
+    DEFAULT_CACHE_BUDGET_BYTES, FALLBACK_FLOOR_BYTES, HostRetentionPolicy, LargeAllocCache,
+    LargeAllocCacheStats, MAX_CACHED_BYTES, calibrate_floor_bytes, calibrated_floor_bytes,
+    default_budget_bytes,
 };
 pub use manager::{
     AllocationChargeMode, AllocationPublication, AllocationRequest, AllocationSettlementStatus,

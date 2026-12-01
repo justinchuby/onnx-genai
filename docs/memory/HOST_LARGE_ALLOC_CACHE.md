@@ -142,3 +142,25 @@ The cache now wraps the ordinary system Host allocator directly. Its calibration
 and exact-layout recycling do not constitute a device/plugin allocator protocol;
 those mechanisms can report partial release and require their own ownership
 settlement. See [the canonical allocator release contract](ALLOCATOR_RELEASE.md).
+
+
+## Managed activation ownership
+
+`CpuBufferMemory` uses an uncached `HostAllocator` beneath `HostPayloadCache`.
+Completed eligible activations retain their original boxed managed owner and its
+Host/process funding. An exact physical `(bytes, alignment)` hit transfers that
+owner without allocating backing or requesting/returning a grant. A live output
+or outstanding owned view prevents reuse. Weights, KV and sub-floor payloads
+release directly; workspace retains its separate capacity-based policy.
+
+The two managed pools share physical release and weak pressure callbacks, while
+keeping their distinct matching policies. Pressure releases only idle owners,
+outside the storage lock, and refunds only confirmed physical release. The
+activation cache drains before the CPU binding registration retires.
+
+`HostRetentionPolicy` shares the raw cache's configured cap and floor override.
+Managed defaults use the documented platform fallback without an unbudgeted
+calibration allocation. The existing raw cache keeps its lazy calibration.
+The cap bounds retained bytes, not a second source of admission authority.
+Warm hits still take a mutex/hash lookup; ownership tests establish accounting
+and exclusivity, not an inference latency improvement.

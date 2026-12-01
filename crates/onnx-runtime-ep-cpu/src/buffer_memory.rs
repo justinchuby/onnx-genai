@@ -1,18 +1,20 @@
-//! Uncached ordinary Host execution payloads with real manager-owned backing.
+//! Ordinary Host payloads with manager-owned backing and bounded activation reuse.
 use std::sync::Arc;
 
 use onnx_runtime_ep_api::{DeviceBuffer, EpError, Result};
 use onnx_runtime_ir::DeviceId;
 use onnx_runtime_memory_api::{DeviceKey, HostAllocator, MemoryRole, Tier};
 use onnx_runtime_memory_governor::{
-    AllocationPublication, AllocationRequest, MemoryAuthorityId, MemoryGovernor,
-    ProcessMemoryManager, RegisteredMemoryAuthority, RegisteredMemoryContext,
-    RegisteredMemoryHolder, RegisteredMemoryMechanism, ScopedMemoryBinding,
+    AllocationPublication, AllocationRequest, HostPayloadCache, HostRetentionPolicy,
+    MemoryAuthorityId, MemoryGovernor, ProcessMemoryManager, RegisteredMemoryAuthority,
+    RegisteredMemoryContext, RegisteredMemoryMechanism, ScopedMemoryBinding,
 };
 
 /// One ordinary execution-buffer domain, shared by clones, not a copied budget.
 ///
-/// Every allocation is uncached and charged for its actual nonzero capacity.
+/// Every physical allocation is charged for its actual nonzero capacity.
+/// Eligible completed activations retain that same funded owner for exact-layout
+/// reuse. Weights/KV and small buffers remain uncached.
 /// This covers provider-owned tensor/state backing and explicit role-labelled
 /// owned byte payloads, not mmap weight residency, arbitrary IR heap, or
 /// caller-owned tensors. Workspace and packed weights keep
@@ -67,14 +69,10 @@ impl Drop for CpuOwnedBytes {
         // domain registration is still retained by self.
         match backing.into_bound_ownership() {
             Ok(onnx_runtime_ep_api::BoundBufferOwnership::Managed(owner)) => {
-                match owner.release_now() {
-                    Ok(outcome) if outcome.is_complete() => {}
-                    Ok(outcome) => eprintln!(
-                        "CPU owned Host bytes release retained funded ownership: {outcome:?}; inspect process memory quarantine"
-                    ),
-                    Err(error) => eprintln!(
-                        "CPU owned Host bytes release failed: {error}; inspect process memory quarantine"
-                    ),
+                if let Err(error) = self._domain.recycle_completed(owner) {
+                    eprintln!(
+                        "CPU owned Host bytes release retained ownership: {error}; inspect process memory quarantine"
+                    );
                 }
             }
             Ok(onnx_runtime_ep_api::BoundBufferOwnership::Binding(owner)) => {
@@ -103,7 +101,7 @@ impl std::fmt::Debug for CpuOwnedBytes {
 struct BufferDomain {
     manager: ProcessMemoryManager,
     binding: ScopedMemoryBinding,
-    holder: RegisteredMemoryHolder,
+    cache: HostPayloadCache,
     authority: RegisteredMemoryAuthority,
     // Last so the scoped binding drops before backing registration retires.
     _registration: BufferRegistration,
@@ -129,12 +127,6 @@ impl Drop for BufferRegistration {
         }
     }
 }
-impl Drop for BufferDomain {
-    fn drop(&mut self) {
-        // Outstanding/quarantined owners stay authoritative in the manager.
-        let _ = self.manager.unregister_holder(&self.holder);
-    }
-}
 fn backend(
     operation: &'static str,
     source: impl std::error::Error + Send + Sync + 'static,
@@ -145,10 +137,17 @@ fn backend(
     }
 }
 impl CpuBufferMemory {
-    /// Register an uncached allocator over the caller's actual Host books.
+    /// Register ordinary backing over the caller's actual Host books.
     pub fn governed(
         manager: &ProcessMemoryManager,
         governor: Arc<dyn MemoryGovernor + Send + Sync>,
+    ) -> Result<Self> {
+        Self::governed_with_policy(manager, governor, HostRetentionPolicy::default())
+    }
+    fn governed_with_policy(
+        manager: &ProcessMemoryManager,
+        governor: Arc<dyn MemoryGovernor + Send + Sync>,
+        policy: HostRetentionPolicy,
     ) -> Result<Self> {
         let authority = manager
             .register_authority(
@@ -182,17 +181,12 @@ impl CpuBufferMemory {
         let binding = manager
             .bind_registered(&registration.mechanism)
             .map_err(|e| backend("bind CPU ordinary Host backing", e))?;
-        let holder = manager
-            .register_holder(
-                &authority,
-                "CPU ordinary execution and retained state backing",
-                None,
-            )
-            .map_err(|e| backend("register CPU ordinary Host holder", e))?;
+        let cache = HostPayloadCache::new(manager, &authority, &binding, policy)
+            .map_err(|e| backend("register CPU ordinary Host retention", e))?;
         Ok(Self(Arc::new(BufferDomain {
             manager: manager.clone(),
             binding,
-            holder,
+            cache,
             authority,
             _registration: registration,
             authority_id,
@@ -229,6 +223,29 @@ impl CpuBufferMemory {
             _domain: self.clone(),
         })
     }
+    pub(crate) fn owns(&self, owner: &onnx_runtime_memory_governor::ManagedAllocation) -> bool {
+        self.0.cache.owns(owner)
+    }
+    pub(crate) fn recycle_completed(
+        &self,
+        owner: Box<onnx_runtime_memory_governor::ManagedAllocation>,
+    ) -> Result<()> {
+        self.0
+            .cache
+            .recycle_completed(owner)
+            .map_err(|e| backend("return completed CPU ordinary Host payload", e))
+    }
+    /// Release only completed idle backing; active/escaped tensors retain funding.
+    pub fn trim_idle(&self, want: u64) -> Result<u64> {
+        self.0
+            .cache
+            .trim_idle(want)
+            .map_err(|e| backend("trim CPU ordinary Host payloads", e))
+    }
+    pub fn retained_bytes(&self) -> u64 {
+        self.0.cache.retained_bytes()
+    }
+
     pub(crate) fn allocate(
         &self,
         size: usize,
@@ -252,6 +269,14 @@ impl CpuBufferMemory {
                 "CPU ordinary Host allocation rejects {size} bytes aligned to {alignment}; use addressable capacity and power-of-two alignment"
             )));
         }
+        if let Some(owner) = self
+            .0
+            .cache
+            .take_exact(bytes, alignment, role)
+            .map_err(|e| backend("reuse CPU ordinary Host payload", e))?
+        {
+            return Ok(DeviceBuffer::from_managed_allocation(owner, device));
+        }
         let bytes64 =
             u64::try_from(bytes).map_err(|e| backend("size CPU ordinary Host allocation", e))?;
         let process_bytes = if self.0.authority.has_process_delegation(Tier::Host) {
@@ -264,7 +289,7 @@ impl CpuBufferMemory {
             alignment,
             Tier::Host,
             role,
-            self.0.holder.clone(),
+            self.0.cache.holder().clone(),
             bytes64,
         )
         .with_process_reservation(process_bytes);
@@ -299,6 +324,159 @@ mod tests {
             0,
         )))
     }
+    #[test]
+    fn activation_reuses_funded_owner_without_refund_and_exact_layout_only() {
+        let manager = ProcessMemoryManager::new().unwrap();
+        let governor = books(256);
+        let domain = CpuBufferMemory::governed_with_policy(
+            &manager,
+            governor.clone(),
+            HostRetentionPolicy::with_floor(128, 0),
+        )
+        .unwrap();
+        let provider = CpuExecutionProvider::initialized_with_resources(
+            CpuMemoryResources::default()
+                .with_buffer_memory(domain.clone())
+                .unwrap(),
+        )
+        .unwrap();
+        let first = provider.allocate(64, 64).unwrap();
+        let original = manager.snapshot().unwrap().allocations[0].identity;
+        provider.deallocate(first).unwrap();
+        assert_eq!(domain.retained_bytes(), 64);
+        assert_eq!(governor.used(Tier::Host), 64);
+        for _ in 0..32 {
+            let buffer = provider.allocate(64, 64).unwrap();
+            let snapshot = manager.snapshot().unwrap();
+            assert_eq!(snapshot.allocations.len(), 1);
+            assert_eq!(snapshot.allocations[0].identity, original);
+            assert_eq!(snapshot.allocations[0].role, MemoryRole::Activation);
+            provider.deallocate(buffer).unwrap();
+        }
+        // A live output remains exclusive, and alignment is part of the key.
+        let held = provider.allocate(64, 64).unwrap();
+        let other = provider.allocate(64, 128).unwrap();
+        assert_ne!(held.as_ptr(), other.as_ptr());
+        assert_eq!(manager.snapshot().unwrap().allocations.len(), 2);
+        provider.deallocate(other).unwrap();
+        assert_eq!(domain.trim_idle(u64::MAX).unwrap(), 64);
+        assert_eq!(governor.used(Tier::Host), 64);
+        provider.deallocate(held).unwrap();
+        assert_eq!(domain.trim_idle(u64::MAX).unwrap(), 64);
+        assert_eq!(governor.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+
+    #[test]
+    fn activation_cap_role_bypass_and_domain_drop_settle_actual_backing() {
+        let manager = ProcessMemoryManager::new().unwrap();
+        let governor = books(512);
+        let domain = CpuBufferMemory::governed_with_policy(
+            &manager,
+            governor.clone(),
+            HostRetentionPolicy::with_floor(64, 32),
+        )
+        .unwrap();
+        for role in [MemoryRole::Weights, MemoryRole::KvCache] {
+            drop(domain.owned_bytes(64, role).unwrap());
+            assert_eq!(domain.retained_bytes(), 0);
+            assert_eq!(governor.used(Tier::Host), 0);
+        }
+        drop(domain.owned_bytes(16, MemoryRole::Activation).unwrap());
+        assert_eq!(governor.used(Tier::Host), 0);
+        let first = domain.owned_bytes(64, MemoryRole::Activation).unwrap();
+        let second = domain.owned_bytes(64, MemoryRole::Activation).unwrap();
+        drop(first);
+        drop(second);
+        assert_eq!(domain.retained_bytes(), 64);
+        assert_eq!(governor.used(Tier::Host), 64);
+        drop(domain);
+        assert_eq!(governor.used(Tier::Host), 0);
+        assert!(manager.snapshot().unwrap().allocations.is_empty());
+    }
+
+    #[test]
+    fn pressure_reclaims_idle_only_and_keeps_escaped_payload_readable() {
+        let manager = ProcessMemoryManager::new().unwrap();
+        let governor = books(128);
+        let domain = CpuBufferMemory::governed_with_policy(
+            &manager,
+            governor.clone(),
+            HostRetentionPolicy::with_floor(128, 0),
+        )
+        .unwrap();
+        let mut escaped = domain.owned_bytes(64, MemoryRole::Activation).unwrap();
+        escaped.as_mut_slice().fill(7);
+        drop(domain.owned_bytes(64, MemoryRole::Activation).unwrap());
+        assert_eq!(governor.used(Tier::Host), 128);
+        assert_eq!(
+            governor
+                .pressure_registry(Tier::Host)
+                .expect("Host registry")
+                .reclaim(128)
+                .unwrap(),
+            64
+        );
+        assert_eq!(domain.retained_bytes(), 0);
+        assert_eq!(governor.used(Tier::Host), 64);
+        assert_eq!(escaped.as_slice(), &[7; 64]);
+        let replacement = domain.owned_bytes(64, MemoryRole::Activation).unwrap();
+        assert_eq!(governor.used(Tier::Host), 128);
+        drop(replacement);
+        drop(domain);
+        assert_eq!(escaped.as_slice(), &[7; 64]);
+        std::thread::spawn(move || drop(escaped)).join().unwrap();
+        assert_eq!(governor.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+
+    #[test]
+    fn payload_cache_rejects_foreign_and_borrowed_owners_unchanged() {
+        use onnx_runtime_ep_api::BoundBufferOwnership;
+        use onnx_runtime_memory_governor::HostPoolError;
+        let manager = ProcessMemoryManager::new().unwrap();
+        let governor = books(128);
+        let domain = CpuBufferMemory::governed_with_policy(
+            &manager,
+            governor.clone(),
+            HostRetentionPolicy::with_floor(128, 0),
+        )
+        .unwrap();
+        let foreign = CpuBufferMemory::governed_with_policy(
+            &manager,
+            governor.clone(),
+            HostRetentionPolicy::with_floor(128, 0),
+        )
+        .unwrap();
+        let buffer = domain.allocate(64, 64, DeviceId::cpu()).unwrap();
+        let Ok(BoundBufferOwnership::Managed(owner)) = buffer.into_bound_ownership() else {
+            panic!("CPU allocation must have managed ownership")
+        };
+        let identity = owner.identity();
+        let Err(HostPoolError::ForeignReturn { allocation: owner }) =
+            foreign.0.cache.recycle_completed(owner)
+        else {
+            panic!("foreign holder must reject the original owner")
+        };
+        assert_eq!(owner.identity(), identity);
+        let view = owner.view(0, 16).unwrap();
+        let Err(HostPoolError::BorrowedReturn {
+            views,
+            allocation: owner,
+        }) = domain.0.cache.recycle_completed(owner)
+        else {
+            panic!("outstanding view must prevent payload reuse")
+        };
+        assert_eq!(views, 1);
+        assert_eq!(owner.identity(), identity);
+        assert_eq!(domain.retained_bytes(), 0);
+        assert_eq!(governor.used(Tier::Host), 64);
+        drop(view);
+        domain.0.cache.recycle_completed(owner).unwrap();
+        assert_eq!(domain.trim_idle(u64::MAX).unwrap(), 64);
+        assert_eq!(governor.used(Tier::Host), 0);
+    }
+
     #[test]
     fn owned_weight_bytes_are_initialized_role_correct_and_keep_domain_until_release() {
         let manager = ProcessMemoryManager::new().unwrap();

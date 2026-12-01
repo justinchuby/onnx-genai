@@ -516,11 +516,7 @@ pub struct LargeAllocCacheStats {
 pub struct LargeAllocCache {
     inner: HostAllocator,
     shards: [Mutex<Shard>; SHARDS],
-    budget_bytes: usize,
-    /// Smallest retained size, measured against the allocator actually linked
-    /// in rather than assumed. Pending until a retention decision needs it;
-    /// explicit configuration starts resolved. See [`calibrate_floor_bytes`].
-    floor_bytes: OnceLock<usize>,
+    policy: HostRetentionPolicy,
     retained_bytes: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -559,42 +555,44 @@ pub fn calibrated_floor_bytes() -> usize {
     *FLOOR.get_or_init(calibrate_floor_bytes)
 }
 
-impl LargeAllocCache {
-    /// Construct with an explicit budget and a floor measured on first use.
-    /// Disabled retention and requests below every possible floor need no probe.
-    pub fn new(budget_bytes: usize) -> Self {
-        Self::with_floor_source(budget_bytes, None)
+/// Retention eligibility and a physical idle-byte ceiling, never a memory grant.
+/// Shared by raw system-Host recycling and managed payload retention. Small or
+/// disabled requests do not trigger calibration or enter a cache lock.
+/// The public default/new policy uses the configured or conservative fallback
+/// floor without running an unbudgeted allocator probe. Raw LargeAllocCache
+/// retains its existing lazy-calibration constructors.
+#[derive(Debug)]
+pub struct HostRetentionPolicy {
+    budget_bytes: usize,
+    floor_bytes: OnceLock<usize>,
+}
+impl Default for HostRetentionPolicy {
+    fn default() -> Self {
+        Self::with_floor(
+            default_budget_bytes(),
+            floor_from_env().unwrap_or(FALLBACK_FLOOR_BYTES),
+        )
     }
-
-    /// Construct with both bounds given explicitly.
-    ///
-    /// Tests and benchmarks need a floor that does not depend on the machine
-    /// they run on; a caller that has measured its own workload may know better
-    /// than the probe.
+}
+impl HostRetentionPolicy {
+    pub fn new(budget_bytes: usize) -> Self {
+        Self::with_floor(budget_bytes, FALLBACK_FLOOR_BYTES)
+    }
     pub fn with_floor(budget_bytes: usize, floor_bytes: usize) -> Self {
         Self::with_floor_source(budget_bytes, Some(floor_bytes))
     }
-
     fn with_floor_source(budget_bytes: usize, floor: Option<usize>) -> Self {
         Self {
-            inner: HostAllocator,
-            shards: std::array::from_fn(|_| Mutex::new(Shard::default())),
             budget_bytes,
             floor_bytes: floor.map_or_else(OnceLock::new, OnceLock::from),
-            retained_bytes: AtomicU64::new(0),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            retained: AtomicU64::new(0),
-            rejected: AtomicU64::new(0),
         }
     }
-
     /// Whether a block of this layout is eligible for retention.
     ///
     /// Zero-sized requests are excluded because `allocate` rounds them up to one
     /// byte, so the layout the caller sees and the layout the block was taken
     /// with would disagree.
-    fn cacheable(&self, bytes: usize, align: usize) -> bool {
+    pub(crate) fn eligible(&self, bytes: usize, align: usize) -> bool {
         self.budget_bytes > 0
             && bytes > 0
             && bytes <= MAX_CACHED_BYTES
@@ -626,6 +624,51 @@ impl LargeAllocCache {
     /// The retention cap in force for this instance.
     pub fn budget_bytes(&self) -> usize {
         self.budget_bytes
+    }
+}
+
+impl LargeAllocCache {
+    /// Construct with an explicit budget and a floor measured on first use.
+    /// Disabled retention and requests below every possible floor need no probe.
+    pub fn new(budget_bytes: usize) -> Self {
+        Self::with_floor_source(budget_bytes, None)
+    }
+
+    /// Construct with both bounds given explicitly.
+    ///
+    /// Tests and benchmarks need a floor that does not depend on the machine
+    /// they run on; a caller that has measured its own workload may know better
+    /// than the probe.
+    pub fn with_floor(budget_bytes: usize, floor_bytes: usize) -> Self {
+        Self::with_floor_source(budget_bytes, Some(floor_bytes))
+    }
+
+    fn with_floor_source(budget_bytes: usize, floor: Option<usize>) -> Self {
+        Self {
+            inner: HostAllocator,
+            shards: std::array::from_fn(|_| Mutex::new(Shard::default())),
+            policy: HostRetentionPolicy::with_floor_source(budget_bytes, floor),
+            retained_bytes: AtomicU64::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            retained: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
+        }
+    }
+
+    fn cacheable(&self, bytes: usize, align: usize) -> bool {
+        self.policy.eligible(bytes, align)
+    }
+    /// Inspect the retention floor without triggering calibration.
+    pub fn floor_bytes(&self) -> Option<usize> {
+        self.policy.floor_bytes()
+    }
+    /// Explicitly resolve the process-shared allocator calibration.
+    pub fn resolve_floor_bytes(&self) -> usize {
+        self.policy.resolve_floor_bytes()
+    }
+    pub fn budget_bytes(&self) -> usize {
+        self.policy.budget_bytes()
     }
 
     pub fn stats(&self) -> LargeAllocCacheStats {
@@ -707,7 +750,7 @@ impl DeviceAllocator for LargeAllocCache {
                 .retained_bytes
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
                     let next = held.saturating_add(bytes as u64);
-                    (next <= self.budget_bytes as u64).then_some(next)
+                    (next <= self.policy.budget_bytes() as u64).then_some(next)
                 })
                 .is_ok();
             if admitted {
@@ -752,7 +795,7 @@ mod tests {
     fn automatic_floor_stays_pending_for_requests_outside_the_candidate_band() {
         let cache = LargeAllocCache::new(DEFAULT_CACHE_BUDGET_BYTES);
         assert!(
-            cache.floor_bytes.get().is_none(),
+            cache.policy.floor_bytes.get().is_none(),
             "construction must defer the floor"
         );
         let bytes = CALIBRATION_START_BYTES.min(FALLBACK_FLOOR_BYTES) - 1;
@@ -763,7 +806,7 @@ mod tests {
         assert!(!cache.cacheable(MAX_CACHED_BYTES + 1, 64));
         assert!(!cache.cacheable(MAX_CACHED_BYTES, 3));
         assert!(
-            cache.floor_bytes.get().is_none(),
+            cache.policy.floor_bytes.get().is_none(),
             "ineligible requests need no calibration"
         );
         assert_eq!(cache.stats().misses, 0);
@@ -773,7 +816,7 @@ mod tests {
         // bound as if it were the measured answer. No large allocation needed.
         assert!(cache.cacheable(MAX_CACHED_BYTES, 64));
         assert_eq!(
-            cache.floor_bytes.get().copied(),
+            cache.policy.floor_bytes.get().copied(),
             Some(calibrated_floor_bytes())
         );
         let floor = cache.floor_bytes().unwrap();
@@ -790,7 +833,7 @@ mod tests {
             // SAFETY: this is the sole allocation handle, with its exact layout.
             unsafe { assert!((cache.release(ptr, bytes, 64)).is_complete()) };
         }
-        assert!(cache.floor_bytes.get().is_none());
+        assert!(cache.policy.floor_bytes.get().is_none());
         assert_eq!(cache.stats().hits, 0);
         assert_eq!(cache.stats().misses, 0);
         assert_eq!(cache.stats().retained, 0);
@@ -815,7 +858,7 @@ mod tests {
     fn explicit_floor_below_the_probe_ladder_preserves_recycling() {
         let bytes = 4096;
         let cache = LargeAllocCache::with_floor(bytes * 2, bytes);
-        assert_eq!(cache.floor_bytes.get().copied(), Some(bytes));
+        assert_eq!(cache.policy.floor_bytes.get().copied(), Some(bytes));
         let first = cache.allocate(bytes, 64).unwrap();
         // SAFETY: the pointer is live and uniquely owned, with this layout.
         unsafe { assert!((cache.release(first, bytes, 64)).is_complete()) };
