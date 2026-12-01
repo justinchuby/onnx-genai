@@ -146,6 +146,10 @@ impl HostStorageGeometry {
     pub(crate) fn elements(self) -> usize {
         self.elements
     }
+    pub(crate) fn overlaps_range(self, start: usize, end: usize) -> bool {
+        self.byte_span
+            .is_some_and(|(low, high)| start < high && low < end)
+    }
     pub(crate) fn overlaps(self, other: Self) -> bool {
         match (self.byte_span, other.byte_span) {
             (Some((a, b)), Some((c, d))) => a < d && c < b,

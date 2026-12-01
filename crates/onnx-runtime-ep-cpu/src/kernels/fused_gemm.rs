@@ -8,7 +8,7 @@
 //! `max(0, x)` which does not change the shape. Like [`FusedMatMulBias`], this
 //! is a pure convenience fusion that produces exactly the same values as the
 //! three ops it replaces, reusing the shared
-//! [`matmul_dense`](super::matmul::matmul_dense) GEMM, the shared
+//! [`matmul_dense_into`](super::matmul::matmul_dense_into) GEMM, the shared
 //! [`broadcast_apply`](super::add::broadcast_apply) bias add, and the shared
 //! [`relu_in_place`](super::relu::relu_in_place) activation so there is a single
 //! source of truth for every stage of the computation.
@@ -20,10 +20,10 @@ use onnx_runtime_ir::Node;
 
 use super::add::broadcast_apply;
 use super::check_arity;
-use super::matmul::operation::{DecodeRoutes, OperationPlan};
-use super::matmul::{MatMulPrepack, matmul_dense_prepacked};
+use super::matmul::operation::{DecodeRoutes, OperationPlan, ResultPlan, ResultStorage};
+use super::matmul::{MatMulPrepack, matmul_projection_into};
 use super::relu::relu_in_place;
-use crate::dtype::{round_projection_boundary, to_dense_f32_widen, write_dense_f32_narrow};
+use crate::dtype::{round_projection_boundary, to_dense_f32_widen};
 
 /// f32 `Relu(MatMul(A, B) + bias)` kernel with initializer-only prepacking.
 #[derive(Default)]
@@ -53,20 +53,10 @@ impl KernelFactory for FusedGemmFactory {
 impl Kernel for FusedGemmKernel {
     fn workspace_requirement(
         &self,
-        inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
-        outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+        _inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        _outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
     ) -> Result<onnx_runtime_ep_api::WorkspacePreparation> {
-        Ok(
-            if super::matmul::wide::metadata_required(inputs, outputs)
-                || super::matmul::half_metadata(inputs)
-            {
-                onnx_runtime_ep_api::WorkspacePreparation::Deferred
-            } else {
-                onnx_runtime_ep_api::WorkspacePreparation::Ready(
-                    super::matmul::f32_metadata_requirement(inputs.get(..2).unwrap_or(inputs))?,
-                )
-            },
-        )
+        Ok(onnx_runtime_ep_api::WorkspacePreparation::Deferred)
     }
     fn workspace_requirement_for_execution(
         &self,
@@ -120,9 +110,9 @@ impl Kernel for FusedGemmKernel {
 }
 
 impl FusedGemmKernel {
-    fn operation_plan(&self, inputs: &[TensorView]) -> Result<OperationPlan> {
+    fn operation_plan(&self, inputs: &[TensorView]) -> Result<ResultPlan> {
         let geom = super::matmul::matmul_geometry(&inputs[0], &inputs[1])?;
-        OperationPlan::projection(
+        let phase = OperationPlan::projection(
             &inputs[0],
             &inputs[1],
             &geom,
@@ -130,7 +120,8 @@ impl FusedGemmKernel {
             DecodeRoutes::None,
             false,
             false,
-        )
+        )?;
+        ResultPlan::new(phase, ResultStorage::Workspace(geom.result_len()))
     }
     fn run(
         &self,
@@ -144,24 +135,22 @@ impl FusedGemmKernel {
         }
 
         let operation_plan = self.operation_plan(inputs)?;
-        // SAFETY: exclusive complete operation workspace is lent by executor;
-        // all tile runs and worker callbacks join before this borrow retires.
-        let mut execution = unsafe { operation_plan.bind(workspace) }?;
-
-        // MatMul(A, B) into a dense buffer laid out over the output shape.
-        let mut out =
-            matmul_dense_prepacked(&inputs[0], &inputs[1], &self.prepack, &mut execution)?;
-        round_projection_boundary(&mut out, inputs, outputs[0].dtype);
-        // Broadcast-add the bias in place, matching a standalone `Add`.
-        let bias = to_dense_f32_widen("FusedGemm", &inputs[2])?;
-        let bias_shape = inputs[2].shape;
+        // SAFETY: complete exclusive Host loan stays live through every worker.
+        let mut result = unsafe { operation_plan.bind(workspace) }?;
+        let dtype = outputs[0].dtype;
         let out_shape = outputs[0].shape.to_vec();
-        broadcast_apply(&bias, bias_shape, &out_shape, |i, v| out[i] += v)?;
-        // Add also publishes the declared dtype before Relu reads it.
-        round_projection_boundary(&mut out, inputs, outputs[0].dtype);
-        // Elementwise Relu, matching a standalone `Relu` on the biased result.
-        relu_in_place(&mut out);
-        write_dense_f32_narrow("FusedGemm", &mut outputs[0], &out)
+        // SAFETY: this operation always stages before publishing actual Y.
+        unsafe {
+            result.with_output("FusedGemm", &mut outputs[0], |out, execution| {
+                matmul_projection_into(&inputs[0], &inputs[1], &self.prepack, out, execution)?;
+                round_projection_boundary(out, inputs, dtype);
+                let bias = to_dense_f32_widen("FusedGemm", &inputs[2])?;
+                broadcast_apply(&bias, inputs[2].shape, &out_shape, |i, v| out[i] += v)?;
+                round_projection_boundary(out, inputs, dtype);
+                relu_in_place(out);
+                Ok(())
+            })
+        }
     }
 }
 #[cfg(test)]

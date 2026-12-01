@@ -20,7 +20,7 @@
 //!   partitions the GEMM and runs the tiles across the process Rayon pool — but
 //!   kept opt-in (not an automatic default) pending a later slice.
 //!
-//! The batched / broadcast / 1-D-vector handling in [`matmul_dense`] is
+//! The batched / broadcast / 1-D-vector handling in [`matmul_dense_into`] is
 //! backend-agnostic; only the inner 2-D tile GEMM changes. The session also
 //! marks graph-initializer inputs so this kernel can safely prepack constants.
 
@@ -60,7 +60,6 @@ use crate::CpuMemoryResources;
 use crate::backend::CpuBackend;
 use crate::dtype::{
     FloatElem, to_dense_f32_widen, to_dense_f32_widen_into, validate_f32_widen_input,
-    write_dense_f32_narrow,
 };
 use crate::strided::{next_index, numel};
 use crate::{dispatch_float, dispatch_ledger};
@@ -122,7 +121,7 @@ static NONCONTIG_RESCUE_TEST_HITS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// Test-only counter: incremented each time the BNNS fp16→f32 prefill path is
-/// reached inside [`try_matmul_half`]. Guards against dispatch regressions where
+/// reached inside [`try_matmul_half_into`]. Guards against dispatch regressions where
 /// the portable half GEMM intercepts M≥2 fp16 on macOS before the AMX-backed
 /// BNNS path.
 #[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
@@ -180,7 +179,7 @@ pub fn bnns_prefill_stats() -> (usize, u64) {
 /// * **x86 — `MatMul` / `FusedMatMulBias` / `Gemm transB=0` with a constant
 ///   16-bit `B`**: the decode GEMV transposes the weight once to `[N, K]` and
 ///   caches it at its stored width, `N * K * 2`. All three route through the
-///   single `try_half_decode_gemv` helper, so all three are counted by the
+///   single `try_half_decode_gemv_into` helper, so all three are counted by the
 ///   same arm — see the note there on why keying on the shared helper rather
 ///   than on an op-name list is what stops this going stale.
 ///
@@ -278,7 +277,7 @@ fn node_weight_transpose_cache_bytes(node: &Node, graph: &Graph) -> u64 {
             return numel.saturating_mul(elem);
         }
         // x86 elsewhere: `MatMul` and, since #1702, `FusedMatMulBias` both
-        // reach the decode GEMV through the same `try_half_decode_gemv`
+        // reach the decode GEMV through the same `try_half_decode_gemv_into`
         // helper, so both retain the same `2 * numel` transpose. This arm
         // deliberately does *not* name one op and exclude the other: the
         // predictor's previous `node.op_type == "MatMul"` restriction was
@@ -1085,7 +1084,7 @@ impl MatMulPrepack {
     /// Returns a cached contiguous f16 copy of a non-contiguous B weight.
     ///
     /// When a model stores a weight matrix with non-row-major strides (e.g.
-    /// the lm_head vocab projection stored column-major), `try_matmul_half`
+    /// the lm_head vocab projection stored column-major), `try_matmul_half_into`
     /// skips it because BNNS requires contiguous input.  This method
     /// materialises a contiguous K×N row-major copy. When retention is admitted,
     /// it caches that copy for the session; otherwise the caller owns a transient.
@@ -1435,9 +1434,6 @@ pub(crate) struct PackedHalfPrefill<'a> {
 }
 #[cfg(feature = "mlas")]
 impl PackedHalfPrefill<'_> {
-    pub(crate) fn output_elements(&self) -> usize {
-        self.elements
-    }
     pub(crate) fn run(self, output: &mut [f32]) -> Result<()> {
         if output.len() != self.elements {
             return Err(EpError::KernelFailed(format!(
@@ -1510,7 +1506,7 @@ fn packed_half_fixture_result(
     let Some(plan) = prepare_packed_half_prefill(prepack, backend, a, b, m, k, n)? else {
         return Ok(None);
     };
-    let mut result = vec![0.; plan.output_elements()];
+    let mut result = vec![0.; plan.elements];
     plan.run(&mut result)?;
     Ok(Some(result))
 }
@@ -2935,27 +2931,34 @@ mod gemm_bt_avx2 {
 /// unavailable. Only the activation and output are materialized; no weight
 /// widening or second weight grant is needed under Host memory pressure.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-pub(super) fn untransposed_f16_decode(
+pub(super) fn untransposed_f16_decode_into(
     prepack: &MatMulPrepack,
     a: &TensorView,
     b: &TensorView,
     k: usize,
     n: usize,
-) -> Result<Option<Vec<f32>>> {
+    result: &mut [f32],
+) -> Result<bool> {
     if b.dtype != DataType::Float16 || !b.is_contiguous() {
-        return Ok(None);
+        return Ok(false);
     }
     let Some(bits) = half_source::contiguous("CPU half decode B", b)? else {
-        return Ok(None);
+        return Ok(false);
     };
     if !operation::apple_decode_metadata(a, b, k, n) {
-        return Ok(None);
+        return Ok(false);
     }
     let activation = prepack.dense(0, a)?;
     if activation.len() != k {
-        return Ok(None);
+        return Ok(false);
     }
-    let mut result = vec![0.0; n];
+    if result.len() != n {
+        return Err(EpError::KernelFailed(format!(
+            "CPU half decode requires {n} output values, received {}; bind the complete destination",
+            result.len()
+        )));
+    }
+    result.fill(0.0);
     result
         .par_chunks_mut(64)
         .enumerate()
@@ -2968,22 +2971,16 @@ pub(super) fn untransposed_f16_decode(
                 }
             }
         });
-    Ok(Some(result))
+    Ok(true)
 }
 
 impl Kernel for MatMulKernel {
     fn workspace_requirement(
         &self,
-        inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
-        outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+        _inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        _outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
     ) -> Result<onnx_runtime_ep_api::WorkspacePreparation> {
-        Ok(
-            if super::matmul::wide::metadata_required(inputs, outputs) || half_metadata(inputs) {
-                onnx_runtime_ep_api::WorkspacePreparation::Deferred
-            } else {
-                onnx_runtime_ep_api::WorkspacePreparation::Ready(f32_metadata_requirement(inputs)?)
-            },
-        )
+        Ok(onnx_runtime_ep_api::WorkspacePreparation::Deferred)
     }
     fn workspace_requirement_for_execution(
         &self,
@@ -2998,7 +2995,7 @@ impl Kernel for MatMulKernel {
             wide::workspace(inputs, outputs, true)?
         } else {
             let geom = matmul_geometry(&inputs[0], &inputs[1])?;
-            self.operation_plan(inputs, &geom, CpuBackend::auto_detect())?
+            self.result_plan(inputs, outputs, &geom, CpuBackend::auto_detect())?
                 .requirement()
         };
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
@@ -3160,7 +3157,7 @@ impl MatMulKernel {
             )
         })
     }
-    fn operation_plan(
+    fn phase_plan(
         &self,
         inputs: &[TensorView],
         geom: &MatMulGeometry,
@@ -3176,6 +3173,30 @@ impl MatMulKernel {
             false,
         )
     }
+    fn result_plan(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        geom: &MatMulGeometry,
+        backend: CpuBackend,
+    ) -> Result<operation::ResultPlan> {
+        let direct = outputs
+            .first()
+            .is_some_and(|out| output_is_direct_f32_eligible(&inputs[0], &inputs[1], out))
+            && !operation::constant_half_rescue(
+                &inputs[0],
+                &inputs[1],
+                geom,
+                self.prepack.constant_inputs[1],
+            );
+        let storage = if direct {
+            operation::ResultStorage::Direct(geom.result_len)
+        } else {
+            operation::ResultStorage::Workspace(geom.result_len)
+        };
+        operation::ResultPlan::new(self.phase_plan(inputs, geom, backend)?, storage)
+    }
+
     #[cfg(test)]
     fn execute_with_backend(
         &self,
@@ -3188,7 +3209,8 @@ impl MatMulKernel {
             wide::workspace(inputs, outputs, true)?
         } else {
             let geom = matmul_geometry(&inputs[0], &inputs[1])?;
-            self.operation_plan(inputs, &geom, backend)?.requirement()
+            self.result_plan(inputs, outputs, &geom, backend)?
+                .requirement()
         };
         let mut backing = vec![0u128; (requirement.capacity.preferred() as usize).div_ceil(16)];
         let workspace = (!backing.is_empty()).then(|| {
@@ -3201,9 +3223,9 @@ impl MatMulKernel {
             .map(|_| ())
     }
 
-    /// Capacity of the operation phase actually selected by this dispatch.
-    /// Decode/cache exits consume no phase; wide arithmetic keeps separate
-    /// attribution. Returning the existing plan avoids duplicate planning.
+    /// Capacity of the complete selected result-plus-phase layout, including
+    /// staged decode results. This is not touched bytes or allocator charge;
+    /// wide arithmetic keeps its separate attribution.
     pub(super) fn execute_with_workspace_usage(
         &self,
         inputs: &[TensorView],
@@ -3229,11 +3251,11 @@ impl MatMulKernel {
         // backend. Preserve that short circuit without an eager config query.
         let backend = backend();
         let geom = matmul_geometry(&inputs[0], &inputs[1])?;
-        let operation_plan = self.operation_plan(inputs, &geom, backend)?;
-        // SAFETY: the executor lends complete exclusive Host workspace, disjoint
-        // from all views, for this blocking operation and its serial batches.
-        let mut execution = unsafe { operation_plan.bind(workspace) }?;
-        let phase_bytes = execution.bytes();
+        let result_plan = self.result_plan(inputs, outputs, &geom, backend)?;
+        // SAFETY: executor lends exclusive Host storage, disjoint from tensors,
+        // until the blocking operation and every worker join.
+        let mut result = unsafe { result_plan.bind(workspace) }?;
+        let bytes = result.bytes();
         crate::trace::record_kernel_metrics(inputs, outputs, || {
             (numel(&geom.batch_shape) as u64)
                 .saturating_mul(geom.m as u64)
@@ -3242,10 +3264,40 @@ impl MatMulKernel {
                 .saturating_mul(2)
         });
 
+        // SAFETY: Direct has the live eligibility proof; Workspace staging is
+        // disjoint until the successful final publish.
+        unsafe {
+            result.with_output("MatMul", &mut outputs[0], |out, execution| {
+                self.compute_into(inputs, &geom, backend, out, execution)
+            })
+        }?;
+        Ok(Some(bytes))
+    }
+
+    fn compute_into(
+        &self,
+        inputs: &[TensorView],
+        geom: &MatMulGeometry,
+        backend: CpuBackend,
+        out: &mut [f32],
+        execution: &mut operation::BoundOperation<'_, '_>,
+    ) -> Result<()> {
+        if out.len() != geom.result_len {
+            return Err(EpError::KernelFailed(format!(
+                "MatMul requires {} output values, received {}; bind the complete result",
+                geom.result_len,
+                out.len()
+            )));
+        }
+        if out.is_empty() {
+            validate_f32_widen_input("MatMul empty A", &inputs[0])?;
+            validate_f32_widen_input("MatMul empty B", &inputs[1])?;
+            return Ok(());
+        }
         // FP16 storage GEMV: when B is a constant Float16 weight and M=1
         // (decode), GEMV directly from the f16 mmap'd data — reading 2 bytes
         // per weight instead of 4, halving memory bandwidth. This MUST be
-        // checked before try_matmul_half: the blocked GEMM is ~4× slower than
+        // checked before try_matmul_half_into: the blocked GEMM is ~4× slower than
         // the bandwidth-optimal NEON GEMV at M=1 decode shapes.
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if backend == CpuBackend::Accelerate
@@ -3263,15 +3315,15 @@ impl MatMulKernel {
                 #[cfg(all(test, target_arch = "aarch64"))]
                 GEMV_F16_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let a_dense = self.prepack.dense(0, &inputs[0])?;
-                let mut result = vec![0.0f32; geom.n];
+                out.fill(0.0);
                 accelerate_gemm::neon_gemv_f16_col_parallel(
                     &a_dense,
                     bt_f16.as_slice(),
-                    &mut result,
+                    out,
                     geom.k,
                     geom.n,
                 );
-                return write_dense_f32_narrow("MatMul", &mut outputs[0], &result).map(|_| Some(0));
+                return Ok(());
             }
             // Column-major B[K,N] with strides [1, K]: memory is already
             // B^T[N,K] row-major — exactly what the GEMV expects. Use the raw
@@ -3292,15 +3344,9 @@ impl MatMulKernel {
                 let a_dense = self.prepack.dense(0, &inputs[0])?;
                 let bt_f16 = half_source::column_major("MatMul column-major decode B", b_view)?
                     .ok_or_else(|| EpError::KernelFailed("MatMul column-major decode lost its aligned dense Host layout; prepare the matching B view".into()))?;
-                let mut result = vec![0.0f32; geom.n];
-                accelerate_gemm::neon_gemv_f16_col_parallel(
-                    &a_dense,
-                    bt_f16,
-                    &mut result,
-                    geom.k,
-                    geom.n,
-                );
-                return write_dense_f32_narrow("MatMul", &mut outputs[0], &result).map(|_| Some(0));
+                out.fill(0.0);
+                accelerate_gemm::neon_gemv_f16_col_parallel(&a_dense, bt_f16, out, geom.k, geom.n);
+                return Ok(());
             }
         }
 
@@ -3309,17 +3355,23 @@ impl MatMulKernel {
             && geom.m == 1
             && numel(&geom.batch_shape) <= 1
             && geom.b_promoted_rank == 2
-            && let Some(result) =
-                untransposed_f16_decode(&self.prepack, &inputs[0], &inputs[1], geom.k, geom.n)?
+            && untransposed_f16_decode_into(
+                &self.prepack,
+                &inputs[0],
+                &inputs[1],
+                geom.k,
+                geom.n,
+                out,
+            )?
         {
-            return write_dense_f32_narrow("MatMul", &mut outputs[0], &result).map(|_| Some(0));
+            return Ok(());
         }
 
         // x86 16-bit storage GEMV: the mirror of the Accelerate path above.
-        // `try_matmul_half` packs both operands into cache-sized panels, which
+        // `try_matmul_half_into` packs both operands into cache-sized panels, which
         // pays for itself only when a panel of B is reused across several rows
         // of A. At M=1 there is no reuse, so the packing is pure overhead on a
-        // memory-bound problem. Must precede `try_matmul_half` for the same
+        // memory-bound problem. Must precede `try_matmul_half_into` for the same
         // reason the Accelerate block does.
         //
         // Serves bf16 as well as f16. bf16 had no decode GEMV at all, so a
@@ -3354,11 +3406,11 @@ impl MatMulKernel {
         // `docs/benchmarks/2026-08-21-half-decode-gebp-retired.md` has the matrix.
         //
         // A *batched* `m == 1` half MatMul still reaches the GEBP through
-        // `try_matmul_half`, because the batch guard below keeps it off this
+        // `try_matmul_half_into`, because the batch guard below keeps it off this
         // GEMV and its only other destination is the row-blocked GEMM.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        if let Some(result) = try_half_decode_gemv(&self.prepack, &inputs[0], &inputs[1], &geom)? {
-            return write_dense_f32_narrow("MatMul", &mut outputs[0], &result).map(|_| Some(0));
+        if try_half_decode_gemv_into(&self.prepack, &inputs[0], &inputs[1], geom, out)? {
+            return Ok(());
         }
 
         // f16 prefill through MLAS SGEMM on a once-widened, once-packed B.
@@ -3376,24 +3428,23 @@ impl MatMulKernel {
                 geom.n,
             )?
         {
-            let mut result = vec![0.; plan.output_elements()];
-            plan.run(&mut result)?;
-            return write_dense_f32_narrow("MatMul", &mut outputs[0], &result).map(|_| Some(0));
+            plan.run(out)?;
+            return Ok(());
         }
 
         // Dedicated half-precision path: contiguous f16/bf16 operands stay in
         // 16-bit storage and are packed in cache-sized panels for f32
         // accumulation. Bf16 may use the runtime-gated AVX-512 BF16 kernel;
         // every other host uses the portable blocked implementation.
-        if let Some(result) = try_matmul_half(
+        if try_matmul_half_into(
             &inputs[0],
             &inputs[1],
-            &geom,
+            geom,
             backend,
             execution.half_tile(),
+            out,
         )? {
-            return write_dense_f32_narrow("MatMul", &mut outputs[0], &result)
-                .map(|_| Some(phase_bytes));
+            return Ok(());
         }
 
         // Non-contiguous f16 weight rescue: when B is a constant Float16 weight
@@ -3413,15 +3464,12 @@ impl MatMulKernel {
         // block because `contiguous_b_f16()` returns None for non-constants,
         // which would leave `out` as all zeros — a silent correctness bug.
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if inputs[0].dtype == onnx_runtime_ir::DataType::Float16
-            && inputs[1].dtype == onnx_runtime_ir::DataType::Float16
-            && !inputs[1].is_contiguous()
-            && self.prepack.constant_inputs[1]
-            && geom.m >= 2
-            && inputs[0].is_contiguous()
-            && half_source::aligned_host(&inputs[0])
-            && half_source::aligned_host(&inputs[1])
-        {
+        if operation::constant_half_rescue(
+            &inputs[0],
+            &inputs[1],
+            geom,
+            self.prepack.constant_inputs[1],
+        ) {
             #[cfg(test)]
             NONCONTIG_RESCUE_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let b_view = &inputs[1];
@@ -3430,7 +3478,7 @@ impl MatMulKernel {
 
             let a_bits = half_source::contiguous("MatMul constant-layout rescue A", &inputs[0])?
                 .ok_or_else(|| EpError::KernelFailed("MatMul constant-layout rescue needs aligned contiguous Host A; prepare the matching activation view".into()))?;
-            let mut out = vec![0.0f32; geom.result_len];
+            out.fill(0.0);
 
             // Check for column-major: 2-D with strides [1, K] (stride-0 = 1,
             // stride-1 = rows). This is exactly B^T stored row-major.
@@ -3452,11 +3500,11 @@ impl MatMulKernel {
                         let bt_bits = half_source::column_major("MatMul constant-layout rescue B", b_view)?
                             .ok_or_else(|| EpError::KernelFailed("MatMul constant-layout rescue lost its aligned dense Host B layout; prepare the matching weight view".into()))?;
                         if !accelerate_gemm::bnns_matmul_f16_trans_b(
-                            a_bits, bt_bits, &mut out, geom.m, geom.k, geom.n,
+                            a_bits, bt_bits, out, geom.m, geom.k, geom.n,
                         ) {
                             // Fallback: materialise contiguous copy
                             if let Some(b_contig) = self.prepack.contiguous_b_f16(b_view)? {
-                                tile.run(a_bits, b_contig.as_slice(), &mut out)?;
+                                tile.run(a_bits, b_contig.as_slice(), out)?;
                             }
                         }
                     } else if let Some(b_contig) = self.prepack.contiguous_b_f16(b_view)? {
@@ -3466,106 +3514,42 @@ impl MatMulKernel {
                             if !accelerate_gemm::bnns_matmul_f16(
                                 a_bits,
                                 b_contig.as_slice(),
-                                &mut out,
+                                out,
                                 geom.m,
                                 geom.k,
                                 geom.n,
                             ) {
-                                tile.run(a_bits, b_contig.as_slice(), &mut out)?;
+                                tile.run(a_bits, b_contig.as_slice(), out)?;
                             }
                         } else {
-                            bnns_half_dense_into(
-                                a_bits,
-                                b_contig.as_slice(),
-                                &geom,
-                                &mut out,
-                                tile,
-                            )?;
+                            bnns_half_dense_into(a_bits, b_contig.as_slice(), geom, out, tile)?;
                         }
                     }
                 }
             }
-            return write_dense_f32_narrow("MatMul", &mut outputs[0], &out)
-                .map(|_| Some(phase_bytes));
+            return Ok(());
         }
 
-        // Direct f32 output fast path: when the output is a contiguous Float32
-        // CPU tensor that does not alias either input, GEMM writes straight into
-        // its backing buffer, skipping both the intermediate result `Vec<f32>`
-        // and the narrowing copy performed by `write_dense_f32_narrow`. Every
-        // other case (f16/bf16/f64, strided/non-contiguous, or a possibly
-        // aliasing output) uses the owned-buffer fallback below unchanged.
-        if output_is_direct_f32_eligible(&inputs[0], &inputs[1], &outputs[0]) {
-            let out = &mut outputs[0];
-            // `validate()` confirms rank/dtype/offset invariants; it does NOT
-            // prove backing-buffer bounds — that is the executor's `view_bounds`
-            // contract for this SSA output. We still gate the pointer-slice on a
-            // logical length match against the computed result length so a
-            // mismatched shape errors BEFORE any GEMM write.
-            out.validate()?;
-            let numel = out.numel();
-            if numel != geom.result_len {
-                return Err(EpError::KernelFailed(format!(
-                    "MatMul: output element count {numel} does not match result length {}",
-                    geom.result_len
-                )));
-            }
-            // A zero-sized result writes nothing; return before forming a slice
-            // from a possibly-dangling zero-length output pointer.
-            if numel == 0 {
-                return Ok(Some(0));
-            }
-            let ptr = out.data_ptr_mut::<f32>();
-            // SAFETY: the eligibility check proved `out` is a CPU, Float32,
-            // row-major-contiguous view that does not alias either input's byte
-            // range, so no live input slice overlaps this buffer. `data_ptr_mut`
-            // applies `byte_offset` to select the element origin, and the
-            // executor's bounds contract guarantees `numel` initialized f32 slots
-            // exist there; `numel == geom.result_len` was just verified, so the
-            // GEMM writes exactly within bounds. The slice is the sole mutable
-            // borrow of this storage for the duration of the call.
-            let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr, numel) };
-            return matmul_prepacked_into(
-                &inputs[0],
-                &inputs[1],
-                &geom,
-                backend,
-                &self.prepack,
-                out_slice,
-                &mut execution,
-            )
-            .map(|_| Some(phase_bytes));
-        }
-
-        let out = matmul_dense_prepacked_with_backend(
+        matmul_prepacked_into(
             &inputs[0],
             &inputs[1],
-            &self.prepack,
+            geom,
             backend,
-            &mut execution,
-        )?;
-        // If either operand was 1-D, the corresponding size-1 axis is squeezed
-        // out of the result; the narrowing writer uses the output view's own
-        // shape and dtype (f32/f16/bf16/f64), so the buffer matches element for
-        // element and rounds to the requested precision.
-        write_dense_f32_narrow("MatMul", &mut outputs[0], &out).map(|_| Some(phase_bytes))
+            &self.prepack,
+            out,
+            execution,
+        )
     }
 }
 
 /// Whether `MatMulKernel::execute` may GEMM directly into `out`'s backing
 /// buffer instead of the intermediate-vector + narrowing fallback.
 ///
-/// Requires a CPU, Float32, row-major-contiguous output whose byte range does
-/// not overlap either input. The overlap check mirrors the in-place fast-path
-/// convention used elsewhere in this crate (`kernels/activations.rs`,
-/// `kernels/elementwise.rs`): a same-device pointer-range test on the element
-/// origins. It is sound here because a zero-copy input operand
-/// (`to_dense_f32_widen` borrows only contiguous Float32 views) is read
-/// straight from its own contiguous `numel * 4` byte range, which this test
-/// covers exactly; any other input dtype/layout is materialized into a fresh
-/// owned buffer before the GEMM, so it cannot alias the output at all.
-/// Whether an output tensor is eligible for direct f32 GEMM writes: must be
-/// aligned, addressable contiguous Float32 on CPU, not aliasing either input.
+/// Requires an aligned, addressable CPU Float32 contiguous output and no
+/// overlap with either input's complete physical stride span. This includes
+/// raw half/rescue readers, padded views and negative strides. Invalid source
+/// span geometry conservatively selects staged output; source conversion still
+/// performs its own typed validation before reading payloads.
 pub(crate) fn output_is_direct_f32_eligible(
     a: &TensorView,
     b: &TensorView,
@@ -3620,16 +3604,23 @@ fn output_overlaps_input(
     if input.is_absent() || input.device != out_device {
         return false;
     }
-    let Some(in_bytes) = input.checked_byte_size() else {
-        return true;
+    // Raw half/rescue paths may still read a noncontiguous source while Y is
+    // written. Logical element bytes do not cover padding or negative strides.
+    use crate::strided::validate_host_storage;
+    let geometry = match input.dtype {
+        DataType::Float32 => validate_host_storage::<f32>("MatMul direct output", "input", input),
+        DataType::Float64 => validate_host_storage::<f64>("MatMul direct output", "input", input),
+        DataType::Float16 => {
+            validate_host_storage::<half::f16>("MatMul direct output", "input", input)
+        }
+        DataType::BFloat16 => {
+            validate_host_storage::<half::bf16>("MatMul direct output", "input", input)
+        }
+        _ => return true,
     };
-    let Some(in_start) = (input.data.0 as usize).checked_add(input.byte_offset) else {
-        return true;
-    };
-    let Some(in_end) = in_start.checked_add(in_bytes) else {
-        return true;
-    };
-    out_origin < in_end && in_start < out_end
+    geometry.map_or(true, |geometry| {
+        geometry.overlaps_range(out_origin, out_end)
+    })
 }
 
 /// Minimum `M` at which widening a contiguous `f16` GEMM to `f32` and running
@@ -3694,7 +3685,7 @@ const HALF_WIDEN_MIN_WEIGHT: usize = 256;
 
 #[cfg(test)]
 thread_local! {
-    /// Test-only count of calls where [`try_matmul_half`] declined in favour of
+    /// Test-only count of calls where [`try_matmul_half_into`] declined in favour of
     /// the widened-`f32` SGEMM. Lets a test assert *which route* ran rather
     /// than only that the numbers came out right.
     static HALF_YIELDED_TO_WIDENED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -3884,38 +3875,46 @@ pub(crate) fn half_storage_format(
 /// Declines for a large-`M` `f16` GEMM, where widening to `f32` and using the
 /// tuned SGEMM is measurably faster -- see [`widened_sgemm_beats_half_gemm`].
 /// Every caller already falls through to that widened path.
-fn try_matmul_half(
+fn try_matmul_half_into(
     a: &TensorView,
     b: &TensorView,
     geom: &MatMulGeometry,
     backend: CpuBackend,
     tile: Option<&mut half_workspace::BoundTile<'_, '_>>,
-) -> Result<Option<Vec<f32>>> {
+    out: &mut [f32],
+) -> Result<bool> {
+    if out.len() != geom.result_len {
+        return Err(EpError::KernelFailed(format!(
+            "half MatMul requires {} output values, received {}; bind the complete destination",
+            geom.result_len,
+            out.len()
+        )));
+    }
     let format = match operation::select_dense(a, b, geom, backend) {
-        operation::DenseSelection::NotHalf => return Ok(None),
+        operation::DenseSelection::NotHalf => return Ok(false),
         operation::DenseSelection::Widened => {
             count_half_yielded_to_widened();
-            return Ok(None);
+            return Ok(false);
         }
         operation::DenseSelection::Half(format) => format,
     };
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let _ = format;
     if geom.result_len == 0 || geom.k == 0 {
-        a.validate()?;
-        b.validate()?;
-        return Ok(Some(vec![0.0; geom.result_len]));
+        validate_f32_widen_input("half MatMul empty A", a)?;
+        validate_f32_widen_input("half MatMul empty B", b)?;
+        out.fill(0.0);
+        return Ok(true);
     }
     let tile=tile.ok_or_else(|| EpError::KernelFailed(format!(
         "half MatMul [{}, {}] x [{}, {}] reached execution without its prepared tile lane; prepare and pass the operation workspace before reading payloads",geom.m,geom.k,geom.k,geom.n
     )))?;
     let Some(a_bits) = half_source::contiguous("half MatMul A", a)? else {
-        return Ok(None);
+        return Ok(false);
     };
     let Some(b_bits) = half_source::contiguous("half MatMul B", b)? else {
-        return Ok(None);
+        return Ok(false);
     };
-    let mut out = vec![0.0f32; geom.result_len];
 
     {
         // BNNS fp16→f32 path for M≥2 on macOS: reaches AMX, ~15–25× faster than
@@ -3933,19 +3932,19 @@ fn try_matmul_half(
             #[cfg(test)]
             BNNS_F16_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let t0 = std::time::Instant::now();
-            bnns_half_dense_into(a_bits, b_bits, geom, &mut out, tile)?;
+            bnns_half_dense_into(a_bits, b_bits, geom, out, tile)?;
             let elapsed = t0.elapsed();
             BNNS_PREFILL_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             BNNS_PREFILL_NANOS.fetch_add(
                 elapsed.as_nanos() as u64,
                 std::sync::atomic::Ordering::Relaxed,
             );
-            return Ok(Some(out));
+            return Ok(true);
         }
 
-        half_dense_into(a_bits, b_bits, geom, &mut out, tile)?;
+        half_dense_into(a_bits, b_bits, geom, out, tile)?;
     }
-    Ok(Some(out))
+    Ok(true)
 }
 
 /// Drive the half GEMM over a single, batched, or broadcast operand pair into
@@ -4297,23 +4296,24 @@ pub(crate) fn half_decode_gemv_dispatch(
 ///
 /// Every guard here is load-bearing and is asserted by
 /// `half_decode_route_tests`:
-/// - `m == 1`: above it, panel reuse repays `try_matmul_half`'s packing.
+/// - `m == 1`: above it, panel reuse repays `try_matmul_half_into`'s packing.
 /// - unbatched, 2-D promoted `B`: a batched `m == 1` belongs on the GEBP.
 /// - contiguous `B` with exactly `k * n` elements: the raw-bits read below.
 /// - a 16-bit storage format both operands share, with SIMD for it.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub(crate) fn try_half_decode_gemv(
+pub(crate) fn try_half_decode_gemv_into(
     prepack: &MatMulPrepack,
     a: &TensorView,
     b: &TensorView,
     geom: &MatMulGeometry,
-) -> Result<Option<Vec<f32>>> {
+    result: &mut [f32],
+) -> Result<bool> {
     let (k, n) = (geom.k, geom.n);
     let Some(format) = operation::x86_decode_format(a, b, geom) else {
-        return Ok(None);
+        return Ok(false);
     };
     let Some(b_bits) = half_source::contiguous("half decode B", b)? else {
-        return Ok(None);
+        return Ok(false);
     };
     let a_dense = prepack.dense(0, a)?;
     if a_dense.len() != k {
@@ -4323,20 +4323,17 @@ pub(crate) fn try_half_decode_gemv(
         )));
     }
 
-    let mut result = vec![0.0f32; n];
+    if result.len() != n {
+        return Err(EpError::KernelFailed(format!(
+            "half decode requires {n} output values, received {}; bind the complete destination",
+            result.len()
+        )));
+    }
     count_half_decode_gemv();
-    half_decode_gemv_dispatch(
-        format,
-        prepack,
-        b,
-        &a_dense,
-        b_bits,
-        &mut result,
-        k,
-        n,
-        false,
-    )?;
-    Ok(Some(result))
+    // Dispatch prepares any optional transpose before the first output write;
+    // both layouts overwrite every value, including an empty contraction.
+    half_decode_gemv_dispatch(format, prepack, b, &a_dense, b_bits, result, k, n, false)?;
+    Ok(true)
 }
 
 /// Compute `A @ B` (numpy semantics: batched, broadcast leading dims, 1-D
@@ -4346,42 +4343,65 @@ pub(crate) fn try_half_decode_gemv(
 /// inputs use the blocked half GEMM; other low/medium precision layouts widen to
 /// dense `f32`. Both routes accumulate in `f32`. Shared by [`MatMulKernel`] and
 /// the fused `FusedMatMulBias` kernel.
-pub(crate) fn matmul_dense(
+pub(crate) fn matmul_dense_into(
     a: &TensorView,
     b: &TensorView,
+    out: &mut [f32],
     execution: &mut operation::BoundOperation<'_, '_>,
-) -> Result<Vec<f32>> {
+) -> Result<()> {
     let geom = matmul_geometry(a, b)?;
-    if let Some(result) = try_matmul_half(
+    if try_matmul_half_into(
         a,
         b,
         &geom,
         CpuBackend::auto_detect(),
         execution.half_tile(),
+        out,
     )? {
-        return Ok(result);
+        return Ok(());
     }
     let a_dense = to_dense_f32_widen("MatMul", a)?;
     let b_dense = to_dense_f32_widen("MatMul", b)?;
     #[cfg(feature = "mlas")]
-    let b_dense = b_dense.into();
-    matmul_dense_impl_with_geom(
-        a_dense,
-        b_dense,
+    let b_dense: DenseOperand<'_> = b_dense.into();
+    matmul_dense_into_with_backend(
+        &a_dense,
+        &b_dense,
         &geom,
         CpuBackend::auto_detect(),
         None,
+        out,
         execution,
     )
 }
 
-pub(crate) fn matmul_dense_prepacked(
+pub(crate) fn matmul_projection_into(
     a: &TensorView,
     b: &TensorView,
     prepack: &MatMulPrepack,
+    out: &mut [f32],
     execution: &mut operation::BoundOperation<'_, '_>,
-) -> Result<Vec<f32>> {
-    matmul_dense_prepacked_with_backend(a, b, prepack, CpuBackend::auto_detect(), execution)
+) -> Result<()> {
+    let geom = matmul_geometry(a, b)?;
+    if try_matmul_half_into(
+        a,
+        b,
+        &geom,
+        CpuBackend::auto_detect(),
+        execution.half_tile(),
+        out,
+    )? {
+        return Ok(());
+    }
+    matmul_prepacked_into(
+        a,
+        b,
+        &geom,
+        CpuBackend::auto_detect(),
+        prepack,
+        out,
+        execution,
+    )
 }
 
 /// Compute `MatMul(A, B)` into the complete caller-supplied output buffer,
@@ -4415,24 +4435,6 @@ pub(crate) fn matmul_dense_prepacked_into(
         out,
         execution,
     )
-}
-
-fn matmul_dense_prepacked_with_backend(
-    a: &TensorView,
-    b: &TensorView,
-    prepack: &MatMulPrepack,
-    backend: CpuBackend,
-    execution: &mut operation::BoundOperation<'_, '_>,
-) -> Result<Vec<f32>> {
-    let geom = matmul_geometry(a, b)?;
-    if let Some(result) = try_matmul_half(a, b, &geom, backend, execution.half_tile())? {
-        return Ok(result);
-    }
-    validate_f32_widen_input("MatMul prepared A", a)?;
-    validate_f32_widen_input("MatMul prepared B", b)?;
-    let mut out = vec![0.; geom.result_len];
-    matmul_prepacked_into(a, b, &geom, backend, prepack, &mut out, execution)?;
-    Ok(out)
 }
 
 fn matmul_prepacked_into(
@@ -4501,7 +4503,8 @@ fn matmul_prepacked_into(
 
 /// Shared owned-vector GEMM: allocate the result buffer and GEMM into it.
 /// Geometry is pre-computed by the caller to avoid redundant derivation.
-fn matmul_dense_impl_with_geom(
+#[cfg(all(test, target_arch = "x86_64"))]
+fn matmul_result_fixture_with_geom(
     a_dense: impl AsRef<[f32]>,
     #[cfg(feature = "mlas")] b_dense: DenseOperand<'_>,
     #[cfg(not(feature = "mlas"))] b_dense: impl AsRef<[f32]>,
@@ -4547,6 +4550,24 @@ pub(crate) struct MatMulGeometry {
     b_promoted_rank: usize,
     /// Total elements in the result: `batch_count * c_mat`.
     result_len: usize,
+}
+
+impl MatMulGeometry {
+    pub(super) fn result_len(&self) -> usize {
+        self.result_len
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(super) fn is_unbatched_row(&self) -> bool {
+        self.m == 1 && numel(&self.batch_shape) <= 1
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(super) fn inner_dim(&self) -> usize {
+        self.k
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(super) fn columns(&self) -> usize {
+        self.n
+    }
 }
 
 /// Derive [`MatMulGeometry`] from the two operand views (numpy matmul
@@ -4778,31 +4799,13 @@ fn broadcast_offset(bidx: &[usize], batch: &[usize], batch_strides: &[i64]) -> u
     off as usize
 }
 
-pub(super) fn f32_metadata_requirement(
-    inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
-) -> Result<onnx_runtime_ep_api::WorkspaceRequirement> {
-    let [a, b] = inputs else {
-        return Err(EpError::KernelFailed(
-            "MatMul workspace requires exactly A and B metadata; supply both operand shapes".into(),
-        ));
-    };
-    if !a.present || !b.present {
-        return Err(EpError::KernelFailed(
-            "MatMul workspace requires present A and B metadata; bind both operands".into(),
-        ));
-    }
-    Ok(
-        operation::OperationPlan::f32_shapes(a.shape, b.shape, CpuBackend::auto_detect())?
-            .requirement(),
-    )
-}
-
 pub(super) fn half_metadata(inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>]) -> bool {
     inputs
         .first()
         .zip(inputs.get(1))
         .is_some_and(|(a, b)| half_storage_format(a.dtype, b.dtype).is_some())
 }
+
 #[cfg(test)]
 fn with_operation_fixture<T>(
     plan: &operation::OperationPlan,
@@ -4833,18 +4836,29 @@ fn try_matmul_half_fixture(
 ) -> Result<Option<Vec<f32>>> {
     let plan = operation::OperationPlan::dense(a, b, geom, backend)?;
     with_operation_fixture(&plan, |tile| {
-        try_matmul_half(a, b, geom, backend, tile.half_tile())
+        let mut result = vec![0.; geom.result_len];
+        Ok(
+            try_matmul_half_into(a, b, geom, backend, tile.half_tile(), &mut result)?
+                .then_some(result),
+        )
     })
 }
 #[cfg(test)]
 fn matmul_dense_fixture(a: &TensorView, b: &TensorView) -> Result<Vec<f32>> {
     let geom = matmul_geometry(a, b)?;
     let plan = operation::OperationPlan::dense(a, b, &geom, CpuBackend::auto_detect())?;
-    with_operation_fixture(&plan, |tile| matmul_dense(a, b, tile))
+    with_operation_fixture(&plan, |tile| {
+        let mut result = vec![0.; geom.result_len];
+        matmul_dense_into(a, b, &mut result, tile)?;
+        Ok(result)
+    })
 }
 #[cfg(test)]
 #[path = "matmul/operation_tests.rs"]
 mod operation_tests;
+#[cfg(test)]
+#[path = "matmul/result_workspace_tests.rs"]
+mod result_workspace_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8842,7 +8856,7 @@ mod tests {
                 let b_dense = b_dense.into();
                 let plan = operation::OperationPlan::f32(&geom, CpuBackend::auto_detect()).unwrap();
                 let out = with_operation_fixture(&plan, |execution| {
-                    matmul_dense_impl_with_geom(
+                    matmul_result_fixture_with_geom(
                         a_dense,
                         b_dense,
                         &geom,
@@ -10222,7 +10236,7 @@ mod tests {
                     .unwrap();
                 // Built with the non-default `mlas` feature, an x86 host
                 // auto-detects `CpuBackend::Mlas`, and `prepare_packed_half_prefill`
-                // claims contiguous f16 prefill before `try_matmul_half` is
+                // claims contiguous f16 prefill before `try_matmul_half_into` is
                 // reached. bf16 has no such interception, and the shipped
                 // default artifact carries no MLAS at all -- so this is about
                 // which route an opt-in build takes, not about the numbers,
@@ -10474,7 +10488,7 @@ mod tests {
                 "{format:?} M=1 on a {k}x{n} weight must not pack"
             );
             // The GEMV must never widen B to f32 -- that is 4x the stored
-            // weight and was the cost `try_matmul_half` existed to avoid.
+            // weight and was the cost `try_matmul_half_into` existed to avoid.
             assert!(
                 !kernel.prepack.dense_is_filled(1),
                 "{format:?} decode must not widen B to f32"
@@ -11682,12 +11696,12 @@ mod tests {
 
     /// Guard: an FP16 weight MatMul at M=1 (decode shape) must reach the NEON
     /// GEMV path on Apple Silicon, not the half-precision blocked GEMM.  If the
-    /// dispatch order changes so `try_matmul_half` intercepts M=1 before the
+    /// dispatch order changes so `try_matmul_half_into` intercepts M=1 before the
     /// GEMV, decode throughput drops ~4×.  This test would have caught the
     /// `half_gemm.rs` regression that took native FP16 from 60→13 tok/s.
     ///
     /// Both A and B are Float16 to exercise the real fp16-model dispatch: the
-    /// regression occurs precisely when `try_matmul_half` matches (f16, f16) at
+    /// regression occurs precisely when `try_matmul_half_into` matches (f16, f16) at
     /// M=1 before the GEMV path can claim it.
     #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
     #[test]
@@ -11870,7 +11884,7 @@ mod tests {
 
     /// Guard: Non-constant non-contiguous f16 B at M≥2 must NOT enter the
     /// rescue block (which would produce all zeros). Instead it must fall
-    /// through to the generic `matmul_dense_prepacked_with_backend` path and
+    /// through to the generic `matmul_prepacked_into` path and
     /// produce correct results via f32 widening.
     ///
     /// This is the test that would have caught Blocking Bug #1 — the rescue
@@ -13043,7 +13057,7 @@ mod weight_cache_accounting {
     fn weight_cache_accounting_classification(op_type: &str) -> Option<WeightCacheClass> {
         use WeightCacheClass::{CachesTransposedWeight, NoWeightCache};
         Some(match op_type {
-            // --- the MatMul family: all three share `try_half_decode_gemv` ---
+            // --- the MatMul family: all three share `try_half_decode_gemv_into` ---
             "MatMul" | "FusedMatMulBias" | "Gemm" => CachesTransposedWeight,
 
             "FusedGemm" => CachesTransposedWeight,
@@ -13368,7 +13382,7 @@ mod weight_cache_accounting {
              Add each to `weight_cache_accounting_classification` in \
              `crates/onnx-runtime-ep-cpu/src/kernels/matmul.rs`. If the kernel can \
              route a *constant* weight through `MatMulPrepack::transposed_b*` \
-             (directly or via `try_half_decode_gemv`), classify it \
+             (directly or via `try_half_decode_gemv_into`), classify it \
              `CachesTransposedWeight` AND give it an arm in \
              `node_weight_transpose_cache_bytes`, or the memory plan will \
              under-budget it (#1702). Otherwise classify it `NoWeightCache` with \
@@ -13572,7 +13586,7 @@ mod weight_cache_accounting {
         assert_eq!(
             fused, matmul,
             "since #1702 `FusedMatMulBias` routes through the *same* \
-             `try_half_decode_gemv` as `MatMul`, so it retains the same bytes \
+             `try_half_decode_gemv_into` as `MatMul`, so it retains the same bytes \
              and must be budgeted identically. A 0 here means the predictor \
              went back to an op-name allowlist and the plan under-budgets \
              every fused projection."

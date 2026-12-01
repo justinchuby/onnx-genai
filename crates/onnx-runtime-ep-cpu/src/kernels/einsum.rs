@@ -4150,9 +4150,9 @@ mod tests {
                     .unwrap()
                     .require_ready()
                     .unwrap();
-                assert_eq!(requirement.capacity.minimum(), 48);
-                let mut backing = [0u128; 3];
-                let short = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 47);
+                assert_eq!(requirement.capacity.minimum(), 64);
+                let mut backing = [0u128; 4];
+                let short = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 63);
                 assert!(
                     kernel
                         .execute_with_workspace(
@@ -4163,7 +4163,7 @@ mod tests {
                         .is_err()
                 );
                 assert_eq!(y.to_f16_as_f32(), vec![19.; 4]);
-                let full = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 48);
+                let full = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 64);
                 for _ in 0..2 {
                     kernel
                         .execute_with_workspace(
@@ -4175,8 +4175,8 @@ mod tests {
                     assert_eq!(y.to_f16_as_f32(), vec![4., 2., 10., 5.]);
                     assert_eq!(
                         benchmark_last_workspace_bytes(&*kernel),
-                        Some(48),
-                        "nested half scratch reports its selected operation phase"
+                        Some(64),
+                        "nested half result and scratch report the complete selected layout"
                     );
                     assert_eq!(
                         route(&*kernel),
