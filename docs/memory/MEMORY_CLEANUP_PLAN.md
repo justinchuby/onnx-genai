@@ -4652,3 +4652,30 @@ makes no selective device-page-in, VRAM-saving, GPU numeric or performance claim
 The next boundary must preserve deferred source ownership through routing,
 compile complete provider-local expert bodies, and page selected expert slices
 under operation-wide device resources and existing fence settlement.
+
+
+### Borrowed Host delivery before routed expert execution
+
+The selected versioned factory can declare `BorrowHostMapping` for each input.
+Native planning caches that contract per consumer slot, not per initializer:
+shared weights can have mapped and paged consumers. Binding and lookahead use
+the same cached classification. Graph kernels and factories without an explicit
+Host contract retain paged delivery. CPU QMoE advertises the Host contract;
+paging-capable wrappers must explicitly delegate to the kernel they execute.
+
+`LazyWeight::borrow_host_mapping` validates fixed-width canonical storage,
+checked geometry/ranges and binding-order continuity in one mmap, then borrows
+one merged source slice. The binding preserves `ExternalMmap` provenance and the
+WeightStore lifetime through computation and error settlement. Resolved tensor
+metadata must match the canonical descriptor and pass actual storage bounds.
+Fragmented sources fail explicitly instead of invoking a full-bank materializer.
+No new memory issuer, residency authority, payload copy or worker pool is added.
+
+The real CPU QMoE integration test runs changing routes, exact residency guards
+and refusal/retry with whole-bank page/materialization failure witnesses.
+Default paged delivery remains covered by a real owned Host-page provider.
+Separate two-consumer tests exercise lookahead with distinct and shared weights.
+This removes premature full-bank paging for explicit Host delivery; it does not
+implement selective GPU transfers, independently compiled GPU expert bodies,
+double buffering, GPU overlap, or performance validation. Ordinary strided Host
+sources can still require existing charged input snapshots.

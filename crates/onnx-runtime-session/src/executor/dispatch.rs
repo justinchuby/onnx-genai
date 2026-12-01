@@ -4,6 +4,16 @@ use onnx_runtime_ep_api::{
 };
 use smallvec::SmallVec;
 
+/// Bindings retain actual source borrows or page owners until compute settles.
+enum LazyInputBinding<'a> {
+    Paged {
+        _page: onnx_runtime_ep_api::PagedWeight,
+    },
+    Mapped {
+        _mapping: onnx_runtime_ep_api::MappedWeight<'a>,
+    },
+}
+
 /// Residency and execution consume the same completed routing snapshot. This
 /// borrows existing provider/catalog ownership and retains the guard through
 /// the operation's successful return, failure, worker joining and unwinding.
@@ -638,10 +648,11 @@ impl Executor {
 
         // Resolve each input's real geometry (root buffer + strides/offset) and
         // bounds-check it while only shared borrows of `self` are live. Lazy
-        // weights the EP can page are uploaded here and bound as normal device
-        // views; ones it declines stay absent and are flagged `lazy_unresolved`.
+        // mapped Host contracts borrow the original source, paged contracts
+        // bind provider-owned device views, and declined pages stay unresolved.
         let input_info_scratch = std::mem::take(&mut self.scratch_input_infos);
-        let (in_infos, _paged_weights) = self.build_input_bindings(
+        let mapping_source = WeightStoreRegionSource(self.weights.as_ref());
+        let (in_infos, _weight_bindings) = self.build_input_bindings(
             input_info_scratch,
             pi,
             inputs,
@@ -650,6 +661,7 @@ impl Executor {
             external,
             accepts_lazy_weights,
             &capabilities,
+            &mapping_source,
         )?;
 
         // Only inputs the EP could NOT page remain "lazy" for kernel dispatch;
@@ -897,6 +909,7 @@ impl Executor {
             // mutably through the executor/cache again.
             drop(workspace);
             drop(views);
+            drop(_weight_bindings);
             self.scratch_input_infos = in_infos;
             self.scratch_materialized_inputs = materialized;
             self.scratch_output_shapes = output_shapes;
@@ -1312,7 +1325,7 @@ impl Executor {
     /// live, so the returned owned vector can outlive the disjoint `&mut`
     /// borrows the compute path takes afterwards.
     #[allow(clippy::too_many_arguments)]
-    fn build_input_bindings(
+    fn build_input_bindings<'source>(
         &self,
         mut in_infos: Vec<InInfo>,
         pi: usize,
@@ -1322,11 +1335,9 @@ impl Executor {
         external: &ExternalBindings,
         accepts_lazy_weights: bool,
         capabilities: &ExecutionProviderCapabilities,
-    ) -> Result<(
-        Vec<InInfo>,
-        SmallVec<[onnx_runtime_ep_api::PagedWeight; 16]>,
-    )> {
-        let mut paged_weights = SmallVec::new();
+        mapping_source: &'source dyn MmapRegionSource,
+    ) -> Result<(Vec<InInfo>, SmallVec<[LazyInputBinding<'source>; 16]>)> {
+        let mut weight_bindings = SmallVec::new();
         in_infos.resize_with(inputs.len(), || InInfo {
             present: false,
             dtype: DataType::Float32,
@@ -1421,6 +1432,45 @@ impl Executor {
                     .filter(|handle| handle.is_lazy_for(capabilities))
                     .and_then(|handle| handle.as_lazy())
             {
+                if self.plan[pi].lazy_weight_delivery[i]
+                    == onnx_runtime_ep_api::LazyWeightDelivery::BorrowHostMapping
+                {
+                    if lazy.dtype != input_dtypes[i] || lazy.shape != input_shapes[i] {
+                        return Err(EpError::KernelFailed(format!(
+                            "node {:?} input {i} value {vid:?}: host mapping canonical {:?} {:?} differs from resolved {:?} {:?}; rebuild the plan with consistent initializer metadata",
+                            self.plan[pi].node_id, lazy.dtype, lazy.shape, input_dtypes[i], input_shapes[i]
+                        )).into());
+                    }
+                    let mapping = lazy.borrow_host_mapping(mapping_source).map_err(|source| {
+                        EpError::KernelFailed(format!(
+                            "bind host mapping for node {:?}, input {i}, value {vid:?}: {source}",
+                            self.plan[pi].node_id
+                        ))
+                    })?;
+                    refill_in_info(
+                        info,
+                        true,
+                        input_dtypes[i],
+                        &input_shapes[i],
+                        None,
+                        0,
+                        mapping.bytes().as_ptr().cast(),
+                        onnx_runtime_ir::DeviceId::cpu(),
+                        TensorBacking::ExternalMmap(mapping.region()),
+                        mapping.bytes().len(),
+                        false,
+                        false,
+                    )?;
+                    view_bounds(
+                        &info.shape,
+                        &info.strides,
+                        0,
+                        info.dtype,
+                        mapping.bytes().len(),
+                    )?;
+                    weight_bindings.push(LazyInputBinding::Mapped { _mapping: mapping });
+                    continue;
+                }
                 // Ask the EP to page this lazy weight into device memory (or reuse
                 // a resident page). On success we bind a normal device view over
                 // the paged bytes and keep the page pinned for the kernel's
@@ -1456,7 +1506,7 @@ impl Executor {
                             false,
                             false,
                         )?;
-                        paged_weights.push(paged);
+                        weight_bindings.push(LazyInputBinding::Paged { _page: paged });
                     }
                     None => {
                         refill_in_info(
@@ -1560,7 +1610,7 @@ impl Executor {
             )?;
         }
         drop(_build_inputs_span);
-        Ok((in_infos, paged_weights))
+        Ok((in_infos, weight_bindings))
     }
 
     /// Read the integer *values* of input `vid` as `i64`, materializing a view

@@ -10,6 +10,8 @@ use std::sync::{
 
 struct ProbeEp {
     cpu: CpuExecutionProvider,
+    mapped: bool,
+    pages: Arc<AtomicUsize>,
     sets: Arc<Mutex<Vec<Vec<usize>>>>,
     live: Arc<AtomicUsize>,
     refuse: Arc<AtomicBool>,
@@ -41,12 +43,29 @@ impl ExecutionProvider for ProbeEp {
     fn capabilities(&self) -> onnx_runtime_ep_api::ExecutionProviderCapabilities {
         onnx_runtime_ep_api::ExecutionProviderCapabilities::nxrt_weight_paging()
     }
+    fn lazy_weight_delivery(
+        &self,
+        node: &Node,
+        opset: u64,
+        input_idx: usize,
+    ) -> onnx_runtime_ep_api::LazyWeightDelivery {
+        if self.mapped {
+            self.cpu.lazy_weight_delivery(node, opset, input_idx)
+        } else {
+            onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution
+        }
+    }
     fn page_lazy_weight(
         &self,
         _: u64,
         weight: &onnx_runtime_ep_api::LazyWeight,
         _: &dyn onnx_runtime_ep_api::MmapRegionSource,
     ) -> onnx_runtime_ep_api::Result<Option<onnx_runtime_ep_api::PagedWeight>> {
+        self.pages.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            !self.mapped,
+            "host delivery must never page a whole expert bank"
+        );
         // An actual paging-capable test provider supplies owned Host pages so
         // the resident TensorView seam runs the real CPU body without CUDA.
         let resident = Arc::new(weight.materialize().map_err(|source| EpError::Backend {
@@ -156,7 +175,18 @@ impl ExecutionProvider for ProbeEp {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "file-backed mmap is unavailable under Miri")]
 fn native_dispatch_uses_real_qmoe_snapshot_for_residency_and_recovers_after_refusal() {
+    run_qmoe_snapshot(false);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "file-backed mmap is unavailable under Miri")]
+fn native_dispatch_borrows_qmoe_mapping_without_paging_or_materialization() {
+    run_qmoe_snapshot(true);
+}
+
+fn run_qmoe_snapshot(mapped: bool) {
     use onnx_runtime_ir::WeightRef;
     const H: usize = 16;
     const E: usize = 4;
@@ -242,13 +272,28 @@ fn native_dispatch_uses_real_qmoe_snapshot_for_residency_and_recovers_after_refu
     let sets = Arc::new(Mutex::new(Vec::new()));
     let live = Arc::new(AtomicUsize::new(0));
     let refuse = Arc::new(AtomicBool::new(false));
+    let pages = Arc::new(AtomicUsize::new(0));
     let ep = Arc::new(ProbeEp {
         cpu,
+        mapped,
+        pages: pages.clone(),
         sets: sets.clone(),
         live: live.clone(),
         refuse: refuse.clone(),
     });
     let mut executor = Executor::build(graph.clone(), weights.clone(), ep, None).unwrap();
+    if mapped {
+        for handle in executor.weight_handles.values_mut() {
+            if let onnx_runtime_ep_api::WeightHandle::Lazy(weight) = handle {
+                *weight = onnx_runtime_ep_api::LazyWeight::new(
+                    weight.boundary, weight.dtype, weight.shape.clone(), weight.regions.clone(),
+                    || -> std::result::Result<onnx_runtime_ep_api::ResidentWeight, onnx_runtime_ep_api::WeightHandleError> {
+                        panic!("host delivery must not materialize a full bank")
+                    }
+                ).unwrap();
+            }
+        }
+    }
     let mut cpu = CpuExecutionProvider::new();
     cpu.initialize(&EpConfig::default()).unwrap();
     let mut reference = Executor::build(graph, weights, Arc::new(cpu), None).unwrap();
@@ -260,6 +305,33 @@ fn native_dispatch_uses_real_qmoe_snapshot_for_residency_and_recovers_after_refu
     let input = Tensor::from_f32(&[2, H], &[1.; 2 * H]).unwrap();
     let first = Tensor::from_f32(&[2, E], &[3., -10., 1., -20., 1., -10., 3., -20.]).unwrap();
     let second = Tensor::from_f32(&[2, E], &[-10., 3., -20., 1., -10., 1., -20., 3.]).unwrap();
+    if mapped {
+        for bad_dtype in [false, true] {
+            let saved = executor.weight_handles[&w1].clone();
+            let onnx_runtime_ep_api::WeightHandle::Lazy(weight) =
+                executor.weight_handles.get_mut(&w1).unwrap()
+            else {
+                panic!("expected lazy expert bank")
+            };
+            if bad_dtype {
+                weight.dtype = DataType::Int8;
+            } else {
+                weight.shape[0] += 1;
+            }
+            let error = executor
+                .run(&[("x", &input), ("router", &first)])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("canonical")
+                    && error.contains("input 2")
+                    && error.contains("consistent initializer metadata"),
+                "{error}"
+            );
+            assert!(sets.lock().unwrap().is_empty());
+            executor.weight_handles.insert(w1, saved);
+        }
+    }
     for (index, router) in [&first, &second, &first].into_iter().enumerate() {
         if index == 1 {
             refuse.store(true, Ordering::SeqCst);
@@ -283,6 +355,7 @@ fn native_dispatch_uses_real_qmoe_snapshot_for_residency_and_recovers_after_refu
         *sets.lock().unwrap(),
         [vec![0, 2], vec![1, 3], vec![1, 3], vec![0, 2]]
     );
+    assert_eq!(pages.load(Ordering::SeqCst), if mapped { 0 } else { 16 });
     drop(executor);
     drop(reference);
     std::fs::remove_file(path).unwrap();

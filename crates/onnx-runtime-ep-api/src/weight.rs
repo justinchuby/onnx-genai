@@ -304,6 +304,31 @@ where
     }
 }
 
+/// How the selected kernel consumes an external initializer. Resolved per
+/// consumer input at plan construction, never inferred from provider device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LazyWeightDelivery {
+    #[default]
+    PageBeforeExecution,
+    /// Read original host bytes directly; no materialization or device paging.
+    BorrowHostMapping,
+}
+
+/// A contiguous source borrow, retaining both lifetime and mmap provenance.
+#[derive(Debug)]
+pub struct MappedWeight<'a> {
+    bytes: &'a [u8],
+    region: ExternalMmapRegion,
+}
+impl MappedWeight<'_> {
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes
+    }
+    pub fn region(&self) -> ExternalMmapRegion {
+        self.region
+    }
+}
+
 #[derive(Clone)]
 pub struct LazyWeight {
     pub boundary: LazyWeightBoundary,
@@ -370,6 +395,70 @@ impl LazyWeight {
             regions,
             resident_materializer,
         )
+    }
+
+    /// Borrow one contiguous host source without invoking the materializer.
+    /// Adjacent ranges must belong to the same mapping in binding order. The
+    /// source resolves the merged range once; pointer adjacency is not proof
+    /// that independently returned slices form one allocation.
+    pub fn borrow_host_mapping<'a>(
+        &self,
+        source: &'a dyn MmapRegionSource,
+    ) -> Result<MappedWeight<'a>, WeightHandleError> {
+        let invalid = |reason: &str| {
+            WeightHandleError::InvalidMapping(format!(
+                "dtype {:?}, shape {:?}: {reason}; provide a contiguous canonical external mapping or select paged delivery",
+                self.dtype, self.shape
+            ))
+        };
+        if matches!(self.dtype, DataType::Undefined | DataType::String) {
+            return Err(invalid("host mapping requires a fixed-width element type"));
+        }
+        let elements = if self.shape.contains(&0) {
+            0
+        } else {
+            self.shape
+                .iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(d))
+                .ok_or_else(|| invalid("element count overflow"))?
+        };
+        let expected = self
+            .dtype
+            .checked_storage_bytes(elements)
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| invalid("byte count exceeds addressable storage"))?;
+        let mut merged = *self
+            .regions
+            .first()
+            .ok_or(WeightHandleError::MissingRegions)?;
+        let mut end = merged
+            .offset
+            .checked_add(merged.len)
+            .ok_or_else(|| invalid("mapping range overflow"))?;
+        for region in &self.regions[1..] {
+            if region.mapping_id != merged.mapping_id || region.offset != end {
+                return Err(invalid(
+                    "mapping ranges are fragmented, reordered, or span different mappings",
+                ));
+            }
+            end = end
+                .checked_add(region.len)
+                .ok_or_else(|| invalid("mapping range overflow"))?;
+        }
+        merged.len = end - merged.offset;
+        if merged.len != expected {
+            return Err(invalid(
+                "mapping length does not match canonical tensor storage",
+            ));
+        }
+        let bytes = source.region_bytes(&merged)?;
+        if bytes.len() != expected {
+            return Err(invalid("source returned an incorrect mapping length"));
+        }
+        Ok(MappedWeight {
+            bytes,
+            region: merged,
+        })
     }
 
     /// Total canonical byte size of the backing tensor, summed across regions.
@@ -561,6 +650,8 @@ impl LazyDeviceWeightBinder for Phase3aHostOnlyBinder {
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum WeightHandleError {
+    #[error("invalid host weight mapping: {0}")]
+    InvalidMapping(String),
     #[error("invalid resident weight: {0}")]
     InvalidResident(String),
     #[error("lazy weight requires at least one external mmap region")]
@@ -1291,6 +1382,159 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    struct MappingSource {
+        bytes: Vec<u8>,
+        calls: AtomicUsize,
+        short: bool,
+    }
+    impl MmapRegionSource for MappingSource {
+        fn region_bytes(&self, region: &ExternalMmapRegion) -> Result<&[u8], WeightHandleError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(region.mapping_id, 7);
+            let bytes = self
+                .bytes
+                .get(region.offset..region.offset + region.len)
+                .ok_or_else(|| {
+                    WeightHandleError::InvalidMapping("test range outside source".into())
+                })?;
+            Ok(if self.short {
+                &bytes[..bytes.len().saturating_sub(1)]
+            } else {
+                bytes
+            })
+        }
+    }
+    fn mapped_weight(
+        dtype: DataType,
+        shape: Vec<usize>,
+        regions: Vec<ExternalMmapRegion>,
+    ) -> LazyWeight {
+        LazyWeight::new(
+            LazyWeightBoundary::QMoe,
+            dtype,
+            shape,
+            regions,
+            || -> Result<ResidentWeight, WeightHandleError> {
+                panic!("mapping must not materialize")
+            },
+        )
+        .unwrap()
+    }
+    fn mapped_region(offset: usize, len: usize) -> ExternalMmapRegion {
+        ExternalMmapRegion {
+            mapping_id: 7,
+            offset,
+            len,
+        }
+    }
+    #[test]
+    fn host_mapping_borrows_one_merged_source_with_offset_and_provenance() {
+        let source = MappingSource {
+            bytes: vec![9; 32],
+            calls: AtomicUsize::new(0),
+            short: false,
+        };
+        let weight = mapped_weight(
+            DataType::Float32,
+            vec![2],
+            vec![mapped_region(4, 3), mapped_region(7, 5)],
+        );
+        let mapped = weight.borrow_host_mapping(&source).unwrap();
+        assert_eq!(mapped.bytes().as_ptr(), source.bytes[4..].as_ptr());
+        assert_eq!(mapped.bytes().len(), 8);
+        assert_eq!(mapped.region(), mapped_region(4, 8));
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+    }
+    #[test]
+    fn host_mapping_rejects_invalid_geometry_before_source_access() {
+        let source = MappingSource {
+            bytes: vec![0; 32],
+            calls: AtomicUsize::new(0),
+            short: false,
+        };
+        let cases = [
+            (
+                DataType::Float32,
+                vec![2],
+                vec![mapped_region(0, 4), mapped_region(8, 4)],
+            ),
+            (
+                DataType::Float32,
+                vec![2],
+                vec![mapped_region(4, 4), mapped_region(0, 4)],
+            ),
+            (
+                DataType::Float32,
+                vec![2],
+                vec![
+                    mapped_region(0, 4),
+                    ExternalMmapRegion {
+                        mapping_id: 8,
+                        offset: 4,
+                        len: 4,
+                    },
+                ],
+            ),
+            (DataType::Float32, vec![2], vec![mapped_region(0, 7)]),
+            (
+                DataType::Float32,
+                vec![usize::MAX, 2],
+                vec![mapped_region(0, 0)],
+            ),
+            (
+                DataType::Float64,
+                vec![isize::MAX as usize],
+                vec![mapped_region(0, 0)],
+            ),
+            (DataType::String, vec![1], vec![mapped_region(0, 0)]),
+            (DataType::Undefined, vec![0], vec![mapped_region(0, 0)]),
+            (DataType::Uint8, vec![2], vec![mapped_region(usize::MAX, 2)]),
+        ];
+        for (dtype, shape, regions) in cases {
+            let error = mapped_weight(dtype, shape, regions)
+                .borrow_host_mapping(&source)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("host weight mapping") && error.contains("select paged delivery"),
+                "{error}"
+            );
+        }
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+    }
+    #[test]
+    fn host_mapping_validates_returned_length_and_zero_absorbing_shape() {
+        let source = MappingSource {
+            bytes: vec![0; 8],
+            calls: AtomicUsize::new(0),
+            short: true,
+        };
+        let weight = mapped_weight(DataType::Uint8, vec![8], vec![mapped_region(0, 8)]);
+        assert!(
+            weight
+                .borrow_host_mapping(&source)
+                .unwrap_err()
+                .to_string()
+                .contains("incorrect mapping length")
+        );
+        let source = MappingSource {
+            short: false,
+            ..source
+        };
+        let weight = mapped_weight(
+            DataType::Float32,
+            vec![usize::MAX, 2, 0],
+            vec![mapped_region(8, 0)],
+        );
+        assert!(
+            weight
+                .borrow_host_mapping(&source)
+                .unwrap()
+                .bytes()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn lazy_weight_candidates_exclude_mutable_defaults_but_keep_legacy_constants() {
