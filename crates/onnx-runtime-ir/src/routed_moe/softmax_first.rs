@@ -57,13 +57,29 @@ impl Attributes {
 
 /// Logical dimensions proved by the shared topology matcher. Targets impose
 /// physical workspace/launch bounds separately through declared admission.
+/// Claiming uses `Dim`; execution uses `usize`. Only concrete geometry exposes
+/// checked capacity, so symbolic qualification is not a workspace certificate.
 #[derive(Clone, Copy, Debug)]
-pub struct DispatchGeometry {
-    pub tokens: usize,
+pub struct DispatchGeometry<T = usize> {
+    pub tokens: T,
     pub k: usize,
     pub experts: usize,
     pub hidden: usize,
     pub intermediate: usize,
+}
+impl<T> DispatchGeometry<T> {
+    /// Preserve projection geometry while resolving the token extent at a
+    /// boundary. Dynamic compilation never proves a whole-batch workspace;
+    /// actual execution must check that layout again with concrete tokens.
+    pub fn with_tokens<U>(self, tokens: U) -> DispatchGeometry<U> {
+        DispatchGeometry {
+            tokens,
+            k: self.k,
+            experts: self.experts,
+            hidden: self.hidden,
+            intermediate: self.intermediate,
+        }
+    }
 }
 impl DispatchGeometry {
     pub fn checked_routes(self) -> Option<usize> {

@@ -161,13 +161,7 @@ fn candidate(
         if !(1..=2).contains(&leading.len()) || *width != Dim::Static(hidden) {
             return None;
         }
-        leading
-            .iter()
-            .try_fold(Dim::Static(1), |product, &dim| match (product, dim) {
-                (Dim::Static(a), Dim::Static(b)) => a.checked_mul(b).map(Dim::Static),
-                (Dim::Static(1), dim) | (dim, Dim::Static(1)) => Some(dim),
-                _ => None,
-            })
+        row_product(leading)
     });
     if token_dimension.as_ref() != Some(router_tokens)
         || !(1..=experts).contains(&k)
@@ -305,6 +299,18 @@ fn candidate(
         return Err("fused input is produced by a removed node");
     }
     Ok((region, n))
+}
+
+/// A flattened row count is known only for checked static products or removal
+/// of static unit axes around one shared symbol. No symbolic algebra is guessed.
+fn row_product(leading: &[Dim]) -> Option<Dim> {
+    leading
+        .iter()
+        .try_fold(Dim::Static(1), |product, &dim| match (product, dim) {
+            (Dim::Static(a), Dim::Static(b)) => a.checked_mul(b).map(Dim::Static),
+            (Dim::Static(1), dim) | (dim, Dim::Static(1)) => Some(dim),
+            _ => None,
+        })
 }
 
 fn require(n: &Node, op: &str, attrs: &[(&str, i64)]) -> std::result::Result<(), &'static str> {
