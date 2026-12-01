@@ -540,7 +540,7 @@ fn a_poisoned_tail_never_reaches_the_hosts_view_of_the_vtable() {
         .allocate(4096, 256)
         .expect("the mechanism allocates");
     // SAFETY: `ptr` came from this allocator with exactly these parameters.
-    unsafe { allocator.deallocate(ptr, 4096, 256) };
+    unsafe { assert!((allocator.release(ptr, 4096, 256)).is_complete()) };
 }
 
 /// **A refused vtable still owes the plugin a release.**
@@ -771,7 +771,7 @@ fn a_mechanism_without_optional_capabilities_reports_none() {
         "got {error:?}"
     );
     // SAFETY: the failed enqueue left the allocation live.
-    unsafe { allocator.deallocate(ptr, 1024, 16) };
+    unsafe { assert!((allocator.release(ptr, 1024, 16)).is_complete()) };
 }
 
 // ─── allocation and release ─────────────────────────────────────────────────
@@ -1956,7 +1956,7 @@ fn a_refusing_host_callback_fails_the_allocation_cleanly() {
     assert_eq!(allocator.core().reclaim_calls(), 1);
     assert_eq!(allocator.core().reclaim_failures(), 0);
     // SAFETY: live allocation with matching parameters.
-    unsafe { allocator.deallocate(ptr, 4096, 64) };
+    unsafe { assert!((allocator.release(ptr, 4096, 64)).is_complete()) };
 }
 
 /// A host that offers no reclaim hook at all says so explicitly.
@@ -2151,7 +2151,7 @@ fn unload_is_refused_while_an_allocation_is_live() {
     let plugin = rejection.into_plugin().expect("the plugin comes back");
 
     // SAFETY: live allocation with matching parameters.
-    unsafe { allocator.deallocate(ptr, 4096, 64) };
+    unsafe { assert!((allocator.release(ptr, 4096, 64)).is_complete()) };
     drop(allocator);
     plugin.try_unload().expect("now it unloads");
 }
@@ -2319,7 +2319,7 @@ fn every_factory_is_released_exactly_once() {
     let allocator = open(&observer, "eager", NXMEM_CAP_ALLOCATOR);
     let ptr = allocator.allocate(1024, 16).expect("allocation");
     // SAFETY: live allocation with matching parameters.
-    unsafe { allocator.deallocate(ptr, 1024, 16) };
+    unsafe { assert!((allocator.release(ptr, 1024, 16)).is_complete()) };
 }
 
 /// An unknown mechanism name is a clear, listing error rather than a panic.

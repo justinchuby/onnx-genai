@@ -15816,11 +15816,16 @@ fn dropping_an_executor_with_a_parked_input_buffer_leaks_nothing() {
             Ok(ptr)
         }
 
-        unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+        unsafe fn release(
+            &self,
+            ptr: NonNull<u8>,
+            bytes: usize,
+            align: usize,
+        ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
             self.live.fetch_sub(1, Ordering::SeqCst);
             // SAFETY: forwarded under this method's contract — `ptr`/`bytes`/
             // `align` are the triple `allocate` above returned from `inner`.
-            unsafe { self.inner.deallocate(ptr, bytes, align) };
+            unsafe { self.inner.release(ptr, bytes, align) }
         }
     }
 
@@ -19175,9 +19180,14 @@ fn output_backings_survive_workspace_planning_admission_execution_errors_and_unw
             self.allocated.fetch_add(1, Ordering::SeqCst);
             Ok(pointer)
         }
-        unsafe fn deallocate(&self, pointer: NonNull<u8>, bytes: usize, align: usize) {
+        unsafe fn release(
+            &self,
+            pointer: NonNull<u8>,
+            bytes: usize,
+            align: usize,
+        ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
             self.live.fetch_sub(1, Ordering::SeqCst);
-            unsafe { self.inner.deallocate(pointer, bytes, align) };
+            unsafe { self.inner.release(pointer, bytes, align) }
         }
     }
     for stage in 1..=4 {

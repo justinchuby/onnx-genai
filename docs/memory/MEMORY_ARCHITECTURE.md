@@ -7425,3 +7425,21 @@ selection checks the actual pointer and all regions before payload access;
 shared dense operation eligibility (including NBits) checks address alignment as
 well as capacity. Local CPU tests exercise numerical/cache/guard behavior;
 x86 packed execution requires its own runtime evidence beyond cross compilation.
+
+
+## Canonical allocator release and opaque device addresses
+
+`DeviceAllocator` now requires structured `release` directly; the void and
+byte-count-only migration interfaces are removed. Unpublished failed ownership
+is a typed `MemoryError::AllocationOwnershipRetained`, so manager reservations
+and the original mechanism survive a partial or panicking rollback. Unknown
+mapped growth stays reserved instead of being reported as observed mapping,
+and its operation gate is released.
+
+ORT Host allocations retain their header fast path. Device lease metadata stays
+on the Host, without dereferencing device pointers or reserving a device header.
+Free failures retain both funding and the originating allocator; destruction
+transfers cold retained records to a process-lifetime orphan holder. These are
+fail-closed ownership rules, not proof of GPU performance, MLX-internal funding,
+or completed integration of every retained pool. Full boundaries and remaining
+limitations are in [ALLOCATOR_RELEASE.md](ALLOCATOR_RELEASE.md).

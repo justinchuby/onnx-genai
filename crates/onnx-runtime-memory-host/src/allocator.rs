@@ -1028,20 +1028,6 @@ impl DeviceAllocator for PluginAllocator {
         core.finish_allocation(&request, result, bytes, align)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
-        // Route through the canonical structured path so there is exactly one
-        // production release entry point to reason about and to test.
-        let _ = self.core.release_allocation(ptr, bytes, align);
-    }
-
-    unsafe fn deallocate_with_unmapped(&self, ptr: NonNull<u8>, bytes: usize, align: usize) -> u64 {
-        match self.core.release_allocation(ptr, bytes, align) {
-            AllocationReleaseOutcome::Complete { accounting }
-            | AllocationReleaseOutcome::Quarantined { accounting, .. } => accounting.unmapped_bytes,
-            AllocationReleaseOutcome::Failed { .. } => 0,
-        }
-    }
-
     unsafe fn release(
         &self,
         ptr: NonNull<u8>,

@@ -32,11 +32,15 @@
 //! budget while reporting that the budget held — the failure this whole
 //! contract exists to prevent.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::io::Write;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-use onnx_runtime_memory_api::{DeviceAllocator, HostAllocator, MemoryRole, Tier};
+use onnx_runtime_memory_api::{
+    AllocationReleaseOutcome, DeviceAllocator, HostAllocator, MemoryRole, Tier,
+};
 use onnx_runtime_memory_governor::{HolderId, MemoryGovernor, MemoryLease};
 
 use crate::allocator::MemoryInfo;
@@ -57,7 +61,10 @@ const ALLOCATION_ALIGNMENT: usize = 64;
 /// that side table was the dominant cost of governing an allocation — not the
 /// lease, and not `malloc`.
 ///
-/// Putting the lease *in* the block removes the table without giving up what
+/// Host allocations put the lease in the block. Device allocations keep their
+/// leases in Host metadata: the Host must never dereference a device address.
+///
+/// Putting the Host lease *in* the block removes the table without giving up what
 /// the table was holding. `Drop` still returns the bytes exactly once (G2),
 /// because the lease is still a lease; it just lives in the memory it governs.
 ///
@@ -155,6 +162,56 @@ struct GovernedAllocatorState {
     peak_bytes: AtomicU64,
     /// Allocations served through `Reserve` rather than `Alloc`.
     reserve_count: AtomicU64,
+    // Device addresses must never be dereferenced by this Host callback.
+    device_leases: Mutex<HashMap<usize, MemoryLease>>,
+    // Only the cold failed-release path uses this storage. Keep both funding
+    // and the allocating mechanism alive when Free cannot prove completion.
+    retained_releases: Mutex<Vec<RetainedRelease>>,
+}
+static ORPHANED_RELEASES: Mutex<Vec<RetainedRelease>> = Mutex::new(Vec::new());
+
+struct RetainedRelease {
+    _lease: MemoryLease,
+    _memory: Arc<dyn DeviceAllocator>,
+    address: usize,
+    outcome: AllocationReleaseOutcome,
+}
+fn unknown_release(address: usize, bytes: usize) -> AllocationReleaseOutcome {
+    AllocationReleaseOutcome::completion_unknown(address, bytes, ALLOCATION_ALIGNMENT)
+}
+
+impl Drop for GovernedAllocatorState {
+    fn drop(&mut self) {
+        let retained = self
+            .retained_releases
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner());
+        if !retained.is_empty() {
+            // OrtAllocator::Free cannot return an owner/error. Without confirmed
+            // context termination, destruction is not proof of physical release.
+            // Retain funding and mechanism until process exit rather than refund.
+            ORPHANED_RELEASES
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .extend(std::mem::take(retained));
+        }
+        let devices = self
+            .device_leases
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner());
+        if !devices.is_empty() {
+            let mut orphans = ORPHANED_RELEASES.lock().unwrap_or_else(|p| p.into_inner());
+            for (address, lease) in std::mem::take(devices) {
+                let bytes = lease.bytes() as usize;
+                orphans.push(RetainedRelease {
+                    _lease: lease,
+                    _memory: Arc::clone(&self.memory),
+                    address,
+                    outcome: unknown_release(address, bytes),
+                });
+            }
+        }
+    }
 }
 
 /// An `OrtAllocator` whose allocations are leased from a memory governor.
@@ -258,6 +315,8 @@ impl GovernedAllocator {
             total_bytes: AtomicU64::new(0),
             peak_bytes: AtomicU64::new(0),
             reserve_count: AtomicU64::new(0),
+            device_leases: Mutex::new(HashMap::new()),
+            retained_releases: Mutex::new(Vec::new()),
         });
         Ok(allocator)
     }
@@ -312,6 +371,8 @@ impl GovernedAllocator {
                 total_bytes: AtomicU64::new(0),
                 peak_bytes: AtomicU64::new(0),
                 reserve_count: AtomicU64::new(0),
+                device_leases: Mutex::new(HashMap::new()),
+                retained_releases: Mutex::new(Vec::new()),
             }),
         });
         // The vtable is only reachable through this pointer, so it must not move
@@ -376,6 +437,18 @@ impl GovernedAllocator {
         self.state.live_bytes.load(Ordering::Relaxed)
     }
 
+    /// Failed/partial Free callbacks still retaining their allocation charge.
+    /// The address is diagnostic metadata, never permission to retry release.
+    pub fn retained_releases(&self) -> Vec<(usize, AllocationReleaseOutcome)> {
+        self.state
+            .retained_releases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|r| (r.address, r.outcome.clone()))
+            .collect()
+    }
+
     /// Number of live allocations.
     pub fn live_count(&self) -> usize {
         self.state.live_count.load(Ordering::Relaxed)
@@ -416,7 +489,11 @@ unsafe extern "C" fn governed_alloc(
 ) -> *mut c_void {
     // SAFETY: ORT only calls this with a pointer we registered.
     let allocator = unsafe { allocator_from_base(this) };
-    unsafe { governed_alloc_as(allocator, size, allocator.state.roles.run) }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: this callback's registered allocator remains live.
+        unsafe { governed_alloc_as(allocator, size, allocator.state.roles.run) }
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// ORT's `Reserve`: memory taken while **building** a session.
@@ -435,7 +512,11 @@ unsafe extern "C" fn governed_reserve(
         .state
         .reserve_count
         .fetch_add(1, Ordering::Relaxed);
-    unsafe { governed_alloc_as(allocator, size, allocator.state.roles.initialization) }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: this callback's registered allocator remains live.
+        unsafe { governed_alloc_as(allocator, size, allocator.state.roles.initialization) }
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// # Safety
@@ -453,8 +534,13 @@ unsafe fn governed_alloc_as(
         // zero-length layout would also be undefined.
         return std::ptr::null_mut();
     }
-    let Some(total) = size.checked_add(HEADER_BYTES) else {
-        return std::ptr::null_mut();
+    let total = if state.tier == Tier::Device {
+        size
+    } else {
+        let Some(total) = size.checked_add(HEADER_BYTES) else {
+            return std::ptr::null_mut();
+        };
+        total
     };
 
     // Lease first. A refusal must not allocate, or the budget is decorative.
@@ -466,18 +552,46 @@ unsafe fn governed_alloc_as(
     };
 
     // SAFETY: `layout` has a non-zero size and a valid power-of-two alignment.
-    let Ok(base) = state.memory.allocate(total, ALLOCATION_ALIGNMENT) else {
-        // Dropping the lease returns the bytes; failing to would leak budget on
-        // every allocation failure.
-        drop(lease);
-        return std::ptr::null_mut();
+    let base = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.memory.allocate(total, ALLOCATION_ALIGNMENT)
+    })) {
+        Ok(Ok(base)) => base,
+        Ok(Err(_)) => return std::ptr::null_mut(), // no allocation; lease refunds
+        Err(_) => {
+            let live = state.live_bytes.fetch_add(total as u64, Ordering::Relaxed) + total as u64;
+            state.peak_bytes.fetch_max(live, Ordering::Relaxed);
+            state.live_count.fetch_add(1, Ordering::Relaxed);
+            state
+                .retained_releases
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(RetainedRelease {
+                    _lease: lease,
+                    _memory: Arc::clone(&state.memory),
+                    address: 0,
+                    outcome: unknown_release(0, total),
+                });
+            let _ = writeln!(
+                std::io::stderr(),
+                "ORT backing allocator panicked before returning a pointer; retained {total} funded bytes and its mechanism because ownership is unknown"
+            );
+            return std::ptr::null_mut();
+        }
     };
     let base = base.as_ptr();
 
     // SAFETY: the header is the first `HEADER_BYTES` of an allocation we just
     // made, it is large enough and aligned enough for a `MemoryLease` (both
     // asserted at compile time), and nothing else can observe it yet.
-    unsafe { base.cast::<MemoryLease>().write(lease) };
+    if state.tier == Tier::Device {
+        state
+            .device_leases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(base as usize, lease);
+    } else {
+        unsafe { base.cast::<MemoryLease>().write(lease) };
+    }
     let live = state.live_bytes.fetch_add(total as u64, Ordering::Relaxed) + total as u64;
     state.live_count.fetch_add(1, Ordering::Relaxed);
     state.total_count.fetch_add(1, Ordering::Relaxed);
@@ -486,7 +600,11 @@ unsafe fn governed_alloc_as(
     // SAFETY: `HEADER_BYTES` is within the allocation, so the block pointer is
     // in bounds; it stays `ALLOCATION_ALIGNMENT`-aligned because the header is
     // exactly one alignment unit.
-    unsafe { base.add(HEADER_BYTES) }.cast::<c_void>()
+    if state.tier == Tier::Device {
+        base.cast::<c_void>()
+    } else {
+        unsafe { base.add(HEADER_BYTES) }.cast::<c_void>()
+    }
 }
 
 unsafe extern "C" fn governed_free(this: *mut onnx_genai_ort_sys::OrtAllocator, p: *mut c_void) {
@@ -505,19 +623,54 @@ unsafe extern "C" fn governed_free(this: *mut onnx_genai_ort_sys::OrtAllocator, 
     // pointer: the table could refuse an address it never handed out, a header
     // cannot. Freeing a pointer this allocator did not return was already
     // undefined, and ORT only frees what it was given.
-    let base = unsafe { p.cast::<u8>().sub(HEADER_BYTES) };
-    let lease = unsafe { base.cast::<MemoryLease>().read() };
+    let (base, lease) = if state.tier == Tier::Device {
+        let lease = state
+            .device_leases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&(p as usize));
+        let Some(lease) = lease else {
+            let _ = writeln!(
+                std::io::stderr(),
+                "ORT device Free received unknown pointer {p:p}; no allocator call or refund was performed"
+            );
+            return;
+        };
+        (p.cast::<u8>(), lease)
+    } else {
+        let base = unsafe { p.cast::<u8>().sub(HEADER_BYTES) };
+        (base, unsafe { base.cast::<MemoryLease>().read() })
+    };
     let total = lease.bytes() as usize;
     let Some(base) = std::ptr::NonNull::new(base) else {
         return;
     };
-    // SAFETY: the pointer, size and alignment are the triple
-    // `governed_alloc_as` obtained from this same allocator. The lease was
-    // moved out above, so nothing reads the header after this.
-    unsafe { state.memory.deallocate(base, total, ALLOCATION_ALIGNMENT) };
-    state.live_bytes.fetch_sub(total as u64, Ordering::Relaxed);
-    state.live_count.fetch_sub(1, Ordering::Relaxed);
-    // `lease` drops here, returning the bytes to the governor.
+    // SAFETY: exact allocation and layout issued by this same mechanism.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: exact live allocation issued by the retained mechanism.
+        unsafe { state.memory.release(base, total, ALLOCATION_ALIGNMENT) }
+    }))
+    .unwrap_or_else(|_| unknown_release(base.as_ptr() as usize, total));
+    if outcome.is_complete() {
+        state.live_bytes.fetch_sub(total as u64, Ordering::Relaxed);
+        state.live_count.fetch_sub(1, Ordering::Relaxed);
+        // Only proven physical release permits the lease to refund here.
+    } else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "ORT allocator release at {base:p} retained {total} funded bytes: {outcome:?}; physical release was not proven, so funding and the mechanism remain pinned"
+        );
+        state
+            .retained_releases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RetainedRelease {
+                _lease: lease,
+                _memory: Arc::clone(&state.memory),
+                address: base.as_ptr() as usize,
+                outcome,
+            });
+    }
 }
 
 /// ORT's `GetStats`: report the governed numbers through ORT's own interface.
@@ -583,8 +736,9 @@ unsafe extern "C" fn governed_get_stats(
 
 /// ORT's `Shrink`: release memory held but not in use.
 ///
-/// This allocator pools nothing — every `Free` returns the block to the system
-/// and its bytes to the governor — so there is nothing held to release, and
+/// This allocator pools nothing. Successful `Free` returns its bytes; incomplete
+/// release stays quarantined and must not be retried by Shrink, so there is
+/// nothing safely reclaimable through this callback, and
 /// ORT's own documentation says this is a no-op for non-arena allocators.
 ///
 /// Implemented rather than left null anyway, because null and "nothing to give"
@@ -805,7 +959,15 @@ mod tests {
                 })
             }
 
-            unsafe fn deallocate(&self, _ptr: std::ptr::NonNull<u8>, _bytes: usize, _align: usize) {
+            unsafe fn release(
+                &self,
+                _ptr: std::ptr::NonNull<u8>,
+                _bytes: usize,
+                _align: usize,
+            ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
+                onnx_runtime_memory_api::AllocationReleaseOutcome::complete(
+                    onnx_runtime_memory_api::ReleaseAccounting::eager(_bytes as u64),
+                )
             }
 
             fn device(&self) -> onnx_runtime_memory_api::DeviceKey {
@@ -1460,11 +1622,22 @@ mod tests {
             Ok(ptr)
         }
 
-        unsafe fn deallocate(&self, ptr: std::ptr::NonNull<u8>, bytes: usize, align: usize) {
+        unsafe fn release(
+            &self,
+            ptr: std::ptr::NonNull<u8>,
+            bytes: usize,
+            align: usize,
+        ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
             // SAFETY: forwarded unchanged from this method's own contract.
-            unsafe { self.inner.deallocate(ptr, bytes, align) };
-            self.deallocations.fetch_add(1, Ordering::Relaxed);
-            self.live_bytes.fetch_sub(bytes as u64, Ordering::Relaxed);
+            let outcome = unsafe { self.inner.release(ptr, bytes, align) };
+            if matches!(
+                outcome,
+                onnx_runtime_memory_api::AllocationReleaseOutcome::Complete { .. }
+            ) {
+                self.deallocations.fetch_add(1, Ordering::Relaxed);
+                self.live_bytes.fetch_sub(bytes as u64, Ordering::Relaxed);
+            }
+            outcome
         }
 
         fn device(&self) -> onnx_runtime_memory_api::DeviceKey {
@@ -1485,7 +1658,12 @@ mod tests {
             unreachable!("the tier check must refuse this allocator before it is used")
         }
 
-        unsafe fn deallocate(&self, _ptr: std::ptr::NonNull<u8>, _bytes: usize, _align: usize) {
+        unsafe fn release(
+            &self,
+            _ptr: std::ptr::NonNull<u8>,
+            _bytes: usize,
+            _align: usize,
+        ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
             unreachable!("the tier check must refuse this allocator before it is used")
         }
 
@@ -1494,3 +1672,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "governed_allocator_release_tests.rs"]
+mod release_tests;

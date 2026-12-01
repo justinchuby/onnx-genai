@@ -134,9 +134,14 @@ mod tests {
             HostAllocator.allocate(bytes, align)
         }
 
-        unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+        unsafe fn release(
+            &self,
+            ptr: NonNull<u8>,
+            bytes: usize,
+            align: usize,
+        ) -> crate::AllocationReleaseOutcome {
             // SAFETY: canonical release forwards the exact allocation.
-            unsafe { HostAllocator.deallocate(ptr, bytes, align) };
+            unsafe { HostAllocator.release(ptr, bytes, align) }
         }
 
         fn device(&self) -> DeviceKey {
@@ -241,9 +246,14 @@ mod tests {
             HostAllocator.allocate(bytes, align)
         }
 
-        unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+        unsafe fn release(
+            &self,
+            ptr: NonNull<u8>,
+            bytes: usize,
+            align: usize,
+        ) -> crate::AllocationReleaseOutcome {
             // SAFETY: canonical release forwards the exact allocation.
-            unsafe { HostAllocator.deallocate(ptr, bytes, align) };
+            unsafe { HostAllocator.release(ptr, bytes, align) }
         }
 
         fn device(&self) -> DeviceKey {
@@ -317,7 +327,7 @@ mod tests {
         assert_eq!(allocator.commits.load(Ordering::Relaxed), 2);
         assert_eq!(allocator.decommits.load(Ordering::Relaxed), 1);
         // SAFETY: whole-allocation release remains on the ordinary allocator.
-        unsafe { ordinary.deallocate(ptr, 64, 16) };
+        unsafe { assert!((ordinary.release(ptr, 64, 16)).is_complete()) };
     }
 
     #[test]

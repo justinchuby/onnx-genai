@@ -245,6 +245,7 @@ impl std::fmt::Display for ReleaseFailure {
 }
 
 /// The structured result of one whole-allocation release.
+#[must_use = "physical release may be incomplete; preserve ownership and funding until the outcome proves completion"]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AllocationReleaseOutcome {
     /// The allocation was fully released (freed or pooled). `accounting`
@@ -262,6 +263,21 @@ pub enum AllocationReleaseOutcome {
 }
 
 impl AllocationReleaseOutcome {
+    /// A callback unwound or completion otherwise could not be established.
+    /// No mapped-axis refund is inferred; retain the complete funding bound.
+    pub fn completion_unknown(address: usize, bytes: usize, align: usize) -> Self {
+        Self::quarantined(
+            ReleaseAccounting::eager(bytes as u64),
+            ResidualOwnership {
+                state: AllocationReleaseState::Quarantined,
+                reason: QuarantineReason::CompletionUnknown,
+                retained_bytes: bytes as u64,
+                address,
+                align,
+            },
+        )
+    }
+
     pub const fn complete(accounting: ReleaseAccounting) -> Self {
         Self::Complete { accounting }
     }

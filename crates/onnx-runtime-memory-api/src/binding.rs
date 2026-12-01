@@ -1469,6 +1469,22 @@ pub struct MemoryBinding {
     mechanism: Arc<MechanismEntry>,
 }
 
+// An unpublished failed allocation has no settlement token. Pin its actual
+// mechanism until process exit rather than destroying a possibly live context.
+fn retain_unpublished_mechanism(mechanism: Arc<MechanismEntry>) {
+    let pin = Arc::into_raw(mechanism);
+    #[cfg(test)]
+    UNPUBLISHED_TEST_PINS.with(|pins| pins.borrow_mut().push(pin));
+    #[cfg(not(test))]
+    let _ = pin;
+}
+#[cfg(test)]
+thread_local! {
+    // Captures the exact into_raw provenance, so tests may discharge a pin only
+    // after their fake context's physical ownership has been terminated.
+    static UNPUBLISHED_TEST_PINS: std::cell::RefCell<Vec<*const MechanismEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl MemoryBinding {
     pub const fn identity(&self) -> BindingIdentity {
         self.identity
@@ -1491,19 +1507,37 @@ impl MemoryBinding {
         align: usize,
     ) -> Result<BoundAllocation, BindingError> {
         let active = self.mechanism.begin_active(operation)?;
-        let ptr = allocate(self.mechanism.allocator())?;
-        let generation = match self.identities.allocation_generation() {
-            Ok(generation) => generation,
-            Err(error) => {
-                // SAFETY: this is the exact allocation returned immediately
-                // above; identity issuance failed before it escaped.
-                unsafe { self.mechanism.allocator().deallocate(ptr, bytes, align) };
-                return Err(error);
-            }
-        };
+        // Issue identity before physical allocation, so identity exhaustion
+        // cannot require a fallible rollback of an unidentified pointer.
+        let generation = self.identities.allocation_generation()?;
         let identity = AllocationIdentity {
             binding: self.identity,
             generation,
+        };
+        let ptr = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            allocate(self.mechanism.allocator())
+        })) {
+            Ok(Ok(ptr)) => ptr,
+            Ok(Err(error)) => {
+                if matches!(error, MemoryError::AllocationOwnershipRetained { .. }) {
+                    retain_unpublished_mechanism(Arc::clone(&self.mechanism));
+                }
+                return Err(error.into());
+            }
+            Err(_) => {
+                retain_unpublished_mechanism(Arc::clone(&self.mechanism));
+                return Err(MemoryError::AllocationOwnershipRetained {
+                    tier: self.mechanism.device.tier.name(),
+                    requested: bytes as u64,
+                    reason: format!(
+                        "allocator callback for {identity:?} panicked before returning ownership"
+                    ),
+                    outcome: Box::new(crate::AllocationReleaseOutcome::completion_unknown(
+                        0, bytes, align,
+                    )),
+                }
+                .into());
+            }
         };
         let allocation = BoundAllocation {
             binding: self.clone(),
@@ -1514,7 +1548,30 @@ impl MemoryBinding {
         };
         if let Err(error) = self.mechanism.record_allocation(allocation.record()) {
             // SAFETY: identity recording failed before the allocation escaped.
-            unsafe { self.mechanism.allocator().deallocate(ptr, bytes, align) };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: exact unpublished live allocation issued above.
+                unsafe { self.mechanism.allocator().release(ptr, bytes, align) }
+            }))
+            .unwrap_or_else(|_| {
+                crate::AllocationReleaseOutcome::completion_unknown(
+                    ptr.as_ptr() as usize,
+                    bytes,
+                    align,
+                )
+            });
+            if !outcome.is_complete() {
+                // Recording failed, so no registry settlement token can own
+                // this outcome. Pin the existing mechanism; callers reserve
+                // capacity conservatively through this explicit error variant.
+                retain_unpublished_mechanism(Arc::clone(&self.mechanism));
+                return Err(MemoryError::AllocationOwnershipRetained {
+                    tier: self.mechanism.device.tier.name(),
+                    requested: bytes as u64,
+                    reason: format!("publishing {identity:?} failed: {error}"),
+                    outcome: Box::new(outcome),
+                }
+                .into());
+            }
             return Err(error);
         }
         drop(active);
@@ -2602,6 +2659,113 @@ mod tests {
     use crate::{BindingResource, HostAllocator};
 
     use super::*;
+
+    #[derive(Debug)]
+    struct PanicRollback;
+    impl DeviceAllocator for PanicRollback {
+        fn allocate(&self, bytes: usize, align: usize) -> Result<NonNull<u8>, MemoryError> {
+            HostAllocator.allocate(bytes, align)
+        }
+        unsafe fn release(
+            &self,
+            _: NonNull<u8>,
+            _: usize,
+            _: usize,
+        ) -> crate::AllocationReleaseOutcome {
+            panic!("injected rollback release panic before fake backing mutation");
+        }
+        fn device(&self) -> DeviceKey {
+            DeviceKey::HOST
+        }
+    }
+    #[test]
+    fn unpublished_rollback_panic_returns_retained_ownership_and_pins_context() {
+        let fixture = SelectionFixture::new();
+        fixture
+            .registry
+            .register_allocator(fixture.context, fixture.authority, Arc::new(PanicRollback))
+            .unwrap();
+        let binding = fixture.registry.bind(DeviceKey::HOST).unwrap();
+        let weak = Arc::downgrade(&binding.mechanism);
+        let mut physical = None;
+        let error = binding
+            .allocate_with(
+                "rollback panic test",
+                |allocator| {
+                    let pointer = allocator.allocate(64, 16)?;
+                    physical = Some(pointer);
+                    // Poison the actual publication lock after allocating, so this
+                    // drives the production rollback path rather than a mock planner.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _state = binding.mechanism.state.lock().unwrap();
+                        panic!("injected allocation publication failure");
+                    }));
+                    Ok(pointer)
+                },
+                64,
+                16,
+            )
+            .unwrap_err();
+        let BindingError::Memory(MemoryError::AllocationOwnershipRetained {
+            requested,
+            outcome,
+            ..
+        }) = error
+        else {
+            panic!("expected typed retained ownership: {error}")
+        };
+        assert_eq!(requested, 64);
+        assert_eq!(
+            outcome.residual().unwrap().reason,
+            QuarantineReason::CompletionUnknown
+        );
+        assert_eq!(
+            outcome.residual().unwrap().address,
+            physical.unwrap().as_ptr() as usize
+        );
+        drop(binding);
+        drop(fixture);
+        assert!(
+            weak.upgrade().is_some(),
+            "failed publication must not destroy the original allocator/context"
+        );
+        // This fake callback panicked before mutation. Explicitly end its fake
+        // context by freeing the actual Host block before discharging its pin.
+        assert!(unsafe { HostAllocator.release(physical.unwrap(), 64, 16) }.is_complete());
+        let pins = UNPUBLISHED_TEST_PINS.with(|pins| std::mem::take(&mut *pins.borrow_mut()));
+        assert_eq!(pins.len(), 1);
+        for pin in pins {
+            // SAFETY: exact pointer produced by Arc::into_raw in this test's
+            // retained path; confirmed fake physical termination above.
+            drop(unsafe { Arc::from_raw(pin) });
+        }
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn allocation_identity_exhaustion_precedes_the_allocator_callback() {
+        let fixture = SelectionFixture::new();
+        fixture.mechanism();
+        let binding = fixture.registry.bind(DeviceKey::HOST).unwrap();
+        binding.identities.next.store(u64::MAX, Ordering::Relaxed);
+        let mut called = false;
+        let error = binding
+            .allocate_with(
+                "identity exhaustion test",
+                |allocator| {
+                    called = true;
+                    allocator.allocate(64, 16)
+                },
+                64,
+                16,
+            )
+            .unwrap_err();
+        assert!(matches!(error, BindingError::IdentityExhausted), "{error}");
+        assert!(
+            !called,
+            "identity exhaustion must not allocate physical bytes that need rollback"
+        );
+    }
 
     /// A real [`BindingRegistry`] with one registered context/authority pair.
     ///

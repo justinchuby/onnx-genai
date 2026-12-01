@@ -754,6 +754,16 @@ impl MappedAllowance {
             .mapped
     }
 
+    /// Growth capacity not yet proven mapped or released. This includes
+    /// conservative reservations retained after an ambiguous allocator failure.
+    pub fn reserved_growth_bytes(&self) -> u64 {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .growth_reserved
+    }
+
     pub fn available(&self) -> u64 {
         let state = self
             .inner
@@ -1519,6 +1529,21 @@ impl MappedGrowthGrant {
             .fetch_add(self.transferred_bytes, Ordering::Relaxed);
         self.finish();
         Ok(())
+    }
+
+    /// Retain the requested allowance when a failed allocator transaction
+    /// cannot report its actual residual mappings. Keep it as reserved growth,
+    /// never invent an actual mapped byte count. The caller must retain the
+    /// allowance/context until completion or context termination is proven.
+    /// Only unused physical capacity is returned, and the operation gate is
+    /// released so other transactions cannot deadlock behind the failure.
+    pub fn retain_unknown(mut self) {
+        self.physical_capacity.release_remaining();
+        self.authority
+            .counters
+            .failures
+            .fetch_add(1, Ordering::Relaxed);
+        self.finish();
     }
 
     /// Settle a partially failed allocator transaction that retained mappings.
@@ -2563,6 +2588,32 @@ mod tests {
         ));
         assert_eq!(requester.limit(), 20);
         assert_eq!(requester.mapped_bytes(), 20);
+    }
+
+    #[test]
+    fn unknown_mapped_growth_keeps_a_reservation_without_inventing_mapped_bytes() {
+        let governor = LedgerGovernor::new(LeaseLedger::new(64, 0, 0));
+        let requester = mapped_allowance(&governor, 0, MemoryRole::Weights, 2);
+        governor
+            .prepare_mapped_growth(&requester, 20)
+            .unwrap()
+            .retain_unknown();
+        assert_eq!(requester.limit(), 20);
+        assert_eq!(requester.mapped_bytes(), 0);
+        assert_eq!(requester.reserved_growth_bytes(), 20);
+        assert_eq!(requester.available(), 0);
+        // The previous operation gate must be released even though its
+        // unresolved reservation still prevents reuse of those 20 bytes.
+        governor
+            .prepare_mapped_growth(&requester, 8)
+            .unwrap()
+            .commit()
+            .unwrap();
+        assert_eq!(requester.mapped_bytes(), 8);
+        assert_eq!(requester.reserved_growth_bytes(), 20);
+        requester.confirm_context_terminated();
+        assert_eq!(requester.limit(), 0);
+        assert_eq!(requester.reserved_growth_bytes(), 0);
     }
 
     #[test]

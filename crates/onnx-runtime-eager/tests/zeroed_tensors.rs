@@ -52,12 +52,23 @@ impl DeviceAllocator for DirtyAllocator {
         Ok(ptr)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+    unsafe fn release(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
         let Ok(layout) = Layout::from_size_align(bytes.max(1), align) else {
-            return;
+            return onnx_runtime_memory_api::AllocationReleaseOutcome::failed(
+                "release layout is invalid; use the original allocation layout",
+            );
         };
         // SAFETY: delegated to this method's contract.
         unsafe { std::alloc::dealloc(ptr.as_ptr(), layout) };
+
+        onnx_runtime_memory_api::AllocationReleaseOutcome::complete(
+            onnx_runtime_memory_api::ReleaseAccounting::eager(bytes as u64),
+        )
     }
 
     fn device(&self) -> DeviceKey {

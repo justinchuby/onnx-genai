@@ -9,7 +9,7 @@ use std::fmt::Debug;
 use std::ptr::NonNull;
 
 use crate::capability::{SharedMapping, VirtualBacking};
-use crate::deferred::{AllocationReleaseOutcome, ReleaseAccounting};
+use crate::deferred::AllocationReleaseOutcome;
 use crate::{MemoryError, Tier};
 
 #[derive(Clone, Copy, Debug)]
@@ -110,76 +110,24 @@ pub trait DeviceAllocator: Send + Sync + Debug {
     /// Take `bytes` aligned to `align`.
     fn allocate(&self, bytes: usize, align: usize) -> Result<NonNull<u8>, MemoryError>;
 
-    /// Give back a whole allocation returned by this allocator or by the
-    /// [`VirtualBacking`] capability discovered from this allocator.
+    /// Give back a whole allocation and report its actual terminal state.
     ///
-    /// This is the pre-Phase-4 **migration adapter**. It cannot report partial
-    /// failure, so new code should implement and call
-    /// [`release`](Self::release) instead; the default `release` forwards here
-    /// so existing implementations keep working unchanged.
+    /// Complete means the allocation was freed or pooled; zero unmapped bytes
+    /// is a valid complete result. Failed means nothing was mutated. Any
+    /// partial teardown must report Quarantined with actual unmapped bytes and
+    /// residual ownership. Callers must retain ownership/funding until the
+    /// returned outcome proves release; never interpret a byte count as success.
     ///
     /// # Safety
     ///
     /// `ptr` must identify one live allocation from this coherent mechanism
     /// with exactly this `bytes` and `align`, and must not be released twice.
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize);
-
-    /// Give back a whole allocation and report bytes whose global mapping
-    /// reference transitioned to unmapped.
-    ///
-    /// Eager allocators have no mapped attribution and inherit zero. This
-    /// remains part of canonical whole-allocation release; it is intentionally
-    /// not a method on either optional capability.
-    ///
-    /// Like [`deallocate`](Self::deallocate), this is a migration adapter that
-    /// cannot express partial failure. Zero is a valid answer here and never
-    /// means the release failed.
-    ///
-    /// # Safety
-    ///
-    /// The same requirements as [`deallocate`](Self::deallocate).
-    unsafe fn deallocate_with_unmapped(&self, ptr: NonNull<u8>, bytes: usize, align: usize) -> u64 {
-        // SAFETY: forwarded under this method's identical contract.
-        unsafe { self.deallocate(ptr, bytes, align) };
-        0
-    }
-
-    /// Give back a whole allocation and report a **structured** outcome.
-    ///
-    /// This is the Phase-4 canonical release entry point. It is additive: the
-    /// default implementation is an eager adapter over
-    /// [`deallocate_with_unmapped`](Self::deallocate_with_unmapped), so every
-    /// existing allocator keeps working unchanged and reports
-    /// [`AllocationReleaseOutcome::Complete`].
-    ///
-    /// # Honesty requirements
-    ///
-    /// * [`AllocationReleaseOutcome::Complete`] means the whole allocation is
-    ///   gone (freed or pooled). Zero unmapped bytes is a valid complete
-    ///   result and must never be used to signal failure.
-    /// * [`AllocationReleaseOutcome::Failed`] may be returned **only** when
-    ///   nothing was mutated. It is the one shape that implies "unchanged".
-    /// * Any partial mutation — some granules unmapped, some handles released,
-    ///   an error partway through a multi-step teardown — must be
-    ///   [`AllocationReleaseOutcome::Quarantined`] carrying the bytes actually
-    ///   unmapped and the residual ownership that remains.
-    ///
-    /// # Safety
-    ///
-    /// The same requirements as [`deallocate`](Self::deallocate).
     unsafe fn release(
         &self,
         ptr: NonNull<u8>,
         bytes: usize,
         align: usize,
-    ) -> AllocationReleaseOutcome {
-        // SAFETY: forwarded under this method's identical contract.
-        let unmapped_bytes = unsafe { self.deallocate_with_unmapped(ptr, bytes, align) };
-        AllocationReleaseOutcome::complete(ReleaseAccounting {
-            allocation_bytes: bytes as u64,
-            unmapped_bytes,
-        })
-    }
+    ) -> AllocationReleaseOutcome;
 
     fn device(&self) -> DeviceKey;
 
@@ -236,12 +184,21 @@ impl DeviceAllocator for HostAllocator {
         })
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+    unsafe fn release(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> crate::AllocationReleaseOutcome {
         let Ok(layout) = std::alloc::Layout::from_size_align(bytes.max(1), align) else {
-            return;
+            return crate::AllocationReleaseOutcome::failed(
+                "release layout is invalid; use the original allocation layout",
+            );
         };
         // SAFETY: delegated to this method's contract.
         unsafe { std::alloc::dealloc(ptr.as_ptr(), layout) };
+
+        crate::AllocationReleaseOutcome::complete(crate::ReleaseAccounting::eager(bytes as u64))
     }
 
     fn device(&self) -> DeviceKey {
@@ -261,9 +218,14 @@ mod tests {
             HostAllocator.allocate(bytes, align)
         }
 
-        unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+        unsafe fn release(
+            &self,
+            ptr: NonNull<u8>,
+            bytes: usize,
+            align: usize,
+        ) -> crate::AllocationReleaseOutcome {
             // SAFETY: forwarded unchanged from this method's contract.
-            unsafe { HostAllocator.deallocate(ptr, bytes, align) };
+            unsafe { HostAllocator.release(ptr, bytes, align) }
         }
 
         fn device(&self) -> DeviceKey {
@@ -279,7 +241,7 @@ mod tests {
         assert!(allocator.as_shared_mapping().is_none());
         let ptr = allocator.allocate(64, 16).expect("ordinary allocation");
         // SAFETY: exact live allocation returned above.
-        unsafe { allocator.deallocate(ptr, 64, 16) };
+        unsafe { assert!((allocator.release(ptr, 64, 16)).is_complete()) };
     }
 
     #[test]
@@ -288,7 +250,7 @@ mod tests {
             let ptr = HostAllocator.allocate(bytes, align).expect("granted");
             assert_eq!(ptr.as_ptr() as usize % align, 0);
             // SAFETY: exact live allocation returned above.
-            unsafe { HostAllocator.deallocate(ptr, bytes, align) };
+            unsafe { assert!((HostAllocator.release(ptr, bytes, align)).is_complete()) };
         }
     }
 
@@ -296,7 +258,7 @@ mod tests {
     fn zero_byte_allocation_is_non_null() {
         let ptr = HostAllocator.allocate(0, 64).expect("zero bytes is valid");
         // SAFETY: exact live allocation returned above.
-        unsafe { HostAllocator.deallocate(ptr, 0, 64) };
+        unsafe { assert!((HostAllocator.release(ptr, 0, 64)).is_complete()) };
     }
 
     #[test]
@@ -318,8 +280,8 @@ mod tests {
                 assert_eq!(*first.as_ptr().add(offset), 0x11);
                 assert_eq!(*second.as_ptr().add(offset), 0x22);
             }
-            HostAllocator.deallocate(first, 256, 64);
-            HostAllocator.deallocate(second, 256, 64);
+            assert!((HostAllocator.release(first, 256, 64)).is_complete());
+            assert!((HostAllocator.release(second, 256, 64)).is_complete());
         }
     }
 

@@ -250,9 +250,14 @@ mod tests {
             self.allocations.fetch_add(1, Ordering::Relaxed);
             HostAllocator.allocate(bytes, align)
         }
-        unsafe fn deallocate(&self, pointer: NonNull<u8>, bytes: usize, align: usize) {
+        unsafe fn release(
+            &self,
+            pointer: NonNull<u8>,
+            bytes: usize,
+            align: usize,
+        ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
             self.releases.fetch_add(1, Ordering::Relaxed);
-            unsafe { HostAllocator.deallocate(pointer, bytes, align) }
+            unsafe { HostAllocator.release(pointer, bytes, align) }
         }
         fn device(&self) -> DeviceKey {
             HostAllocator.device()

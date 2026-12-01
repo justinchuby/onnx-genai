@@ -367,8 +367,13 @@ fn scoped_capture_bank_needs_no_cold_or_warm_staging_and_forgets_addresses() {
             }
             self.inner.allocate(bytes, align)
         }
-        unsafe fn deallocate(&self, pointer: NonNull<u8>, bytes: usize, align: usize) {
-            unsafe { self.inner.deallocate(pointer, bytes, align) };
+        unsafe fn release(
+            &self,
+            pointer: NonNull<u8>,
+            bytes: usize,
+            align: usize,
+        ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
+            unsafe { self.inner.release(pointer, bytes, align) }
         }
     }
     let mut graph = Graph::new();
@@ -579,14 +584,19 @@ fn native_output_retains_the_admitted_tensor_instead_of_copying_its_payload() {
             self.live.lock().unwrap().insert(pointer.as_ptr() as usize);
             Ok(pointer)
         }
-        unsafe fn deallocate(&self, pointer: NonNull<u8>, bytes: usize, alignment: usize) {
+        unsafe fn release(
+            &self,
+            pointer: NonNull<u8>,
+            bytes: usize,
+            alignment: usize,
+        ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
             assert!(
                 self.live
                     .lock()
                     .unwrap()
                     .remove(&(pointer.as_ptr() as usize))
             );
-            unsafe { self.inner.deallocate(pointer, bytes, alignment) };
+            unsafe { self.inner.release(pointer, bytes, alignment) }
         }
     }
     let allocations = Arc::new(Allocations::default());

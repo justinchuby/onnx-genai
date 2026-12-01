@@ -111,9 +111,14 @@ impl DeviceAllocator for DropOrderMechanism {
         HostAllocator.allocate(bytes, align)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+    unsafe fn release(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
         // SAFETY: forwarded unchanged from this method's contract.
-        unsafe { HostAllocator.deallocate(ptr, bytes, align) };
+        unsafe { HostAllocator.release(ptr, bytes, align) }
     }
 
     fn device(&self) -> DeviceKey {
@@ -199,9 +204,14 @@ impl DeviceAllocator for ContextDependentAllocator {
         HostAllocator.allocate(bytes, align)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+    unsafe fn release(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
         // SAFETY: forwarded unchanged from this method's contract.
-        unsafe { HostAllocator.deallocate(ptr, bytes, align) };
+        unsafe { HostAllocator.release(ptr, bytes, align) }
     }
 
     fn device(&self) -> DeviceKey {
@@ -236,10 +246,15 @@ impl DeviceAllocator for TestMechanism {
         HostAllocator.allocate(bytes, align)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+    unsafe fn release(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
         self.frees.fetch_add(1, Ordering::SeqCst);
         // SAFETY: forwarded unchanged from this method's contract.
-        unsafe { HostAllocator.deallocate(ptr, bytes, align) };
+        unsafe { HostAllocator.release(ptr, bytes, align) }
     }
 
     fn device(&self) -> DeviceKey {
@@ -612,9 +627,18 @@ impl DeviceAllocator for ReusingAllocator {
         })
     }
 
-    unsafe fn deallocate(&self, _ptr: NonNull<u8>, _bytes: usize, _align: usize) {
+    unsafe fn release(
+        &self,
+        _ptr: NonNull<u8>,
+        _bytes: usize,
+        _align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
         assert!(self.live.swap(false, Ordering::SeqCst));
         self.frees.fetch_add(1, Ordering::SeqCst);
+
+        onnx_runtime_memory_api::AllocationReleaseOutcome::complete(
+            onnx_runtime_memory_api::ReleaseAccounting::eager(_bytes as u64),
+        )
     }
 
     fn device(&self) -> DeviceKey {
@@ -862,9 +886,14 @@ impl DeviceAllocator for BlockingAllocator {
         HostAllocator.allocate(bytes, align)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+    unsafe fn release(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
         // SAFETY: forwarded unchanged from this method's contract.
-        unsafe { HostAllocator.deallocate(ptr, bytes, align) };
+        unsafe { HostAllocator.release(ptr, bytes, align) }
     }
 
     fn device(&self) -> DeviceKey {
@@ -924,7 +953,7 @@ fn context_termination_requires_in_flight_allocator_callbacks_to_quiesce() {
     drop(binding);
     // SAFETY: the exact address, size and alignment `HostAllocator` handed out
     // above; the runtime has discharged its ownership and no handle survives.
-    unsafe { HostAllocator.deallocate(abandoned, 64, 16) };
+    unsafe { assert!((HostAllocator.release(abandoned, 64, 16)).is_complete()) };
 }
 
 #[derive(Debug)]
@@ -948,10 +977,15 @@ impl DeviceAllocator for ReentrantMechanism {
         HostAllocator.allocate(bytes, align)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+    unsafe fn release(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
         self.call_registry();
         // SAFETY: forwarded unchanged from this method's contract.
-        unsafe { HostAllocator.deallocate(ptr, bytes, align) };
+        unsafe { HostAllocator.release(ptr, bytes, align) }
     }
 
     fn device(&self) -> DeviceKey {

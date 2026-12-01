@@ -5001,7 +5001,7 @@ mod workspace_capture_resources_tests {
                 .is_err()
         );
         drop(resources);
-        owner.release_now().unwrap();
+        assert!(owner.release_now().unwrap().is_complete());
     }
 
     #[test]
@@ -5035,7 +5035,7 @@ mod workspace_capture_resources_tests {
             require_workspace_capture_pin(Some(&real), wrapping, "GQA prepared metadata").is_err()
         );
         drop(real);
-        owner.release_now().unwrap();
+        assert!(owner.release_now().unwrap().is_complete());
     }
 
     struct ResourceKernel {
@@ -5095,8 +5095,8 @@ mod workspace_capture_resources_tests {
         drop(resources);
         drop(kernel);
         drop(pin);
-        foreign_owner.release_now().unwrap();
-        local_owner.release_now().unwrap();
+        assert!(foreign_owner.release_now().unwrap().is_complete());
+        assert!(local_owner.release_now().unwrap().is_complete());
     }
 }
 

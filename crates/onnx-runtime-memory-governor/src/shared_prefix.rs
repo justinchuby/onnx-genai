@@ -158,8 +158,13 @@ mod tests {
             HostAllocator.allocate(bytes, align)
         }
 
-        unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
-            unsafe { HostAllocator.deallocate(ptr, bytes, align) };
+        unsafe fn release(
+            &self,
+            ptr: NonNull<u8>,
+            bytes: usize,
+            align: usize,
+        ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
+            unsafe { HostAllocator.release(ptr, bytes, align) }
         }
 
         fn device(&self) -> DeviceKey {

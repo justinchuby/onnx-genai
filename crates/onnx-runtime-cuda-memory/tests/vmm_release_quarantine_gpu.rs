@@ -113,7 +113,7 @@ fn a_clean_release_is_complete_and_returns_its_address() {
         "the freed address is the first fit and must be handed out again"
     );
     // SAFETY: same contract as above.
-    unsafe { allocator.release(again, bytes, 4096) };
+    assert!(unsafe { allocator.release(again, bytes, 4096) }.is_complete());
 }
 
 /// A release whose `cuMemUnmap` the driver refuses quarantines the whole
@@ -169,7 +169,7 @@ fn a_refused_unmap_quarantines_the_span_and_withholds_its_address() {
          mapping"
     );
     // SAFETY: `next` is live, from this allocator, released once.
-    unsafe { allocator.release(next, bytes, 4096) };
+    assert!(unsafe { allocator.release(next, bytes, 4096) }.is_complete());
 
     // Releasing the quarantined pointer again must fail closed rather than
     // mutate anything.

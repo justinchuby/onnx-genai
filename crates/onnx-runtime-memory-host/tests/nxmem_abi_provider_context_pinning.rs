@@ -121,7 +121,7 @@ fn provider_context_teardown_is_not_blocked_without_a_queued_release() {
 
     let ptr = allocator.allocate(4096, 64).expect("allocation");
     // SAFETY: a live allocation from this allocator with matching parameters.
-    unsafe { allocator.deallocate(ptr, 4096, 64) };
+    unsafe { assert!((allocator.release(ptr, 4096, 64)).is_complete()) };
 
     manager
         .remove_provider_context(&registered)
@@ -162,7 +162,7 @@ fn a_retiring_provider_context_refuses_further_deferred_releases() {
     );
     // SAFETY: the refused enqueue left the allocation live and unqueued, with
     // its original bytes and align.
-    unsafe { allocator.deallocate(ptr, 4096, 64) };
+    unsafe { assert!((allocator.release(ptr, 4096, 64)).is_complete()) };
 }
 
 /// An unbound allocator keeps working exactly as before.

@@ -105,7 +105,7 @@ fn the_counters_follow_a_full_allocate_and_free_cycle() {
     );
 
     // SAFETY: the pointer came from this allocator and is still live.
-    unsafe { allocator.deallocate(pointer, allocation_bytes, 256) };
+    unsafe { assert!((allocator.release(pointer, allocation_bytes, 256)).is_complete()) };
 
     let freed = global_vmm_stats();
     assert_eq!(

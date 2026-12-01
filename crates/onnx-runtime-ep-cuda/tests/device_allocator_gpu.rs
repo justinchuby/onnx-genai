@@ -102,14 +102,31 @@ impl DeviceAllocator for ExternalEagerAllocator {
             })
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, _bytes: usize, _align: usize) {
-        let _ = self.context.bind_to_thread();
-        // SAFETY: the pointer came from `allocate` on this allocator and the
-        // caller's contract guarantees a single free.
-        let _ = unsafe {
+    unsafe fn release(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        _align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
+        if let Err(error) = self.context.bind_to_thread() {
+            return onnx_runtime_memory_api::AllocationReleaseOutcome::failed(format!(
+                "CUDA context binding before release failed: {error}; retain this allocation and retry in its device context"
+            ));
+        }
+        // SAFETY: the caller passes the unique live allocation issued here.
+        match unsafe {
             cudarc::driver::result::free_sync(ptr.as_ptr() as cudarc::driver::sys::CUdeviceptr)
-        };
-        self.frees.fetch_add(1, Ordering::Relaxed);
+        } {
+            Ok(()) => {
+                self.frees.fetch_add(1, Ordering::Relaxed);
+                onnx_runtime_memory_api::AllocationReleaseOutcome::complete(
+                    onnx_runtime_memory_api::ReleaseAccounting::eager(bytes as u64),
+                )
+            }
+            Err(error) => onnx_runtime_memory_api::AllocationReleaseOutcome::failed(format!(
+                "CUDA free failed: {error}; retain the allocation until device release succeeds"
+            )),
+        }
     }
 
     fn device(&self) -> DeviceKey {
@@ -148,31 +165,48 @@ impl DeviceAllocator for StrictSizes {
         Ok(ptr)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+    unsafe fn release(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
         // Poison-tolerant on purpose. This runs on the deferred-release worker
         // thread. If the test thread ever panics while holding this lock, an
         // `unwrap()` here turns that into a *second* panic on an unrelated
         // thread, and the worker's backtrace then reads like an independent
         // release-path defect when it is only a cascade of the first failure.
         // That is precisely how the first hardware run's log was misread.
-        match self
+        let allocated = self
             .live
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&(ptr.as_ptr() as usize))
-        {
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(ptr.as_ptr() as usize))
+            .copied();
+        match allocated {
             Some(allocated) if allocated == bytes => {}
             Some(allocated) => {
                 self.mismatches.fetch_add(1, Ordering::Relaxed);
-                eprintln!("freed {bytes} bytes for a pointer allocated as {allocated}");
+                return onnx_runtime_memory_api::AllocationReleaseOutcome::failed(format!(
+                    "release requested {bytes} bytes for an allocation of {allocated}; pass the original layout"
+                ));
             }
             None => {
                 self.unknown.fetch_add(1, Ordering::Relaxed);
-                eprintln!("freed a pointer this allocator never handed out");
+                return onnx_runtime_memory_api::AllocationReleaseOutcome::failed(
+                    "release pointer was not issued by this allocator; retain ownership and use its originating allocator",
+                );
             }
         }
-        // SAFETY: forwarded unchanged from this method's own contract.
-        unsafe { self.inner.deallocate(ptr, bytes, align) };
+        // SAFETY: the original live layout was checked; no wrapper lock is held.
+        let outcome = unsafe { self.inner.release(ptr, bytes, align) };
+        if outcome.is_complete() {
+            self.live
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&(ptr.as_ptr() as usize));
+        }
+        outcome
     }
 
     fn device(&self) -> DeviceKey {

@@ -39,7 +39,8 @@ owns. That is a structural difference in the allocator, not in any kernel.
 
 ## What it does
 
-`LargeAllocCache<A: DeviceAllocator>` wraps an inner allocator. On `deallocate`,
+`LargeAllocCache` wraps the ordinary system Host allocator. On successful
+`release`,
 a block whose size falls in `[MIN_CACHED_BYTES, MAX_CACHED_BYTES]`
 (256 KiB..1 GiB) is pushed onto a free list keyed by its **exact
 `(bytes, align)`** pair instead of being returned to the system; on `allocate`,
@@ -134,3 +135,10 @@ within noise, which is the intended outcome, not a shortfall.
 
 The full 57-cell matrix, including the cells that moved the wrong way, is in
 `docs/benchmarks/2026-08-15-cpu-ep-vs-ort-attention-moe.md`.
+
+## Release ownership
+
+The cache now wraps the ordinary system Host allocator directly. Its calibration
+and exact-layout recycling do not constitute a device/plugin allocator protocol;
+those mechanisms can report partial release and require their own ownership
+settlement. See [the canonical allocator release contract](ALLOCATOR_RELEASE.md).

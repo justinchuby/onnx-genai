@@ -56,7 +56,7 @@
 //!
 //! # What this does
 //!
-//! On `deallocate`, a block whose size is in the cached band is pushed onto a
+//! On `release`, a block whose size is in the cached band is pushed onto a
 //! free list keyed by its **exact** `(bytes, align)` pair instead of being
 //! returned to the system. On `allocate`, an exact match is popped and handed
 //! back. Anything outside the band is delegated to the inner allocator
@@ -80,8 +80,8 @@
 //! # Safety argument
 //!
 //! [`DeviceAllocator`] requires that "a region becomes reusable only once its
-//! matching `deallocate` has been called". A block enters this cache *from*
-//! `deallocate`, i.e. at the moment its sole owner relinquished it, and leaves
+//! matching `release` has been called". A block enters this cache *from*
+//! `release`, i.e. at the moment its sole owner relinquished it, and leaves
 //! the cache into exactly one `allocate`, under a lock. So a cached block is
 //! never live twice, which is the property the trait asks for, and recycling is
 //! compliant rather than an exception to the contract.
@@ -491,7 +491,7 @@ struct Shard {
 }
 
 // SAFETY: the pointers are owned host allocations that no other handle aliases
-// while they sit here (a block enters only from `deallocate`, at which point its
+// while they sit here (a block enters only from `release`, at which point its
 // owner has relinquished it, and leaves into exactly one `allocate`). The
 // `Mutex` serialises all access, so moving the shard between threads cannot
 // produce two live handles to one block.
@@ -507,11 +507,14 @@ pub struct LargeAllocCacheStats {
     pub retained_bytes: u64,
 }
 
-/// A [`DeviceAllocator`] that recycles large host blocks and delegates
-/// everything else to an inner allocator.
+/// A recycling front-end for the ordinary system Host allocator.
+///
+/// The calibrated pool owns ordinary Host blocks, whose exact-layout release
+/// is infallible. It deliberately does not wrap arbitrary device/plugin
+/// mechanisms: those can retain quarantined ownership after a failed release.
 #[derive(Debug)]
-pub struct LargeAllocCache<A: DeviceAllocator = HostAllocator> {
-    inner: A,
+pub struct LargeAllocCache {
+    inner: HostAllocator,
     shards: [Mutex<Shard>; SHARDS],
     budget_bytes: usize,
     /// Smallest retained size, measured against the allocator actually linked
@@ -525,9 +528,9 @@ pub struct LargeAllocCache<A: DeviceAllocator = HostAllocator> {
     rejected: AtomicU64,
 }
 
-impl Default for LargeAllocCache<HostAllocator> {
+impl Default for LargeAllocCache {
     fn default() -> Self {
-        Self::with_floor_source(HostAllocator, default_budget_bytes(), floor_from_env())
+        Self::with_floor_source(default_budget_bytes(), floor_from_env())
     }
 }
 
@@ -556,11 +559,11 @@ pub fn calibrated_floor_bytes() -> usize {
     *FLOOR.get_or_init(calibrate_floor_bytes)
 }
 
-impl<A: DeviceAllocator> LargeAllocCache<A> {
+impl LargeAllocCache {
     /// Construct with an explicit budget and a floor measured on first use.
     /// Disabled retention and requests below every possible floor need no probe.
-    pub fn new(inner: A, budget_bytes: usize) -> Self {
-        Self::with_floor_source(inner, budget_bytes, None)
+    pub fn new(budget_bytes: usize) -> Self {
+        Self::with_floor_source(budget_bytes, None)
     }
 
     /// Construct with both bounds given explicitly.
@@ -568,13 +571,13 @@ impl<A: DeviceAllocator> LargeAllocCache<A> {
     /// Tests and benchmarks need a floor that does not depend on the machine
     /// they run on; a caller that has measured its own workload may know better
     /// than the probe.
-    pub fn with_floor(inner: A, budget_bytes: usize, floor_bytes: usize) -> Self {
-        Self::with_floor_source(inner, budget_bytes, Some(floor_bytes))
+    pub fn with_floor(budget_bytes: usize, floor_bytes: usize) -> Self {
+        Self::with_floor_source(budget_bytes, Some(floor_bytes))
     }
 
-    fn with_floor_source(inner: A, budget_bytes: usize, floor: Option<usize>) -> Self {
+    fn with_floor_source(budget_bytes: usize, floor: Option<usize>) -> Self {
         Self {
-            inner,
+            inner: HostAllocator,
             shards: std::array::from_fn(|_| Mutex::new(Shard::default())),
             budget_bytes,
             floor_bytes: floor.map_or_else(OnceLock::new, OnceLock::from),
@@ -647,20 +650,20 @@ impl<A: DeviceAllocator> LargeAllocCache<A> {
                     // and is keyed here by that exact layout. It is being removed
                     // from the cache under the shard lock, so no other handle to
                     // it exists.
-                    unsafe { self.inner.deallocate(ptr, bytes, align) };
+                    assert!((unsafe { self.inner.release(ptr, bytes, align) }).is_complete());
                 }
             }
         }
     }
 }
 
-impl<A: DeviceAllocator> Drop for LargeAllocCache<A> {
+impl Drop for LargeAllocCache {
     fn drop(&mut self) {
         self.drain();
     }
 }
 
-impl<A: DeviceAllocator> DeviceAllocator for LargeAllocCache<A> {
+impl DeviceAllocator for LargeAllocCache {
     fn allocate(&self, bytes: usize, align: usize) -> Result<NonNull<u8>, MemoryError> {
         if self.cacheable(bytes, align) {
             let shard = &self.shards[shard_index(bytes, align)];
@@ -691,7 +694,12 @@ impl<A: DeviceAllocator> DeviceAllocator for LargeAllocCache<A> {
         self.inner.allocate(bytes, align)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+    unsafe fn release(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
         if self.cacheable(bytes, align) {
             // Enforce the cap *before* inserting, so retained bytes can never
             // exceed the budget even transiently.
@@ -707,13 +715,15 @@ impl<A: DeviceAllocator> DeviceAllocator for LargeAllocCache<A> {
                 let mut guard = shard.lock().unwrap_or_else(|poison| poison.into_inner());
                 guard.blocks.entry((bytes, align)).or_default().push(ptr);
                 self.retained.fetch_add(1, Ordering::Relaxed);
-                return;
+                return onnx_runtime_memory_api::AllocationReleaseOutcome::complete(
+                    onnx_runtime_memory_api::ReleaseAccounting::eager(bytes as u64),
+                );
             }
             self.rejected.fetch_add(1, Ordering::Relaxed);
         }
         // SAFETY: delegated to this method's contract — `ptr` came from
         // `allocate` with this exact layout, and this path did not retain it.
-        unsafe { self.inner.deallocate(ptr, bytes, align) };
+        unsafe { self.inner.release(ptr, bytes, align) }
     }
 
     fn device(&self) -> DeviceKey {
@@ -734,13 +744,13 @@ mod tests {
     /// `calibrate_floor_bytes` deliberately answers differently on each.
     const TEST_FLOOR: usize = 256 * 1024;
 
-    fn cache() -> LargeAllocCache<HostAllocator> {
-        LargeAllocCache::with_floor(HostAllocator, DEFAULT_CACHE_BUDGET_BYTES, TEST_FLOOR)
+    fn cache() -> LargeAllocCache {
+        LargeAllocCache::with_floor(DEFAULT_CACHE_BUDGET_BYTES, TEST_FLOOR)
     }
 
     #[test]
     fn automatic_floor_stays_pending_for_requests_outside_the_candidate_band() {
-        let cache = LargeAllocCache::new(HostAllocator, DEFAULT_CACHE_BUDGET_BYTES);
+        let cache = LargeAllocCache::new(DEFAULT_CACHE_BUDGET_BYTES);
         assert!(
             cache.floor_bytes.get().is_none(),
             "construction must defer the floor"
@@ -748,7 +758,7 @@ mod tests {
         let bytes = CALIBRATION_START_BYTES.min(FALLBACK_FLOOR_BYTES) - 1;
         let ptr = cache.allocate(bytes, 64).unwrap();
         // SAFETY: the pointer came from this cache with this exact layout.
-        unsafe { cache.deallocate(ptr, bytes, 64) };
+        unsafe { assert!((cache.release(ptr, bytes, 64)).is_complete()) };
         assert!(!cache.cacheable(0, 64));
         assert!(!cache.cacheable(MAX_CACHED_BYTES + 1, 64));
         assert!(!cache.cacheable(MAX_CACHED_BYTES, 3));
@@ -773,12 +783,12 @@ mod tests {
 
     #[test]
     fn disabled_retention_leaves_the_floor_pending_through_allocation_and_release() {
-        let cache = LargeAllocCache::new(HostAllocator, 0);
+        let cache = LargeAllocCache::new(0);
         for _ in 0..3 {
             let bytes = CALIBRATION_START_BYTES * 2;
             let ptr = cache.allocate(bytes, 64).unwrap();
             // SAFETY: this is the sole allocation handle, with its exact layout.
-            unsafe { cache.deallocate(ptr, bytes, 64) };
+            unsafe { assert!((cache.release(ptr, bytes, 64)).is_complete()) };
         }
         assert!(cache.floor_bytes.get().is_none());
         assert_eq!(cache.stats().hits, 0);
@@ -795,7 +805,7 @@ mod tests {
 
     #[test]
     fn explicit_resolution_uses_the_shared_calibration_even_when_retention_is_disabled() {
-        let cache = LargeAllocCache::new(HostAllocator, 0);
+        let cache = LargeAllocCache::new(0);
         assert_eq!(cache.floor_bytes(), None);
         assert_eq!(cache.resolve_floor_bytes(), calibrated_floor_bytes());
         assert_eq!(cache.floor_bytes(), Some(calibrated_floor_bytes()));
@@ -804,17 +814,17 @@ mod tests {
     #[test]
     fn explicit_floor_below_the_probe_ladder_preserves_recycling() {
         let bytes = 4096;
-        let cache = LargeAllocCache::with_floor(HostAllocator, bytes * 2, bytes);
+        let cache = LargeAllocCache::with_floor(bytes * 2, bytes);
         assert_eq!(cache.floor_bytes.get().copied(), Some(bytes));
         let first = cache.allocate(bytes, 64).unwrap();
         // SAFETY: the pointer is live and uniquely owned, with this layout.
-        unsafe { cache.deallocate(first, bytes, 64) };
+        unsafe { assert!((cache.release(first, bytes, 64)).is_complete()) };
         let second = cache.allocate(bytes, 64).unwrap();
         assert_eq!(first, second);
         assert_eq!(cache.stats().hits, 1);
         // SAFETY: allocation handed this pointer back with the same layout.
-        unsafe { cache.deallocate(second, bytes, 64) };
-        let zero_floor = LargeAllocCache::with_floor(HostAllocator, bytes, 0);
+        unsafe { assert!((cache.release(second, bytes, 64)).is_complete()) };
+        let zero_floor = LargeAllocCache::with_floor(bytes, 0);
         assert!(
             !zero_floor.cacheable(0, 64),
             "zero-sized layouts must never be retained"
@@ -833,7 +843,7 @@ mod tests {
         let bytes = TEST_FLOOR * 2;
         let first = cache.allocate(bytes, 64).unwrap();
         // SAFETY: `first` came from `allocate` with this layout.
-        unsafe { cache.deallocate(first, bytes, 64) };
+        unsafe { assert!((cache.release(first, bytes, 64)).is_complete()) };
         let second = cache.allocate(bytes, 64).unwrap();
         assert_eq!(
             first, second,
@@ -843,7 +853,7 @@ mod tests {
         assert_eq!(stats.hits, 1);
         assert_eq!(stats.misses, 1, "the first request necessarily missed");
         // SAFETY: as above.
-        unsafe { cache.deallocate(second, bytes, 64) };
+        unsafe { assert!((cache.release(second, bytes, 64)).is_complete()) };
     }
 
     /// Exact match is the whole safety story: a block must never be served to a
@@ -855,7 +865,7 @@ mod tests {
         let bytes = TEST_FLOOR * 4;
         let block = cache.allocate(bytes, 64).unwrap();
         // SAFETY: `block` came from `allocate` with this layout.
-        unsafe { cache.deallocate(block, bytes, 64) };
+        unsafe { assert!((cache.release(block, bytes, 64)).is_complete()) };
 
         let smaller = cache.allocate(bytes - 4096, 64).unwrap();
         assert_ne!(smaller, block, "a smaller request must not take the block");
@@ -869,9 +879,9 @@ mod tests {
 
         // SAFETY: each pointer is freed with the layout it was allocated with.
         unsafe {
-            cache.deallocate(smaller, bytes - 4096, 64);
-            cache.deallocate(wider, bytes, 128);
-            cache.deallocate(exact, bytes, 64);
+            assert!((cache.release(smaller, bytes - 4096, 64)).is_complete());
+            assert!((cache.release(wider, bytes, 128)).is_complete());
+            assert!((cache.release(exact, bytes, 64)).is_complete());
         }
     }
 
@@ -883,7 +893,7 @@ mod tests {
         let bytes = TEST_FLOOR - 1;
         let ptr = cache.allocate(bytes, 64).unwrap();
         // SAFETY: `ptr` came from `allocate` with this layout.
-        unsafe { cache.deallocate(ptr, bytes, 64) };
+        unsafe { assert!((cache.release(ptr, bytes, 64)).is_complete()) };
         let stats = cache.stats();
         assert_eq!(stats.retained, 0, "a sub-floor block must not be retained");
         assert_eq!(stats.hits, 0);
@@ -895,8 +905,7 @@ mod tests {
     /// memory, so those blocks go straight back.
     #[test]
     fn allocations_above_the_ceiling_are_never_retained() {
-        let cache =
-            LargeAllocCache::with_floor(HostAllocator, DEFAULT_CACHE_BUDGET_BYTES, TEST_FLOOR);
+        let cache = LargeAllocCache::with_floor(DEFAULT_CACHE_BUDGET_BYTES, TEST_FLOOR);
         assert!(
             !cache.cacheable(MAX_CACHED_BYTES + 1, 64),
             "a block larger than the ceiling must be ineligible"
@@ -910,11 +919,11 @@ mod tests {
     fn the_budget_is_never_exceeded_even_transiently() {
         let bytes = TEST_FLOOR;
         let budget = bytes * 2;
-        let cache = LargeAllocCache::with_floor(HostAllocator, budget, TEST_FLOOR);
+        let cache = LargeAllocCache::with_floor(budget, TEST_FLOOR);
         let blocks: Vec<_> = (0..4).map(|_| cache.allocate(bytes, 64).unwrap()).collect();
         for &ptr in &blocks {
             // SAFETY: each came from `allocate` with this layout.
-            unsafe { cache.deallocate(ptr, bytes, 64) };
+            unsafe { assert!((cache.release(ptr, bytes, 64)).is_complete()) };
         }
         let stats = cache.stats();
         assert_eq!(stats.retained, 2, "only two blocks fit in the budget");
@@ -930,18 +939,18 @@ mod tests {
     /// every A/B measurement in the benchmark doc relies on.
     #[test]
     fn a_zero_budget_disables_retention_entirely() {
-        let cache = LargeAllocCache::with_floor(HostAllocator, 0, TEST_FLOOR);
+        let cache = LargeAllocCache::with_floor(0, TEST_FLOOR);
         let bytes = TEST_FLOOR * 2;
         let first = cache.allocate(bytes, 64).unwrap();
         // SAFETY: `first` came from `allocate` with this layout.
-        unsafe { cache.deallocate(first, bytes, 64) };
+        unsafe { assert!((cache.release(first, bytes, 64)).is_complete()) };
         let stats = cache.stats();
         assert_eq!(stats.retained, 0);
         assert_eq!(stats.retained_bytes, 0);
         let second = cache.allocate(bytes, 64).unwrap();
         // SAFETY: as above.
         unsafe {
-            cache.deallocate(second, bytes, 64);
+            assert!((cache.release(second, bytes, 64)).is_complete());
         }
     }
 
@@ -974,7 +983,7 @@ mod tests {
         // Release, re-take, and check the same property of the recycled set.
         for &ptr in &live {
             // SAFETY: each came from `allocate` with this layout.
-            unsafe { cache.deallocate(ptr, bytes, 64) };
+            unsafe { assert!((cache.release(ptr, bytes, 64)).is_complete()) };
         }
         let again: Vec<_> = (0..64)
             .map(|_| cache.allocate(bytes, 64).unwrap())
@@ -985,7 +994,7 @@ mod tests {
         assert_eq!(addrs.len(), again.len(), "recycling handed out an alias");
         for &ptr in &again {
             // SAFETY: as above.
-            unsafe { cache.deallocate(ptr, bytes, 64) };
+            unsafe { assert!((cache.release(ptr, bytes, 64)).is_complete()) };
         }
     }
 
@@ -1022,7 +1031,7 @@ mod tests {
                     live.lock().unwrap().remove(&address);
                     // SAFETY: `ptr` came from `allocate` with this layout and is
                     // no longer recorded as live.
-                    unsafe { cache.deallocate(ptr, bytes, 64) };
+                    unsafe { assert!((cache.release(ptr, bytes, 64)).is_complete()) };
                 }
             }));
         }
@@ -1044,7 +1053,7 @@ mod tests {
         for _ in 0..4 {
             let ptr = cache.allocate(bytes, 64).unwrap();
             // SAFETY: came from `allocate` with this layout.
-            unsafe { cache.deallocate(ptr, bytes, 64) };
+            unsafe { assert!((cache.release(ptr, bytes, 64)).is_complete()) };
         }
         assert!(cache.stats().retained_bytes > 0);
         cache.drain();
@@ -1150,7 +1159,7 @@ mod tests {
             pages * 4096
         }
 
-        let cache = LargeAllocCache::with_floor(HostAllocator, budget, TEST_FLOOR);
+        let cache = LargeAllocCache::with_floor(budget, TEST_FLOOR);
 
         // Distinct shapes so they occupy distinct free lists across shards, and
         // enough of them that one generation is several times the budget.
@@ -1175,7 +1184,7 @@ mod tests {
             for (ptr, bytes) in live {
                 // SAFETY: each `ptr` came from `allocate` with this layout and is
                 // released exactly once.
-                unsafe { cache.deallocate(ptr, bytes, 64) };
+                unsafe { assert!((cache.release(ptr, bytes, 64)).is_complete()) };
             }
         };
 
@@ -1228,7 +1237,7 @@ mod tests {
             );
             seen.push(ptr);
             // SAFETY: `ptr` is live and uniquely owned; it is released below.
-            unsafe { cache.deallocate(ptr, bytes, 64) };
+            unsafe { assert!((cache.release(ptr, bytes, 64)).is_complete()) };
         }
 
         // The retained block's contents must be exactly as its owner left them.
@@ -1241,7 +1250,7 @@ mod tests {
 
         // SAFETY: `held` came from `allocate` with this layout and is released
         // exactly once, here.
-        unsafe { cache.deallocate(held, bytes, 64) };
+        unsafe { assert!((cache.release(held, bytes, 64)).is_complete()) };
     }
 
     /// Calibration must return something a cache can actually be built with, on
@@ -1453,11 +1462,11 @@ mod tests {
     fn a_tiny_allowance_disables_retention_rather_than_overshooting() {
         let budget = budget_for_allowance(Some(1024 * 1024));
         assert_eq!(budget, 128 * 1024);
-        let cache = LargeAllocCache::with_floor(HostAllocator, budget, TEST_FLOOR);
+        let cache = LargeAllocCache::with_floor(budget, TEST_FLOOR);
         let bytes = TEST_FLOOR;
         let ptr = cache.allocate(bytes, 64).expect("allocation succeeds");
         // SAFETY: `ptr` came from `allocate` with this layout.
-        unsafe { cache.deallocate(ptr, bytes, 64) };
+        unsafe { assert!((cache.release(ptr, bytes, 64)).is_complete()) };
         assert_eq!(
             cache.stats().retained_bytes,
             0,
@@ -1470,22 +1479,22 @@ mod tests {
     /// that overrides it must actually get the band it asked for.
     #[test]
     fn the_configured_floor_decides_what_is_retained() {
-        let high = LargeAllocCache::with_floor(HostAllocator, DEFAULT_CACHE_BUDGET_BYTES, 1 << 20);
+        let high = LargeAllocCache::with_floor(DEFAULT_CACHE_BUDGET_BYTES, 1 << 20);
         assert_eq!(high.floor_bytes(), Some(1 << 20));
         let below = (1 << 20) - 4096;
         let ptr = high.allocate(below, 64).expect("allocation succeeds");
         // SAFETY: `ptr` came from `allocate` with this layout.
-        unsafe { high.deallocate(ptr, below, 64) };
+        unsafe { assert!((high.release(ptr, below, 64)).is_complete()) };
         assert_eq!(
             high.stats().retained,
             0,
             "a size below the configured floor must go straight to the system allocator"
         );
 
-        let low = LargeAllocCache::with_floor(HostAllocator, DEFAULT_CACHE_BUDGET_BYTES, 4096);
+        let low = LargeAllocCache::with_floor(DEFAULT_CACHE_BUDGET_BYTES, 4096);
         let ptr = low.allocate(below, 64).expect("allocation succeeds");
         // SAFETY: `ptr` came from `allocate` with this layout.
-        unsafe { low.deallocate(ptr, below, 64) };
+        unsafe { assert!((low.release(ptr, below, 64)).is_complete()) };
         assert_eq!(
             low.stats().retained,
             1,

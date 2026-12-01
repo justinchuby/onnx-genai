@@ -137,7 +137,7 @@ fn isolated_pool_constructor_enforces_authority_device_and_location() {
     );
 
     // SAFETY: this exact allocation belongs to `allocator` and has no in-flight users.
-    unsafe { allocator.deallocate(allocation, granularity, granularity) };
+    unsafe { assert!((allocator.release(allocation, granularity, granularity)).is_complete()) };
     drop(allocator);
     assert_eq!(governor.used(Tier::Device), 0);
     assert_eq!(governor.used(Tier::Host), 0);
@@ -198,7 +198,7 @@ fn production_allocators_share_handles_under_one_authority() {
     );
 
     // SAFETY: A belongs to `first`; no CUDA work uses it.
-    unsafe { first.deallocate(a, granule, 256) };
+    unsafe { assert!((first.release(a, granule, 256)).is_complete()) };
     let pooled = stats.snapshot();
     assert_eq!(pooled.releases, 0);
     assert_eq!(pooled.mapped_bytes, 0);
@@ -238,7 +238,7 @@ fn production_allocators_share_handles_under_one_authority() {
     }
 
     // SAFETY: B belongs to `second`; the synchronous copies completed.
-    unsafe { second.deallocate(b, granule, 256) };
+    unsafe { assert!((second.release(b, granule, 256)).is_complete()) };
     drop(first);
     drop(second);
     let torn_down = stats.snapshot();
@@ -299,7 +299,7 @@ fn production_allocators_share_handles_under_one_authority() {
         )
         .expect("commit multiple granules");
     assert_eq!(remaining.additional_owned_bytes, (granule * 2) as u64);
-    unsafe { tx_allocator.deallocate(transactional, granule * 3, 256) };
+    unsafe { assert!((tx_allocator.release(transactional, granule * 3, 256)).is_complete()) };
     let reused = tx_allocator
         .allocate_committed(granule, 256, &[])
         .expect("reserve pooled candidate");
@@ -307,7 +307,7 @@ fn production_allocators_share_handles_under_one_authority() {
         .try_commit_span(reused, granule, 0, granule, granule as u64, 0)
         .expect("an already-owned pooled handle needs no physical headroom");
     assert_eq!(pooled_commit.additional_owned_bytes, 0);
-    unsafe { tx_allocator.deallocate(reused, granule, 256) };
+    unsafe { assert!((tx_allocator.release(reused, granule, 256)).is_complete()) };
     let shared_anchor = tx_allocator.allocate(4096, 256).expect("shared anchor");
     let shared_candidate = tx_allocator
         .allocate_committed(4096, 256, &[])
@@ -323,8 +323,8 @@ fn production_allocators_share_handles_under_one_authority() {
         .try_commit_span(shared_candidate, 4096, 0, 4096, 0, 0)
         .expect("shared granule commits with zero headroom");
     unsafe {
-        tx_allocator.deallocate(shared_candidate, 4096, 256);
-        tx_allocator.deallocate(shared_anchor, 4096, 256);
+        assert!((tx_allocator.release(shared_candidate, 4096, 256)).is_complete());
+        assert!((tx_allocator.release(shared_anchor, 4096, 256)).is_complete());
     }
 
     let arithmetic_governor =
@@ -359,8 +359,8 @@ fn production_allocators_share_handles_under_one_authority() {
     assert!(message.contains(&format!("{granule} incremental committed bytes")));
     assert!(message.contains(&(742 * 1024).to_string()));
     unsafe {
-        arithmetic_allocator.deallocate(refused, granule, 256);
-        arithmetic_allocator.deallocate(held, granule, 256);
+        assert!((arithmetic_allocator.release(refused, granule, 256)).is_complete());
+        assert!((arithmetic_allocator.release(held, granule, 256)).is_complete());
     }
 
     let rollback_governor = LedgerGovernor::new(LeaseLedger::new(granule as u64, 0, 0));
@@ -397,7 +397,7 @@ fn production_allocators_share_handles_under_one_authority() {
         assert_eq!(snapshot.mapped_bytes, 0);
         assert_eq!(snapshot.creates, snapshot.releases);
         assert_eq!(rollback_governor.used(Tier::Device), 0);
-        unsafe { rollback_allocator.deallocate(candidate, granule * 2, 256) };
+        unsafe { assert!((rollback_allocator.release(candidate, granule * 2, 256)).is_complete()) };
     }
 
     let race_governor = Arc::new(LedgerGovernor::new(LeaseLedger::new(granule as u64, 0, 0)));
@@ -433,7 +433,7 @@ fn production_allocators_share_handles_under_one_authority() {
                 governor.available(Tier::Device),
             );
             if result.is_err() {
-                unsafe { allocator.deallocate(ptr, granule, 256) };
+                unsafe { assert!((allocator.release(ptr, granule, 256)).is_complete()) };
                 None
             } else {
                 Some(ptr.as_ptr() as usize)
@@ -451,5 +451,5 @@ fn production_allocators_share_handles_under_one_authority() {
     );
     assert_eq!(race_governor.used(Tier::Device), granule as u64);
     let winner = std::ptr::NonNull::new(winners[0] as *mut u8).expect("winner pointer");
-    unsafe { race_allocator.deallocate(winner, granule, 256) };
+    unsafe { assert!((race_allocator.release(winner, granule, 256)).is_complete()) };
 }

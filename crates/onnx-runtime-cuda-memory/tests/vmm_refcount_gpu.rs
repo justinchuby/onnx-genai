@@ -76,7 +76,7 @@ fn granule_reference_counts_balance_across_shared_allocations() {
     for (index, pointer) in live.drain(..).enumerate() {
         if index % 2 == 0 {
             // SAFETY: the pointer came from this allocator and is still live.
-            unsafe { allocator.deallocate(pointer, 48 << 10, 256) };
+            unsafe { assert!((allocator.release(pointer, 48 << 10, 256)).is_complete()) };
         } else {
             kept.push(pointer);
         }
@@ -90,7 +90,7 @@ fn granule_reference_counts_balance_across_shared_allocations() {
 
     for pointer in kept {
         // SAFETY: the pointer came from this allocator and is still live.
-        unsafe { allocator.deallocate(pointer, 48 << 10, 256) };
+        unsafe { assert!((allocator.release(pointer, 48 << 10, 256)).is_complete()) };
     }
 
     let stats = global_vmm_stats();

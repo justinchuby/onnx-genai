@@ -763,10 +763,15 @@ impl DeviceAllocator for CountingReleaseAllocator {
         HostAllocator.allocate(bytes, align)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, bytes: usize, align: usize) {
+    unsafe fn release(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
         self.release_calls.fetch_add(1, Ordering::AcqRel);
         // SAFETY: forwarded unchanged from this method's contract.
-        unsafe { HostAllocator.deallocate(ptr, bytes, align) };
+        unsafe { HostAllocator.release(ptr, bytes, align) }
     }
 
     fn device(&self) -> DeviceKey {

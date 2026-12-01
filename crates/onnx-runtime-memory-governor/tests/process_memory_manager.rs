@@ -131,18 +131,6 @@ impl DeviceAllocator for TestAllocator {
         Ok(ptr)
     }
 
-    unsafe fn deallocate(&self, ptr: NonNull<u8>, _bytes: usize, _align: usize) {
-        let layout = self
-            .live
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&(ptr.as_ptr() as usize))
-            .expect("test allocation is released once");
-        // SAFETY: the pointer/layout pair came from this allocator.
-        unsafe { std::alloc::dealloc(ptr.as_ptr(), layout) };
-        self.releases.fetch_add(1, Ordering::Relaxed);
-    }
-
     unsafe fn release(
         &self,
         ptr: NonNull<u8>,
@@ -156,7 +144,17 @@ impl DeviceAllocator for TestAllocator {
         {
             ReleaseBehavior::Complete => {
                 // SAFETY: delegated to this method's contract.
-                unsafe { self.deallocate(ptr, bytes, align) };
+
+                let layout = self
+                    .live
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&(ptr.as_ptr() as usize))
+                    .expect("test allocation is released once");
+                // SAFETY: the pointer/layout pair came from this allocator.
+                unsafe { std::alloc::dealloc(ptr.as_ptr(), layout) };
+                self.releases.fetch_add(1, Ordering::Relaxed);
+
                 AllocationReleaseOutcome::complete(ReleaseAccounting::eager(bytes as u64))
             }
             ReleaseBehavior::Quarantine => AllocationReleaseOutcome::quarantined(
@@ -315,10 +313,10 @@ fn multiple_sessions_share_a_canonical_authority_without_sharing_bindings() {
         )
         .unwrap();
     assert_eq!(fixture.governor.used(Tier::Host), 768);
-    first.release_now().unwrap();
+    assert!(first.release_now().unwrap().is_complete());
     assert_eq!(fixture.governor.used(Tier::Host), 512);
     assert_eq!(second.len(), 512);
-    second.release_now().unwrap();
+    assert!(second.release_now().unwrap().is_complete());
     assert_eq!(fixture.governor.used(Tier::Host), 0);
 }
 
@@ -378,10 +376,10 @@ fn different_devices_and_authorities_are_not_conflated() {
         assert_eq!(governor.used(Tier::Device), 128);
         allocations.push(allocation);
     }
-    allocations.remove(0).release_now().unwrap();
+    assert!(allocations.remove(0).release_now().unwrap().is_complete());
     assert_eq!(fixtures[0].0.used(Tier::Device), 0);
     assert_eq!(fixtures[1].0.used(Tier::Device), 128);
-    allocations.remove(0).release_now().unwrap();
+    assert!(allocations.remove(0).release_now().unwrap().is_complete());
 }
 
 #[test]
@@ -480,8 +478,8 @@ fn uma_device_views_reuse_one_canonical_authority_and_physical_identity() {
     assert_eq!(snapshot.authority_count, 1);
     assert_eq!(snapshot.known_physical_bytes, 128);
     assert_eq!(snapshot.mapped_bytes, 256);
-    host.release_now().unwrap();
-    device.release_now().unwrap();
+    assert!(host.release_now().unwrap().is_complete());
+    assert!(device.release_now().unwrap().is_complete());
 }
 
 #[test]
@@ -566,10 +564,10 @@ fn mechanism_switch_keeps_old_allocation_on_its_original_release_path() {
         )
         .unwrap();
 
-    old.release_now().unwrap();
+    assert!(old.release_now().unwrap().is_complete());
     assert_eq!(fixture.allocator.releases.load(Ordering::Relaxed), 1);
     assert_eq!(replacement.releases.load(Ordering::Relaxed), 0);
-    new.release_now().unwrap();
+    assert!(new.release_now().unwrap().is_complete());
     assert_eq!(replacement.releases.load(Ordering::Relaxed), 1);
 }
 
@@ -894,8 +892,8 @@ fn shared_aliases_do_not_double_count_physical_or_charged_bytes() {
     assert_eq!(snapshot.known_physical_bytes, 256);
     assert_eq!(snapshot.mapped_bytes, 512);
     assert_eq!(snapshot.unattributed_bytes, 0);
-    canonical.release_now().unwrap();
-    alias.release_now().unwrap();
+    assert!(canonical.release_now().unwrap().is_complete());
+    assert!(alias.release_now().unwrap().is_complete());
 }
 
 #[test]
@@ -935,7 +933,7 @@ fn compatibility_bytes_are_labeled_unattributed() {
         snapshot.allocations[0].charge_mode,
         AllocationChargeMode::Compatibility
     );
-    allocation.release_now().unwrap();
+    assert!(allocation.release_now().unwrap().is_complete());
 }
 
 #[test]
@@ -982,7 +980,7 @@ fn concurrent_process_grants_never_oversubscribe() {
                 ready.wait();
                 release.wait();
                 if let Some(allocation) = allocation {
-                    allocation.release_now().unwrap();
+                    assert!(allocation.release_now().unwrap().is_complete());
                 }
             })
         })
@@ -1061,7 +1059,7 @@ fn process_quota_checked_arithmetic_refuses_wraparound() {
         AllocationTransactionError::Memory(MemoryError::InvalidRequest { .. })
             | AllocationTransactionError::Memory(MemoryError::TierExhausted { .. })
     ));
-    first.release_now().unwrap();
+    assert!(first.release_now().unwrap().is_complete());
 }
 
 #[test]
@@ -1143,7 +1141,7 @@ fn authority_delegations_cannot_double_grant_process_capacity() {
         )
         .unwrap();
     assert_eq!(manager.process_used(Tier::Device), 600);
-    allocation.release_now().unwrap();
+    assert!(allocation.release_now().unwrap().is_complete());
     assert_eq!(manager.process_used(Tier::Device), 600);
 }
 
@@ -1245,7 +1243,7 @@ fn authority_managed_charge_requires_parent_delegation_under_a_finite_limit() {
         )
         .unwrap();
     assert_eq!(fixture.manager.process_used(Tier::Host), 512);
-    allocation.release_now().unwrap();
+    assert!(allocation.release_now().unwrap().is_complete());
     assert_eq!(fixture.manager.process_used(Tier::Host), 512);
 }
 
@@ -1284,7 +1282,7 @@ fn finite_limit_adopts_unlimited_authority_managed_charges_without_double_counti
         "the transition must add only the 96 unleased bytes"
     );
 
-    allocation.release_now().unwrap();
+    assert!(allocation.release_now().unwrap().is_complete());
     assert_eq!(fixture.manager.process_used(Tier::Host), 0);
 }
 
@@ -1332,10 +1330,10 @@ fn failed_unlimited_to_finite_transition_is_atomic_and_retryable_after_release()
         "a rejected transition must not install partial retroactive leases"
     );
 
-    first.release_now().unwrap();
+    assert!(first.release_now().unwrap().is_complete());
     fixture.manager.set_process_limit(Tier::Host, 128).unwrap();
     assert_eq!(fixture.manager.process_used(Tier::Host), 128);
-    second.release_now().unwrap();
+    assert!(second.release_now().unwrap().is_complete());
     assert_eq!(fixture.manager.process_used(Tier::Host), 0);
 }
 
@@ -1477,7 +1475,12 @@ impl onnx_runtime_memory_governor::PressureResponder for ReentrantReclaimer {
             .take()
             .map_or(0, |allocation| {
                 let bytes = allocation.len() as u64;
-                allocation.release_now().expect("holder release");
+                assert!(
+                    allocation
+                        .release_now()
+                        .expect("holder release")
+                        .is_complete()
+                );
                 bytes
             }))
     }
@@ -1538,7 +1541,7 @@ fn pressure_callback_is_reentrant_and_runs_without_manager_locks() {
         )
         .expect("pressure made room");
     assert_eq!(reclaimer.calls.load(Ordering::Relaxed), 1);
-    replacement.release_now().unwrap();
+    assert!(replacement.release_now().unwrap().is_complete());
 }
 
 #[test]
@@ -1622,7 +1625,7 @@ fn pressure_uses_one_shared_round_for_either_quota_or_authority_shortfall() {
         );
         assert_eq!(fixture.governor.used(Tier::Host), 100);
         assert_eq!(fixture.manager.process_used(Tier::Host), 100);
-        replacement.release_now().unwrap();
+        assert!(replacement.release_now().unwrap().is_complete());
         assert_eq!(fixture.manager.process_used(Tier::Host), 0);
     }
 }
@@ -1683,7 +1686,7 @@ fn pressure_callback_failure_preserves_its_cause_and_refunds_new_process_quota()
     assert_eq!(fixture.allocator.allocations.load(Ordering::Relaxed), 1);
     assert_eq!(fixture.governor.used(Tier::Host), 32);
     assert_eq!(fixture.manager.process_used(Tier::Host), 32);
-    held.release_now().unwrap();
+    assert!(held.release_now().unwrap().is_complete());
     assert_eq!(fixture.manager.process_used(Tier::Host), 0);
 }
 
@@ -1853,7 +1856,7 @@ fn manager_can_drop_before_a_live_allocation_settles() {
     let allocator = Arc::clone(&fixture.allocator);
     drop(fixture);
     assert_eq!(governor.used(Tier::Host), 128);
-    allocation.release_now().unwrap();
+    assert!(allocation.release_now().unwrap().is_complete());
     assert_eq!(governor.used(Tier::Host), 0);
     assert_eq!(allocator.releases.load(Ordering::Relaxed), 1);
 }
@@ -1862,7 +1865,7 @@ fn manager_can_drop_before_a_live_allocation_settles() {
 fn quiescent_registration_teardown_releases_registry_pins() {
     let fixture = Fixture::new(DeviceKey::HOST, 4096, unlimited());
     let allocation = fixture.allocate(64);
-    allocation.release_now().unwrap();
+    assert!(allocation.release_now().unwrap().is_complete());
     fixture.manager.retire(&fixture.mechanism).unwrap();
     fixture
         .manager
@@ -1991,13 +1994,13 @@ fn deterministic_switch_and_teardown_stress() {
         for index in 0..16 {
             let allocation = fixture.allocate(64 + (index % 4) * 64);
             if (round + index) % 3 == 0 {
-                allocation.release_now().unwrap();
+                assert!(allocation.release_now().unwrap().is_complete());
             } else {
                 allocations.push(allocation);
             }
         }
         for allocation in allocations.into_iter().rev() {
-            allocation.release_now().unwrap();
+            assert!(allocation.release_now().unwrap().is_complete());
         }
         assert_eq!(fixture.governor.used(Tier::Host), 0);
         assert_eq!(fixture.manager.process_used(Tier::Host), 0);
@@ -2041,7 +2044,7 @@ fn erased_third_party_allocator_adapter_remains_supported() {
             AllocationPublication::exclusive(128, 128, 128),
         )
         .unwrap();
-    allocation.release_now().unwrap();
+    assert!(allocation.release_now().unwrap().is_complete());
     assert_eq!(concrete.allocations.load(Ordering::Relaxed), 1);
     assert_eq!(concrete.releases.load(Ordering::Relaxed), 1);
 }

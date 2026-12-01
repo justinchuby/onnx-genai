@@ -2093,10 +2093,16 @@ impl ScopedMemoryBinding {
             bytes: request.allocation_bytes,
             align: request.alignment,
         };
-        let owner = match allocate(&context) {
+        let allocation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| allocate(&context)))
+            .unwrap_or_else(|_| Err(AllocationStepError::retained("allocation callback panicked before publishing ownership; physical release is unproven")));
+        let owner = match allocation {
             Ok(owner) => owner,
             Err(error) => {
                 if error.retain_reservations {
+                    // A retained failure may precede allocation identity
+                    // publication; provisional funding alone cannot keep the
+                    // allocating mechanism/context alive.
+                    std::mem::forget(self.binding.clone());
                     if let Some(lease) = authority_lease {
                         std::mem::forget(lease);
                     }
@@ -2744,7 +2750,7 @@ impl From<MemoryError> for AllocationStepError {
     fn from(error: MemoryError) -> Self {
         Self {
             reason: Arc::from(error.to_string()),
-            retain_reservations: false,
+            retain_reservations: matches!(error, MemoryError::AllocationOwnershipRetained { .. }),
             memory_cause: Some(error),
         }
     }
@@ -3996,4 +4002,30 @@ pub struct ProcessMemorySnapshot {
     pub mapped_bytes: u64,
     pub unattributed_bytes: u64,
     pub unknown_physical_allocations: usize,
+}
+
+#[cfg(test)]
+mod retained_error_tests {
+    use super::*;
+    #[test]
+    fn retained_backing_errors_keep_reservations_through_binding_error_conversion() {
+        let retained = MemoryError::AllocationOwnershipRetained {
+            tier: Tier::Device.name(),
+            requested: 64,
+            reason: "unpublished backing rollback did not prove release".into(),
+            outcome: Box::new(AllocationReleaseOutcome::completion_unknown(0, 64, 16)),
+        };
+        let step = AllocationStepError::from(BindingError::Memory(retained));
+        assert!(step.retain_reservations);
+        assert!(matches!(
+            step.memory_cause,
+            Some(MemoryError::AllocationOwnershipRetained { .. })
+        ));
+        let refused = AllocationStepError::from(MemoryError::BackingAllocationRefused {
+            tier: Tier::Device.name(),
+            requested: 64,
+            reason: "no ownership was created".into(),
+        });
+        assert!(!refused.retain_reservations);
+    }
 }

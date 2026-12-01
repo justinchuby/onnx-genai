@@ -161,7 +161,7 @@ fn shared_prefix_granule_charged_once_alive_until_last_and_nth_sharer_is_free() 
     for n in 0..(N - 1) {
         let ptr = tenants.pop().expect("tenant to drop");
         // SAFETY: each pointer came from this allocator and is still live.
-        unsafe { allocator.deallocate(ptr, tenant_bytes, 256) };
+        unsafe { assert!((allocator.release(ptr, tenant_bytes, 256)).is_complete()) };
         assert_eq!(
             governor.used(Tier::Device),
             granule as u64,
@@ -180,7 +180,7 @@ fn shared_prefix_granule_charged_once_alive_until_last_and_nth_sharer_is_free() 
     // teardown — mapping refcount reaching zero is the "alive until last" proof.
     let last = tenants.pop().expect("last tenant");
     // SAFETY: last live pointer from this allocator.
-    unsafe { allocator.deallocate(last, tenant_bytes, 256) };
+    unsafe { assert!((allocator.release(last, tenant_bytes, 256)).is_complete()) };
     let freed = pool.snapshot();
     assert_eq!(
         freed.mapped_bytes, 0,
