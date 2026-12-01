@@ -585,7 +585,7 @@ mod tests {
 
     #[test]
     fn a_canonical_version_prints_the_way_a_document_should_write_it() {
-        assert_eq!(SUPPORTED_SCHEMA_VERSION.to_string(), "v1.22");
+        assert_eq!(SchemaVersion::new(12, 34).to_string(), "v12.34");
         assert_eq!(INITIAL_SCHEMA_VERSION.to_string(), "v1.0");
     }
 
@@ -624,10 +624,15 @@ mod tests {
 
     #[test]
     fn a_newer_minor_is_refused_by_number_rather_than_by_field_name() {
-        let error = gate(Some("1.23")).expect_err("1.23 is newer than this build");
+        let newer = SchemaVersion::new(
+            SUPPORTED_SCHEMA_VERSION.major,
+            SUPPORTED_SCHEMA_VERSION.minor + 1,
+        );
+        let spelling = newer.to_string();
+        let error = gate(Some(&spelling)).expect_err("the next minor is newer than this build");
         let error = error.to_string();
         assert!(
-            error.contains("declares unsupported schema version v1.23"),
+            error.contains(&format!("declares unsupported schema version {newer}")),
             "{error}"
         );
         assert!(
@@ -703,7 +708,7 @@ mod tests {
             SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION
         );
         assert_eq!(
-            gate(Some("1.22")).expect("latest supported minor"),
+            gate(Some(&SUPPORTED_SCHEMA_VERSION.to_string())).expect("latest supported minor"),
             SUPPORTED_SCHEMA_VERSION
         );
     }

@@ -187,7 +187,9 @@ impl FusedMatMulBiasKernel {
             result.with_output("FusedMatMulBias", &mut outputs[0], |out, execution| {
                 // Bias conversion must finish before direct output is written.
                 let bias = to_dense_f32_widen("FusedMatMulBias", &inputs[2])?;
-                let geom = super::matmul::matmul_geometry(&inputs[0], &inputs[1])?;
+                // Shape validation remains unconditional; only platform fast paths
+                // consume the returned geometry.
+                let _geometry = super::matmul::matmul_geometry(&inputs[0], &inputs[1])?;
                 #[cfg_attr(
                     not(any(
                         target_os = "macos",
@@ -208,12 +210,12 @@ impl FusedMatMulBiasKernel {
                     && inputs[1].dtype == onnx_runtime_ir::DataType::Float16
                     && inputs[0].shape.len() >= 2
                     && inputs[1].shape.len() == 2
-                    && geom.is_unbatched_row()
+                    && _geometry.is_unbatched_row()
                 {
                     if let Some(bt) = self.prepack.transposed_b_half(
                         &inputs[1],
-                        geom.inner_dim(),
-                        geom.columns(),
+                        _geometry.inner_dim(),
+                        _geometry.columns(),
                         HalfFormat::F16,
                     )? {
                         let activation = self.prepack.dense(0, &inputs[0])?;
@@ -222,8 +224,8 @@ impl FusedMatMulBiasKernel {
                             &activation,
                             bt.as_slice(),
                             out,
-                            geom.inner_dim(),
-                            geom.columns(),
+                            _geometry.inner_dim(),
+                            _geometry.columns(),
                         );
                         decoded = true;
                     } else {
@@ -231,8 +233,8 @@ impl FusedMatMulBiasKernel {
                             &self.prepack,
                             &inputs[0],
                             &inputs[1],
-                            geom.inner_dim(),
-                            geom.columns(),
+                            _geometry.inner_dim(),
+                            _geometry.columns(),
                             out,
                         )?;
                     }
@@ -243,7 +245,7 @@ impl FusedMatMulBiasKernel {
                         &self.prepack,
                         &inputs[0],
                         &inputs[1],
-                        &geom,
+                        &_geometry,
                         out,
                     )?;
                 }
