@@ -4033,10 +4033,11 @@ mod tests {
         // NegativeLogLikelihoodLoss adds opset 12, 13, and 22 entries.
         // Det and ReverseSequence add one registration each, while MaxUnpool
         // adds three schema-version registrations.
+        // The private Softmax-first routed MoE adds one registration.
         assert_eq!(
             reg.len(),
             PHASE1_OPS.len()
-                + 150
+                + 151
                 + mlas_registrations
                 + onnx_runtime_ir::roi_align::VERSIONS.len()
                 + onnx_runtime_ep_api::reverse_sequence::VERSIONS.len()

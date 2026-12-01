@@ -35,8 +35,31 @@ fn norm_domain(domain: &str) -> &str {
     if domain == "ai.onnx" { "" } else { domain }
 }
 
+/// A selected factory's independently placeable expert program. Provider
+/// orchestration sees only a complete tensor graph; source arithmetic, bindings,
+/// routing and final publication stay with the factory that proved them.
+pub trait ExpertProgramBuilder: Send {
+    fn graph(&self) -> &onnx_runtime_ir::Graph;
+    fn experts(&self) -> usize;
+    fn finish(
+        self: Box<Self>,
+        body: Box<dyn Kernel>,
+        compiled_experts: &[usize],
+    ) -> Result<Box<dyn Kernel>>;
+}
+
 /// Creates kernels for a specific op.
 pub trait KernelFactory: Send + Sync {
+    /// Cold metadata-only capability. No source weight materialization, target
+    /// compilation or resource admission occurs during discovery.
+    fn expert_program(
+        &self,
+        _graph: &onnx_runtime_ir::Graph,
+        _node: &Node,
+    ) -> Result<Option<Box<dyn ExpertProgramBuilder>>> {
+        Ok(None)
+    }
+
     /// Immutable input delivery contract. The selected versioned factory must
     /// advertise host mapping only for slots its kernel can read on the CPU.
     /// This query performs no preparation, grants, or payload allocation.

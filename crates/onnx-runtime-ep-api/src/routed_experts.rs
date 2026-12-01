@@ -104,6 +104,61 @@ impl<'a> ExpertRoutes<'a> {
         active_experts: &'a mut [usize],
         fanout: NonZeroUsize,
     ) -> Result<Self> {
+        Self::group_selected(
+            decisions,
+            None,
+            order,
+            counts,
+            starts,
+            active_experts,
+            fanout,
+        )
+    }
+
+    /// Group exactly the caller's active-task mask, preserving full original
+    /// row/selection slots. The operator computes this mask using its own
+    /// semantics; grouping never guesses activity from zero/NaN/other weights.
+    /// Only the initialized active prefix of `order` is exposed. All decision
+    /// expert IDs are validated, including excluded slots. The mask is consumed
+    /// now, not retained or reevaluated during expert execution.
+    pub fn group_masked(
+        decisions: &'a [RouteDecision],
+        included: &[bool],
+        order: &'a mut [MaybeUninit<usize>],
+        counts: &'a mut [usize],
+        starts: &'a mut [usize],
+        active_experts: &'a mut [usize],
+        fanout: NonZeroUsize,
+    ) -> Result<Self> {
+        Self::group_selected(
+            decisions,
+            Some(included),
+            order,
+            counts,
+            starts,
+            active_experts,
+            fanout,
+        )
+    }
+
+    fn group_selected(
+        decisions: &'a [RouteDecision],
+        included: Option<&[bool]>,
+        order: &'a mut [MaybeUninit<usize>],
+        counts: &'a mut [usize],
+        starts: &'a mut [usize],
+        active_experts: &'a mut [usize],
+        fanout: NonZeroUsize,
+    ) -> Result<Self> {
+        if let Some(mask) = included
+            && mask.len() != decisions.len()
+        {
+            return Err(error(format!(
+                "active-task mask has {} slots for {} decisions; supply exactly one explicit activity bit per original contribution slot",
+                mask.len(),
+                decisions.len()
+            )));
+        }
         let experts = counts.len();
         if experts == 0
             || fanout.get() > experts
@@ -127,7 +182,9 @@ impl<'a> ExpertRoutes<'a> {
             let count = counts.get_mut(decision.expert).ok_or_else(|| error(format!(
                 "decision slot {slot} selects expert {}, outside 0..{experts}; validate routed IDs before executing expert programs", decision.expert
             )))?;
-            *count += 1; // bounded by the addressable decision slice
+            if included.is_none_or(|mask| mask[slot]) {
+                *count += 1; // bounded by the addressable decision slice
+            }
         }
         starts[0] = 0;
         let mut active = 0;
@@ -140,14 +197,18 @@ impl<'a> ExpertRoutes<'a> {
             counts[expert] = starts[expert];
         }
         for (slot, decision) in decisions.iter().enumerate() {
+            if included.is_some_and(|mask| !mask[slot]) {
+                continue;
+            }
             order[counts[decision.expert]].write(slot);
             counts[decision.expert] += 1;
         }
-        // SAFETY: the prefix counts partition all decision indices. Each index
-        // increments exactly one cursor; every bucket slot is initialized once.
+        let assignments = starts[experts];
+        // SAFETY: the prefix counts partition included decision indices. Each
+        // increments exactly one cursor; every exposed bucket slot is initialized once.
         // The exclusive input loan becomes immutable for the returned lifetime.
         let order =
-            unsafe { std::slice::from_raw_parts(order.as_ptr().cast::<usize>(), order.len()) };
+            unsafe { std::slice::from_raw_parts(order.as_ptr().cast::<usize>(), assignments) };
         for (ordinal, &expert) in active_experts[..active].iter().enumerate() {
             counts[ordinal] = starts[expert + 1] - starts[expert];
         }
@@ -160,7 +221,7 @@ impl<'a> ExpertRoutes<'a> {
                 experts: &active_experts[..active],
                 counts: &counts[..active],
                 indices: None,
-                assignments: decisions.len(),
+                assignments,
             },
         })
     }
@@ -183,6 +244,8 @@ impl<'a> ExpertRoutes<'a> {
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
+    /// Number of active tasks, which can be smaller than the full original
+    /// contribution-slot capacity when the source supplied an activity mask.
     pub fn route_count(&self) -> usize {
         self.order.len()
     }
@@ -195,6 +258,8 @@ impl<'a> ExpertRoutes<'a> {
     pub fn counts(&self) -> &ExpertGroupCounts<'_> {
         &self.counts
     }
+    /// Original k-wide selections, including masked slots. Execution must use
+    /// `groups()` for the frozen active set; this view preserves source order.
     pub fn row_selections(
         &self,
         row: usize,
@@ -242,7 +307,7 @@ pub struct ExpertGroup<'a> {
     order: &'a [usize],
     fanout: NonZeroUsize,
 }
-impl ExpertGroup<'_> {
+impl<'a> ExpertGroup<'a> {
     /// Identity of the complete expert program these tasks must execute.
     pub fn expert(&self) -> usize {
         self.expert
@@ -253,6 +318,30 @@ impl ExpertGroup<'_> {
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
+    /// Borrow this group's tasks for a token-row tile without rescanning its
+    /// other tasks, copying indices, or changing global expert/slot identity.
+    /// Stable buckets are ordered by original slot, so two binary searches
+    /// find the exact intersection. An empty tile publishes no expert group.
+    pub fn for_rows(&self, rows: std::ops::Range<usize>) -> Result<Option<ExpertGroup<'a>>> {
+        let row_count = self.decisions.len() / self.fanout.get();
+        if rows.start > rows.end || rows.end > row_count {
+            return Err(error(format!(
+                "expert {} row tile {:?} is outside 0..{row_count}; supply an ordered half-open range within the prepared snapshot",
+                self.expert, rows
+            )));
+        }
+        let start = self
+            .order
+            .partition_point(|&slot| slot / self.fanout.get() < rows.start);
+        let end = self
+            .order
+            .partition_point(|&slot| slot / self.fanout.get() < rows.end);
+        Ok((start != end).then_some(ExpertGroup {
+            order: &self.order[start..end],
+            ..*self
+        }))
+    }
+
     /// Full snapshot slot capacity for a disjoint contribution destination.
     /// A body result has `len()` rows, but each task writes its original slot.
     pub fn contribution_slots(&self) -> usize {
@@ -287,7 +376,21 @@ pub struct ExpertSubset<'a> {
     routes: &'a ExpertRoutes<'a>,
     counts: ExpertGroupCounts<'a>,
 }
-impl ExpertSubset<'_> {
+impl<'a> ExpertSubset<'a> {
+    /// Resolve one active-group ordinal in this snapshot and partition. Sorted
+    /// partition membership permits logarithmic lookup without scanning tasks.
+    pub fn group(&self, index: ExpertGroupIndex) -> Option<ExpertGroup<'a>> {
+        let &expert = self.routes.counts.experts.get(index.get())?;
+        if self
+            .counts
+            .indices
+            .is_some_and(|indices| indices.binary_search(&index).is_err())
+        {
+            return None;
+        }
+        Some(self.routes.expert_group(expert))
+    }
+
     pub fn counts(&self) -> &ExpertGroupCounts<'_> {
         &self.counts
     }
@@ -490,6 +593,175 @@ mod tests {
     }
 
     #[test]
+    fn masked_groups_keep_original_slots_and_use_only_the_explicit_activity_mask() {
+        let decisions = [
+            RouteDecision {
+                expert: 9,
+                weight: f32::from_bits(0x7fc00042),
+            },
+            RouteDecision {
+                expert: 5,
+                weight: 1e-9,
+            },
+            RouteDecision {
+                expert: 9,
+                weight: 0.25,
+            },
+            RouteDecision {
+                expert: 5,
+                weight: -0.0,
+            },
+            RouteDecision {
+                expert: 2,
+                weight: f32::INFINITY,
+            },
+            RouteDecision {
+                expert: 2,
+                weight: 0.75,
+            },
+        ];
+        let mut order = [MaybeUninit::uninit(); 6];
+        let mut counts = [usize::MAX; 10];
+        let mut starts = [usize::MAX; 11];
+        let mut experts = [usize::MAX; 10];
+        for mask in [
+            [false, false, true, false, true, false],
+            [false; 6],
+            // The generic grouping contract must also preserve explicitly
+            // included NaN, tiny and signed-zero weights without reclassification.
+            [true, true, false, true, false, false],
+        ] {
+            let routes = ExpertRoutes::group_masked(
+                &decisions,
+                &mask,
+                &mut order,
+                &mut counts,
+                &mut starts,
+                &mut experts,
+                NonZeroUsize::new(2).unwrap(),
+            )
+            .unwrap();
+            let expected: Vec<_> = decisions
+                .iter()
+                .enumerate()
+                .filter(|(slot, _)| mask[*slot])
+                .map(|(slot, d)| (d.expert, slot, slot / 2, d.weight.to_bits()))
+                .collect();
+            let mut actual: Vec<_> = routes
+                .groups()
+                .flat_map(|group| {
+                    assert_eq!(group.contribution_slots(), 6);
+                    group
+                        .iter()
+                        .map(|task| (group.expert(), task.slot, task.row, task.weight.to_bits()))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            actual.sort_by_key(|x| x.1);
+            assert_eq!(actual, expected);
+            assert_eq!(routes.route_count(), expected.len());
+            assert_eq!(routes.counts().assignments(), expected.len());
+            assert_eq!(routes.is_empty(), expected.is_empty());
+            assert_eq!(
+                routes
+                    .row_selections(0)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .1
+                    .to_bits(),
+                decisions[0].weight.to_bits()
+            );
+            assert_eq!(routes.selected_experts().contains(&5), mask[1] || mask[3]);
+        }
+    }
+
+    #[test]
+    fn row_tiles_intersect_stable_buckets_without_rebasing_expert_or_slot_ids() {
+        let decisions = [9, 2, 2, 9, 9, 5, 2, 9].map(|expert| RouteDecision { expert, weight: 1. });
+        let mask = [true, true, true, false, true, true, true, true];
+        let mut order = [MaybeUninit::uninit(); 8];
+        let mut counts = [0; 10];
+        let mut starts = [0; 11];
+        let mut experts = [0; 10];
+        let routes = ExpertRoutes::group_masked(
+            &decisions,
+            &mask,
+            &mut order,
+            &mut counts,
+            &mut starts,
+            &mut experts,
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .unwrap();
+        for group in routes.groups() {
+            let full: Vec<_> = group.iter().map(|task| (task.row, task.slot)).collect();
+            for (start, end) in [(0, 0), (0, 1), (1, 3), (3, 4), (4, 4), (0, 4)] {
+                let expected: Vec<_> = full
+                    .iter()
+                    .copied()
+                    .filter(|(row, _)| (start..end).contains(row))
+                    .collect();
+                let tile = group.for_rows(start..end).unwrap();
+                if let Some(tile) = tile {
+                    assert_eq!(tile.expert(), group.expert());
+                    assert_eq!(tile.contribution_slots(), 8);
+                    assert_eq!(
+                        tile.iter()
+                            .map(|task| (task.row, task.slot))
+                            .collect::<Vec<_>>(),
+                        expected
+                    );
+                    assert_eq!(
+                        tile.for_rows(0..4).unwrap().unwrap().len(),
+                        tile.len(),
+                        "a wider second intersection must not resurrect excluded tasks"
+                    );
+                } else {
+                    assert!(expected.is_empty());
+                }
+            }
+            for (start, end) in [(3, 2), (0, 5), (usize::MAX, usize::MAX)] {
+                let message = group.for_rows(start..end).err().unwrap().to_string();
+                assert!(
+                    message.contains("row tile") && message.contains("outside 0..4"),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn masked_group_rejects_wrong_mask_and_invalid_inactive_expert_ids() {
+        for (mask, expert, reason) in [
+            (&[][..], 0, "one explicit activity bit"),
+            (&[false][..], 2, "slot 0 selects expert 2, outside 0..2"),
+        ] {
+            let decisions = [RouteDecision {
+                expert,
+                weight: f32::NAN,
+            }];
+            let mut order = [MaybeUninit::uninit(); 1];
+            let mut counts = [0; 2];
+            let mut starts = [0; 3];
+            let mut experts = [0; 2];
+            let message = ExpertRoutes::group_masked(
+                &decisions,
+                mask,
+                &mut order,
+                &mut counts,
+                &mut starts,
+                &mut experts,
+                NonZeroUsize::new(1).unwrap(),
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(message.contains(reason), "{message}");
+        }
+    }
+
+    #[test]
     fn group_rejects_bad_geometry_and_expert_ids_without_publishing_a_plan() {
         let good = [RouteDecision {
             expert: 0,
@@ -660,6 +932,24 @@ mod tests {
             );
             assert_eq!(subset.is_empty(), expected.is_empty());
             assert_eq!(subset.groups().len(), expected.len());
+            for ordinal in [0, 1, 2, 3, usize::MAX] {
+                let expected_expert = routes
+                    .selected_experts()
+                    .get(ordinal)
+                    .copied()
+                    .filter(|expert| expected.iter().any(|&(id, _)| id == *expert));
+                let group = subset.group(ExpertGroupIndex::new(ordinal));
+                assert_eq!(group.map(|group| group.expert()), expected_expert);
+                if let Some(group) = group {
+                    assert_eq!(group.contribution_slots(), decisions.len());
+                    assert!(
+                        group
+                            .iter()
+                            .all(|task| decisions[task.slot].expert == group.expert())
+                    );
+                }
+            }
+
             for group in subset.groups() {
                 ids.push(group.expert());
                 for task in group.iter() {

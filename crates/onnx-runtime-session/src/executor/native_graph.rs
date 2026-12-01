@@ -294,6 +294,9 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         request: TensorBodyRequest<'_>,
         leaf_provider: Arc<dyn ExecutionProvider>,
     ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
+        if request.output_storage != onnx_runtime_ep_api::TensorBodyOutputStorage::KernelOwned {
+            return Err(EpError::KernelFailed("native tensor body owns Executor outputs and cannot execute into caller-provided storage; select a body compiler that supports borrowed destinations instead of admitting a sub-Executor per expert".into()));
+        }
         if !leaf_provider.device_id().is_host_accessible() {
             return Err(EpError::KernelFailed("native tensor-body compilation requires a host-accessible provider; use a device tensor-body compiler for device execution".into()));
         }

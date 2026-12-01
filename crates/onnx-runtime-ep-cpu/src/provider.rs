@@ -43,6 +43,12 @@ pub struct CpuExecutionProvider {
     initialized: bool,
     context: std::sync::Arc<CpuExecutionContext>,
     graph_compiler: Option<std::sync::Arc<dyn onnx_runtime_ep_api::GraphKernelCompiler>>,
+    expert_target: Option<std::sync::Arc<ExpertBodyTarget>>,
+}
+
+struct ExpertBodyTarget {
+    provider: std::sync::Arc<dyn ExecutionProvider>,
+    experts: Vec<usize>,
 }
 
 /// One immutable resource family shared by the facade and every native leaf.
@@ -141,6 +147,7 @@ impl CpuExecutionProvider {
                 memory: default_cpu_memory(),
             }),
             graph_compiler: None,
+            expert_target: None,
         }
     }
 
@@ -175,6 +182,71 @@ impl CpuExecutionProvider {
         self
     }
 
+    /// Explicit static expert placement for factories that export complete
+    /// programs. All other factories retain their ordinary CPU execution.
+    /// The target must compile caller-provided Host tensor boundaries. Native
+    /// leaf forks retain this policy without retaining the control-flow hook.
+    /// If an exporting factory rejects this source encoding, configuration
+    /// fails with its reason instead of silently changing requested placement.
+    pub fn fork_with_expert_body_provider(
+        &self,
+        provider: std::sync::Arc<dyn ExecutionProvider>,
+        mut experts: Vec<usize>,
+    ) -> Result<std::sync::Arc<Self>> {
+        if !self.initialized {
+            return Err(EpError::KernelFailed("initialize the CPU provider before forking an expert placement context; this fork must share the original initialized memory/workspace authorities".into()));
+        }
+        experts.sort_unstable();
+        if experts.is_empty() || experts.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(EpError::KernelFailed("compiled expert placement requires a nonempty set of distinct global expert IDs; supply each target expert once".into()));
+        }
+        Ok(std::sync::Arc::new(Self {
+            standalone: self.standalone,
+            device: self.device,
+            initialized: true,
+            context: self.context.clone(),
+            graph_compiler: self.graph_compiler.clone(),
+            expert_target: Some(std::sync::Arc::new(ExpertBodyTarget { provider, experts })),
+        }))
+    }
+
+    fn expert_builder(
+        &self,
+        graph: &onnx_runtime_ir::Graph,
+        node: &Node,
+    ) -> Result<Option<Box<dyn onnx_runtime_ep_api::ExpertProgramBuilder>>> {
+        let Some(opset) = graph.effective_opset(node) else {
+            return Ok(None);
+        };
+        let Some(factory) = self
+            .context
+            .registry
+            .lookup(&node.op_type, &node.domain, opset)
+        else {
+            return Ok(None);
+        };
+        let builder = factory.expert_program(graph, node).map_err(|source| {
+            EpError::KernelFailed(format!(
+                "expert program export for node #{} {}::{}: {source}",
+                node.id.0, node.domain, node.op_type
+            ))
+        })?;
+        if let (Some(builder), Some(target)) = (&builder, &self.expert_target)
+            && target
+                .experts
+                .last()
+                .is_some_and(|&id| id >= builder.experts())
+        {
+            return Err(EpError::KernelFailed(format!(
+                "node #{} expert placement {:?} is outside 0..{}; select global expert IDs valid for this node",
+                node.id.0,
+                target.experts,
+                builder.experts()
+            )));
+        }
+        Ok(builder)
+    }
+
     pub fn fork_for_native_execution(&self) -> Result<std::sync::Arc<Self>> {
         if !self.initialized {
             return Err(EpError::KernelFailed("cannot fork an uninitialized CPU execution context; initialize the provider before compiling native graphs".into()));
@@ -185,6 +257,7 @@ impl CpuExecutionProvider {
             initialized: true,
             context: std::sync::Arc::clone(&self.context),
             graph_compiler: None,
+            expert_target: self.expert_target.clone(),
         }))
     }
 
@@ -514,7 +587,7 @@ impl ExecutionProvider for CpuExecutionProvider {
     }
 
     fn claim_graph(&self, graph: &onnx_runtime_ir::Graph) -> Result<Vec<onnx_runtime_ir::NodeId>> {
-        match &self.graph_compiler {
+        let mut claims = match &self.graph_compiler {
             Some(compiler) => {
                 // Borrow a hook-free facade during discovery: no executor or
                 // workspace is built, and recursive capability queries terminate.
@@ -524,11 +597,20 @@ impl ExecutionProvider for CpuExecutionProvider {
                     initialized: self.initialized,
                     context: std::sync::Arc::clone(&self.context),
                     graph_compiler: None,
+                    expert_target: self.expert_target.clone(),
                 };
                 compiler.claim_graph(graph, &leaf)
             }
             None => Ok(Vec::new()),
+        }?;
+        if self.expert_target.is_some() {
+            for (id, node) in graph.nodes.iter() {
+                if self.expert_builder(graph, node)?.is_some() && !claims.contains(&id) {
+                    claims.push(id);
+                }
+            }
         }
+        Ok(claims)
     }
 
     fn get_graph_kernel(
@@ -537,6 +619,35 @@ impl ExecutionProvider for CpuExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if let Some(target) = &self.expert_target
+            && let Some(builder) = self.expert_builder(request.graph, request.node)?
+        {
+            if request.inputs != request.node.inputs.as_slice()
+                || shapes.len() != request.inputs.len()
+            {
+                return Err(EpError::KernelFailed(format!(
+                    "expert node #{} requires its original positional input boundary and matching shapes; preserve the selected factory's input slots",
+                    request.node.id.0
+                )));
+            }
+            let graph = builder.graph();
+            let nodes = graph
+                .topological_order()
+                .map_err(|error| EpError::KernelFailed(format!("expert body topology: {error}")))?;
+            let body =
+                target
+                    .provider
+                    .get_tensor_body_kernel(onnx_runtime_ep_api::TensorBodyRequest {
+                        output_storage:
+                            onnx_runtime_ep_api::TensorBodyOutputStorage::CallerProvided,
+                        scope: request.scope,
+                        graph,
+                        nodes: &nodes,
+                        inputs: &graph.inputs,
+                        outputs: &graph.outputs,
+                    })?;
+            return builder.finish(body, &target.experts);
+        }
         let compiler = self.graph_compiler.as_ref().ok_or_else(|| EpError::KernelFailed(format!(
             "CPU graph node #{} has no compiler; install a GraphKernelCompiler before claiming graph-backed nodes", request.node.id.0
         )))?;
@@ -3268,6 +3379,35 @@ mod graph_execution_context_tests {
                 "probe compiler deliberately stops before executing".into(),
             ))
         }
+    }
+
+    #[test]
+    fn expert_placement_forks_preserve_one_context_and_do_not_initialize_workspace() {
+        let root = CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_graph_compiler(Arc::new(ProbeCompiler));
+        let target =
+            Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
+        let configured = root
+            .fork_with_expert_body_provider(target, vec![1])
+            .unwrap();
+        let leaf = configured.fork_for_native_execution().unwrap();
+        assert!(root.expert_target.is_none());
+        assert!(Arc::ptr_eq(&root.context, &configured.context));
+        assert!(Arc::ptr_eq(&root.context, &leaf.context));
+        assert!(Arc::ptr_eq(
+            root.graph_compiler.as_ref().unwrap(),
+            configured.graph_compiler.as_ref().unwrap()
+        ));
+        assert!(leaf.graph_compiler.is_none());
+        assert!(Arc::ptr_eq(
+            configured.expert_target.as_ref().unwrap(),
+            leaf.expert_target.as_ref().unwrap()
+        ));
+        assert!(
+            root.context.local_workspace.get().is_none(),
+            "placement configuration cannot create an execution lane or resource grant"
+        );
     }
 
     #[test]
