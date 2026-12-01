@@ -687,7 +687,7 @@ impl QMoEKernel {
             let routes = ExpertRoutes::empty(self.attributes.k)?;
             return onnx_runtime_ep_api::routed_execution::dispatch_routed(
                 &routes,
-                &mut || {
+                &mut |_| {
                     drop(self.begin_route_operation(&fc1, &fc2, fc3.as_ref(), routes.counts())?);
                     write_dense_f32(&mut outputs[0], &[])
                 },
@@ -797,102 +797,115 @@ impl QMoEKernel {
                 .write_weighted(contributions)
         };
 
-        let mut execute = || -> Result<()> {
-            if let Some(cache_operation) = self.begin_route_operation(
-                fc1.metadata,
-                fc2.metadata,
-                fc3.as_ref().map(|weights| weights.metadata),
-                tasks.counts(),
-            )? {
-                // Every bank with an active operation or retained entry participates
-                // in the capacity proof. The operation freezes that registry until
-                // its worker finishes, so another layer cannot invalidate the proof
-                // by registering and admitting a previously unseen bank midway.
-                let prefetch_memory = if self.prefetch_experts && tasks.counts().len() > 1 {
-                    cache_operation.prefetch_memory(tasks.counts())?
-                } else {
-                    None
-                };
-                if let Some(prefetch_memory) = prefetch_memory {
-                    // Single-ahead prefetch pipeline: a dedicated worker leases
-                    // (and, on a miss, dequantizes) expert `n+1` while the main
-                    // thread computes expert `n`, overlapping the host-side
-                    // transfer with compute. Leases are still issued strictly in
-                    // ascending expert order (one request in flight). Combined with
-                    // the eviction-neutrality guard above, the existing cache
-                    // admission order and access-counter contract are preserved.
-                    // Concurrent payload-residency peaks may reflect the overlap.
-                    run_prefetched_expert_groups(
-                        tasks.groups().map(|group| (group.expert(), group)),
-                        |expert| {
-                            lease_route_first_expert(
-                                &cache_operation,
-                                expert,
+        let mut execute =
+            |schedule: onnx_runtime_ep_api::routed_experts::ExpertSchedule<'_>| -> Result<()> {
+                if let Some(cache_operation) = self.begin_route_operation(
+                    fc1.metadata,
+                    fc2.metadata,
+                    fc3.as_ref().map(|weights| weights.metadata),
+                    tasks.counts(),
+                )? {
+                    for subset in schedule.subsets() {
+                        if subset.is_empty() {
+                            continue;
+                        }
+                        // Every bank with an active operation or retained entry participates
+                        // in the capacity proof. The operation freezes that registry until
+                        // its worker finishes, so another layer cannot invalidate the proof
+                        // by registering and admitting a previously unseen bank midway.
+                        let prefetch_memory = if self.prefetch_experts && subset.counts().len() > 1
+                        {
+                            cache_operation.prefetch_memory(subset.counts())?
+                        } else {
+                            None
+                        };
+                        if let Some(prefetch_memory) = prefetch_memory {
+                            // Single-ahead prefetch pipeline: a dedicated worker leases
+                            // (and, on a miss, dequantizes) expert `n+1` while the main
+                            // thread computes expert `n`, overlapping the host-side
+                            // transfer with compute. Leases are still issued strictly in
+                            // ascending expert order within this subset (one request in
+                            // flight). All retains its original cache admission and
+                            // access-counter order; explicit partition order may change
+                            // the order across subsets.
+                            // Concurrent payload-residency peaks may reflect the overlap.
+                            run_prefetched_expert_groups(
+                                subset.groups().map(|group| (group.expert(), group)),
+                                |expert| {
+                                    lease_route_first_expert(
+                                        &cache_operation,
+                                        expert,
+                                        &fc1,
+                                        &fc2,
+                                        fc3.as_ref(),
+                                        &prefetch_memory,
+                                    )
+                                },
+                                |_expert, expert_tasks, weights| {
+                                    compute(expert_tasks, weights.view(), contributions)
+                                },
+                            )?;
+                        } else {
+                            let mut window = cache_operation.serial_streaming_window(
+                                subset.counts().len(),
                                 &fc1,
                                 &fc2,
                                 fc3.as_ref(),
-                                &prefetch_memory,
-                            )
-                        },
-                        |_expert, expert_tasks, weights| {
-                            compute(expert_tasks, weights.view(), contributions)
-                        },
-                    )?;
+                            );
+                            for expert_tasks in subset.groups() {
+                                let expert = expert_tasks.expert();
+                                if let Some(window) = &mut window {
+                                    window.with_expert(expert, |weights| {
+                                        compute(expert_tasks, weights, contributions)
+                                    })?;
+                                    continue;
+                                }
+                                let weights = lease_route_first_expert(
+                                    &cache_operation,
+                                    expert,
+                                    &fc1,
+                                    &fc2,
+                                    fc3.as_ref(),
+                                    &ExpertMemoryScope::OnDemand(self.host_cache.memory()),
+                                )?;
+                                compute(expert_tasks, weights.view(), contributions)?;
+                            }
+                        }
+                    }
                 } else {
-                    let mut window = cache_operation.serial_streaming_window(
-                        tasks.counts().len(),
-                        &fc1,
-                        &fc2,
-                        fc3.as_ref(),
-                    );
-                    for expert_tasks in tasks.groups() {
-                        let expert = expert_tasks.expert();
-                        if let Some(window) = &mut window {
-                            window.with_expert(expert, |weights| {
-                                compute(expert_tasks, weights, contributions)
-                            })?;
+                    for subset in schedule.subsets() {
+                        if subset.is_empty() {
                             continue;
                         }
-                        let weights = lease_route_first_expert(
-                            &cache_operation,
-                            expert,
-                            &fc1,
-                            &fc2,
-                            fc3.as_ref(),
-                            &ExpertMemoryScope::OnDemand(self.host_cache.memory()),
-                        )?;
-                        compute(expert_tasks, weights.view(), contributions)?;
-                    }
-                }
-            } else {
-                let mut window = SerialStreamingWindow::for_transient(
-                    tasks.counts().len(),
-                    self.host_cache.memory(),
-                    &fc1,
-                    &fc2,
-                    fc3.as_ref(),
-                )?;
-                for expert_tasks in tasks.groups() {
-                    let expert = expert_tasks.expert();
-                    if let Some(window) = &mut window {
-                        window.with_expert(expert, |weights| {
-                            compute(expert_tasks, weights, contributions)
-                        })?;
-                    } else {
-                        let weights = load_transient_expert(
-                            expert,
-                            &fc1,
-                            &fc2,
-                            fc3.as_ref(),
+                        let mut window = SerialStreamingWindow::for_transient(
+                            subset.counts().len(),
                             self.host_cache.memory(),
-                            false,
+                            &fc1,
+                            &fc2,
+                            fc3.as_ref(),
                         )?;
-                        compute(expert_tasks, weights.view(), contributions)?;
+                        for expert_tasks in subset.groups() {
+                            let expert = expert_tasks.expert();
+                            if let Some(window) = &mut window {
+                                window.with_expert(expert, |weights| {
+                                    compute(expert_tasks, weights, contributions)
+                                })?;
+                            } else {
+                                let weights = load_transient_expert(
+                                    expert,
+                                    &fc1,
+                                    &fc2,
+                                    fc3.as_ref(),
+                                    self.host_cache.memory(),
+                                    false,
+                                )?;
+                                compute(expert_tasks, weights.view(), contributions)?;
+                            }
+                        }
                     }
                 }
-            }
-            Ok(())
-        };
+                Ok(())
+            };
         onnx_runtime_ep_api::routed_execution::dispatch_routed(&tasks, &mut execute, driver)?;
         // All expert reads and the prefetch scope have ended. Bank A is at
         // least rows*hidden and is dead until it becomes the zero accumulator.
@@ -8143,7 +8156,14 @@ mod tests {
                     2 => return Err(error("injected driver rejection before compute")),
                     _ => {}
                 }
-                operation.run()?;
+                use onnx_runtime_ep_api::routed_experts::ExpertGroupIndex as Index;
+                match self.mode {
+                    6 => operation.run_partitions(&[&[Index::new(1)], &[], &[Index::new(0)]])?,
+                    7 => operation.run_partitions(&[&[Index::new(0)], &[Index::new(2)]])?,
+                    8 => operation.run_partitions(&[&[Index::new(0)], &[Index::new(0)]])?,
+                    9 => operation.run_partitions(&[&[Index::new(0)]])?,
+                    _ => operation.run()?,
+                }
                 match self.mode {
                     3 => Err(error("injected driver rejection after compute")),
                     4 => panic!("injected driver unwind after compute"),
@@ -8178,8 +8198,19 @@ mod tests {
             .execute_prepared(&inputs, &mut [expected.view_mut()])
             .unwrap();
         let expected = expected.to_f32();
-        for mode in 0..6 {
-            let compiled = kernel(&graph, node).unwrap();
+        for mode in 0..10 {
+            let books =
+                crate::kernels::testutil::RecordingGovernor::new_host((2 * H * H * 4) as u64);
+            let resources = crate::CpuMemoryResources::new(
+                books.weight_memory(onnx_runtime_memory_governor::HolderId::new(13)),
+                Default::default(),
+            )
+            .unwrap();
+            let provider = CpuExecutionProvider::with_resources(resources);
+            let compiled = provider.get_kernel(graph.node(node), &[], 1).unwrap();
+            // Governed construction mints a zero-byte authority anchor. Count
+            // only this execution's payload attempts and physical returns.
+            let issuer_before = (books.claims(), books.releases());
             let program = compiled
                 .routed_program()
                 .expect("factory declares a routed program");
@@ -8207,7 +8238,7 @@ mod tests {
                 program.execute_routed(&inputs, &mut [output.view_mut()], workspace, &mut driver)
             }));
             assert_eq!(driver.calls, usize::from(mode != 5));
-            if mode == 0 {
+            if mode == 0 || mode == 6 {
                 result.unwrap().unwrap();
                 assert_eq!(
                     output
@@ -8225,6 +8256,139 @@ mod tests {
                 }
                 assert_eq!(output.to_f32(), [91.; 2 * H]);
             }
+            let claims = books.claims() - issuer_before.0;
+            let releases = books.releases() - issuer_before.1;
+            assert_eq!(
+                claims, releases,
+                "mode {mode}: all transient expert grants must be returned"
+            );
+            assert_eq!(
+                onnx_runtime_memory_governor::MemoryGovernor::used(
+                    &books,
+                    onnx_runtime_memory_api::Tier::Host
+                ),
+                0
+            );
+            if [1, 2, 5, 7, 8, 9].contains(&mode) {
+                assert_eq!(
+                    claims, 0,
+                    "invalid/skipped partition plans must not load any expert"
+                );
+            } else {
+                assert_eq!(
+                    claims,
+                    if mode == 6 { 2 } else { 1 },
+                    "one serial payload allowance per actual coarse partition, not per routed row"
+                );
+            }
+        }
+    }
+    #[test]
+    fn subset_prefetch_loads_only_members_and_joins_before_next_partition() {
+        use onnx_runtime_ep_api::{
+            routed_execution::{RoutedDriver, RoutedOperation, dispatch_routed},
+            routed_experts::{ExpertGroupIndex as Index, ExpertSchedule, RouteDecision},
+        };
+        use std::{mem::MaybeUninit, num::NonZeroUsize};
+        struct Partitioned {
+            fail: bool,
+        }
+        impl RoutedDriver for Partitioned {
+            fn execute(&mut self, operation: RoutedOperation<'_>) -> Result<()> {
+                if self.fail {
+                    operation.run_partitions(&[
+                        &[Index::new(1)],
+                        &[Index::new(0)],
+                        &[Index::new(2)],
+                    ])
+                } else {
+                    operation.run_partitions(&[&[Index::new(1)], &[Index::new(0), Index::new(2)]])
+                }
+            }
+        }
+        for fail in [false, true] {
+            let decisions = [
+                RouteDecision {
+                    expert: 3,
+                    weight: 1.,
+                },
+                RouteDecision {
+                    expert: 11,
+                    weight: 1.,
+                },
+                RouteDecision {
+                    expert: 41,
+                    weight: 1.,
+                },
+            ];
+            let mut order = [MaybeUninit::uninit(); 3];
+            let mut counts = [0; 42];
+            let mut starts = [0; 43];
+            let mut active = [0; 42];
+            let routes = ExpertRoutes::group(
+                &decisions,
+                &mut order,
+                &mut counts,
+                &mut starts,
+                &mut active,
+                NonZeroUsize::new(1).unwrap(),
+            )
+            .unwrap();
+            let probe = Arc::new(PrefetchDriverProbe::default());
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let result = dispatch_routed(
+                &routes,
+                &mut |schedule: ExpertSchedule<'_>| {
+                    for subset in schedule.subsets() {
+                        assert_eq!(
+                            probe.live.load(Ordering::SeqCst),
+                            0,
+                            "prior subset must join and retire before advancing"
+                        );
+                        assert_eq!(subset.counts().len(), subset.groups().len());
+                        run_prefetched_expert_groups(
+                            subset.groups().map(|g| (g.expert(), g)),
+                            |expert| {
+                                probe.loaded.lock().unwrap().push(expert);
+                                let weight = PrefetchDriverWeight::new(expert, probe.clone());
+                                if expert == 41 {
+                                    ready_tx
+                                        .send(())
+                                        .map_err(|_| error("subset prefetch observer closed"))?;
+                                }
+                                Ok(weight)
+                            },
+                            |expert, group, weight| {
+                                assert_eq!(expert, group.expert());
+                                assert_eq!(expert, weight.expert);
+                                if !fail && expert == 3 {
+                                    ready_rx.recv_timeout(std::time::Duration::from_secs(5))
+                                        .map_err(|_|error("next subset member must load while current member is live"))?;
+                                    assert_eq!(probe.live.load(Ordering::SeqCst), 2);
+                                }
+                                if fail && expert == 3 {
+                                    return Err(error("injected subset body failure"));
+                                }
+                                probe.computed.lock().unwrap().push(expert);
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    Ok(())
+                },
+                &mut Partitioned { fail },
+            );
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(probe.live.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                *probe.loaded.lock().unwrap(),
+                if fail { vec![11, 3] } else { vec![11, 3, 41] }
+            );
+            assert_eq!(
+                *probe.computed.lock().unwrap(),
+                if fail { vec![11] } else { vec![11, 3, 41] }
+            );
+            assert_eq!(probe.peak.load(Ordering::SeqCst), if fail { 1 } else { 2 });
         }
     }
 }

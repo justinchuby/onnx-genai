@@ -28,29 +28,34 @@ pub struct RouteDecision {
 /// Distinct ascending expert membership and assignment counts. Private fields
 /// preserve validated membership. The standalone checked constructor also allows
 /// zero counts for accounting; executable snapshots expose only active experts.
+#[derive(Clone, Copy)]
 pub struct ExpertGroupCounts<'a> {
     experts: &'a [usize],
     counts: &'a [usize],
+    indices: Option<&'a [ExpertGroupIndex]>,
     assignments: usize,
 }
 impl ExpertGroupCounts<'_> {
     pub fn is_empty(&self) -> bool {
-        self.experts.is_empty()
+        self.len() == 0
     }
     pub fn len(&self) -> usize {
-        self.experts.len()
+        self.indices
+            .map_or(self.experts.len(), <[ExpertGroupIndex]>::len)
     }
     pub fn assignments(&self) -> usize {
         self.assignments
     }
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (usize, usize)> + Clone {
-        self.experts
-            .iter()
-            .copied()
-            .zip(self.counts.iter().copied())
+        (0..self.len()).map(move |ordinal| {
+            let index = self
+                .indices
+                .map_or(ordinal, |indices| indices[ordinal].get());
+            (self.experts[index], self.counts[index])
+        })
     }
     pub fn expert_ids(&self) -> impl ExactSizeIterator<Item = usize> + Clone {
-        self.experts.iter().copied()
+        self.iter().map(|(expert, _)| expert)
     }
     /// Validate an accounting view, including zero-count membership. This does
     /// not prove an execution set: use `ExpertRoutes::selected_experts` from the
@@ -68,6 +73,7 @@ impl ExpertGroupCounts<'_> {
         Ok(ExpertGroupCounts {
             experts,
             counts,
+            indices: None,
             assignments,
         })
     }
@@ -153,6 +159,7 @@ impl<'a> ExpertRoutes<'a> {
             counts: ExpertGroupCounts {
                 experts: &active_experts[..active],
                 counts: &counts[..active],
+                indices: None,
                 assignments: decisions.len(),
             },
         })
@@ -168,6 +175,7 @@ impl<'a> ExpertRoutes<'a> {
             counts: ExpertGroupCounts {
                 experts: &[],
                 counts: &[],
+                indices: None,
                 assignments: 0,
             },
         })
@@ -204,13 +212,18 @@ impl<'a> ExpertRoutes<'a> {
         })?;
         Ok(decisions.iter().map(|d| (d.expert, d.weight)))
     }
-    pub fn groups(&self) -> impl ExactSizeIterator<Item = ExpertGroup<'_>> + Clone {
-        self.counts.expert_ids().map(move |expert| ExpertGroup {
+    fn expert_group(&self, expert: usize) -> ExpertGroup<'_> {
+        ExpertGroup {
             expert,
             decisions: self.decisions,
             order: &self.order[self.starts[expert]..self.starts[expert + 1]],
             fanout: self.fanout,
-        })
+        }
+    }
+    pub fn groups(&self) -> impl ExactSizeIterator<Item = ExpertGroup<'_>> + Clone {
+        self.counts
+            .expert_ids()
+            .map(move |expert| self.expert_group(expert))
     }
 }
 #[derive(Clone, Copy)]
@@ -250,6 +263,129 @@ impl ExpertGroup<'_> {
             row: slot / self.fanout.get(),
             slot,
             weight: self.decisions[slot].weight,
+        })
+    }
+}
+
+/// Position in this snapshot's ascending active expert groups, never an expert
+/// ID or contribution slot. Validate a complete schedule before executing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExpertGroupIndex(usize);
+impl ExpertGroupIndex {
+    pub const fn new(index: usize) -> Self {
+        Self(index)
+    }
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// A borrowed view of real groups in one prepared routing snapshot. Counts and
+/// tasks share the same selection; original contribution slots are unchanged.
+#[derive(Clone, Copy)]
+pub struct ExpertSubset<'a> {
+    routes: &'a ExpertRoutes<'a>,
+    counts: ExpertGroupCounts<'a>,
+}
+impl ExpertSubset<'_> {
+    pub fn counts(&self) -> &ExpertGroupCounts<'_> {
+        &self.counts
+    }
+    pub fn is_empty(&self) -> bool {
+        self.counts.is_empty()
+    }
+    pub fn groups(&self) -> impl ExactSizeIterator<Item = ExpertGroup<'_>> + Clone {
+        self.counts
+            .expert_ids()
+            .map(move |expert| self.routes.expert_group(expert))
+    }
+}
+
+/// An immutable, complete assignment of active groups to coarse partitions.
+/// Default All borrows original counts without scanning or allocating. Explicit
+/// partitions are validated completely before any body or admission callback.
+#[derive(Clone, Copy)]
+pub struct ExpertSchedule<'a> {
+    routes: &'a ExpertRoutes<'a>,
+    partitions: Option<&'a [&'a [ExpertGroupIndex]]>,
+}
+impl<'a> ExpertSchedule<'a> {
+    pub fn all(routes: &'a ExpertRoutes<'a>) -> Self {
+        Self {
+            routes,
+            partitions: None,
+        }
+    }
+    pub fn partitioned(
+        routes: &'a ExpertRoutes<'a>,
+        partitions: &'a [&'a [ExpertGroupIndex]],
+    ) -> Result<Self> {
+        let groups = routes.counts.len();
+        let mut total = 0usize;
+        for (partition, indices) in partitions.iter().enumerate() {
+            if indices.windows(2).any(|p| p[0] >= p[1]) {
+                return Err(error(format!(
+                    "partition {partition} group indices must be distinct and ascending; use active-group ordinals rather than expert IDs"
+                )));
+            }
+            if let Some(index) = indices.last()
+                && index.get() >= groups
+            {
+                return Err(error(format!(
+                    "partition {partition} group index {} is outside 0..{groups}; index this snapshot's active groups, not the expert bank",
+                    index.get()
+                )));
+            }
+            total = total.checked_add(indices.len()).ok_or_else(|| {
+                error("partition membership count overflow; assign each active group once")
+            })?;
+        }
+        if total != groups {
+            return Err(error(format!(
+                "partitions contain {total} group memberships, expected {groups}; cover every active expert group exactly once before dispatch"
+            )));
+        }
+        // Sorted individual partitions plus no pairwise intersection and exact
+        // cardinality prove complete coverage. Coarse partition metadata is
+        // inspected once, without allocating a bitmap or per-expert owner.
+        for left in 0..partitions.len() {
+            for right in left + 1..partitions.len() {
+                let (a, b) = (partitions[left], partitions[right]);
+                let (mut i, mut j) = (0, 0);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp(&b[j]) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            return Err(error(format!(
+                                "active group index {} (expert {}) is assigned to partitions {left} and {right}; assign each group to exactly one partition",
+                                a[i].get(),
+                                routes.counts.experts[a[i].get()]
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            routes,
+            partitions: Some(partitions),
+        })
+    }
+    pub fn subsets(&self) -> impl ExactSizeIterator<Item = ExpertSubset<'_>> + Clone {
+        (0..self.partitions.map_or(1, <[&[ExpertGroupIndex]]>::len)).map(move |partition| {
+            let mut counts = self.routes.counts;
+            if let Some(partitions) = self.partitions {
+                let indices = partitions[partition];
+                counts.indices = Some(indices);
+                // Selected positions are distinct and in range; their sum is
+                // bounded by the original addressable route count.
+                counts.assignments = indices.iter().map(|index| counts.counts[index.get()]).sum();
+            }
+            ExpertSubset {
+                routes: self.routes,
+                counts,
+            }
         })
     }
 }
@@ -461,5 +597,92 @@ mod tests {
         assert!(empty.selected_experts().is_empty());
         assert_eq!(empty.groups().len(), 0);
         assert!(empty.row_selections(0).is_err());
+    }
+    #[test]
+    fn partition_views_preserve_sparse_ids_counts_and_original_slots() {
+        let decisions = [
+            RouteDecision {
+                expert: 9,
+                weight: 0.1,
+            },
+            RouteDecision {
+                expert: 2,
+                weight: 0.9,
+            },
+            RouteDecision {
+                expert: 5,
+                weight: 0.4,
+            },
+            RouteDecision {
+                expert: 9,
+                weight: 0.6,
+            },
+            RouteDecision {
+                expert: 2,
+                weight: -0.5,
+            },
+            RouteDecision {
+                expert: 5,
+                weight: 1.5,
+            },
+        ];
+        let mut order = [MaybeUninit::uninit(); 6];
+        let mut counts = [0; 10];
+        let mut starts = [0; 11];
+        let mut active = [0; 10];
+        let routes = ExpertRoutes::group(
+            &decisions,
+            &mut order,
+            &mut counts,
+            &mut starts,
+            &mut active,
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .unwrap();
+        let first = [ExpertGroupIndex::new(0), ExpertGroupIndex::new(2)];
+        let second = [ExpertGroupIndex::new(1)];
+        let parts = [&first[..], &[][..], &second[..]];
+        let schedule = ExpertSchedule::partitioned(&routes, &parts).unwrap();
+        assert_eq!(schedule.subsets().len(), 3);
+        let mut ids = Vec::new();
+        let mut slots = Vec::new();
+        for (index, subset) in schedule.subsets().enumerate() {
+            let expected = match index {
+                0 => vec![(2, 2), (9, 2)],
+                1 => vec![],
+                _ => vec![(5, 2)],
+            };
+            assert_eq!(subset.counts().iter().collect::<Vec<_>>(), expected);
+            assert_eq!(subset.counts().len(), expected.len());
+            assert_eq!(
+                subset.counts().assignments(),
+                expected.iter().map(|(_, n)| n).sum::<usize>()
+            );
+            assert_eq!(subset.is_empty(), expected.is_empty());
+            assert_eq!(subset.groups().len(), expected.len());
+            for group in subset.groups() {
+                ids.push(group.expert());
+                for task in group.iter() {
+                    slots.push(task.slot);
+                    assert_eq!(task.row, task.slot / 2);
+                    assert_eq!(task.weight.to_bits(), decisions[task.slot].weight.to_bits());
+                    assert_eq!(group.expert(), decisions[task.slot].expert);
+                    assert_eq!(group.contribution_slots(), 6);
+                }
+            }
+        }
+        assert_eq!(ids, [2, 9, 5]);
+        assert_eq!(slots, [1, 4, 0, 3, 2, 5]);
+        let all = ExpertSchedule::all(&routes);
+        assert_eq!(all.subsets().len(), 1);
+        assert_eq!(
+            all.subsets()
+                .next()
+                .unwrap()
+                .counts()
+                .iter()
+                .collect::<Vec<_>>(),
+            [(2, 2), (5, 2), (9, 2)]
+        );
     }
 }

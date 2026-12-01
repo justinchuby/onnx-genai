@@ -4598,3 +4598,57 @@ operation-wide device resources and existing completion/fence ownership, while
 preserving the distinct standard-graph routed arithmetic contracts.
 
 Existing lazy paging still binds complete weight tensors before this scope; an exact requested set alone does not implement selective expert page-in or establish VRAM savings. Stock CPU does not mint a new residency guard.
+
+### Borrowed expert subsets and complete coarse partition schedules
+
+`RoutedOperation::run_partitions` now accepts explicit active-group ordinals
+(`ExpertGroupIndex`), distinct from expert IDs and contribution slots. It first
+validates every partition's sorted, unique, in-range indices, then disjointness
+and complete coverage of the active groups. An invalid last partition cannot
+start the first partition's body or weight admission. Empty partitions mean no
+work; an empty snapshot accepts zero partitions. Default `run()` still creates
+one All view, without partition validation or assignment recounting.
+
+The private scoped callback runs once with a sealed `ExpertSchedule`. Its
+`ExpertSubset` views borrow original decisions and bucket indices. Indexed count
+views expose matching `len`, assignment totals, membership and task groups; no
+route is recomputed or contribution slot renumbered. A complete expert group,
+including all routed rows, remains indivisible, preserving decoded-block reuse.
+No payload, bitmap, metadata Vec, pool or executor is allocated by the schedule.
+Explicit-plan validation inspects coarse partition metadata; it is not intended
+as a per-row, per-tile or per-expert scheduling policy.
+
+Production QMoE establishes its original layer cache operation and root routing
+metrics once, with registry membership frozen through every subset. Inside each
+subset it uses the actual subset counts for prefetch capacity and selected
+payload grants, and passes only those groups to the existing loader/body.
+Prefetch workers join and windows retire before the next subset. All subsets use
+the same previously admitted projection/contribution workspace. Final output
+still folds original route slots after the entire schedule succeeds.
+
+Explicit partitions may change global cache access/admission order and the
+choice of dense versus streamed execution under pressure. Each serial partition
+may require its own transient payload allowance, so partitioning does not imply
+unchanged issuer counts or universal bitwise parity under a constrained budget.
+All retains its original single-window/prefetch policy. The governed witness
+subtracts the initialization-only zero-byte authority anchor, then proves one
+payload allowance for All, two for two real coarse partitions, complete returns,
+and zero payload attempts for skipped, missing, duplicate or late-invalid plans.
+A fixed dense reverse-partition execution matches original result bits.
+
+Sparse-ID API tests verify subset counts and original row/slot/weight bits.
+The existing Host prefetch driver consumes sealed subset groups, with a handshake
+proving the next member is loaded while the current one remains live. It loads
+only members of that subset, retires them before advancing, and a middle failure
+prevents a later subset from starting. This is Host lifecycle evidence, not GPU
+load/compute overlap evidence. Existing cache, refill, warm workspace/issuer,
+alias and budget checks continue to cover All.
+
+These are real provider-local CPU subset executions. There is still one CPU
+body callback, not independently compiled CPU/GPU bodies or device placement.
+Earlier Host source snapshots may copy complete strided banks, and existing lazy
+paging still binds complete tensors before this scope. This change therefore
+makes no selective device-page-in, VRAM-saving, GPU numeric or performance claim.
+The next boundary must preserve deferred source ownership through routing,
+compile complete provider-local expert bodies, and page selected expert slices
+under operation-wide device resources and existing fence settlement.
