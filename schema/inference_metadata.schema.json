@@ -812,8 +812,22 @@
             "null"
           ]
         },
+        "epsilon_placement": {
+          "description": "Per-feature epsilon placement: `inside_sqrt` (default) or `after_sqrt`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "frame_count": {
           "description": "Spectral frame selection: `hop_floor` (default) or `complete_windows`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "frame_selection": {
+          "description": "Per-feature statistics frame extent: `intersecting_hop_bins` (default) or `complete_hop_bins`.",
           "type": [
             "string",
             "null"
@@ -837,6 +851,28 @@
           "minItems": 1,
           "type": [
             "array",
+            "null"
+          ]
+        },
+        "log_base": {
+          "description": "Raw mel logarithm: `base10` (default) or `natural`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mel_floor": {
+          "description": "Positive finite float32 mel energy floor (default 1e-10).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "mel_floor_mode": {
+          "description": "Mel floor arithmetic: `clamp` (default) or `add`.",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -898,6 +934,13 @@
             "null"
           ]
         },
+        "projection": {
+          "description": "Spectrum used by `log_mel`: `power` (default) or `magnitude`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "sample_rate": {
           "description": "Target sample rate in Hz for a `resample` operation, and the analysis\nrate a mel filterbank is built for.",
           "format": "uint32",
@@ -919,6 +962,15 @@
           "description": "Fixed target length in samples or frames for a `pad`/`trim` operation.",
           "format": "uint",
           "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "variance_correction": {
+          "description": "Per-feature variance denominator is selected frames minus this correction (default0).",
+          "format": "uint",
+          "minimum": 0,
           "type": [
             "integer",
             "null"

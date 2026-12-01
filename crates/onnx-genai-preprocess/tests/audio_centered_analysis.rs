@@ -152,6 +152,8 @@ fn fixed_frames_and_source_clip_bound_follow_the_selected_frame_geometry() {
         for hop in [1, 2, 3] {
             for count in [1, 2, 4] {
                 let extractor = LogMelExtractor::from_config(LogMelConfig {
+                    projection: onnx_genai_preprocess::audio::SpectrumProjection::Power,
+                    logarithm: onnx_genai_preprocess::audio::MelLogarithm::default(),
                     window: AnalysisWindow {
                         function: WindowFunction::Rectangular,
                         sampling: WindowSampling::Periodic,

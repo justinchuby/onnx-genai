@@ -154,7 +154,7 @@ pub struct DecodedAudio {
 }
 
 /// Inspectable window / Slaney analysis geometry, supplied by a package.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LogMelConfig {
     /// Window coefficients and periodic/symmetric sampling, separate from FFT padding.
     pub window: AnalysisWindow,
@@ -162,11 +162,97 @@ pub struct LogMelConfig {
     pub center_padding: CenterPadding,
     /// Determines whether the final complete centered window is retained.
     pub frame_count: AnalysisFrameCount,
+    /// Validated mel energy floor and logarithm, separate from normalization.
+    pub logarithm: MelLogarithm,
+    /// Power or magnitude spectrum projected through the mel filters.
+    pub projection: SpectrumProjection,
     pub n_mels: usize,
     pub sample_rate: u32,
     pub n_fft: usize,
     pub hop_length: usize,
     pub win_length: usize,
+}
+
+/// Logarithm of floored mel energy, before any feature normalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MelLogBase {
+    Natural,
+    Base10,
+}
+impl MelLogBase {
+    fn from_declared(value: Option<&str>) -> Result<Self, AudioPreprocessError> {
+        match value {
+            None | Some("base10") => Ok(Self::Base10),
+            Some("natural") => Ok(Self::Natural),
+            other => Err(AudioPreprocessError::InvalidConfig(format!(
+                "log_base {other:?} is unsupported; declare natural or base10"
+            ))),
+        }
+    }
+}
+
+/// Floor arithmetic is selected independently of the logarithm base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MelFloorMode {
+    Clamp,
+    Add,
+}
+impl MelFloorMode {
+    fn from_declared(value: Option<&str>) -> Result<Self, AudioPreprocessError> {
+        match value {
+            None | Some("clamp") => Ok(Self::Clamp),
+            Some("add") => Ok(Self::Add),
+            other => Err(AudioPreprocessError::InvalidConfig(format!(
+                "mel_floor_mode {other:?} is unsupported; declare clamp or add"
+            ))),
+        }
+    }
+}
+
+/// A positive, finite mel floor with explicit arithmetic. Private fields keep
+/// invalid log domains out of compiled extractors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MelLogarithm {
+    base: MelLogBase,
+    floor_mode: MelFloorMode,
+    floor: f32,
+}
+impl Default for MelLogarithm {
+    fn default() -> Self {
+        Self {
+            base: MelLogBase::Base10,
+            floor_mode: MelFloorMode::Clamp,
+            floor: 1e-10,
+        }
+    }
+}
+impl MelLogarithm {
+    pub fn new(
+        base: MelLogBase,
+        floor_mode: MelFloorMode,
+        floor: f32,
+    ) -> Result<Self, AudioPreprocessError> {
+        if !floor.is_finite() || floor <= 0.0 {
+            return Err(AudioPreprocessError::InvalidConfig(format!(
+                "mel_floor {floor} must be positive and finite float32; choose a representable positive floor"
+            )));
+        }
+        Ok(Self {
+            base,
+            floor_mode,
+            floor,
+        })
+    }
+    fn apply(self, energy: f32) -> f32 {
+        let energy = match self.floor_mode {
+            MelFloorMode::Clamp => energy.max(self.floor),
+            MelFloorMode::Add => energy + self.floor,
+        };
+        match self.base {
+            MelLogBase::Natural => energy.ln(),
+            MelLogBase::Base10 => energy.log10(),
+        }
+    }
 }
 
 /// Centered FFT boundary independent of the analysis window coefficients.
@@ -214,8 +300,8 @@ struct AnalysisFrames {
 }
 
 /// A compiled, explicit projection of the one-sided complex FFT.
-#[derive(Debug, Clone, Copy)]
-enum SpectrumProjection {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpectrumProjection {
     Power,
     Magnitude,
 }
@@ -225,7 +311,7 @@ impl SpectrumProjection {
             Some("power") => Ok(Self::Power),
             Some("magnitude") => Ok(Self::Magnitude),
             other => Err(AudioPreprocessError::InvalidConfig(format!(
-                "spectrogram requires explicit mode: power or magnitude; got {other:?}; declare one supported projection"
+                "spectral projection requires explicit mode: power or magnitude; got {other:?}; declare spectrogram mode or log_mel projection as power or magnitude"
             ))),
         }
     }
@@ -461,6 +547,8 @@ pub struct LogMelExtractor {
     sample_rate: u32,
     analysis: SpectrumAnalysis,
     mel_filters: Vec<f32>,
+    logarithm: MelLogarithm,
+    projection: SpectrumProjection,
 }
 impl fmt::Debug for LogMelExtractor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -468,6 +556,8 @@ impl fmt::Debug for LogMelExtractor {
             .field("n_mels", &self.n_mels)
             .field("sample_rate", &self.sample_rate)
             .field("analysis", &self.analysis)
+            .field("logarithm", &self.logarithm)
+            .field("projection", &self.projection)
             .finish_non_exhaustive()
     }
 }
@@ -554,6 +644,8 @@ impl LogMelExtractor {
     /// Mel bins and target sample rate remain caller supplied.
     pub fn new(n_mels: usize, sample_rate: u32) -> Result<Self, AudioPreprocessError> {
         Self::from_config(LogMelConfig {
+            projection: SpectrumProjection::Power,
+            logarithm: MelLogarithm::default(),
             center_padding: CenterPadding::Reflect,
             frame_count: AnalysisFrameCount::HopFloor,
             window: AnalysisWindow {
@@ -572,6 +664,8 @@ impl LogMelExtractor {
     pub fn from_config(config: LogMelConfig) -> Result<Self, AudioPreprocessError> {
         let LogMelConfig {
             window,
+            logarithm,
+            projection,
             center_padding,
             frame_count,
             n_mels,
@@ -608,6 +702,8 @@ impl LogMelExtractor {
             sample_rate,
             analysis,
             mel_filters,
+            logarithm,
+            projection,
         })
     }
 
@@ -627,6 +723,17 @@ impl LogMelExtractor {
     ) -> Result<LogMelFeatures, AudioPreprocessError> {
         let resampled = resample(samples, input_sample_rate, self.sample_rate)?;
         self.extract_resampled(&resampled)
+    }
+
+    /// Resamples and computes the declared log-mel features without applying
+    /// the normalized `extract` API's additional feature transform.
+    pub fn extract_log(
+        &self,
+        samples: &[f32],
+        input_sample_rate: u32,
+    ) -> Result<LogMelFeatures, AudioPreprocessError> {
+        let resampled = resample(samples, input_sample_rate, self.sample_rate)?;
+        self.extract_log_resampled(&resampled)
     }
 
     /// Pads with silence or truncates to 30 seconds at the configured rate.
@@ -734,21 +841,20 @@ impl LogMelExtractor {
         features.try_reserve_exact(count).map_err(|error|AudioPreprocessError::InvalidConfig(format!("allocate {count} log-mel feature values: {error}; shorten audio or free host memory")))?;
         features.resize(count, 0.0);
         self.analysis
-            .for_each_frame(samples, SpectrumProjection::Power, |frame, power| {
+            .for_each_frame(samples, self.projection, |frame, power| {
                 for mel in 0..self.n_mels {
                     let filter = &self.mel_filters[mel * power.len()..(mel + 1) * power.len()];
                     let energy = filter
                         .iter()
                         .zip(power)
                         .map(|(weight, magnitude)| weight * magnitude)
-                        .sum::<f32>()
-                        .max(1e-10);
-                    features[mel * n_frames + frame] = energy.log10();
+                        .sum::<f32>();
+                    features[mel * n_frames + frame] = self.logarithm.apply(energy);
                 }
             })?;
 
         if features.iter().any(|value| !value.is_finite()) {
-            return Err(AudioPreprocessError::InvalidConfig("log-mel power/log values are nonfinite; reduce waveform amplitude or rescale before analysis".into()));
+            return Err(AudioPreprocessError::InvalidConfig("log-mel energy/floor/log values are nonfinite; reduce waveform amplitude or mel_floor, or rescale before analysis".into()));
         }
         Ok(LogMelFeatures {
             data: features,
@@ -2035,6 +2141,8 @@ mod geometry_tests {
             (32, 7, 17, 44100, 9),
         ] {
             let extractor = LogMelExtractor::from_config(LogMelConfig {
+                projection: SpectrumProjection::Power,
+                logarithm: MelLogarithm::default(),
                 center_padding: CenterPadding::Reflect,
                 frame_count: AnalysisFrameCount::HopFloor,
                 window: AnalysisWindow {
@@ -2108,6 +2216,8 @@ mod geometry_tests {
             (4, 8000, 16, 4, 0),
         ] {
             let error = LogMelExtractor::from_config(LogMelConfig {
+                projection: SpectrumProjection::Power,
+                logarithm: MelLogarithm::default(),
                 center_padding: CenterPadding::Reflect,
                 frame_count: AnalysisFrameCount::HopFloor,
                 window: AnalysisWindow {
@@ -2136,6 +2246,8 @@ mod geometry_tests {
         // reported error also pins mel admission before analysis construction.
         for n_fft in [16, isize::MAX as usize] {
             let error = LogMelExtractor::from_config(LogMelConfig {
+                projection: SpectrumProjection::Power,
+                logarithm: MelLogarithm::default(),
                 center_padding: CenterPadding::Reflect,
                 frame_count: AnalysisFrameCount::HopFloor,
                 window: AnalysisWindow {
@@ -2158,6 +2270,8 @@ mod geometry_tests {
     #[test]
     fn thirty_second_padding_uses_the_declared_target_rate() {
         let extractor = LogMelExtractor::from_config(LogMelConfig {
+            projection: SpectrumProjection::Power,
+            logarithm: MelLogarithm::default(),
             center_padding: CenterPadding::Reflect,
             frame_count: AnalysisFrameCount::HopFloor,
             window: AnalysisWindow {
