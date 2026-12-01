@@ -20,7 +20,7 @@
 //!   partitions the GEMM and runs the tiles across the process Rayon pool — but
 //!   kept opt-in (not an automatic default) pending a later slice.
 //!
-//! The batched / broadcast / 1-D-vector handling in [`matmul_dense`] is
+//! The batched / broadcast / 1-D-vector handling in [`matmul_dense_into`] is
 //! backend-agnostic; only the inner 2-D tile GEMM changes. The session also
 //! marks graph-initializer inputs so this kernel can safely prepack constants.
 
