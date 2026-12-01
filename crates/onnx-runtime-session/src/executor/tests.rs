@@ -14887,7 +14887,7 @@ fn nested_gemm_workspace_graph() -> Graph {
 
 #[test]
 fn nested_gemm_borrows_and_grows_the_real_parent_peak() {
-    for local_bytes in [16, 32] {
+    for local_bytes in [16, 48] {
         let ep =
             Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
         let mut executor = Executor::build(
@@ -14921,8 +14921,8 @@ fn nested_gemm_borrows_and_grows_the_real_parent_peak() {
                 &[3.; 4]
             );
             let owner = executor.workspaces.active_mut().step.as_ref().unwrap();
-            assert!(owner.bytes >= local_bytes.max(24));
-            if local_bytes == 32 {
+            assert!(owner.bytes >= local_bytes.max(40));
+            if local_bytes == 48 {
                 assert_eq!(owner.buffer.as_ptr(), original);
             }
             for child in executor
@@ -14949,7 +14949,7 @@ fn nested_gemm_uses_step_peak_without_clobbering_persistent_workspace() {
         let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
-            persistent_bytes + 24,
+            persistent_bytes + 40,
             0,
         )));
         let manager = ProcessMemoryManager::new().unwrap();
@@ -14998,7 +14998,7 @@ fn nested_gemm_uses_step_peak_without_clobbering_persistent_workspace() {
                     .as_ref()
                     .unwrap()
                     .bytes,
-                24
+                40
             );
             let outputs = executor.run(&inputs).unwrap();
             assert_eq!(outputs[0].try_as_slice_f32().unwrap(), &[3.; 4]);
@@ -15039,7 +15039,7 @@ fn sequential_gemm_layouts_share_managed_peak_and_reuse_on_next_run() {
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
-        32,
+        80,
         0,
     )));
     let manager = ProcessMemoryManager::new().unwrap();
@@ -15094,8 +15094,8 @@ fn sequential_gemm_layouts_share_managed_peak_and_reuse_on_next_run() {
         .unwrap();
     assert_eq!(
         requirement.step().capacity.minimum(),
-        32,
-        "max(24,32), not their sum"
+        80,
+        "max(24+32,32+48), not their sum"
     );
     let identity = manager.snapshot().unwrap().allocations[0].identity;
     for _ in 0..8 {
@@ -15109,11 +15109,11 @@ fn sequential_gemm_layouts_share_managed_peak_and_reuse_on_next_run() {
         let snapshot = manager.snapshot().unwrap();
         assert_eq!(snapshot.allocations.len(), 1);
         assert_eq!(snapshot.allocations[0].identity, identity);
-        assert_eq!(manager.process_used(Tier::Host), 32);
-        assert_eq!(books.used(Tier::Host), 32);
+        assert_eq!(manager.process_used(Tier::Host), 80);
+        assert_eq!(books.used(Tier::Host), 80);
     }
     drop(executor);
-    pool.trim_idle(32).unwrap();
+    pool.trim_idle(80).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
 }
 

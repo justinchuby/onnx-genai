@@ -1386,6 +1386,7 @@ impl KernelFactory for MatMulFactory {
 /// Picks the backend via [`CpuBackend::auto_detect`] (`docs/architecture/ORT2.md` §25.2):
 /// `SimdX86` when supported by the host, otherwise the pure-Rust blocked GEMM.
 /// The result is bit-plausible across backends within f32 tolerance.
+#[cfg(test)]
 pub(crate) fn gemm(
     a: &[f32],
     b: &[f32],
@@ -1429,7 +1430,80 @@ fn gemm_packed(
 /// activation B, or `M <= 1`. `M = 1` is excluded because packing needs row
 /// reuse to pay for itself and the decode GEMV is already at parity with ORT.
 #[cfg(feature = "mlas")]
-pub(crate) fn try_packed_half_prefill(
+pub(crate) struct PackedHalfPrefill<'a> {
+    activation: DenseOperand<'a>,
+    packed: Arc<GrantedWeight<mlas_sys::PackedB>>,
+    m: usize,
+    k: usize,
+    n: usize,
+    elements: usize,
+}
+#[cfg(feature = "mlas")]
+impl PackedHalfPrefill<'_> {
+    pub(crate) fn output_elements(&self) -> usize {
+        self.elements
+    }
+    pub(crate) fn run(self, output: &mut [f32]) -> Result<()> {
+        if output.len() != self.elements {
+            return Err(EpError::KernelFailed(format!(
+                "packed half prefill M={} K={} N={} requires {} f32 output values, received {}; bind the complete staged result",
+                self.m,
+                self.k,
+                self.n,
+                self.elements,
+                output.len()
+            )));
+        }
+        gemm_packed(
+            &self.activation,
+            self.packed.payload(),
+            output,
+            self.m,
+            self.k,
+            self.n,
+        )
+    }
+}
+#[cfg(feature = "mlas")]
+pub(crate) fn prepare_packed_half_prefill<'a>(
+    prepack: &MatMulPrepack,
+    backend: CpuBackend,
+    a: &'a TensorView,
+    b: &TensorView,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<Option<PackedHalfPrefill<'a>>> {
+    if backend != CpuBackend::Mlas
+        || m <= 1
+        || a.dtype != onnx_runtime_ir::DataType::Float16
+        || b.dtype != onnx_runtime_ir::DataType::Float16
+        || !b.is_contiguous()
+        || Some(b.numel()) != k.checked_mul(n)
+    {
+        return Ok(None);
+    }
+    let elements = m.checked_mul(n).filter(|&count| std::alloc::Layout::array::<f32>(count).is_ok()).ok_or_else(|| EpError::KernelFailed(format!("packed half prefill output [{m}, {n}] exceeds addressable f32 storage; reduce matrix dimensions")))?;
+    b.validate()?;
+    let Some(packed) = prepack.packed_b_from_half(b, k, n)? else {
+        return Ok(None);
+    };
+    let activation = prepack.dense(0, a)?;
+    if Some(activation.len()) != m.checked_mul(k) {
+        return Ok(None);
+    }
+    Ok(Some(PackedHalfPrefill {
+        activation,
+        packed,
+        m,
+        k,
+        n,
+        elements,
+    }))
+}
+
+#[cfg(all(test, feature = "mlas"))]
+fn packed_half_fixture_result(
     prepack: &MatMulPrepack,
     backend: CpuBackend,
     a: &TensorView,
@@ -1438,25 +1512,11 @@ pub(crate) fn try_packed_half_prefill(
     k: usize,
     n: usize,
 ) -> Result<Option<Vec<f32>>> {
-    if backend != CpuBackend::Mlas
-        || m <= 1
-        || a.dtype != onnx_runtime_ir::DataType::Float16
-        || b.dtype != onnx_runtime_ir::DataType::Float16
-        || !b.is_contiguous()
-        || b.numel() != k.saturating_mul(n)
-    {
-        return Ok(None);
-    }
-    b.validate()?;
-    let Some(packed) = prepack.packed_b_from_half(b, k, n)? else {
+    let Some(plan) = prepare_packed_half_prefill(prepack, backend, a, b, m, k, n)? else {
         return Ok(None);
     };
-    let a_dense = prepack.dense(0, a)?;
-    if a_dense.len() != m.saturating_mul(k) {
-        return Ok(None);
-    }
-    let mut result = vec![0.0f32; m * n];
-    gemm_packed(&a_dense, packed.payload(), &mut result, m, k, n)?;
+    let mut result = vec![0.; plan.output_elements()];
+    plan.run(&mut result)?;
     Ok(Some(result))
 }
 
@@ -3313,11 +3373,11 @@ impl MatMulKernel {
         }
 
         // f16 prefill through MLAS SGEMM on a once-widened, once-packed B.
-        // Shared with `Gemm`; see `try_packed_half_prefill`.
+        // Shared with `Gemm`; see `prepare_packed_half_prefill`.
         #[cfg(feature = "mlas")]
         if numel(&geom.batch_shape) <= 1
             && geom.b_promoted_rank == 2
-            && let Some(result) = try_packed_half_prefill(
+            && let Some(plan) = prepare_packed_half_prefill(
                 &self.prepack,
                 backend,
                 &inputs[0],
@@ -3327,6 +3387,8 @@ impl MatMulKernel {
                 geom.n,
             )?
         {
+            let mut result = vec![0.; plan.output_elements()];
+            plan.run(&mut result)?;
             return write_dense_f32_narrow("MatMul", &mut outputs[0], &result).map(|_| Some(0));
         }
 
@@ -9890,7 +9952,7 @@ mod tests {
         // memo, not of which backend auto-detection happens to pick here.
         let backend = crate::backend::CpuBackend::Mlas;
 
-        let first = try_packed_half_prefill(&prepack, backend, &a.view(), &b.view(), m, k, n)
+        let first = packed_half_fixture_result(&prepack, backend, &a.view(), &b.view(), m, k, n)
             .unwrap()
             .expect("a constant f16 B at M>1 must take the packed route");
         let packed_before = prepack
@@ -9900,7 +9962,7 @@ mod tests {
             .expect("the first call must populate the pack")
             .payload() as *const _;
 
-        let second = try_packed_half_prefill(&prepack, backend, &a.view(), &b.view(), m, k, n)
+        let second = packed_half_fixture_result(&prepack, backend, &a.view(), &b.view(), m, k, n)
             .unwrap()
             .expect("the second call must also take the packed route");
         let packed_after = prepack
@@ -9985,7 +10047,7 @@ mod tests {
         // every target rather than only where auto-detection picks MLAS.
         let backend = crate::backend::CpuBackend::Mlas;
         let served =
-            try_packed_half_prefill(&prepack, backend, &a.view(), &b_first.view(), m, k, n)
+            packed_half_fixture_result(&prepack, backend, &a.view(), &b_first.view(), m, k, n)
                 .unwrap()
                 .expect("the first weight builds and uses the pack");
         let want_first = naive_matmul(&a_data, &first, m, k, n);
@@ -9994,7 +10056,7 @@ mod tests {
         }
 
         let changed =
-            try_packed_half_prefill(&prepack, backend, &a.view(), &b_second.view(), m, k, n)
+            packed_half_fixture_result(&prepack, backend, &a.view(), &b_second.view(), m, k, n)
                 .unwrap()
                 .expect("a different weight must obtain its own preparation");
         let want_second = naive_matmul(&a_data, &second, m, k, n);
@@ -10006,9 +10068,10 @@ mod tests {
         }
         assert_ne!(changed, served);
         assert_eq!(prepack.weights.packed_b_from_half.activity().1, 2);
-        let again = try_packed_half_prefill(&prepack, backend, &a.view(), &b_first.view(), m, k, n)
-            .unwrap()
-            .unwrap();
+        let again =
+            packed_half_fixture_result(&prepack, backend, &a.view(), &b_first.view(), m, k, n)
+                .unwrap()
+                .unwrap();
         assert_eq!(again, served);
         assert_eq!(
             prepack.weights.packed_b_from_half.activity().1,
@@ -10038,7 +10101,7 @@ mod tests {
         );
         let mut prepack = MatMulPrepack::default();
         prepack.set_constant_inputs(&[false, true]);
-        let single_row = try_packed_half_prefill(
+        let single_row = packed_half_fixture_result(
             &prepack,
             crate::backend::CpuBackend::Mlas,
             &a.view(),
@@ -10063,7 +10126,7 @@ mod tests {
             &[2, k],
             &(0..2 * k).map(|i| (i % 5) as f32 / 8.0).collect::<Vec<_>>(),
         );
-        let two_rows = try_packed_half_prefill(
+        let two_rows = packed_half_fixture_result(
             &prepack,
             crate::backend::CpuBackend::Mlas,
             &a2.view(),
@@ -10150,7 +10213,7 @@ mod tests {
                     .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
                     .unwrap();
                 // Built with the non-default `mlas` feature, an x86 host
-                // auto-detects `CpuBackend::Mlas`, and `try_packed_half_prefill`
+                // auto-detects `CpuBackend::Mlas`, and `prepare_packed_half_prefill`
                 // claims contiguous f16 prefill before `try_matmul_half` is
                 // reached. bf16 has no such interception, and the shipped
                 // default artifact carries no MLAS at all -- so this is about

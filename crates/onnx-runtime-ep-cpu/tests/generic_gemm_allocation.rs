@@ -184,3 +184,124 @@ fn generic_matmul_borrows_weight_columns_without_large_allocations() {
         }
     }
 }
+
+#[test]
+fn gemm_uses_admitted_result_staging_without_tensor_sized_allocations() {
+    const TEST: &str = "gemm_uses_admitted_result_staging_without_tensor_sized_allocations";
+    if std::env::var_os("NXRT_GEMM_RESULT_ALLOCATION_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("NXRT_GEMM_RESULT_ALLOCATION_CHILD", "1")
+            .env("NXRT_CPU_GEMM_BACKEND", "generic")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("test {TEST} ... ok")));
+        return;
+    }
+    use onnx_runtime_ep_api::{KernelFactory, OutputMetadata, TensorMetadata, WorkspaceView};
+    use onnx_runtime_ep_cpu::kernels::gemm::GemmFactory;
+    use onnx_runtime_ir::{Attribute, Node, NodeId};
+    let (m, k, n) = (128usize, 3usize, 129usize);
+    let shape_a = [m, k];
+    let shape_b = [k, n];
+    let shape_y = [m, n];
+    let strides_a = [k as i64, 1];
+    let strides_b = [n as i64, 1];
+    let strides_y = [n as i64, 1];
+    let mut output = vec![123f32; m * n];
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .start_handler(|_| PARTICIPANT.with(|v| v.set(true)))
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let positive = observed_bytes(|| {
+            std::hint::black_box(vec![0u8; m * n * 4]);
+        });
+        assert!(
+            positive >= m * n * 4,
+            "allocator positive control must observe a tensor-sized allocation"
+        );
+        for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+            let a32 = vec![0.5f32; m * k];
+            let b32 = vec![0.25f32; k * n];
+            let a16 = vec![
+                if dtype == DataType::Float16 {
+                    half::f16::from_f32(0.5).to_bits()
+                } else {
+                    half::bf16::from_f32(0.5).to_bits()
+                };
+                m * k
+            ];
+            let b16 = vec![
+                if dtype == DataType::Float16 {
+                    half::f16::from_f32(0.25).to_bits()
+                } else {
+                    half::bf16::from_f32(0.25).to_bits()
+                };
+                k * n
+            ];
+            let a = if dtype == DataType::Float32 {
+                a32.as_ptr().cast()
+            } else {
+                a16.as_ptr().cast()
+            };
+            let b = if dtype == DataType::Float32 {
+                b32.as_ptr().cast()
+            } else {
+                b16.as_ptr().cast()
+            };
+            let views = [
+                TensorView::new(DevicePtr(a), dtype, &shape_a, &strides_a, DeviceId::cpu()),
+                TensorView::new(DevicePtr(b), dtype, &shape_b, &strides_b, DeviceId::cpu()),
+            ];
+            let metadata = [
+                TensorMetadata::new(dtype, &shape_a, true),
+                TensorMetadata::new(dtype, &shape_b, true),
+            ];
+            let mut node = Node::new(NodeId(0), "Gemm", vec![], vec![]);
+            node.attributes.insert("beta".into(), Attribute::Float(0.));
+            let kernel = GemmFactory::default()
+                .create(&node, &[shape_a.to_vec(), shape_b.to_vec()])
+                .unwrap();
+            let facts = [OutputMetadata::tensor(DataType::Float32, &shape_y)];
+            let request = kernel
+                .workspace_requirement_for_execution(&views, &[], &metadata, &facts, None)
+                .unwrap()
+                .require_ready()
+                .unwrap();
+            assert!(request.capacity.minimum() >= (m * n * 4) as u64);
+            let mut backing = vec![0u128; (request.capacity.preferred() as usize).div_ceil(16)];
+            let loan = WorkspaceView::new(
+                DevicePtrMut(backing.as_mut_ptr().cast()),
+                request.capacity.preferred() as usize,
+            );
+            for _ in 0..3 {
+                output.fill(123.);
+                let mut out = TensorMut::new(
+                    DevicePtrMut(output.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &shape_y,
+                    &strides_y,
+                    DeviceId::cpu(),
+                );
+                let count = observed_bytes(|| {
+                    kernel
+                        .execute_with_workspace(&views, std::slice::from_mut(&mut out), Some(loan))
+                        .unwrap()
+                });
+                assert_eq!(
+                    count, 0,
+                    "{dtype:?} must not allocate another tensor-sized result"
+                );
+                assert!(output.iter().all(|&v| v.to_bits() == 0.375f32.to_bits()));
+            }
+        }
+    });
+}
