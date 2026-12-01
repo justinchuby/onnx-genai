@@ -3,3 +3,4 @@
 - Use a distinct private workspace package identity without registry patching.
 - Preserve original registry source/license archives and maintained-source hashes.
 - Stage complete corresponding source into Cargo OUT_DIR for Python artifacts.
+- Add actual Split/token-ID/UTF-8-offset controls for Unicode Lu/Ll categories, including titlecase and Other_Lowercase counterexamples; tokenizer production semantics are unchanged.
