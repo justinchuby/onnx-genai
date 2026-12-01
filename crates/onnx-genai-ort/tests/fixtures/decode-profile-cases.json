@@ -1,0 +1,772 @@
+[
+  {
+    "profile": "gpt-2",
+    "ids": [
+      259,
+      32,
+      63
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "hello?"
+  },
+  {
+    "profile": "gpt-2",
+    "ids": [
+      259,
+      32,
+      63
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello?"
+  },
+  {
+    "profile": "gpt-2",
+    "ids": [
+      260,
+      259,
+      261
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "<bos>hello<eos>"
+  },
+  {
+    "profile": "gpt-2",
+    "ids": [
+      260,
+      259,
+      261
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello"
+  },
+  {
+    "profile": "gpt-2",
+    "ids": [
+      32,
+      39,
+      115
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "'s"
+  },
+  {
+    "profile": "gpt-2",
+    "ids": [
+      32,
+      39,
+      115
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "'s"
+  },
+  {
+    "profile": "gpt-2",
+    "ids": [
+      32,
+      39,
+      116
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " 't"
+  },
+  {
+    "profile": "gpt-2",
+    "ids": [
+      32,
+      39,
+      116
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " 't"
+  },
+  {
+    "profile": "gpt-2",
+    "ids": [
+      32,
+      39,
+      32
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "'"
+  },
+  {
+    "profile": "gpt-2",
+    "ids": [
+      32,
+      39,
+      32
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "'"
+  },
+  {
+    "profile": "llama3",
+    "ids": [
+      259,
+      32,
+      63
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "hello?"
+  },
+  {
+    "profile": "llama3",
+    "ids": [
+      259,
+      32,
+      63
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello?"
+  },
+  {
+    "profile": "llama3",
+    "ids": [
+      260,
+      259,
+      261
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "<bos>hello<eos>"
+  },
+  {
+    "profile": "llama3",
+    "ids": [
+      260,
+      259,
+      261
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello"
+  },
+  {
+    "profile": "llama3",
+    "ids": [
+      32,
+      39,
+      115
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "'s"
+  },
+  {
+    "profile": "llama3",
+    "ids": [
+      32,
+      39,
+      115
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "'s"
+  },
+  {
+    "profile": "llama3",
+    "ids": [
+      32,
+      39,
+      116
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " 't"
+  },
+  {
+    "profile": "llama3",
+    "ids": [
+      32,
+      39,
+      116
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " 't"
+  },
+  {
+    "profile": "llama3",
+    "ids": [
+      32,
+      39,
+      32
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "'"
+  },
+  {
+    "profile": "llama3",
+    "ids": [
+      32,
+      39,
+      32
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "'"
+  },
+  {
+    "profile": "qwen2",
+    "ids": [
+      259,
+      32,
+      63
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "hello ?"
+  },
+  {
+    "profile": "qwen2",
+    "ids": [
+      259,
+      32,
+      63
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello ?"
+  },
+  {
+    "profile": "qwen2",
+    "ids": [
+      260,
+      259,
+      261
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "<bos>hello<eos>"
+  },
+  {
+    "profile": "qwen2",
+    "ids": [
+      260,
+      259,
+      261
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello"
+  },
+  {
+    "profile": "qwen2",
+    "ids": [
+      32,
+      39,
+      115
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " 's"
+  },
+  {
+    "profile": "qwen2",
+    "ids": [
+      32,
+      39,
+      115
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " 's"
+  },
+  {
+    "profile": "qwen2",
+    "ids": [
+      32,
+      39,
+      116
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " 't"
+  },
+  {
+    "profile": "qwen2",
+    "ids": [
+      32,
+      39,
+      116
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " 't"
+  },
+  {
+    "profile": "qwen2",
+    "ids": [
+      32,
+      39,
+      32
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " ' "
+  },
+  {
+    "profile": "qwen2",
+    "ids": [
+      32,
+      39,
+      32
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " ' "
+  },
+  {
+    "profile": "stablelm2",
+    "ids": [
+      259,
+      32,
+      63
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "hello?"
+  },
+  {
+    "profile": "stablelm2",
+    "ids": [
+      259,
+      32,
+      63
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello?"
+  },
+  {
+    "profile": "stablelm2",
+    "ids": [
+      260,
+      259,
+      261
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "<bos>hello<eos>"
+  },
+  {
+    "profile": "stablelm2",
+    "ids": [
+      260,
+      259,
+      261
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello"
+  },
+  {
+    "profile": "stablelm2",
+    "ids": [
+      32,
+      39,
+      115
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "'s"
+  },
+  {
+    "profile": "stablelm2",
+    "ids": [
+      32,
+      39,
+      115
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "'s"
+  },
+  {
+    "profile": "stablelm2",
+    "ids": [
+      32,
+      39,
+      116
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " 't"
+  },
+  {
+    "profile": "stablelm2",
+    "ids": [
+      32,
+      39,
+      116
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " 't"
+  },
+  {
+    "profile": "stablelm2",
+    "ids": [
+      32,
+      39,
+      32
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "'"
+  },
+  {
+    "profile": "stablelm2",
+    "ids": [
+      32,
+      39,
+      32
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "'"
+  },
+  {
+    "profile": "qwen35",
+    "ids": [
+      259,
+      32,
+      63
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "hello ?"
+  },
+  {
+    "profile": "qwen35",
+    "ids": [
+      259,
+      32,
+      63
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello ?"
+  },
+  {
+    "profile": "qwen35",
+    "ids": [
+      260,
+      259,
+      261
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "<bos>hello<eos>"
+  },
+  {
+    "profile": "qwen35",
+    "ids": [
+      260,
+      259,
+      261
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello"
+  },
+  {
+    "profile": "qwen35",
+    "ids": [
+      32,
+      39,
+      115
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " 's"
+  },
+  {
+    "profile": "qwen35",
+    "ids": [
+      32,
+      39,
+      115
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " 's"
+  },
+  {
+    "profile": "qwen35",
+    "ids": [
+      32,
+      39,
+      116
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " 't"
+  },
+  {
+    "profile": "qwen35",
+    "ids": [
+      32,
+      39,
+      116
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " 't"
+  },
+  {
+    "profile": "qwen35",
+    "ids": [
+      32,
+      39,
+      32
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " ' "
+  },
+  {
+    "profile": "qwen35",
+    "ids": [
+      32,
+      39,
+      32
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " ' "
+  },
+  {
+    "profile": "bloom",
+    "ids": [
+      259,
+      32,
+      63
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "hello?"
+  },
+  {
+    "profile": "bloom",
+    "ids": [
+      259,
+      32,
+      63
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello?"
+  },
+  {
+    "profile": "bloom",
+    "ids": [
+      260,
+      259,
+      261
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "<bos>hello<eos>"
+  },
+  {
+    "profile": "bloom",
+    "ids": [
+      260,
+      259,
+      261
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello"
+  },
+  {
+    "profile": "bloom",
+    "ids": [
+      32,
+      39,
+      115
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "'s"
+  },
+  {
+    "profile": "bloom",
+    "ids": [
+      32,
+      39,
+      115
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "'s"
+  },
+  {
+    "profile": "bloom",
+    "ids": [
+      32,
+      39,
+      116
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " 't"
+  },
+  {
+    "profile": "bloom",
+    "ids": [
+      32,
+      39,
+      116
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " 't"
+  },
+  {
+    "profile": "bloom",
+    "ids": [
+      32,
+      39,
+      32
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "'"
+  },
+  {
+    "profile": "bloom",
+    "ids": [
+      32,
+      39,
+      32
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "'"
+  },
+  {
+    "profile": "viking",
+    "ids": [
+      259,
+      32,
+      63
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "hello ?"
+  },
+  {
+    "profile": "viking",
+    "ids": [
+      259,
+      32,
+      63
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello ?"
+  },
+  {
+    "profile": "viking",
+    "ids": [
+      260,
+      259,
+      261
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "<bos>hello<eos>"
+  },
+  {
+    "profile": "viking",
+    "ids": [
+      260,
+      259,
+      261
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello"
+  },
+  {
+    "profile": "viking",
+    "ids": [
+      32,
+      39,
+      115
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " 's"
+  },
+  {
+    "profile": "viking",
+    "ids": [
+      32,
+      39,
+      115
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " 's"
+  },
+  {
+    "profile": "viking",
+    "ids": [
+      32,
+      39,
+      116
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " 't"
+  },
+  {
+    "profile": "viking",
+    "ids": [
+      32,
+      39,
+      116
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " 't"
+  },
+  {
+    "profile": "viking",
+    "ids": [
+      32,
+      39,
+      32
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " ' "
+  },
+  {
+    "profile": "viking",
+    "ids": [
+      32,
+      39,
+      32
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " ' "
+  }
+]

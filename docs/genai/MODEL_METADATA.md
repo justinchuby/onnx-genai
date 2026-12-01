@@ -208,8 +208,11 @@ allocation accounting. Neither tokenizer source format infers an executable grap
 For a raw byte-BPE vocabulary, use `format: gguf_vocabulary` instead. This
 requires `tokenizer.ggml.model: gpt2`, the complete byte alphabet in
 `tokenizer.ggml.tokens`, and `tokenizer.ggml.merges`. The declared
-`tokenizer.ggml.pre` selects the `gpt-2`, `default`, `llama3`, or `qwen2`
-algorithm profile; absent or empty pre uses the upstream default profile.
+`tokenizer.ggml.pre` selects the explicitly registered algorithm profile.
+The registry supports 46 upstream declarations, including GPT-2, Llama 3,
+Qwen 2/3.5, digit-first, Falcon, Bloom, Viking, and DeepSeek Coder rules,
+with the cleanup/BOS defaults of each declaration. Absent or empty pre uses
+the upstream default profile.
 Other vocabulary algorithms and profiles currently fail explicitly. Token
 attributes and Boolean prefix/BOS/EOS/cleanup metadata are honored; an enabled
 BOS/EOS policy requires an explicit in-range token ID. Duplicate vocabulary
