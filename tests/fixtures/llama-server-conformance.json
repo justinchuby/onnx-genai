@@ -642,7 +642,11 @@
         "lora_packed_native",
         "lora_packed_axes",
         "lora_packed_admission",
-        "lora_packed_http"
+        "lora_packed_http",
+        "gguf_metadata_scalars",
+        "gguf_metadata_arrays",
+        "gguf_metadata_invalid",
+        "gguf_metadata_tensor_bounds"
       ],
       "remaining": [
         "Bounded independent Native CPU owner pools are now source-linked; device/multi-sequence persistence, shared KV/weights and undeclared composite/plugin multi-owner execution remain open. These definitions are not fresh final-revision runtime results. Explicitly mapped PEFT/GGUF scalar F32/F16/BF16 and GGUF Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K factors, including mixed A/B encodings and finite signed nonzero source alpha under schema1.21, have source-linked synthetic Native CPU/F32 computation definitions and HTTP generation/raw embedding cases. These definitions do not establish fresh full-matrix execution, general model import, all GGUF encodings or device fusion. Ordinary Native CPU automatic target discovery and request-owned application now have source-linked numerical/HTTP definitions. Broader models/devices, other packed-base formats, unproved fused/composite or nonordinary adapters and storage/computation/state permutations remain required work.",
@@ -8284,6 +8288,50 @@
       "test": "composed_preemphasis_log_mel_sample_statistics_match_independent_references",
       "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU DSP/Native workflow, not full frontend/stream/device/transport/memory-governance acceptance.",
       "assertions": "Complete preemphasis\u2192symmetric Hann/zero-centered FFT\u2192natural log/additive floor\u2192sample-variance normalization across three odd/even FFT/window/hop geometries and two clip lengths, independent NumPy preemphasis bits plus f64 direct DFT/Slaney/Welford references; unchanged raw branches, masks and counts.",
+      "source_markers": []
+    },
+    "gguf_metadata_scalars": {
+      "kind": "rust",
+      "package": "onnx-runtime-loader",
+      "package_manifest": "crates/onnx-runtime-loader/Cargo.toml",
+      "source": "crates/onnx-runtime-loader/tests/gguf_metadata.rs",
+      "target": "test:gguf_metadata",
+      "test": "gguf_metadata_retains_all_scalar_wire_types_and_source_borrowing",
+      "execution_contract": "Source-linked borrowed GGUF metadata inspection only until revision-bound execution; not executable graph import, tokenizer construction, inference or HTTP acceptance.",
+      "assertions": "Every scalar GGUF wire type retained exactly, including signed/unsigned boundaries, signed zero, NaN payload bits and borrowed architecture/tokenizer UTF8 strings.",
+      "source_markers": []
+    },
+    "gguf_metadata_arrays": {
+      "kind": "rust",
+      "package": "onnx-runtime-loader",
+      "package_manifest": "crates/onnx-runtime-loader/Cargo.toml",
+      "source": "crates/onnx-runtime-loader/tests/gguf_metadata.rs",
+      "target": "test:gguf_metadata",
+      "test": "gguf_metadata_arrays_retain_types_order_empty_arrays_and_borrowed_strings",
+      "execution_contract": "Source-linked borrowed GGUF metadata inspection only until revision-bound execution; not executable graph import, tokenizer construction, inference or HTTP acceptance.",
+      "assertions": "Borrowed ordered arrays for every scalar element type, typed empty arrays, variable-length UTF8 tokenizer strings and payload-free Debug summaries.",
+      "source_markers": []
+    },
+    "gguf_metadata_invalid": {
+      "kind": "rust",
+      "package": "onnx-runtime-loader",
+      "package_manifest": "crates/onnx-runtime-loader/Cargo.toml",
+      "source": "crates/onnx-runtime-loader/tests/gguf_metadata.rs",
+      "target": "test:gguf_metadata",
+      "test": "gguf_metadata_rejects_invalid_types_booleans_utf8_counts_and_truncation",
+      "execution_contract": "Source-linked borrowed GGUF metadata inspection only until revision-bound execution; not executable graph import, tokenizer construction, inference or HTTP acceptance.",
+      "assertions": "Unknown/nested types, invalid bool/UTF8, count overflow, duplicate keys and every truncated string-array prefix fail with key context.",
+      "source_markers": []
+    },
+    "gguf_metadata_tensor_bounds": {
+      "kind": "rust",
+      "package": "onnx-runtime-loader",
+      "package_manifest": "crates/onnx-runtime-loader/Cargo.toml",
+      "source": "crates/onnx-runtime-loader/tests/gguf_metadata.rs",
+      "target": "test:gguf_metadata",
+      "test": "gguf_metadata_preserves_alignment_and_quantization_facts_alongside_tensor_ranges",
+      "execution_contract": "Source-linked borrowed GGUF metadata inspection only until revision-bound execution; not executable graph import, tokenizer construction, inference or HTTP acceptance.",
+      "assertions": "Retained UINT32 alignment/quantization facts preserve canonical tensor payload bounds and reject incorrectly typed framing configuration.",
       "source_markers": []
     }
   },

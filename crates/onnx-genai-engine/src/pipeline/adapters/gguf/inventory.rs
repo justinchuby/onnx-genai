@@ -47,7 +47,7 @@ fn discover(
     weight: &AdapterWeightArtifact,
     authority: &dyn MemoryGovernor,
 ) -> anyhow::Result<SourceFactors> {
-    let alpha = validate_metadata(&index.adapter_metadata, artifact, weight)?;
+    let alpha = validate_metadata(&index.metadata, artifact, weight)?;
     if let Some(alpha) = alpha
         && weight.scale_encoding == AdapterScaleEncoding::AlphaOverRank
     {

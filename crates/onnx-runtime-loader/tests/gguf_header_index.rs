@@ -97,7 +97,7 @@ fn gguf_framing_and_index_read_no_alignment_or_payload_and_match_real_views() {
         let index = gguf_index(&bytes[..header_len], bytes.len() as u64).unwrap();
         let views = gguf_views(&bytes).unwrap();
         assert_eq!(index.tensors.len(), views.tensors.len());
-        let GgufMetadataValue::Float32(alpha) = index.adapter_metadata["adapter.lora.alpha"] else {
+        let GgufMetadataValue::Float32(alpha) = index.metadata["adapter.lora.alpha"] else {
             panic!("alpha wire type was lost")
         };
         assert_eq!(alpha, -2.0);

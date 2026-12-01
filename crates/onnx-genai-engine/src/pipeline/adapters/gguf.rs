@@ -80,9 +80,9 @@ pub(super) fn validate_metadata<'a>(
             artifact.version
         ),
     }
-    for key in metadata.keys() {
+    for key in metadata.keys().filter(|key| key.starts_with("adapter.")) {
         ensure!(
-            matches!(*key, "general.type" | "adapter.type" | "adapter.lora.alpha"),
+            matches!(*key, "adapter.type" | "adapter.lora.alpha"),
             "GGUF adapter metadata {key:?} has unsupported semantics; aLoRA/DoRA and other numeric/activation variants cannot be silently treated as ordinary LoRA"
         );
     }
@@ -103,7 +103,7 @@ pub(super) fn load(
             artifact.identity, artifact.version, weight.location
         )
     })?;
-    let alpha = validate_metadata(&views.adapter_metadata, artifact, weight)?;
+    let alpha = validate_metadata(&views.metadata, artifact, weight)?;
     let mut used = HashSet::new();
     let mut targets = HashMap::new();
     for binding in bindings.iter() {

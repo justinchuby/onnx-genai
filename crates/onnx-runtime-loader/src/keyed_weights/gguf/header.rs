@@ -102,7 +102,7 @@ pub(super) fn metadata(
     }
     Ok(())
 }
-fn scalar_width(kind: u32) -> Option<usize> {
+pub(super) fn scalar_width(kind: u32) -> Option<usize> {
     Some(match kind {
         0 | 1 | 7 => 1,
         2 | 3 => 2,
