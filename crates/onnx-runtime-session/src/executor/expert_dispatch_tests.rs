@@ -183,6 +183,12 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
     let mut saturation = [false; 3];
     let mut observed_active = std::collections::BTreeSet::new();
     for iteration in 0..5 {
+        if !use_mlx {
+            EXPERT_BODY_TEST_CONTEXT.store(
+                if iteration == 1 { 4 } else { 1 },
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         let inputs: Vec<_> = fused
             .inputs
             .iter()
@@ -426,10 +432,21 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
                 .iter()
                 .map(|v| onnx_runtime_ep_api::TensorMetadata::new(v.dtype, v.shape, true))
                 .collect();
+            let output_metadata = [onnx_runtime_ep_api::OutputMetadata::from_view(&destination)];
+            let preparation = kernel
+                .workspace_requirement(&metadata, &output_metadata)
+                .unwrap();
+            assert_eq!(
+                preparation,
+                onnx_runtime_ep_api::WorkspacePreparation::Deferred
+            );
             let requirement = kernel
-                .workspace_requirement(
+                .workspace_requirement_for_execution(
+                    &views,
+                    std::slice::from_ref(&destination),
                     &metadata,
-                    &[onnx_runtime_ep_api::OutputMetadata::from_view(&destination)],
+                    &output_metadata,
+                    Some(preparation),
                 )
                 .unwrap()
                 .require_ready()
@@ -439,11 +456,15 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
             } else {
                 requirement.capacity.preferred()
             } as usize;
-            let mut storage = vec![0u128; capacity.div_ceil(16) + 1];
-            let loan = WorkspaceView::new(
-                onnx_runtime_ep_api::DevicePtrMut(storage.as_mut_ptr().cast()),
-                capacity,
-            );
+            let mut storage =
+                vec![
+                    0u128;
+                    (requirement.capacity.preferred() as usize + requirement.alignment + 16)
+                        .div_ceil(16)
+                ];
+            let base = storage.as_mut_ptr().cast::<u8>();
+            let base = base.wrapping_add(base.align_offset(requirement.alignment.max(16)));
+            let loan = WorkspaceView::new(onnx_runtime_ep_api::DevicePtrMut(base.cast()), capacity);
             let before = observed.calls.load(std::sync::atomic::Ordering::Relaxed);
             kernel
                 .execute_with_workspace(&views, std::slice::from_mut(&mut destination), Some(loan))
@@ -505,7 +526,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
                 let short = WorkspaceView::new(loan.ptr(), minimum - 1);
                 let misaligned = WorkspaceView::new(
                     onnx_runtime_ep_api::DevicePtrMut(
-                        storage.as_mut_ptr().cast::<u8>().wrapping_add(1).cast(),
+                        loan.ptr().0.cast::<u8>().wrapping_add(1).cast(),
                     ),
                     minimum,
                 );
@@ -608,6 +629,13 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
     }
     if mixed.is_some() {
         assert_eq!(
+            observed
+                .preparations
+                .load(std::sync::atomic::Ordering::Relaxed),
+            if use_mlx { 9 } else { 27 },
+            "three kernels cache rows 1..3; only independent target context changes 1 -> 4 -> 1 invalidate preparation"
+        );
+        assert_eq!(
             observed.compiles.load(std::sync::atomic::Ordering::Relaxed),
             3,
             "one target compile for direct, Executor and selected nested branch; never per expert or route update"
@@ -633,6 +661,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
 struct ExpertBodyObservation {
     calls: std::sync::atomic::AtomicUsize,
     compiles: std::sync::atomic::AtomicUsize,
+    preparations: std::sync::atomic::AtomicUsize,
     fail_after_compute: std::sync::atomic::AtomicBool,
 }
 struct ObservedExpertBody {
@@ -640,6 +669,42 @@ struct ObservedExpertBody {
     observation: Arc<ExpertBodyObservation>,
 }
 impl Kernel for ObservedExpertBody {
+    fn workspace_requirement(
+        &self,
+        inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        outputs: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspacePreparation> {
+        self.observation
+            .preparations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.workspace_requirement(inputs, outputs)
+    }
+    fn workspace_requirement_for_execution(
+        &self,
+        inputs: &[TensorView],
+        outputs: &[TensorMut],
+        metadata: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+        cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        self.inner.workspace_requirement_for_execution(
+            inputs,
+            outputs,
+            metadata,
+            output_metadata,
+            cached,
+        )
+    }
+    fn workspace_requirement_for_bound_execution(
+        &self,
+        workspace: Option<WorkspaceView>,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceRequirement> {
+        self.inner
+            .workspace_requirement_for_bound_execution(workspace)
+    }
+    fn discard_host_workspace_admission(&self) {
+        self.inner.discard_host_workspace_admission();
+    }
     fn execute(
         &self,
         inputs: &[TensorView],
@@ -653,10 +718,9 @@ impl Kernel for ObservedExpertBody {
         outputs: &mut [TensorMut],
         workspace: Option<WorkspaceView>,
     ) -> onnx_runtime_ep_api::Result<()> {
-        assert_eq!(
-            workspace.map(WorkspaceView::bytes),
-            Some(0),
-            "operation must explicitly forbid hidden Host scratch grants"
+        assert!(
+            workspace.is_some(),
+            "operation must explicitly lend scratch, forbidding hidden grants"
         );
         assert_eq!(
             inputs[1].byte_offset,
@@ -691,6 +755,13 @@ struct ObservedExpertProvider {
     observation: Arc<ExpertBodyObservation>,
 }
 impl ExecutionProvider for ObservedExpertProvider {
+    fn workspace_preparation_context(&self) -> onnx_runtime_ep_api::WorkspaceContextReader {
+        if self.zero_body {
+            onnx_runtime_ep_api::WorkspaceContextReader::new(test_body_context)
+        } else {
+            self.inner.workspace_preparation_context()
+        }
+    }
     fn name(&self) -> &str {
         "observed expert target"
     }
@@ -737,7 +808,7 @@ impl ExecutionProvider for ObservedExpertProvider {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Box::new(ObservedExpertBody {
             inner: if self.zero_body {
-                Box::new(ZeroExpertBody)
+                Box::new(ZeroExpertBody::default())
             } else {
                 self.inner.get_tensor_body_kernel(request)?
             },
@@ -780,8 +851,105 @@ impl ExecutionProvider for ObservedExpertProvider {
 
 // A protocol stub for the CPU CI fixture's proved-zero expert. Real GPU math
 // has a separate explicit hardware test; this does not simulate MLX arithmetic.
-struct ZeroExpertBody;
+#[derive(Default)]
+struct ZeroExpertBody {
+    prepared: std::cell::Cell<bool>,
+    rows: std::cell::Cell<usize>,
+}
+static EXPERT_BODY_TEST_CONTEXT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(1);
+fn test_body_context() -> onnx_runtime_ep_api::WorkspaceContextKey {
+    onnx_runtime_ep_api::WorkspaceContextKey::new(
+        EXPERT_BODY_TEST_CONTEXT.load(std::sync::atomic::Ordering::Relaxed) as u64,
+    )
+}
+fn test_body_scratch(rows: usize) -> std::alloc::Layout {
+    // Deliberately nonmonotone: querying only the largest batch underfunds R=2.
+    let (size, align) = match rows {
+        1 => (64, 64),
+        2 => (512, 128),
+        _ => (16, 16),
+    };
+    std::alloc::Layout::from_size_align(
+        size * EXPERT_BODY_TEST_CONTEXT.load(std::sync::atomic::Ordering::Relaxed),
+        align,
+    )
+    .unwrap()
+}
 impl Kernel for ZeroExpertBody {
+    fn workspace_requirement(
+        &self,
+        inputs: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        _: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspacePreparation> {
+        let layout = test_body_scratch(inputs[0].shape[0]);
+        Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
+            onnx_runtime_ep_api::WorkspaceRequirement {
+                capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.size() as u64),
+                alignment: layout.align(),
+                ..onnx_runtime_ep_api::WorkspaceRequirement::NONE
+            },
+        ))
+    }
+    fn workspace_requirement_for_execution(
+        &self,
+        _inputs: &[TensorView],
+        _outputs: &[TensorMut],
+        _metadata: &[onnx_runtime_ep_api::TensorMetadata<'_>],
+        _output_metadata: &[onnx_runtime_ep_api::OutputMetadata<'_>],
+        cached: Option<onnx_runtime_ep_api::WorkspacePreparation>,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceExecutionPreparation> {
+        assert!(
+            !self.prepared.replace(true),
+            "prior prepared plan must be consumed"
+        );
+        self.rows.set(_inputs[0].shape[0]);
+        if self.rows.get() == 2 {
+            Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Bind(
+                onnx_runtime_ep_api::WorkspaceRequirement {
+                    capacity: onnx_runtime_ep_api::CapacityRange::exact(16),
+                    alignment: 16,
+                    ..onnx_runtime_ep_api::WorkspaceRequirement::NONE
+                },
+            ))
+        } else {
+            Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
+                cached.unwrap().require_ready()?,
+            ))
+        }
+    }
+    fn workspace_requirement_for_bound_execution(
+        &self,
+        workspace: Option<WorkspaceView>,
+    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceRequirement> {
+        assert!(self.prepared.get());
+        assert_eq!(workspace.unwrap().bytes(), 16);
+        let layout = test_body_scratch(self.rows.get());
+        Ok(onnx_runtime_ep_api::WorkspaceRequirement {
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(layout.size() as u64),
+            alignment: layout.align(),
+            ..onnx_runtime_ep_api::WorkspaceRequirement::NONE
+        })
+    }
+    fn execute_with_workspace(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<WorkspaceView>,
+    ) -> onnx_runtime_ep_api::Result<()> {
+        assert!(
+            self.prepared.replace(false),
+            "live refinement must prepare each execution"
+        );
+        let layout = test_body_scratch(inputs[0].shape[0]);
+        let [scratch] = onnx_runtime_ep_api::WorkspaceLayout::new([layout])?.bind(workspace)?;
+        // SAFETY: checked exclusive Host scratch loan, valid extent/alignment.
+        unsafe {
+            std::slice::from_raw_parts_mut(scratch.ptr().0.cast::<u8>(), scratch.bytes())
+                .fill(0x5a);
+        }
+        self.execute(inputs, outputs)
+    }
     fn execute(
         &self,
         _: &[TensorView],
