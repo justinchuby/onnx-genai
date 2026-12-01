@@ -2051,8 +2051,10 @@ impl ScopedMemoryBinding {
     /// Coordinate reserve → allocate → provider commit/map → publish.
     ///
     /// `allocate` and `commit` run with no manager, registry, or governor lock
-    /// held. If either fails after allocation, rollback uses the Phase-4 owning
-    /// release and reports quarantine rather than manufacturing success.
+    /// held. A normal callback error rolls back through Phase-4 owning release.
+    /// A commit panic or retained error quarantines the known owner without
+    /// invoking physical release: submitted provider work may still be pending.
+    /// Its funding remains until confirmed context termination.
     pub fn allocate_with(
         &self,
         request: AllocationRequest,
@@ -2130,13 +2132,13 @@ impl ScopedMemoryBinding {
                 process_lease,
                 authority_lease,
                 "allocate",
-                Arc::from(
+                AllocationStepError::new(
                     "the allocation callback returned ownership issued by another scoped binding",
                 ),
             ));
         }
         if owner.len() != request.allocation_bytes || owner.alignment() != request.alignment {
-            let reason = Arc::<str>::from(
+            let reason = AllocationStepError::new(
                 "the allocation callback returned an owner with a different size or alignment",
             );
             return Err(self.rollback_after_failure(
@@ -2148,7 +2150,11 @@ impl ScopedMemoryBinding {
                 reason,
             ));
         }
-        let publication = match commit(&owner) {
+        let committed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| commit(&owner)))
+            .unwrap_or_else(|_| Err(AllocationStepError::retained(
+                "commit callback panicked; completion of provider work is unproven; retain backing and funding until confirmed context termination",
+            )));
+        let publication = match committed {
             Ok(publication) => publication,
             Err(error) => {
                 return Err(self.rollback_after_failure(
@@ -2157,7 +2163,7 @@ impl ScopedMemoryBinding {
                     process_lease,
                     authority_lease,
                     "commit",
-                    error.reason,
+                    error,
                 ));
             }
         };
@@ -2168,7 +2174,7 @@ impl ScopedMemoryBinding {
                 process_lease,
                 authority_lease,
                 "publish",
-                Arc::from(error.to_string()),
+                AllocationStepError::new(error.to_string()),
             ));
         }
         let mut request = request;
@@ -2204,7 +2210,7 @@ impl ScopedMemoryBinding {
                 process_lease,
                 authority_lease,
                 "publish",
-                Arc::from(error.to_string()),
+                AllocationStepError::new(error.to_string()),
             ));
         }
         let shared_physical = publication
@@ -2315,7 +2321,7 @@ impl ScopedMemoryBinding {
         process_lease: Option<ProcessQuotaLease>,
         authority_lease: Option<MemoryLease>,
         stage: &'static str,
-        reason: Arc<str>,
+        failure: AllocationStepError,
     ) -> AllocationTransactionError {
         let shared_physical = SharedPhysicalIdentity {
             manager: self.manager.id,
@@ -2355,7 +2361,15 @@ impl ScopedMemoryBinding {
             owner: Some(owner),
             settlement: AllocationSettlementToken::new(Arc::clone(&self.manager.book), charge),
         };
-        match managed.release_now() {
+        let reason = failure.reason;
+        let release = if failure.retain_reservations {
+            managed
+                .prepare_release()
+                .map(|prepared| prepared.quarantine(QuarantineReason::CompletionUnknown))
+        } else {
+            managed.release_now()
+        };
+        match release {
             Ok(outcome) if outcome.is_complete() => {
                 AllocationTransactionError::Step { stage, reason }
             }
@@ -2712,10 +2726,12 @@ impl AllocationStepError {
         }
     }
 
-    /// Report physical ownership that could not receive an allocation identity.
+    /// Report physical ownership whose completion or release is unproven.
     ///
-    /// The manager deliberately leaks provisional reservations rather than
-    /// manufacturing a refund for bytes the provider still owns.
+    /// During allocation, no owner may have been published, so the manager pins
+    /// provisional reservations and the mechanism. During commit, the known
+    /// owner is quarantined without invoking physical release. Neither path
+    /// manufactures a refund for bytes the provider may still use.
     pub fn retained(reason: impl Into<Arc<str>>) -> Self {
         Self {
             reason: reason.into(),
