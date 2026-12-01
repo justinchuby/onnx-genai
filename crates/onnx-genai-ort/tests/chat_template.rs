@@ -1,5 +1,95 @@
 use onnx_genai_ort::{ChatMessage, ChatTemplate, Tokenizer};
 
+/// End-relative indexing is needed by chat templates that inspect trailing text.
+/// Exercise the production renderer with both literals and runtime strings;
+/// expected Unicode positions are code points, including combining marks.
+#[test]
+fn jinja_string_negative_indices_follow_end_relative_character_positions() {
+    for (expression, content, expected) in [
+        ("'abc'", "unused", "c|b|a"),
+        ("messages[0].content", "abc", "c|b|a"),
+        (
+            "messages[0].content",
+            "a longer runtime string ending in é猫🙂",
+            "🙂|猫|é",
+        ),
+        ("messages[0].content", "e\u{301}🙂", "🙂|\u{301}|e"),
+    ] {
+        let source = format!(
+            "{{{{ {expression}[-1] }}}}|{{{{ {expression}[-2] }}}}|{{{{ {expression}[-3] }}}}"
+        );
+        let rendered = ChatTemplate::from_source(&source)
+            .render(&[ChatMessage::user(content)], None, false)
+            .unwrap();
+        assert_eq!(
+            rendered, expected,
+            "expression={expression}, content={content:?}"
+        );
+    }
+}
+
+#[test]
+fn jinja_string_index_bounds_are_undefined_without_signed_integer_overflow() {
+    let template = ChatTemplate::from_source(
+        "{% set value = messages[0].content[index] %}\
+         {% if value is undefined %}<undefined>{% else %}{{ value }}{% endif %}",
+    );
+    for (content, index, expected) in [
+        ("abc", -1_i64, "c"),
+        ("abc", -3, "a"),
+        ("abc", 0, "a"),
+        ("abc", -4, "<undefined>"),
+        ("abc", 3, "<undefined>"),
+        ("abc", i64::MIN, "<undefined>"),
+        ("abc", i64::MAX, "<undefined>"),
+        ("", -1, "<undefined>"),
+        ("", 0, "<undefined>"),
+        ("é猫🙂", -3, "é"),
+        ("é猫🙂", -4, "<undefined>"),
+    ] {
+        let kwargs = std::collections::BTreeMap::from([("index".into(), serde_json::json!(index))]);
+        let rendered = template
+            .render_with_kwargs(&[ChatMessage::user(content)], None, false, None, &kwargs)
+            .unwrap();
+        assert_eq!(rendered, expected, "content={content:?}, index={index}");
+    }
+}
+
+#[test]
+fn jinja_string_negative_indices_survive_concatenation_and_trailing_newline_guards() {
+    let reversed = ChatTemplate::from_source(
+        "{% set text = messages[0].content + suffix %}\
+         {% for offset in [-1, -2, -3] %}{{ text[offset] }}{% endfor %}",
+    );
+    for (prefix, suffix, expected) in [("a", "bc", "cba"), ("é", "猫🙂", "🙂猫é")] {
+        let kwargs =
+            std::collections::BTreeMap::from([("suffix".into(), serde_json::json!(suffix))]);
+        assert_eq!(
+            reversed
+                .render_with_kwargs(&[ChatMessage::user(prefix)], None, false, None, &kwargs)
+                .unwrap(),
+            expected
+        );
+    }
+
+    let newline_guard = ChatTemplate::from_source(
+        "{% set text = messages[-1].content %}\
+         {% if text and text[-1] != '\\n' %}{{ text }}\n{% else %}{{ text }}{% endif %}",
+    );
+    for (content, expected) in [
+        ("question", "question\n"),
+        ("question\n", "question\n"),
+        ("", ""),
+    ] {
+        assert_eq!(
+            newline_guard
+                .render(&[ChatMessage::user(content)], None, false)
+                .unwrap(),
+            expected
+        );
+    }
+}
+
 #[test]
 fn renders_qwen_chatml_with_generation_prompt() {
     let template =

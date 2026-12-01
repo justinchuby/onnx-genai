@@ -3,18 +3,14 @@ use super::*;
 use onnx_genai_metadata::{AdapterSourceParameterIdentity, AdapterSourceParameterStorage};
 use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
 
-#[derive(Clone, Copy)]
-enum StoredAxes {
-    OutIn,
-    InOut,
-}
+use onnx_runtime_ir::parameter_overlay::MatrixAxes;
 
 /// Resolved geometry of one factory-created parameter, never a name-only port.
 #[derive(Clone)]
 pub(crate) struct NativeParameterTarget {
     origin: Arc<()>,
     index: usize,
-    axes: StoredAxes,
+    axes: MatrixAxes,
     input_features: usize,
     output_features: usize,
 }
@@ -194,34 +190,42 @@ impl NativeDecodeSession {
         let source = ports.parameter().name();
         anyhow::ensure!(
             matches!(
-                ports.parameter().dtype(),
+                ports.parameter().output_dtype(),
                 DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float64
             ),
-            "Native parameter {source:?} base dtype {:?} has no proved overlay conversion capability; export a supported floating matrix or select an executor implementing that dtype",
-            ports.parameter().dtype()
+            "Native parameter {source:?} computation dtype {:?} has no proved overlay conversion capability; export a supported floating matrix or select an executor implementing that dtype",
+            ports.parameter().output_dtype()
         );
         let axes = match storage {
-            AdapterSourceParameterStorage::OutIn => StoredAxes::OutIn,
-            AdapterSourceParameterStorage::InOut => StoredAxes::InOut,
+            AdapterSourceParameterStorage::OutIn => MatrixAxes::OutIn,
+            AdapterSourceParameterStorage::InOut => MatrixAxes::InOut,
             AdapterSourceParameterStorage::MetadataProperty { metadata_property } => {
                 match ports.parameter().source_property(metadata_property)? {
-                    Some("out_in") => StoredAxes::OutIn,
-                    Some("in_out") => StoredAxes::InOut,
+                    Some("out_in") => MatrixAxes::OutIn,
+                    Some("in_out") => MatrixAxes::InOut,
                     value => anyhow::bail!(
-                        "Native parameter {source:?} source property {metadata_property:?} is {value:?}; preserve one explicit out_in/in_out physical storage-axis annotation, rather than guessing from dimensions"
+                        "Native parameter {source:?} source property {metadata_property:?} is {value:?}; preserve one explicit out_in/in_out coefficient-axis annotation, rather than guessing from dimensions"
                     ),
                 }
             }
         };
+        anyhow::ensure!(
+            ports
+                .parameter()
+                .required_axes()
+                .is_none_or(|required| required == axes),
+            "Native parameter {source:?} declares {axes:?} coefficient axes but its packed-source proof requires {:?}; declare the proven decoded coefficient orientation, independently of square dimensions or physical blob shape",
+            ports.parameter().required_axes()
+        );
         let expected = match axes {
-            StoredAxes::OutIn => (output_features, input_features),
-            StoredAxes::InOut => (input_features, output_features),
+            MatrixAxes::OutIn => (output_features, input_features),
+            MatrixAxes::InOut => (input_features, output_features),
         };
         anyhow::ensure!(
             input_features > 0
                 && output_features > 0
                 && expected == (ports.parameter().rows(), ports.parameter().columns()),
-            "Native parameter {source:?} stored geometry [{},{}] disagrees with declared source axes and logical [input={input_features},output={output_features}]; correct exporter provenance/storage metadata",
+            "Native parameter {source:?} coefficient geometry [{},{}] disagrees with declared source axes and logical [input={input_features},output={output_features}]; correct exporter provenance/storage metadata",
             ports.parameter().rows(),
             ports.parameter().columns()
         );
@@ -261,12 +265,12 @@ impl NativeDecodeSession {
             )?;
             anyhow::ensure!(
                 matches!(
-                    ports.parameter().dtype(),
+                    ports.parameter().output_dtype(),
                     DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float64
                 ),
                 "Native parameter {:?} dtype {:?} has no proved factor conversion capability; export a supported floating matrix or select an executor with that explicit capability",
                 ports.parameter().name(),
-                ports.parameter().dtype()
+                ports.parameter().output_dtype()
             );
             for factor in factors {
                 anyhow::ensure!(
@@ -310,7 +314,7 @@ impl NativeDecodeSession {
                 let mut offset=0;
                 for factor in factors.iter().filter(|f|f.scale != 0.0) {
                     for row in 0..rows { for r in 0..factor.rank {
-                        let value=match target.axes { StoredAxes::OutIn => f64::from(factor.b[row*factor.rank+r])*factor.scale, StoredAxes::InOut => f64::from(factor.a[r*target.input_features+row]) };
+                        let value=match target.axes { MatrixAxes::OutIn => f64::from(factor.b[row*factor.rank+r])*factor.scale, MatrixAxes::InOut => f64::from(factor.a[r*target.input_features+row]) };
                         write_factor(dtype,value,&mut bytes[(row*rank+offset+r)*width..][..width])?;
                     }}
                     offset+=factor.rank;
@@ -321,7 +325,7 @@ impl NativeDecodeSession {
                 let mut offset=0;
                 for factor in factors.iter().filter(|f|f.scale != 0.0) {
                     for r in 0..factor.rank { for column in 0..columns {
-                        let value=match target.axes { StoredAxes::OutIn => f64::from(factor.a[r*target.input_features+column]), StoredAxes::InOut => f64::from(factor.b[column*factor.rank+r])*factor.scale };
+                        let value=match target.axes { MatrixAxes::OutIn => f64::from(factor.a[r*target.input_features+column]), MatrixAxes::InOut => f64::from(factor.b[column*factor.rank+r])*factor.scale };
                         write_factor(dtype,value,&mut bytes[((offset+r)*columns+column)*width..][..width])?;
                     }}
                     offset+=factor.rank;

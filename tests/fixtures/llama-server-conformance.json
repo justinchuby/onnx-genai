@@ -109,7 +109,10 @@
         "jinja_replace_count",
         "jinja_replace_arguments",
         "jinja_replace_bool",
-        "jinja_replace_filter"
+        "jinja_replace_filter",
+        "jinja_negative_string_index",
+        "jinja_string_index_bounds",
+        "jinja_negative_string_composition"
       ],
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
@@ -631,10 +634,18 @@
         "lora_auto_sparse_reference_quota",
         "lora_auto_http_peft_collision",
         "lora_auto_http_ngram_maps",
-        "contextual_regex_lora_parameter_frames"
+        "contextual_regex_lora_parameter_frames",
+        "lora_packed_scalar",
+        "lora_packed_contract",
+        "lora_packed_half",
+        "lora_packed_decode_alias",
+        "lora_packed_native",
+        "lora_packed_axes",
+        "lora_packed_admission",
+        "lora_packed_http"
       ],
       "remaining": [
-        "Bounded independent Native CPU owner pools are now source-linked; device/multi-sequence persistence, shared KV/weights and undeclared composite/plugin multi-owner execution remain open. These definitions are not fresh final-revision runtime results. Explicitly mapped PEFT/GGUF scalar F32/F16/BF16 and GGUF Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K factors, including mixed A/B encodings and finite signed nonzero source alpha under schema1.21, have source-linked synthetic Native CPU/F32 computation definitions and HTTP generation/raw embedding cases. These definitions do not establish fresh full-matrix execution, general model import, all GGUF encodings or device fusion. Ordinary Native CPU automatic target discovery and request-owned application now have source-linked numerical/HTTP definitions. Broader models/devices, packed base matrices, unproved fused/composite or nonordinary adapters and storage/computation/state permutations remain required work.",
+        "Bounded independent Native CPU owner pools are now source-linked; device/multi-sequence persistence, shared KV/weights and undeclared composite/plugin multi-owner execution remain open. These definitions are not fresh final-revision runtime results. Explicitly mapped PEFT/GGUF scalar F32/F16/BF16 and GGUF Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K factors, including mixed A/B encodings and finite signed nonzero source alpha under schema1.21, have source-linked synthetic Native CPU/F32 computation definitions and HTTP generation/raw embedding cases. These definitions do not establish fresh full-matrix execution, general model import, all GGUF encodings or device fusion. Ordinary Native CPU automatic target discovery and request-owned application now have source-linked numerical/HTTP definitions. Broader models/devices, other packed-base formats, unproved fused/composite or nonordinary adapters and storage/computation/state permutations remain required work.",
         "PEFT patterns cover a bounded ASCII Python regex common subset with explicit binding authority; full Python regex/Unicode matching and broader model/storage permutations remain open; ordinary Native discovery consumes saved pairs rather than interpreting those unsupported PEFT module-selection forms. Linked definitions require fresh revision-bound execution."
       ]
     },
@@ -7901,6 +7912,139 @@
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "lora_packed_scalar": {
+      "kind": "rust",
+      "package": "onnx-runtime-session",
+      "package_manifest": "crates/onnx-runtime-session/Cargo.toml",
+      "source": "crates/onnx-runtime-session/tests/packed_parameter_overlay.rs",
+      "target": "test:packed_parameter_overlay",
+      "test": "packed_base_low_rank_updates_match_scalar_coefficients_tail_bias_alias_sites_and_masks",
+      "execution_contract": "Source-linked synthetic Native CPU MatMulNBits v1 packed-base LoRA definition; inspect exact revision-bound runtime receipts. No bare-GGUF graph import, all-device or arbitrary packed-format claim.",
+      "assertions": "Independent scalar decoded coefficients: 2/4/8-bit K19 N3 block16 tails, rank2, multi-row mask, bias, shared Identity source, exact raw B preservation and empty reset.",
+      "source_markers": []
+    },
+    "lora_packed_contract": {
+      "kind": "rust",
+      "package": "onnx-runtime-session",
+      "package_manifest": "crates/onnx-runtime-session/Cargo.toml",
+      "source": "crates/onnx-runtime-session/tests/packed_parameter_overlay.rs",
+      "target": "test:packed_parameter_overlay",
+      "test": "inconsistent_decode_contracts_and_dynamic_quantization_refuse_before_lowering",
+      "execution_contract": "Source-linked synthetic Native CPU MatMulNBits v1 packed-base LoRA definition; inspect exact revision-bound runtime receipts. No bare-GGUF graph import, all-device or arbitrary packed-format claim.",
+      "assertions": "Immutable scales, zero-point, group-index and explicit encoding contract mismatch refusal before lowering.",
+      "source_markers": []
+    },
+    "lora_packed_half": {
+      "kind": "rust",
+      "package": "onnx-runtime-session",
+      "package_manifest": "crates/onnx-runtime-session/Cargo.toml",
+      "source": "crates/onnx-runtime-session/tests/packed_parameter_overlay.rs",
+      "target": "test:packed_parameter_overlay",
+      "test": "packed_half_bases_use_f32_factors_and_preserve_original_projection_rounding",
+      "execution_contract": "Source-linked synthetic Native CPU MatMulNBits v1 packed-base LoRA definition; inspect exact revision-bound runtime receipts. No bare-GGUF graph import, all-device or arbitrary packed-format claim.",
+      "assertions": "Actual CPU F16/BF16 original baseline rounding plus F32 factor/intermediate arithmetic and reset over 2/4/8-bit packed bases.",
+      "source_markers": []
+    },
+    "lora_packed_decode_alias": {
+      "kind": "rust",
+      "package": "onnx-runtime-session",
+      "package_manifest": "crates/onnx-runtime-session/Cargo.toml",
+      "source": "crates/onnx-runtime-session/tests/packed_parameter_overlay.rs",
+      "target": "test:packed_parameter_overlay",
+      "test": "fixed_group_indices_and_identity_decode_operands_preserve_one_coefficient_source",
+      "execution_contract": "Source-linked synthetic Native CPU MatMulNBits v1 packed-base LoRA definition; inspect exact revision-bound runtime receipts. No bare-GGUF graph import, all-device or arbitrary packed-format claim.",
+      "assertions": "Independent fixed group-index coefficients, Identity decode operands and omitted/explicit bits4 encoding equality, while baseline accuracy remains unchanged.",
+      "source_markers": []
+    },
+    "lora_packed_native": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/packed_automatic_lora.rs",
+      "target": "test:packed_automatic_lora",
+      "test": "packed_native_saved_factors_change_real_tokens_and_reset_without_mutating_base",
+      "execution_contract": "Source-linked synthetic Native CPU MatMulNBits v1 packed-base LoRA definition; inspect exact revision-bound runtime receipts. No bare-GGUF graph import, all-device or arbitrary packed-format claim.",
+      "assertions": "Real Native CPU saved PEFT factor selection, signed/fractional scales, cancellation composition, empty reset and byte-exact base model preservation for 2/4/8-bit sources.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "lora_packed_axes": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/packed_automatic_lora.rs",
+      "target": "test:packed_automatic_lora",
+      "test": "square_packed_axes_refuse_in_out_and_valid_reload_reuses_process_authority",
+      "execution_contract": "Source-linked synthetic Native CPU MatMulNBits v1 packed-base LoRA definition; inspect exact revision-bound runtime receipts. No bare-GGUF graph import, all-device or arbitrary packed-format claim.",
+      "assertions": "Square packed logical coefficient axes still require explicit OutIn; invalid InOut factory releases process owners before corrected reload and actual Native execution.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "lora_packed_admission": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/adapters/discovery/packed_admission_tests.rs",
+      "target": "lib",
+      "test": "pipeline::adapters::discovery::packed_admission_tests::packed_saved_factors_admit_host_backing_before_forward_and_retry_same_engine",
+      "execution_contract": "Source-linked synthetic Native CPU MatMulNBits v1 packed-base LoRA definition; inspect exact revision-bound runtime receipts. No bare-GGUF graph import, all-device or arbitrary packed-format claim.",
+      "assertions": "Actual Engine Host ledger pressure rejects saved factor preparation before a Native forward, refunds failed preparation, and permits same-Engine retry after pressure release.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "lora_packed_http": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/automatic_lora_http.rs",
+      "target": "test:automatic_lora_http",
+      "test": "native_packed_lora_http_catalog_defaults_strength_empty_two_owners_and_retry",
+      "execution_contract": "Source-linked synthetic Native CPU MatMulNBits v1 packed-base LoRA definition; inspect exact revision-bound runtime receipts. No bare-GGUF graph import, all-device or arbitrary packed-format claim.",
+      "assertions": "Actual HTTP packed-base catalogue, signed defaults and request strength, explicit empty reset, two physical Native owners, invalid-ID retry and unchanged model bytes over 2/4/8-bit sources.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "jinja_negative_string_index": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/tests/chat_template.rs",
+      "target": "test:chat_template",
+      "test": "jinja_string_negative_indices_follow_end_relative_character_positions",
+      "execution_contract": "Actual production ChatTemplate rendering; source definition until fresh revision-bound execution. No ONNX inference, browser, arbitrary-template or all-model parity claim.",
+      "assertions": "Production ChatTemplate handles end-relative literal/runtime strings and Unicode code-point positions, including combining marks. Targeted b12867 regression: https://github.com/ggml-org/llama.cpp/pull/33370; not complete upstream Unicode parity.",
+      "source_markers": []
+    },
+    "jinja_string_index_bounds": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/tests/chat_template.rs",
+      "target": "test:chat_template",
+      "test": "jinja_string_index_bounds_are_undefined_without_signed_integer_overflow",
+      "execution_contract": "Actual production ChatTemplate rendering; source definition until fresh revision-bound execution. No ONNX inference, browser, arbitrary-template or all-model parity claim.",
+      "assertions": "Production render distinguishes valid first/last positions from empty/out-of-range strings and signed64 extrema supplied through real template kwargs; undefined is observed explicitly rather than inferred from empty output.",
+      "source_markers": []
+    },
+    "jinja_negative_string_composition": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/tests/chat_template.rs",
+      "target": "test:chat_template",
+      "test": "jinja_string_negative_indices_survive_concatenation_and_trailing_newline_guards",
+      "execution_contract": "Actual production ChatTemplate rendering; source definition until fresh revision-bound execution. No ONNX inference, browser, arbitrary-template or all-model parity claim.",
+      "assertions": "Actual runtime concatenation supports negative indices in loops and trailing-newline guards preserve exactly one existing newline, append one when absent, and preserve empty input.",
+      "source_markers": []
     }
   },
   "routes": [
@@ -7989,11 +8133,12 @@
         "peft_patterns_cache",
         "peft_patterns_signed",
         "peft_patterns_governor",
-        "peft_patterns_http"
+        "peft_patterns_http",
+        "lora_packed_http"
       ],
-      "assertions": "Explicit declared scalar and supported packed GGUF/HF PEFT catalogues/default/request scales drive actual Native generation and raw embeddings; signed source alpha obeys the schema1.21 policy and invalid selections preserve defaults. Independently resolved bounded PEFT rank/alpha patterns obey explicit target binding policy.",
+      "assertions": "Explicit declared scalar and supported packed GGUF/HF PEFT catalogues/default/request scales drive actual Native generation and raw embeddings; signed source alpha obeys the schema1.21 policy and invalid selections preserve defaults. Independently resolved bounded PEFT rank/alpha patterns obey explicit target binding policy. MatMulNBits v1 packed-base automatic Native CPU discovery retains the original baseline and applies saved factors through low-rank activation paths.",
       "remaining": [
-        "Additional GGUF encodings, automatic target discovery, Python regex features beyond the bounded ASCII PEFT subset, composite/nonordinary adapter semantics, device-fused LoRA and broader state/cache/model combinations. Source-linked cases require fresh revision-bound execution."
+        "Additional GGUF encodings, broader automatic target model/operator coverage, Python regex features beyond the bounded ASCII PEFT subset, composite/nonordinary adapter semantics, device-fused LoRA and broader state/cache/model combinations. Source-linked cases require fresh revision-bound execution."
       ]
     },
     {
@@ -8381,11 +8526,12 @@
         "peft_patterns_cache",
         "peft_patterns_signed",
         "peft_patterns_governor",
-        "peft_patterns_http"
+        "peft_patterns_http",
+        "lora_packed_http"
       ],
-      "assertions": "Explicit declared scalar and supported packed GGUF/HF PEFT catalogues/default/request scales drive actual Native generation and raw embeddings; signed source alpha obeys the schema1.21 policy and invalid selections preserve defaults. Independently resolved bounded PEFT rank/alpha patterns obey explicit target binding policy.",
+      "assertions": "Explicit declared scalar and supported packed GGUF/HF PEFT catalogues/default/request scales drive actual Native generation and raw embeddings; signed source alpha obeys the schema1.21 policy and invalid selections preserve defaults. Independently resolved bounded PEFT rank/alpha patterns obey explicit target binding policy. MatMulNBits v1 packed-base automatic Native CPU discovery retains the original baseline and applies saved factors through low-rank activation paths.",
       "remaining": [
-        "Additional GGUF encodings, automatic target discovery, Python regex features beyond the bounded ASCII PEFT subset, composite/nonordinary adapter semantics, device-fused LoRA and broader state/cache/model combinations. Source-linked cases require fresh revision-bound execution."
+        "Additional GGUF encodings, broader automatic target model/operator coverage, Python regex features beyond the bounded ASCII PEFT subset, composite/nonordinary adapter semantics, device-fused LoRA and broader state/cache/model combinations. Source-linked cases require fresh revision-bound execution."
       ]
     },
     {

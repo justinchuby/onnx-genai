@@ -335,7 +335,7 @@
       "oneOf": [
         {
           "additionalProperties": false,
-          "description": "Stored delta is B@A in [output_features,input_features] axes.",
+          "description": "Coefficient delta is B@A in [output_features,input_features] axes.\nFor packed sources these are decoded coefficient axes, not blob dimensions.",
           "properties": {
             "kind": {
               "const": "out_in",
@@ -349,7 +349,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Stored delta is A.T@B.T in [input_features,output_features] axes.",
+          "description": "Coefficient delta is A.T@B.T in [input_features,output_features] axes.",
           "properties": {
             "kind": {
               "const": "in_out",

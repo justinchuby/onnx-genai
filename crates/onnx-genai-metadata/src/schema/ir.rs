@@ -903,9 +903,10 @@ pub enum AdapterSourceParameterIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AdapterSourceParameterStorage {
-    /// Stored delta is B@A in [output_features,input_features] axes.
+    /// Coefficient delta is B@A in [output_features,input_features] axes.
+    /// For packed sources these are decoded coefficient axes, not blob dimensions.
     OutIn,
-    /// Stored delta is A.T@B.T in [input_features,output_features] axes.
+    /// Coefficient delta is A.T@B.T in [input_features,output_features] axes.
     InOut,
     /// Each initializer declares exactly out_in or in_out under this property.
     /// Mixed exported orientations need no module-name/family heuristic.
