@@ -3044,7 +3044,7 @@ fn optional_upgrade_keeps_new_owner_when_old_release_is_quarantined() {
         .unwrap_err();
     assert!(matches!(
         error,
-        onnx_runtime_memory_governor::WorkspacePoolError::IncompleteRelease { .. }
+        onnx_runtime_memory_governor::HostPoolError::IncompleteRelease { .. }
     ));
     assert_ne!(owner.as_ref().unwrap().identity(), original);
     assert_eq!(owner.as_ref().unwrap().len(), 32);

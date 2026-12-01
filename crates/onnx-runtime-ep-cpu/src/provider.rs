@@ -59,7 +59,7 @@ struct CpuExecutionContext {
     local_workspace: std::sync::OnceLock<
         std::result::Result<
             onnx_runtime_memory_governor::HostWorkspacePool,
-            std::sync::Arc<onnx_runtime_memory_governor::WorkspacePoolError>,
+            std::sync::Arc<onnx_runtime_memory_governor::HostPoolError>,
         >,
     >,
     /// Where this EP's buffers come from.
@@ -1190,6 +1190,11 @@ impl ExecutionProvider for CpuExecutionProvider {
         }
         let buffer = match buffer.into_bound_ownership() {
             Ok(onnx_runtime_ep_api::BoundBufferOwnership::Managed(owner)) => {
+                if let Some(memory) = self.context.resources.buffer_memory()
+                    && memory.owns(owner.as_ref())
+                {
+                    return memory.recycle_completed(owner);
+                }
                 let outcome = owner.release_now().map_err(|source| EpError::Backend {
                     operation: "release CPU ordinary managed Host payload",
                     source: Box::new(source),
