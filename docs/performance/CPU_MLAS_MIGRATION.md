@@ -2051,3 +2051,21 @@ Validation on Apple Silicon: 33 Gemm tests, two allocation-observer tests,
 tests were intentionally not selected for execution. Default and MLAS all-target
 strict Clippy passed; x86_64-apple-darwin passed cross-check only. No CUDA or
 x86 execution was available.
+
+MatMul operation binding now selects a capacity tier from a successful complete
+layout bind, including origin alignment. An unusable optional packing offer
+falls back to the valid minimum; a required half lane still rejects missing,
+short or misaligned backing. The bound operation carries its actual phase byte
+count, replacing the separate capacity-only prediction used by MatMul's usage
+report. Offers below preferred capacity bypass the optional bind directly, so
+normal minimum-tier execution does not construct a rejected-capacity diagnostic.
+Normal minimum-capacity execution does not construct a preferred-capacity error.
+An optional offer with enough bytes but invalid alignment still constructs and
+discards the failed preferred-bind diagnostic before binding the minimum. No new
+quota requests or per-row bookkeeping are introduced; this is not a measured
+latency or zero-allocation claim. The reported bytes describe the selected phase
+capacity, not the bytes actually touched or a new allocation. Architecture-independent alignment fixtures
+exercise the fallback on Apple Silicon; native x86 execution remains untested.
+The explicit weight-cache classification also includes `SoftmaxFirstRoutedMoE`:
+it shares routed MoE's borrowed-bank and execution-local decode implementation,
+without retaining transposes or decoded weights.

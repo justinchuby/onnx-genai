@@ -51,6 +51,7 @@ pub(crate) struct OperationPlan {
 /// fallback. Half and f32 borrows cannot coexist in the same storage.
 pub(crate) struct BoundOperation<'p, 's> {
     route: BoundRoute<'p, 's>,
+    bytes: usize,
 }
 enum BoundRoute<'p, 's> {
     Bypass,
@@ -61,6 +62,9 @@ enum BoundRoute<'p, 's> {
     },
 }
 impl<'p, 's> BoundOperation<'p, 's> {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
     pub(crate) fn half_tile(&mut self) -> Option<&mut BoundTile<'p, 's>> {
         match &mut self.route {
             BoundRoute::Half(tile) => Some(tile),
@@ -190,13 +194,6 @@ impl OperationPlan {
             ..WorkspaceRequirement::NONE
         }
     }
-    pub(crate) fn selected_bytes(&self, workspace: Option<WorkspaceView>) -> usize {
-        if workspace.map_or(0, |v| v.bytes()) >= self.preferred.bytes() {
-            self.preferred.bytes()
-        } else {
-            self.minimum.bytes()
-        }
-    }
     /// # Safety
     /// The complete Host lane is exclusively live and disjoint from all input,
     /// output and other scratch storage until all bound runs have joined.
@@ -204,20 +201,32 @@ impl OperationPlan {
         &'p self,
         workspace: Option<WorkspaceView>,
     ) -> Result<BoundOperation<'p, 's>> {
-        let layout = if workspace.map_or(0, |v| v.bytes()) >= self.preferred.bytes() {
-            self.preferred
+        // Optional packing is usable only when the entire preferred layout
+        // binds. Capacity alone cannot prove pointer alignment. A valid minimum
+        // offer remains executable when the preferred layout is unavailable.
+        let preferred = if workspace.map_or(0, |view| view.bytes()) >= self.preferred.bytes() {
+            self.preferred.bind(workspace).ok()
         } else {
-            self.minimum
+            // Minimum-capacity execution is normal, not an error path. Avoid
+            // constructing a rejected preferred-capacity diagnostic each call.
+            None
         };
-        let [region] = layout.bind(workspace)?;
+        let (layout, [region]) = if let Some(regions) = preferred {
+            (self.preferred, regions)
+        } else {
+            (self.minimum, self.minimum.bind(workspace)?)
+        };
+        let bytes = layout.bytes();
         match &self.route {
             Route::Bypass => Ok(BoundOperation {
                 route: BoundRoute::Bypass,
+                bytes,
             }),
             Route::Half(tile) => {
                 // SAFETY: caller lends the complete checked aligned phase.
                 unsafe { tile.bind(Some(region)) }.map(|tile| BoundOperation {
                     route: BoundRoute::Half(tile),
+                    bytes,
                 })
             }
             Route::F32(plan) => {
@@ -227,6 +236,7 @@ impl OperationPlan {
                 }?;
                 Ok(BoundOperation {
                     route: BoundRoute::F32 { plan, scratch },
+                    bytes,
                 })
             }
         }
@@ -258,4 +268,106 @@ pub(super) fn apple_decode_metadata(a: &TensorView, b: &TensorView, k: usize, n:
         && b.is_contiguous()
         && k.checked_mul(n) == Some(b.numel())
         && a.numel() == k
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onnx_runtime_ep_api::DevicePtrMut;
+    use std::alloc::Layout;
+
+    #[test]
+    fn bound_operation_records_the_tier_that_actually_binds() {
+        let geom = matmul_geometry_from_shapes(&[2, 3], &[3, 2]).unwrap();
+        let dense = dense_workspace::Plan::tiered(
+            CpuBackend::Generic,
+            geom.m,
+            geom.k,
+            geom.n,
+            dense_workspace::Scheduling::Serial,
+        )
+        .unwrap();
+        // An architecture-independent fixture makes optional alignment stricter
+        // than the minimum, as an optional native packing layout may require.
+        let plan = OperationPlan {
+            route: Route::F32(dense),
+            minimum: WorkspaceLayout::EMPTY,
+            preferred: WorkspaceLayout::new([Layout::from_size_align(64, 64).unwrap()]).unwrap(),
+        };
+        let mut storage = [0xA5u128; 16];
+        let base = storage.as_mut_ptr().cast::<u8>();
+        let offset = base.align_offset(64);
+        // SAFETY: 256 bytes leave the aligned 64-byte region and its shifted
+        // counterpart wholly inside this exclusively borrowed allocation.
+        let aligned = unsafe { base.add(offset) };
+        let shifted = unsafe { aligned.add(4) };
+        for (offer, expected_bytes) in [
+            (None, 0),
+            (
+                Some(WorkspaceView::new(DevicePtrMut(aligned.cast()), 63)),
+                0,
+            ),
+            (
+                Some(WorkspaceView::new(DevicePtrMut(shifted.cast()), 64)),
+                0,
+            ),
+            (
+                Some(WorkspaceView::new(DevicePtrMut(aligned.cast()), 64)),
+                64,
+            ),
+        ] {
+            // SAFETY: each offered span is live and disjoint from all matrices;
+            // every bound execution ends before the next exclusive loan.
+            let mut bound = unsafe { plan.bind(offer) }.unwrap();
+            assert_eq!(bound.bytes(), expected_bytes);
+            let mut output = [93.; 4];
+            bound
+                .run_f32(
+                    &[1., 2., 3., 4., 5., 6.],
+                    &[1., 0., 0., 1., 1., 1.],
+                    &mut output,
+                )
+                .unwrap();
+            assert_eq!(output, [4., 5., 10., 11.]);
+        }
+        assert_eq!(
+            storage, [0xA5u128; 16],
+            "generic arithmetic never uses optional packing"
+        );
+    }
+
+    #[test]
+    fn required_half_lane_still_rejects_missing_short_and_misaligned_offers() {
+        let geom = matmul_geometry_from_shapes(&[2, 3], &[3, 2]).unwrap();
+        let plan = OperationPlan::tile(HalfFormat::F16, &geom).unwrap();
+        let bytes = plan.requirement().capacity.minimum() as usize;
+        assert!(bytes > 0);
+        let mut storage = vec![0xA5u128; bytes.div_ceil(16) + 8];
+        let base = storage.as_mut_ptr().cast::<u8>();
+        let offset = base.align_offset(plan.minimum.alignment());
+        // SAFETY: the allocation contains the complete aligned required lane.
+        let aligned = unsafe { base.add(offset) };
+        for offer in [
+            None,
+            Some(WorkspaceView::new(DevicePtrMut(aligned.cast()), bytes - 1)),
+            Some(WorkspaceView::new(
+                DevicePtrMut(unsafe { aligned.add(1) }.cast()),
+                bytes,
+            )),
+        ] {
+            // SAFETY: offered backing is live and exclusive; failure must not
+            // read or initialize any of its payload.
+            assert!(unsafe { plan.bind(offer) }.is_err());
+        }
+        assert!(storage.iter().all(|&word| word == 0xA5));
+        // SAFETY: this final offer satisfies the required capacity/alignment.
+        let bound = unsafe {
+            plan.bind(Some(WorkspaceView::new(
+                DevicePtrMut(aligned.cast()),
+                bytes,
+            )))
+        }
+        .unwrap();
+        assert_eq!(bound.bytes(), bytes);
+    }
 }
