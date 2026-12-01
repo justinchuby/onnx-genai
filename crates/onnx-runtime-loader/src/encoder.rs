@@ -147,7 +147,7 @@ impl<'a> Model<'a> {
     /// **Note on defaulted metadata:** the load path does not preserve
     /// other model-level metadata, so a model built this way retains the graph's
     /// IR version (or [`DEFAULT_IR_VERSION`]) and stamps empty producer /
-    /// version / `metadata_props` fields. A rewrite path that must reproduce the
+    /// version fields, while retaining custom `metadata_props`. A rewrite path that must reproduce the
     /// original model faithfully should capture the source metadata and pass it
     /// via [`Model::with_metadata`] rather than relying on these defaults.
     pub fn new(graph: &'a Graph) -> Self {
@@ -155,6 +155,11 @@ impl<'a> Model<'a> {
             graph,
             metadata: ModelMetadata {
                 ir_version: graph.ir_version.unwrap_or(DEFAULT_IR_VERSION),
+                metadata_props: graph
+                    .model_metadata_props
+                    .iter()
+                    .map(|entry| (entry.key.clone(), entry.value.clone()))
+                    .collect(),
                 ..ModelMetadata::default()
             },
             weights: None,

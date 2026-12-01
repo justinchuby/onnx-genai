@@ -634,3 +634,77 @@ fn hostile_source_strings_sanitise_to_safe_bare_filename() {
     let resolved = resolve_ep_context(&dir, &nodes[0]).expect("resolve blob");
     assert_eq!(resolved.bytes(), &payload[..]);
 }
+
+#[test]
+fn custom_model_metadata_survives_graph_loading_extraction_and_default_encoding() {
+    let (mut graph, nodes) = partition_graph();
+    graph.model_metadata_props = [("provider_hint", "专家"), ("other", "")]
+        .into_iter()
+        .map(
+            |(key, value)| onnx_runtime_ir::onnx::StringStringEntryProto {
+                key: key.into(),
+                value: value.into(),
+            },
+        )
+        .collect();
+    let bytes = onnx_runtime_loader::encode_model(&Model::new(&graph)).unwrap();
+    let loaded = onnx_runtime_loader::load_model_ir_bytes(&bytes).unwrap();
+    assert_eq!(loaded.model_metadata_props, graph.model_metadata_props);
+    let isolated = loaded
+        .isolate_region(&nodes, &loaded.inputs, &loaded.outputs)
+        .unwrap();
+    assert_eq!(isolated.model_metadata_props, graph.model_metadata_props);
+    let bytes = onnx_runtime_loader::encode_model(&Model::new(&isolated)).unwrap();
+    assert_eq!(
+        onnx_runtime_loader::load_model_ir_bytes(&bytes)
+            .unwrap()
+            .model_metadata_props,
+        graph.model_metadata_props
+    );
+}
+
+#[test]
+fn nested_graphs_share_model_custom_metadata_when_loaded_as_independent_scopes() {
+    use onnx_runtime_ir::Attribute;
+    let (mut graph, _) = partition_graph();
+    graph.model_metadata_props = vec![onnx_runtime_ir::onnx::StringStringEntryProto {
+        key: "scope_hint".into(),
+        value: "retained".into(),
+    }]
+    .into();
+    let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+    graph.add_input(condition);
+    let result = graph.create_named_value("selected", DataType::Float32, static_shape([2, 4]));
+    let owner = graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![result],
+    ));
+    graph.set_outputs(vec![result]);
+    for attribute in ["then_branch", "else_branch"] {
+        let mut body = Graph::new();
+        let captured = body.create_named_value("X", DataType::Float32, static_shape([2, 4]));
+        let output = body.create_named_value("output", DataType::Float32, static_shape([2, 4]));
+        body.insert_node(Node::new(
+            NodeId(0),
+            "Relu",
+            vec![Some(captured)],
+            vec![output],
+        ));
+        body.add_output(output);
+        graph
+            .node_mut(owner)
+            .attributes
+            .insert(attribute.into(), Attribute::Graph(Box::new(body.clone())));
+        graph.subgraphs.insert((owner, attribute.into()), body);
+    }
+    let bytes = onnx_runtime_loader::encode_model(&Model::new(&graph)).unwrap();
+    let loaded = onnx_runtime_loader::load_model_ir_bytes(&bytes).unwrap();
+    let nested = loaded.subgraphs.values().next().unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &loaded.model_metadata_props,
+        &nested.model_metadata_props
+    ));
+    assert_eq!(nested.model_metadata_props[0].value, "retained");
+}

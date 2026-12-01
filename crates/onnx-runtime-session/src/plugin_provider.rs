@@ -71,6 +71,106 @@ impl PluginExecutionProvider {
     }
 }
 
+/// Private ABI permutation, fixed once during compilation. The kernel owns its
+/// independent plugin plan; compiling a body never replaces the enclosing plan.
+struct TensorBodyKernel {
+    kernel: PluginCompiledKernel,
+    input_count: usize,
+    input_order: Vec<usize>,
+    output_order: Vec<usize>,
+}
+impl TensorBodyKernel {
+    fn inputs<'a>(
+        &self,
+        inputs: &[onnx_runtime_ep_api::TensorView<'a>],
+        outputs: usize,
+    ) -> onnx_runtime_ep_api::Result<smallvec::SmallVec<[onnx_runtime_ep_api::TensorView<'a>; 8]>>
+    {
+        if inputs.len() != self.input_count || outputs != self.output_order.len() {
+            return Err(EpError::KernelFailed(format!(
+                "plugin tensor body expected {} input and {} output slots, got {} and {outputs}; preserve the compiled runtime boundary",
+                self.input_count,
+                self.output_order.len(),
+                inputs.len()
+            )));
+        }
+        Ok(self.input_order.iter().map(|&slot| inputs[slot]).collect())
+    }
+}
+impl onnx_runtime_ep_api::Kernel for TensorBodyKernel {
+    fn execute(
+        &self,
+        inputs: &[onnx_runtime_ep_api::TensorView],
+        outputs: &mut [onnx_runtime_ep_api::TensorMut],
+    ) -> onnx_runtime_ep_api::Result<()> {
+        self.execute_with_workspace(inputs, outputs, None)
+    }
+    fn execute_with_workspace(
+        &self,
+        inputs: &[onnx_runtime_ep_api::TensorView],
+        outputs: &mut [onnx_runtime_ep_api::TensorMut],
+        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+    ) -> onnx_runtime_ep_api::Result<()> {
+        let inputs = self.inputs(inputs, outputs.len())?;
+        let mut loans: smallvec::SmallVec<[_; 4]> = outputs.iter_mut().map(Some).collect();
+        let mut ordered: smallvec::SmallVec<[_; 4]> = smallvec::SmallVec::new();
+        for &slot in &self.output_order {
+            let output = loans[slot].take().ok_or_else(|| {
+                EpError::KernelFailed(
+                    "plugin tensor body repeats an output loan; rebuild the compiled boundary"
+                        .into(),
+                )
+            })?;
+            let mut view = onnx_runtime_ep_api::TensorMut::new(
+                output.data,
+                output.dtype,
+                output.shape,
+                output.strides,
+                output.device,
+            )
+            .with_byte_offset(output.byte_offset);
+            if output.is_absent() {
+                view = view.mark_absent();
+            }
+            ordered.push(view);
+        }
+        self.kernel
+            .execute_with_workspace(&inputs, &mut ordered, workspace)
+    }
+    fn has_kernel_sized_outputs(&self) -> bool {
+        self.kernel.has_kernel_sized_outputs()
+    }
+    fn execute_kernel_sized(
+        &self,
+        inputs: &[onnx_runtime_ep_api::TensorView],
+        requested: &[bool],
+        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+    ) -> onnx_runtime_ep_api::Result<Vec<Option<onnx_runtime_ep_api::KernelSizedOutput>>> {
+        let inputs = self.inputs(inputs, requested.len())?;
+        let requested: smallvec::SmallVec<[_; 4]> = self
+            .output_order
+            .iter()
+            .map(|&slot| requested[slot])
+            .collect();
+        let values = self
+            .kernel
+            .execute_kernel_sized(&inputs, &requested, workspace)?;
+        if values.len() != self.output_order.len() {
+            return Err(EpError::KernelFailed(
+                "plugin tensor body changed its output arity; preserve the compiled claim outputs"
+                    .into(),
+            ));
+        }
+        let mut outputs: Vec<_> = std::iter::repeat_with(|| None)
+            .take(self.output_order.len())
+            .collect();
+        for (value, &slot) in values.into_iter().zip(&self.output_order) {
+            outputs[slot] = value;
+        }
+        Ok(outputs)
+    }
+}
+
 impl ExecutionProvider for PluginExecutionProvider {
     fn workspace_preparation_context(&self) -> onnx_runtime_ep_api::WorkspaceContextReader {
         self.cpu.workspace_preparation_context()
@@ -167,6 +267,51 @@ impl ExecutionProvider for PluginExecutionProvider {
         opset: u64,
     ) -> onnx_runtime_ep_api::Result<Box<dyn onnx_runtime_ep_api::Kernel>> {
         self.get_kernel(request.node, shapes, opset)
+    }
+
+    fn get_tensor_body_kernel(
+        &self,
+        request: onnx_runtime_ep_api::TensorBodyRequest<'_>,
+    ) -> onnx_runtime_ep_api::Result<Box<dyn onnx_runtime_ep_api::Kernel>> {
+        let graph = request.isolate()?;
+        let registration = self
+            .registration_name
+            .as_deref()
+            .map(CString::new)
+            .transpose()
+            .map_err(|_| {
+                EpError::KernelFailed(
+                    "plugin registration name contains NUL; provide a valid registration name"
+                        .into(),
+                )
+            })?;
+        let (claim, kernel) = PluginExecutionPlan::compile_tensor_body(
+            &graph,
+            &self.library,
+            registration.as_deref(),
+            &self.device_label,
+            self.cpu.clone(),
+        )?;
+        let slots = |values: &[onnx_runtime_ir::ValueId],
+                     boundary: &[onnx_runtime_ir::ValueId],
+                     kind: &str| {
+            values.iter().map(|value| boundary.iter().position(|slot| slot == value).ok_or_else(||
+                EpError::KernelFailed(format!("plugin tensor body {kind} {value:?} is outside its runtime boundary; preserve complete claim boundaries"))
+            )).collect::<onnx_runtime_ep_api::Result<Vec<_>>>()
+        };
+        let input_order = slots(&claim.input_values, request.inputs, "input")?;
+        let output_order = slots(&claim.output_values, request.outputs, "output")?;
+        if output_order.len() != request.outputs.len()
+            || output_order.iter().copied().collect::<HashSet<_>>().len() != request.outputs.len()
+        {
+            return Err(EpError::KernelFailed("plugin tensor body does not produce each requested output exactly once; request outputs supported by the complete claim".into()));
+        }
+        Ok(Box::new(TensorBodyKernel {
+            kernel,
+            input_count: request.inputs.len(),
+            input_order,
+            output_order,
+        }))
     }
 
     fn get_kernel(

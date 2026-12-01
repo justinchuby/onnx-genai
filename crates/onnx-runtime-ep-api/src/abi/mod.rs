@@ -274,14 +274,55 @@ impl PluginExecutionPlan {
         device_label: impl Into<String>,
         host_provider: Arc<dyn ExecutionProvider>,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
+        Self::compile_checked(
+            graph,
+            library_path.as_ref(),
+            registration_name,
+            device_label.into(),
+            host_provider,
+            false,
+        )
+    }
+
+    /// Compile one complete tensor body without CPU fallback or splitting the
+    /// expert across independently claimed regions. Validate coverage before
+    /// invoking plugin Compile; runtime input declarations are prepared by the caller.
+    pub fn compile_tensor_body(
+        graph: &Graph,
+        library_path: impl AsRef<Path>,
+        registration_name: Option<&CStr>,
+        device_label: impl Into<String>,
+        host_provider: Arc<dyn ExecutionProvider>,
+    ) -> Result<(SubgraphClaim, PluginCompiledKernel)> {
+        let (mut claims, plan) = Self::compile_checked(
+            graph,
+            library_path.as_ref(),
+            registration_name,
+            device_label.into(),
+            host_provider,
+            true,
+        )?;
+        let kernel = plan.kernel(0).ok_or_else(|| EpError::KernelFailed(
+            "complete plugin tensor body has no compiled kernel; rebuild the plugin's compile callbacks".into()
+        ))?;
+        Ok((claims.remove(0), kernel))
+    }
+
+    fn compile_checked(
+        graph: &Graph,
+        library_path: &Path,
+        registration_name: Option<&CStr>,
+        device_label: String,
+        host_provider: Arc<dyn ExecutionProvider>,
+        require_complete_body: bool,
+    ) -> Result<(Vec<SubgraphClaim>, Self)> {
         if host_provider.device_type() != onnx_runtime_ir::DeviceType::Cpu {
             return Err(EpError::KernelFailed(format!(
                 "plugin Host scratch source must be a CPU execution provider, got {:?}; pass this session’s configured Host provider",
                 host_provider.device_id()
             )));
         }
-        let library_path = library_path.as_ref();
-        let device_label: Arc<str> = Arc::from(device_label.into());
+        let device_label: Arc<str> = Arc::from(device_label);
         let mut support = HostSupportInfo::default();
         let legacy = LegacyOrtEp::load_with_registration_name(library_path, registration_name)?;
         let mut runtime = legacy.inner;
@@ -312,6 +353,22 @@ impl PluginExecutionPlan {
                     "plugin loaded but GetCapability claimed no nodes; fix by selecting a model/operator set the plugin supports or using a different provider"
                         .into(),
             });
+        }
+
+        if require_complete_body {
+            let complete = claims.len() == 1 && {
+                let nodes: HashSet<_> = claims[0].node_ids.iter().copied().collect();
+                nodes.len() == claims[0].node_ids.len()
+                    && nodes.len() == graph.nodes.len()
+                    && graph.nodes.keys().all(|id| nodes.contains(&id))
+            };
+            if !complete {
+                return Err(EpError::KernelFailed(format!(
+                    "plugin tensor body requires one complete claim for {} nodes, got {} claims; select a provider that supports the whole expert body instead of CPU fallback or split execution",
+                    graph.nodes.len(),
+                    claims.len()
+                )));
+            }
         }
 
         let compile = unsafe { (*runtime.ep).Compile }.ok_or_else(|| EpError::EpLoadFailed {

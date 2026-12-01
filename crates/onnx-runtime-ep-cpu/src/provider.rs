@@ -543,6 +543,16 @@ impl ExecutionProvider for CpuExecutionProvider {
         compiler.compile(request, self.fork_for_native_execution()?, shapes, opset)
     }
 
+    fn get_tensor_body_kernel(
+        &self,
+        request: onnx_runtime_ep_api::TensorBodyRequest<'_>,
+    ) -> Result<Box<dyn Kernel>> {
+        let compiler = self.graph_compiler.as_ref().ok_or_else(|| EpError::KernelFailed(format!(
+            "CPU tensor body nodes {:?} has no compiler; install a GraphKernelCompiler supporting tensor bodies", request.nodes
+        )))?;
+        compiler.compile_tensor_body(request, self.fork_for_native_execution()?)
+    }
+
     fn workspace_preparation_context(&self) -> onnx_runtime_ep_api::WorkspaceContextReader {
         onnx_runtime_ep_api::WorkspaceContextReader::new(current_workspace_context)
     }
