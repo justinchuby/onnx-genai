@@ -646,7 +646,7 @@ impl ExecutionProvider for CpuExecutionProvider {
                         inputs: &graph.inputs,
                         outputs: &graph.outputs,
                     })?;
-            return builder.finish(body, &target.experts);
+            return builder.finish(body, target.provider.clone(), &target.experts);
         }
         let compiler = self.graph_compiler.as_ref().ok_or_else(|| EpError::KernelFailed(format!(
             "CPU graph node #{} has no compiler; install a GraphKernelCompiler before claiming graph-backed nodes", request.node.id.0

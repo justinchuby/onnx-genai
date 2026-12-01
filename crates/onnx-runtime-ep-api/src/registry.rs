@@ -41,9 +41,12 @@ fn norm_domain(domain: &str) -> &str {
 pub trait ExpertProgramBuilder: Send {
     fn graph(&self) -> &onnx_runtime_ir::Graph;
     fn experts(&self) -> usize;
+    /// `body` was compiled by `target`. Retain the provider through any saved
+    /// workspace context reader and prepare target scratch in that context.
     fn finish(
         self: Box<Self>,
         body: Box<dyn Kernel>,
+        target: std::sync::Arc<dyn crate::ExecutionProvider>,
         compiled_experts: &[usize],
     ) -> Result<Box<dyn Kernel>>;
 }

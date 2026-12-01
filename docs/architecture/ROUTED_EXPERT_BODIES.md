@@ -71,8 +71,21 @@ of one global expert's bank slices and write into tile output staging. Each tile
 folds active contributions in original rank order using `dot * probability`.
 Caller Y is published only after the entire operator succeeds.
 
-Target calls explicitly borrow a zero-byte Host scratch lane. An unexpected
-plugin Host scratch request fails instead of creating a hidden per-expert loan.
+Target calls reuse one Host scratch lane inside the same operation loan. The
+body declares metadata-ready, step-scoped scratch through the existing kernel
+workspace API. Preparation caches a prefix maximum over every possible group
+row count, including alignment, because smaller groups can require more scratch
+than larger ones. Minimum capacity suffices; preference alone does not force
+growth. No metadata query or checkout occurs in the expert loop. The prefix
+cache is scoped to the target provider's execution context, with transactional replacement
+on context changes. The outer wrapper reports Deferred metadata and resolves
+its bound at live preparation, before parent admission; it cannot assume the
+outer CPU context covers a different provider's requirements. Each body receives
+its original cached metadata reply through live Ready/Bind preparation, resolved
+inside the borrowed lane. HostAdmission is rejected, preserving operation-level
+admission. Deferred body metadata or persistent requirements fail before
+admission with target/row context. A target that declares no scratch receives an explicit zero-byte lane, so an unexpected
+plugin Host request fails rather than creating a hidden per-expert loan.
 The operator introduces no per-expert resource admission or return. This does
 not govern the plugin's internal GPU allocator. Current MLX execution is
 synchronous; this implementation does not establish asynchronous CPU/GPU overlap,
