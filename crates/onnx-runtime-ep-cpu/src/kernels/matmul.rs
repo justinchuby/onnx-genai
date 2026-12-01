@@ -3565,7 +3565,7 @@ impl MatMulKernel {
 /// covers exactly; any other input dtype/layout is materialized into a fresh
 /// owned buffer before the GEMM, so it cannot alias the output at all.
 /// Whether an output tensor is eligible for direct f32 GEMM writes: must be
-/// contiguous Float32 on CPU, not aliasing either input.
+/// aligned, addressable contiguous Float32 on CPU, not aliasing either input.
 pub(crate) fn output_is_direct_f32_eligible(
     a: &TensorView,
     b: &TensorView,
@@ -3583,8 +3583,25 @@ pub(crate) fn output_is_direct_f32_eligible(
 
     // Row-major-contiguous Float32: the whole logical extent is one dense range
     // starting at the element origin.
-    let out_origin = (out.data.0 as *const u8).wrapping_add(out.byte_offset) as usize;
-    let out_end = out_origin.saturating_add(out.byte_size());
+    let Some(out_bytes) = out
+        .checked_byte_size()
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+    else {
+        return false;
+    };
+    let Some(out_origin) = (out.data.0 as usize).checked_add(out.byte_offset) else {
+        return false;
+    };
+    // Empty outputs return before constructing a typed slice. Their unused
+    // allocation sentinel need not have f32 alignment.
+    if out_bytes != 0
+        && (out_origin == 0 || !out_origin.is_multiple_of(std::mem::align_of::<f32>()))
+    {
+        return false;
+    }
+    let Some(out_end) = out_origin.checked_add(out_bytes) else {
+        return false;
+    };
 
     !std::iter::once(a)
         .chain(std::iter::once(b))
@@ -3603,8 +3620,15 @@ fn output_overlaps_input(
     if input.is_absent() || input.device != out_device {
         return false;
     }
-    let in_start = input.data_ptr::<u8>() as usize;
-    let in_end = in_start.saturating_add(input.byte_size());
+    let Some(in_bytes) = input.checked_byte_size() else {
+        return true;
+    };
+    let Some(in_start) = (input.data.0 as usize).checked_add(input.byte_offset) else {
+        return true;
+    };
+    let Some(in_end) = in_start.checked_add(in_bytes) else {
+        return true;
+    };
     out_origin < in_end && in_start < out_end
 }
 
@@ -10840,6 +10864,133 @@ mod tests {
             &a.view(),
             &b.view(),
             &out.view_mut()
+        ));
+    }
+
+    #[test]
+    fn direct_f32_origin_alignment_keeps_matmul_and_bias_writes_inside_canaries() {
+        use crate::kernels::fused_matmul_bias::FusedMatMulBiasKernel;
+        use onnx_runtime_ep_api::{DeviceId, DevicePtrMut};
+        let a = Owned::f32(&[2, 2], &[1., 2., 3., 4.]);
+        let b = Owned::f32(&[2, 2], &[1., 2., 3., 4.]);
+        let bias = Owned::f32(&[2], &[0.5, 1.5]);
+        let shape = [2, 2];
+        let strides = [2, 1];
+        let sentinel = u128::from_ne_bytes([0xa5; 16]);
+        for shift in 0..=4 {
+            for byte_offset in [0, 4] {
+                for fused in [false, true] {
+                    let mut storage = [sentinel; 4];
+                    let base = storage.as_mut_ptr().cast::<u8>();
+                    // SAFETY: every shifted origin and four-result payload is
+                    // inside the initialized 64-byte exclusively owned buffer.
+                    let shifted = unsafe { base.add(shift) };
+                    let mut output = TensorMut::new(
+                        DevicePtrMut(shifted.cast()),
+                        DataType::Float32,
+                        &shape,
+                        &strides,
+                        DeviceId::cpu(),
+                    )
+                    .with_byte_offset(byte_offset);
+                    assert_eq!(
+                        output_is_direct_f32_eligible(&a.view(), &b.view(), &output),
+                        shift % 4 == 0
+                    );
+                    for _ in 0..2 {
+                        if fused {
+                            FusedMatMulBiasKernel::default()
+                                .execute_prepared(
+                                    &[a.view(), b.view(), bias.view()],
+                                    std::slice::from_mut(&mut output),
+                                )
+                                .unwrap();
+                        } else {
+                            MatMulKernel::default()
+                                .execute_with_backend(
+                                    &[a.view(), b.view()],
+                                    std::slice::from_mut(&mut output),
+                                    CpuBackend::Generic,
+                                )
+                                .unwrap();
+                        }
+                        let expected = if fused {
+                            [7.5, 11.5, 15.5, 23.5]
+                        } else {
+                            [7., 10., 15., 22.]
+                        };
+                        for (index, expected) in expected.into_iter().enumerate() {
+                            // SAFETY: execution initialized all four result
+                            // values; unaligned reads impose no typed alignment.
+                            let actual = unsafe {
+                                base.add(shift + byte_offset + index * 4)
+                                    .cast::<f32>()
+                                    .read_unaligned()
+                            };
+                            assert_eq!(actual, expected);
+                        }
+                        // SAFETY: byte reads cover the still-live complete buffer.
+                        let bytes = unsafe { std::slice::from_raw_parts(base, 64) };
+                        assert!(bytes[..shift + byte_offset].iter().all(|&b| b == 0xa5));
+                        assert!(bytes[shift + byte_offset + 16..].iter().all(|&b| b == 0xa5));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn direct_f32_predicate_refuses_unrepresentable_origins_and_extents_without_reads() {
+        use onnx_runtime_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+        let a = Owned::f32(&[2, 2], &[1.; 4]);
+        let b = Owned::f32(&[2, 2], &[1.; 4]);
+        let shape = [2, 2];
+        let strides = [2, 1];
+        let mut output = TensorMut::new(
+            DevicePtrMut((usize::MAX - 3) as *mut std::ffi::c_void),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        )
+        .with_byte_offset(4);
+        assert!(!output_is_direct_f32_eligible(
+            &a.view(),
+            &b.view(),
+            &output
+        ));
+        output.byte_offset = 0;
+        assert!(!output_is_direct_f32_eligible(
+            &a.view(),
+            &b.view(),
+            &output
+        ));
+        output.data = DevicePtrMut(4usize as *mut std::ffi::c_void);
+        let huge = [usize::MAX, 2];
+        output.shape = &huge;
+        assert!(!output_is_direct_f32_eligible(
+            &a.view(),
+            &b.view(),
+            &output
+        ));
+        let slice_too_large = [isize::MAX as usize / 4 + 1];
+        let vector_stride = [1];
+        output.shape = &slice_too_large;
+        output.strides = &vector_stride;
+        assert!(!output_is_direct_f32_eligible(
+            &a.view(),
+            &b.view(),
+            &output
+        ));
+        output.shape = &shape;
+        output.strides = &strides;
+        let mut invalid_input = a.view();
+        invalid_input.shape = &huge;
+        invalid_input.data = DevicePtr(16usize as *const std::ffi::c_void);
+        assert!(!output_is_direct_f32_eligible(
+            &invalid_input,
+            &b.view(),
+            &output
         ));
     }
 

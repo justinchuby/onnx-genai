@@ -308,7 +308,7 @@ impl FusedMatMulBiasKernel {
             }
             let ptr = out_tensor.data_ptr_mut::<f32>();
             // SAFETY: same as MatMulKernel's direct-output path — eligibility
-            // check proved contiguous f32 CPU tensor, no alias, and the executor's
+            // check proved aligned, addressable contiguous f32 CPU tensor, no alias, and the executor's
             // bounds contract ensures numel slots exist.
             let out_slice = unsafe { std::slice::from_raw_parts_mut(ptr, numel) };
             matmul_dense_prepacked_into(
