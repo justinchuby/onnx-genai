@@ -295,7 +295,10 @@ mod tests {
                             assert_eq!(plan.counts().len(), expected.len());
                             assert_eq!(plan.counts().assignments(), rows * k.min(experts));
                             assert_eq!(
-                                plan.groups().clone().map(|(id, _)| id).collect::<Vec<_>>(),
+                                plan.groups()
+                                    .clone()
+                                    .map(|group| group.expert())
+                                    .collect::<Vec<_>>(),
                                 expected.keys().copied().collect::<Vec<_>>()
                             );
                             for row in 0..rows {
@@ -320,7 +323,8 @@ mod tests {
                             }
                             let actual = plan
                                 .groups()
-                                .map(|(expert, tasks)| {
+                                .map(|tasks| {
+                                    let expert = tasks.expert();
                                     (
                                         expert,
                                         tasks

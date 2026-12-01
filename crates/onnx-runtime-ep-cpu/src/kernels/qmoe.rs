@@ -33,9 +33,8 @@ use super::matmul_nbits::dequantize_nbits_row;
 use super::moe::{DenseExpertWeights, ExpertProjection, MoeAttributes, MoeWorkspace};
 use super::routing_workspace::RoutingArena;
 use super::{check_arity, write_dense_f32};
-use onnx_runtime_ep_api::routed_experts::{
-    ExpertGroupCounts, ExpertRoutes, ExpertTasks, RoutedTask,
-};
+use onnx_runtime_ep_api::routed_experts::{ExpertGroup, ExpertGroupCounts, ExpertRoutes};
+mod expert_body;
 mod input_workspace;
 use crate::DerivedWeightMemory;
 use crate::resources::{DerivedWeightGrant, WeightAdmission};
@@ -43,6 +42,7 @@ use crate::weight_offload::{
     WeightOffloadMode, checked_host_budget, effective_host_budget_u64, metrics,
     weight_offload_prefetch_default,
 };
+use expert_body::ExpertBody;
 use input_workspace::Inputs as InputSnapshots;
 
 /// Factory for the ORT contrib `QMoE` operator.
@@ -734,29 +734,25 @@ impl Kernel for QMoEKernel {
             "routed contribution byte count",
         )?;
         let contributions = contribution_scratch.zeroed_prefix(contribution_elements)?;
-        let mut compute = |expert: usize,
-                           expert_tasks: ExpertTasks<'_>,
+        let body = ExpertBody {
+            input: x,
+            fc1: &fc1,
+            fc2: &fc2,
+            fc3: fc3.as_ref(),
+            fc1_bias,
+            fc2_bias,
+            fc3_bias,
+            fc1_size,
+            hidden,
+            inter,
+            attributes: &self.attributes,
+        };
+        let mut compute = |group: ExpertGroup<'_>,
                            weights: ExpertExecutionView<'_>,
                            contributions: &mut [f32]|
          -> Result<()> {
-            write_grouped_contributions(
-                contributions,
-                &mut expert_workspace,
-                x,
-                expert_tasks.iter(),
-                expert,
-                weights,
-                &fc1,
-                &fc2,
-                fc3.as_ref(),
-                fc1_bias,
-                fc2_bias,
-                fc3_bias,
-                fc1_size,
-                hidden,
-                inter,
-                &self.attributes,
-            )
+            body.run(group, weights, &mut expert_workspace)?
+                .write_weighted(contributions)
         };
 
         if let Some(cache_operation) = self.begin_route_operation(
@@ -784,7 +780,7 @@ impl Kernel for QMoEKernel {
                 // admission order and access-counter contract are preserved.
                 // Concurrent payload-residency peaks may reflect the overlap.
                 run_prefetched_expert_groups(
-                    tasks.groups(),
+                    tasks.groups().map(|group| (group.expert(), group)),
                     |expert| {
                         lease_route_first_expert(
                             &cache_operation,
@@ -795,8 +791,8 @@ impl Kernel for QMoEKernel {
                             &prefetch_memory,
                         )
                     },
-                    |expert, expert_tasks, weights| {
-                        compute(expert, expert_tasks, weights.view(), contributions)
+                    |_expert, expert_tasks, weights| {
+                        compute(expert_tasks, weights.view(), contributions)
                     },
                 )?;
             } else {
@@ -806,10 +802,11 @@ impl Kernel for QMoEKernel {
                     &fc2,
                     fc3.as_ref(),
                 );
-                for (expert, expert_tasks) in tasks.groups() {
+                for expert_tasks in tasks.groups() {
+                    let expert = expert_tasks.expert();
                     if let Some(window) = &mut window {
                         window.with_expert(expert, |weights| {
-                            compute(expert, expert_tasks, weights, contributions)
+                            compute(expert_tasks, weights, contributions)
                         })?;
                         continue;
                     }
@@ -821,7 +818,7 @@ impl Kernel for QMoEKernel {
                         fc3.as_ref(),
                         &ExpertMemoryScope::OnDemand(self.host_cache.memory()),
                     )?;
-                    compute(expert, expert_tasks, weights.view(), contributions)?;
+                    compute(expert_tasks, weights.view(), contributions)?;
                 }
             }
         } else {
@@ -832,10 +829,11 @@ impl Kernel for QMoEKernel {
                 &fc2,
                 fc3.as_ref(),
             )?;
-            for (expert, expert_tasks) in tasks.groups() {
+            for expert_tasks in tasks.groups() {
+                let expert = expert_tasks.expert();
                 if let Some(window) = &mut window {
                     window.with_expert(expert, |weights| {
-                        compute(expert, expert_tasks, weights, contributions)
+                        compute(expert_tasks, weights, contributions)
                     })?;
                 } else {
                     let weights = load_transient_expert(
@@ -846,7 +844,7 @@ impl Kernel for QMoEKernel {
                         self.host_cache.memory(),
                         false,
                     )?;
-                    compute(expert, expert_tasks, weights.view(), contributions)?;
+                    compute(expert_tasks, weights.view(), contributions)?;
                 }
             }
         }
@@ -888,6 +886,7 @@ impl Kernel for QMoEKernel {
 }
 
 struct DequantizedExpert {
+    expert: usize,
     fc1: Vec<f32>,
     fc2: Vec<f32>,
     fc3: Option<Vec<f32>>,
@@ -899,6 +898,7 @@ struct DequantizedExpert {
 impl DequantizedExpert {
     fn view(&self) -> ExpertExecutionView<'_> {
         ExpertExecutionView::Dense {
+            expert: self.expert,
             fc1: &self.fc1,
             fc2: &self.fc2,
             fc3: self.fc3.as_deref(),
@@ -943,6 +943,7 @@ impl DequantizedExpert {
                     source: Box::new(source),
                 })?;
         }
+        self.expert = expert;
         Ok(())
     }
 
@@ -955,6 +956,7 @@ impl DequantizedExpert {
         grant: Option<Arc<DerivedWeightGrant>>,
     ) -> Result<Self> {
         Ok(Self {
+            expert,
             fc1: fc1.dequantize_expert(expert)?,
             fc2: fc2.dequantize_expert(expert)?,
             fc3: fc3
@@ -1042,7 +1044,10 @@ enum ExpertExecution {
     // Box avoids embedding the full payload in ordinary cache/prefetch channel
     // messages while the serial path transfers unique ownership without refcounts.
     OwnedDense(Box<DequantizedExpert>),
-    RowStreamed(onnx_runtime_memory_api::MemoryError),
+    RowStreamed {
+        expert: usize,
+        reason: onnx_runtime_memory_api::MemoryError,
+    },
 }
 
 /// A compute-only borrow cannot clone a payload owner or its grant. In
@@ -1050,11 +1055,23 @@ enum ExpertExecution {
 #[derive(Clone, Copy)]
 enum ExpertExecutionView<'a> {
     Dense {
+        expert: usize,
         fc1: &'a [f32],
         fc2: &'a [f32],
         fc3: Option<&'a [f32]>,
     },
-    RowStreamed(&'a onnx_runtime_memory_api::MemoryError),
+    RowStreamed {
+        expert: usize,
+        reason: &'a onnx_runtime_memory_api::MemoryError,
+    },
+}
+
+impl ExpertExecutionView<'_> {
+    fn expert(self) -> usize {
+        match self {
+            Self::Dense { expert, .. } | Self::RowStreamed { expert, .. } => expert,
+        }
+    }
 }
 
 impl ExpertExecution {
@@ -1062,7 +1079,10 @@ impl ExpertExecution {
         match self {
             Self::Dense(weights) => weights.view(),
             Self::OwnedDense(weights) => weights.view(),
-            Self::RowStreamed(reason) => ExpertExecutionView::RowStreamed(reason),
+            Self::RowStreamed { expert, reason } => ExpertExecutionView::RowStreamed {
+                expert: *expert,
+                reason,
+            },
         }
     }
 }
@@ -1160,7 +1180,7 @@ impl<'operation, 'cache> SerialStreamingWindow<'operation, 'cache> {
             ExpertExecution::Dense(payload) => Box::new(Arc::try_unwrap(payload).map_err(|_| error(
                 "serial zero-retention expert unexpectedly has another payload owner; report this internal ownership violation and retry with a fresh session"
             ))?),
-            ExpertExecution::RowStreamed(reason) => return compute(ExpertExecutionView::RowStreamed(&reason)),
+            ExpertExecution::RowStreamed { expert, reason } => return compute(ExpertExecutionView::RowStreamed { expert, reason: &reason }),
         };
         // A refill/read failure drops the taken payload before reaching compute.
         // Compute errors preserve complete backing until operation exit; panic
@@ -1239,7 +1259,9 @@ impl ExpertMemoryScope<'_> {
             ExpertGrantAdmission::Granted(grant) => Ok(ExpertExecution::Dense(Arc::new(
                 DequantizedExpert::load(expert, fc1, fc2, fc3, true, grant)?,
             ))),
-            ExpertGrantAdmission::Declined(reason) => Ok(ExpertExecution::RowStreamed(reason)),
+            ExpertGrantAdmission::Declined(reason) => {
+                Ok(ExpertExecution::RowStreamed { expert, reason })
+            }
         }
     }
 }
@@ -1267,7 +1289,7 @@ fn load_transient_expert(
                 owned_expert_grant(grant),
             )?)))
         }
-        WeightAdmission::Declined(reason) => Ok(ExpertExecution::RowStreamed(reason)),
+        WeightAdmission::Declined(reason) => Ok(ExpertExecution::RowStreamed { expert, reason }),
     }
 }
 
@@ -2144,7 +2166,7 @@ fn lease_route_first_expert_with(
         ExpertLease::Hit(weights) => (ExpertExecution::Dense(weights), false),
         ExpertLease::Filled(weights) => (ExpertExecution::Dense(weights), true),
         ExpertLease::Transient => (transient()?, true),
-        ExpertLease::Refused(reason) => (ExpertExecution::RowStreamed(reason), true),
+        ExpertLease::Refused(reason) => (ExpertExecution::RowStreamed { expert, reason }, true),
     };
     if read_from_mmap {
         let mut bytes_read = fc1
@@ -2159,91 +2181,6 @@ fn lease_route_first_expert_with(
         metrics().record_bytes_read(bytes_read).map_err(error)?;
     }
     Ok(execution)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_grouped_contributions(
-    contributions: &mut [f32],
-    expert_workspace: &mut QMoEWorkspace<'_>,
-    input: &[f32],
-    tasks: impl ExactSizeIterator<Item = RoutedTask> + Clone,
-    expert: usize,
-    weights: ExpertExecutionView<'_>,
-    fc1: &QuantizedExperts<'_>,
-    fc2: &QuantizedExperts<'_>,
-    fc3: Option<&QuantizedExperts<'_>>,
-    fc1_bias: Option<&[f32]>,
-    fc2_bias: Option<&[f32]>,
-    fc3_bias: Option<&[f32]>,
-    fc1_size: usize,
-    hidden: usize,
-    inter: usize,
-    attributes: &MoeAttributes,
-) -> Result<()> {
-    let fc1_bias_range = checked_range(expert, fc1_size, "fc1 bias expert row")?;
-    let fc2_bias_range = checked_range(expert, hidden, "fc2 bias expert row")?;
-    let fc3_bias_range = checked_range(expert, inter, "fc3 bias expert row")?;
-    let expert_out = match weights {
-        ExpertExecutionView::Dense {
-            fc1: first,
-            fc2: second,
-            fc3: third,
-        } => expert_workspace.experts.run_dense_expert(
-            input,
-            tasks.clone().map(|task| task.row),
-            DenseExpertWeights {
-                fc1: first,
-                fc1_bias: fc1_bias.map(|bias| &bias[fc1_bias_range]),
-                fc2: second,
-                fc2_bias: fc2_bias.map(|bias| &bias[fc2_bias_range]),
-                fc3: third,
-                fc3_bias: fc3_bias.map(|bias| &bias[fc3_bias_range]),
-            },
-            fc1_size,
-            hidden,
-            inter,
-            attributes,
-        )?,
-        ExpertExecutionView::RowStreamed(reason) => {
-            onnx_runtime_ep_api::record_kernel_variant!(
-                "qmoe.streamed_rows",
-                "Host transient expert grant declined: {reason}"
-            );
-            let fc1 = QuantizedExpertProjection {
-                source: fc1,
-                expert,
-            };
-            let fc2 = QuantizedExpertProjection {
-                source: fc2,
-                expert,
-            };
-            let fc3 = fc3.map(|source| QuantizedExpertProjection { source, expert });
-            let decoder = &mut expert_workspace.decoder;
-            let plan = expert_workspace.plan;
-            expert_workspace.experts.run_expert_projections(
-                input,
-                tasks.clone().map(|task| task.row),
-                &fc1,
-                fc1_bias.map(|bias| &bias[fc1_bias_range]),
-                &fc2,
-                fc2_bias.map(|bias| &bias[fc2_bias_range]),
-                fc3.as_ref(),
-                fc3_bias.map(|bias| &bias[fc3_bias_range]),
-                attributes,
-                |projection, input, rows, bias, output| {
-                    projection.apply_prepared(input, rows, bias, output, plan, decoder)
-                },
-            )?
-        }
-    };
-    for (grouped_row, task) in tasks.enumerate() {
-        let contribution =
-            &mut contributions[checked_range(task.slot, hidden, "routed contribution row")?];
-        for feature in 0..hidden {
-            contribution[feature] = task.weight * expert_out[grouped_row * hidden + feature];
-        }
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -5724,12 +5661,47 @@ mod tests {
                     )
                     .unwrap();
                     let input = pseudo_random_values(2 * H, 0xdeadbeef);
-                    let tasks = [(1, 0, 0.25), (0, 1, 0.75), (1, 2, -0.5)];
+                    let decisions = [
+                        onnx_runtime_ep_api::routed_experts::RouteDecision {
+                            expert: 1,
+                            weight: 0.25,
+                        },
+                        onnx_runtime_ep_api::routed_experts::RouteDecision {
+                            expert: 0,
+                            weight: 1.0,
+                        },
+                        onnx_runtime_ep_api::routed_experts::RouteDecision {
+                            expert: 1,
+                            weight: 0.75,
+                        },
+                        onnx_runtime_ep_api::routed_experts::RouteDecision {
+                            expert: 1,
+                            weight: -0.5,
+                        },
+                    ];
+                    let mut order = [std::mem::MaybeUninit::uninit(); 4];
+                    let mut counts = [0; E];
+                    let mut starts = [0; E + 1];
+                    let mut active = [0; E];
+                    let routes = ExpertRoutes::group(
+                        &decisions,
+                        &mut order,
+                        &mut counts,
+                        &mut starts,
+                        &mut active,
+                        std::num::NonZeroUsize::new(2).unwrap(),
+                    )
+                    .unwrap();
+                    let group = routes.groups().find(|group| group.expert() == 1).unwrap();
+                    let tasks = group
+                        .iter()
+                        .map(|task| (task.row, task.slot, task.weight))
+                        .collect::<Vec<_>>();
                     let biases: [Vec<f32>; 3] = std::array::from_fn(|i| {
                         (0..E * dims[i].0).map(|j| (j % 3) as f32 * 0.125).collect()
                     });
                     let run = |execution: ExpertExecutionView<'_>| {
-                        let mut out = vec![0.; tasks.len() * H];
+                        let mut out = vec![0.; routes.route_count() * H];
                         let plan = fixed_plan(2);
                         let [bank_a, bank_b] =
                             MoeWorkspace::bank_layouts(tasks.len(), H, I, &attrs, separate)
@@ -5763,31 +5735,113 @@ mod tests {
                             decoder,
                             plan,
                         };
-                        write_grouped_contributions(
-                            &mut out,
-                            &mut scratch,
-                            &input,
-                            tasks.iter().map(|&(row, slot, weight)| RoutedTask {
-                                row,
-                                slot,
-                                weight,
-                            }),
-                            1,
-                            execution,
+                        let body = ExpertBody {
+                            input: &input,
                             fc1,
                             fc2,
                             fc3,
-                            Some(&biases[0]),
-                            Some(&biases[1]),
-                            separate.then_some(biases[2].as_slice()),
+                            fc1_bias: Some(&biases[0]),
+                            fc2_bias: Some(&biases[1]),
+                            fc3_bias: separate.then_some(biases[2].as_slice()),
                             fc1_size,
-                            H,
-                            I,
-                            &attrs,
-                        )
-                        .unwrap();
+                            hidden: H,
+                            inter: I,
+                            attributes: &attrs,
+                        };
+                        if bits == 4 && !affine && activation == "identity" {
+                            let mut a = [];
+                            let mut b = [];
+                            let mut c = [];
+                            let mut refused = QMoEWorkspace {
+                                experts: MoeWorkspace {
+                                    input: ProjectionScratch::test_binding(&mut a),
+                                    projection: ProjectionScratch::test_binding(&mut b),
+                                },
+                                decoder: ProjectionScratch::test_binding(&mut c),
+                                plan,
+                            };
+                            let error = match body.run(group, execution, &mut refused) {
+                                Ok(_) => panic!("body ran without complete workspace"),
+                                Err(error) => error.to_string(),
+                            };
+                            assert!(
+                                error.contains("QMoE expert first/activation/down"),
+                                "{error}"
+                            );
+                            assert!(error.contains("expert 1"), "{error}");
+                            assert!(
+                                out.iter().all(|&v| v == 0.0),
+                                "failed body must not scatter"
+                            );
+                            let other_group = routes.groups().find(|g| g.expert() == 0).unwrap();
+                            let error = match body.run(other_group, execution, &mut scratch) {
+                                Ok(_) => panic!("loaded expert 1 weights accepted for group 0"),
+                                Err(error) => error.to_string(),
+                            };
+                            assert!(
+                                error.contains("expert body group 0 received weights for expert 1"),
+                                "{error}"
+                            );
+                            assert!(out.iter().all(|&v| v == 0.0));
+                            let malformed = ExpertBody {
+                                fc1_bias: Some(&[]),
+                                ..body
+                            };
+                            let error = match malformed.run(group, execution, &mut scratch) {
+                                Ok(_) => panic!("short expert bias accepted"),
+                                Err(error) => error.to_string(),
+                            };
+                            assert!(error.contains("expert 1 fc1 bias range"), "{error}");
+                            assert!(out.iter().all(|&v| v == 0.0));
+                            let wrong = [onnx_runtime_ep_api::routed_experts::RouteDecision {
+                                expert: E,
+                                weight: 1.0,
+                            }];
+                            let mut wrong_order = [std::mem::MaybeUninit::uninit(); 1];
+                            let mut wrong_counts = [0; E + 1];
+                            let mut wrong_starts = [0; E + 2];
+                            let mut wrong_active = [0; E + 1];
+                            let wrong_routes = ExpertRoutes::group(
+                                &wrong,
+                                &mut wrong_order,
+                                &mut wrong_counts,
+                                &mut wrong_starts,
+                                &mut wrong_active,
+                                std::num::NonZeroUsize::new(1).unwrap(),
+                            )
+                            .unwrap();
+                            let wrong_group = wrong_routes.groups().next().unwrap();
+                            let error = match body.run(
+                                wrong_group,
+                                ExpertExecutionView::Dense {
+                                    expert: E,
+                                    fc1: &[],
+                                    fc2: &[],
+                                    fc3: None,
+                                },
+                                &mut scratch,
+                            ) {
+                                Ok(_) => panic!("expert outside the body bank accepted"),
+                                Err(error) => error.to_string(),
+                            };
+                            assert!(
+                                error.contains(
+                                    "expert body group selects expert 2, outside bank range 0..2"
+                                ),
+                                "{error}"
+                            );
+                            assert!(out.iter().all(|&v| v == 0.0));
+                        }
+                        let result = body.run(group, execution, &mut scratch).unwrap();
+                        let unweighted = result.values().to_vec();
+                        assert_eq!(result.values().len(), group.len() * H);
+                        assert!(
+                            out.iter().all(|&value| value == 0.0),
+                            "body cannot scatter before its result is consumed"
+                        );
+                        result.write_weighted(&mut out).unwrap();
                         assert!(storage[count..].iter().all(|x| *x == 91.0));
-                        if let ExpertExecutionView::Dense { fc1, fc2, fc3 } = execution {
+                        if let ExpertExecutionView::Dense { fc1, fc2, fc3, .. } = execution {
                             let gathered = tasks
                                 .iter()
                                 .flat_map(|&(row, _, _)| {
@@ -5809,6 +5863,11 @@ mod tests {
                                 &attrs,
                             )
                             .unwrap();
+                            assert_eq!(
+                                unweighted.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                old.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                                "the expert body must return unweighted values"
+                            );
                             for (r, &(_, slot, weight)) in tasks.iter().enumerate() {
                                 for feature in 0..H {
                                     assert_eq!(
@@ -5829,7 +5888,7 @@ mod tests {
                     assert!(
                         matches!(
                             load_transient_expert(1, fc1, fc2, fc3, &memory, false).unwrap(),
-                            ExpertExecution::RowStreamed(_)
+                            ExpertExecution::RowStreamed { .. }
                         ),
                         "an active full-set owner must keep the quota occupied"
                     );
@@ -5839,7 +5898,7 @@ mod tests {
                             DerivedWeightMemory::governed(&denied, HolderId::new(13)).unwrap();
                         let streamed =
                             load_transient_expert(1, fc1, fc2, fc3, &source, false).unwrap();
-                        assert!(matches!(streamed, ExpertExecution::RowStreamed(_)));
+                        assert!(matches!(streamed, ExpertExecution::RowStreamed { .. }));
                         let actual = run(streamed.view());
                         assert_close(&actual, &expected);
                         assert_eq!(denied.used(Tier::Host), 0);
@@ -5914,7 +5973,7 @@ mod tests {
                                     ExpertMemoryScope::OnDemand(cache.memory())
                                         .load(1, fc1, fc2, fc3)
                                         .unwrap(),
-                                    ExpertExecution::RowStreamed(_)
+                                    ExpertExecution::RowStreamed { .. }
                                 ));
                                 let original_attempts = books.claims() - original_before;
                                 let window_before = books.claims();
@@ -5922,7 +5981,7 @@ mod tests {
                                     .with_expert(1, |view| {
                                         assert!(matches!(
                                             view,
-                                            ExpertExecutionView::RowStreamed(_)
+                                            ExpertExecutionView::RowStreamed { .. }
                                         ));
                                         assert_close(&run(view), &expected);
                                         Ok(())
@@ -5951,7 +6010,8 @@ mod tests {
                             for expert in [1, 0, 1] {
                                 window
                                     .with_expert(expert, |view| {
-                                        let ExpertExecutionView::Dense { fc1, fc2, fc3 } = view
+                                        assert_eq!(view.expert(), expert);
+                                        let ExpertExecutionView::Dense { fc1, fc2, fc3, .. } = view
                                         else {
                                             panic!("full payload quota must stay dense")
                                         };
@@ -6564,6 +6624,7 @@ mod tests {
         let engine_a = WeightOffloadHostCache::new(4, DerivedWeightMemory::default()).unwrap();
         let engine_b = WeightOffloadHostCache::new(8, DerivedWeightMemory::default()).unwrap();
         let weights = |value| DequantizedExpert {
+            expert: 0,
             fc1: vec![value],
             fc2: Vec::new(),
             fc3: None,
@@ -6605,6 +6666,7 @@ mod tests {
 
     fn expert_payload(value: f32) -> DequantizedExpert {
         DequantizedExpert {
+            expert: 0,
             fc1: vec![value],
             fc2: vec![],
             fc3: None,
@@ -7291,6 +7353,7 @@ mod tests {
         let engine_a = WeightOffloadHostCache::new(4, DerivedWeightMemory::default()).unwrap();
         let engine_b = WeightOffloadHostCache::new(8, DerivedWeightMemory::default()).unwrap();
         let weights = |value| DequantizedExpert {
+            expert: 0,
             fc1: vec![value],
             fc2: Vec::new(),
             fc3: None,
@@ -7334,6 +7397,7 @@ mod tests {
         metrics().reset();
         let mut cache = HostExpertCache::default();
         let weights = || DequantizedExpert {
+            expert: 0,
             fc1: vec![1.0],
             fc2: Vec::new(),
             fc3: None,
@@ -7542,6 +7606,7 @@ mod tests {
             let mut cache = HostExpertCache::default();
             let weights = || {
                 Ok(DequantizedExpert {
+                    expert: 0,
                     fc1: vec![1.0],
                     fc2: Vec::new(),
                     fc3: None,
@@ -7587,6 +7652,7 @@ mod tests {
         let _guard = hold_metrics_test_lock();
         reset_offload_test_state(4);
         let weights = |value| DequantizedExpert {
+            expert: 0,
             fc1: vec![value],
             fc2: Vec::new(),
             fc3: None,
