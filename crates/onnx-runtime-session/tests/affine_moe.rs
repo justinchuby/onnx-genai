@@ -770,6 +770,341 @@ mod softmax_first {
         }
     }
 
+    #[derive(Default)]
+    struct WholeGraphProbe {
+        expected_fused: bool,
+        compiler: onnx_runtime_session::NativeGraphCompiler,
+        claims: std::sync::Mutex<Vec<bool>>,
+        compiled: std::sync::atomic::AtomicUsize,
+    }
+    impl WholeGraphProbe {
+        fn check_complete_source(&self, graph: &Graph, owner: NodeId) {
+            let body = &graph.subgraphs[&(owner, "then_branch".into())];
+            assert_eq!(
+                body.nodes.values().any(|n| n.op_type == OP),
+                self.expected_fused
+            );
+            assert_eq!(
+                body.nodes.values().any(|n| n.op_type == "GroupedMatMul"),
+                !self.expected_fused
+            );
+            assert!(
+                graph.nodes.values().any(|n| n.op_type == "Identity"
+                    && n.output_values()
+                        .any(|id| graph.value(id).name.as_deref() == Some("x"))),
+                "whole owning graph must retain the capture's sibling producer"
+            );
+        }
+    }
+    impl onnx_runtime_ep_api::GraphKernelCompiler for WholeGraphProbe {
+        fn claim_graph(
+            &self,
+            graph: &Graph,
+            leaf: &dyn onnx_runtime_ep_api::ExecutionProvider,
+        ) -> onnx_runtime_ep_api::Result<Vec<NodeId>> {
+            let claims = self.compiler.claim_graph(graph, leaf)?;
+            for (id, node) in graph.nodes.iter().filter(|(_, n)| n.op_type == "If") {
+                self.check_complete_source(graph, id);
+                assert_eq!(node.inputs.len(), 1);
+                self.claims.lock().unwrap().push(claims.contains(&id));
+            }
+            Ok(claims)
+        }
+        fn compile(
+            &self,
+            request: onnx_runtime_ep_api::GraphKernelRequest<'_>,
+            leaf: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+            shapes: &[Vec<usize>],
+            opset: u64,
+        ) -> onnx_runtime_ep_api::Result<Box<dyn onnx_runtime_ep_api::Kernel>> {
+            assert_eq!(request.node.op_type, "If");
+            self.check_complete_source(request.graph, request.node.id);
+            assert!(
+                request
+                    .graph
+                    .subgraphs
+                    .contains_key(&(request.node.id, "then_branch".into()))
+            );
+            assert!(
+                request
+                    .graph
+                    .subgraphs
+                    .contains_key(&(request.node.id, "else_branch".into()))
+            );
+            for name in ["x", "router", "w1", "w2"] {
+                assert!(
+                    request.inputs.iter().flatten().any(|&id| request
+                        .graph
+                        .value(id)
+                        .name
+                        .as_deref()
+                        == Some(name)),
+                    "missing lexical boundary {name}"
+                );
+            }
+            let result = self.compiler.compile(request, leaf, shapes, opset)?;
+            self.compiled
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(result)
+        }
+    }
+
+    fn conditional_moe(mut body: Graph) -> (Graph, NodeId) {
+        let mut parent = Graph::new();
+        parent.opset_imports = body.opset_imports.clone();
+        parent.symbol_constraints = body.symbol_constraints.clone();
+        let condition = input(&mut parent, "condition", D::Bool, &[1]);
+        for &id in &body.inputs {
+            let value = body.value(id);
+            let capture = parent.create_named_value(
+                value.name.clone().unwrap(),
+                value.dtype,
+                value.shape.clone(),
+            );
+            if value.name.as_deref() == Some("x") {
+                let raw = parent.create_named_value("raw_x", value.dtype, value.shape.clone());
+                parent.add_input(raw);
+                parent.insert_node(Node::new(
+                    NodeId(0),
+                    "Identity",
+                    vec![Some(raw)],
+                    vec![capture],
+                ));
+            } else {
+                parent.add_input(capture);
+            }
+        }
+        let x = body.value(body.inputs[0]).clone();
+        let mut alternative = Graph::new();
+        alternative.opset_imports = body.opset_imports.clone();
+        let captured = alternative.create_named_value("x", D::Float32, x.shape.clone());
+        let out = alternative.create_named_value("else_output", D::Float32, x.shape.clone());
+        alternative.insert_node(Node::new(
+            NodeId(0),
+            "Identity",
+            vec![Some(captured)],
+            vec![out],
+        ));
+        alternative.add_output(out);
+        body.set_inputs(Vec::new());
+        let output = parent.create_named_value("parent_output", D::Float32, x.shape);
+        let owner = parent.insert_node(Node::new(
+            NodeId(0),
+            "If",
+            vec![Some(condition)],
+            vec![output],
+        ));
+        parent.subgraphs.insert((owner, "then_branch".into()), body);
+        parent
+            .subgraphs
+            .insert((owner, "else_branch".into()), alternative);
+        parent.add_output(output);
+        (parent, owner)
+    }
+
+    #[test]
+    fn native_ep_claims_complete_dynamic_moe_if_and_executes_captured_banks() {
+        use onnx_runtime_ep_api::{EpConfig, ExecutionProvider};
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{
+            HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
+            ProcessMemoryManager,
+        };
+        use std::sync::{Arc, atomic::Ordering};
+        for formats in [
+            [None, None],
+            [Some(Format::Q4_0), None],
+            [None, Some(Format::Q8_0)],
+            [Some(Format::Q4_0), Some(Format::Q8_0)],
+        ] {
+            for pre_fused in [false, true] {
+                for reload in [false, true] {
+                    let Fixture { graph, banks, .. } = dynamic_softmax_fixture(2, formats);
+                    let mut reference =
+                        InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
+                    let body = if pre_fused {
+                        let session = InferenceSession::from_graph(graph).unwrap();
+                        assert!(session.graph().nodes.values().any(|n| n.op_type == OP));
+                        session.graph().clone()
+                    } else {
+                        graph
+                    };
+                    let (mut parent, owner) = conditional_moe(body);
+                    // Nested GraphProto bodies inherit the model's imports.
+                    for body in parent.subgraphs.values_mut() {
+                        body.opset_imports.clear();
+                    }
+                    let bytes = onnx_runtime_loader::encode_model(
+                        &onnx_runtime_loader::Model::new(&parent),
+                    )
+                    .unwrap();
+                    let parent = if reload {
+                        onnx_runtime_loader::load_model_bytes(&bytes).unwrap()
+                    } else {
+                        parent
+                    };
+                    let probe = Arc::new(WholeGraphProbe {
+                        expected_fused: pre_fused,
+                        ..Default::default()
+                    });
+                    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                        DeviceKey::HOST,
+                        0,
+                        128 * 1024 * 1024,
+                        0,
+                    )));
+                    let manager = ProcessMemoryManager::new().unwrap();
+                    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+                    let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
+                        onnx_runtime_ep_cpu::DerivedWeightMemory::governed(
+                            books.as_ref(),
+                            HolderId::new(17),
+                        )
+                        .unwrap(),
+                        Default::default(),
+                    )
+                    .unwrap()
+                    .with_workspace_pool(pool.clone())
+                    .unwrap();
+                    let mut cpu =
+                        onnx_runtime_ep_cpu::CpuExecutionProvider::with_resources(resources)
+                            .with_graph_compiler(probe.clone());
+                    cpu.initialize(&EpConfig::default()).unwrap();
+                    assert!(
+                        cpu.claim_graph(&parent).unwrap().contains(&owner),
+                        "whole If not claimed: banks={formats:?}, pre_fused={pre_fused}"
+                    );
+                    assert_eq!(
+                        books.used(Tier::Host),
+                        0,
+                        "discovery must not retain a workspace or derived bank"
+                    );
+                    assert!(manager.snapshot().unwrap().allocations.is_empty());
+                    let mut session = InferenceSession::from_graph_with_provider(
+                        parent,
+                        Arc::new(onnx_runtime_loader::WeightStore::new()),
+                        std::path::Path::new("."),
+                        Arc::new(cpu),
+                        None,
+                    )
+                    .unwrap();
+                    for (condition, t) in [
+                        (true, 0),
+                        (false, 1),
+                        (true, 4),
+                        (true, 1),
+                        (false, 4),
+                        (true, 4),
+                        (true, 0),
+                    ] {
+                        let mut tensors = encoded_inputs(t, 32, 32, formats);
+                        tensors[0].1 =
+                            Tensor::from_f32(&[t, 32], &tensors[0].1.to_vec_f32()).unwrap();
+                        tensors[1].1 =
+                            Tensor::from_f32(&[1, t, 3], &tensors[1].1.to_vec_f32()).unwrap();
+                        let inputs = tensors
+                            .iter()
+                            .map(|(name, tensor)| (name.as_str(), tensor))
+                            .collect::<Vec<_>>();
+                        let expected = if condition {
+                            reference.run(&inputs).unwrap()[0].to_vec_f32()
+                        } else {
+                            tensors[0].1.to_vec_f32()
+                        };
+                        let flag =
+                            Tensor::from_raw(D::Bool, vec![1], &[u8::from(condition)]).unwrap();
+                        let mut inputs = inputs;
+                        inputs[0].0 = "raw_x";
+                        inputs.push(("condition", &flag));
+                        let outputs = session.run(&inputs).unwrap();
+                        assert_eq!(outputs[0].shape, [t, 32]);
+                        let got = outputs[0].to_vec_f32();
+                        assert_eq!(got.len(), expected.len());
+                        for (a, b) in got.iter().zip(&expected) {
+                            assert!(
+                                a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
+                                "banks={formats:?} pre_fused={pre_fused} cond={condition} T={t}: {a:?}!={b:?}"
+                            );
+                        }
+                    }
+                    let mut tensors = encoded_inputs(4, 32, 32, formats);
+                    tensors[0].1 = Tensor::from_f32(&[4, 32], &tensors[0].1.to_vec_f32()).unwrap();
+                    tensors[1].1 =
+                        Tensor::from_f32(&[1, 4, 3], &tensors[1].1.to_vec_f32()).unwrap();
+                    let flag = Tensor::from_raw(D::Bool, vec![1], &[1]).unwrap();
+                    let mut inputs = tensors
+                        .iter()
+                        .map(|(name, tensor)| (name.as_str(), tensor))
+                        .collect::<Vec<_>>();
+                    inputs[0].0 = "raw_x";
+                    inputs.push(("condition", &flag));
+                    drop(session.run(&inputs).unwrap());
+                    let identity = manager
+                        .snapshot()
+                        .unwrap()
+                        .allocations
+                        .into_iter()
+                        .map(|a| a.identity)
+                        .collect::<Vec<_>>();
+                    assert!(!identity.is_empty());
+                    let charge = books.used(Tier::Host);
+                    for _ in 0..4 {
+                        drop(session.run(&inputs).unwrap());
+                        assert_eq!(
+                            manager
+                                .snapshot()
+                                .unwrap()
+                                .allocations
+                                .into_iter()
+                                .map(|a| a.identity)
+                                .collect::<Vec<_>>(),
+                            identity,
+                            "warm control-flow execution replaced workspace backing"
+                        );
+                        assert_eq!(books.used(Tier::Host), charge);
+                    }
+                    drop(session);
+                    pool.trim_idle(u64::MAX).unwrap();
+                    assert_eq!(books.used(Tier::Host), 0);
+                    assert_eq!(manager.process_used(Tier::Host), 0);
+                    assert!(probe.claims.lock().unwrap().iter().all(|&claimed| claimed));
+                    assert!(probe.compiled.load(Ordering::Relaxed) > 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_moe_if_claim_declines_missing_bodies_and_unsupported_leaf() {
+        use onnx_runtime_ep_api::{EpConfig, ExecutionProvider, GraphKernelCompiler};
+        let mut cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::new();
+        cpu.initialize(&EpConfig::default()).unwrap();
+        let compiler = onnx_runtime_session::NativeGraphCompiler::default();
+        for missing in [false, true] {
+            let (mut parent, owner) = conditional_moe(
+                dynamic_softmax_fixture(2, [Some(Format::Q4_0), Some(Format::Q8_0)]).graph,
+            );
+            if missing {
+                parent.subgraphs.clear();
+            } else {
+                let alternative = parent
+                    .subgraphs
+                    .get_mut(&(owner, "else_branch".into()))
+                    .unwrap();
+                let mut node = alternative.nodes.values().next().unwrap().clone();
+                node.op_type = "UnsupportedMoeBranchLeaf".into();
+                alternative.replace_node(node.id, node);
+            }
+            assert!(
+                !compiler
+                    .claim_graph(&parent, &cpu)
+                    .unwrap()
+                    .contains(&owner),
+                "missing={missing}"
+            );
+        }
+    }
+
     #[test]
     fn dynamic_softmax_first_rejects_inconsistent_symbols_and_unproved_products() {
         use onnx_runtime_ir::{Dim, SymbolId};
