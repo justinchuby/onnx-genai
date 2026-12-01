@@ -842,7 +842,19 @@
         "tokenizer_memory_json_model",
         "tokenizer_memory_json_sidecars",
         "tokenizer_memory_json_errors",
-        "tokenizer_sidecar_io_context"
+        "tokenizer_sidecar_io_context",
+        "tokenizer_asset_explicit_format",
+        "tokenizer_asset_invalid_format",
+        "tokenizer_asset_legacy_serialization",
+        "tokenizer_asset_format_version",
+        "tokenizer_gguf_embedded_model",
+        "tokenizer_gguf_invalid_metadata",
+        "tokenizer_gguf_original_error",
+        "tokenizer_gguf_header_prefix",
+        "tokenizer_gguf_pipeline_asset",
+        "tokenizer_gguf_native_generation",
+        "tokenizer_gguf_native_missing",
+        "tokenizer_gguf_native_http"
       ],
       "remaining": [
         "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 nonunit-rate/composition/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
@@ -8392,6 +8404,182 @@
       "assertions": "File-side legacy metadata read failures preserve actual missing path and original IO error kind behind operation context.",
       "source_markers": [
         "tokenizer_sidecar_read_error_retains_path_and_original_io_cause"
+      ]
+    },
+    "tokenizer_asset_explicit_format": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-metadata/tests/tokenizer_artifact_source.rs",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "target": "test:tokenizer_artifact_source",
+      "test": "tokenizer_source_is_declared_independently_of_container_filename",
+      "required_features": [],
+      "execution_contract": "Declared HF JSON tokenizer source on Native CPU fixtures; not GGML vocabulary synthesis, bare GGUF graph import, GPU execution or complete tokenizer-load allocation governance.",
+      "assertions": "Explicit source format selects the parser independently of the path extension; omitted format retains standalone JSON.",
+      "source_markers": [
+        "tokenizer_source_is_declared_independently_of_container_filename"
+      ]
+    },
+    "tokenizer_asset_invalid_format": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-metadata/tests/tokenizer_artifact_source.rs",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "target": "test:tokenizer_artifact_source",
+      "test": "tokenizer_source_rejects_unknown_formats_and_undeclared_selector_fields",
+      "required_features": [],
+      "execution_contract": "Declared HF JSON tokenizer source on Native CPU fixtures; not GGML vocabulary synthesis, bare GGUF graph import, GPU execution or complete tokenizer-load allocation governance.",
+      "assertions": "Unknown formats, null selectors and undeclared embedded-key overrides fail typed deserialization.",
+      "source_markers": [
+        "tokenizer_source_rejects_unknown_formats_and_undeclared_selector_fields"
+      ]
+    },
+    "tokenizer_asset_legacy_serialization": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-metadata/tests/tokenizer_artifact_source.rs",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "target": "test:tokenizer_artifact_source",
+      "test": "standalone_default_serialization_keeps_older_package_documents_unchanged",
+      "required_features": [],
+      "execution_contract": "Declared HF JSON tokenizer source on Native CPU fixtures; not GGML vocabulary synthesis, bare GGUF graph import, GPU execution or complete tokenizer-load allocation governance.",
+      "assertions": "Standalone default serialization does not insert a new format declaration into older authored documents.",
+      "source_markers": [
+        "standalone_default_serialization_keeps_older_package_documents_unchanged"
+      ]
+    },
+    "tokenizer_asset_format_version": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-metadata/tests/tokenizer_artifact_source.rs",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "target": "test:tokenizer_artifact_source",
+      "test": "explicit_container_format_requires_its_declared_schema_version",
+      "required_features": [],
+      "execution_contract": "Declared HF JSON tokenizer source on Native CPU fixtures; not GGML vocabulary synthesis, bare GGUF graph import, GPU execution or complete tokenizer-load allocation governance.",
+      "assertions": "A format declaration requires schema v1.23; the same explicit embedded source parses at its declared version.",
+      "source_markers": [
+        "explicit_container_format_requires_its_declared_schema_version"
+      ]
+    },
+    "tokenizer_gguf_embedded_model": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-ort/src/tokenizer_asset.rs",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "target": "lib",
+      "test": "tokenizer_asset::tests::embedded_json_uses_declared_source_and_survives_container_removal",
+      "required_features": [],
+      "execution_contract": "Declared HF JSON tokenizer source on Native CPU fixtures; not GGML vocabulary synthesis, bare GGUF graph import, GPU execution or complete tokenizer-load allocation governance.",
+      "assertions": "Actual embedded JSON model preserves token IDs after source removal and ignores filesystem legacy EOS sidecars.",
+      "source_markers": [
+        "embedded_json_uses_declared_source_and_survives_container_removal"
+      ]
+    },
+    "tokenizer_gguf_invalid_metadata": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-ort/src/tokenizer_asset.rs",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "target": "lib",
+      "test": "tokenizer_asset::tests::malformed_embedded_metadata_errors_name_asset_and_allow_retry",
+      "required_features": [],
+      "execution_contract": "Declared HF JSON tokenizer source on Native CPU fixtures; not GGML vocabulary synthesis, bare GGUF graph import, GPU execution or complete tokenizer-load allocation governance.",
+      "assertions": "Missing key, wrong wire type, malformed JSON and truncated framing name their container; valid retry succeeds.",
+      "source_markers": [
+        "malformed_embedded_metadata_errors_name_asset_and_allow_retry"
+      ]
+    },
+    "tokenizer_gguf_original_error": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-ort/src/tokenizer_asset.rs",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "target": "lib",
+      "test": "tokenizer_asset::tests::canonical_metadata_error_keeps_original_loader_cause",
+      "required_features": [],
+      "execution_contract": "Declared HF JSON tokenizer source on Native CPU fixtures; not GGML vocabulary synthesis, bare GGUF graph import, GPU execution or complete tokenizer-load allocation governance.",
+      "assertions": "A framed invalid Boolean preserves the original typed canonical LoaderError in the asset diagnostic cause chain.",
+      "source_markers": [
+        "canonical_metadata_error_keeps_original_loader_cause"
+      ]
+    },
+    "tokenizer_gguf_header_prefix": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-ort/src/tokenizer_asset.rs",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "target": "lib",
+      "test": "tokenizer_asset::tests::canonical_scanner_stages_header_without_reading_trailing_storage",
+      "required_features": [],
+      "execution_contract": "Declared HF JSON tokenizer source on Native CPU fixtures; not GGML vocabulary synthesis, bare GGUF graph import, GPU execution or complete tokenizer-load allocation governance.",
+      "assertions": "The canonical scanner stages exactly the header prefix and leaves trailing storage unread.",
+      "source_markers": [
+        "canonical_scanner_stages_header_without_reading_trailing_storage"
+      ]
+    },
+    "tokenizer_gguf_pipeline_asset": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-ort/src/loader.rs",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "target": "lib",
+      "test": "loader::tests::pipeline_loads_declared_gguf_json_without_a_standalone_tokenizer",
+      "required_features": [],
+      "execution_contract": "Declared HF JSON tokenizer source on Native CPU fixtures; not GGML vocabulary synthesis, bare GGUF graph import, GPU execution or complete tokenizer-load allocation governance.",
+      "assertions": "A real declared pipeline resolves the contained GGUF asset and constructs its tokenizer with no standalone tokenizer.json.",
+      "source_markers": [
+        "pipeline_loads_declared_gguf_json_without_a_standalone_tokenizer"
+      ]
+    },
+    "tokenizer_gguf_native_generation": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/tests/tokenizer_source.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "test:tokenizer_source",
+      "test": "native_generation_with_embedded_json_matches_standalone_source",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Declared HF JSON tokenizer source on Native CPU fixtures; not GGML vocabulary synthesis, bare GGUF graph import, GPU execution or complete tokenizer-load allocation governance.",
+      "assertions": "Independent Native CPU engines produce identical nonempty token IDs and text from standalone and embedded JSON sources.",
+      "source_markers": [
+        "native_generation_with_embedded_json_matches_standalone_source"
+      ]
+    },
+    "tokenizer_gguf_native_missing": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/tests/tokenizer_source.rs",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "target": "test:tokenizer_source",
+      "test": "native_load_refuses_missing_declared_container_before_generation",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Declared HF JSON tokenizer source on Native CPU fixtures; not GGML vocabulary synthesis, bare GGUF graph import, GPU execution or complete tokenizer-load allocation governance.",
+      "assertions": "Native package loading refuses a missing canonical tokenizer container before generation with its actual path.",
+      "source_markers": [
+        "native_load_refuses_missing_declared_container_before_generation"
+      ]
+    },
+    "tokenizer_gguf_native_http": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests/tokenizer_source.rs",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "target": "lib",
+      "test": "tests::tokenizer_source::embedded_source_tokenization_and_completion_match_standalone_after_source_removal",
+      "required_features": [
+        "native-backend",
+        "cuda-13000",
+        "metrics"
+      ],
+      "execution_contract": "Declared HF JSON tokenizer source on Native CPU fixtures; not GGML vocabulary synthesis, bare GGUF graph import, GPU execution or complete tokenizer-load allocation governance.",
+      "assertions": "Native CPU HTTP tokenization yields known IDs; after container removal, completion tokens/text/counts match an independent standalone-source server.",
+      "source_markers": [
+        "embedded_source_tokenization_and_completion_match_standalone_after_source_removal"
       ]
     }
   },
