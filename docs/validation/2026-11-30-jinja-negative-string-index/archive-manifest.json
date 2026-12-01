@@ -1,0 +1,95 @@
+{
+  "archive": "validation-materials.tar.gz",
+  "sha256": "a700b07d37485e4cb8728915c758c9e94d776da3caaab7741a0e8ffd371cbc99",
+  "bytes": 452787,
+  "scope": "Actual11 production ChatTemplate integration outcomes,3new regressions,5runtime/lint/audit/format commands and20 independent Python/Jinja2 cases; not ONNX inference/browser/universal parity",
+  "runtime_snapshot": {
+    "head": "de83eed31a4d999569cfb35e792392a23aa203f1",
+    "source_entries": 8919,
+    "qualification": "The runtime snapshot includes the uncommitted regression/canonical patch. Final Git blobs must match every typed runtime input except the later dedicated validation directory."
+  },
+  "runtime_receipt_sha256": "bb52d7b5f90ccdb99ba05ba04d44cf4ac5be9d6d1ce6976c39de1f6b1edfbc72",
+  "python_oracle_receipt_sha256": "708f375bbb6c8c13ac0296122cb09b02df5a7e84a499708a1b6c701cba7ecf53",
+  "members": {
+    "oracle/receipt.json": {
+      "sha256": "708f375bbb6c8c13ac0296122cb09b02df5a7e84a499708a1b6c701cba7ecf53",
+      "bytes": 7060,
+      "original_path": "/private/tmp/nxrt-jinja-negative-string-index-python-oracle-receipt.json"
+    },
+    "oracle/runner.py": {
+      "sha256": "17ab908d32b62682baf364959522d205c3256d87d105646fef7f5d5cdfbbf74f",
+      "bytes": 2882,
+      "original_path": "/private/tmp/nxrt-jinja-negative-string-index-python-oracle.py"
+    },
+    "runtime/helpers/.nxrt-validation-workspace.json": {
+      "sha256": "0df6d037796753f8ad604576348607c6380f359e63ff5dfffe6233f0a6ffa871",
+      "bytes": 133,
+      "original_path": "/private/tmp/nxrt-contextual-regex-typecheck-target/.nxrt-validation-workspace.json"
+    },
+    "runtime/helpers/nxrt-jinja-negative-string-index-r1.py": {
+      "sha256": "08e797f8f1673d1c04848edad9b8b0fd44aca80bf1cda8ae8efeab6285a5c866",
+      "bytes": 6532,
+      "original_path": "/private/tmp/nxrt-jinja-negative-string-index-r1.py"
+    },
+    "runtime/helpers/nxrt-jinja-negative-string-index-r1.toml": {
+      "sha256": "14b1fe176ef62e5151679c579bffd8d774217451d41cfdab01cc1d92f3893e0f",
+      "bytes": 89,
+      "original_path": "/private/tmp/nxrt-jinja-negative-string-index-r1.toml"
+    },
+    "runtime/helpers/nxrt-lora-nested-sequential-outcomes.py": {
+      "sha256": "4b517a1099c058d746911edb568b78b2b02fc7af9618ae351a5068c0695efa3a",
+      "bytes": 3677,
+      "original_path": "/private/tmp/nxrt-lora-nested-sequential-outcomes.py"
+    },
+    "runtime/helpers/nxrt-regex-hostlock-20261130.py": {
+      "sha256": "38d96193116e105c24c2869b88329f9f841d05e68f47f0f8b5604df6a37405cb",
+      "bytes": 2481,
+      "original_path": "/private/tmp/nxrt-regex-hostlock-20261130.py"
+    },
+    "runtime/logs/nxrt-jinja-negative-string-index-r1-canonical-source-check.log": {
+      "sha256": "ecf51b0efffc19758edb2597940af64404a2878469e06b58c0e849376b29c36b",
+      "bytes": 97,
+      "original_path": "/private/tmp/nxrt-jinja-negative-string-index-r1-canonical-source-check.log"
+    },
+    "runtime/logs/nxrt-jinja-negative-string-index-r1-chat-template-discovery.log": {
+      "sha256": "d683d9587fb2be159cddffa2a3536fd86c437c6fc1bd9d3f3d33e260412a3b5a",
+      "bytes": 3939,
+      "original_path": "/private/tmp/nxrt-jinja-negative-string-index-r1-chat-template-discovery.log"
+    },
+    "runtime/logs/nxrt-jinja-negative-string-index-r1-chat-template-execution.log": {
+      "sha256": "fae064ba4dc5876ef1610b3e436756cb2a165e68610df55ff8f29627f49bca44",
+      "bytes": 948,
+      "original_path": "/private/tmp/nxrt-jinja-negative-string-index-r1-chat-template-execution.log"
+    },
+    "runtime/logs/nxrt-jinja-negative-string-index-r1-format.log": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0,
+      "original_path": "/private/tmp/nxrt-jinja-negative-string-index-r1-format.log"
+    },
+    "runtime/logs/nxrt-jinja-negative-string-index-r1-ort-all-target-strict.log": {
+      "sha256": "e379fbcaf5f2e68a0bb59c88996cf0bc173f837baa6f27b5e0b394900af08237",
+      "bytes": 3027,
+      "original_path": "/private/tmp/nxrt-jinja-negative-string-index-r1-ort-all-target-strict.log"
+    },
+    "runtime/receipt.json": {
+      "sha256": "bb52d7b5f90ccdb99ba05ba04d44cf4ac5be9d6d1ce6976c39de1f6b1edfbc72",
+      "bytes": 5716,
+      "original_path": "/private/tmp/nxrt-jinja-negative-string-index-r1-receipt.json"
+    },
+    "runtime/snapshot.json": {
+      "sha256": "6f441c444dd4491b58e27cc77352e00fcbec613f36931992886d6578d569d2a5",
+      "bytes": 1942281,
+      "original_path": "/private/tmp/nxrt-jinja-negative-string-index-r1-snapshot.json"
+    },
+    "source/chat_template.rs": {
+      "sha256": "5888a84041e5bc88753a11c6ca26ce95a361da1dd502bbfcf7b5d3999eaa8339",
+      "bytes": 13024,
+      "original_path": "/private/tmp/nxrt-jinja-negative-string-index-20261130/crates/onnx-genai-ort/tests/chat_template.rs"
+    },
+    "upstream/summary.json": {
+      "sha256": "e931dc9ff599707aecffd0dbacc69e34767061c3c95828fe6cc5172f588d9b48",
+      "bytes": 1956,
+      "original_path": "/private/tmp/nxrt-jinja-negative-string-index-upstream-summary.json"
+    }
+  }
+}

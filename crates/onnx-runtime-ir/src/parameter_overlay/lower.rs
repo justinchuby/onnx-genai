@@ -341,7 +341,12 @@ fn lower_use(
     // Keep the original output id, its consumers and graph-output position.
     // Only its producer changes: the base operation gets a fresh output.
     let output_shape = graph.value(usage.output).tensor_shape().cloned();
-    let base = value(graph, names.fresh("base"), parameter.dtype, output_shape);
+    let base = value(
+        graph,
+        names.fresh("base"),
+        parameter.output_dtype,
+        output_shape,
+    );
     let mut original = graph.node(usage.node).clone();
     original.outputs[0] = Some(base);
     graph.replace_node(usage.node, original);
@@ -351,7 +356,7 @@ fn lower_use(
 
     let mut inactive = Body::new(graph, names);
     let base_capture = inactive.capture(base);
-    let result = inactive.unary("Identity", base_capture, parameter.dtype);
+    let result = inactive.unary("Identity", base_capture, parameter.output_dtype);
     let inactive = inactive.publish(result);
     graph
         .subgraphs
@@ -407,8 +412,8 @@ fn lower_use(
     );
     add.version = Some(14);
     body.graph.insert_node(add);
-    let candidate = body.cast(candidate, parameter.dtype);
-    let result = body.temporary("masked_result", parameter.dtype);
+    let candidate = body.cast(candidate, parameter.output_dtype);
+    let result = body.temporary("masked_result", parameter.output_dtype);
     let mut choose = Node::new(
         NodeId(0),
         "Where",

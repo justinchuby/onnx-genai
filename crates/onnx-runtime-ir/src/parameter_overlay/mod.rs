@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 mod identity;
 mod lower;
+mod quantized;
 pub use identity::{ParameterSource, resolve_parameter_sources};
 
 pub use lower::{LoweredParameterGraph, ParameterInputLayout};
@@ -80,12 +81,23 @@ struct GemmUse {
     alpha: f32,
 }
 
-/// Geometry of the actual initializer storage, not an inferred module layout.
+/// Logical coefficient axes of the source matrix. A packed initializer's blob
+/// dimensions are a separate encoding contract, never adapter factor geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatrixAxes {
+    OutIn,
+    InOut,
+}
+
+/// Proven coefficient geometry and computation type of an immutable parameter.
+/// Dense parameters use their actual storage axes; packed parameters expose the
+/// logical decoded coefficient matrix established by their operator contract.
 #[derive(Debug, Clone)]
 pub struct MatrixParameter {
     name: String,
     initializer: ValueId,
-    dtype: DataType,
+    output_dtype: DataType,
+    required_axes: Option<MatrixAxes>,
     rows: usize,
     columns: usize,
     source_properties: std::sync::Arc<[crate::onnx::StringStringEntryProto]>,
@@ -98,16 +110,21 @@ impl MatrixParameter {
     pub fn initializer(&self) -> ValueId {
         self.initializer
     }
-    pub fn dtype(&self) -> DataType {
-        self.dtype
+    pub fn output_dtype(&self) -> DataType {
+        self.output_dtype
+    }
+    /// Some encodings establish coefficient axes independently of the physical
+    /// blob dimensions. An adapter source must explicitly agree with this proof.
+    pub fn required_axes(&self) -> Option<MatrixAxes> {
+        self.required_axes
     }
     /// Canonical factor arithmetic never narrows normalized F32 factors into
     /// a half-precision base. Double bases retain double activation precision.
     pub fn overlay_dtype(&self) -> DataType {
-        if self.dtype.bit_size() < DataType::Float32.bit_size() {
+        if self.output_dtype.bit_size() < DataType::Float32.bit_size() {
             DataType::Float32
         } else {
-            self.dtype
+            self.output_dtype
         }
     }
     pub fn rows(&self) -> usize {
@@ -173,8 +190,9 @@ struct MatrixView {
 /// uses. Names are source identities supplied by an importer/artifact contract;
 /// no module suffix, model family or dimension-ratio inference is performed.
 ///
-/// Identity and rank-two Transpose preserve a provable source view. Packed,
-/// sliced, cast or fused parameter uses need their own application contract.
+/// Identity and rank-two Transpose preserve a dense source view. MatMulNBits v1
+/// establishes an explicit immutable decoded coefficient view of packed sources.
+/// Other sliced, cast or fused uses need their own application contract.
 pub fn plan_parameter_overlays(
     graph: Graph,
     initializer_names: &[String],
@@ -205,7 +223,7 @@ pub fn plan_parameter_overlays(
         }
     }
     let mut requested = HashSet::new();
-    let mut parameters = Vec::with_capacity(initializer_names.len());
+    let mut selected = Vec::with_capacity(initializer_names.len());
     for name in initializer_names {
         if !requested.insert(name.as_str()) {
             return Err(refusal(
@@ -222,7 +240,7 @@ pub fn plan_parameter_overlays(
                 "multiple initializers have this identity; publish an unambiguous source identity contract",
             ));
         };
-        let weight = graph.initializers.get(&source).ok_or_else(|| refusal(name, "source initializer", "the source is sparse; ordinary low-rank application requires an explicit sparse operator/storage contract or a dense matrix initializer"))?;
+        graph.initializers.get(&source).ok_or_else(|| refusal(name, "source initializer", "the source is sparse; ordinary low-rank application requires an explicit sparse operator/storage contract or a dense matrix initializer"))?;
         if !graph.is_constant_initializer(source) || graph.value(source).producer.is_some() {
             return Err(refusal(
                 name,
@@ -230,30 +248,40 @@ pub fn plan_parameter_overlays(
                 "the source is mutable or producer-backed; ordinary parameter overlays require an immutable base initializer",
             ));
         }
-        let &[rows, columns] = weight.dims() else {
-            return Err(refusal(
-                name,
-                "source initializer",
-                format!(
-                    "stored shape {:?} is not a matrix; export an ordinary matrix parameter or supply its explicit composite layout contract",
-                    weight.dims()
-                ),
-            ));
+        selected.push((name.clone(), source));
+    }
+    let mut packed = quantized::analyze(&graph, &selected)?;
+    let mut parameters = Vec::with_capacity(selected.len());
+    for (name, source) in selected {
+        let weight = &graph.initializers[&source];
+        let (rows, columns, output_dtype, required_axes, uses) = if weight.dtype().is_float() {
+            let &[rows, columns] = weight.dims() else {
+                return Err(refusal(
+                    &name,
+                    "source initializer",
+                    format!(
+                        "stored shape {:?} is not a matrix; export an ordinary matrix parameter or supply its explicit composite layout contract",
+                        weight.dims()
+                    ),
+                ));
+            };
+            (rows, columns, weight.dtype(), None, Vec::new())
+        } else {
+            let proof = packed.remove(&source).ok_or_else(|| refusal(&name, "source consumers", format!(
+                "stored dtype {:?} and shape {:?} have no proven immutable decoded coefficient matrix; preserve the MatMulNBits v1 encoding contract or provide the missing packed application contract", weight.dtype(), weight.dims())))?;
+            (
+                proof.rows,
+                proof.columns,
+                proof.output_dtype,
+                Some(MatrixAxes::OutIn),
+                proof.uses,
+            )
         };
-        if !weight.dtype().is_float() {
-            return Err(refusal(
-                name,
-                "source initializer",
-                format!(
-                    "stored dtype {:?} is not a floating matrix; packed/quantized parameters require an explicit dequantization/application contract",
-                    weight.dtype()
-                ),
-            ));
-        }
         parameters.push(MatrixParameter {
-            name: name.clone(),
+            name,
             initializer: source,
-            dtype: weight.dtype(),
+            output_dtype,
+            required_axes,
             rows,
             columns,
             source_properties: graph
@@ -264,7 +292,7 @@ pub fn plan_parameter_overlays(
                 .cloned()
                 .collect::<Vec<_>>()
                 .into(),
-            uses: Vec::new(),
+            uses,
         });
     }
     let by_source = parameters
@@ -275,7 +303,11 @@ pub fn plan_parameter_overlays(
     // Resolve source views once in topological order, rather than replaying a
     // parameter's full consumer history for each selected use.
     let mut views = HashMap::new();
-    for &source in by_source.keys() {
+    for parameter in parameters
+        .iter()
+        .filter(|parameter| parameter.required_axes.is_none())
+    {
+        let source = parameter.initializer;
         views.insert(
             source,
             MatrixView {
@@ -376,8 +408,8 @@ pub fn plan_parameter_overlays(
                     "the activation operand is absent; supply both matrix operands",
                 )
             })?;
-        if graph.value(activation).dtype != parameter.dtype
-            || graph.value(*output).dtype != parameter.dtype
+        if graph.value(activation).dtype != parameter.output_dtype
+            || graph.value(*output).dtype != parameter.output_dtype
         {
             return Err(refusal(
                 &parameter.name,
@@ -386,7 +418,7 @@ pub fn plan_parameter_overlays(
                     "activation/output types {:?}/{:?} differ from stored {:?}; supply an explicit mixed-dtype application contract",
                     graph.value(activation).dtype,
                     graph.value(*output).dtype,
-                    parameter.dtype
+                    parameter.output_dtype
                 ),
             ));
         }
@@ -455,7 +487,7 @@ pub fn plan_parameter_overlays(
                 &parameter.name,
                 "source consumers",
                 format!(
-                    "no ordinary MatMul/Gemm use is proved (direct consumers: {consumers:?}); preserve an Identity/2-D Transpose matrix view or provide the missing fused/composite application contract"
+                    "no supported linear coefficient use is proved (direct consumers: {consumers:?}); preserve an Identity/2-D Transpose matrix view or provide the missing fused/composite application contract"
                 ),
             ));
         }

@@ -417,3 +417,6 @@ fn vector<T>(capacity: usize, owner: &str) -> anyhow::Result<Vec<T>> {
         .with_context(|| format!("allocate admitted {owner}; release Host owners and retry"))?;
     Ok(values)
 }
+
+#[cfg(test)]
+mod packed_admission_tests;

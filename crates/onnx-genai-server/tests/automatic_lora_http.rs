@@ -13,6 +13,12 @@ mod fixture {
         "/../../tests/fixtures/build_automatic_lora_decoder.rs"
     ));
 }
+mod packed_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/build_packed_lora_decoder.rs"
+    ));
+}
 mod source_fixture {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1527,6 +1533,118 @@ async fn native_automatic_lora_ngram_maps_verify_conditioning_changes_on_two_own
                 }
             }
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_packed_lora_http_catalog_defaults_strength_empty_two_owners_and_retry() {
+    for bits in [2, 4, 8] {
+        let root = tempfile::tempdir().unwrap();
+        let tokens = packed_fixture::build(root.path(), &source(), bits).unwrap();
+        let original = std::fs::read(root.path().join("model.onnx")).unwrap();
+        let server = Running::start(root.path(), 2).await;
+        let (status, catalog) = server
+            .call(reqwest::Method::GET, "/lora-adapters", Value::Null)
+            .await;
+        assert_eq!(status, 200, "{catalog}");
+        assert_eq!(catalog.as_array().unwrap().len(), 2);
+        assert!(
+            catalog[0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("adapters/red/adapter_model.safetensors")
+        );
+        assert!(
+            catalog[1]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("adapters/blue/adapter_model.safetensors")
+        );
+        let (status, value) = server
+            .call(
+                reqwest::Method::POST,
+                "/lora-adapters",
+                json!([{"id":0,"scale":1.0}]),
+            )
+            .await;
+        assert_eq!(status, 200, "{value}");
+        for slot in [0, 1] {
+            let (status, value) = server
+                .call(reqwest::Method::POST, "/completion", request(slot, None))
+                .await;
+            assert_eq!(status, 200, "bits={bits}: {value}");
+            assert_eq!(value["id_slot"], slot);
+            assert_eq!(
+                value["tokens"],
+                json!([tokens.positive, tokens.positive]),
+                "{value}"
+            );
+        }
+        for (slot, scale, expected) in [
+            (0, -1., tokens.negative),
+            (1, 0.5, tokens.positive),
+            (0, -0.5, tokens.negative),
+        ] {
+            let (status, value) = server
+                .call(
+                    reqwest::Method::POST,
+                    "/completion",
+                    request(slot, Some(json!([{"id":0,"scale":scale}]))),
+                )
+                .await;
+            assert_eq!(status, 200, "{value}");
+            assert_eq!(
+                value["tokens"],
+                json!([expected, expected]),
+                "bits={bits} slot={slot} scale={scale}: {value}"
+            );
+        }
+        let fresh = Running::start(root.path(), 1).await;
+        let (status, oracle) = fresh
+            .call(
+                reqwest::Method::POST,
+                "/completion",
+                request(0, Some(json!([]))),
+            )
+            .await;
+        assert_eq!(status, 200, "{oracle}");
+        for slot in [0, 1] {
+            let (status, value) = server
+                .call(
+                    reqwest::Method::POST,
+                    "/completion",
+                    request(slot, Some(json!([]))),
+                )
+                .await;
+            assert_eq!(status, 200, "{value}");
+            assert_eq!(
+                value["tokens"], oracle["tokens"],
+                "base reset must match independently loaded packed owner"
+            );
+        }
+        let (status, error) = server
+            .call(
+                reqwest::Method::POST,
+                "/completion",
+                request(1, Some(json!([{"id":999,"scale":1.0}]))),
+            )
+            .await;
+        assert_eq!(status, 400, "{error}");
+        let (status, retry) = server
+            .call(reqwest::Method::POST, "/completion", request(1, None))
+            .await;
+        assert_eq!(status, 200, "{retry}");
+        assert_eq!(
+            retry["tokens"],
+            json!([tokens.positive, tokens.positive]),
+            "request-local selections do not overwrite defaults"
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("model.onnx")).unwrap(),
+            original
+        );
+        fresh.stop().await;
+        server.stop().await;
     }
 }
 

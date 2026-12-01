@@ -1,4 +1,4 @@
-# Automatic ordinary-linear LoRA targets
+# Automatic linear LoRA targets
 
 Schema 1.22 separates an authored discovery request from a resolved executable
 adapter service. An ordinary Native CPU decoder can discover saved adapter
@@ -53,7 +53,8 @@ Physical storage is independently declared as `out_in`, `in_out`, or a named
 initializer metadata property whose value is exactly one of those two strings.
 This proves the relationship between source A/B feature axes and stored W axes.
 A square shape alone never proves orientation. The graph must independently
-validate the actual immutable floating rank-two initializer and its consumers.
+validate the actual immutable coefficient source and its consumers: rank-two
+floating storage or an explicitly proved packed projection.
 
 ## Sources and graph proof
 
@@ -82,12 +83,36 @@ cause a retry through another format. Catalog advertisement and materialization
 use the same selector.
 
 The generic IR proof follows ordinary MatMul/Gemm consumers, operand side,
-Identity/Transpose views and actual Gemm attributes. Low-rank activation paths
-apply the consumer's algebra, including projection coefficients. Unselected
-consumers keep immutable base weights. Full dense delta-W or reconstructed W is
-not silently materialized. Inactive branches retain the original computation.
-Fused/composite, embedding/Conv, packed base-weight or other unproved consumers
-require an explicit implemented contract; no model-name allowlist fills the gap.
+Identity/Transpose views and actual Gemm attributes. It also proves the logical
+coefficient matrix of `com.microsoft::MatMulNBits` v1: declared `K`/`N`, block
+encoding and immutable scale/zero-point/group-index inputs establish decoded
+`[N,K]` coefficients independently of the packed blob's physical dimensions.
+Identity aliases preserve that source. Uses sharing a packed initializer must
+agree on its coefficient type, geometry and complete decode contract. Dynamic
+quantization operands or inconsistent calibration/encoding sources fail before
+lowering. Bias and the original projection's accuracy policy remain unchanged. Omitted
+`bits` and explicit `bits: 4` share the documented encoding. `block_size` must
+remain explicit for provider admission. Unpublished encoding extensions retain
+exact attribute presence/value identity; the proof does not guess that an
+omitted extension is equivalent to an explicit provider-specific default.
+Weight-rounding extensions participate in coefficient identity, while
+`accuracy_level` governs the unchanged base activation arithmetic.
+
+Low-rank activation paths apply the proven coefficient orientation, including
+projection coefficients. A packed source requires explicit `out_in` coefficient
+axes, including square matrices; blob shape and artifact names never supply an
+orientation guess. F16/BF16 computation retains F32 factors/intermediates.
+Unselected consumers keep the original immutable source bytes. Overlay lowering
+adds no dense delta-W or reconstructed combined W. The unchanged provider may
+independently decode or prepack its original quantized base; this is not a claim
+that every base kernel avoids a dense weight cache. Inactive branches retain the
+original computation. Concrete bit widths, dtype and prepacking still require
+independent provider admission; the mathematical proof does not create a new
+kernel implementation.
+
+Other fused/composite, embedding/Conv, packed formats or unproved consumers need
+an explicit implemented contract; no model-name allowlist fills the gap. This
+increment does not implement bare-GGUF model graph import or claim all devices.
 
 The resolved worker retains capabilities tied to that actual Native owner.
 Multiple source lookups share one admitted borrowed index; the single-parameter
@@ -125,6 +150,13 @@ paths refuse it rather than emitting unadapted base output. Embedding LoRA still
 requires its separately admitted explicit embedding workflow.
 
 ## Evidence and remaining scope
+
+Source-linked packed-base conformance IDs `lora_packed_scalar`,
+`lora_packed_contract`, `lora_packed_half`, `lora_packed_decode_alias`,
+`lora_packed_native`, `lora_packed_axes`, `lora_packed_admission` and
+`lora_packed_http` name their exact test definitions. They distinguish the
+Engine Host ledger used for saved factor admission from the separate process
+manager used by provider backing. These are not interchangeable budget proofs.
 
 The revision-bound Native numerical cohort covers both physical axes, F32,
 F16/BF16 and F64 base computations, half-source preservation, extreme F64
