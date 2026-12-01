@@ -18,7 +18,12 @@ pub(super) fn select_dense(
     let Some(format) = half_storage_format(a.dtype, b.dtype) else {
         return DenseSelection::NotHalf;
     };
-    if !a.is_contiguous() || !b.is_contiguous() {
+    if !a.is_contiguous()
+        || !b.is_contiguous()
+        || (geom.result_len != 0
+            && geom.k != 0
+            && (!half_source::aligned_host(a) || !half_source::aligned_host(b)))
+    {
         return DenseSelection::NotHalf;
     }
     if widened_sgemm_beats_half_gemm(format, geom, backend) {
@@ -167,6 +172,8 @@ impl OperationPlan {
             && a.dtype == DataType::Float16
             && b.dtype == DataType::Float16
             && a.is_contiguous()
+            && half_source::aligned_host(a)
+            && half_source::aligned_host(b)
             && !b.is_contiguous()
             && geom.m >= 2
         {
@@ -254,6 +261,7 @@ pub(super) fn x86_decode_format(
         || numel(&geom.batch_shape) > 1
         || geom.b_promoted_rank != 2
         || !b.is_contiguous()
+        || !half_source::aligned_host(b)
         || b.numel() != geom.k.saturating_mul(geom.n)
         || !half_decode_gemv_enabled()
     {
@@ -265,6 +273,7 @@ pub(super) fn x86_decode_format(
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(super) fn apple_decode_metadata(a: &TensorView, b: &TensorView, k: usize, n: usize) -> bool {
     b.dtype == DataType::Float16
+        && half_source::aligned_host(b)
         && b.is_contiguous()
         && k.checked_mul(n) == Some(b.numel())
         && a.numel() == k

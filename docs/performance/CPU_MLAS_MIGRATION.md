@@ -2069,3 +2069,33 @@ exercise the fallback on Apple Silicon; native x86 execution remains untested.
 The explicit weight-cache classification also includes `SoftmaxFirstRoutedMoE`:
 it shares routed MoE's borrowed-bank and execution-local decode implementation,
 without retaining transposes or decoded weights.
+
+### Validated native-width half matrix sources
+
+MatMul raw half readers now borrow u16 slices through one internal source helper.
+It validates the descriptor and Host accessibility, requires an aligned f16/bf16
+element origin and an exact dense physical layout (contiguous or checked 2-D
+column-major), and checks slice addressability plus origin/span arithmetic. The
+TensorView owner still guarantees allocation bounds and lifetime; the helper
+cannot infer the extent of an external raw allocation.
+
+Planning and execution use the same aligned-Host eligibility for positive-work
+half paths. Legal unaligned inputs retain scalar widening; invalid device inputs
+fail with an explicit Host transfer instruction. Empty/zero-K arithmetic keeps
+its existing no-read route without imposing alignment on an unused origin.
+The helper covers portable half GEMM, Apple raw decode/column-major rescue,
+x86 raw decode, and the immutable half-transpose builder. Constant materialized
+strided copies keep their existing unaligned scalar reads. No compatibility
+alias, quota protocol, scheduling grain or arithmetic kernel is added.
+
+Regression fixtures cover f16/bf16, M=1/M=2, row-/column-major B, both unaligned
+operand slots, mutable/constant operands and repeated calls through Generic and
+the host's automatic backend. Invalid-device descriptors use an unreadable
+pointer and must fail without publishing output. Separate borrowing tests retain
+raw half bits and refuse unrepresentable origin, span and slice extents without
+payload reads. These are safety and correctness checks, not a latency claim.
+
+Validation on Apple Silicon: 166 MatMul tests passed, with two existing timing
+tests ignored. All four new source tests also passed with MLAS. Default/MLAS
+all-target strict Clippy and x86_64-apple-darwin cross-check passed. No CUDA or
+native x86 execution was available.
