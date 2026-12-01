@@ -345,7 +345,7 @@ impl PluginExecutionPlan {
             )
         };
         check_status(library_path, "OrtEp.GetCapability", status)?;
-        let claims = support.into_claims(graph, EpId(0));
+        let mut claims = support.into_claims(graph, EpId(0));
         if claims.is_empty() {
             return Err(EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
@@ -368,6 +368,17 @@ impl PluginExecutionPlan {
                     graph.nodes.len(),
                     claims.len()
                 )));
+            }
+        }
+
+        if require_complete_body {
+            // Fixed initializers are exposed by the claim graph at Compile,
+            // rather than occupying caller-supplied Compute input slots.
+            // Runtime-rebound expert banks were stripped by request isolation.
+            for claim in &mut claims {
+                claim
+                    .input_values
+                    .retain(|value| !graph.is_constant_initializer(*value));
             }
         }
 

@@ -1186,12 +1186,21 @@ pub struct GraphKernelRequest<'a> {
     pub inputs: &'a [Option<ValueId>],
 }
 
+/// Required output ownership protocol for an independently compiled body.
+/// A compiler must reject an unsupported protocol before preparing execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TensorBodyOutputStorage {
+    CallerProvided,
+    KernelOwned,
+}
+
 /// Explicit tensor computation region, with a runtime-only ordered input
 /// boundary. Send the complete original graph for topology inspection; `nodes`
 /// and `outputs` identify the closed body. Initializer declarations on `inputs`
 /// are removed before compilation: selected expert slices are rebound per call,
 /// never materialized as whole banks by a body compiler.
 pub struct TensorBodyRequest<'a> {
+    pub output_storage: TensorBodyOutputStorage,
     pub scope: GraphKernelScope,
     pub graph: &'a Graph,
     pub nodes: &'a [NodeId],
@@ -1203,10 +1212,28 @@ impl TensorBodyRequest<'_> {
     /// Extract the source region with a fixed-width runtime boundary. Both
     /// native and plugin compilers consume this one preparation rule.
     pub fn isolate(&self) -> Result<Graph> {
+        let mut boundary = self.inputs.to_vec();
+        let captures = self.graph.captured_inputs_by_node();
+        for &id in self.nodes {
+            if let Some(node) = self.graph.try_node(id) {
+                for value in node
+                    .input_values()
+                    .chain(captures.get(&id).into_iter().flatten().copied())
+                {
+                    if self.graph.is_constant_initializer(value) && !boundary.contains(&value) {
+                        boundary.push(value);
+                    }
+                }
+            }
+        }
         let mut graph = self
             .graph
-            .isolate_region(self.nodes, self.inputs, self.outputs)
+            .isolate_region(self.nodes, &boundary, self.outputs)
             .map_err(|error| EpError::KernelFailed(format!("compile tensor body: {error}")))?;
+        // A constant dependency closes extraction without becoming a mutable
+        // runtime input. Preserve its original owner; never read/materialize a
+        // declaration that the caller explicitly rebinds at runtime.
+        graph.set_inputs(self.inputs.to_vec());
         for value in self.inputs {
             graph.initializers.remove(value);
             graph.sparse_initializers.remove(value);

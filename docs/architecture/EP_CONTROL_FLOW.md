@@ -234,3 +234,6 @@ existing pool, returned owners release through their original allocator, and
 ORT retains responsibility for scratch. Final ORT outputs still require their
 normal copy into caller-owned output storage; this removes the intermediate
 Tensor-to-Vec copy, not all control-flow output transport.
+
+For independently placed expert programs that retain native routing and final
+publication inside control flow, see [Routed expert bodies](ROUTED_EXPERT_BODIES.md).

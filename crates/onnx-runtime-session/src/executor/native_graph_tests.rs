@@ -889,9 +889,25 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
     }
     let weights = Arc::new(WeightStore::new());
     let ep = provider(weights.clone());
+    let rejection = match ep.get_tensor_body_kernel(TensorBodyRequest {
+        output_storage: onnx_runtime_ep_api::TensorBodyOutputStorage::CallerProvided,
+        scope: GraphKernelScope::Unscoped,
+        graph: &graph,
+        nodes: &[down, first, activation],
+        inputs: &[down_weight, x, first_weight],
+        outputs: &[y],
+    }) {
+        Ok(_) => panic!("owned-output Executor must reject borrowed destination requirement"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        rejection.contains("cannot execute into caller-provided storage"),
+        "{rejection}"
+    );
     // Reorder runtime slots independently from source node operands.
     let expert = ep
         .get_tensor_body_kernel(TensorBodyRequest {
+            output_storage: onnx_runtime_ep_api::TensorBodyOutputStorage::KernelOwned,
             scope: GraphKernelScope::Unscoped,
             graph: &graph,
             nodes: &[down, first, activation],
@@ -996,6 +1012,7 @@ fn tensor_body_compilation_rejects_invalid_regions_and_missing_compilers() {
     let missing = error(
         ep.as_ref(),
         TensorBodyRequest {
+            output_storage: onnx_runtime_ep_api::TensorBodyOutputStorage::KernelOwned,
             scope: GraphKernelScope::Unscoped,
             graph: &graph,
             nodes: &[node],
@@ -1011,6 +1028,7 @@ fn tensor_body_compilation_rejects_invalid_regions_and_missing_compilers() {
     let unsupported = error(
         ep.as_ref(),
         TensorBodyRequest {
+            output_storage: onnx_runtime_ep_api::TensorBodyOutputStorage::KernelOwned,
             scope: GraphKernelScope::Unscoped,
             graph: &graph,
             nodes: &[node],
@@ -1024,6 +1042,7 @@ fn tensor_body_compilation_rejects_invalid_regions_and_missing_compilers() {
     );
     let cpu = CpuExecutionProvider::new();
     let unsupported = match cpu.get_tensor_body_kernel(TensorBodyRequest {
+        output_storage: onnx_runtime_ep_api::TensorBodyOutputStorage::KernelOwned,
         scope: GraphKernelScope::Unscoped,
         graph: &graph,
         nodes: &[node],
@@ -1104,6 +1123,7 @@ fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
     ));
     rejected.set_outputs(vec![unsupported, activated]);
     let refusal = match ep.get_tensor_body_kernel(TensorBodyRequest {
+        output_storage: onnx_runtime_ep_api::TensorBodyOutputStorage::CallerProvided,
         scope: GraphKernelScope::Unscoped,
         graph: &rejected,
         nodes: &[gate_node, up_node, activation, down_node, unsupported_node],
@@ -1116,6 +1136,7 @@ fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
     assert!(refusal.contains("requires one complete claim"), "{refusal}");
     let body = ep
         .get_tensor_body_kernel(TensorBodyRequest {
+            output_storage: onnx_runtime_ep_api::TensorBodyOutputStorage::CallerProvided,
             scope: GraphKernelScope::Unscoped,
             graph: &graph,
             nodes: &[gate_node, up_node, activation, down_node],
@@ -1179,3 +1200,17 @@ fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
         }
     }
 }
+
+#[test]
+fn affine_expert_body_matches_original_grouped_matmul_source() {
+    expert_dispatch_fixture::check_affine_expert_source(false);
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH and a real Apple GPU"]
+fn mlx_routed_dispatch_matches_original_grouped_matmul_source() {
+    expert_dispatch_fixture::check_affine_expert_source(true);
+}
+
+#[path = "expert_dispatch_tests.rs"]
+mod expert_dispatch_fixture;

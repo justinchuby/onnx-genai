@@ -3,11 +3,14 @@ use onnx_runtime_ep_api::{
     TensorView, WorkspaceExecutionPreparation, WorkspacePreparation, WorkspaceRequirement,
     WorkspaceView,
 };
+#[cfg(test)]
+use onnx_runtime_ir::Attribute;
 use onnx_runtime_ir::routed_moe::{BankEncoding as BankFormat, OP, THRESHOLD};
-use onnx_runtime_ir::{Attribute, DataType, Node, Shape};
+use onnx_runtime_ir::{DataType, Node, Shape};
 
 mod banks;
 use banks::{Bank, Dot, Prepared};
+mod dispatch;
 mod geometry;
 mod tiles;
 use super::host_rows::Rows;
@@ -35,6 +38,14 @@ struct RoutedMoe<S = SelectedLogits> {
 }
 
 impl KernelFactory for Factory {
+    fn expert_program(
+        &self,
+        graph: &onnx_runtime_ir::Graph,
+        node: &Node,
+    ) -> Result<Option<Box<dyn onnx_runtime_ep_api::ExpertProgramBuilder>>> {
+        dispatch::builder(graph, node).map(Some)
+    }
+
     fn create(&self, n: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         RoutedMoe::<SelectedLogits>::parse(n).map(|config| Box::new(config) as Box<dyn Kernel>)
     }
@@ -54,50 +65,16 @@ impl KernelFactory for Factory {
 
 impl RoutedMoe<SelectedLogits> {
     fn parse(n: &Node) -> Result<Self> {
-        if let Some(key) = n.attributes.keys().find(|key| {
-            !matches!(
-                key.as_str(),
-                "k" | "alpha"
-                    | "beta"
-                    | "limit"
-                    | "first_format"
-                    | "first_block"
-                    | "first_zero"
-                    | "first_shape"
-                    | "down_format"
-                    | "down_block"
-                    | "down_zero"
-                    | "down_shape"
-            )
-        }) {
-            return Err(error(format!(
-                "unsupported attribute {key:?}; use explicit routing/activation and bank encoding attributes"
-            )));
-        }
-        let integer = |key| n.attr(key).and_then(Attribute::as_int);
-        let positive = |key| {
-            integer(key)
-                .and_then(|v| usize::try_from(v).ok())
-                .filter(|&v| v > 0)
-                .ok_or_else(|| error(format!("{key} must be a positive INT64")))
-        };
-        let float = |key| match n.attr(key) {
-            Some(Attribute::Float(v)) if v.is_finite() => Ok(*v),
-            _ => Err(error(format!("{key} must be a finite FLOAT"))),
-        };
-        let limit = float("limit")?;
-        if limit <= 0.0 {
-            return Err(error("limit must be positive"));
-        }
+        let attributes = onnx_runtime_ir::routed_moe::Attributes::from_node(n).map_err(error)?;
         Ok(Self {
-            k: positive("k")?,
+            k: attributes.k.get(),
             semantics: SelectedLogits {
-                alpha: float("alpha")?,
-                beta: float("beta")?,
-                limit,
+                alpha: attributes.alpha,
+                beta: attributes.beta,
+                limit: attributes.limit,
             },
-            first: BankFormat::from_node(n, "first").map_err(error)?,
-            down: BankFormat::from_node(n, "down").map_err(error)?,
+            first: attributes.first,
+            down: attributes.down,
         })
     }
 }
@@ -311,6 +288,22 @@ impl RoutedMoe {
         };
         (gate * sigmoid) * up
     }
+    fn activate_expert<A: Dot>(
+        &self,
+        g: &Geometry,
+        first: &A,
+        expert: usize,
+        token: &[f32],
+        activated: &mut [f32],
+        decode: &mut [f32; 256],
+    ) {
+        for (col, act) in activated.iter_mut().enumerate() {
+            let row = expert * g.inter2 + col * 2;
+            let gate = first.dot(row, token, decode);
+            let up = first.dot(row + 1, token, decode);
+            *act = self.activate(gate, up);
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     fn add_expert<A: Dot, B: Dot>(
         &self,
@@ -324,12 +317,7 @@ impl RoutedMoe {
     ) {
         let (expert, probability) = route;
         let (first, down) = banks;
-        for (col, act) in activated.iter_mut().enumerate() {
-            let row = expert * g.inter2 + col * 2;
-            let gate = first.dot(row, token, decode);
-            let up = first.dot(row + 1, token, decode);
-            *act = self.activate(gate, up);
-        }
+        self.activate_expert(g, first, expert, token, activated, decode);
         for (col, sum) in output.iter_mut().enumerate() {
             *sum += down.dot(expert * g.hidden + col, activated, decode) * probability;
         }

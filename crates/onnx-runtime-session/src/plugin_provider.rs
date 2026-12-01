@@ -292,6 +292,11 @@ impl ExecutionProvider for PluginExecutionProvider {
             &self.device_label,
             self.cpu.clone(),
         )?;
+        if request.output_storage == onnx_runtime_ep_api::TensorBodyOutputStorage::KernelOwned
+            && !onnx_runtime_ep_api::Kernel::has_kernel_sized_outputs(&kernel)
+        {
+            return Err(EpError::KernelFailed("plugin tensor body was compiled for caller-provided output storage; request CallerProvided instead of implicit owned-output allocation".into()));
+        }
         let slots = |values: &[onnx_runtime_ir::ValueId],
                      boundary: &[onnx_runtime_ir::ValueId],
                      kind: &str| {

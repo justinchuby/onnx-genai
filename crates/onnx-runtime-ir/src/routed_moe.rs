@@ -19,6 +19,66 @@ pub const INPUT_DTYPES: &[(usize, &[DataType])] = &[
 ];
 pub const OUTPUT_DTYPES: &[(usize, &[DataType])] = &[(0, &[DataType::Float32])];
 
+pub mod expert_body;
+
+/// Selected-logit routing and interleaved clipped SwiGLU contract. The same
+/// metadata drives the local kernel and exported provider body graphs.
+#[derive(Debug)]
+pub struct Attributes {
+    pub k: std::num::NonZeroUsize,
+    pub alpha: f32,
+    pub beta: f32,
+    pub limit: f32,
+    pub first: BankEncoding,
+    pub down: BankEncoding,
+}
+impl Attributes {
+    pub fn from_node(node: &Node) -> Result<Self, String> {
+        if let Some(key) = node.attributes.keys().find(|key| {
+            !matches!(
+                key.as_str(),
+                "k" | "alpha"
+                    | "beta"
+                    | "limit"
+                    | "first_format"
+                    | "first_block"
+                    | "first_zero"
+                    | "first_shape"
+                    | "down_format"
+                    | "down_block"
+                    | "down_zero"
+                    | "down_shape"
+            )
+        }) {
+            return Err(format!(
+                "unsupported attribute {key:?}; use explicit routing/activation and bank encoding attributes"
+            ));
+        }
+        let k = node
+            .attr("k")
+            .and_then(Attribute::as_int)
+            .and_then(|v| usize::try_from(v).ok())
+            .and_then(std::num::NonZeroUsize::new)
+            .ok_or("k must be a positive INT64")?;
+        let float = |key| match node.attr(key) {
+            Some(Attribute::Float(value)) if value.is_finite() => Ok(*value),
+            _ => Err(format!("{key} must be a finite FLOAT")),
+        };
+        let limit = float("limit")?;
+        if limit <= 0. {
+            return Err("limit must be positive".into());
+        }
+        Ok(Self {
+            k,
+            alpha: float("alpha")?,
+            beta: float("beta")?,
+            limit,
+            first: BankEncoding::from_node(node, "first")?,
+            down: BankEncoding::from_node(node, "down")?,
+        })
+    }
+}
+
 /// Cold, validated encoding metadata; execution dispatches once per bank pair.
 #[derive(Debug)]
 pub enum BankEncoding {

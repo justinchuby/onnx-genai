@@ -1,0 +1,104 @@
+# Independently placed expert bodies
+
+The CPU EP can retain one operator's routing and final reduction while placing
+explicit expert IDs on a tensor-body provider. This currently supports the
+SelectedLogits MoE pattern recognized from standard ONNX-29 GroupedMatMul,
+with FLOAT activations and affine UINT4 banks. Source alpha, beta, clipping,
+interleaved gate/up rows, threshold masking and multiplication order remain part
+of the proved source contract.
+
+## Configuration
+
+Configure and initialize the Host CPU provider with the session's resources and
+weight store first. The placement fork shares that context and its existing
+workspace pool; it does not replace the Host provider used by the plugin.
+
+```rust
+use std::{path::PathBuf, sync::Arc};
+use onnx_runtime_ep_api::Result;
+use onnx_runtime_ep_cpu::CpuExecutionProvider;
+use onnx_runtime_session::PluginExecutionProvider;
+
+fn place_expert_one(
+    host: &Arc<CpuExecutionProvider>,
+    mlx_library: PathBuf,
+) -> Result<Arc<CpuExecutionProvider>> {
+    let target = Arc::new(PluginExecutionProvider::new(
+        mlx_library, None, "mlx", "mlx", host.clone(),
+    )?);
+    host.fork_with_expert_body_provider(target, vec![1])
+}
+```
+
+Pass the returned provider to `InferenceSession::from_graph_with_provider` with
+the original graph and WeightStore. Expert IDs are global bank IDs, not positions
+in a routed batch. Every exporting node validates its IDs against its own expert
+count. Factories without an expert-program capability retain ordinary CPU
+execution. For an exporting factory, unsupported encoding or geometry fails
+with its reason; requested placement is not silently changed to CPU. Omitting
+this configuration preserves the existing native CPU path, including its other
+encodings.
+
+This exporter requires concrete bank geometry, power-of-two blocks at least 16
+that divide the projection depth, and an omitted zero point equal to the target
+MatMulNBits default 8. Explicit packed zero points retain their exact row/block
+layout, including odd block counts. Packed/GGUF source decoding is not
+reinterpreted as affine storage. Target-bound source banks must be contiguous
+Host tensors. Unsupported strides are rejected rather than materializing a
+whole bank inside the routed operator.
+
+## Execution and ownership
+
+The selected versioned factory exports a complete tensor graph and finishes the
+routed kernel after target compilation. Generic Session code does not recognize
+MoE operator or provider names. The target must honor the
+`TensorBodyOutputStorage::CallerProvided` Host boundary. The native tensor-body
+Executor currently supports `KernelOwned` only and rejects this requirement
+before creating an execution plan.
+
+One admitted Host workspace contains the operator's immutable routing decisions,
+explicit activity mask, grouping metadata, output staging and bounded token-tile
+buffers. The tile preference budgets 256 KiB for gathered activations, target
+outputs and contributions, with a checked one-row minimum. Global routing and Y
+staging are separate parts of the same workspace. Capacity refusal remains an
+ordinary operation-level admission failure.
+
+The source computes routing once. Grouping uses the source's explicit activity
+mask, without inferring activity from weights. Tiles borrow stable bucket ranges
+using binary searches and retain original contribution slots. CPU experts reuse
+the native dot and activation routines. Target experts receive borrowed views
+of one global expert's bank slices and write into tile output staging. Each tile
+folds active contributions in original rank order using `dot * probability`.
+Caller Y is published only after the entire operator succeeds.
+
+Target calls explicitly borrow a zero-byte Host scratch lane. An unexpected
+plugin Host scratch request fails instead of creating a hidden per-expert loan.
+The operator introduces no per-expert resource admission or return. This does
+not govern the plugin's internal GPU allocator. Current MLX execution is
+synchronous; this implementation does not establish asynchronous CPU/GPU overlap,
+persistent device expert residency, selective upstream paging, or a latency win.
+
+## Validation
+
+The CPU test uses the original unfused standard graph as its numerical oracle.
+A foreign protocol stub is exact for one deliberately zero down-projection
+expert; the other experts remain nonzero. This exercises production placement,
+workspace bounds, failure/publication and nested control-flow paths in CPU CI.
+It does not simulate GPU arithmetic.
+
+The explicit hardware test uses real MLX for the placed expert and native CPU
+for the others, both through the factory-built kernel and native session. It
+checks dynamic group rows, changed runtime banks, odd-block zero-point padding,
+clipping, threshold/NaN masks, fully inactive batches, minimum/preferred loans,
+nested If captures, actual target invocation and stable compile counts.
+
+```sh
+NXRT_MLX_PLUGIN_PATH=/path/to/libonnxruntime_mlx_ep.dylib \
+  cargo test -p onnx-runtime-session --lib \
+  executor::native_graph_tests::mlx_routed_dispatch_matches_original_grouped_matmul_source \
+  -- --ignored --exact --test-threads=1
+```
+
+Use a plugin built against the configured ORT ABI and an environment with access
+to the real Apple GPU. A missing library/device is an explicit test failure, not
+a skipped numerical comparison or CPU fallback.
