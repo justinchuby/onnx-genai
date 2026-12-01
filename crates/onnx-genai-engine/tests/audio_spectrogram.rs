@@ -351,3 +351,77 @@ fn native_symmetric_hann_log_mel_reaches_the_authored_head_without_implicit_norm
         );
     }
 }
+
+#[test]
+fn native_centered_padding_and_extra_frame_reach_the_actual_head() {
+    for padding in ["zero", "reflect"] {
+        let package = spectrum_package("power", "rectangular");
+        let path = package.path().join("inference_metadata.yaml");
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let analysis = metadata["preprocessing"]["audio"]["transforms"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|t| t["op"] == "spectrogram")
+            .unwrap();
+        analysis["center_padding"] = json!(padding);
+        analysis["frame_count"] = json!("complete_windows");
+        std::fs::write(&path, serde_json::to_vec_pretty(&metadata).unwrap()).unwrap();
+        let mut engine = Engine::from_dir(
+            package.path(),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Cpu),
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        for (amplitude, length) in [(0.25, 5), (0.5, 3), (0.25, 5)] {
+            let before = engine.native_component_run_count().unwrap();
+            let outputs = engine
+                .run_pipeline_outputs(audio_request(&vec![amplitude; length], 16000))
+                .unwrap();
+            assert_eq!(engine.native_component_run_count().unwrap(), before + 1);
+            let frames = length + 1;
+            let mut expected = vec![0.0f32; 3 * frames];
+            for frame in 0..frames {
+                let x: [f32; 4] = std::array::from_fn(|offset| {
+                    let position = frame as isize + offset as isize - 2;
+                    if padding == "reflect" || (0..length as isize).contains(&position) {
+                        amplitude
+                    } else {
+                        0.0
+                    }
+                });
+                // Closed-form four-point DFT; no runtime FFT/reference helper.
+                expected[frame] = x.iter().sum::<f32>().powi(2);
+                expected[frames + frame] = (x[0] - x[2]).powi(2) + (x[3] - x[1]).powi(2);
+                expected[2 * frames + frame] = (x[0] - x[1] + x[2] - x[3]).powi(2);
+            }
+            let actual = outputs.aggregate("audio.spectrum").unwrap();
+            assert_eq!(actual.shape(), [1, 3, frames as i64]);
+            assert_eq!(actual.to_vec_f32().unwrap(), expected);
+            assert_eq!(
+                outputs
+                    .aggregate("audio.power_frames")
+                    .unwrap()
+                    .to_vec_i64()
+                    .unwrap(),
+                [length as i64]
+            );
+            let mut mask = vec![1; length];
+            mask.push(0);
+            assert_eq!(
+                outputs
+                    .aggregate("audio.power_mask")
+                    .unwrap()
+                    .to_vec_i64()
+                    .unwrap(),
+                mask
+            );
+            let score = outputs.aggregate("score").unwrap().to_vec_f32().unwrap()[0];
+            assert!((score - expected.iter().sum::<f32>() / expected.len() as f32).abs() < 1e-6);
+        }
+    }
+}

@@ -814,7 +814,18 @@
         "audio_symmetric_boundaries",
         "native_audio_symmetric_spectrum",
         "native_audio_symmetric_mel",
-        "native_audio_symmetric_retry"
+        "native_audio_symmetric_retry",
+        "audio_preemphasis_coefficients",
+        "audio_preemphasis_float32",
+        "audio_preemphasis_timeline",
+        "audio_preemphasis_contracts",
+        "audio_preemphasis_retry",
+        "native_audio_preemphasis",
+        "audio_centered_dft",
+        "audio_centered_contracts",
+        "audio_centered_mel",
+        "native_audio_centered_geometry",
+        "audio_centered_fixed_frames"
       ],
       "remaining": [
         "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 nonunit-rate/composition/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
@@ -6302,7 +6313,7 @@
         "native-backend"
       ],
       "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
-      "assertions": "Real WAV→features→Neg→Neg→decoder forces computed-media interpretation in Native CPU and ORT reference; normal/transcription templates and buffered/SSE produce raw hello versus actual grammar-selected world with exact usage. Computed-media /props retains samplers and custom_sampler_order=true; public temperature sampler request executes on both Native and ORT.",
+      "assertions": "Real WAV\u2192features\u2192Neg\u2192Neg\u2192decoder forces computed-media interpretation in Native CPU and ORT reference; normal/transcription templates and buffered/SSE produce raw hello versus actual grammar-selected world with exact usage. Computed-media /props retains samplers and custom_sampler_order=true; public temperature sampler request executes on both Native and ORT.",
       "source_markers": [
         "computed_audio_native_and_ort_real_graphs_apply_grammar_before_buffered_or_sse_selection"
       ]
@@ -6936,7 +6947,7 @@
         "native-backend"
       ],
       "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
-      "assertions": "Real Native CPU/explicit ORT stateless providers distinguish full prefix recomputation3→4 (hello/world, complete context4) from forgotten history3→1 (hello/mismatch, unclassified/incomplete); actual provider invocation counts and physical token widths remain asserted.",
+      "assertions": "Real Native CPU/explicit ORT stateless providers distinguish full prefix recomputation3\u21924 (hello/world, complete context4) from forgotten history3\u21921 (hello/mismatch, unclassified/incomplete); actual provider invocation counts and physical token widths remain asserted.",
       "source_markers": [
         "stateless_full_prefix_and_single_token_forgetting_have_distinct_actual_coverage"
       ]
@@ -6952,7 +6963,7 @@
         "native-backend"
       ],
       "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
-      "assertions": "Actual Native CPU/explicit ORT full-prefix decoder→HiddenStates or declared Aux row→Hosted selection still emits hello/world and retains two real decoder forwards/cost/context4; actual Native5/7 component runs prove the paths execute. Incomplete coverage and zero logical-rate output steps prevent transparent-target claims; the separate prep→decoder Logits→selection case remains complete.",
+      "assertions": "Actual Native CPU/explicit ORT full-prefix decoder\u2192HiddenStates or declared Aux row\u2192Hosted selection still emits hello/world and retains two real decoder forwards/cost/context4; actual Native5/7 component runs prove the paths execute. Incomplete coverage and zero logical-rate output steps prevent transparent-target claims; the separate prep\u2192decoder Logits\u2192selection case remains complete.",
       "source_markers": [
         "real_hidden_or_auxiliary_target_rows_keep_work_without_forging_logical_rate"
       ]
@@ -7912,6 +7923,127 @@
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "audio_preemphasis_coefficients": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_preemphasis.rs",
+      "target": "test:audio_preemphasis",
+      "test": "preemphasis_executes_declared_coefficients_and_both_first_sample_boundaries",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
+      "assertions": "Declared finite float32 zero, negative and greater-than-one coefficients, both first-sample boundaries, exact rational scalar results and original sibling PCM.",
+      "source_markers": []
+    },
+    "audio_preemphasis_float32": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_preemphasis.rs",
+      "target": "test:audio_preemphasis",
+      "test": "preemphasis_matches_independent_numpy_float32_reference_bits",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
+      "assertions": "24 independent NumPy float32 references include 0.97/nonbinary coefficients, negative and greater-than-one values, singleton/multiple sample lengths, both boundaries, and exact output bit patterns after actual WAV decode.",
+      "source_markers": []
+    },
+    "audio_preemphasis_timeline": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_preemphasis.rs",
+      "target": "test:audio_preemphasis",
+      "test": "preemphasis_preserves_padding_validity_and_independent_batch_histories",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
+      "assertions": "Actual PCM dataflow keeps left padding unchanged, independent clip histories and earlier branches, masks/sample counts, and empty real intervals containing nonzero padding.",
+      "source_markers": []
+    },
+    "audio_preemphasis_contracts": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_preemphasis.rs",
+      "target": "test:audio_preemphasis",
+      "test": "preemphasis_rejects_invalid_contracts_before_decoding_audio",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
+      "assertions": "Missing/nonfinite/out-of-float32 coefficients, unsupported boundary and frequency-feature inputs refuse at compile with transform/parameter context before decode.",
+      "source_markers": []
+    },
+    "audio_preemphasis_retry": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_preemphasis.rs",
+      "target": "test:audio_preemphasis",
+      "test": "preemphasis_defines_singletons_and_refuses_overflow_without_poisoning_retry",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
+      "assertions": "Default first-sample convention on singleton PCM; real arithmetic overflow refuses with context, followed by valid retry on the same compiled program.",
+      "source_markers": []
+    },
+    "native_audio_preemphasis": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/audio_waveform.rs",
+      "target": "test:audio_waveform",
+      "test": "native_preemphasis_waveform_and_validity_reach_the_authored_head",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
+      "assertions": "Actual Native CPU waveform preprocessing reaches an ONNX ReduceMean head with both declared boundaries, multiple clip lengths/repeated source, original raw branch, padding/masks/logical lengths, and independent scalar oracle.",
+      "source_markers": []
+    },
+    "audio_centered_dft": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_centered_analysis.rs",
+      "target": "test:audio_centered_analysis",
+      "test": "centered_boundaries_and_odd_even_frame_counts_match_independent_dft",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU audio math/Native workflow, not full frontend, streaming, device or HTTP parity.",
+      "assertions": "Independent double-precision DFT over72 boundary/frame/odd-even/hop/clip combinations, including frame shapes and valid masks.",
+      "source_markers": []
+    },
+    "audio_centered_contracts": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_centered_analysis.rs",
+      "target": "test:audio_centered_analysis",
+      "test": "unknown_centered_geometry_is_rejected_before_audio_decode",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU audio math/Native workflow, not full frontend, streaming, device or HTTP parity.",
+      "assertions": "Unknown padding/frame strategies rejected with authored parameter context before decode.",
+      "source_markers": []
+    },
+    "audio_centered_mel": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_centered_analysis.rs",
+      "target": "test:audio_centered_analysis",
+      "test": "log_mel_uses_the_same_explicit_centered_frame_contract",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU audio math/Native workflow, not full frontend, streaming, device or HTTP parity.",
+      "assertions": "Log-mel shares explicitly selected zero-centered complete-window frame geometry for odd/even FFT.",
+      "source_markers": []
+    },
+    "native_audio_centered_geometry": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/audio_spectrogram.rs",
+      "target": "test:audio_spectrogram",
+      "test": "native_centered_padding_and_extra_frame_reach_the_actual_head",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU audio math/Native workflow, not full frontend, streaming, device or HTTP parity.",
+      "assertions": "Native CPU four-point analytical DFT, real head score/run counter, extra-frame masks and repeated clips across zero/reflected boundaries.",
+      "source_markers": []
+    },
+    "audio_centered_fixed_frames": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_centered_analysis.rs",
+      "target": "test:audio_centered_analysis",
+      "test": "fixed_frames_and_source_clip_bound_follow_the_selected_frame_geometry",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU audio math/Native workflow, not full frontend, streaming, device or HTTP parity.",
+      "assertions": "Fixed normalized output count and exact source clipping bound across odd/even FFT, hops1/2/3, requested1/2/4 frames, including a real padding-only frame with zero source bound; invalid source rate rejected.",
+      "source_markers": []
     },
     "lora_packed_scalar": {
       "kind": "rust",
