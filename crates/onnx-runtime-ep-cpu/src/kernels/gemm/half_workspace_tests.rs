@@ -38,24 +38,24 @@ fn half_panels_require_the_complete_operation_loan_before_publication() {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!((req.capacity.minimum(), req.alignment), (48, 4));
+        assert_eq!((req.capacity.minimum(), req.alignment), (64, 4));
         let mut out = Owned::f32(&[2, 2], &[73.; 4]);
-        let mut storage = [std::mem::MaybeUninit::<f32>::uninit(); 12];
+        let mut storage = [std::mem::MaybeUninit::<f32>::uninit(); 16];
         let short = WorkspaceView::new(
             onnx_runtime_ep_api::DevicePtrMut(storage.as_mut_ptr().cast()),
-            47,
+            63,
         );
         for loan in [None, Some(short)] {
             let error = k
                 .execute_with_workspace(&inputs, &mut [out.view_mut()], loan)
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("workspace needs 48 bytes"), "{error}");
+            assert!(error.contains("workspace needs 64 bytes"), "{error}");
             assert_eq!(out.to_f32(), [73.; 4]);
         }
         let region = WorkspaceView::new(
             onnx_runtime_ep_api::DevicePtrMut(storage.as_mut_ptr().cast()),
-            48,
+            64,
         );
         k.execute_with_workspace(&inputs, &mut [out.view_mut()], Some(region))
             .unwrap();
@@ -103,10 +103,9 @@ fn proved_decode_route_has_no_blocked_panel_region() {
         ];
         let p = k.layout_plan(&metadata, Some(&inputs)).unwrap();
         assert!(matches!(p.half, HalfExecution::Decode(_)));
-        assert_eq!(p.layout.bytes(), 0);
+        assert_eq!(p.layout.bytes(), 8);
         let mut out = Owned::zeros_f32(&[1, 2]);
-        k.execute_with_workspace(&inputs, &mut [out.view_mut()], None)
-            .unwrap();
+        k.execute_prepared(&inputs, &mut [out.view_mut()]).unwrap();
         assert_eq!(out.to_f32(), [4., 5.]);
     }
 }
@@ -122,10 +121,10 @@ fn nd_transposed_half_batches_reuse_one_ragged_panel_lane() {
                 ..kernel()
             };
             let (m, depth, n) = (65usize, 129usize, 65usize);
-            let mut backing = vec![std::mem::MaybeUninit::<f32>::uninit(); 65536 / 4];
+            let mut backing = vec![std::mem::MaybeUninit::<f32>::uninit(); 65536 / 4 + 3 * m * n];
             let lane = WorkspaceView::new(
                 onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
-                65536,
+                backing.len() * 4,
             );
             for dtype in [DataType::Float16, DataType::BFloat16] {
                 for batches in [2usize, 3] {
@@ -163,7 +162,7 @@ fn nd_transposed_half_batches_reuse_one_ragged_panel_lane() {
                         .unwrap();
                     assert_eq!(
                         req.capacity.minimum(),
-                        65536,
+                        (65536 + batches * m * n * 4) as u64,
                         "sequential batches share one lane rather than summing panel capacity"
                     );
                     let mut out = make(&y_shape, &vec![f32::NAN; batches * m * n]);

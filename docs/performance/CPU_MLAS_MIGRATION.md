@@ -2015,3 +2015,39 @@ Stack staging and changed input traversal cannot be assumed free merely because
 they avoid repeated decoding. A revised reuse boundary or representation needs
 its own frozen evaluation rather than a threshold inferred into production from
 these data.
+
+### Gemm complete result staging
+
+Nonwide Gemm now stages its complete f32 result in the same operation loan as
+its transpose and half/native packing regions. The minimum includes four bytes
+per output element in addition to required operand transposes and half scratch,
+with layout alignment. Optional native packing is additive to the live result;
+a smaller or less aligned offer that satisfies the minimum retains the valid
+minimum-capacity route. Sequential operations and nested control flow continue
+to borrow the enclosing peak rather than summing operation capacities.
+
+This also makes ordinary f32 NN/GEMV and nonempty zero-K results require output
+workspace. Empty results need no result bytes; wide/f64 execution is unchanged.
+All A, B and bias reads finish before publishing the staged result to the actual
+output, including overlapping views. Zero-K keeps `0 * alpha` before the bias
+epilogue. Half decode, blocked batches and optional MLAS prefill write into the
+borrowed result instead of creating another result Vec. MatMul keeps its existing
+result allocation; its shared MLAS preparation now returns a prepared operation
+that accepts a caller-supplied destination.
+
+The allocation observer forces the generic backend and checks cold and repeated
+f32/f16/bf16 Gemm calls, with a positive allocation control. It detects Rust heap
+allocations at least as large as the result; caller buffers and the admitted loan
+are constructed outside observation. Small operand widening, bias temporaries
+and native allocator activity are outside that assertion. These are functional
+allocation and ownership checks, not evidence of latency or RSS improvement.
+
+Half raw-slice routing validates Host accessibility and aligned element origins;
+legal unaligned Host inputs use widening. Descriptor-only device rejection and
+unaligned f16/bf16 numerical controls cover this boundary.
+
+Validation on Apple Silicon: 33 Gemm tests, two allocation-observer tests,
+46 MLAS/prefill tests and four Session peak tests passed. Three existing timing
+tests were intentionally not selected for execution. Default and MLAS all-target
+strict Clippy passed; x86_64-apple-darwin passed cross-check only. No CUDA or
+x86 execution was available.

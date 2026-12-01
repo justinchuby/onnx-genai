@@ -64,10 +64,10 @@ impl HalfExecution {
     }
 }
 struct GemmWorkspacePlan {
-    layout: WorkspaceLayout<3>,
+    layout: WorkspaceLayout<4>,
     half: HalfExecution,
     dense: Option<matmul::dense_workspace::Plan>,
-    preferred_layout: WorkspaceLayout<3>,
+    preferred_layout: WorkspaceLayout<4>,
 }
 
 impl GemmWorkspacePlan {
@@ -82,13 +82,16 @@ impl GemmWorkspacePlan {
             ..WorkspaceRequirement::NONE
         }
     }
-    fn bind(&self, offer: Option<WorkspaceView>) -> Result<[WorkspaceView; 3]> {
-        let layout = if offer.map_or(0, |view| view.bytes()) >= self.preferred_layout.bytes() {
-            self.preferred_layout
-        } else {
-            self.layout
-        };
-        layout.bind(offer)
+    fn bind(&self, offer: Option<WorkspaceView>) -> Result<[WorkspaceView; 4]> {
+        if offer.map_or(0, |view| view.bytes()) >= self.preferred_layout.bytes()
+            && let Ok(regions) = self.preferred_layout.bind(offer)
+        {
+            return Ok(regions);
+        }
+        self.layout.bind(offer).map_err(|source| EpError::Backend {
+            operation: "bind complete Gemm result, transpose and packing workspace",
+            source: Box::new(source),
+        })
     }
     fn run_dense(
         &self,
@@ -197,6 +200,13 @@ impl GemmKernel {
         if geometry.elements == 0 || geometry.k == 0 {
             return Ok(HalfExecution::Other);
         }
+        crate::dtype::validate_f32_widen_input("Gemm half A", a)?;
+        crate::dtype::validate_f32_widen_input("Gemm half B", b)?;
+        // Raw half slices require aligned origins. Legal unaligned Host views
+        // retain the scalar widening route, which uses unaligned reads.
+        if !a.data_ptr::<u16>().is_aligned() || !b.data_ptr::<u16>().is_aligned() {
+            return Ok(HalfExecution::Other);
+        }
         let trans_a = Self::transpose_a(geometry, a.shape.len());
         let (m, k, n) = (geometry.rows, geometry.k, geometry.n);
         // This is the original decode predicate, resolved once for planning
@@ -246,17 +256,25 @@ impl GemmKernel {
             ));
         }
         let geometry = self.geometry(a.shape, b.shape)?;
+        let output = Layout::array::<f32>(geometry.elements).map_err(|_| EpError::KernelFailed(format!("Gemm output staging of {} f32 values exceeds addressable workspace; reduce matrix dimensions", geometry.elements)))?;
         if geometry.elements == 0 || geometry.k == 0 {
+            let layout = WorkspaceLayout::new([
+                Layout::new::<[f32; 0]>(),
+                Layout::new::<[f32; 0]>(),
+                Layout::new::<[f32; 0]>(),
+                output,
+            ])?;
             return Ok(GemmWorkspacePlan {
-                layout: WorkspaceLayout::EMPTY,
+                layout,
                 half: HalfExecution::Other,
                 dense: None,
-                preferred_layout: WorkspaceLayout::EMPTY,
+                preferred_layout: layout,
             });
         }
         let half = self.half_execution(views, geometry)?;
         let half_direct = !matches!(half, HalfExecution::Other);
-        let mut regions = [Layout::new::<[f32; 0]>(); 3];
+        let mut regions = [Layout::new::<[f32; 0]>(); 4];
+        regions[3] = output;
         if let Some((_, plan)) = half.blocked() {
             regions[2] = plan.allocation_layout();
         }
@@ -354,7 +372,8 @@ impl GemmKernel {
         k: usize,
         n: usize,
         trans_b: bool,
-    ) -> Result<Option<Vec<f32>>> {
+        output: &mut [f32],
+    ) -> Result<bool> {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if let HalfExecution::Decode(format) = route {
             b.validate()?;
@@ -368,7 +387,12 @@ impl GemmKernel {
             // SAFETY: the shared route proves half dtype, contiguous B and
             // exactly K*N elements; validate proves the complete live storage.
             let b_bits = unsafe { std::slice::from_raw_parts(b.data_ptr::<u16>(), k * n) };
-            let mut result = vec![0.0f32; n];
+            if output.len() != n {
+                return Err(EpError::KernelFailed(format!(
+                    "Gemm half decode needs N={n} staged output values, received {}; bind the complete result",
+                    output.len()
+                )));
+            }
             count_half_decode_gemv();
             matmul::half_decode_gemv_dispatch(
                 *format,
@@ -376,19 +400,19 @@ impl GemmKernel {
                 b,
                 &a_dense,
                 b_bits,
-                &mut result,
+                output,
                 k,
                 n,
                 trans_b,
             )?;
-            return Ok(Some(result));
+            return Ok(true);
         }
         #[cfg(feature = "mlas")]
         if matches!(
             route,
             HalfExecution::TryPacked { .. } | HalfExecution::TryPackedDense
         ) {
-            return matmul::try_packed_half_prefill(
+            let Some(plan) = matmul::prepare_packed_half_prefill(
                 &self.prepack,
                 crate::backend::CpuBackend::auto_detect(),
                 a,
@@ -396,10 +420,15 @@ impl GemmKernel {
                 m,
                 k,
                 n,
-            );
+            )?
+            else {
+                return Ok(false);
+            };
+            plan.run(output)?;
+            return Ok(true);
         }
-        let _ = (route, a, b, m, k, n, trans_b);
-        Ok(None)
+        let _ = (route, a, b, m, k, n, trans_b, output);
+        Ok(false)
     }
 }
 
@@ -541,168 +570,146 @@ impl GemmKernel {
             flops
         });
 
-        // Half routes, transposes and native NN packing need an operation
-        // plan. Other backends and native M1 keep their original direct path.
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let native_nn = output_elements != 0
-            && k != 0
-            && m > 1
-            && crate::backend::CpuBackend::auto_detect() == crate::backend::CpuBackend::SimdX86;
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        let native_nn = false;
-        let operation_plan = if matmul::half_storage_format(inputs[0].dtype, inputs[1].dtype)
-            .is_some()
-            || trans_a
-            || self.trans_b
-            || native_nn
-        {
-            let metadata = std::array::from_fn::<_, 2, _>(|index| {
-                TensorMetadata::new(inputs[index].dtype, inputs[index].shape, true)
-            });
-            Some(self.layout_plan(&metadata, Some(inputs))?)
-        } else {
-            None
-        };
-        let regions = if let Some(plan) = &operation_plan {
-            plan.bind(workspace)?
-        } else {
-            [WorkspaceView::new(onnx_runtime_ep_api::DevicePtrMut(std::ptr::null_mut()), 0); 3]
-        };
+        // The complete result remains staged in one operation loan until every
+        // operand and epilogue source has been consumed successfully.
+        let metadata = std::array::from_fn::<_, 2, _>(|index| {
+            TensorMetadata::new(inputs[index].dtype, inputs[index].shape, true)
+        });
+        let operation_plan = self.layout_plan(&metadata, Some(inputs))?;
+        let regions = operation_plan.bind(workspace)?;
+        // SAFETY: the complete outer bind proves region 3 exclusive and
+        // disjoint from operand transposes and the half/native packing phase.
+        let [mut result_scratch] = unsafe {
+            super::decoded_projection::ProjectionScratch::bind_layout(
+                "Gemm staged result",
+                WorkspaceLayout::new([Layout::array::<f32>(output_elements)
+                    .expect("Gemm output extent was validated above")])?,
+                Some(regions[3]),
+            )
+        }?;
+        let out = result_scratch.zeroed_prefix(output_elements)?;
         let mut half_bound = operation_plan
-            .as_ref()
-            .and_then(|p| p.half.blocked())
+            .half
+            .blocked()
             .map(|(format, plan)| {
                 // SAFETY: outer layout proved a complete aligned disjoint region;
                 // the executor lends its exclusive operation backing through run.
                 unsafe { plan.bind(Some(regions[2])) }.map(|bound| (format, bound))
             })
             .transpose()?;
-        let half_fast_path = if let Some(plan) = &operation_plan {
-            self.try_half_fast_path(&plan.half, &inputs[0], &inputs[1], m, k, n, self.trans_b)?
-        } else {
-            None
-        };
-
-        let mut out = if output_elements == 0 || k == 0 {
-            vec![0.0 * self.alpha; output_elements]
-        } else if let Some(mut half_output) = half_fast_path {
-            if self.alpha != 1.0 {
-                for value in &mut half_output {
-                    *value *= self.alpha;
-                }
-            }
-            half_output
-        } else if let Some((format, bound)) = &mut half_bound {
-            let mut half_output = run_half_gemm_batched(
-                *format,
+        let half_fast_path = !matches!(&operation_plan.half, HalfExecution::Other)
+            && self.try_half_fast_path(
+                &operation_plan.half,
                 &inputs[0],
                 &inputs[1],
-                if trans_a { geometry.m } else { m },
+                m,
                 k,
                 n,
-                trans_a,
                 self.trans_b,
-                if trans_a { geometry.batch } else { 1 },
-                bound,
+                out,
             )?;
-            if self.alpha != 1.0 {
-                for value in &mut half_output {
-                    *value *= self.alpha;
-                }
-            }
-            half_output
+        if output_elements == 0 || k == 0 {
+            out.fill(0.0 * self.alpha);
         } else {
-            // Each operand owns a distinct region until GEMM completes. Binding
-            // checks arithmetic/alignment, not pointer validity: the executor
-            // guarantees exclusive, live Host workspace for this synchronous EP.
-            let prepare = |index: usize, transpose: bool| -> Result<matmul::DenseOperand<'_>> {
-                let source = &inputs[index];
-                if !transpose || Self::borrowable(source, transpose) {
-                    return self.prepack.dense(index, source);
-                }
-                if self.retains_transpose(index) {
-                    return self
-                        .prepack
-                        .required_transposed_b(source, source.shape[0], source.shape[1])
-                        .map(matmul::DenseOperand::funded);
-                }
-                let region = regions[index];
-                let values = if region.bytes() == 0 {
-                    &mut []
-                } else {
-                    // SAFETY: the bound regions are aligned and disjoint. The
-                    // executor owns their complete Host backing through this
-                    // call; inputs/output do not alias the scratch allocation.
-                    unsafe {
-                        std::slice::from_raw_parts_mut(
-                            region.ptr().as_ptr::<std::mem::MaybeUninit<f32>>(),
-                            region.bytes() / 4,
-                        )
+            if half_fast_path {
+                // The prepared fast path wrote the complete staged result.
+            } else if let Some((format, bound)) = &mut half_bound {
+                run_half_gemm_batched(
+                    *format,
+                    &inputs[0],
+                    &inputs[1],
+                    if trans_a { geometry.m } else { m },
+                    k,
+                    n,
+                    trans_a,
+                    self.trans_b,
+                    if trans_a { geometry.batch } else { 1 },
+                    bound,
+                    out,
+                )?;
+            } else {
+                // Each operand owns a distinct region until GEMM completes. Binding
+                // checks arithmetic/alignment, not pointer validity: the executor
+                // guarantees exclusive, live Host workspace for this synchronous EP.
+                let prepare = |index: usize, transpose: bool| -> Result<matmul::DenseOperand<'_>> {
+                    let source = &inputs[index];
+                    if !transpose || Self::borrowable(source, transpose) {
+                        return self.prepack.dense(index, source);
                     }
-                };
-                if index == 0 && a_shape.len() > 2 {
-                    // Pack each trailing transpose once; one tall GEMM then
-                    // shares B's packing and thread dispatch across the batch.
-                    let dense = self.prepack.dense(index, source)?;
-                    let stride = geometry.m * k;
-                    for (src, dst) in dense
-                        .chunks_exact(stride)
-                        .zip(values.chunks_exact_mut(stride))
-                    {
-                        super::weight_transpose::transpose_map_uninit(
-                            k,
-                            geometry.m,
-                            dst,
-                            |i, j| src[i * geometry.m + j],
-                        )?;
+                    if self.retains_transpose(index) {
+                        return self
+                            .prepack
+                            .required_transposed_b(source, source.shape[0], source.shape[1])
+                            .map(matmul::DenseOperand::funded);
                     }
-                    // SAFETY: the source and scratch cover exactly batch full
-                    // matrices, and transpose_map_uninit initialized each one.
-                    let initialized = unsafe {
-                        std::slice::from_raw_parts(values.as_ptr().cast::<f32>(), values.len())
+                    let region = regions[index];
+                    let values = if region.bytes() == 0 {
+                        &mut []
+                    } else {
+                        // SAFETY: the bound regions are aligned and disjoint. The
+                        // executor owns their complete Host backing through this
+                        // call; inputs/output do not alias the scratch allocation.
+                        unsafe {
+                            std::slice::from_raw_parts_mut(
+                                region.ptr().as_ptr::<std::mem::MaybeUninit<f32>>(),
+                                region.bytes() / 4,
+                            )
+                        }
                     };
-                    return Ok(matmul::DenseOperand::borrowed(initialized));
-                }
-                let initialized = if index == 0 && self.prepack.retains_constant(index) {
-                    // Preserve the existing immutable A widening memo; a warm
-                    // transpose need not reconvert a constant source each call.
-                    let dense = self.prepack.dense(index, source)?;
-                    let source_values = dense.as_ref();
-                    let columns = source.shape[1];
-                    super::weight_transpose::transpose_map_uninit(
-                        source.shape[0],
-                        columns,
-                        values,
-                        |i, j| source_values[i * columns + j],
-                    )?
-                } else {
-                    matmul::transpose_source_uninit(
-                        source,
-                        source.shape[0],
-                        source.shape[1],
-                        values,
-                    )?
+                    if index == 0 && a_shape.len() > 2 {
+                        // Pack each trailing transpose once; one tall GEMM then
+                        // shares B's packing and thread dispatch across the batch.
+                        let dense = self.prepack.dense(index, source)?;
+                        let stride = geometry.m * k;
+                        for (src, dst) in dense
+                            .chunks_exact(stride)
+                            .zip(values.chunks_exact_mut(stride))
+                        {
+                            super::weight_transpose::transpose_map_uninit(
+                                k,
+                                geometry.m,
+                                dst,
+                                |i, j| src[i * geometry.m + j],
+                            )?;
+                        }
+                        // SAFETY: the source and scratch cover exactly batch full
+                        // matrices, and transpose_map_uninit initialized each one.
+                        let initialized = unsafe {
+                            std::slice::from_raw_parts(values.as_ptr().cast::<f32>(), values.len())
+                        };
+                        return Ok(matmul::DenseOperand::borrowed(initialized));
+                    }
+                    let initialized = if index == 0 && self.prepack.retains_constant(index) {
+                        // Preserve the existing immutable A widening memo; a warm
+                        // transpose need not reconvert a constant source each call.
+                        let dense = self.prepack.dense(index, source)?;
+                        let source_values = dense.as_ref();
+                        let columns = source.shape[1];
+                        super::weight_transpose::transpose_map_uninit(
+                            source.shape[0],
+                            columns,
+                            values,
+                            |i, j| source_values[i * columns + j],
+                        )?
+                    } else {
+                        matmul::transpose_source_uninit(
+                            source,
+                            source.shape[0],
+                            source.shape[1],
+                            values,
+                        )?
+                    };
+                    Ok(matmul::DenseOperand::borrowed(initialized))
                 };
-                Ok(matmul::DenseOperand::borrowed(initialized))
-            };
-            let a_rm = prepare(0, trans_a)?;
-            let b_rm = prepare(1, self.trans_b)?;
+                let a_rm = prepare(0, trans_a)?;
+                let b_rm = prepare(1, self.trans_b)?;
 
-            let mut output = vec![0.0f32; output_elements];
-            if m != 0 && n != 0 && k != 0 {
-                if let Some(plan) = &operation_plan {
-                    plan.run_dense(&a_rm, &b_rm, &mut output, geometry, regions[2])?;
-                } else {
-                    matmul::gemm(&a_rm, &b_rm, &mut output, m, k, n)?;
-                }
+                operation_plan.run_dense(&a_rm, &b_rm, out, geometry, regions[2])?;
             }
             if self.alpha != 1.0 {
-                for value in &mut output {
-                    *value *= self.alpha;
-                }
+                out.iter_mut().for_each(|value| *value *= self.alpha);
             }
-            output
-        };
+        }
 
         if let Some(bias) = bias.filter(|_| self.beta != 0.0 && output_elements != 0) {
             let c = to_dense_f32_widen("Gemm", bias)?;
@@ -725,7 +732,7 @@ impl GemmKernel {
             }
         }
 
-        write_dense_f32_narrow("Gemm", &mut outputs[0], &out)
+        write_dense_f32_narrow("Gemm", &mut outputs[0], out)
     }
 }
 
@@ -772,7 +779,21 @@ fn try_half_gemm_batched(
     );
     // SAFETY: explicit test-owned fixture storage is exclusive through run.
     let mut bound = unsafe { plan.bind(Some(region)) }?;
-    run_half_gemm_batched(format, a, b, m, k, n, trans_a, trans_b, batch, &mut bound).map(Some)
+    let mut output = vec![0.; batch * m * n];
+    run_half_gemm_batched(
+        format,
+        a,
+        b,
+        m,
+        k,
+        n,
+        trans_a,
+        trans_b,
+        batch,
+        &mut bound,
+        &mut output,
+    )?;
+    Ok(Some(output))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -787,12 +808,20 @@ fn run_half_gemm_batched(
     trans_b: bool,
     batch: usize,
     bound: &mut half_gemm::BoundPlan<'_, '_>,
-) -> Result<Vec<f32>> {
+    output: &mut [f32],
+) -> Result<()> {
     a.validate()?;
     b.validate()?;
-    let mut output = vec![0.0; batch * m * n];
+    let elements = batch.checked_mul(m).and_then(|x|x.checked_mul(n)).ok_or_else(||EpError::KernelFailed("Gemm half batched output overflows addressable geometry; reduce batch/rows/columns".into()))?;
+    if output.len() != elements {
+        return Err(EpError::KernelFailed(format!(
+            "Gemm half batched output requires {elements} staged f32 values, received {}; bind the complete result",
+            output.len()
+        )));
+    }
     if output.is_empty() || k == 0 {
-        return Ok(output);
+        output.fill(0.);
+        return Ok(());
     }
 
     // SAFETY: validated contiguous Float16/BFloat16 views contain `numel`
@@ -815,7 +844,7 @@ fn run_half_gemm_batched(
     {
         bound.run(format, a_matrix, a_layout, b_bits, b_layout, y_matrix)?;
     }
-    Ok(output)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -853,6 +882,225 @@ mod tests {
     use crate::kernels::testutil::Owned;
     use onnx_runtime_ir::{Attribute, Graph, NodeId, TensorData, WeightRef};
 
+    fn staged_kernel(alpha: f32, beta: f32) -> GemmKernel {
+        GemmKernel {
+            alpha,
+            beta,
+            trans_a: false,
+            trans_b: false,
+            nd: false,
+            prepack: MatMulPrepack::default(),
+        }
+    }
+    #[test]
+    fn half_routes_reject_device_pointers_and_widen_unaligned_host_origins() {
+        let kernel = staged_kernel(1., 0.);
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let make = |values: &[f32]| {
+                if dtype == DataType::Float16 {
+                    Owned::f16(&[2, 2], values)
+                } else {
+                    Owned::bf16(&[2, 2], values)
+                }
+            };
+            let a = make(&[1., 2., 3., 4.]);
+            let b = make(&[1., 0., 0., 1.]);
+            for slot in 0..2 {
+                let mut views = [a.view(), b.view()];
+                views[slot].device = onnx_runtime_ir::DeviceId::cuda(0);
+                views[slot].data =
+                    onnx_runtime_ep_api::DevicePtr(4usize as *const std::ffi::c_void);
+                let geometry = kernel.geometry(views[0].shape, views[1].shape).unwrap();
+                let error = kernel
+                    .half_execution(Some(&views), geometry)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(error.contains("host-accessible"), "{error}");
+            }
+            let mut storage = vec![0u16; 5];
+            // SAFETY: eight bytes fit after the odd byte offset in live storage.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    a.bytes.as_ptr(),
+                    storage.as_mut_ptr().cast::<u8>().add(1),
+                    8,
+                );
+            }
+            let mut unaligned = a.view();
+            // SAFETY: the origin points into the live allocation after one byte.
+            unaligned.data = onnx_runtime_ep_api::DevicePtr(unsafe {
+                storage.as_ptr().cast::<u8>().add(1).cast()
+            });
+            let views = [unaligned, b.view()];
+            let geometry = kernel.geometry(views[0].shape, views[1].shape).unwrap();
+            assert!(matches!(
+                kernel.half_execution(Some(&views), geometry).unwrap(),
+                HalfExecution::Other
+            ));
+            let mut output = Owned::f32(&[2, 2], &[93.; 4]);
+            kernel
+                .execute_prepared(&views, &mut [output.view_mut()])
+                .unwrap();
+            assert_eq!(output.to_f32(), vec![1., 2., 3., 4.]);
+        }
+    }
+
+    #[test]
+    fn complete_result_staging_protects_shifted_a_b_and_bias_aliases() {
+        use onnx_runtime_ep_api::{DeviceId, DevicePtrMut};
+        let kernel = staged_kernel(0.5, 0.25);
+        let expected = [4.5f32, 7.5, 12.5, 15.5];
+        let make = || {
+            [
+                Owned::f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]),
+                Owned::f32(&[3, 2], &[1., 0., 0., 1., 1., 1.]),
+                Owned::f32(&[2, 2], &[10., 20., 30., 40.]),
+            ]
+        };
+        let base = make();
+        let inputs = base.iter().map(Owned::view).collect::<Vec<_>>();
+        let metadata = inputs
+            .iter()
+            .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
+            .collect::<Vec<_>>();
+        let plan = kernel.layout_plan(&metadata, Some(&inputs)).unwrap();
+        let bytes = plan.requirement().capacity.minimum() as usize;
+        assert!(bytes >= 16);
+        let mut storage = vec![0x7fc123457fc123457fc123457fc12345u128; bytes.div_ceil(16)];
+        for source in 0..3 {
+            for offset in [0usize, 4, 8] {
+                let mut f = make();
+                let original = std::mem::take(&mut f[source].bytes);
+                f[source].bytes = vec![0u8; 8];
+                f[source].bytes.extend_from_slice(&original);
+                f[source]
+                    .bytes
+                    .resize((8 + original.len()).max(offset + 16), 0);
+                let pointer = f[source].bytes.as_mut_ptr();
+                let mut inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
+                inputs[source].byte_offset = 8;
+                let mut output = TensorMut::new(
+                    DevicePtrMut(unsafe { pointer.add(offset) }.cast()),
+                    DataType::Float32,
+                    &[2, 2],
+                    &[2, 1],
+                    DeviceId::cpu(),
+                );
+                let lane = WorkspaceView::new(DevicePtrMut(storage.as_mut_ptr().cast()), bytes);
+                kernel
+                    .execute_with_workspace(&inputs, std::slice::from_mut(&mut output), Some(lane))
+                    .unwrap();
+                let got = f[source].bytes[offset..offset + 16]
+                    .chunks_exact(4)
+                    .map(|v| f32::from_ne_bytes(v.try_into().unwrap()))
+                    .collect::<Vec<_>>();
+                assert_eq!(got, expected, "source={source} offset={offset}");
+            }
+        }
+        let mut inputs = base.iter().map(Owned::view).collect::<Vec<_>>();
+        for view in &mut inputs {
+            view.data = onnx_runtime_ep_api::DevicePtr(4usize as *const std::ffi::c_void);
+        }
+        let mut output = Owned::f32(&[2, 2], &[93.; 4]);
+        let before = storage.clone();
+        for offer in [
+            None,
+            Some(WorkspaceView::new(
+                DevicePtrMut(storage.as_mut_ptr().cast()),
+                bytes - 1,
+            )),
+        ] {
+            let message = kernel
+                .execute_with_workspace(&inputs, &mut [output.view_mut()], offer)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("Gemm"), "{message}");
+            assert_eq!(output.to_f32(), [93.; 4]);
+            assert_eq!(storage, before);
+        }
+    }
+    #[test]
+    fn zero_k_result_uses_a_loan_and_preserves_alpha_and_bias_ieee_values() {
+        for alpha in [-0., f32::INFINITY, f32::NAN, 2.] {
+            for beta in [0., 0.5] {
+                let kernel = staged_kernel(alpha, beta);
+                let a = Owned::f32(&[2, 0], &[]);
+                let b = Owned::f32(&[0, 2], &[]);
+                let c = Owned::f32(&[2, 2], &[1., -2., -0., f32::INFINITY]);
+                let mut inputs = [a.view(), b.view(), c.view()];
+                inputs[0].data = onnx_runtime_ep_api::DevicePtr(4usize as *const std::ffi::c_void);
+                inputs[1].data = inputs[0].data;
+                if beta == 0. {
+                    inputs[2].data = inputs[0].data;
+                }
+                let metadata = inputs
+                    .iter()
+                    .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
+                    .collect::<Vec<_>>();
+                let plan = kernel.layout_plan(&metadata, Some(&inputs)).unwrap();
+                assert_eq!(plan.requirement().capacity.minimum(), 16);
+                let mut output = Owned::f32(&[2, 2], &[91.; 4]);
+                let mut storage = [0u128; 1];
+                kernel
+                    .execute_with_workspace(
+                        &inputs,
+                        &mut [output.view_mut()],
+                        Some(WorkspaceView::new(
+                            onnx_runtime_ep_api::DevicePtrMut(storage.as_mut_ptr().cast()),
+                            16,
+                        )),
+                    )
+                    .unwrap();
+                for (got, c) in output
+                    .to_f32()
+                    .into_iter()
+                    .zip([1., -2., -0., f32::INFINITY])
+                {
+                    let expected = if beta == 0. {
+                        0. * alpha
+                    } else {
+                        0. * alpha + beta * c
+                    };
+                    assert!(
+                        got.to_bits() == expected.to_bits() || got.is_nan() && expected.is_nan(),
+                        "alpha={alpha:?} beta={beta:?} got={got:?} expected={expected:?}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn preferred_packing_alignment_cannot_reject_a_valid_minimum_result_loan() {
+        let output = Layout::array::<f32>(4).unwrap();
+        let zero = Layout::new::<[f32; 0]>();
+        let plan = GemmWorkspacePlan {
+            layout: WorkspaceLayout::new([zero, zero, zero, output]).unwrap(),
+            preferred_layout: WorkspaceLayout::new([
+                zero,
+                zero,
+                Layout::from_size_align(64, 64).unwrap(),
+                output,
+            ])
+            .unwrap(),
+            half: HalfExecution::Other,
+            dense: None,
+        };
+        let mut storage = [0u128; 16];
+        let base = storage.as_mut_ptr().cast::<u8>();
+        let shift = (64 - (base as usize) % 64) % 64 + 4;
+        let pointer = unsafe { base.add(shift) };
+        assert_eq!((pointer as usize) % 64, 4);
+        let regions = plan
+            .bind(Some(WorkspaceView::new(
+                onnx_runtime_ep_api::DevicePtrMut(pointer.cast()),
+                plan.preferred_layout.bytes(),
+            )))
+            .unwrap();
+        assert_eq!(regions[2].bytes(), 0);
+        assert_eq!(regions[3].bytes(), 16);
+    }
+
     #[test]
     fn gemm_29_vector_trans_a_with_explicitly_absent_bias() {
         let mut node = Node::new(NodeId(0), "Gemm", vec![], vec![]);
@@ -863,7 +1111,7 @@ mod tests {
         let mut y = Owned::zeros_f32(&[2]);
         let kernel = GemmFactory::default().create(&node, &[]).unwrap();
         kernel
-            .execute(
+            .execute_prepared(
                 &[a.view(), b.view(), TensorView::absent(DataType::Undefined)],
                 &mut [y.view_mut()],
             )
@@ -981,7 +1229,7 @@ mod tests {
             HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
         };
         use std::sync::Arc;
-        let books = Arc::new(RecordingGovernor::new_host(72));
+        let books = Arc::new(RecordingGovernor::new_host(104));
         let manager = ProcessMemoryManager::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = crate::CpuMemoryResources::new(
@@ -1071,9 +1319,9 @@ mod tests {
             calls,
             "observe even zero-byte issuer callbacks"
         );
-        assert_eq!(books.used(Tier::Host), 72);
-        assert_eq!(manager.process_used(Tier::Host), 72);
-        pool.trim_idle(72).unwrap();
+        assert_eq!(books.used(Tier::Host), 104);
+        assert_eq!(manager.process_used(Tier::Host), 104);
+        pool.trim_idle(104).unwrap();
         assert_eq!(books.used(Tier::Host), 0);
     }
 
@@ -1143,11 +1391,11 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert_eq!(bound.capacity.minimum(), (6 + 12) * 4);
-        let mut backing = vec![0f32; 18];
+        assert_eq!(bound.capacity.minimum(), (6 + 12 + 8) * 4);
+        let mut backing = vec![0f32; 26];
         let workspace = WorkspaceView::new(
             onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
-            72,
+            104,
         );
         for scale in [1., 2.] {
             a = Owned::bf16(
@@ -1215,7 +1463,7 @@ mod tests {
                     .unwrap()
                     .capacity
                     .minimum(),
-                48
+                64
             );
             a.strides = vec![1, 3];
             let metadata = [
@@ -1240,13 +1488,13 @@ mod tests {
                         let preferred = if crate::backend::CpuBackend::auto_detect()
                             == crate::backend::CpuBackend::SimdX86
                         {
-                            16480
+                            16496
                         } else {
-                            24
+                            40
                         };
                         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-                        let preferred = 24;
-                        onnx_runtime_ep_api::CapacityRange::new(24, preferred).unwrap()
+                        let preferred = 40;
+                        onnx_runtime_ep_api::CapacityRange::new(40, preferred).unwrap()
                     },
                     alignment: 4,
                     ..WorkspaceRequirement::NONE
@@ -1278,13 +1526,13 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("72 bytes") && error.contains("prepare and pass"),
+            error.contains("104 bytes") && error.contains("prepare and pass"),
             "{error}"
         );
-        let mut short = [0f32; 17];
+        let mut short = [0f32; 25];
         let view = WorkspaceView::new(
             onnx_runtime_ep_api::DevicePtrMut(short.as_mut_ptr().cast()),
-            68,
+            100,
         );
         assert!(
             kernel
@@ -1315,7 +1563,7 @@ mod tests {
             .unwrap()
             .require_ready()
             .unwrap();
-        assert!(bound.capacity.minimum() >= 12);
+        assert!(bound.capacity.minimum() >= 20);
         let mut out = Owned::zeros_f32(&[1, 2]);
         for (stride, offset, expected) in [(2, 0, [4., 5.]), (-2, 16, [4., 3.])] {
             a.strides = vec![stride, 1];
@@ -1325,7 +1573,7 @@ mod tests {
                 .unwrap()
                 .require_ready()
                 .unwrap();
-            assert_eq!(requirement.capacity.minimum(), 12);
+            assert_eq!(requirement.capacity.minimum(), 20);
             assert!(requirement.capacity.minimum() <= bound.capacity.minimum());
             kernel
                 .execute_prepared(
@@ -1362,7 +1610,7 @@ mod tests {
     }
 
     #[test]
-    fn contiguous_unit_axis_transpose_borrows_without_workspace() {
+    fn contiguous_unit_axis_transpose_borrows_operands_with_result_only_workspace() {
         let kernel = GemmKernel {
             alpha: 1.,
             beta: 1.,
@@ -1375,7 +1623,7 @@ mod tests {
         let b = Owned::f32(&[3, 2], &[1., 0., 0., 1., 1., 1.]);
         let mut out = Owned::zeros_f32(&[1, 2]);
         kernel
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_f32(), [4., 5.]);
     }

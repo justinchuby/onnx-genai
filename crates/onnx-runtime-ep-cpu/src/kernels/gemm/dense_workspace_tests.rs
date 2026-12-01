@@ -74,8 +74,8 @@ fn run_case() {
     let preferred = req.capacity.preferred() as usize;
     assert_eq!(
         minimum,
-        (m * k + n * k) * 4,
-        "the two transpose regions remain the exact minimum"
+        (m * k + n * k + m * n) * 4,
+        "the two transpose regions and complete result form the exact minimum"
     );
     if preferred > minimum {
         // Descriptor-only SIMD cases: real A/B and the minimum fit, while
@@ -111,7 +111,10 @@ fn run_case() {
             ];
             let plan = kernel.layout_plan(&metadata, Some(&views)).unwrap();
             assert!(plan.dense.is_none());
-            assert_eq!(plan.requirement().capacity.minimum(), (k * 2 * 4) as u64);
+            assert_eq!(
+                plan.requirement().capacity.minimum(),
+                ((k * 2 + 2) * 4) as u64
+            );
             assert_eq!(
                 plan.requirement().capacity.minimum(),
                 plan.requirement().capacity.preferred()
