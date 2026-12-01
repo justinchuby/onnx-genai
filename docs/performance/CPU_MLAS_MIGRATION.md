@@ -2184,3 +2184,36 @@ and real ORT matrix-family conformance passed all ten cases with no fallback
 (eight repeated with changed activations); real f32/f16/mixed-case Einsum and
 batched MatMul also passed without fallback. No native x86 or CUDA execution was
 available. These are correctness/resource checks, not timing measurements.
+
+### FusedAttention scores and result share one complete loan
+
+FusedAttention now admits three disjoint regions: live scores/probabilities,
+final f32 result, and max(QK phase, PV phase). QK and PV are sequential, but
+probabilities remain live through PV and cannot share its phase or destination.
+Both full extents are derived from runtime shapes and checked before binding;
+aggregate overflow and an insufficient or misaligned minimum fail before input
+payload reads. An unusable optional preferred layout can fall back to a complete
+minimum. Final Y is published only after QK, mask/softmax and PV succeed, including
+when Q/K/V/mask overlap the actual destination.
+
+The score region is initialized before QK and the output region only when PV
+starts, retaining the old first-touch order. Mask and operand widening remain
+separate existing conversions; this is not a claim that every temporary is now
+funded. Empty matrix destinations retain shape/dtype/Host validation without
+materializing unused operands. Zero Sk with nonempty Y still funds and publishes
+the complete zero contraction result. No additional pool, task queue or per-row
+quota operation is introduced.
+
+A managed-owner test repeats 4096 complete borrows with unchanged identity and
+zero warm issuer claims/refunds; positive zero-byte controls verify observation
+and trim refunds the owner. The Rust allocator observer constructs views on the
+measurement worker, uses a score-sized positive control, and finds no additional
+score/result-sized allocation for cold/repeated generic f32 attention with a
+strided output. Its inputs/loan/output are created outside observation; it says
+nothing about native allocators, arbitrary widening/mask copies, latency or RSS.
+
+Validation on Apple Silicon: 14 Attention tests pass for default and MLAS,
+174 MatMul tests pass (two existing timing tests ignored), four allocation tests,
+all 513 Session tests, and two actual ONNX graph-fusion parity tests pass. Default
+and MLAS all-target strict Clippy and x86_64-apple-darwin cross-check pass.
+No native x86 or CUDA execution was available.

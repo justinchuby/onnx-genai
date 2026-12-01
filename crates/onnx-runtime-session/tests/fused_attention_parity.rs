@@ -14,7 +14,7 @@
 //!
 //! Both variants (unmasked and additively-masked) assert the two outputs match
 //! within a TIGHT `1e-6` atol — the fused single-pass reuses the same
-//! `matmul_dense` GEMM, `softmax_slices` reduction and broadcast-add as the
+//! `matmul_dense_into` GEMM, `softmax_slices` reduction and broadcast-add as the
 //! standalone kernels, so any drift is only a few ULPs — AND that the `"all"`
 //! graph really fused: exactly one `FusedAttention` node and zero surviving
 //! standalone `Softmax` / score-`MatMul` / `Div` / mask-`Add` for the region.

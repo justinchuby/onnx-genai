@@ -39,10 +39,10 @@ use onnx_runtime_ir::{DataType, Node, broadcast_shapes, compute_contiguous_strid
 
 use super::add::broadcast_effective_strides;
 use super::check_arity;
+use super::decoded_projection::ProjectionScratch;
 use super::matmul::{matmul_dense_into, operation::OperationPlan};
 use super::softmax::{MaskPlan, scale_mask_softmax_rows};
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
-use crate::strided::numel;
 
 /// f32 SDPA kernel carrying the folded `scale` and the `k_transposed` flag.
 pub struct FusedAttentionKernel {
@@ -99,42 +99,70 @@ fn matmul_result_shape(a: &[usize], b: &[usize], stage: &str) -> Result<Vec<usiz
     Ok(shape)
 }
 
-/// QK and PV are sequential phases, so their complete layouts share the
-/// maximum extent rather than reserving two independently live packing loans.
+/// Scores/probabilities stay live through PV. Only the mutually exclusive QK
+/// and PV packing phases share a maximum-sized region.
 struct AttentionPlan {
     score: OperationPlan,
     value: OperationPlan,
-    minimum: WorkspaceLayout<1>,
-    preferred: WorkspaceLayout<1>,
+    scores_shape: Vec<usize>,
+    score_len: usize,
+    output_len: usize,
+    minimum: WorkspaceLayout<3>,
+    preferred: WorkspaceLayout<3>,
+}
+struct BoundAttention<'s> {
+    scores: ProjectionScratch<'s>,
+    output: ProjectionScratch<'s>,
+    phase: WorkspaceView,
 }
 impl AttentionPlan {
-    fn new(score: OperationPlan, value: OperationPlan) -> Result<Self> {
+    fn new(
+        score: OperationPlan,
+        value: OperationPlan,
+        scores_shape: Vec<usize>,
+        output_shape: &[usize],
+    ) -> Result<Self> {
+        use std::alloc::Layout;
+        let extent = |name: &str, shape: &[usize]| -> Result<(usize, Layout)> {
+            let len = onnx_runtime_ir::checked_numel(shape).ok_or_else(|| EpError::KernelFailed(format!(
+                "FusedAttention {name} shape {shape:?} overflows element count; reduce the attention dimensions"
+            )))?;
+            let layout = Layout::array::<f32>(len).map_err(|_| EpError::KernelFailed(format!(
+                "FusedAttention {name} shape {shape:?} exceeds addressable f32 workspace; reduce the attention dimensions"
+            )))?;
+            Ok((len, layout))
+        };
+        let (score_len, scores) = extent("scores/probabilities", &scores_shape)?;
+        let (output_len, output) = extent("result", output_shape)?;
         let a = score.requirement();
         let b = value.requirement();
         let alignment = a.alignment.max(b.alignment);
-        let minimum = WorkspaceLayout::new([std::alloc::Layout::from_size_align(
-            a.capacity.minimum().max(b.capacity.minimum()) as usize,
-            alignment,
-        )
-        .map_err(|_| {
-            EpError::KernelFailed(
-                "FusedAttention phase exceeds addressable workspace; reduce matrix dimensions"
-                    .into(),
-            )
-        })?])?;
-        let preferred = WorkspaceLayout::new([std::alloc::Layout::from_size_align(
-            a.capacity.preferred().max(b.capacity.preferred()) as usize,
-            alignment,
-        )
-        .map_err(|_| {
-            EpError::KernelFailed(
-                "FusedAttention phase exceeds addressable workspace; reduce matrix dimensions"
-                    .into(),
-            )
-        })?])?;
+        let phase = |bytes| {
+            Layout::from_size_align(bytes, alignment).map_err(|_| {
+                EpError::KernelFailed(
+                    "FusedAttention phase exceeds addressable workspace; reduce matrix dimensions"
+                        .into(),
+                )
+            })
+        };
+        let minimum = WorkspaceLayout::new([
+            scores,
+            output,
+            phase(a.capacity.minimum().max(b.capacity.minimum()) as usize)?,
+        ])
+        .map_err(|source| EpError::Backend {
+            operation: "plan FusedAttention scores, result and phase workspace",
+            source: Box::new(source),
+        })?;
+        let preferred = phase(a.capacity.preferred().max(b.capacity.preferred()) as usize)
+            .and_then(|phase| WorkspaceLayout::new([scores, output, phase]))
+            .unwrap_or(minimum);
         Ok(Self {
             score,
             value,
+            scores_shape,
+            score_len,
+            output_len,
             minimum,
             preferred,
         })
@@ -145,19 +173,55 @@ impl AttentionPlan {
                 self.minimum.bytes() as u64,
                 self.preferred.bytes() as u64,
             )
-            .expect("sequential preferred includes minimum"),
-            alignment: self.preferred.alignment(),
+            .expect("preferred includes both live results and required phase"),
+            alignment: self.minimum.alignment(),
             ..WorkspaceRequirement::NONE
         }
     }
-    fn phase(&self, workspace: Option<WorkspaceView>) -> Result<Option<WorkspaceView>> {
-        let layout = if workspace.map_or(0, |v| v.bytes()) >= self.preferred.bytes() {
-            self.preferred
+    /// # Safety
+    /// The complete Host offer is exclusive, disjoint from all tensors and
+    /// remains live until every blocking stage and worker has joined.
+    unsafe fn bind<'s>(&self, workspace: Option<WorkspaceView>) -> Result<BoundAttention<'s>> {
+        use std::alloc::Layout;
+        let preferred = if workspace.map_or(0, |v| v.bytes()) >= self.preferred.bytes() {
+            self.preferred.bind(workspace).ok()
         } else {
-            self.minimum
+            None
         };
-        let [phase] = layout.bind(workspace)?;
-        Ok(Some(phase))
+        let [scores, output, phase] =
+            if let Some(regions) = preferred {
+                regions
+            } else {
+                self.minimum.bind(workspace).map_err(|source| EpError::Backend {
+                operation: "bind complete FusedAttention scores, result and phase workspace",
+                source: Box::new(source),
+            })?
+            };
+        // SAFETY: the outer bind proves these two complete regions disjoint
+        // from one another, the reusable phase, and every caller tensor.
+        let [scores] = unsafe {
+            ProjectionScratch::bind_layout(
+                "FusedAttention scores",
+                WorkspaceLayout::new([
+                    Layout::array::<f32>(self.score_len).expect("validated scores extent")
+                ])?,
+                Some(scores),
+            )
+        }?;
+        let [output] = unsafe {
+            ProjectionScratch::bind_layout(
+                "FusedAttention result",
+                WorkspaceLayout::new([
+                    Layout::array::<f32>(self.output_len).expect("validated result extent")
+                ])?,
+                Some(output),
+            )
+        }?;
+        Ok(BoundAttention {
+            scores,
+            output,
+            phase,
+        })
     }
 }
 
@@ -180,9 +244,13 @@ impl Kernel for FusedAttentionKernel {
         let mut k_shape = inputs[1].shape.to_vec();
         self.transpose_k_shape(&mut k_shape)?;
         let scores = matmul_result_shape(inputs[0].shape, &k_shape, "Q·K workspace")?;
+        let output_shape =
+            matmul_result_shape(&scores, inputs[2].shape, "probabilities·V workspace")?;
         let plan = AttentionPlan::new(
             OperationPlan::f32_shapes(inputs[0].shape, &k_shape, backend)?,
             OperationPlan::f32_shapes(&scores, inputs[2].shape, backend)?,
+            scores,
+            &output_shape,
         )?;
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(
             plan.requirement(),
@@ -260,9 +328,12 @@ impl FusedAttentionKernel {
         let mut k_shape = k.shape.to_vec();
         self.transpose_k_shape(&mut k_shape)?;
         let scores = matmul_result_shape(q.shape, &k_shape, "Q·K workspace")?;
+        let output_shape = matmul_result_shape(&scores, v.shape, "probabilities·V workspace")?;
         AttentionPlan::new(
             self.score_plan(q, k)?,
             OperationPlan::f32_shapes(&scores, v.shape, crate::backend::CpuBackend::auto_detect())?,
+            scores,
+            &output_shape,
         )
     }
     fn run(
@@ -284,20 +355,21 @@ impl FusedAttentionKernel {
         }
 
         let plan = self.operation_plan(q, k, v)?;
-        let phase = plan.phase(workspace)?;
+        // SAFETY: the executor lends exclusive complete Host backing, disjoint
+        // from tensors, until every synchronous stage and its workers finish.
+        let mut bound = unsafe { plan.bind(workspace) }?;
+        let probs = bound.scores.zeroed_prefix(plan.score_len)?;
+        let scores_shape = &plan.scores_shape;
 
         // Stage 1: scores = Q · Kᵀ. When `k_transposed`, K is already Kᵀ and we
         // multiply as-is; otherwise expose Kᵀ as a strided view (swap the last
         // two axes) so the shared GEMM never copies to transpose.
-        let (scores, scores_shape) = {
-            // SAFETY: this exclusive phase is disjoint from tensors. The score
-            // capability retires before the value capability borrows the same lane.
-            let mut execution = unsafe { plan.score.bind(phase) }?;
+        {
+            // SAFETY: the phase is disjoint from live scores and output; this
+            // QK capability retires before PV reuses the same phase bytes.
+            let mut execution = unsafe { plan.score.bind(Some(bound.phase)) }?;
             if self.k_transposed {
-                let shape = matmul_result_shape(q.shape, k.shape, "Q·K")?;
-                let mut s = vec![0.; numel(&shape)];
-                matmul_dense_into(q, k, &mut s, &mut execution)?;
-                (s, shape)
+                matmul_dense_into(q, k, probs, &mut execution)?;
             } else {
                 let rank = k.shape.len();
                 let mut kt_shape = k.shape.to_vec();
@@ -306,12 +378,9 @@ impl FusedAttentionKernel {
                 kt_strides.swap(rank - 2, rank - 1);
                 let kt = TensorView::new(k.data, k.dtype, &kt_shape, &kt_strides, k.device)
                     .with_byte_offset(k.byte_offset);
-                let shape = matmul_result_shape(q.shape, &kt_shape, "Q·Kᵀ")?;
-                let mut s = vec![0.; numel(&shape)];
-                matmul_dense_into(q, &kt, &mut s, &mut execution)?;
-                (s, shape)
+                matmul_dense_into(q, &kt, probs, &mut execution)?;
             }
-        };
+        }
 
         // Stages 2+3 fused: scale, optional additive mask, and the last-axis
         // softmax in a single parallel pass over score rows.
@@ -327,49 +396,52 @@ impl FusedAttentionKernel {
         // each row is scaled, masked and normalized while it is still hot in
         // cache, and every element-touching stage is parallel.
         let seq_k = *scores_shape.last().unwrap();
-        let n = numel(&scores_shape);
+        let n = plan.score_len;
         let outer = n.checked_div(seq_k).unwrap_or(0);
-        // `scores` is dead after this point, so the whole pipeline runs in
-        // place - allocating a second score-sized buffer only to copy into it
-        // was pure overhead.
-        let mut probs = scores;
+        // Normalize the admitted score region in place. It remains live and
+        // disjoint from both final result and phase until PV has finished.
         if has_mask {
             let mask = to_dense_f32_widen("FusedAttention", &inputs[3])?;
-            let eff = broadcast_effective_strides(inputs[3].shape, &scores_shape)?;
+            let eff = broadcast_effective_strides(inputs[3].shape, scores_shape)?;
             scale_mask_softmax_rows(
-                &mut probs,
+                probs,
                 outer,
                 seq_k,
                 self.scale,
                 Some(MaskPlan {
                     values: &mask,
                     eff: &eff,
-                    scores_shape: &scores_shape,
+                    scores_shape,
                 }),
             );
         } else {
-            scale_mask_softmax_rows(&mut probs, outer, seq_k, self.scale, None);
+            scale_mask_softmax_rows(probs, outer, seq_k, self.scale, None);
         }
 
         // Stage 4: out = probs · V. Wrap the dense `probs` buffer (contiguous
         // over `scores_shape`) as a view so the shared GEMM handles the batched
         // multiply and leading-dim broadcast against V.
-        let probs_strides = compute_contiguous_strides(&scores_shape)?;
+        let probs_strides = compute_contiguous_strides(scores_shape)?;
         let probs_view = TensorView::new(
             onnx_runtime_ep_api::DevicePtr(probs.as_ptr() as *const std::ffi::c_void),
             DataType::Float32,
-            &scores_shape,
+            scores_shape,
             &probs_strides,
             DeviceId::cpu(),
         );
         // SAFETY: all score-stage workers joined and its capability was dropped.
-        let mut execution = unsafe { plan.value.bind(phase) }?;
-        let shape = matmul_result_shape(probs_view.shape, v.shape, "probabilities·V")?;
-        let mut out = vec![0.; numel(&shape)];
-        matmul_dense_into(&probs_view, v, &mut out, &mut execution)?;
-        write_dense_f32_narrow("FusedAttention", &mut outputs[0], &out)
+        let mut execution = unsafe { plan.value.bind(Some(bound.phase)) }?;
+        // Keep the old first-touch order: initialize final result only when PV
+        // starts, after QK and the in-place softmax have completed.
+        let out = bound.output.zeroed_prefix(plan.output_len)?;
+        matmul_dense_into(&probs_view, v, out, &mut execution)?;
+        write_dense_f32_narrow("FusedAttention", &mut outputs[0], out)
     }
 }
+#[cfg(test)]
+#[path = "fused_attention/workspace_tests.rs"]
+mod workspace_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

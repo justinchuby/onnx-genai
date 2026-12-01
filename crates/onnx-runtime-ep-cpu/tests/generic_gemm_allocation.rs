@@ -452,3 +452,131 @@ fn projection_results_use_the_complete_loan_for_strided_publication() {
         }
     });
 }
+
+#[test]
+fn attention_scores_and_results_use_the_admitted_loan_without_large_rust_allocations() {
+    const TEST: &str =
+        "attention_scores_and_results_use_the_admitted_loan_without_large_rust_allocations";
+    if std::env::var_os("NXRT_ATTENTION_RESULT_ALLOCATION_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("NXRT_ATTENTION_RESULT_ALLOCATION_CHILD", "1")
+            .env("NXRT_CPU_GEMM_BACKEND", "generic")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("test {TEST} ... ok")));
+        return;
+    }
+    use onnx_runtime_ep_api::{KernelFactory, TensorMetadata, WorkspaceView};
+    use onnx_runtime_ep_cpu::kernels::fused_attention::FusedAttentionFactory;
+    use onnx_runtime_ir::{Attribute, Node, NodeId};
+    let (sq, sk, d, dv) = (128usize, 129usize, 3usize, 129usize);
+    let q = vec![0.5f32; sq * d];
+    let k = vec![0.25f32; sk * d];
+    let v = vec![0.25f32; sk * dv];
+    let mut output = vec![123f32; sq * (dv + 1)];
+    let q_shape = [sq, d];
+    let k_shape = [sk, d];
+    let v_shape = [sk, dv];
+    let out_shape = [sq, dv];
+    let q_stride = [d as i64, 1];
+    let k_stride = q_stride;
+    let v_stride = [dv as i64, 1];
+    let out_stride = [(dv + 1) as i64, 1];
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .start_handler(|_| PARTICIPANT.with(|v| v.set(true)))
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let inputs = [
+            TensorView::new(
+                DevicePtr(q.as_ptr().cast()),
+                DataType::Float32,
+                &q_shape,
+                &q_stride,
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(k.as_ptr().cast()),
+                DataType::Float32,
+                &k_shape,
+                &k_stride,
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(v.as_ptr().cast()),
+                DataType::Float32,
+                &v_shape,
+                &v_stride,
+                DeviceId::cpu(),
+            ),
+        ];
+        let metadata: Vec<_> = inputs
+            .iter()
+            .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
+            .collect();
+        let mut node = Node::new(NodeId(0), "FusedAttention", vec![], vec![]);
+        node.attributes
+            .insert("scale".into(), Attribute::Float(0.5));
+        let kernel = FusedAttentionFactory.create(&node, &[]).unwrap();
+        let req = kernel
+            .workspace_requirement_for_execution(
+                &inputs,
+                &[TensorMut::new(
+                    DevicePtrMut(output.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &out_shape,
+                    &out_stride,
+                    DeviceId::cpu(),
+                )],
+                &metadata,
+                &[],
+                None,
+            )
+            .unwrap()
+            .require_ready()
+            .unwrap();
+        assert!(req.capacity.minimum() >= ((sq * sk + sq * dv) * 4) as u64);
+        let mut backing = vec![0u128; (req.capacity.preferred() as usize).div_ceil(16)];
+        let loan = WorkspaceView::new(
+            DevicePtrMut(backing.as_mut_ptr().cast()),
+            req.capacity.preferred() as usize,
+        );
+        assert!(
+            observed_bytes(|| {
+                std::hint::black_box(vec![0u8; sq * sk * 4]);
+            }) >= sq * sk * 4,
+            "score-sized positive control"
+        );
+        for _ in 0..3 {
+            output.fill(123.);
+            let mut out = TensorMut::new(
+                DevicePtrMut(output.as_mut_ptr().cast()),
+                DataType::Float32,
+                &out_shape,
+                &out_stride,
+                DeviceId::cpu(),
+            );
+            let bytes = observed_bytes(|| {
+                kernel
+                    .execute_with_workspace(&inputs, std::slice::from_mut(&mut out), Some(loan))
+                    .unwrap()
+            });
+            assert_eq!(
+                bytes, 0,
+                "scores and final result must not allocate separate score/result-sized Rust buffers"
+            );
+            for row in output.chunks_exact(dv + 1) {
+                assert!(row[..dv].iter().all(|&v| (v - 0.25).abs() < 1e-5));
+                assert_eq!(row[dv], 123.);
+            }
+        }
+    });
+}

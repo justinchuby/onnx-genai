@@ -4350,6 +4350,18 @@ pub(crate) fn matmul_dense_into(
     execution: &mut operation::BoundOperation<'_, '_>,
 ) -> Result<()> {
     let geom = matmul_geometry(a, b)?;
+    if out.len() != geom.result_len {
+        return Err(EpError::KernelFailed(format!(
+            "MatMul requires {} destination values, received {}; supply the complete result before reading operands",
+            geom.result_len,
+            out.len()
+        )));
+    }
+    if out.is_empty() {
+        validate_f32_widen_input("MatMul empty A", a)?;
+        validate_f32_widen_input("MatMul empty B", b)?;
+        return Ok(());
+    }
     if try_matmul_half_into(
         a,
         b,
