@@ -204,16 +204,12 @@ impl<'a> ExpertRoutes<'a> {
         })?;
         Ok(decisions.iter().map(|d| (d.expert, d.weight)))
     }
-    pub fn groups(&self) -> impl ExactSizeIterator<Item = (usize, ExpertTasks<'_>)> + Clone {
-        self.counts.expert_ids().map(move |expert| {
-            (
-                expert,
-                ExpertTasks {
-                    decisions: self.decisions,
-                    order: &self.order[self.starts[expert]..self.starts[expert + 1]],
-                    fanout: self.fanout,
-                },
-            )
+    pub fn groups(&self) -> impl ExactSizeIterator<Item = ExpertGroup<'_>> + Clone {
+        self.counts.expert_ids().map(move |expert| ExpertGroup {
+            expert,
+            decisions: self.decisions,
+            order: &self.order[self.starts[expert]..self.starts[expert + 1]],
+            fanout: self.fanout,
         })
     }
 }
@@ -223,13 +219,32 @@ pub struct RoutedTask {
     pub slot: usize,
     pub weight: f32,
 }
+/// A nonempty expert group sealed by a completed routing snapshot. The expert
+/// identity and its task mapping travel together; consumers must not supply a
+/// separate expert ID alongside these tasks. Empty snapshots publish no groups.
 #[derive(Clone, Copy)]
-pub struct ExpertTasks<'a> {
+pub struct ExpertGroup<'a> {
+    expert: usize,
     decisions: &'a [RouteDecision],
     order: &'a [usize],
     fanout: NonZeroUsize,
 }
-impl ExpertTasks<'_> {
+impl ExpertGroup<'_> {
+    /// Identity of the complete expert program these tasks must execute.
+    pub fn expert(&self) -> usize {
+        self.expert
+    }
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+    /// Full snapshot slot capacity for a disjoint contribution destination.
+    /// A body result has `len()` rows, but each task writes its original slot.
+    pub fn contribution_slots(&self) -> usize {
+        self.decisions.len()
+    }
     pub fn iter(&self) -> impl ExactSizeIterator<Item = RoutedTask> + Clone + '_ {
         self.order.iter().map(move |&slot| RoutedTask {
             row: slot / self.fanout.get(),
@@ -310,7 +325,8 @@ mod tests {
         // bodies, with consumer 1 preceding consumer 0. No consumer routes.
         // This verifies the shared contract, not real CPU/GPU execution.
         for consumer in [1, 0] {
-            for (expert, tasks) in plan.groups() {
+            for tasks in plan.groups() {
+                let expert = tasks.expert();
                 if expert % 2 != consumer {
                     continue;
                 }
@@ -421,7 +437,8 @@ mod tests {
             assert_eq!(plan.counts().assignments(), decisions.len());
             let actual = plan
                 .groups()
-                .flat_map(|(expert, tasks)| {
+                .flat_map(|tasks| {
+                    let expert = tasks.expert();
                     tasks
                         .iter()
                         .map(move |task| (expert, task.row, task.slot, task.weight.to_bits()))

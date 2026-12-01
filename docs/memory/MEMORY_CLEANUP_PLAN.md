@@ -4490,3 +4490,55 @@ heterogeneous expert placement, GPU expert execution or load/compute overlap.
 The next boundary is an actual first/activation/down expert body that consumes
 these tasks without rerouting, with operation-wide resources and provider-owned
 completion, before wiring both providers into the session driver.
+
+### Identity-bound CPU expert body and unweighted output
+
+`ExpertRoutes::groups()` now publishes sealed `ExpertGroup` values instead of
+an independent expert ID plus task view. Loaders, bias selection and the actual
+body take the identity from that group. The prior task-view symbol and separate
+body expert argument are removed; no compatibility alias remains.
+
+Production QMoE constructs one operation-local `ExpertBody` after validated
+input/bank binding. Its real first/activation/down computation uses the existing
+`MoeWorkspace`, decoded projection plan and Dense/RowStreamed choice. It does
+not route, request quota, allocate result payloads, or scatter into Y. A completed
+`ExpertOutput` carries private group identity, an unweighted row-major result
+borrowed from that workspace, and its hidden width. Keeping the result alive
+prevents the next expert from reusing the banks. Dense-cache, cold transient,
+serial refill and prefetch paths all consume this boundary.
+
+Dense payloads retain the expert ID set by their loader; a serial refill changes
+that ID only after all projection reads succeed. A declined payload choice also
+carries its requested expert ID. Before touching scratch, the body rejects a
+weight view for another expert. This check binds the expert index within the
+kernel's already validated bank context; it is not a new cross-provider bank
+catalog or residency proof. No grants or payload owners move into the body.
+
+The separate weighted-publication step checks complete contribution capacity
+before any writes and then preserves the original `weight * value` operand order
+at each original slot. It adds no FMA, mask, zero-weight skip or final-Y reduction.
+It does not initialize unrelated slots or output padding. Result length remains
+`group.len() * hidden`; zero width cannot erase the group row count. The outer
+QMoE driver still performs its existing final slot-order fold and publishes Y
+only after every expert/prefetch operation has finished successfully.
+
+The existing dense-versus-streamed/refill test now builds actual sealed snapshot
+groups and also compares the body's unweighted dense result bits with the old
+independent grouped reference. Different original slots, wrong-expert weights,
+wrong bank bounds, malformed bias and refused workspace exercise the new
+boundary. Publication tests cover short destinations before writes, untouched
+slots/padding, zero probability times NaN, signed zero and zero-width results.
+Existing governed ownership, warm issuer-callback, serial backing-reuse and
+prefetch error-retirement tests remain authoritative for those paths. The small
+identity metadata and per-group checks have not been benchmarked; unchanged quota
+callbacks do not prove zero total execution overhead.
+
+This implementation remains a CPU operation-local body, not a provider-wide
+compiler capability or production CPU/GPU expert scheduler. BlockQuantizedMoE
+uses the sealed group identity but retains its current body and accumulation
+math. Standard-graph routed bodies retain their separate arithmetic contracts.
+Next, provider claim/compile must expose real expert-body capabilities and the
+session driver must bind operation-wide host/device resources and existing
+completion fences before splitting any layer between providers. CUDA capture,
+load/compute overlap, device numeric correctness and end-to-end performance
+remain unverified without a CUDA device.

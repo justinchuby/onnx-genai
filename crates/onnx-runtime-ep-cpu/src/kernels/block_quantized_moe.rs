@@ -563,7 +563,8 @@ impl BlockQuantizedMoEKernel {
         let mut grant_refusal = None;
         #[cfg(test)]
         let mut counted_dense = false;
-        for (expert, expert_tasks) in tasks.groups() {
+        for expert_tasks in tasks.groups() {
+            let expert = expert_tasks.expert();
             let dense = if use_dense {
                 match self.dequantize_expert_group(
                     inputs,
