@@ -222,9 +222,28 @@ Upstream comparison, inspected at fixed revisions:
 |---|---|---|
 | Reuse an expert across a token batch | CPU `BlockQuantizedMoE`, fused routed MoE and standard `PackedGroupedMatMul` reuse canonical decoded blocks across repeated expert occurrences. Fused MoE and snapshot-requiring packed grouped rows use bounded operation tiles | Preserve per-output arithmetic and one operation loan. Quantized-domain dots and asynchronous CPU/GPU overlap remain separate capabilities; the older [borrowed-row measurements](../benchmarks/2026-11-28-m1-packed-grouped-reuse/README.md) apply only to their recorded revision |
 | Compute cold experts from compressed weights | CPU `BlockQuantizedMoE` decodes rows when a complete expert f32 projection set exceeds the existing dense-cache budget; fitting sets retain dense GEMM/cache | All 15 formats reuse canonical decoders; this bounds decoded-weight scratch per call. Quantized-domain dots and GPU overlap remain separate work |
-| Use CPU and GPU experts within one layer | Static engine placement is advisory; native sessions still own one EP | Requires an executable partition and synchronization contract, plus real-device numerical and failure tests |
+| Use CPU and GPU experts within one layer | Native sessions can execute static tensor partitions across EPs; fused MoE still does not expose runtime expert IDs for per-expert placement | Requires an executable routed-expert program, coarse per-device ownership and synchronization, plus real-device numerical and failure tests |
 | Overlap expert loading and compute | CPU QMoE has a guarded route-first prefetch path; CUDA has separate stream/fence and residency authorities | Reuse their ownership and budget guards; do not copy callbacks into a second unaccounted scheduler |
 | Choose a memory tier | Governor owns capacity; placement chooses residency within its grant | Keep byte budgets and explainable eligibility canonical; use measured cost-model rates rather than model or GPU identity guesses |
+
+The remaining PolyStrata integration boundary is runtime expert placement inside
+one layer, not basic multi-EP session support. The current
+[provider residency contract](../../crates/onnx-runtime-ep-api/src/provider.rs)
+still receives `FusedRoutingUnknown`; shipped fused GPU kernels select and
+consume experts within their launch. `HostKnownExperts` exists in the
+[shared weight contract](../../crates/onnx-runtime-ep-api/src/weight.rs), but no
+production kernel currently produces it. A new path must compute routing once,
+feed that exact snapshot to expert execution and residency, and reuse existing
+transfer/compute fences. It cannot acquire an exact-set guard and then launch
+an unrelated kernel that recomputes routing.
+
+The next executable boundary should group complete first/activation/down expert
+programs by provider, admit each layer's physical Host/device storage coarsely,
+and keep contributions in their original slots until ordered reduction. Failure
+must settle outstanding work before releasing owners and must not publish Y.
+CPU/mock execution can validate this contract, budget refusal and fence ordering;
+it does not establish real CUDA overlap, numerical parity or throughput. CUDA
+graph capture must be declined until that lifecycle has a proven implementation.
 
 This comparison adds no upstream code dependency and makes no throughput claim.
 The real-CUDA validation requirements above still apply to changes in mapping,
