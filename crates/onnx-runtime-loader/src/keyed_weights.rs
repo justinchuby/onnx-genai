@@ -127,19 +127,13 @@ pub fn safetensors_views(
         .collect())
 }
 
-/// Selected GGUF metadata retains its wire type; absent and wrong-type facts
-/// are distinct. Unused values are validated/skipped by the canonical reader.
-#[derive(Debug, Clone, Copy)]
-pub enum GgufMetadataValue<'a> {
-    String(&'a str),
-    Float32(f32),
-    Other { kind: u32 },
-}
-/// A validated container and its borrowed adapter metadata. Harmless general
-/// provenance is not interpreted as a model architecture or graph target map.
+pub use gguf::metadata::{GgufMetadataArray, GgufMetadataValue, GgufScalarType};
+
+/// A validated container with complete borrowed metadata. Metadata describes
+/// source facts; it is not automatically interpreted as executable topology.
 pub struct GgufViews<'a> {
     pub tensors: BTreeMap<String, KeyedTensorView<'a>>,
-    pub adapter_metadata: BTreeMap<&'a str, GgufMetadataValue<'a>>,
+    pub metadata: BTreeMap<&'a str, GgufMetadataValue<'a>>,
 }
 
 /// Header-only GGUF tensor metadata. Packed storage and logical dimensions
@@ -151,7 +145,7 @@ pub struct GgufTensorMetadata {
 }
 pub struct GgufIndex<'a> {
     pub tensors: BTreeMap<String, GgufTensorMetadata>,
-    pub adapter_metadata: BTreeMap<&'a str, GgufMetadataValue<'a>>,
+    pub metadata: BTreeMap<&'a str, GgufMetadataValue<'a>>,
 }
 
 /// Validate a complete caller-admitted GGUF header against the actual source
@@ -159,12 +153,11 @@ pub struct GgufIndex<'a> {
 /// Borrowed metadata retains the header owner; offsets describe only this
 /// inspected source snapshot and are not future file-read permission.
 pub fn gguf_index(header: &[u8], file_len: u64) -> Result<GgufIndex<'_>, LoaderError> {
-    let (entries, adapter_metadata) =
-        gguf::index_with_metadata(header, file_len).map_err(|detail| {
-            LoaderError::GraphBuild(format!(
-                "GGUF: {detail}; supply the complete header and actual opened-file length"
-            ))
-        })?;
+    let (entries, metadata) = gguf::index_with_metadata(header, file_len).map_err(|detail| {
+        LoaderError::GraphBuild(format!(
+            "GGUF: {detail}; supply the complete header and actual opened-file length"
+        ))
+    })?;
     Ok(GgufIndex {
         tensors: entries
             .into_iter()
@@ -184,12 +177,12 @@ pub fn gguf_index(header: &[u8], file_len: u64) -> Result<GgufIndex<'_>, LoaderE
                 )
             })
             .collect(),
-        adapter_metadata,
+        metadata,
     })
 }
 
 pub fn gguf_views(data: &[u8]) -> Result<GgufViews<'_>, LoaderError> {
-    let (entries, adapter_metadata) = gguf::parse_with_metadata(data).map_err(|detail| {
+    let (entries, metadata) = gguf::parse_with_metadata(data).map_err(|detail| {
         LoaderError::GraphBuild(format!(
             "GGUF: {detail}; provide a complete valid tensor container"
         ))
@@ -209,10 +202,7 @@ pub fn gguf_views(data: &[u8]) -> Result<GgufViews<'_>, LoaderError> {
             )
         })
         .collect();
-    Ok(GgufViews {
-        tensors,
-        adapter_metadata,
-    })
+    Ok(GgufViews { tensors, metadata })
 }
 
 struct Entry {

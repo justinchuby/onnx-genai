@@ -864,6 +864,12 @@ parity. These upstream capabilities remain incomplete:
   `repository:variant` selection supports authored model-package variants,
   including selective installation and shared tokenizer assets; this does not
   infer an executable graph from a bare GGUF repository.
+  The canonical loader retains all GGUF metadata wire types through
+  `GgufIndex.metadata` and `GgufViews.metadata`, including bounded borrowed
+  scalar/string arrays. Keeping the admitted header alive keeps its strings
+  and array spans alive; inspecting tokenizer facts does not construct a
+  tokenizer or select an executable architecture. Ordinary LoRA still rejects
+  unsupported `adapter.*` semantics while accepting general provenance.
 
 `/v1/systemone` executes text/structured-state decision profiles, with explicit
 model-authored prompting, calibration outputs, variants and answer policies.

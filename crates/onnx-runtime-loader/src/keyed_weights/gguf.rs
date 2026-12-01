@@ -1,7 +1,8 @@
 use super::{Entries, Entry, GgufMetadataValue, byte_len};
 use onnx_runtime_ir::DataType;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 pub(super) mod header;
+pub(super) mod metadata;
 
 struct Reader<'a> {
     rest: &'a [u8],
@@ -27,9 +28,6 @@ impl<'a> Reader<'a> {
     fn string(&mut self) -> Result<&'a str, String> {
         let length = self.size()?;
         header::string(self.take(length)?)
-    }
-    fn metadata(&mut self, kind: u32, allow_array: bool) -> Result<(), String> {
-        header::metadata(self, kind, allow_array).map_err(|error| error.to_string())
     }
 }
 impl header::GgufHeaderSource for Reader<'_> {
@@ -63,7 +61,7 @@ pub(super) fn index_with_metadata(
     if data.len() > file_len {
         return Err("GGUF supplied header exceeds the actual opened-file length".into());
     }
-    let mut adapter_metadata = BTreeMap::new();
+    let mut facts = BTreeMap::new();
     let mut reader = Reader {
         rest: data,
         length: data.len(),
@@ -71,53 +69,31 @@ pub(super) fn index_with_metadata(
     let (tensors, metadata) = header::prefix(&mut reader).map_err(|error| error.to_string())?;
     let mut alignment = 32usize;
     let mut quantization_version = None;
-    let mut keys = HashSet::new();
     for _ in 0..metadata {
         let key = reader.string()?;
-        if key.is_empty() || !keys.insert(key) {
+        if key.is_empty() || facts.contains_key(key) {
             return Err(format!("empty or repeated GGUF metadata key {key:?}"));
         }
         let kind = reader.u32()?;
-        if key == "general.alignment" {
-            if kind != 4 {
-                return Err("GGUF general.alignment must be UINT32".into());
-            }
-            alignment = reader.u32()? as usize;
-            if !alignment.is_power_of_two() {
-                return Err(format!(
-                    "GGUF general.alignment {alignment} is not a power of two"
-                ));
-            }
-        } else if key == "general.quantization_version" {
-            if kind != 4 {
-                return Err("GGUF general.quantization_version must be UINT32".into());
-            }
-            quantization_version = Some(reader.u32()?);
-        } else if key == "general.type" || key.starts_with("adapter.") {
-            let value = match kind {
-                8 => GgufMetadataValue::String(
-                    reader
-                        .string()
-                        .map_err(|error| format!("GGUF metadata {key:?}: {error}"))?,
-                ),
-                6 => GgufMetadataValue::Float32(f32::from_le_bytes(
-                    reader
-                        .take(4)
-                        .map_err(|error| format!("GGUF metadata {key:?}: {error}"))?
-                        .try_into()
-                        .unwrap(),
-                )),
-                _ => {
-                    reader
-                        .metadata(kind, true)
-                        .map_err(|error| format!("GGUF metadata {key:?}: {error}"))?;
-                    GgufMetadataValue::Other { kind }
-                }
-            };
-            adapter_metadata.insert(key, value);
-        } else {
-            reader.metadata(kind, true)?;
+        if matches!(key, "general.alignment" | "general.quantization_version") && kind != 4 {
+            return Err(format!("GGUF {key} must be UINT32"));
         }
+        let value = reader
+            .value(kind)
+            .map_err(|error| format!("GGUF metadata {key:?} (wire type {kind}): {error}"))?;
+        if let GgufMetadataValue::Uint32(value) = value {
+            if key == "general.alignment" {
+                alignment = value as usize;
+                if !alignment.is_power_of_two() {
+                    return Err(format!(
+                        "GGUF general.alignment {alignment} is not a power of two"
+                    ));
+                }
+            } else if key == "general.quantization_version" {
+                quantization_version = Some(value);
+            }
+        }
+        facts.insert(key, value);
     }
     let mut entries = Entries::new();
     for _ in 0..tensors {
@@ -192,7 +168,7 @@ pub(super) fn index_with_metadata(
         )?;
     }
     if entries.is_empty() {
-        return Ok((entries, adapter_metadata));
+        return Ok((entries, facts));
     }
     let header = data.len() - reader.rest.len();
     let base = header
@@ -260,7 +236,7 @@ pub(super) fn index_with_metadata(
             _ => return None,
         })
     }
-    Ok((entries, adapter_metadata))
+    Ok((entries, facts))
 }
 
 fn insert(entries: &mut Entries, key: &str, entry: Entry) -> Result<(), String> {

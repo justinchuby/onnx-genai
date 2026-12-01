@@ -35,13 +35,16 @@ fn gguf_views_preserve_typed_facts_canonical_rectangular_shape_and_borrowed_payl
     let bytes = wire::container(&facts, &[tensor()]);
     let views = gguf_views(&bytes).unwrap();
     assert!(
-        matches!(views.adapter_metadata["adapter.lora.alpha"],GgufMetadataValue::Float32(value) if value==4.0)
+        matches!(views.metadata["adapter.lora.alpha"],GgufMetadataValue::Float32(value) if value==4.0)
     );
     assert!(matches!(
-        views.adapter_metadata["general.type"],
+        views.metadata["general.type"],
         GgufMetadataValue::String("adapter")
     ));
-    assert!(!views.adapter_metadata.contains_key("general.author"));
+    assert!(matches!(
+        views.metadata["general.author"],
+        GgufMetadataValue::String("harmless provenance")
+    ));
     let view = &views.tensors["explicit.lora_a"];
     assert_eq!(view.shape, [2, 3]);
     assert!(view.packed_format.is_none());
@@ -56,14 +59,14 @@ fn gguf_views_distinguish_missing_and_wrong_type_and_reject_duplicates_and_trunc
     assert!(
         !gguf_views(&bytes)
             .unwrap()
-            .adapter_metadata
+            .metadata
             .contains_key("adapter.lora.alpha")
     );
     facts.push(("adapter.lora.alpha".into(), 4, 4u32.to_le_bytes().to_vec()));
     let bytes = wire::container(&facts, &[tensor()]);
     assert!(matches!(
-        gguf_views(&bytes).unwrap().adapter_metadata["adapter.lora.alpha"],
-        GgufMetadataValue::Other { kind: 4 }
+        gguf_views(&bytes).unwrap().metadata["adapter.lora.alpha"],
+        GgufMetadataValue::Uint32(4)
     ));
     let mut truncated = bytes;
     truncated.pop();
