@@ -129,8 +129,8 @@ pub struct TokenizerArtifact {
 
 /// Representation of a package tokenizer asset.
 ///
-/// GGUF embedded Hugging Face JSON is distinct from a GGML vocabulary: this
-/// selector does not authorize synthesizing another algorithm from token text.
+/// Container representations require an explicit format. Raw GGML vocabularies
+/// use their declared algorithm/profile metadata without model-name guessing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenizerArtifactFormat {
@@ -139,11 +139,14 @@ pub enum TokenizerArtifactFormat {
     HuggingFaceJson,
     /// The string value of `tokenizer.huggingface.json` in a GGUF container.
     GgufHuggingFaceJson,
+    /// GGML vocabulary, merges and declared tokenizer profile in a GGUF container.
+    GgufVocabulary,
 }
 
 impl TokenizerArtifactFormat {
-    fn is_standalone_json(&self) -> bool {
-        *self == Self::HuggingFaceJson
+    /// Whether this representation uses a standalone JSON file and its sidecars.
+    pub const fn is_standalone_json(&self) -> bool {
+        matches!(self, Self::HuggingFaceJson)
     }
 }
 

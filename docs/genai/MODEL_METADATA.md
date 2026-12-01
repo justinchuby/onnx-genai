@@ -203,6 +203,15 @@ facts in `package.tokenizer.special_tokens`.
 
 The tokenizer owns its parsed model after loading. Header staging and opaque
 third-party tokenizer construction do not yet provide complete Host/process
-allocation accounting. This source format does not synthesize a tokenizer
-from `tokenizer.ggml.*` vocabularies or infer an executable graph from GGUF
-weights; those remain separate compatibility requirements.
+allocation accounting. Neither tokenizer source format infers an executable graph from GGUF weights.
+
+For a raw byte-BPE vocabulary, use `format: gguf_vocabulary` instead. This
+requires `tokenizer.ggml.model: gpt2`, the complete byte alphabet in
+`tokenizer.ggml.tokens`, and `tokenizer.ggml.merges`. The declared
+`tokenizer.ggml.pre` selects the `gpt-2`, `default`, `llama3`, or `qwen2`
+algorithm profile; absent or empty pre uses the upstream default profile.
+Other vocabulary algorithms and profiles currently fail explicitly. Token
+attributes and Boolean prefix/BOS/EOS/cleanup metadata are honored; an enabled
+BOS/EOS policy requires an explicit in-range token ID. Duplicate vocabulary
+spellings or merge ranks are rejected. No model name or filename selects a
+profile. The same tokenizer construction allocation boundary applies.

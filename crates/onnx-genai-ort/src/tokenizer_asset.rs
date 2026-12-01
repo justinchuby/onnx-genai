@@ -8,6 +8,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "gguf_vocabulary.rs"]
+mod vocabulary;
+
 /// A resolved package asset; extensions never choose its parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenizerAsset {
@@ -37,36 +40,36 @@ impl TokenizerAsset {
     fn load_inner(&self) -> Result<Tokenizer> {
         match self.format {
             TokenizerArtifactFormat::HuggingFaceJson => Tokenizer::from_file(&self.path),
-            TokenizerArtifactFormat::GgufHuggingFaceJson => {
-                let mut source = Header::open(&self.path)?;
-                scan_gguf_header(&mut source)?;
-                let index = gguf_index(&source.bytes, source.file_len).map_err(|source| {
-                    OrtError::BackendExecution {
-                        backend: "GGUF",
-                        operation: "inspect tokenizer metadata".into(),
-                        source: Box::new(source),
-                    }
-                })?;
+            TokenizerArtifactFormat::GgufHuggingFaceJson => self.load_container(|facts, origin| {
                 let key = "tokenizer.huggingface.json";
-                let json = match index.metadata.get(key) {
+                let json = match facts.get(key) {
                     Some(GgufMetadataValue::String(json)) => *json,
-                    Some(value) => {
-                        return Err(OrtError::Tokenizer(format!(
-                            "GGUF metadata {key:?} must be STRING, got {value:?}; provide an embedded Hugging Face tokenizer JSON document"
-                        )));
-                    }
-                    None => {
-                        return Err(OrtError::Tokenizer(format!(
-                            "GGUF metadata {key:?} is absent; declare an asset containing embedded Hugging Face JSON; a GGML vocabulary requires a separately supported tokenizer profile"
-                        )));
-                    }
+                    None => return Err(OrtError::Tokenizer(format!("GGUF metadata {key:?} is absent; provide embedded Hugging Face JSON or declare gguf_vocabulary for supported raw vocabulary profiles"))),
+                    value => return Err(OrtError::Tokenizer(format!("GGUF metadata {key:?} must be STRING, got {value:?}; provide embedded Hugging Face JSON or declare the actual vocabulary representation"))),
                 };
-                Tokenizer::from_json_bytes(
-                    json.as_bytes(),
-                    &format!("{} metadata {key}", self.path.display()),
-                )
-            }
+                Tokenizer::from_json_bytes(json.as_bytes(), &format!("{origin} metadata {key}"))
+            }),
+            TokenizerArtifactFormat::GgufVocabulary => self.load_container(vocabulary::load),
         }
+    }
+
+    fn load_container(
+        &self,
+        parser: impl for<'a> FnOnce(
+            &std::collections::BTreeMap<&'a str, GgufMetadataValue<'a>>,
+            &str,
+        ) -> Result<Tokenizer>,
+    ) -> Result<Tokenizer> {
+        let mut source = Header::open(&self.path)?;
+        scan_gguf_header(&mut source)?;
+        let index = gguf_index(&source.bytes, source.file_len).map_err(|source| {
+            OrtError::BackendExecution {
+                backend: "GGUF",
+                operation: "inspect tokenizer metadata".into(),
+                source: Box::new(source),
+            }
+        })?;
+        parser(&index.metadata, &self.path.display().to_string())
     }
 }
 
