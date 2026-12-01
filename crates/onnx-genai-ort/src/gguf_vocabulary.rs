@@ -18,15 +18,61 @@ struct Profile {
 }
 fn profile(name: &str) -> Result<Profile> {
     let (patterns, ignore_merges, add_bos, clean_spaces): (&[&str], _, _, _) = match name {
-        "gpt-2" => (&[GPT2], false, false, true),
+        "gpt-2" | "phi-2" | "jina-es" | "jina-de" | "gigachat" | "jina-v2-es" | "jina-v2-de"
+        | "a.x-4.0" | "mellum" | "modern-bert" | "mpt" | "olmo" | "jais" => {
+            (&[GPT2], false, false, true)
+        }
+        "trillion" | "granite-docling" | "exaone4" => (&[GPT2], false, false, false),
         "default" => (
             &[r"[\p{P}\$\+<=>\^~\|]+", GPT2, r"\p{N}+", r"[0-9][0-9][0-9]"],
             false,
             false,
             true,
         ),
-        "llama3" => (&[LLAMA3], true, true, true),
-        "qwen2" => (&[QWEN2], false, false, false),
+        "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "midm-2.0"
+        | "jina-v5-nano" => (&[LLAMA3], true, true, true),
+        "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "domyn-edge" | "hunyuan" => {
+            (&[QWEN2], false, false, false)
+        }
+        "stablelm2" | "megrez" => (&[QWEN2], false, false, true),
+        "qwen35" => (
+            &[
+                r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            ],
+            false,
+            false,
+            false,
+        ),
+        "starcoder" | "refact" | "codeshell" | "exaone" | "minerva-7b" => {
+            (&[r"\p{N}", GPT2], false, false, true)
+        }
+        "command-r" | "smollm" => (&[r"\p{N}", GPT2], false, false, false),
+        "bloom" | "gpt3-finnish" => (&[r" ?[^(\s|.,!?…。，、।۔،)]+"], false, false, true),
+        "poro-chat" => (&[r" ?[^(\s|.,!?…。，、।۔،)]+"], false, false, false),
+        "viking" => (
+            &[r" ?[^(\s|.,!?…。，、।۔،)]+", r"\p{N}"],
+            false,
+            false,
+            false,
+        ),
+        "falcon" => (
+            &[r"[\p{P}\$\+<=>\^~\|`]+", GPT2, r"[0-9][0-9][0-9]"],
+            false,
+            false,
+            true,
+        ),
+        "deepseek-coder" => (
+            &[
+                r"[\r\n]",
+                r"\s?\p{L}+",
+                r"\s?\p{P}+",
+                r"[一-龥ࠀ-一가-퟿]+",
+                r"\p{N}",
+            ],
+            false,
+            false,
+            false,
+        ),
         _ => {
             return Err(error(format!(
                 "tokenizer.ggml.pre={name:?} has no implemented byte-BPE profile; supply an explicitly supported profile or embedded Hugging Face JSON"

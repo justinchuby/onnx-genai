@@ -181,3 +181,101 @@ fn gguf_profiles_match_all_twenty_four_actual_llama_reference_cases() {
         assert_eq!(count, 6);
     }
 }
+
+fn profile_fixture(prefix: &str, profile: &str) -> Vec<u8> {
+    std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(format!("{prefix}-{profile}.gguf")),
+    )
+    .unwrap()
+}
+
+#[test]
+fn gguf_all_registered_profiles_match_322_actual_official_encodings() {
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/expanded-profile-cases.json")).unwrap();
+    assert_eq!(cases.len(), 322);
+    let profiles: std::collections::BTreeSet<_> = cases
+        .iter()
+        .map(|c| c["profile"].as_str().unwrap())
+        .collect();
+    assert_eq!(profiles.len(), 46);
+    for profile in profiles {
+        let (_root, source) = asset(&profile_fixture("expanded", profile));
+        let tokenizer = source.load().unwrap();
+        let mut count = 0;
+        for case in cases.iter().filter(|c| c["profile"] == profile) {
+            count += 1;
+            let text = case["text"].as_str().unwrap();
+            let expected: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+            let ids = tokenizer
+                .encode_with_options(
+                    text,
+                    TokenizationOptions {
+                        add_special: false,
+                        parse_special: true,
+                    },
+                )
+                .unwrap();
+            assert_eq!(ids, expected, "{profile}: {text:?}");
+            assert_eq!(
+                tokenizer.decode_with_special_tokens(&ids).unwrap(),
+                text,
+                "{profile}"
+            );
+        }
+        assert_eq!(count, 7);
+    }
+}
+
+#[test]
+fn gguf_default_decoding_matches_70_actual_official_c_api_results() {
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/decode-profile-cases.json")).unwrap();
+    assert_eq!(cases.len(), 70);
+    let profiles: std::collections::BTreeSet<_> = cases
+        .iter()
+        .map(|c| c["profile"].as_str().unwrap())
+        .collect();
+    assert_eq!(profiles.len(), 7);
+    for profile in profiles {
+        let (_root, source) = asset(&profile_fixture("decode", profile));
+        let tokenizer = source.load().unwrap();
+        for case in cases.iter().filter(|c| c["profile"] == profile) {
+            let ids: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+            let text = if case["unparse_special"] == true {
+                tokenizer.decode_with_special_tokens(&ids)
+            } else {
+                tokenizer.decode(&ids)
+            }
+            .unwrap();
+            assert_eq!(text, case["text"].as_str().unwrap(), "{profile}: {ids:?}");
+        }
+    }
+}
+
+#[test]
+fn gguf_combining_marks_and_prefix_spaces_follow_official_merge_boundaries() {
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/mark-merge-cases.json")).unwrap();
+    assert_eq!(cases.len(), 8);
+    for case in cases {
+        let profile = case["profile"].as_str().unwrap();
+        let (_root, source) = asset(&profile_fixture("mark-merge", profile));
+        let tokenizer = source.load().unwrap();
+        let text = case["text"].as_str().unwrap();
+        let expected: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+        let ids = tokenizer
+            .encode_with_options(
+                text,
+                TokenizationOptions {
+                    add_special: false,
+                    parse_special: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(ids, expected, "{profile}: {text:?}");
+        assert_eq!(tokenizer.decode_with_special_tokens(&ids).unwrap(), text);
+    }
+}
