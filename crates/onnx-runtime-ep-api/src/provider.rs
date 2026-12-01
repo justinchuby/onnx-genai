@@ -1540,10 +1540,10 @@ pub trait ExecutionProvider: Send + Sync {
     /// guard the executor keeps alive for the kernel's lifetime, exactly like
     /// [`Self::page_lazy_weight`]'s `PagedWeight`.
     ///
-    /// `requirement` names what the caller (today, always
-    /// [`crate::RoutedResidencyRequirement::FusedRoutingUnknown`] — no QMoE or
-    /// BlockQuantizedMoE kernel in this codebase surfaces routed expert ids to
-    /// the host before or during dispatch) can prove before launch; `catalog`
+    /// `requirement` names what the caller can prove before expert execution.
+    /// Scoped routed programs supply their consumed snapshot's exact active set;
+    /// kernels that route inside device launches retain FusedRoutingUnknown.
+    /// Borrowed expert IDs cannot be retained by the returned guard; `catalog`
     /// is the same per-boundary [`onnx_runtime_loader::WeightRegionCatalog`]
     /// `page_lazy_weight` callers already have from `expert_region_candidates`.
     /// The default returns `None`: stock EPs (and the CUDA EP when offload is
@@ -1552,7 +1552,7 @@ pub trait ExecutionProvider: Send + Sync {
     fn acquire_routed_residency(
         &self,
         key: u64,
-        requirement: crate::RoutedResidencyRequirement,
+        requirement: crate::RoutedResidencyRequirement<'_>,
         catalog: &onnx_runtime_loader::WeightRegionCatalog,
     ) -> Result<Option<Box<dyn crate::RoutedResidencyGuardHandle>>> {
         let _ = (key, requirement, catalog);
@@ -1564,7 +1564,7 @@ pub trait ExecutionProvider: Send + Sync {
         &self,
         _executor: ExecutorInstanceId,
         key: u64,
-        requirement: crate::RoutedResidencyRequirement,
+        requirement: crate::RoutedResidencyRequirement<'_>,
         catalog: &onnx_runtime_loader::WeightRegionCatalog,
     ) -> Result<Option<Box<dyn crate::RoutedResidencyGuardHandle>>> {
         self.acquire_routed_residency(key, requirement, catalog)

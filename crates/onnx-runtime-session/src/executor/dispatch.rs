@@ -4,6 +4,42 @@ use onnx_runtime_ep_api::{
 };
 use smallvec::SmallVec;
 
+/// Residency and execution consume the same completed routing snapshot. This
+/// borrows existing provider/catalog ownership and retains the guard through
+/// the operation's successful return, failure, worker joining and unwinding.
+struct SnapshotResidencyDriver<'a> {
+    provider: &'a dyn ExecutionProvider,
+    executor: onnx_runtime_ep_api::ExecutorInstanceId,
+    inputs: &'a [Option<ValueId>],
+    catalogs: &'a HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
+}
+impl onnx_runtime_ep_api::routed_execution::RoutedDriver for SnapshotResidencyDriver<'_> {
+    fn execute(
+        &mut self,
+        operation: onnx_runtime_ep_api::routed_execution::RoutedOperation<'_>,
+    ) -> onnx_runtime_ep_api::Result<()> {
+        let mut guard = None;
+        for value in self.inputs.iter().flatten() {
+            let Some(catalog) = self.catalogs.get(value) else {
+                continue;
+            };
+            guard = self.provider.acquire_routed_residency_for_executor(
+                self.executor,
+                value.0 as u64,
+                onnx_runtime_ep_api::RoutedResidencyRequirement::HostKnownExperts {
+                    experts: operation.routes().selected_experts(),
+                },
+                catalog,
+            )?;
+            if guard.is_some() {
+                break;
+            }
+        }
+        let _guard = guard;
+        operation.run()
+    }
+}
+
 /// Per-input-slot result of the strided-input materialization gate: `Some` with
 /// the gathered contiguous bytes and their strides when a private temp was
 /// needed for that slot, `None` when the input was used in place.
@@ -2281,10 +2317,10 @@ impl KernelDispatchContext<'_> {
         // Acquire a routed-residency guard for QMoE-family boundary nodes
         // (issue #82 slice 5). This is the one dispatch-time authority: no
         // parallel ad-hoc residency check exists elsewhere. Fused-routing
-        // kernels cannot name their routed set host-side before launch, so
-        // `FusedRoutingUnknown` is the only requirement this call site can
-        // construct today; `acquire_routed_residency`'s CUDA impl always
-        // proves `WholeBank` in response (see its doc comment). The guard is
+        // kernels without a scoped snapshot cannot name their routed set
+        // before launch, so this fallback retains FusedRoutingUnknown. Scoped
+        // programs acquire their exact request in SnapshotResidencyDriver after
+        // selection, around the execution consuming that snapshot. The guard is
         // held exactly as long as `kernel_inputs`/the paged weight pins are
         // held below, and dropped at the same point, so the resize seam
         // cannot observe a safe point mid-dispatch. Capture: this call
@@ -2294,9 +2330,16 @@ impl KernelDispatchContext<'_> {
         // guard acquired during capture recording remains valid for the
         // node's normal (non-captured) re-dispatch semantics without needing
         // separate capture-lifetime bookkeeping here.
-        let _routed_residency_guard = if LazyWeightBoundary::QMoe
-            .matches(&node.domain, &node.op_type)
-            || LazyWeightBoundary::BlockQuantizedMoe.matches(&node.domain, &node.op_type)
+        // The general weight-delivery seam owns its existing binding protocol.
+        // Scoped routed programs currently declare resident tensor-view delivery.
+        let routed_program = if kernel_inputs.is_none() {
+            kernel.routed_program()
+        } else {
+            None
+        };
+        let _routed_residency_guard = if routed_program.is_none()
+            && (LazyWeightBoundary::QMoe.matches(&node.domain, &node.op_type)
+                || LazyWeightBoundary::BlockQuantizedMoe.matches(&node.domain, &node.op_type))
         {
             let mut guard = None;
             for value in inputs.iter().flatten() {
@@ -2330,7 +2373,20 @@ impl KernelDispatchContext<'_> {
             )?;
             match &kernel_inputs {
                 Some(inputs) => kernel.execute_with_inputs(inputs, outs, workspace.view()),
-                None => kernel.execute_with_workspace(views, outs, workspace.view()),
+                None => match routed_program {
+                    Some(program) => program.execute_routed(
+                        views,
+                        outs,
+                        workspace.view(),
+                        &mut SnapshotResidencyDriver {
+                            provider: self.ep.as_ref(),
+                            executor: self.executor,
+                            inputs,
+                            catalogs: self.expert_region_candidates,
+                        },
+                    ),
+                    None => kernel.execute_with_workspace(views, outs, workspace.view()),
+                },
             }
         };
         execution.map_err(|error| {
