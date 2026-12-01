@@ -195,6 +195,7 @@
     "benches/layout_benchmark.rs": "ed2c22d8e76ddfcd61fe946fcae3d2dba0722ea9c5def11586c5b90f138b1c31",
     "benches/llama3_benchmark.rs": "05b2df1076ba0044c59b106b584870a05c87da0e5878eec1f415cd9bf0412969",
     "benches/truncation_benchmark.rs": "00a1be44623aab00ae43c762d0568a3440b5bf6524f96bcbb3ef8e221350341d",
-    "benches/unigram_benchmark.rs": "5a420b8399924fae6d30c32d7ded13de8c6ef17bc34ce8114c3cefbde15128cf"
+    "benches/unigram_benchmark.rs": "5a420b8399924fae6d30c32d7ded13de8c6ef17bc34ce8114c3cefbde15128cf",
+    "tests/llama_cpp_b12887_unicode.rs": "8650652cb3c59203193db515106603390c16a0c891da462b69d0182cc755250e"
   }
 }

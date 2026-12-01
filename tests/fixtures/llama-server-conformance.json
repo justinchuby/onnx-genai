@@ -132,7 +132,9 @@
         "jinja_python_modulo_case_08",
         "jinja_python_modulo_case_09",
         "jinja_python_modulo_case_10",
-        "jinja_python_modulo_case_11"
+        "jinja_python_modulo_case_11",
+        "tokenizer_unicode_lu_ll",
+        "tokenizer_unicode_case_properties"
       ],
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
@@ -8835,6 +8837,28 @@
       "test": "python_modulo_case_11",
       "execution_contract": "Actual production ChatTemplate rendering; named tests define literal/runtime input scope and require revision-bound execution. No ONNX inference, browser or arbitrary-template parity claim.",
       "assertions": "Arithmetic matches independent Python integer/IEEE754 expectations, including operand signs and signed zero.",
+      "source_markers": []
+    },
+    "tokenizer_unicode_lu_ll": {
+      "kind": "rust",
+      "package": "onnx-genai-tokenizers",
+      "package_manifest": "crates/onnx-genai-tokenizers/Cargo.toml",
+      "source": "crates/onnx-genai-tokenizers/tests/llama_cpp_b12887_unicode.rs",
+      "target": "test:llama_cpp_b12887_unicode",
+      "test": "unicode_lu_ll_split_produces_actual_token_ids_and_utf8_offsets",
+      "execution_contract": "Actual maintained tokenizer Split and WordLevel encoding with default fancy-regex backend; requires revision-bound runtime receipt. Stable-character fixtures do not establish full Unicode17, all GGML profiles or arbitrary-model parity.",
+      "assertions": "Nine independently defined Lu/Ll/other segments produce actual token IDs, text and original UTF-8 offsets, through direct and JSON-loaded tokenizers and both Split invert branches. An unsplit vocabulary trap proves dependence on actual Split execution.",
+      "source_markers": []
+    },
+    "tokenizer_unicode_case_properties": {
+      "kind": "rust",
+      "package": "onnx-genai-tokenizers",
+      "package_manifest": "crates/onnx-genai-tokenizers/Cargo.toml",
+      "source": "crates/onnx-genai-tokenizers/tests/llama_cpp_b12887_unicode.rs",
+      "target": "test:llama_cpp_b12887_unicode",
+      "test": "unicode_titlecase_and_other_lowercase_mark_remain_outside_lu_ll",
+      "execution_contract": "Actual maintained tokenizer Split and WordLevel encoding with default fancy-regex backend; requires revision-bound runtime receipt. Stable-character fixtures do not establish full Unicode17, all GGML profiles or arbitrary-model parity.",
+      "assertions": "Titlecase U+01C5 and Other_Lowercase combining U+0345 remain outside Lu/Ll general categories; actual token IDs, text and offsets match independent expectations rather than generic casing predicates.",
       "source_markers": []
     }
   },

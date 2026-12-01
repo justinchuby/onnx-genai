@@ -69,6 +69,10 @@ path = "src/lib.rs"
 bench = false
 
 [[test]]
+name = "llama_cpp_b12887_unicode"
+path = "tests/llama_cpp_b12887_unicode.rs"
+
+[[test]]
 name = "added_tokens"
 path = "tests/added_tokens.rs"
 

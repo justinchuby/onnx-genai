@@ -319,6 +319,13 @@ covers the focused b12887 modulo change without claiming complete Jinja parity.
 Existing JSON order/indent, tool and message variables, whitespace, replace count,
 output-byte limits and interpreter-fuel tests remain part of upgrade acceptance.
 
+The maintained tokenizer's regex Split distinguishes Unicode general categories
+`Lu` and `Ll` from titlecase letters and Other_Lowercase combining marks. Focused
+b12887 controls assert actual token IDs, token text and original UTF-8 offsets
+through direct construction and tokenizer JSON reload, with both invert settings.
+The existing backend passes these controls without a production change; these
+stable-character fixtures do not establish all Unicode versions or GGML profiles.
+
 Explicit continuation accepts `true`, `"content"` or `"reasoning_content"` and
 suppresses `add_generation_prompt` even when that flag is true/default, matching
 upstream. The selected final assistant text must be nonempty. A template probe
