@@ -1,0 +1,81 @@
+{
+  "status": "frozen_before_formal",
+  "baseline_commit": "b7b659ee658b40f38a020758c3e82b7e15e09b88",
+  "candidate_scope": "Override affine Dot::dot_many only in existing mixed selected-MoE tile groups; retain singleton dot and all grouping/layout policy. Do not enable new SoftmaxFirst/affine-only grouping. No SIMD reassociation.",
+  "cell_ids": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+  ],
+  "harness": "kernels::routed_moe::packed_tests::profile_affine_route_reuse",
+  "smoke_calibration": "smoke only before formal; retain every smoke, select one shared per-cell iteration count to target >=0.3s operator execution; once fixed do not alter after formal data",
+  "initial_iterations": {
+    "width128": 512,
+    "width512": 32
+  },
+  "repetitions": 3,
+  "arms": [
+    "baseline_a",
+    "baseline_b",
+    "baseline",
+    "candidate"
+  ],
+  "order": "rotate four-arm order by (cell+repetition)%4, cell order ascending; no outcome-dependent order",
+  "primary": "per-process (ru_utime+ru_stime)/iterations, includes fixture/setup/warmup and complete execute_with_workspace metadata/bind/compute/publication, no async work",
+  "secondary": "inner complete-operator synchronous wall time per call; process elapsed, efficiency, raw maxrss retained; no RSS improvement conclusion",
+  "controls": {
+    "10": "packed/packed has no changed affine call",
+    "11": "single token selects serial dot, no dot_many",
+    "12,13": "distinct experts, topk1, every group singleton retains old add_expert",
+    "14,15": "minimum-only loan retains serial fallback; must prove selected tile absent before classifying controls"
+  },
+  "qualification": {
+    "nonzero_exact_test": "exact named test must execute once and pass",
+    "identity": "verify baseline production equal pinned main plus common harness patch; candidate differs only declared decoder path; fresh=false executable artifact with path/package/source evidence, copied executable SHA before every run",
+    "lock": "hold shared inode350964014 over whole formal sweep, verify inherited FD and current pathname inode before each child, preserve wrapper/protocol hashes",
+    "source": "freeze all CPU source + Cargo files, runner, analyzer, protocol before formal; assert unchanged",
+    "efficiency": "0.9<=process_cpu/wall<=1.1 every formal process",
+    "setup_fraction": "0.9<=inner_operator_wall/process_cpu<=1.1 every formal process",
+    "AA": "max abs baseline_a/b paired relative contrast <=3% per cell",
+    "spread": "within each formal baseline/candidate arm range/median <=5% per cell",
+    "output": "digest and loan geometry equal across all arms and reps per cell; numerical correctness independent scalar-DQ tests required",
+    "effect": "only resolved if median processCPU delta exceeds max AA contrast and both same-arm relative spreads and magnitude>=2%",
+    "adoption": "No qualified regressions or unqualified reached cells; each reached point estimate <=+2%; unchanged controls must support attribution; at least one resolved reduction. Retain all observations without rerun-for-sign.",
+    "unchanged_controls": "All six unchanged controls must be qualified/unresolved and candidate/baseline processCPU within3%, otherwise attribution/adoption fails."
+  },
+  "host": "Apple ARM64 current host, single thread (Rayon/BLAS1), no CPU affinity guarantee; no CUDA; no x86 execution",
+  "no_formal_data_yet": true,
+  "method": "Two verified independent release artifacts, not same-binary. Kernel entry excludes live-refinement/provider checkout/return/Session; no inferred overhead or model speedup. No CPU affinity or per-core foreign-time counters; record host ps/load before/after and use fixed AA/efficiency/repetition controls.",
+  "iterations": {
+    "0": 2621,
+    "1": 1474,
+    "2": 763,
+    "3": 2909,
+    "4": 1882,
+    "5": 992,
+    "6": 45,
+    "7": 61,
+    "8": 718,
+    "9": 949,
+    "10": 1563,
+    "11": 4796,
+    "12": 3295,
+    "13": 3750,
+    "14": 668,
+    "15": 753
+  },
+  "freeze_time": 1796092673.802745
+}

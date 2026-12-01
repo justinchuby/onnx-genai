@@ -1,0 +1,10 @@
+{
+  "baseline": "b7b659ee658b40f38a020758c3e82b7e15e09b88",
+  "files_sha256": {
+    "crates/onnx-runtime-ep-cpu/src/kernels/affine_bank.rs": "94eab0c9149978890209ca11b656d48411571ddd3ff54d8be6f385287c9d9ceb",
+    "crates/onnx-runtime-ep-cpu/src/kernels/affine_bank/tests.rs": "763ea48dc09c25c1bc85bfa1003b639d644146b39bf6c0d67dc8cafbd8a97e31",
+    "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/banks.rs": "f9b2e5f3dae462c16e6027bdf07b576a6c838c8a1515baf44fc4fc695a23efc0",
+    "crates/onnx-runtime-ep-cpu/src/kernels/routed_moe/packed_tests.rs": "cd75046b927bb4dc6a2b9ff26cc32caec78a00b0af2ecc3553b7d49161e21690"
+  },
+  "all_byte_equal": true
+}
