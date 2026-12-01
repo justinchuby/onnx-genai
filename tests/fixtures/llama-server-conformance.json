@@ -854,7 +854,8 @@
         "tokenizer_gguf_pipeline_asset",
         "tokenizer_gguf_native_generation",
         "tokenizer_gguf_native_missing",
-        "tokenizer_gguf_native_http"
+        "tokenizer_gguf_native_http",
+        "gguf_identifier_nul"
       ],
       "remaining": [
         "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 nonunit-rate/composition/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
@@ -8580,6 +8581,20 @@
       "assertions": "Native CPU HTTP tokenization yields known IDs; after container removal, completion tokens/text/counts match an independent standalone-source server.",
       "source_markers": [
         "embedded_source_tokenization_and_completion_match_standalone_after_source_removal"
+      ]
+    },
+    "gguf_identifier_nul": {
+      "kind": "rust",
+      "source": "crates/onnx-runtime-loader/tests/gguf_metadata.rs",
+      "package": "onnx-runtime-loader",
+      "package_manifest": "crates/onnx-runtime-loader/Cargo.toml",
+      "target": "test:gguf_metadata",
+      "test": "gguf_rejects_nul_in_identifiers_but_preserves_string_values",
+      "required_features": [],
+      "execution_contract": "Canonical little-endian GGUF index/full-view identifier validation; not executable GGUF graph admission.",
+      "assertions": "Metadata keys and tensor names containing NUL are rejected; ordinary string values retain NUL unchanged in both canonical entry points.",
+      "source_markers": [
+        "gguf_rejects_nul_in_identifiers_but_preserves_string_values"
       ]
     }
   },

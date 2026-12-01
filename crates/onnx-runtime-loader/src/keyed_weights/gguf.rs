@@ -71,6 +71,7 @@ pub(super) fn index_with_metadata(
     let mut quantization_version = None;
     for _ in 0..metadata {
         let key = reader.string()?;
+        reject_nul_name(key, "metadata key")?;
         if key.is_empty() || facts.contains_key(key) {
             return Err(format!("empty or repeated GGUF metadata key {key:?}"));
         }
@@ -239,7 +240,17 @@ pub(super) fn index_with_metadata(
     Ok((entries, facts))
 }
 
+fn reject_nul_name(name: &str, role: &str) -> Result<(), String> {
+    if name.as_bytes().contains(&0) {
+        return Err(format!(
+            "GGUF {role} {name:?} contains a NUL byte; remove embedded NUL bytes from container identifiers"
+        ));
+    }
+    Ok(())
+}
+
 fn insert(entries: &mut Entries, key: &str, entry: Entry) -> Result<(), String> {
+    reject_nul_name(key, "tensor name")?;
     if key.is_empty() || entries.insert(key.to_owned(), entry).is_some() {
         return Err(format!("empty or repeated GGUF tensor name {key:?}"));
     }

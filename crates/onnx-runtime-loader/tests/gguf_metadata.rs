@@ -256,3 +256,34 @@ fn gguf_metadata_preserves_alignment_and_quantization_facts_alongside_tensor_ran
         );
     }
 }
+
+#[test]
+fn gguf_rejects_nul_in_identifiers_but_preserves_string_values() {
+    for name in ["bad\0name", "\0"] {
+        let metadata = header(&[(name.into(), 8, wire::string("value"))]);
+        let tensor = wire::container(
+            &[],
+            &[(name.into(), 0, vec![1], 1f32.to_le_bytes().to_vec())],
+        );
+        for (bytes, role) in [(&metadata, "metadata key"), (&tensor, "tensor name")] {
+            for error in [
+                gguf_index(bytes, bytes.len() as u64)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                gguf_views(bytes).err().unwrap().to_string(),
+            ] {
+                assert!(error.contains("NUL") && error.contains(role), "{error}");
+            }
+        }
+    }
+    let bytes = header(&[("value.nul".into(), 8, wire::string("left\0right"))]);
+    assert!(matches!(
+        gguf_index(&bytes, bytes.len() as u64).unwrap().metadata["value.nul"],
+        V::String("left\0right")
+    ));
+    assert!(matches!(
+        gguf_views(&bytes).unwrap().metadata["value.nul"],
+        V::String("left\0right")
+    ));
+}
