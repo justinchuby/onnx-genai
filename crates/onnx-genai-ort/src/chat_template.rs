@@ -486,8 +486,17 @@ impl ChatTemplate {
         if let Some(limits) = limits {
             env.set_fuel(Some(limits.max_operations.get()));
         }
-        env.set_trim_blocks(true);
-        env.set_lstrip_blocks(true);
+        env.set_syntax(
+            minijinja::syntax::SyntaxConfig::builder()
+                .trim_blocks(true)
+                .lstrip_blocks(true)
+                .build()
+                .map_err(|error| {
+                    OrtError::InvalidArgument(format!(
+                        "cannot configure chat-template syntax: {error}"
+                    ))
+                })?,
+        );
         // Hugging Face chat templates are authored for Jinja2 on Python, so they
         // freely call Python string methods (`startswith`, `endswith`, `split`,
         // `strip`/`lstrip`/`rstrip`, `title`, ...) that minijinja does not expose
@@ -515,14 +524,14 @@ impl ChatTemplate {
             .get_template("chat")
             .map_err(|err| OrtError::InvalidArgument(format!("invalid chat template: {err}")))?;
         let context = context! {
-            messages => messages,
-            tools => tools,
+            messages => minijinja::value::Serde(messages),
+            tools => minijinja::value::Serde(&tools),
             add_generation_prompt => add_generation_prompt,
             reasoning_effort => reasoning_effort,
             reasoning_strength => reasoning_effort,
             bos_token => self.bos_token.as_deref().unwrap_or_default(),
             eos_token => self.eos_token.as_deref().unwrap_or_default(),
-            ..minijinja::Value::from_serialize(kwargs),
+            ..minijinja::Value::from(minijinja::value::Serde(kwargs)),
         };
         if let Some(limits) = limits {
             struct Output {
@@ -757,7 +766,7 @@ fn raise_exception(message: String) -> std::result::Result<(), minijinja::Error>
 /// count semantics. Contrib pycompat currently treats a keyword dictionary as
 /// the positional i32 count; all other methods retain its canonical behavior.
 fn python_method(
-    state: &minijinja::State<'_, '_>,
+    state: &mut minijinja::State<'_, '_>,
     value: &minijinja::Value,
     method: &str,
     args: &[minijinja::Value],
@@ -778,23 +787,29 @@ fn python_method(
     )))
 }
 
-// Keep MiniJinja's existing Cow<str> conversion and String result/safety
+// Keep MiniJinja's string conversion and the filter's String result/safety
 // semantics. Chat templates disable HTML autoescaping; count=None follows
 // Jinja 3.1.6 do_replace's unlimited default, unlike the Python string method.
 fn python_replace_filter(
-    state: &minijinja::State<'_, '_>,
-    text: Cow<'_, str>,
-    old: Cow<'_, str>,
-    new: Cow<'_, str>,
-    args: &[minijinja::Value],
+    state: &mut minijinja::State<'_, '_>,
+    text: minijinja::value::StringInput<'_>,
+    old: minijinja::value::StringInput<'_>,
+    new: minijinja::value::StringInput<'_>,
+    args: minijinja::value::Rest<minijinja::value::ValueOrKwargs>,
 ) -> std::result::Result<String, minijinja::Error> {
     use minijinja::value::{Kwargs, from_args};
-    let (positional, kwargs): (&[minijinja::Value], Kwargs) = from_args(args)?;
+    let args = args.into_values();
+    let (positional, kwargs): (&[minijinja::Value], Kwargs) = from_args(&args)?;
     let count = replacement_count(positional, &kwargs, true)?;
     if count < 0 {
-        return Ok(minijinja::filters::replace(state, text, old, new));
+        return minijinja::filters::replace(state, text, old, new).map(|value| value.to_string());
     }
-    Ok(replace_literal(&text, &old, &new, count))
+    Ok(replace_literal(
+        text.as_str(),
+        old.as_str(),
+        new.as_str(),
+        count,
+    ))
 }
 
 fn replacement_count(
@@ -978,7 +993,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert_eq!(rendered, "before[lookup:true]<image>after");
+        assert_eq!(rendered, "before[lookup:True]<image>after");
         let wire = serde_json::to_value(&message).unwrap();
         assert_eq!(
             wire["content"][1],
@@ -1242,7 +1257,7 @@ mod tests {
 
         assert_eq!(
             template.render(&[], None, false).unwrap(),
-            "true|true|true|b| keep "
+            "True|True|True|b| keep "
         );
     }
 
@@ -1398,7 +1413,7 @@ mod tests {
             template
                 .render_with_kwargs(&[message], None, true, None, &kwargs)
                 .unwrap(),
-            "false|reason|true"
+            "False|reason|True"
         );
         let kwargs =
             std::collections::BTreeMap::from([("messages".to_string(), serde_json::json!([]))]);

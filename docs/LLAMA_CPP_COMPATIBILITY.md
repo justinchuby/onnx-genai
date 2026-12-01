@@ -310,6 +310,15 @@ positional-only; duplicate or invalid count arguments report a rendering error.
 This covers llama.cpp b12864's zero-count fix without claiming arbitrary Jinja
 language parity.
 
+The renderer uses MiniJinja and contrib 3.1. Integer and floating-point `%`
+and `//` follow the tested Python sign rules, including negative divisors and
+signed-zero remainders. Zero divisors fail with the expression and render context
+instead of returning infinity. Direct Boolean text is `True`/`False`, as in
+llama.cpp and Python Jinja; `|tojson` remains lowercase `true`/`false`. This
+covers the focused b12887 modulo change without claiming complete Jinja parity.
+Existing JSON order/indent, tool and message variables, whitespace, replace count,
+output-byte limits and interpreter-fuel tests remain part of upgrade acceptance.
+
 Explicit continuation accepts `true`, `"content"` or `"reasoning_content"` and
 suppresses `add_generation_prompt` even when that flag is true/default, matching
 upstream. The selected final assistant text must be nonempty. A template probe
