@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 use onnx_runtime_ep_api::ExternalMmapRegion;
 
-use crate::kernels::routing_workspace::ExpertGroupCounts;
+use onnx_runtime_ep_api::routed_experts::ExpertGroupCounts;
 
 pub mod placement;
 
