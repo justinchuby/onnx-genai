@@ -2173,6 +2173,17 @@ impl Executor {
                 .copied()
                 .map(dtype)
                 .collect::<Result<Vec<_>>>()?;
+            let lazy_weight_delivery: Vec<_> = inputs
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    if graph_kernel {
+                        onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution
+                    } else {
+                        ep.lazy_weight_delivery(node, effective_opset(graph, node), i)
+                    }
+                })
+                .collect();
             let mut lazy_weight_inputs = Vec::new();
             // Dense (`MatMul`/`MatMulNBits`) and `BlockQuantizedMoE` weights may
             // all be look-ahead prefetched: each boundary's EP-side
@@ -2187,7 +2198,16 @@ impl Executor {
                 || LazyWeightBoundary::MatMulNBits.matches(&node.domain, &node.op_type)
                 || LazyWeightBoundary::BlockQuantizedMoe.matches(&node.domain, &node.op_type)
             {
-                for vid in inputs.iter().flatten() {
+                for (i, vid) in inputs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| v.as_ref().map(|v| (i, v)))
+                {
+                    if lazy_weight_delivery[i]
+                        == onnx_runtime_ep_api::LazyWeightDelivery::BorrowHostMapping
+                    {
+                        continue;
+                    }
                     if weight_handles
                         .get(vid)
                         .is_some_and(|handle| handle.is_lazy_for(&capabilities))
@@ -2215,6 +2235,7 @@ impl Executor {
                 inplace_dead_inputs: Vec::new(),
                 dead_after: Vec::new(),
                 lazy_weight_inputs,
+                lazy_weight_delivery,
             });
         }
         let graph_outputs: HashSet<ValueId> = graph.outputs.iter().copied().collect();

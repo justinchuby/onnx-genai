@@ -136,6 +136,14 @@ fn quantized_moe_attributes(node: &Node) -> Result<(MoeAttributes, usize, usize)
 }
 
 impl KernelFactory for QMoEFactory {
+    fn lazy_weight_delivery(
+        &self,
+        _node: &Node,
+        _input_idx: usize,
+    ) -> onnx_runtime_ep_api::LazyWeightDelivery {
+        onnx_runtime_ep_api::LazyWeightDelivery::BorrowHostMapping
+    }
+
     fn unsupported_reason(
         &self,
         node: &Node,

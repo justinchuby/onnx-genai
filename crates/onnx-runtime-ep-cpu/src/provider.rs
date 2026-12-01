@@ -547,6 +547,21 @@ impl ExecutionProvider for CpuExecutionProvider {
         onnx_runtime_ep_api::WorkspaceContextReader::new(current_workspace_context)
     }
 
+    fn lazy_weight_delivery(
+        &self,
+        node: &Node,
+        opset: u64,
+        input_idx: usize,
+    ) -> onnx_runtime_ep_api::LazyWeightDelivery {
+        self.context
+            .registry
+            .lookup(&node.op_type, &node.domain, opset)
+            .map_or(
+                onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution,
+                |factory| factory.lazy_weight_delivery(node, input_idx),
+            )
+    }
+
     fn prepare_static_constants(
         &self,
         node: &Node,

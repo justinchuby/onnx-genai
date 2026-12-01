@@ -5621,6 +5621,7 @@ struct WeightDeliveryEp {
     cpu: CpuExecutionProvider,
     lazy: bool,
     optional_input_contract: bool,
+    host_mapping_slots: Vec<(NodeId, usize)>,
     deliveries: Arc<std::sync::Mutex<Vec<&'static str>>>,
     device: onnx_runtime_ir::DeviceId,
     allocations: Arc<AtomicUsize>,
@@ -5675,6 +5676,7 @@ impl WeightDeliveryEp {
             cpu,
             lazy,
             optional_input_contract: false,
+            host_mapping_slots: Vec::new(),
             deliveries,
             device,
             allocations,
@@ -5704,6 +5706,19 @@ impl WeightDeliveryEp {
 }
 
 impl ExecutionProvider for WeightDeliveryEp {
+    fn lazy_weight_delivery(
+        &self,
+        node: &Node,
+        _opset: u64,
+        input_idx: usize,
+    ) -> onnx_runtime_ep_api::LazyWeightDelivery {
+        if self.host_mapping_slots.contains(&(node.id, input_idx)) {
+            onnx_runtime_ep_api::LazyWeightDelivery::BorrowHostMapping
+        } else {
+            onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution
+        }
+    }
+
     fn name(&self) -> &str {
         if self.lazy {
             "nxrt_test_ep"
@@ -9131,6 +9146,41 @@ fn executor_prefetches_next_lazy_weight_before_current_node_runs() {
     );
     drop(executor);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "file-backed mmap is unavailable under Miri")]
+fn host_mapping_delivery_is_per_consumer_and_skips_only_its_lookahead() {
+    for host_node in [NodeId(0), NodeId(1)] {
+        for shared in [false, true] {
+            let (mut graph, weights, path) = two_node_weight_delivery_fixture();
+            if shared {
+                let first_weight = graph.node(NodeId(0)).inputs[0];
+                graph.node_mut(NodeId(1)).inputs[0] = first_weight;
+            }
+            let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut ep = WeightDeliveryEp::new(true, deliveries.clone());
+            ep.host_mapping_slots.push((host_node, 0));
+            let mut executor = Executor::build(graph, weights, Arc::new(ep), None).unwrap();
+            let outputs = executor.run(&[]).unwrap();
+            assert_eq!(
+                outputs[0].as_bytes(),
+                if shared { &[1, 2, 3, 4] } else { &[5, 6, 7, 8] }
+            );
+            let expected: &[&str] = if host_node == NodeId(0) {
+                &["prefetch", "resident", "lazy"]
+            } else {
+                &["lazy", "resident"]
+            };
+            assert_eq!(
+                &*deliveries.lock().unwrap(),
+                expected,
+                "host node {host_node:?}, shared={shared}"
+            );
+            drop(executor);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
 }
 
 #[test]

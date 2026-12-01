@@ -792,6 +792,8 @@ pub(crate) struct NodePlan {
     pub inplace_dead_inputs: Vec<bool>,
     /// Lazy weight inputs this node may ask the EP to page at dispatch time.
     pub lazy_weight_inputs: Vec<ValueId>,
+    /// Cold, positional delivery contracts; shared by binding and lookahead.
+    pub lazy_weight_delivery: Vec<onnx_runtime_ep_api::LazyWeightDelivery>,
     /// Intermediate values whose last consumer is this node, and whose buffers
     /// may therefore be released once it has run.
     ///
