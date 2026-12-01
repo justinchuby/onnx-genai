@@ -110,6 +110,23 @@ pub fn validate_metadata(metadata: &InferenceMetadata) -> Result<(), Vec<String>
     // derived complaint about the same missing fact.
     let version = crate::version::normalize(metadata.schema_version.as_deref())
         .unwrap_or(crate::version::INITIAL_SCHEMA_VERSION);
+    if metadata
+        .package
+        .as_ref()
+        .and_then(|p| p.tokenizer.as_ref())
+        .is_some_and(|t| {
+            t.artifacts
+                .iter()
+                .any(|a| a.format != crate::TokenizerArtifactFormat::HuggingFaceJson)
+        })
+        && let Err(error) = crate::version::gate_feature_use(
+            version,
+            crate::version::SchemaFeature::TokenizerArtifactFormats,
+            "package.tokenizer.artifacts[].format",
+        )
+    {
+        errors.push(error);
+    }
     if let Some(infill) = metadata
         .package
         .as_ref()

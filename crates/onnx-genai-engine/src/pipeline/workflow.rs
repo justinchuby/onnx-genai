@@ -7889,7 +7889,7 @@ steps:
             metadata: None,
             preprocessing: None,
             model_paths: BTreeMap::new(),
-            tokenizer_paths: onnx_genai_ort::PipelineTokenizerPaths {
+            tokenizer_assets: onnx_genai_ort::PipelineTokenizerAssets {
                 shared: None,
                 per_component: BTreeMap::new(),
             },

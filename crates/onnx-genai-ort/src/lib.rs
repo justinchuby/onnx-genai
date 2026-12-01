@@ -57,6 +57,7 @@ pub mod session;
 mod session_owner;
 pub mod thread_affinity;
 pub mod tokenizer;
+mod tokenizer_asset;
 pub mod value;
 
 pub use allocator::{Allocator, AllocatorType, MemoryInfo, MemoryType};
@@ -79,7 +80,7 @@ pub use env::Environment;
 pub use error::{OrtError, Result};
 pub use loader::{
     ModelDirectory, ModelPackageMetadata, PipelineModelDirectory, PipelineModels,
-    PipelineTokenizerPaths, graph_io_from_model_path, graph_io_from_model_path_for_kv_pairs,
+    PipelineTokenizerAssets, graph_io_from_model_path, graph_io_from_model_path_for_kv_pairs,
     graph_io_from_model_path_for_names, model_weight_bytes,
 };
 #[cfg(feature = "cuda")]
@@ -100,6 +101,7 @@ pub use session::{
 };
 pub use thread_affinity::{OwnerThread, ThreadAccess, ThreadAffinity, ThreadAffinityError};
 pub use tokenizer::{TokenizationOptions, Tokenizer};
+pub use tokenizer_asset::TokenizerAsset;
 pub use value::{DataType, Value};
 
 /// Human-readable report of the ONNX Runtime shared library selected for this process.

@@ -1,0 +1,68 @@
+use onnx_genai_metadata::{TokenizerArtifact, TokenizerArtifactFormat};
+
+#[test]
+fn tokenizer_source_is_declared_independently_of_container_filename() {
+    let embedded: TokenizerArtifact = serde_json::from_value(serde_json::json!({
+        "location": "weights.data",
+        "format": "gguf_hugging_face_json"
+    }))
+    .unwrap();
+    assert_eq!(
+        embedded.format,
+        TokenizerArtifactFormat::GgufHuggingFaceJson
+    );
+    let standalone: TokenizerArtifact = serde_json::from_value(serde_json::json!({
+        "location": "tokenizer.gguf",
+        "format": "hugging_face_json"
+    }))
+    .unwrap();
+    assert_eq!(standalone.format, TokenizerArtifactFormat::HuggingFaceJson);
+    let legacy: TokenizerArtifact =
+        serde_json::from_str(r#"{"location":"tokenizer.json"}"#).unwrap();
+    assert_eq!(legacy.format, TokenizerArtifactFormat::HuggingFaceJson);
+}
+
+#[test]
+fn tokenizer_source_rejects_unknown_formats_and_undeclared_selector_fields() {
+    for value in [
+        serde_json::json!({"location":"weights.gguf","format":"ggml_vocabulary"}),
+        serde_json::json!({"location":"weights.gguf","format":"gguf_hugging_face_json","key":"other"}),
+        serde_json::json!({"location":"tokenizer.json","format":null}),
+    ] {
+        assert!(serde_json::from_value::<TokenizerArtifact>(value).is_err());
+    }
+}
+
+#[test]
+fn standalone_default_serialization_keeps_older_package_documents_unchanged() {
+    let artifact: TokenizerArtifact =
+        serde_json::from_str(r#"{"location":"tokenizer.json"}"#).unwrap();
+    assert_eq!(
+        serde_json::to_value(artifact).unwrap(),
+        serde_json::json!({"location":"tokenizer.json"})
+    );
+}
+
+#[test]
+fn explicit_container_format_requires_its_declared_schema_version() {
+    let mut document = serde_json::json!({
+        "schema_version":"v1.1", "model":{"vocab_size":8},
+        "package":{"tokenizer":{"byte_level":false}}
+    });
+    document["package"]["tokenizer"]["artifacts"] = serde_json::json!([
+        {"location":"weights.data", "format":"gguf_hugging_face_json"}
+    ]);
+    let error = onnx_genai_metadata::parse_metadata_json(&document)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("v1.23") && error.contains("package.tokenizer.artifacts"),
+        "{error}"
+    );
+    document["schema_version"] = serde_json::json!("v1.23");
+    let metadata = onnx_genai_metadata::parse_metadata_json(&document).unwrap();
+    assert_eq!(
+        metadata.package.unwrap().tokenizer.unwrap().artifacts[0].format,
+        TokenizerArtifactFormat::GgufHuggingFaceJson
+    );
+}

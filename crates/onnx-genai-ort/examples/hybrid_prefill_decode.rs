@@ -105,7 +105,7 @@ fn main() -> Result<()> {
     let args = parse_args()?;
     let env = Environment::new("hybrid-prefill-decode")?;
     let dir = ModelDirectory::load(&args.model)?;
-    let tokenizer = Tokenizer::from_file(&dir.tokenizer_path)?;
+    let tokenizer = dir.tokenizer_asset.load()?;
 
     let prompt_tokens = build_prompt(&tokenizer, &dir, &args)?;
     println!(

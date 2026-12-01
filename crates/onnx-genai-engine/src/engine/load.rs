@@ -381,8 +381,8 @@ impl Engine {
                 onnx_genai_metadata::decoder_workflow::DECODER_COMPONENT.to_string(),
                 model_directory.model_path.clone(),
             )]),
-            tokenizer_paths: onnx_genai_ort::PipelineTokenizerPaths {
-                shared: Some(model_directory.tokenizer_path),
+            tokenizer_assets: onnx_genai_ort::PipelineTokenizerAssets {
+                shared: Some(model_directory.tokenizer_asset),
                 per_component: std::collections::BTreeMap::new(),
             },
         };
@@ -532,8 +532,8 @@ impl Engine {
                 onnx_genai_metadata::decoder_workflow::DECODER_COMPONENT.to_string(),
                 model_directory.model_path.clone(),
             )]),
-            tokenizer_paths: onnx_genai_ort::PipelineTokenizerPaths {
-                shared: Some(model_directory.tokenizer_path.clone()),
+            tokenizer_assets: onnx_genai_ort::PipelineTokenizerAssets {
+                shared: Some(model_directory.tokenizer_asset.clone()),
                 per_component: std::collections::BTreeMap::new(),
             },
         };
@@ -873,7 +873,9 @@ impl Engine {
 
         let tokenizer = {
             let _span = onnx_genai_ort::prof_span!("engine.tokenizer_load");
-            Tokenizer::from_file(&model_directory.tokenizer_path)
+            model_directory
+                .tokenizer_asset
+                .load()
                 .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?
         };
         let fim_config =
@@ -1076,7 +1078,9 @@ impl Engine {
         }
         let tokenizer = {
             let _span = onnx_genai_ort::prof_span!("engine.tokenizer_load");
-            Tokenizer::from_file(&model_directory.tokenizer_path)
+            model_directory
+                .tokenizer_asset
+                .load()
                 .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?
         };
         let fim_config =

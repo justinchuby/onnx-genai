@@ -150,10 +150,10 @@ impl Transcriber {
                 "{} has no transcription_config.json; declare its decoder prompt and response boundaries",
                 model_dir.display()
             );
-            let tokenizer = Tokenizer::from_file(&setup.tokenizer_path).with_context(|| {
+            let tokenizer = setup.tokenizer_asset.load().with_context(|| {
                 format!(
                     "load speech tokenizer {}; verify the package's tokenizer artifact",
-                    setup.tokenizer_path.display()
+                    setup.tokenizer_asset.path.display()
                 )
             })?;
             SpeechExecution::Generative {

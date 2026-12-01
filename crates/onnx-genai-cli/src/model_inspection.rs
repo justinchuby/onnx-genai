@@ -49,7 +49,10 @@ pub(super) fn show(model: &Path) -> anyhow::Result<()> {
 
     println!("model directory: {}", directory.root.display());
     println!("model file:      {}", directory.model_path.display());
-    println!("tokenizer:       {}", directory.tokenizer_path.display());
+    println!(
+        "tokenizer:       {}",
+        directory.tokenizer_asset.path.display()
+    );
     match &directory.metadata_path {
         Some(path) => println!("metadata:        {}", path.display()),
         None => println!("metadata:        (none)"),

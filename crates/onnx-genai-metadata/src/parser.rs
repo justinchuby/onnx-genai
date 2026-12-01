@@ -295,6 +295,24 @@ fn gate_document(document: &serde_yaml::Value) -> Result<(), crate::MetadataErro
     })?;
     if document
         .get("package")
+        .and_then(|p| p.get("tokenizer"))
+        .and_then(|t| t.get("artifacts"))
+        .and_then(serde_yaml::Value::as_sequence)
+        .is_some_and(|artifacts| {
+            artifacts
+                .iter()
+                .any(|artifact| artifact.get("format").is_some())
+        })
+    {
+        crate::version::gate_feature_use(
+            version,
+            crate::version::SchemaFeature::TokenizerArtifactFormats,
+            "package.tokenizer.artifacts[].format",
+        )
+        .map_err(crate::MetadataError::Parse)?;
+    }
+    if document
+        .get("package")
         .and_then(|package| package.get("infill"))
         .is_some()
     {
