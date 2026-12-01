@@ -64,9 +64,9 @@ impl std::error::Error for GraphError {}
 #[derive(Debug, thiserror::Error)]
 pub enum IrError {
     #[error(
-        "cannot isolate graph node {node:?}: {reason}; supply its complete positional and lexical input boundary"
+        "cannot isolate graph region: {reason}; supply live unique region nodes and complete positional, lexical input and output boundaries"
     )]
-    GraphExtraction { node: NodeId, reason: String },
+    GraphExtraction { reason: String },
 
     /// One or more structural defects were found by
     /// [`Graph::validate`](crate::Graph::validate).
