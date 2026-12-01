@@ -6,7 +6,10 @@ use onnx_runtime_ep_api::{
     TensorMut, TensorView, WorkspaceLayout, WorkspacePreparation, WorkspaceRequirement,
     WorkspaceView,
 };
-use onnx_runtime_ir::routed_moe::softmax_first::{Attributes, DispatchGeometry, OP};
+use onnx_runtime_ir::routed_moe::{
+    BankEncoding,
+    softmax_first::{Attributes, DispatchGeometry, OP},
+};
 use onnx_runtime_ir::{DataType, Node, Shape, as_static_shape};
 
 use crate::{
@@ -47,16 +50,36 @@ struct Prepared {
 impl KernelConfig {
     fn parse(node: &Node) -> Result<Self> {
         let attributes = Attributes::from_node(node).map_err(error)?;
+        let (bank, down) = match (attributes.first, attributes.down) {
+            (
+                BankEncoding::Affine {
+                    block: first_block,
+                    zero: first_zero,
+                },
+                BankEncoding::Affine {
+                    block: down_block,
+                    zero: down_zero,
+                },
+            ) => (
+                Bank {
+                    block: first_block,
+                    zero: i32::from(first_zero),
+                },
+                Bank {
+                    block: down_block,
+                    zero: i32::from(down_zero),
+                },
+            ),
+            _ => {
+                return Err(error(
+                    "this CUDA fused kernel requires two affine:u4 banks; retain packed grouped projections or use CPU EP",
+                ));
+            }
+        };
         Ok(Self {
             k: attributes.k.get(),
-            first: Bank {
-                block: attributes.first.block().get(),
-                zero: i32::from(attributes.first.zero()),
-            },
-            down: Bank {
-                block: attributes.down.block().get(),
-                zero: i32::from(attributes.down.zero()),
-            },
+            first: bank,
+            down,
         })
     }
 
@@ -291,7 +314,7 @@ impl Kernel for Native {
         let stream = self.runtime.stream();
         let function = |entry| {
             self.runtime
-                .nvrtc_function("affine_softmax_first_moe", SOURCE, entry)
+                .nvrtc_function("softmax_first_moe", SOURCE, entry)
         };
         let select = function("select_experts")?;
         let first = function("project_activate")?;
@@ -388,8 +411,11 @@ fn error(message: impl std::fmt::Display) -> EpError {
 
 /// The native combine assigns selected routes to one device warp.
 pub(crate) const MAX_ROUTES_PER_TOKEN: usize = 32;
-pub(crate) fn admits(geometry: DispatchGeometry) -> bool {
-    route_extent(geometry).is_some()
+pub(crate) fn admits(geometry: DispatchGeometry, banks: [&BankEncoding; 2]) -> bool {
+    banks
+        .iter()
+        .all(|bank| matches!(bank, BankEncoding::Affine { .. }))
+        && route_extent(geometry).is_some()
 }
 fn route_extent(geometry: DispatchGeometry) -> Option<usize> {
     geometry.checked_routes()?;
@@ -430,6 +456,10 @@ fn route_extent(geometry: DispatchGeometry) -> Option<usize> {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
+    fn admits_geometry(g: DispatchGeometry) -> bool {
+        let bank = BankEncoding::Affine { block: 1, zero: 7 };
+        admits(g, [&bank, &bank])
+    }
     #[test]
     fn warp_and_empty_admission_remain_cuda_specific() {
         let g = DispatchGeometry {
@@ -439,15 +469,15 @@ mod admission_tests {
             hidden: 16,
             intermediate: 16,
         };
-        assert!(admits(g));
-        assert!(!admits(DispatchGeometry { k: 33, ..g }));
-        assert!(!admits(DispatchGeometry { hidden: 5, ..g }));
-        assert!(!admits(DispatchGeometry {
+        assert!(admits_geometry(g));
+        assert!(!admits_geometry(DispatchGeometry { k: 33, ..g }));
+        assert!(!admits_geometry(DispatchGeometry { hidden: 5, ..g }));
+        assert!(!admits_geometry(DispatchGeometry {
             intermediate: 5,
             ..g
         }));
-        assert!(!admits(DispatchGeometry { tokens: 0, ..g }));
-        assert!(!admits(DispatchGeometry {
+        assert!(!admits_geometry(DispatchGeometry { tokens: 0, ..g }));
+        assert!(!admits_geometry(DispatchGeometry {
             tokens: usize::MAX,
             ..g
         }));
@@ -479,5 +509,41 @@ mod admission_tests {
                 && message.contains("CPU EP"),
             "{message}"
         );
+    }
+    #[test]
+    fn packed_banks_are_declined_by_admission_and_direct_factory_contract() {
+        use onnx_runtime_ir::{Attribute, NodeId, dequantize_packed::Metadata};
+        for packed in [[true, false], [false, true], [true, true]] {
+            let bank = |packed: bool, rows: i64| {
+                if !packed {
+                    return BankEncoding::Affine { block: 16, zero: 7 };
+                }
+                let mut node = Node::new(NodeId(0), "DequantizePacked", vec![], vec![]);
+                node.attributes
+                    .insert("format".into(), Attribute::String("gguf:q4_0".into()));
+                node.attributes
+                    .insert("shape".into(), Attribute::Ints(vec![3, rows, 32]));
+                BankEncoding::Packed(Metadata::from_node(&node).unwrap())
+            };
+            let attributes = Attributes {
+                k: std::num::NonZeroUsize::new(2).unwrap(),
+                first: bank(packed[0], 64),
+                down: bank(packed[1], 32),
+            };
+            let geometry = DispatchGeometry {
+                tokens: 2,
+                k: 2,
+                experts: 3,
+                hidden: 32,
+                intermediate: 32,
+            };
+            assert!(!admits(geometry, [&attributes.first, &attributes.down]));
+            let mut node = Node::new(NodeId(0), OP, vec![], vec![]);
+            attributes.write_attributes(&mut node).unwrap();
+            let Err(error) = KernelConfig::parse(&node) else {
+                panic!("CUDA must not accept unsupported packed banks");
+            };
+            assert!(error.to_string().contains("CPU EP"));
+        }
     }
 }

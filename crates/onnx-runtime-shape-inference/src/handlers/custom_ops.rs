@@ -56,18 +56,38 @@ fn quantized_routed_moe(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
     moe(ctx)
 }
 
-fn affine_softmax_first_moe(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+fn softmax_first_moe(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let invalid = |detail| ShapeInferError::Invalid {
         op: ctx.node.op_type.clone(),
         detail,
     };
-    onnx_runtime_ir::routed_moe::softmax_first::Attributes::from_node(ctx.node).map_err(invalid)?;
+    let attributes = onnx_runtime_ir::routed_moe::softmax_first::Attributes::from_node(ctx.node)
+        .map_err(invalid)?;
     if ctx.node.inputs.len() != 8
-        || [0, 1, 2, 3, 5, 6]
+        || [0, 1, 2, 5]
             .iter()
             .any(|&slot| ctx.node.inputs[slot].is_none())
     {
-        return Err(invalid("expected eight activation/probability/bank slots with affine scales present; preserve optional zero slots".into()));
+        return Err(invalid("expected eight activation/probability/bank slots; bind X, probabilities and both code banks".into()));
+    }
+    for (bank, scale, zero) in [(&attributes.first, 3, 4), (&attributes.down, 6, 7)] {
+        match bank {
+            onnx_runtime_ir::routed_moe::BankEncoding::Affine { .. }
+                if ctx.node.inputs[scale].is_none() =>
+            {
+                return Err(invalid(format!(
+                    "affine scales present are required in slot {scale}; bind the projection scales"
+                )));
+            }
+            onnx_runtime_ir::routed_moe::BankEncoding::Packed(_)
+                if ctx.node.inputs[scale].is_some() || ctx.node.inputs[zero].is_some() =>
+            {
+                return Err(invalid(format!(
+                    "packed bank requires absent scale/zero slots {scale}/{zero}"
+                )));
+            }
+            _ => {}
+        }
     }
     for slot in [0, 1] {
         if ctx
@@ -827,7 +847,7 @@ pub fn register(reg: &mut InferenceRegistry) {
         onnx_runtime_ir::RUNTIME_DOMAIN,
         onnx_runtime_ir::routed_moe::softmax_first::OP,
         1,
-        affine_softmax_first_moe,
+        softmax_first_moe,
     );
     reg.register(
         onnx_runtime_ir::RUNTIME_DOMAIN,

@@ -3,7 +3,8 @@ use onnx_runtime_ir::{dequantize_packed::Format, routed_moe::OP};
 use onnx_runtime_session::{InferenceSession, Tensor};
 
 use onnx_runtime_ort_testkit::routed_moe::{
-    Fixture, bank, f32_const, fixture, fixture_banks, input, ints, op, unfused_reference,
+    Fixture, bank, encoded_bank, f32_const, fixture, fixture_banks, input, ints, op,
+    unfused_reference,
 };
 
 #[test]
@@ -505,7 +506,14 @@ mod softmax_first {
 
     const OUTPUT: &str = "output";
 
-    fn fixture(t: usize, k: usize, h: usize, i: usize, block: usize) -> Fixture {
+    fn fixture(
+        t: usize,
+        k: usize,
+        h: usize,
+        i: usize,
+        block: usize,
+        formats: [Option<Format>; 2],
+    ) -> Fixture {
         let mut g = Graph::new();
         g.opset_imports.insert(String::new(), 29);
         let x = input(&mut g, "x", D::Float32, &[t, h]);
@@ -542,8 +550,17 @@ mod softmax_first {
         node.attributes.insert("axis".into(), A::Int(-1));
         let top = g.insert_node(node);
         let routing = op(&mut g, "Cast", &[routing], D::Float32, &[t, k], &cast_float);
-        let w1 = bank(&mut g, ["w1", "s1", "z1"], 2 * i, h, block);
-        let w2 = bank(&mut g, ["w2", "s2", "z2"], h, i, block);
+        let [w1, w2] = [
+            (["w1", "s1", "z1"], 2 * i, h, formats[0]),
+            (["w2", "s2", "z2"], h, i, formats[1]),
+        ]
+        .map(|(names, width, depth, format)| {
+            if format.is_some() {
+                encoded_bank(&mut g, names, width, depth, format)
+            } else {
+                bank(&mut g, names, width, depth, block)
+            }
+        });
         let trans = [("transB", A::Int(1))];
         let first = op(
             &mut g,
@@ -640,7 +657,7 @@ mod softmax_first {
     fn rewrite(graph: &mut Graph) {
         let ctx = PassContext::new();
         QuantizedGroupedFusion.run(graph, &ctx).unwrap();
-        Fusion::new(|_| true).run(graph, &ctx).unwrap();
+        Fusion::new(|_, _| true).run(graph, &ctx).unwrap();
     }
 
     #[test]
@@ -669,7 +686,7 @@ mod softmax_first {
                 banks,
                 selected,
                 ..
-            } = fixture(t, k, h, i, block);
+            } = fixture(t, k, h, i, block, [None; 2]);
             let ids = graph.values.iter().map(|(id, _)| id).collect::<Vec<_>>();
             for id in ids {
                 graph
@@ -827,8 +844,318 @@ mod softmax_first {
     }
 
     #[test]
-    fn affine_softmax_first_moe_admission() {
-        let mut accepted = fixture(2, 2, 16, 32, 16).graph;
+    fn softmax_first_all_canonical_packed_and_mixed_banks_match_source_and_reload() {
+        let mut cases = Vec::new();
+        for &format in Format::ALL {
+            cases.extend([
+                [Some(format), None],
+                [None, Some(format)],
+                [Some(format), Some(format)],
+            ]);
+        }
+        cases.push([Some(Format::Q4_0), Some(Format::Q8_0)]);
+        for formats in cases {
+            let t = 7;
+            let h = formats[0].map_or(16, |f| f.block().0);
+            let i = formats[1].map_or(32, |f| f.block().0);
+            let Fixture {
+                mut graph, banks, ..
+            } = fixture(t, 2, h, i, 16, formats);
+            for id in graph.values.iter().map(|(id, _)| id).collect::<Vec<_>>() {
+                graph
+                    .value_mut(id)
+                    .name
+                    .get_or_insert_with(|| format!("packed_softmax_{}", id.0));
+            }
+            let mut reference =
+                InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
+            let bytes = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph))
+                .unwrap();
+            let mut fused = InferenceSession::from_graph(
+                onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+            )
+            .unwrap();
+            let target = fused
+                .graph()
+                .nodes
+                .values()
+                .find(|n| n.op_type == OP)
+                .expect("actual CPU whole-region fusion");
+            assert_eq!(target.domain, onnx_runtime_ir::RUNTIME_DOMAIN);
+            for (bank, format) in formats.iter().enumerate() {
+                if format.is_some() {
+                    assert_eq!(&target.inputs[3 + 3 * bank..5 + 3 * bank], &[None, None]);
+                }
+            }
+            let bytes =
+                onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(fused.graph()))
+                    .unwrap();
+            let mut reloaded = InferenceSession::from_graph(
+                onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+            )
+            .unwrap();
+            let mut tensors = encoded_inputs(t, h, i, formats);
+            tensors[0].1 = Tensor::from_f32(&[t, h], &vec![0.25; t * h]).unwrap();
+            tensors[1].1 = Tensor::from_f32(
+                &[1, t, 3],
+                &[2., 2., 7., -1000., 0., -2000.]
+                    .into_iter()
+                    .cycle()
+                    .take(t * 3)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            for (bank, (width, depth)) in [(2 * i, h), (h, i)].into_iter().enumerate() {
+                if let Some(format) = formats[bank] {
+                    let (block, bytes) = format.block();
+                    let per_expert = width * (depth / block) * bytes;
+                    let data = (0..3)
+                        .flat_map(|expert| vec![0x11 + expert as u8; per_expert])
+                        .collect::<Vec<_>>();
+                    tensors
+                        .iter_mut()
+                        .find(|(name, _)| *name == format!("w{}", bank + 1))
+                        .unwrap()
+                        .1 = Tensor::from_raw(D::Uint8, vec![data.len()], &data).unwrap();
+                } else {
+                    tensors
+                        .iter_mut()
+                        .find(|(name, _)| *name == format!("s{}", bank + 1))
+                        .unwrap()
+                        .1 = Tensor::from_f32(
+                        &[3, width, depth / 16],
+                        &vec![0.013; 3 * width * (depth / 16)],
+                    )
+                    .unwrap();
+                }
+            }
+            let inputs = tensors
+                .iter()
+                .map(|(name, tensor)| (name.as_str(), tensor))
+                .collect::<Vec<_>>();
+            let want = reference.run(&inputs).unwrap();
+            assert_eq!(want[0].shape, [t, h]);
+            let expected = want[0].to_vec_f32();
+            assert_eq!(expected.len(), t * h);
+            assert!(
+                expected.iter().all(|v| v.is_finite()),
+                "finite numerical cohort {formats:?}"
+            );
+            for session in [&mut fused, &mut reloaded] {
+                let got = session.run(&inputs).unwrap()[0].to_vec_f32();
+                assert_eq!(got.len(), expected.len());
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{formats:?}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn softmax_first_rejects_rounded_packed_decode_and_observable_regions() {
+        for variant in 0..3 {
+            let Fixture {
+                mut graph, banks, ..
+            } = fixture(2, 2, 32, 32, 16, [Some(Format::Q4_0); 2]);
+            if variant == 0 {
+                let decode = graph.value(banks[0]).producer.unwrap();
+                let rounded = graph.create_value(D::Float16, graph.value(banks[0]).shape.clone());
+                let mut n = graph.node(decode).clone();
+                n.outputs = vec![Some(rounded)];
+                n.attributes
+                    .insert("output_dtype".into(), A::Int(D::Float16.to_onnx() as i64));
+                graph.replace_node(decode, n);
+                let mut cast = Node::new(NodeId(0), "Cast", vec![Some(rounded)], vec![banks[0]]);
+                cast.attributes
+                    .insert("to".into(), A::Int(D::Float32.to_onnx() as i64));
+                graph.insert_node(cast);
+            } else if variant == 1 {
+                graph.add_output(banks[0]);
+            } else {
+                let projection = graph
+                    .nodes
+                    .values()
+                    .find(|n| n.op_type == "GroupedMatMul")
+                    .unwrap()
+                    .outputs[0]
+                    .unwrap();
+                graph.add_output(projection);
+            }
+            let session = InferenceSession::from_graph(graph).unwrap();
+            assert!(
+                !session.graph().nodes.values().any(|n| n.op_type == OP),
+                "variant {variant}"
+            );
+            assert!(
+                session
+                    .graph()
+                    .nodes
+                    .values()
+                    .any(|node| node.op_type == "TopK")
+            );
+            if variant == 0 {
+                assert!(
+                    session
+                        .graph()
+                        .nodes
+                        .values()
+                        .any(|node| node.op_type == "DequantizePacked"
+                            && node.attr("output_dtype").and_then(A::as_int)
+                                == Some(D::Float16.to_onnx() as i64))
+                );
+                assert!(
+                    session
+                        .graph()
+                        .nodes
+                        .values()
+                        .any(|node| node.op_type == "Cast"
+                            && node.attr("to").and_then(A::as_int)
+                                == Some(D::Float32.to_onnx() as i64))
+                );
+            } else {
+                let observed = session.graph().outputs[1];
+                let producer = session
+                    .graph()
+                    .node(session.graph().value(observed).producer.unwrap());
+                if variant == 1 {
+                    assert_eq!(producer.op_type, "DequantizePacked");
+                } else {
+                    assert!(matches!(
+                        producer.op_type.as_str(),
+                        "GroupedMatMul" | onnx_runtime_ir::quantized_grouped::PACKED_OP
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_softmax_first_empty_and_unmasked_nonfinite_routes_match_source() {
+        for formats in [
+            [Some(Format::Q4_0), None],
+            [None, Some(Format::Q8_0)],
+            [Some(Format::Q4_0), Some(Format::Q8_0)],
+        ] {
+            for t in [0, 1] {
+                let Fixture {
+                    mut graph, banks, ..
+                } = fixture(t, 2, 32, 32, 16, formats);
+                for id in graph.values.iter().map(|(id, _)| id).collect::<Vec<_>>() {
+                    graph
+                        .value_mut(id)
+                        .name
+                        .get_or_insert_with(|| format!("empty_packed_{}", id.0));
+                }
+                let mut reference =
+                    InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
+                let mut fused = InferenceSession::from_graph(graph).unwrap();
+                assert!(fused.graph().nodes.values().any(|node| node.op_type == OP));
+                let bytes = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(
+                    fused.graph(),
+                ))
+                .unwrap();
+                let mut reloaded = InferenceSession::from_graph(
+                    onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+                )
+                .unwrap();
+                let mut tensors = encoded_inputs(t, 32, 32, formats);
+                tensors[0].1 = Tensor::from_f32(&[t, 32], &tensors[0].1.to_vec_f32()).unwrap();
+                tensors[1].1 =
+                    Tensor::from_f32(&[1, t, 3], &[-1000., 0., -2000.][..t * 3]).unwrap();
+                let inputs = tensors
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value))
+                    .collect::<Vec<_>>();
+                for session in [&mut reference, &mut fused, &mut reloaded] {
+                    let out = session.run(&inputs).unwrap();
+                    assert_eq!(out[0].shape, [t, 32]);
+                    let values = out[0].to_vec_f32();
+                    assert_eq!(values.len(), t * 32);
+                    if t > 0 {
+                        assert!(
+                            values.iter().all(|value| value.is_nan()),
+                            "zero selected probability must not mask a nonfinite expert: {formats:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn odd_affine_and_packed_banks_share_the_same_softmax_first_operation() {
+        let Fixture {
+            mut graph, banks, ..
+        } = fixture(1, 2, 5, 160, 5, [None, Some(Format::Q4_0)]);
+        for id in graph.values.iter().map(|(id, _)| id).collect::<Vec<_>>() {
+            graph
+                .value_mut(id)
+                .name
+                .get_or_insert_with(|| format!("odd_mixed_{}", id.0));
+        }
+        let mut reference = InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
+        let mut fused = InferenceSession::from_graph(graph).unwrap();
+        assert!(fused.graph().nodes.values().any(|node| node.op_type == OP));
+        let bytes =
+            onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(fused.graph()))
+                .unwrap();
+        let mut reloaded =
+            InferenceSession::from_graph(onnx_runtime_loader::load_model_bytes(&bytes).unwrap())
+                .unwrap();
+        let tensors = [
+            (
+                "x",
+                Tensor::from_f32(&[1, 5], &[0.1, 0.2, 0.3, 0.4, 0.5]).unwrap(),
+            ),
+            (
+                "router",
+                Tensor::from_f32(&[1, 1, 3], &[2., 2., 7.]).unwrap(),
+            ),
+            (
+                "w1",
+                Tensor::from_raw(
+                    D::Uint8,
+                    vec![3, 320, 3],
+                    &(0..3 * 320 * 3)
+                        .map(|index| if index % 3 == 2 { 0xf8 } else { 0x88 })
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+            ("s1", Tensor::from_f32(&[3, 320, 1], &[0.1; 960]).unwrap()),
+            (
+                "z1",
+                Tensor::from_raw(D::Uint8, vec![3, 320, 1], &[0x77; 960]).unwrap(),
+            ),
+            (
+                "w2",
+                Tensor::from_raw(D::Uint8, vec![1350], &[0x11; 1350]).unwrap(),
+            ),
+        ];
+        let inputs = tensors
+            .iter()
+            .map(|(name, tensor)| (*name, tensor))
+            .collect::<Vec<_>>();
+        let expected = reference.run(&inputs).unwrap()[0].to_vec_f32();
+        assert_eq!(expected.len(), 5);
+        assert!(expected.iter().all(|v| v.is_finite()));
+        for session in [&mut fused, &mut reloaded] {
+            let out = session.run(&inputs).unwrap();
+            assert_eq!(out[0].shape, [1, 5]);
+            assert_eq!(
+                out[0]
+                    .to_vec_f32()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn softmax_first_moe_admission() {
+        let mut accepted = fixture(2, 2, 16, 32, 16, [None; 2]).graph;
         assert_eq!(accepted.opset_imports.len(), 1);
         assert_eq!(accepted.opset_imports.get(""), Some(&29));
         assert!(accepted.nodes.values().all(Node::is_default_domain));
@@ -852,7 +1179,7 @@ mod softmax_first {
                 selected,
                 top,
                 ..
-            } = fixture(2, 2, 16, 32, 16);
+            } = fixture(2, 2, 16, 32, 16, [None; 2]);
             match variant {
                 "smallest" => {
                     graph
@@ -904,7 +1231,7 @@ mod softmax_first {
 
     #[test]
     fn softmax_first_preserves_packed_projections_outside_affine_target() {
-        let mut graph = fixture(2, 2, 16, 32, 16).graph;
+        let mut graph = fixture(2, 2, 16, 32, 16, [None; 2]).graph;
         let ctx = PassContext::new();
         QuantizedGroupedFusion.run(&mut graph, &ctx).unwrap();
         let id = graph
@@ -930,7 +1257,16 @@ mod softmax_first {
             onnx_runtime_ir::dequantize_packed::Metadata::from_node(&projection).unwrap();
         graph.value_mut(codes).shape = static_shape([metadata.packed_bytes()]);
         *graph.node_mut(id) = projection;
-        Fusion::new(|_| true).run(&mut graph, &ctx).unwrap();
+        Fusion::new(|_, banks| {
+            banks.iter().all(|bank| {
+                matches!(
+                    bank,
+                    onnx_runtime_ir::routed_moe::BankEncoding::Affine { .. }
+                )
+            })
+        })
+        .run(&mut graph, &ctx)
+        .unwrap();
         assert!(!graph.nodes.values().any(|node| node.op_type == OP));
         assert!(graph.nodes.values().any(|node| node.id == id));
         assert!(graph.nodes.values().any(|node| node.op_type == "TopK"));
@@ -942,7 +1278,7 @@ mod softmax_first {
         not(feature = "gpu-tests"),
         ignore = "requires a CUDA device and NVRTC"
     )]
-    fn affine_softmax_first_moe_native_cuda_matches_decomposed_graph() {
+    fn softmax_first_moe_native_cuda_matches_decomposed_graph() {
         use onnx_runtime_ep_api::ExecutionProvider;
         use onnx_runtime_ep_cuda::{CudaExecutionProvider, build_cuda_registry_descriptors};
         use std::{path::Path, sync::Arc};
@@ -959,7 +1295,7 @@ mod softmax_first {
             !plugin
                 .custom_passes()
                 .iter()
-                .any(|pass| pass.name() == "AffineSoftmaxFirstMoeFusion")
+                .any(|pass| pass.name() == "SoftmaxFirstMoeFusion")
         );
         assert!(
             !build_cuda_registry_descriptors(plugin.registry())
@@ -969,7 +1305,7 @@ mod softmax_first {
         drop(plugin);
 
         for (t, poison) in [(1, false), (4, false), (1, true)] {
-            let Fixture { graph, banks, .. } = fixture(t, 2, 16, 32, 16);
+            let Fixture { graph, banks, .. } = fixture(t, 2, 16, 32, 16, [None; 2]);
             let mut reference =
                 InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
             assert!(

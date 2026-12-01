@@ -9,7 +9,11 @@ use onnx_runtime_ir::{
 fn fixture(packed: [bool; 2]) -> (RoutedMoe, [Owned; 8]) {
     fixture_with(packed, [Format::Q4_0, Format::Q8_0], 2)
 }
-fn fixture_with(packed: [bool; 2], formats: [Format; 2], t: usize) -> (RoutedMoe, [Owned; 8]) {
+pub(super) fn fixture_with(
+    packed: [bool; 2],
+    formats: [Format; 2],
+    t: usize,
+) -> (RoutedMoe, [Owned; 8]) {
     let width = formats.iter().map(|f| f.block().0).max().unwrap();
     fixture_shaped(packed, formats, t, width)
 }
@@ -74,7 +78,7 @@ fn fixture_shaped(
         f,
     )
 }
-fn views<'a>(f: &'a [Owned; 8], packed: [bool; 2]) -> Vec<TensorView<'a>> {
+pub(super) fn views<'a>(f: &'a [Owned; 8], packed: [bool; 2]) -> Vec<TensorView<'a>> {
     let mut v = f.iter().map(Owned::view).collect::<Vec<_>>();
     for (p, &packed) in packed.iter().enumerate() {
         if packed {

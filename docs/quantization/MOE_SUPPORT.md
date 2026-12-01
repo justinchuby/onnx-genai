@@ -672,7 +672,7 @@ lexical captures prevent removal of observable intermediate values.
 | Eligible affine decode + GroupedMatMul | Private AffineQuantizedGroupedMatMul | supported | supported |
 | Eligible DequantizePacked-29 + GroupedMatMul | Private PackedGroupedMatMul | supported | supported |
 | Closed supported affine/packed/mixed routed-MoE pattern | Private QuantizedRoutedMoE | whole-region fusion | retains projection-level execution; no whole-region target |
-| Closed FLOAT split-bank pattern with full-expert Softmax, TopK and unmasked combine | Private AffineSoftmaxFirstMoE | no whole-region target | whole-region fusion on standalone CUDA |
+| Closed FLOAT split-bank pattern with full-expert Softmax, TopK and unmasked combine | Private SoftmaxFirstRoutedMoE | whole-region affine/packed/mixed fusion | affine/affine whole-region fusion on standalone CUDA |
 | Microsoft MoE | Microsoft MoE entry | supported | no equivalent advertised entry |
 | Microsoft QMoE | Microsoft QMoE entry | supported | supported |
 

@@ -37,13 +37,15 @@ fn affine_moe_publishes_only_validated_output_even_when_down_scales_alias() {
     ];
     let shape = [TOKENS, 2];
     let (graph, node) = common::build_graph(
-        "AffineSoftmaxFirstMoE",
+        "SoftmaxFirstRoutedMoE",
         RUNTIME_DOMAIN,
         1,
         &inputs,
         &[(Float32, shape.to_vec())],
         &[
             ("k", Attribute::Int(1)),
+            ("first_format", Attribute::String("affine:u4".into())),
+            ("down_format", Attribute::String("affine:u4".into())),
             ("first_block", Attribute::Int(2)),
             ("first_zero", Attribute::Int(0)),
             ("down_block", Attribute::Int(2)),

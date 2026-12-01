@@ -7,19 +7,19 @@ use super::*;
 use onnx_runtime_ir::routed_moe::softmax_first::{DispatchGeometry, OP};
 
 pub struct Fusion {
-    admit: fn(DispatchGeometry) -> bool,
+    admit: fn(DispatchGeometry, [&BankEncoding; 2]) -> bool,
 }
 impl Fusion {
     /// Targets declare physical resource/launch admission; the shared matcher
     /// always validates logical geometry before consulting this capability.
-    pub fn new(admit: fn(DispatchGeometry) -> bool) -> Self {
+    pub fn new(admit: fn(DispatchGeometry, [&BankEncoding; 2]) -> bool) -> Self {
         Self { admit }
     }
 }
 
 impl OptimizationPass for Fusion {
     fn name(&self) -> &str {
-        "AffineSoftmaxFirstMoeFusion"
+        "SoftmaxFirstMoeFusion"
     }
 
     fn run(&self, g: &mut Graph, ctx: &PassContext) -> Result<()> {
@@ -86,7 +86,7 @@ fn candidate(
     g: &Graph,
     ctx: &PassContext,
     root: &Node,
-    admit: fn(DispatchGeometry) -> bool,
+    admit: fn(DispatchGeometry, [&BankEncoding; 2]) -> bool,
 ) -> std::result::Result<(HashSet<NodeId>, Node, ValueId), &'static str> {
     require(root, "ReduceSum", &[("keepdims", 0)])?;
     let [Some(out)] = root.outputs.as_slice() else {
@@ -247,7 +247,7 @@ fn candidate(
     };
     let routes = geometry
         .checked_routes()
-        .filter(|_| admit(geometry))
+        .filter(|_| admit(geometry, [&p1.encoding, &p2.encoding]))
         .ok_or("invalid logical geometry or target resource/launch admission")?;
     let (kh, hh, ih) = (
         i64::try_from(k).map_err(|_| "TopK K exceeds INT64")?,
@@ -283,41 +283,39 @@ fn candidate(
         (act, &[tokens, k, i]),
     ] {
         if !float(v) || dims(v).as_deref() != Some(expected) {
-            return Err("incompatible FLOAT geometry in affine expert dispatch");
+            return Err("incompatible FLOAT geometry in expert dispatch");
         }
     }
     if dims(*selected).as_deref() != Some(&[tokens, k]) {
         return Err("incompatible TopK expert IDs");
     }
-    let [
-        BankEncoding::Affine {
-            block: first_block,
-            zero: first_zero,
-        },
-        BankEncoding::Affine {
-            block: down_block,
-            zero: down_zero,
-        },
-    ] = [&p1.encoding, &p2.encoding]
-    else {
-        return Err("softmax-first fusion requires affine UINT4 banks; retain packed projections");
-    };
-    let first_scale = p1.slots[1].ok_or("first affine projection is missing scales")?;
-    let down_scale = p2.slots[1].ok_or("down affine projection is missing scales")?;
-    for (p, width, block, scale) in [
-        (&p1, inter2, *first_block, first_scale),
-        (&p2, h, *down_block, down_scale),
-    ] {
-        let blocks = p.depth / block;
-        if dims(p.codes).as_deref() != Some(&[experts, width, p.depth.div_ceil(2)])
-            || !float(scale)
-            || dims(scale).as_deref() != Some(&[experts, width, blocks])
-            || p.slots[2].is_some_and(|z| {
-                g.value(z).dtype != DataType::Uint8
-                    || dims(z).as_deref() != Some(&[experts, width, blocks.div_ceil(2)])
-            })
-        {
-            return Err("incompatible affine UINT4 bank, scales or zero points");
+    for (p, width) in [(&p1, inter2), (&p2, h)] {
+        match &p.encoding {
+            BankEncoding::Affine { block, .. } => {
+                let blocks = p.depth / block;
+                let scale = p.slots[1].ok_or("affine expert bank is missing scales")?;
+                if dims(p.codes).as_deref() != Some(&[experts, width, p.depth.div_ceil(2)])
+                    || !float(scale)
+                    || dims(scale).as_deref() != Some(&[experts, width, blocks])
+                    || p.slots[2].is_some_and(|z| {
+                        g.value(z).dtype != DataType::Uint8
+                            || dims(z).as_deref() != Some(&[experts, width, blocks.div_ceil(2)])
+                    })
+                {
+                    return Err("incompatible affine bank, scales or zero points");
+                }
+            }
+            BankEncoding::Packed(metadata) => {
+                if metadata.dtype() != DataType::Float32
+                    || metadata.shape() != [experts, width, p.depth]
+                    || dims(p.codes).as_deref() != Some(&[metadata.packed_bytes()])
+                    || p.slots[1..].iter().any(Option::is_some)
+                {
+                    return Err(
+                        "packed banks require canonical FLOAT decoding and absent affine slots",
+                    );
+                }
+            }
         }
     }
     region.extend([p1.node.id, p2.node.id]);
@@ -325,26 +323,18 @@ fn candidate(
     node.op_type = OP.into();
     node.domain = RUNTIME_DOMAIN.into();
     node.version = Some(1);
-    node.inputs = vec![
-        Some(x),
-        Some(probabilities),
-        Some(p1.codes),
-        Some(first_scale),
-        p1.slots[2],
-        Some(p2.codes),
-        Some(down_scale),
-        p2.slots[2],
-    ];
-    node.attributes = [
-        ("k", kh),
-        ("first_block", *first_block as i64),
-        ("first_zero", i64::from(*first_zero)),
-        ("down_block", *down_block as i64),
-        ("down_zero", i64::from(*down_zero)),
-    ]
-    .into_iter()
-    .map(|(key, attr)| (key.into(), Attribute::Int(attr)))
-    .collect();
+    node.inputs = [Some(x), Some(probabilities)]
+        .into_iter()
+        .chain(p1.slots)
+        .chain(p2.slots)
+        .collect();
+    onnx_runtime_ir::routed_moe::softmax_first::Attributes {
+        k: k.try_into().map_err(|_| "TopK k must be positive")?,
+        first: p1.encoding,
+        down: p2.encoding,
+    }
+    .write_attributes(&mut node)
+    .map_err(|_| "expert bank attributes exceed canonical FLOAT/INT64 contract")?;
     if node
         .inputs
         .iter()

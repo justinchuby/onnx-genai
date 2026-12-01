@@ -451,6 +451,12 @@ fn opset_28_29_and_affine_rules_resolve_through_the_plugin() {
         ],
         1,
     );
+    for prefix in ["first", "down"] {
+        softmax_moe.attributes.insert(
+            format!("{prefix}_format"),
+            Attribute::String("affine:u4".into()),
+        );
+    }
     softmax_moe.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
     softmax_moe.inputs[4] = None;
     softmax_moe.inputs[7] = None;
@@ -484,6 +490,42 @@ fn opset_28_29_and_affine_rules_resolve_through_the_plugin() {
             TensorView::absent(DataType::Undefined),
         ],
         &[2, 4],
+    );
+    let mut packed_moe = node(
+        onnx_runtime_ir::routed_moe::softmax_first::OP,
+        8,
+        &[("k", 2)],
+        1,
+    );
+    packed_moe.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    for (prefix, format, rows) in [("first", "gguf:q4_0", 64), ("down", "gguf:q8_0", 32)] {
+        packed_moe
+            .attributes
+            .insert(format!("{prefix}_format"), Attribute::String(format.into()));
+        packed_moe.attributes.insert(
+            format!("{prefix}_shape"),
+            Attribute::Ints(vec![3, rows, 32]),
+        );
+    }
+    for slot in [3, 4, 6, 7] {
+        packed_moe.inputs[slot] = None;
+    }
+    let x = [0f32; 64];
+    let first = [0u8; 3456];
+    let down = [0u8; 3264];
+    shape_only(
+        &packed_moe,
+        &[
+            view(DataType::Float32, &[2, 32], &[32, 1], x.as_ptr().cast()),
+            view(DataType::Float32, &[2, 3], &[3, 1], f.as_ptr().cast()),
+            view(DataType::Uint8, &[3456], &[1], first.as_ptr()),
+            TensorView::absent(DataType::Undefined),
+            TensorView::absent(DataType::Undefined),
+            view(DataType::Uint8, &[3264], &[1], down.as_ptr()),
+            TensorView::absent(DataType::Undefined),
+            TensorView::absent(DataType::Undefined),
+        ],
+        &[2, 32],
     );
 }
 

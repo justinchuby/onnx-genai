@@ -8352,7 +8352,7 @@ fn dft_real_inverse_shapes_match_implicit_explicit_and_unknown_controls() {
 }
 
 #[test]
-fn affine_softmax_first_moe_preserves_shape_and_checks_its_contract() {
+fn softmax_first_moe_preserves_shape_and_checks_its_contract() {
     let op = onnx_runtime_ir::routed_moe::softmax_first::OP;
     let mut n = with_domain(node(op, 8, 1), onnx_runtime_ir::RUNTIME_DOMAIN);
     for (name, value) in [
@@ -8363,6 +8363,12 @@ fn affine_softmax_first_moe_preserves_shape_and_checks_its_contract() {
         ("down_zero", 7),
     ] {
         n.attributes.insert(name.into(), Attribute::Int(value));
+    }
+    for prefix in ["first", "down"] {
+        n.attributes.insert(
+            format!("{prefix}_format"),
+            Attribute::String("affine:u4".into()),
+        );
     }
     let mut inputs = vec![NodeIo::default(); 8];
     inputs[0] = f32in(vec![sym(0), c(16)]);
@@ -8376,4 +8382,28 @@ fn affine_softmax_first_moe_preserves_shape_and_checks_its_contract() {
         op,
         "affine scales present",
     );
+}
+
+#[test]
+fn packed_softmax_first_shape_requires_absent_affine_slots() {
+    let op = onnx_runtime_ir::routed_moe::softmax_first::OP;
+    let mut n = with_domain(node(op, 8, 1), onnx_runtime_ir::RUNTIME_DOMAIN);
+    n.attributes.insert("k".into(), Attribute::Int(2));
+    for (prefix, format, rows) in [("first", "gguf:q4_0", 64), ("down", "gguf:q8_0", 32)] {
+        n.attributes
+            .insert(format!("{prefix}_format"), Attribute::String(format.into()));
+        n.attributes.insert(
+            format!("{prefix}_shape"),
+            Attribute::Ints(vec![3, rows, 32]),
+        );
+    }
+    for slot in [3, 4, 6, 7] {
+        n.inputs[slot] = None;
+    }
+    let mut inputs = vec![NodeIo::default(); 8];
+    inputs[0] = f32in(vec![sym(0), c(32)]);
+    inputs[1] = f32in(vec![sym(0), c(3)]);
+    assert_eq!(out_shape(&run(&n, inputs.clone(), 1)), vec![sym(0), c(32)]);
+    n.inputs[3] = Some(ValueId(3));
+    assert_invalid(try_run(&n, inputs, 1).unwrap_err(), op, "absent scale/zero");
 }
