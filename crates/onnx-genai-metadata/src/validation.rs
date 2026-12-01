@@ -114,11 +114,7 @@ pub fn validate_metadata(metadata: &InferenceMetadata) -> Result<(), Vec<String>
         .package
         .as_ref()
         .and_then(|p| p.tokenizer.as_ref())
-        .is_some_and(|t| {
-            t.artifacts
-                .iter()
-                .any(|a| a.format != crate::TokenizerArtifactFormat::HuggingFaceJson)
-        })
+        .is_some_and(|t| t.artifacts.iter().any(|a| !a.format.is_standalone_json()))
         && let Err(error) = crate::version::gate_feature_use(
             version,
             crate::version::SchemaFeature::TokenizerArtifactFormats,

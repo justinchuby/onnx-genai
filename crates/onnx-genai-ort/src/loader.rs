@@ -169,7 +169,6 @@ fn resolve_declared_tokenizer(
     metadata: &InferenceMetadata,
     mut resolve: impl FnMut(&str) -> Result<PathBuf>,
 ) -> Result<Option<TokenizerAsset>> {
-    use onnx_genai_metadata::TokenizerArtifactFormat;
     let Some(tokenizer) = metadata.package.as_ref().and_then(|p| p.tokenizer.as_ref()) else {
         return Ok(None);
     };
@@ -185,10 +184,10 @@ fn resolve_declared_tokenizer(
     }
     if assets
         .iter()
-        .any(|asset| asset.format == TokenizerArtifactFormat::GgufHuggingFaceJson)
+        .any(|asset| !asset.format.is_standalone_json())
     {
         if assets.len() != 1 {
-            return Err(OrtError::InvalidArgument("GGUF embedded tokenizer requires exactly one package.tokenizer.artifacts entry; declare the canonical container without competing standalone tokenizer assets".into()));
+            return Err(OrtError::InvalidArgument("GGUF tokenizer requires exactly one package.tokenizer.artifacts entry; declare the canonical container without competing standalone tokenizer assets".into()));
         }
         return Ok(assets.pop());
     }
@@ -1567,7 +1566,6 @@ mod tests {
 
     #[test]
     fn pipeline_loads_declared_gguf_json_without_a_standalone_tokenizer() {
-        use onnx_genai_metadata::TokenizerArtifactFormat;
         let root = staged_pipeline("embedded-gguf", "assets/vocabulary.data");
         let metadata_path = root.join("inference_metadata.yaml");
         let mut document: serde_json::Value =
@@ -1605,7 +1603,7 @@ mod tests {
         let directory = PipelineModelDirectory::load(&root).unwrap();
         assert_eq!(
             directory.tokenizer_assets.shared.as_ref().unwrap().format,
-            TokenizerArtifactFormat::GgufHuggingFaceJson
+            onnx_genai_metadata::TokenizerArtifactFormat::GgufHuggingFaceJson
         );
         let models = PipelineModels::load_resolved_with_ort_session_filter(
             directory,

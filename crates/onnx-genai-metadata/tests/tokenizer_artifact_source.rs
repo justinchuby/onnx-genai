@@ -11,6 +11,12 @@ fn tokenizer_source_is_declared_independently_of_container_filename() {
         embedded.format,
         TokenizerArtifactFormat::GgufHuggingFaceJson
     );
+    let vocabulary: TokenizerArtifact = serde_json::from_value(serde_json::json!({
+        "location": "raw.data", "format": "gguf_vocabulary"
+    }))
+    .unwrap();
+    assert_eq!(vocabulary.format, TokenizerArtifactFormat::GgufVocabulary);
+    assert!(!vocabulary.format.is_standalone_json());
     let standalone: TokenizerArtifact = serde_json::from_value(serde_json::json!({
         "location": "tokenizer.gguf",
         "format": "hugging_face_json"

@@ -5965,7 +5965,7 @@
       "type": "object"
     },
     "TokenizerArtifactFormat": {
-      "description": "Representation of a package tokenizer asset.\n\nGGUF embedded Hugging Face JSON is distinct from a GGML vocabulary: this\nselector does not authorize synthesizing another algorithm from token text.",
+      "description": "Representation of a package tokenizer asset.\n\nContainer representations require an explicit format. Raw GGML vocabularies\nuse their declared algorithm/profile metadata without model-name guessing.",
       "oneOf": [
         {
           "const": "hugging_face_json",
@@ -5975,6 +5975,11 @@
         {
           "const": "gguf_hugging_face_json",
           "description": "The string value of `tokenizer.huggingface.json` in a GGUF container.",
+          "type": "string"
+        },
+        {
+          "const": "gguf_vocabulary",
+          "description": "GGML vocabulary, merges and declared tokenizer profile in a GGUF container.",
           "type": "string"
         }
       ]
