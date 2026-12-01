@@ -2099,3 +2099,26 @@ Validation on Apple Silicon: 166 MatMul tests passed, with two existing timing
 tests ignored. All four new source tests also passed with MLAS. Default/MLAS
 all-target strict Clippy and x86_64-apple-darwin cross-check passed. No CUDA or
 native x86 execution was available.
+
+The direct-f32 output predicate shared by MatMul and FusedMatMulBias now checks
+the actual element origin, including byte_offset, before any nonempty mutable
+f32 slice is formed. It requires alignment, a nonnull origin, an isize-addressable
+byte extent and nonoverflowing origin/end arithmetic. Empty outputs preserve
+the existing return-before-slice behavior and do not require alignment of the
+unused allocation sentinel. Overlap checks conservatively decline direct writes
+when input interval byte/origin/end arithmetic cannot be represented; this is not
+a complete input slice-addressability proof. External view owners still supply
+allocation bounds and lifetime.
+
+Legal unaligned f32 outputs keep the existing result-staging/narrowing writer.
+Actual output storage with base shifts 0–4 and byte_offset 0/4 is checked through
+MatMul and FusedMatMulBias, repeatedly, with exact results and unchanged prefix
+and suffix canaries. Aligned nonzero-offset outputs remain direct-eligible.
+Descriptor-only cases decline overflowing origins, extents and interval sums
+without dereferencing fake pointers. This adds no allocation, quota request or
+per-row check to the eligibility predicate; no latency claim is inferred.
+
+Validation on Apple Silicon: 168 MatMul tests passed, with two existing timing
+tests ignored. Ten direct-f32 tests passed with MLAS enabled. Default/MLAS
+all-target strict Clippy and x86_64-apple-darwin cross-check passed; no native
+x86 or CUDA execution was available.
