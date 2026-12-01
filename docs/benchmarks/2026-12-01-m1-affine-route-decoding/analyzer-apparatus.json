@@ -1,0 +1,5 @@
+{
+  "returncode": 0,
+  "stdout": "qualified-effect passed\nmissing-observation passed\nwrong-artifact-label passed\nwrong-output-digest passed\nlog-corruption passed\nAA-failure passed\nunchanged-control-moves passed\nefficiency-refusal passed\n",
+  "script_sha256": "9775af31097d1a43b1b95a3763f57fc3ba5a08687807ca50b7d88a2c25a1d047"
+}

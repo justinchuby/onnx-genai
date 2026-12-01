@@ -1,0 +1,22 @@
+{
+  "python_optimize": 0,
+  "cases": [
+    {
+      "case": "exact-after-production-restored",
+      "returncode": 0,
+      "stdout": "Replayed all 192 formal processes and 16 cells; exact analysis matched.\n"
+    },
+    {
+      "case": "changed-expected-analysis",
+      "returncode": 1,
+      "expected_refusal": true,
+      "stderr": "Traceback (most recent call last):\n  File \"/var/folders/59/5mtp2rns59n7n99ndkm5x6gc0000gn/T/nxrt-affine-replay-negative-ishwemja/replay.py\", line 61, in <module>\n    assert json.loads(result.read_text()) == expected\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError\n"
+    },
+    {
+      "case": "changed-archive-sha",
+      "returncode": 1,
+      "expected_refusal": true,
+      "stderr": "Traceback (most recent call last):\n  File \"/var/folders/59/5mtp2rns59n7n99ndkm5x6gc0000gn/T/nxrt-affine-replay-negative-uyjnlfxm/replay.py\", line 24, in <module>\n    assert hashlib.sha256(archive.read_bytes()).hexdigest() == manifest[\"archive_sha256\"]\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError\n"
+    }
+  ]
+}

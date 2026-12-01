@@ -1,0 +1,130 @@
+{
+  "0": {
+    "digest": 3760741751901996419,
+    "loan_bytes": 2160,
+    "tokens": 2,
+    "width": 128,
+    "mode": 0,
+    "preferred": "true"
+  },
+  "1": {
+    "digest": 3426590598820007811,
+    "loan_bytes": 4288,
+    "tokens": 4,
+    "width": 128,
+    "mode": 0,
+    "preferred": "true"
+  },
+  "2": {
+    "digest": 8702830810617558403,
+    "loan_bytes": 8544,
+    "tokens": 8,
+    "width": 128,
+    "mode": 0,
+    "preferred": "true"
+  },
+  "3": {
+    "digest": 7945588192063896707,
+    "loan_bytes": 2160,
+    "tokens": 2,
+    "width": 128,
+    "mode": 0,
+    "preferred": "true"
+  },
+  "4": {
+    "digest": 17379283107323166851,
+    "loan_bytes": 4288,
+    "tokens": 4,
+    "width": 128,
+    "mode": 0,
+    "preferred": "true"
+  },
+  "5": {
+    "digest": 2875595503998175235,
+    "loan_bytes": 8544,
+    "tokens": 8,
+    "width": 128,
+    "mode": 0,
+    "preferred": "true"
+  },
+  "6": {
+    "digest": 5399141035778930563,
+    "loan_bytes": 33120,
+    "tokens": 8,
+    "width": 512,
+    "mode": 0,
+    "preferred": "true"
+  },
+  "7": {
+    "digest": 8597572940693371267,
+    "loan_bytes": 33120,
+    "tokens": 8,
+    "width": 512,
+    "mode": 0,
+    "preferred": "true"
+  },
+  "8": {
+    "digest": 8702830810617558403,
+    "loan_bytes": 8544,
+    "tokens": 8,
+    "width": 128,
+    "mode": 2,
+    "preferred": "true"
+  },
+  "9": {
+    "digest": 2875595503998175235,
+    "loan_bytes": 8544,
+    "tokens": 8,
+    "width": 128,
+    "mode": 2,
+    "preferred": "true"
+  },
+  "10": {
+    "digest": 1885172992720677763,
+    "loan_bytes": 8544,
+    "tokens": 8,
+    "width": 128,
+    "mode": 0,
+    "preferred": "true"
+  },
+  "11": {
+    "digest": 6642594296843847555,
+    "loan_bytes": 1064,
+    "tokens": 1,
+    "width": 128,
+    "mode": 0,
+    "preferred": "true"
+  },
+  "12": {
+    "digest": 10674608830144175235,
+    "loan_bytes": 3184,
+    "tokens": 3,
+    "width": 128,
+    "mode": 0,
+    "preferred": "true"
+  },
+  "13": {
+    "digest": 8792603426637240323,
+    "loan_bytes": 3184,
+    "tokens": 3,
+    "width": 128,
+    "mode": 0,
+    "preferred": "true"
+  },
+  "14": {
+    "digest": 8702830810617558403,
+    "loan_bytes": 4648,
+    "tokens": 8,
+    "width": 128,
+    "mode": 0,
+    "preferred": "false"
+  },
+  "15": {
+    "digest": 2875595503998175235,
+    "loan_bytes": 4648,
+    "tokens": 8,
+    "width": 128,
+    "mode": 0,
+    "preferred": "false"
+  }
+}

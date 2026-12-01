@@ -1,0 +1,11 @@
+{
+  "decision": "do_not_adopt",
+  "production_change": "restore pinned main; candidate retained only as reconstructable evidence",
+  "reason": "unconditional override fails adoption: cell-local increases, unqualified reached cells and one unqualified unchanged control",
+  "validation_receipt": "nxrt-affine-shared-decode-v1.json",
+  "formal_processes": 192,
+  "calibration_processes": 32,
+  "independent_builder_smokes": 2,
+  "no_rerun_for_sign": true,
+  "binary_bytes": "not committed; exact SHAs/build artifacts/source snapshots and patches retained"
+}

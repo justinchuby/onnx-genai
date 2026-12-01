@@ -1,0 +1,8 @@
+{
+  "sysctl": "machdep.cpu.brand_string: Apple M1 Max\nhw.physicalcpu: 10\nhw.logicalcpu: 10\n",
+  "uname": "Darwin JustindeMacBook-Pro.local 27.0.0 Darwin Kernel Version 27.0.0: Tue Aug 11 21:22:49 PDT 2026; root:xnu-13432.1.9~1/RELEASE_ARM64_T6000 arm64\n",
+  "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)\nbinary: rustc\ncommit-hash: 88d9e12ae178fab0fb5cc050a94da85685d449ea\ncommit-date: 2026-08-18\nhost: aarch64-apple-darwin\nrelease: 1.98.0\nLLVM version: 22.1.8\n",
+  "lock_inode": 350964014,
+  "lock_path": "/tmp/onnx-genai-hostlock-darwin.flock",
+  "affinity": "not pinned; no per-core foreign-time measurement"
+}

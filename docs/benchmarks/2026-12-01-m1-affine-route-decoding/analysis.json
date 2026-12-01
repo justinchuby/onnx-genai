@@ -1,0 +1,272 @@
+{
+  "status": "analyzed",
+  "rows": 192,
+  "unchanged_controls_support_attribution": false,
+  "adoption_supported_by_this_screening": false,
+  "results": [
+    {
+      "cell": 0,
+      "candidate_over_baseline": 1.62315078579982,
+      "AA_max_abs": 0.02358473092415081,
+      "spreads": {
+        "baseline_a": 0.030955214313929492,
+        "baseline_b": 0.0038303578705087913,
+        "baseline": 0.0024445452674743814,
+        "candidate": 0.006024197601013045
+      },
+      "noise_floor": 0.030955214313929492,
+      "classification": "increase",
+      "reasons": [],
+      "baseline_process_cpu_ns_per_call": 153890.49980923312,
+      "candidate_process_cpu_ns_per_call": 249787.48569248378
+    },
+    {
+      "cell": 1,
+      "candidate_over_baseline": 1.1937534983747902,
+      "AA_max_abs": 0.021395375885012502,
+      "spreads": {
+        "baseline_a": 0.0003293823956254649,
+        "baseline_b": 0.016712482895683885,
+        "baseline": 0.012719354236838714,
+        "candidate": 0.0031608994476138032
+      },
+      "noise_floor": 0.021395375885012502,
+      "classification": "increase",
+      "reasons": [],
+      "baseline_process_cpu_ns_per_call": 276344.64043419267,
+      "candidate_process_cpu_ns_per_call": 329887.381275441
+    },
+    {
+      "cell": 2,
+      "candidate_over_baseline": 0.9258753295046273,
+      "AA_max_abs": 0.05370478322094341,
+      "spreads": {
+        "baseline_a": 0.07293775850271016,
+        "baseline_b": 0.03473646585247094,
+        "baseline": 0.04671136504304204,
+        "candidate": 0.061429183989261504
+      },
+      "noise_floor": 0.07293775850271016,
+      "classification": "unqualified",
+      "reasons": [
+        "A/A",
+        "same-arm-spread"
+      ],
+      "baseline_process_cpu_ns_per_call": 531498.0340760157,
+      "candidate_process_cpu_ns_per_call": 492100.91743119265
+    },
+    {
+      "cell": 3,
+      "candidate_over_baseline": 1.328245033285745,
+      "AA_max_abs": 0.02986523333028923,
+      "spreads": {
+        "baseline_a": 0.05228222017218504,
+        "baseline_b": 0.031488674323413055,
+        "baseline": 0.034263660752106094,
+        "candidate": 0.010270048938741807
+      },
+      "noise_floor": 0.05228222017218504,
+      "classification": "unqualified",
+      "reasons": [
+        "same-arm-spread"
+      ],
+      "baseline_process_cpu_ns_per_call": 131469.92093502922,
+      "candidate_process_cpu_ns_per_call": 174624.26950842215
+    },
+    {
+      "cell": 4,
+      "candidate_over_baseline": 1.1047345661521024,
+      "AA_max_abs": 0.009271080905894569,
+      "spreads": {
+        "baseline_a": 0.00974640096797293,
+        "baseline_b": 0.0192959281884072,
+        "baseline": 0.011689191686481212,
+        "candidate": 0.034537672493202914
+      },
+      "noise_floor": 0.034537672493202914,
+      "classification": "increase",
+      "reasons": [],
+      "baseline_process_cpu_ns_per_call": 215645.58979808714,
+      "candidate_process_cpu_ns_per_call": 238231.13708820404
+    },
+    {
+      "cell": 5,
+      "candidate_over_baseline": 0.9303206911269079,
+      "AA_max_abs": 0.0022901903919777533,
+      "spreads": {
+        "baseline_a": 0.002337466137497057,
+        "baseline_b": 0.005959548945873961,
+        "baseline": 0.02564498800535711,
+        "candidate": 0.0022964867180806418
+      },
+      "noise_floor": 0.02564498800535711,
+      "classification": "reduction",
+      "reasons": [],
+      "baseline_process_cpu_ns_per_call": 410969.7580645161,
+      "candidate_process_cpu_ns_per_call": 382333.6693548387
+    },
+    {
+      "cell": 6,
+      "candidate_over_baseline": 0.9467020123891755,
+      "AA_max_abs": 0.026516593341418426,
+      "spreads": {
+        "baseline_a": 0.002663971656976871,
+        "baseline_b": 0.027027394991161913,
+        "baseline": 0.0014856107018487088,
+        "candidate": 0.011277473845858683
+      },
+      "noise_floor": 0.027027394991161913,
+      "classification": "reduction",
+      "reasons": [],
+      "baseline_process_cpu_ns_per_call": 9782733.333333334,
+      "candidate_process_cpu_ns_per_call": 9261333.333333334
+    },
+    {
+      "cell": 7,
+      "candidate_over_baseline": 0.9580802249108892,
+      "AA_max_abs": 0.007350546850627637,
+      "spreads": {
+        "baseline_a": 0.009414471361374029,
+        "baseline_b": 0.0016440814207413937,
+        "baseline": 0.0005659283735493124,
+        "candidate": 0.008488786417941763
+      },
+      "noise_floor": 0.02,
+      "classification": "reduction",
+      "reasons": [],
+      "baseline_process_cpu_ns_per_call": 7183901.639344262,
+      "candidate_process_cpu_ns_per_call": 6882754.098360656
+    },
+    {
+      "cell": 8,
+      "candidate_over_baseline": 0.8732535843734923,
+      "AA_max_abs": 0.0057166841759039855,
+      "spreads": {
+        "baseline_a": 0.009009453025658292,
+        "baseline_b": 0.005808678936244362,
+        "baseline": 0.00671227284535536,
+        "candidate": 0.009168281598839584
+      },
+      "noise_floor": 0.02,
+      "classification": "reduction",
+      "reasons": [],
+      "baseline_process_cpu_ns_per_call": 562931.7548746518,
+      "candidate_process_cpu_ns_per_call": 491582.17270194984
+    },
+    {
+      "cell": 9,
+      "candidate_over_baseline": 0.8970650880620474,
+      "AA_max_abs": 0.01052042834056377,
+      "spreads": {
+        "baseline_a": 0.003844276150032152,
+        "baseline_b": 0.011065891234584537,
+        "baseline": 0.03023781894031749,
+        "candidate": 0.035263101875731624
+      },
+      "noise_floor": 0.035263101875731624,
+      "classification": "reduction",
+      "reasons": [],
+      "baseline_process_cpu_ns_per_call": 430413.0663856691,
+      "candidate_process_cpu_ns_per_call": 386108.5353003161
+    },
+    {
+      "cell": 10,
+      "candidate_over_baseline": 0.9964083592620722,
+      "AA_max_abs": 0.007268141638337777,
+      "spreads": {
+        "baseline_a": 0.0006595234696841026,
+        "baseline_b": 0.0070401827065863535,
+        "baseline": 0.010365778964646997,
+        "candidate": 0.014000354065856181
+      },
+      "noise_floor": 0.02,
+      "classification": "unresolved",
+      "reasons": [],
+      "baseline_process_cpu_ns_per_call": 261145.2335252719,
+      "candidate_process_cpu_ns_per_call": 260207.29366602688
+    },
+    {
+      "cell": 11,
+      "candidate_over_baseline": 0.992833671344343,
+      "AA_max_abs": 0.0071122267545236095,
+      "spreads": {
+        "baseline_a": 0.00453326253470678,
+        "baseline_b": 0.004718765555002479,
+        "baseline": 0.006368969351192215,
+        "candidate": 0.005402318058357927
+      },
+      "noise_floor": 0.02,
+      "classification": "unresolved",
+      "reasons": [],
+      "baseline_process_cpu_ns_per_call": 84202.04336947456,
+      "candidate_process_cpu_ns_per_call": 83598.62385321101
+    },
+    {
+      "cell": 12,
+      "candidate_over_baseline": 0.9970120401534703,
+      "AA_max_abs": 0.00666823838890207,
+      "spreads": {
+        "baseline_a": 0.014798763441655453,
+        "baseline_b": 0.008105123400876066,
+        "baseline": 0.017402780912382645,
+        "candidate": 0.02580102259250324
+      },
+      "noise_floor": 0.02580102259250324,
+      "classification": "unresolved",
+      "reasons": [],
+      "baseline_process_cpu_ns_per_call": 123713.50531107739,
+      "candidate_process_cpu_ns_per_call": 123343.85432473445
+    },
+    {
+      "cell": 13,
+      "candidate_over_baseline": 1.0033977158836411,
+      "AA_max_abs": 0.015548856335884542,
+      "spreads": {
+        "baseline_a": 0.010321714825623742,
+        "baseline_b": 0.017563370207429038,
+        "baseline": 0.0012521807990695346,
+        "candidate": 0.02366647922894039
+      },
+      "noise_floor": 0.02366647922894039,
+      "classification": "unresolved",
+      "reasons": [],
+      "baseline_process_cpu_ns_per_call": 107758.66666666667,
+      "candidate_process_cpu_ns_per_call": 108124.8
+    },
+    {
+      "cell": 14,
+      "candidate_over_baseline": 1.0041857848346565,
+      "AA_max_abs": 0.04032413274245594,
+      "spreads": {
+        "baseline_a": 0.04092291812438906,
+        "baseline_b": 0.008390758917524558,
+        "baseline": 0.005803588172782257,
+        "candidate": 0.010331201023906913
+      },
+      "noise_floor": 0.04092291812438906,
+      "classification": "unqualified",
+      "reasons": [
+        "A/A"
+      ],
+      "baseline_process_cpu_ns_per_call": 598690.1197604791,
+      "candidate_process_cpu_ns_per_call": 601196.1077844312
+    },
+    {
+      "cell": 15,
+      "candidate_over_baseline": 0.9997120902249668,
+      "AA_max_abs": 0.020693659029518585,
+      "spreads": {
+        "baseline_a": 0.00734111517854499,
+        "baseline_b": 0.020000345855783076,
+        "baseline": 0.003167007525365868,
+        "candidate": 0.002122704747907151
+      },
+      "noise_floor": 0.020693659029518585,
+      "classification": "unresolved",
+      "reasons": [],
+      "baseline_process_cpu_ns_per_call": 535065.0730411686,
+      "candidate_process_cpu_ns_per_call": 534911.0225763612
+    }
+  ],
+  "scope": "two independently verified release test executables, warmed complete execute_with_workspace mixed selected-MoE kernel; excludes provider checkout/live refinement/Session. No same-binary, full-model, MLAS parity or cross-hardware conclusion."
+}

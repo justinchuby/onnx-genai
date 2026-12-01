@@ -1,0 +1,60 @@
+{
+  "arm": "candidate",
+  "artifact": {
+    "reason": "compiler-artifact",
+    "package_id": "path+file:///private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ep-cpu#0.1.0-dev.6",
+    "manifest_path": "/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ep-cpu/Cargo.toml",
+    "target": {
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ],
+      "name": "onnx_runtime_ep_cpu",
+      "src_path": "/private/tmp/nxrt-control-flow-weight-sharing/crates/onnx-runtime-ep-cpu/src/lib.rs",
+      "edition": "2024",
+      "doc": true,
+      "doctest": true,
+      "test": true
+    },
+    "profile": {
+      "opt_level": "3",
+      "debuginfo": 0,
+      "debug_assertions": false,
+      "overflow_checks": false,
+      "test": true
+    },
+    "features": [
+      "default",
+      "full",
+      "ops-cnn",
+      "ops-core",
+      "ops-elementwise",
+      "ops-quantized",
+      "ops-reduction",
+      "ops-sequence",
+      "ops-transformer"
+    ],
+    "filenames": [
+      "/tmp/nxrt-ci-triage-target/release/deps/onnx_runtime_ep_cpu-cce1c0ce6619b65d"
+    ],
+    "executable": "/tmp/nxrt-ci-triage-target/release/deps/onnx_runtime_ep_cpu-cce1c0ce6619b65d",
+    "fresh": false
+  },
+  "sha256": "67ff1f665dc41987f988b10f453a2e41b489dfd3bbddf0b3d31085b2b3f9d251",
+  "binary": "/tmp/nxrt-affine-reuse-study/candidate.cpu-tests",
+  "command": [
+    "cargo",
+    "test",
+    "--release",
+    "--locked",
+    "--offline",
+    "-p",
+    "onnx-runtime-ep-cpu",
+    "--lib",
+    "--no-run",
+    "--message-format=json"
+  ],
+  "source": "/tmp/nxrt-affine-reuse-study/candidate-source.json"
+}

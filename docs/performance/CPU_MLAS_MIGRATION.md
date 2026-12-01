@@ -1990,3 +1990,28 @@ positive median paired contrast; it does not demonstrate the original
 regression fixed. Neither production candidate is adopted. No timing cohort
 was rerun for sign/noise; broader timing and a full CPU matrix are not run for
 this unadopted implementation. Existing production loops remain in place.
+
+
+## Affine route decoding remains an unadopted candidate
+
+A candidate shares rounded affine UINT4 weights across the occurrences already
+admitted by mixed selected-MoE tiles, using the existing 256-float decoder
+scratch. Singleton dots, grouping, workspace geometry and quota protocol are
+unchanged. Independent scalar-DQ bit/classification checks cover odd blocks,
+chunk boundaries, strides, unaligned storage and nonfinite inputs; complete
+routed/Session checks and strict native/reference lint pass.
+
+The [M1 Max screening](../benchmarks/2026-12-01-m1-affine-route-decoding/README.md)
+retains all 192 formal processes, 32 calibration processes and two builder
+smokes. Three cells satisfy local CPU-increase checks, five satisfy local
+reduction checks and three are unqualified. One unchanged minimum-loan control
+fails A/A, blocking whole-cohort attribution and adoption. No observations were
+removed or rerun for sign/noise. Production code remains the pinned baseline;
+the rejected source and tests are reconstructable from the archive.
+
+This is two-artifact native-kernel screening, not same-binary, provider-checkout,
+Session, model throughput, peak-RSS, MLAS-parity or family-graduation evidence.
+Stack staging and changed input traversal cannot be assumed free merely because
+they avoid repeated decoding. A revised reuse boundary or representation needs
+its own frozen evaluation rather than a threshold inferred into production from
+these data.
