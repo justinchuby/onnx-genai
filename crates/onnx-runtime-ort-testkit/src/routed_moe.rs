@@ -100,14 +100,39 @@ pub fn unpack(g: &mut Graph, x: ValueId, e: usize, n: usize, b: usize, final_dim
     op(g, "Reshape", &[pairs, flat], D::Uint8, &[e, n, 2 * b], &[])
 }
 
-pub fn bank(g: &mut Graph, names: [&str; 3], n: usize, d: usize) -> ValueId {
-    const BLOCK: usize = 16;
-    let blocks = d / BLOCK;
-    let w = input(g, names[0], D::Uint8, &[3, n, d / 2]);
+pub fn bank(g: &mut Graph, names: [&str; 3], n: usize, d: usize, block: usize) -> ValueId {
+    let blocks = d / block;
+    let w = input(g, names[0], D::Uint8, &[3, n, d.div_ceil(2)]);
     let s = input(g, names[1], D::Float32, &[3, n, blocks]);
     let zero_bytes = blocks.div_ceil(2);
     let z = input(g, names[2], D::Uint8, &[3, n, zero_bytes]);
-    let codes = unpack(g, w, 3, n, d / 2, d as i64);
+    let codes = if d.is_multiple_of(2) {
+        unpack(g, w, 3, n, d / 2, d as i64)
+    } else {
+        let count = op(
+            g,
+            "Constant",
+            &[],
+            D::Int64,
+            &[],
+            &[(
+                "value",
+                A::Tensor(TensorData::from_raw(
+                    D::Int64,
+                    vec![],
+                    (d as i64).to_le_bytes().to_vec(),
+                )),
+            )],
+        );
+        op(
+            g,
+            "Unpack",
+            &[w, count],
+            D::Uint8,
+            &[3, n, d],
+            &[("bits", A::Int(4)), ("axis", A::Int(2))],
+        )
+    };
     let zero = unpack(g, z, 3, n, zero_bytes, -1);
     let zero_axis = ints(g, &[2]);
     let zero_start = ints(g, &[0]);
@@ -129,7 +154,7 @@ pub fn bank(g: &mut Graph, names: [&str; 3], n: usize, d: usize) -> ValueId {
         &[codes, s, zero],
         D::Float32,
         &[3, n, d],
-        &[("axis", A::Int(2)), ("block_size", A::Int(BLOCK as i64))],
+        &[("axis", A::Int(2)), ("block_size", A::Int(block as i64))],
     )
 }
 
@@ -141,7 +166,7 @@ pub fn encoded_bank(
     format: Option<Format>,
 ) -> ValueId {
     let Some(format) = format else {
-        return bank(g, names, n, d);
+        return bank(g, names, n, d, 16);
     };
     let (width, bytes) = format.block();
     let codes = input(g, names[0], D::Uint8, &[3 * n * (d / width) * bytes]);

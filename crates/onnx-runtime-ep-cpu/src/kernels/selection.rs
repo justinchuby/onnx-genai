@@ -800,7 +800,7 @@ impl Kernel for TopKKernel {
         true
     }
 }
-fn topk_order(a: f32, b: f32, ia: usize, ib: usize, largest: bool) -> Ordering {
+pub(super) fn topk_order(a: f32, b: f32, ia: usize, ib: usize, largest: bool) -> Ordering {
     let order = if largest {
         b.total_cmp(&a)
     } else {

@@ -2625,6 +2625,21 @@ mod tests {
                 None,
             ),
             (
+                routed_moe::softmax_first::OP,
+                vec![
+                    DataType::Float32,
+                    DataType::Float32,
+                    DataType::Uint8,
+                    DataType::Float32,
+                    DataType::Uint8,
+                    DataType::Uint8,
+                    DataType::Float32,
+                    DataType::Uint8,
+                ],
+                2,
+                None,
+            ),
+            (
                 quantized_grouped::OP,
                 vec![
                     DataType::Float32,

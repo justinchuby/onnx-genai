@@ -6,8 +6,8 @@ use onnx_runtime_ep_api::{
     TensorMut, TensorView, WorkspaceLayout, WorkspacePreparation, WorkspaceRequirement,
     WorkspaceView,
 };
-use onnx_runtime_ir::{Attribute, DataType, Node, Shape, as_static_shape};
-use onnx_runtime_optimizer::routed_moe::softmax_first::{MAX_ROUTES_PER_TOKEN, OP, route_extent};
+use onnx_runtime_ir::routed_moe::softmax_first::{Attributes, DispatchGeometry, OP};
+use onnx_runtime_ir::{DataType, Node, Shape, as_static_shape};
 
 use crate::{
     error::driver_err,
@@ -46,29 +46,17 @@ struct Prepared {
 
 impl KernelConfig {
     fn parse(node: &Node) -> Result<Self> {
-        let attr = |name| node.attr(name).and_then(Attribute::as_int);
-        let positive = |name| {
-            attr(name)
-                .and_then(|v| usize::try_from(v).ok())
-                .filter(|&v| v > 0)
-                .ok_or_else(|| error(format!("{name} must be a positive INT64")))
-        };
-        let bank = |block, zero| -> Result<_> {
-            Ok(Bank {
-                block: positive(block)?,
-                zero: attr(zero)
-                    .filter(|v| (0..=15).contains(v))
-                    .map(|v| v as i32)
-                    .ok_or_else(|| error(format!("{zero} must be a UINT4 zero point")))?,
-            })
-        };
-        if node.attributes.len() != 5 {
-            return Err(error("expected only k and the two affine block/zero pairs"));
-        }
+        let attributes = Attributes::from_node(node).map_err(error)?;
         Ok(Self {
-            k: positive("k")?,
-            first: bank("first_block", "first_zero")?,
-            down: bank("down_block", "down_zero")?,
+            k: attributes.k.get(),
+            first: Bank {
+                block: attributes.first.block().get(),
+                zero: i32::from(attributes.first.zero()),
+            },
+            down: Bank {
+                block: attributes.down.block().get(),
+                zero: i32::from(attributes.down.zero()),
+            },
         })
     }
 
@@ -79,18 +67,33 @@ impl KernelConfig {
                 "expected activation, router and two affine banks with optional zero-point slots",
             ));
         };
-        let (&[tokens, hidden], &[router_tokens, experts], &[_, _, packed_inter]) =
-            (input.shape, router.shape, w2.shape)
+        let (&[tokens, hidden], &[router_tokens, experts], &[_, first_rows, _]) =
+            (input.shape, router.shape, w1.shape)
         else {
             return Err(error(
-                "expected rank-2 activation/router and rank-3 down codes",
+                "expected rank-2 activation/router and rank-3 first expert codes",
             ));
         };
-        let inter = packed_inter
-            .checked_mul(2)
-            .ok_or_else(|| error("packed intermediate width overflows"))?;
-        let routes = route_extent(tokens, self.k, experts, hidden, inter).ok_or_else(|| {
-            error("invalid shape or workspace size; reduce tokens, experts, or widths")
+        if !first_rows.is_multiple_of(2) {
+            return Err(error(format!(
+                "first expert codes declare {first_rows} gate/up rows; bind an even pair of contiguous gate/up halves"
+            )));
+        }
+        let inter = first_rows / 2;
+        if !hidden.is_multiple_of(2) || !inter.is_multiple_of(2) {
+            return Err(error(format!(
+                "hidden width {hidden} and intermediate width {inter} must be even for this CUDA fused kernel; retain standard grouped projections or select CPU EP for odd depths"
+            )));
+        }
+        let routes = route_extent(DispatchGeometry {
+            tokens,
+            k: self.k,
+            experts,
+            hidden,
+            intermediate: inter,
+        })
+        .ok_or_else(|| {
+            error(format!("tokens={tokens}, k={}, experts={experts}, hidden={hidden}, intermediate={inter} exceed CUDA fused dispatch/arena limits; use positive tokens and 1<=k<={MAX_ROUTES_PER_TOKEN}, reduce dimensions, or retain standard grouped projections", self.k))
         })?;
         if router_tokens != tokens
             || [input, router]
@@ -381,4 +384,100 @@ impl Kernel for Native {
 
 fn error(message: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("cuda_ep {OP}: {message}"))
+}
+
+/// The native combine assigns selected routes to one device warp.
+pub(crate) const MAX_ROUTES_PER_TOKEN: usize = 32;
+pub(crate) fn admits(geometry: DispatchGeometry) -> bool {
+    route_extent(geometry).is_some()
+}
+fn route_extent(geometry: DispatchGeometry) -> Option<usize> {
+    geometry.checked_routes()?;
+    if !geometry.hidden.is_multiple_of(2) || !geometry.intermediate.is_multiple_of(2) {
+        return None;
+    }
+    let DispatchGeometry {
+        tokens,
+        k,
+        experts,
+        hidden,
+        intermediate: inter,
+    } = geometry;
+    if tokens == 0 || k == 0 || k > experts || k > MAX_ROUTES_PER_TOKEN || hidden == 0 || inter == 0
+    {
+        return None;
+    }
+    let routes = tokens.checked_mul(k)?;
+    let activation = routes.checked_mul(inter)?;
+    let output_bytes = tokens.checked_mul(hidden)?.checked_mul(4)?;
+    let bytes = routes
+        .checked_mul(12)?
+        .checked_add(activation.checked_mul(4)?)?
+        .checked_add(output_bytes)?
+        .checked_add(4)?;
+    for (a, b) in [
+        (tokens, experts),
+        (experts, hidden.checked_mul(2)?.checked_mul(inter)?),
+    ] {
+        if a.checked_mul(b)?.checked_mul(4)? > isize::MAX as usize {
+            return None;
+        }
+    }
+    let alignment = align_of::<i64>().max(align_of::<f32>());
+    (bytes.checked_next_multiple_of(alignment)? <= isize::MAX as usize).then_some(routes)
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    #[test]
+    fn warp_and_empty_admission_remain_cuda_specific() {
+        let g = DispatchGeometry {
+            tokens: 1,
+            k: 32,
+            experts: 70,
+            hidden: 16,
+            intermediate: 16,
+        };
+        assert!(admits(g));
+        assert!(!admits(DispatchGeometry { k: 33, ..g }));
+        assert!(!admits(DispatchGeometry { hidden: 5, ..g }));
+        assert!(!admits(DispatchGeometry {
+            intermediate: 5,
+            ..g
+        }));
+        assert!(!admits(DispatchGeometry { tokens: 0, ..g }));
+        assert!(!admits(DispatchGeometry {
+            tokens: usize::MAX,
+            ..g
+        }));
+    }
+    #[test]
+    fn direct_private_odd_geometry_reports_logical_first_bank_depth() {
+        let config = KernelConfig {
+            k: 2,
+            first: Bank { block: 5, zero: 7 },
+            down: Bank { block: 5, zero: 7 },
+        };
+        let metadata = [
+            TensorMetadata::new(DataType::Float32, &[1, 5], true),
+            TensorMetadata::new(DataType::Float32, &[1, 3], true),
+            TensorMetadata::new(DataType::Uint8, &[3, 10, 3], true),
+            TensorMetadata::new(DataType::Float32, &[3, 10, 1], true),
+            TensorMetadata::new(DataType::Uint8, &[], false),
+            TensorMetadata::new(DataType::Uint8, &[3, 5, 3], true),
+            TensorMetadata::new(DataType::Float32, &[3, 5, 1], true),
+            TensorMetadata::new(DataType::Uint8, &[], false),
+        ];
+        let Err(error) = config.prepare(&metadata) else {
+            panic!("odd logical dimensions must be declined before CUDA allocation");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("hidden width 5")
+                && message.contains("intermediate width 5")
+                && message.contains("CPU EP"),
+            "{message}"
+        );
+    }
 }

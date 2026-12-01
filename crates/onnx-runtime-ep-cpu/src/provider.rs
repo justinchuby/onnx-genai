@@ -930,6 +930,21 @@ impl ExecutionProvider for CpuExecutionProvider {
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_optimizer::OptimizationPass>> {
         let mut passes = cpu_optimization_passes();
         if self.context.registry.supports(
+            onnx_runtime_ir::routed_moe::softmax_first::OP,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+            1,
+        ) {
+            // Keep explicit source arithmetic intact until this topology pass.
+            passes.insert(
+                1,
+                Box::new(
+                    onnx_runtime_optimizer::routed_moe::softmax_first::Fusion::new(
+                        crate::kernels::routed_moe::softmax_first::admits,
+                    ),
+                ),
+            );
+        }
+        if self.context.registry.supports(
             onnx_runtime_ir::routed_moe::OP,
             onnx_runtime_ir::RUNTIME_DOMAIN,
             1,

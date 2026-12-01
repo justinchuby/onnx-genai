@@ -63,9 +63,11 @@ fn fixture_shaped(
     (
         RoutedMoe {
             k: 2,
-            alpha: 1.3,
-            beta: 0.2,
-            limit: 7.,
+            semantics: SelectedLogits {
+                alpha: 1.3,
+                beta: 0.2,
+                limit: 7.,
+            },
             first: encodings.next().unwrap(),
             down: encodings.next().unwrap(),
         },

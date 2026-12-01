@@ -56,6 +56,33 @@ fn quantized_routed_moe(ctx: &mut InferenceContext) -> Result<(), ShapeInferErro
     moe(ctx)
 }
 
+fn affine_softmax_first_moe(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    let invalid = |detail| ShapeInferError::Invalid {
+        op: ctx.node.op_type.clone(),
+        detail,
+    };
+    onnx_runtime_ir::routed_moe::softmax_first::Attributes::from_node(ctx.node).map_err(invalid)?;
+    if ctx.node.inputs.len() != 8
+        || [0, 1, 2, 3, 5, 6]
+            .iter()
+            .any(|&slot| ctx.node.inputs[slot].is_none())
+    {
+        return Err(invalid("expected eight activation/probability/bank slots with affine scales present; preserve optional zero slots".into()));
+    }
+    for slot in [0, 1] {
+        if ctx
+            .input_dtype(slot)
+            .is_some_and(|dtype| dtype != DataType::Float32)
+            || ctx.input_rank(slot).is_some_and(|rank| rank != 2)
+        {
+            return Err(invalid(format!(
+                "input {slot} must be a rank-two FLOAT activation/probability tensor"
+            )));
+        }
+    }
+    moe(ctx)
+}
+
 fn packed_moe(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(ctx.node).map_err(
         |detail| ShapeInferError::Invalid {
@@ -796,6 +823,12 @@ pub fn register(reg: &mut InferenceRegistry) {
         gather_block_quantized,
     );
     reg.register("com.microsoft", "RotaryEmbedding", 1, rotary_embedding);
+    reg.register(
+        onnx_runtime_ir::RUNTIME_DOMAIN,
+        onnx_runtime_ir::routed_moe::softmax_first::OP,
+        1,
+        affine_softmax_first_moe,
+    );
     reg.register(
         onnx_runtime_ir::RUNTIME_DOMAIN,
         onnx_runtime_ir::routed_moe::OP,

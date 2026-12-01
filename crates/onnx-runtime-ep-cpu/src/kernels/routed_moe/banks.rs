@@ -1,10 +1,11 @@
-use super::{BankFormat, error};
+use super::{BankFormat, error_for};
 use crate::kernels::host_rows::TileRows;
 use crate::kernels::{affine_bank, packed_bank};
 use onnx_runtime_ep_api::{Result, TensorMetadata, TensorView};
 use onnx_runtime_ir::DataType;
 
 pub(super) fn validate_metadata(
+    op: &'static str,
     encoding: &BankFormat,
     slots: &[TensorMetadata<'_>],
     shape: [usize; 3],
@@ -20,23 +21,30 @@ pub(super) fn validate_metadata(
         ),
         BankFormat::Packed(metadata) => {
             if slots[1].present || slots[2].present {
-                return Err(error(
+                return Err(error_for(
+                    op,
                     "GGUF banks must leave scale and zero slots absent; remove the conflicting affine inputs",
                 ));
             }
             if metadata.dtype() != DataType::Float32 || metadata.shape() != shape {
-                return Err(error(format!(
-                    "GGUF bank logical shape {:?} must match FLOAT {:?}; bind the matching encoded projection",
-                    metadata.shape(),
-                    shape
-                )));
+                return Err(error_for(
+                    op,
+                    format!(
+                        "GGUF bank logical shape {:?} must match FLOAT {:?}; bind the matching encoded projection",
+                        metadata.shape(),
+                        shape
+                    ),
+                ));
             }
             if !slots[0].present {
-                return Err(error("GGUF expert bank is absent; bind its encoded bytes"));
+                return Err(error_for(
+                    op,
+                    "GGUF expert bank is absent; bind its encoded bytes",
+                ));
             }
             metadata
                 .validate_input(slots[0].dtype, slots[0].shape)
-                .map_err(error)
+                .map_err(|e| error_for(op, e))
         }
     }
 }
@@ -51,6 +59,7 @@ pub(super) enum Bank<'a> {
 }
 impl<'a> Prepared<'a> {
     pub(super) fn new(
+        op: &'static str,
         encoding: &'a BankFormat,
         slots: &'a [TensorView<'a>],
         shape: [usize; 3],
@@ -66,7 +75,7 @@ impl<'a> Prepared<'a> {
             )
             .map(Self::Affine),
             BankFormat::Packed(metadata) => {
-                packed_bank::Prepared::new(super::OP, "packed expert bank", &slots[0], metadata)
+                packed_bank::Prepared::new(op, "packed expert bank", &slots[0], metadata)
                     .map(Self::Packed)
             }
         }
