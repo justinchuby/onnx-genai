@@ -870,6 +870,8 @@ parity. These upstream capabilities remain incomplete:
   and array spans alive; inspecting tokenizer facts does not construct a
   tokenizer or select an executable architecture. Ordinary LoRA still rejects
   unsupported `adapter.*` semantics while accepting general provenance.
+  Metadata keys and tensor names containing embedded NUL bytes are rejected,
+  matching the b12887 GGUF identifier check. Ordinary string values preserve NUL.
   The tokenizer adapter also accepts admitted HF tokenizer JSON bytes with a
   container/key source label, without a temporary file or adjacent sidecar
   reads. It owns the parsed immutable model and cached facts after the input
