@@ -155,7 +155,7 @@ fn fixture(
 #[test]
 fn half_projection_nodes_share_one_peak_without_warm_issuer_calls() {
     rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| {
-        let (mut executor,books,manager,pool)=fixture(48);
+        let (mut executor,books,manager,pool)=fixture(64);
         let before=books.admissions.load(Ordering::Relaxed);
         let control=books.reserve(Tier::Host,0,MemoryRole::Workspace {step_scoped:true},HolderId::new(99)).unwrap();
         assert_eq!(books.admissions.load(Ordering::Relaxed),before+1,"zero-byte admission positive control");drop(control);
@@ -170,7 +170,7 @@ fn half_projection_nodes_share_one_peak_without_warm_issuer_calls() {
         assert_eq!(books.used(Tier::Host),0);
         let outputs=executor.run(&[("a",&a)]).unwrap();
         assert_eq!(outputs[0].as_bytes(),half_bytes(4,0x4b00)); // (3*2 - 1)*3 - 1 = 14.
-        assert_eq!(books.used(Tier::Host),48,"max(48,40,48), never their sum");
+        assert_eq!(books.used(Tier::Host),64,"max(48+16,40+24,48+16), never their sum");
         let snapshot=manager.snapshot().unwrap();assert_eq!(snapshot.allocations.len(),1);
         let identity=snapshot.allocations[0].identity;
         let warm=books.admissions.load(Ordering::Relaxed);
@@ -178,13 +178,13 @@ fn half_projection_nodes_share_one_peak_without_warm_issuer_calls() {
             let report=executor.prepare_with_device_bindings(&[("a",&a)],&mut[]).unwrap();
             assert!(matches!(report,WorkspacePreparationReport::Deferred {..}));
             assert_eq!(executor.run(&[("a",&a)]).unwrap()[0].as_bytes(),half_bytes(4,0x4b00));
-            assert_eq!(books.used(Tier::Host),48);
+            assert_eq!(books.used(Tier::Host),64);
             assert_eq!(manager.snapshot().unwrap().allocations[0].identity,identity);
             assert_eq!(books.admissions.load(Ordering::Relaxed),warm,"serial node/tile loans must not re-enter the issuer when warm");
         }
         let oversized=input(3);
-        assert!(executor.run(&[("a",&oversized)]).is_err(),"60-byte live lane must refuse a 48-byte authority");
-        assert!(books.used(Tier::Host)<=48);
+        assert!(executor.run(&[("a",&oversized)]).is_err(),"84-byte live lane must refuse a 64-byte authority");
+        assert!(books.used(Tier::Host)<=64);
         assert_deferred_collection(&executor);
         assert_eq!(executor.run(&[("a",&a)]).unwrap()[0].as_bytes(),half_bytes(4,0x4b00));
         drop(executor);pool.trim_idle(u64::MAX).unwrap();
@@ -201,7 +201,7 @@ fn half_projection_real_zero_budget_refuses_without_charging() {
             let (mut executor, books, manager, pool) = fixture(0);
             let error = executor.run(&[("a", &input(2))]).unwrap_err().to_string();
             assert!(
-                error.contains("48") && !error.contains("prepare and pass"),
+                error.contains("64") && !error.contains("prepare and pass"),
                 "must refuse actual admission rather than lose the lane: {error}"
             );
             assert_eq!(books.used(Tier::Host), 0);

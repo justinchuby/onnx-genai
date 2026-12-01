@@ -2031,8 +2031,8 @@ workspace. Empty results need no result bytes; wide/f64 execution is unchanged.
 All A, B and bias reads finish before publishing the staged result to the actual
 output, including overlapping views. Zero-K keeps `0 * alpha` before the bias
 epilogue. Half decode, blocked batches and optional MLAS prefill write into the
-borrowed result instead of creating another result Vec. MatMul keeps its existing
-result allocation; its shared MLAS preparation now returns a prepared operation
+borrowed result instead of creating another result Vec. At that Gemm migration step, MatMul kept its existing
+result allocation; its shared MLAS preparation returns a prepared operation
 that accepts a caller-supplied destination.
 
 The allocation observer forces the generic backend and checks cold and repeated
@@ -2122,3 +2122,65 @@ Validation on Apple Silicon: 168 MatMul tests passed, with two existing timing
 tests ignored. Ten direct-f32 tests passed with MLAS enabled. Default/MLAS
 all-target strict Clippy and x86_64-apple-darwin cross-check passed; no native
 x86 or CUDA execution was available.
+
+### MatMul-family complete result ownership
+
+Nonwide MatMul, FusedMatMulBias and FusedGemm now compose a complete result
+layout with the existing phase-only capability. `ResultPlan` explicitly selects
+`Direct` or `Workspace` storage, never a destination address. Workspace layout
+is the sum of the simultaneously live f32 result and required half phase, with
+alignment; native NN packing stays optional in the preferred tier. A complete
+preferred bind may fall back to a complete valid minimum. During execution, no matrix payload or
+weight builder runs before that outer bind succeeds.
+
+`BoundResult` initializes staged storage before lending f32 references, runs all
+computation and epilogues against it, then publishes actual Y only on success.
+Eligible disjoint f32 outputs use their existing backing instead of reserving
+another result. This also permits safe direct half computations that fully
+prepare operands before writing. The fallible Apple noncontiguous constant-half
+rescue keeps staging: its mandatory contiguous-copy admission may fail after a
+BNNS attempt, so it cannot publish actual Y early. One shared predicate decides
+this route in planning, execution and result ownership.
+
+Input overlap uses validated complete physical stride spans, including padded
+and negative-stride views; logical element bytes are insufficient for the raw
+half/rescue readers. Direct destinations retain aligned/addressable origin checks
+and bias disjointness. Empty outputs return before raw GEMV/cache construction
+while preserving typed Host descriptor checks. Nonempty K0 staged results are
+funded and start at +0 before unchanged bias/rounding/Relu epilogues. Metadata
+preparation is deferred because metadata alone does not prove live output
+aliasing/alignment; absent live outputs conservatively plan a staged result.
+
+Decode, half GEMM and shared dense projection helpers now accept caller-supplied
+result slices. Their old production Vec-return interfaces are removed. MLAS
+prefill already accepts a destination. Existing Attention callers explicitly
+retain their score/value buffers at the true owner and lend those buffers to the
+new helpers; their complete storage migration remains separate work. Einsum's
+materialized canonical accumulator retains a phase-only capability, while its
+direct MatMul delegation receives the complete result-plus-phase requirement.
+
+Workspace telemetry reports the chosen complete layout capacity, not touched
+bytes, an allocator charge or RSS. The real sequential half Session fixture now
+uses max(48+16,40+24,48+16)=64 Host bytes in one managed owner, rather than hiding
+result Vecs outside its former 48-byte phase peak. A dynamic 84-byte requirement
+refuses a 64-byte authority. Repeated runs retain owner identity and no warm
+issuer admissions. A separate 4096-cycle owner reuse test observes even zero-byte
+claim/refund callbacks via positive controls and verifies refund after trimming.
+
+The result-sized Rust allocation observer forces the Generic f32 backend and
+runs cold/repeated strided-output MatMul/FusedMatMulBias/FusedGemm for f32, f16
+and bf16 inputs. Caller storage and the complete loan are outside observation;
+a positive result-sized allocation proves the counter is armed. It does not
+cover native allocator activity, small metadata, arbitrary operand widening or
+bias conversion payloads. No latency, zero-overhead or RSS improvement follows
+from these functional allocation/resource checks.
+
+Final Apple Silicon validation: 174 MatMul tests, 18 fused tests, 33 Einsum
+tests, three allocation-observer tests and all 513 Session tests passed. With
+MLAS enabled, 192 MatMul tests and 18 fused tests passed. Two existing timing
+tests were ignored in each MatMul configuration. Default/MLAS all-target strict
+Clippy and x86_64-apple-darwin cross-check passed. The actual CPU plugin was rebuilt
+and real ORT matrix-family conformance passed all ten cases with no fallback
+(eight repeated with changed activations); real f32/f16/mixed-case Einsum and
+batched MatMul also passed without fallback. No native x86 or CUDA execution was
+available. These are correctness/resource checks, not timing measurements.

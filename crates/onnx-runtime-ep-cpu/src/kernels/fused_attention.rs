@@ -22,7 +22,7 @@
 //!   `Transpose` that produced `Kᵀ`.
 //!
 //! Every stage reuses a shared single-source-of-truth helper: the batched
-//! [`matmul_dense`](super::matmul::matmul_dense) GEMM for both `Q·Kᵀ` and
+//! [`matmul_dense_into`](super::matmul::matmul_dense_into) GEMM for both `Q·Kᵀ` and
 //! `probs·V`, and
 //! [`scale_mask_softmax_rows`](super::softmax::scale_mask_softmax_rows) for the
 //! scale/mask/softmax stage — the same numerically-stable (max-subtract)
@@ -39,7 +39,7 @@ use onnx_runtime_ir::{DataType, Node, broadcast_shapes, compute_contiguous_strid
 
 use super::add::broadcast_effective_strides;
 use super::check_arity;
-use super::matmul::{matmul_dense, operation::OperationPlan};
+use super::matmul::{matmul_dense_into, operation::OperationPlan};
 use super::softmax::{MaskPlan, scale_mask_softmax_rows};
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
 use crate::strided::numel;
@@ -294,8 +294,9 @@ impl FusedAttentionKernel {
             // capability retires before the value capability borrows the same lane.
             let mut execution = unsafe { plan.score.bind(phase) }?;
             if self.k_transposed {
-                let s = matmul_dense(q, k, &mut execution)?;
                 let shape = matmul_result_shape(q.shape, k.shape, "Q·K")?;
+                let mut s = vec![0.; numel(&shape)];
+                matmul_dense_into(q, k, &mut s, &mut execution)?;
                 (s, shape)
             } else {
                 let rank = k.shape.len();
@@ -305,8 +306,9 @@ impl FusedAttentionKernel {
                 kt_strides.swap(rank - 2, rank - 1);
                 let kt = TensorView::new(k.data, k.dtype, &kt_shape, &kt_strides, k.device)
                     .with_byte_offset(k.byte_offset);
-                let s = matmul_dense(q, &kt, &mut execution)?;
                 let shape = matmul_result_shape(q.shape, &kt_shape, "Q·Kᵀ")?;
+                let mut s = vec![0.; numel(&shape)];
+                matmul_dense_into(q, &kt, &mut s, &mut execution)?;
                 (s, shape)
             }
         };
@@ -362,7 +364,9 @@ impl FusedAttentionKernel {
         );
         // SAFETY: all score-stage workers joined and its capability was dropped.
         let mut execution = unsafe { plan.value.bind(phase) }?;
-        let out = matmul_dense(&probs_view, v, &mut execution)?;
+        let shape = matmul_result_shape(probs_view.shape, v.shape, "probabilities·V")?;
+        let mut out = vec![0.; numel(&shape)];
+        matmul_dense_into(&probs_view, v, &mut out, &mut execution)?;
         write_dense_f32_narrow("FusedAttention", &mut outputs[0], &out)
     }
 }

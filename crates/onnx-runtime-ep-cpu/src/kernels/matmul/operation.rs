@@ -32,6 +32,32 @@ pub(super) fn select_dense(
     DenseSelection::Half(format)
 }
 
+/// The noncontiguous constant-half rescue may admit a required copy after
+/// attempting BNNS. It must keep a staged result until that fallback succeeds.
+pub(super) fn constant_half_rescue(
+    a: &TensorView,
+    b: &TensorView,
+    geom: &MatMulGeometry,
+    constant: bool,
+) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        constant
+            && a.dtype == DataType::Float16
+            && b.dtype == DataType::Float16
+            && a.is_contiguous()
+            && !b.is_contiguous()
+            && geom.m >= 2
+            && half_source::aligned_host(a)
+            && half_source::aligned_host(b)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = (a, b, geom, constant);
+        false
+    }
+}
+
 /// This describes which decode entry points the caller actually executes.
 /// The matrix gate applies only to Apple's projection helper; x86's shared
 /// helper admits promoted vector inputs too.
@@ -168,15 +194,7 @@ impl OperationPlan {
         }
         let _ = (decode_enabled, decode, constant_rescue);
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if constant_rescue
-            && a.dtype == DataType::Float16
-            && b.dtype == DataType::Float16
-            && a.is_contiguous()
-            && half_source::aligned_host(a)
-            && half_source::aligned_host(b)
-            && !b.is_contiguous()
-            && geom.m >= 2
-        {
+        if constant_half_rescue(a, b, geom, constant_rescue) {
             return Self::tile(HalfFormat::F16, geom);
         }
         Self::dense(a, b, geom, backend)
@@ -277,6 +295,162 @@ pub(super) fn apple_decode_metadata(a: &TensorView, b: &TensorView, k: usize, n:
         && b.is_contiguous()
         && k.checked_mul(n) == Some(b.numel())
         && a.numel() == k
+}
+
+/// A caller-owned tensor or an operation-owned complete result. This choice
+/// never implies an implicit allocation or caches a destination address.
+pub(crate) enum ResultStorage {
+    Direct(usize),
+    Workspace(usize),
+}
+pub(crate) struct ResultPlan {
+    phase: OperationPlan,
+    storage: ResultStorage,
+    minimum: WorkspaceLayout<2>,
+    preferred: WorkspaceLayout<2>,
+}
+pub(crate) struct BoundResult<'p, 's> {
+    phase: BoundOperation<'p, 's>,
+    result: Option<ProjectionScratch<'s>>,
+    len: usize,
+    bytes: usize,
+}
+impl ResultPlan {
+    pub(crate) fn new(phase: OperationPlan, storage: ResultStorage) -> Result<Self> {
+        use std::alloc::Layout;
+        let result = match storage {
+            ResultStorage::Direct(_) => Layout::new::<[f32; 0]>(),
+            ResultStorage::Workspace(len) => Layout::array::<f32>(len).map_err(|_| EpError::KernelFailed(format!(
+                "matrix result of {len} f32 values exceeds addressable workspace; reduce the output shape"
+            )))?,
+        };
+        let region = |layout: WorkspaceLayout<1>| {
+            Layout::from_size_align(layout.bytes(), layout.alignment()).map_err(|_| {
+                EpError::KernelFailed(
+                    "matrix phase exceeds addressable workspace; reduce matrix dimensions".into(),
+                )
+            })
+        };
+        let minimum = WorkspaceLayout::new([result, region(phase.minimum)?])?;
+        let preferred = region(phase.preferred)
+            .and_then(|phase| WorkspaceLayout::new([result, phase]))
+            .unwrap_or(minimum);
+        Ok(Self {
+            phase,
+            storage,
+            minimum,
+            preferred,
+        })
+    }
+    pub(crate) fn requirement(&self) -> WorkspaceRequirement {
+        WorkspaceRequirement {
+            capacity: CapacityRange::new(
+                self.minimum.bytes() as u64,
+                self.preferred.bytes() as u64,
+            )
+            .expect("preferred includes the complete result and required phase"),
+            alignment: self.minimum.alignment(),
+            ..WorkspaceRequirement::NONE
+        }
+    }
+    /// # Safety
+    /// The complete Host loan is exclusive, disjoint from all tensor views and
+    /// live until every blocking callback returns.
+    pub(crate) unsafe fn bind<'p, 's>(
+        &'p self,
+        offer: Option<WorkspaceView>,
+    ) -> Result<BoundResult<'p, 's>> {
+        let preferred = if offer.map_or(0, |v| v.bytes()) >= self.preferred.bytes() {
+            self.preferred.bind(offer).ok()
+        } else {
+            None
+        };
+        let (layout, [result, phase]) = if let Some(regions) = preferred {
+            (self.preferred, regions)
+        } else {
+            (
+                self.minimum,
+                self.minimum
+                    .bind(offer)
+                    .map_err(|source| EpError::Backend {
+                        operation: "bind complete matrix result and computation workspace",
+                        source: Box::new(source),
+                    })?,
+            )
+        };
+        let len = match self.storage {
+            ResultStorage::Direct(len) | ResultStorage::Workspace(len) => len,
+        };
+        let result = match self.storage {
+            ResultStorage::Direct(_) => None,
+            ResultStorage::Workspace(_) => {
+                // SAFETY: the outer bind proved this result region exclusive
+                // and disjoint from the simultaneously live computation phase.
+                let [scratch] = unsafe {
+                    ProjectionScratch::bind_layout(
+                        "matrix staged result",
+                        WorkspaceLayout::new([std::alloc::Layout::array::<f32>(len)
+                            .expect("planned result is addressable")])?,
+                        Some(result),
+                    )
+                }?;
+                Some(scratch)
+            }
+        };
+        // SAFETY: the outer layout lends the independent complete phase.
+        let phase_bytes = phase.bytes();
+        let phase = unsafe { self.phase.bind(Some(phase)) }?;
+        debug_assert_eq!(
+            phase.bytes(),
+            phase_bytes,
+            "outer result layout must bind the same complete phase tier"
+        );
+        Ok(BoundResult {
+            phase,
+            result,
+            len,
+            bytes: layout.bytes(),
+        })
+    }
+}
+impl BoundResult<'_, '_> {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+    /// # Safety
+    /// A Direct destination must satisfy the caller's live direct-output
+    /// eligibility proof, including disjointness from every borrowed source.
+    /// Workspace destinations require only the exclusive loan proved at bind.
+    pub(crate) unsafe fn with_output<T>(
+        &mut self,
+        op: &str,
+        output: &mut TensorMut,
+        compute: impl FnOnce(&mut [f32], &mut BoundOperation<'_, '_>) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(result) = &mut self.result {
+            let values = result.zeroed_prefix(self.len)?;
+            let value = compute(values, &mut self.phase)?;
+            crate::dtype::write_dense_f32_narrow(op, output, values)?;
+            Ok(value)
+        } else {
+            crate::dtype::validate_host_output(op, output)?;
+            if output.numel() != self.len {
+                return Err(EpError::KernelFailed(format!(
+                    "{op}: output element count {} does not match result length {}; bind the complete result shape",
+                    output.numel(),
+                    self.len
+                )));
+            }
+            if self.len == 0 {
+                return compute(&mut [], &mut self.phase);
+            }
+            // SAFETY: caller's live eligibility proof gives aligned contiguous
+            // addressable f32 storage, with no source overlap; count is checked.
+            let values =
+                unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<f32>(), self.len) };
+            compute(values, &mut self.phase)
+        }
+    }
 }
 
 #[cfg(test)]

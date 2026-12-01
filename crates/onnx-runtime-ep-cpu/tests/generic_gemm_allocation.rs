@@ -305,3 +305,150 @@ fn gemm_uses_admitted_result_staging_without_tensor_sized_allocations() {
         }
     });
 }
+
+#[test]
+fn projection_results_use_the_complete_loan_for_strided_publication() {
+    const TEST: &str = "projection_results_use_the_complete_loan_for_strided_publication";
+    if std::env::var_os("NXRT_PROJECTION_RESULT_ALLOCATION_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("NXRT_PROJECTION_RESULT_ALLOCATION_CHILD", "1")
+            .env("NXRT_CPU_GEMM_BACKEND", "generic")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("test {TEST} ... ok")));
+        return;
+    }
+    use onnx_runtime_ep_api::{OutputMetadata, TensorMetadata, WorkspaceView};
+    use onnx_runtime_ep_cpu::kernels::{
+        fused_gemm::FusedGemmKernel, fused_matmul_bias::FusedMatMulBiasKernel,
+    };
+    let (m, k, n) = (128usize, 3usize, 129usize);
+    let a_shape = [m, k];
+    let b_shape = [k, n];
+    let y_shape = [m, n];
+    let bias_shape = [n];
+    let a_strides = [k as i64, 1];
+    let b_strides = [n as i64, 1];
+    let y_strides = [(n + 1) as i64, 1];
+    let bias_strides = [1];
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .start_handler(|_| PARTICIPANT.with(|v| v.set(true)))
+        .build()
+        .unwrap();
+    pool.install(|| {
+        assert!(
+            observed_bytes(|| {
+                std::hint::black_box(vec![0u8; m * n * 4]);
+            }) >= m * n * 4,
+            "result-sized positive control"
+        );
+        for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+            let a32 = vec![0.5f32; m * k];
+            let b32 = vec![0.25f32; k * n];
+            let bias = vec![0.125f32; n];
+            let encode = |x| {
+                if dtype == DataType::Float16 {
+                    half::f16::from_f32(x).to_bits()
+                } else {
+                    half::bf16::from_f32(x).to_bits()
+                }
+            };
+            let a16 = vec![encode(0.5); m * k];
+            let b16 = vec![encode(0.25); k * n];
+            let a = if dtype == DataType::Float32 {
+                a32.as_ptr().cast()
+            } else {
+                a16.as_ptr().cast()
+            };
+            let b = if dtype == DataType::Float32 {
+                b32.as_ptr().cast()
+            } else {
+                b16.as_ptr().cast()
+            };
+            for kind in 0..3 {
+                let kernel: Box<dyn Kernel> = match kind {
+                    0 => Box::new(MatMulKernel::default()),
+                    1 => Box::new(FusedMatMulBiasKernel::default()),
+                    _ => Box::new(FusedGemmKernel::default()),
+                };
+                let mut inputs = vec![
+                    TensorView::new(DevicePtr(a), dtype, &a_shape, &a_strides, DeviceId::cpu()),
+                    TensorView::new(DevicePtr(b), dtype, &b_shape, &b_strides, DeviceId::cpu()),
+                ];
+                if kind != 0 {
+                    inputs.push(TensorView::new(
+                        DevicePtr(bias.as_ptr().cast()),
+                        DataType::Float32,
+                        &bias_shape,
+                        &bias_strides,
+                        DeviceId::cpu(),
+                    ));
+                }
+                let metadata: Vec<_> = inputs
+                    .iter()
+                    .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
+                    .collect();
+                let mut output = vec![123f32; m * (n + 1)];
+                let req = kernel
+                    .workspace_requirement_for_execution(
+                        &inputs,
+                        &[TensorMut::new(
+                            DevicePtrMut(output.as_mut_ptr().cast()),
+                            DataType::Float32,
+                            &y_shape,
+                            &y_strides,
+                            DeviceId::cpu(),
+                        )],
+                        &metadata,
+                        &[OutputMetadata::tensor(DataType::Float32, &y_shape)],
+                        None,
+                    )
+                    .unwrap()
+                    .require_ready()
+                    .unwrap();
+                assert!(req.capacity.minimum() >= (m * n * 4) as u64);
+                let mut backing = vec![0u128; (req.capacity.preferred() as usize).div_ceil(16)];
+                let loan = WorkspaceView::new(
+                    DevicePtrMut(backing.as_mut_ptr().cast()),
+                    req.capacity.preferred() as usize,
+                );
+                for _ in 0..3 {
+                    output.fill(123.);
+                    let mut out = TensorMut::new(
+                        DevicePtrMut(output.as_mut_ptr().cast()),
+                        DataType::Float32,
+                        &y_shape,
+                        &y_strides,
+                        DeviceId::cpu(),
+                    );
+                    let bytes = observed_bytes(|| {
+                        kernel
+                            .execute_with_workspace(
+                                &inputs,
+                                std::slice::from_mut(&mut out),
+                                Some(loan),
+                            )
+                            .unwrap()
+                    });
+                    assert_eq!(
+                        bytes, 0,
+                        "kind={kind} dtype={dtype:?}: no additional result-sized Rust allocation"
+                    );
+                    let expected: f32 = if kind == 0 { 0.375 } else { 0.5 };
+                    for row in output.chunks_exact(n + 1) {
+                        assert!(row[..n].iter().all(|v| v.to_bits() == expected.to_bits()));
+                        assert_eq!(row[n], 123.);
+                    }
+                }
+            }
+        }
+    });
+}
