@@ -8350,3 +8350,30 @@ fn dft_real_inverse_shapes_match_implicit_explicit_and_unknown_controls() {
             .all(|d| d.as_const().is_none())
     );
 }
+
+#[test]
+fn affine_softmax_first_moe_preserves_shape_and_checks_its_contract() {
+    let op = onnx_runtime_ir::routed_moe::softmax_first::OP;
+    let mut n = with_domain(node(op, 8, 1), onnx_runtime_ir::RUNTIME_DOMAIN);
+    for (name, value) in [
+        ("k", 2),
+        ("first_block", 16),
+        ("first_zero", 7),
+        ("down_block", 16),
+        ("down_zero", 7),
+    ] {
+        n.attributes.insert(name.into(), Attribute::Int(value));
+    }
+    let mut inputs = vec![NodeIo::default(); 8];
+    inputs[0] = f32in(vec![sym(0), c(16)]);
+    inputs[1] = f32in(vec![sym(0), c(3)]);
+    assert_eq!(out_shape(&run(&n, inputs.clone(), 1)), vec![sym(0), c(16)]);
+    inputs[1] = tin(DataType::Float16, vec![sym(0), c(3)]);
+    assert_invalid(try_run(&n, inputs, 1).unwrap_err(), op, "rank-two FLOAT");
+    n.inputs[3] = None;
+    assert_invalid(
+        try_run(&n, vec![NodeIo::default(); 8], 1).unwrap_err(),
+        op,
+        "affine scales present",
+    );
+}

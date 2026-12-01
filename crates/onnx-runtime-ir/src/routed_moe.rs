@@ -197,3 +197,6 @@ mod tests {
         }
     }
 }
+
+/// Full-axis-probability routing with contiguous gate/up halves.
+pub mod softmax_first;

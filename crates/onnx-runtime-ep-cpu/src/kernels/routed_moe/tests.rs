@@ -11,14 +11,16 @@ fn workspace_bytes(floats: usize, experts: usize) -> usize {
 fn kernel(k: usize) -> RoutedMoe {
     RoutedMoe {
         k,
-        alpha: 1.3,
-        beta: 0.2,
-        limit: 7.,
+        semantics: SelectedLogits {
+            alpha: 1.3,
+            beta: 0.2,
+            limit: 7.,
+        },
         first: BankFormat::Affine { block: 2, zero: 7 },
         down: BankFormat::Affine { block: 2, zero: 7 },
     }
 }
-fn fixture() -> [Owned; 8] {
+pub(super) fn fixture() -> [Owned; 8] {
     [
         Owned::f32(&[2, 4], &[1., -2., 3., -4., 2., 0., -1., 3.]),
         Owned::f32(&[2, 3], &[1., 1., 1., 0., -20., 2.]),
@@ -37,7 +39,7 @@ fn fixture() -> [Owned; 8] {
     ]
 }
 fn requirement(
-    k: &RoutedMoe,
+    k: &dyn Kernel,
     inputs: &[TensorView],
     outputs: &[TensorMut],
 ) -> WorkspaceRequirement {
@@ -158,13 +160,16 @@ fn reference(kernel: &RoutedMoe, inputs: &[TensorView], outputs: &mut [TensorMut
                 let row = expert * inter2 + col * 2;
                 let gate = first.dot(row, token);
                 // ONNX Min propagates NaN, unlike f32::min.
-                let gate = if gate > kernel.limit {
-                    kernel.limit
+                let gate = if gate > kernel.semantics.limit {
+                    kernel.semantics.limit
                 } else {
                     gate
                 };
-                let up = first.dot(row + 1, token).clamp(-kernel.limit, kernel.limit) + kernel.beta;
-                let z = kernel.alpha * gate;
+                let up = first
+                    .dot(row + 1, token)
+                    .clamp(-kernel.semantics.limit, kernel.semantics.limit)
+                    + kernel.semantics.beta;
+                let z = kernel.semantics.alpha * gate;
                 let exp = (-z.abs()).exp();
                 let sigmoid = if z >= 0.0 {
                     1.0 / (1.0 + exp)
@@ -383,78 +388,93 @@ fn one_retained_moe_workspace_has_no_warm_issuer_callbacks_and_trims_exactly() {
         HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
     };
     use std::sync::Arc;
-    let expected = workspace_bytes(16, 3);
-    let books = Arc::new(RecordingGovernor::new_host(expected as u64));
-    let manager = ProcessMemoryManager::new().unwrap();
-    let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
-    let resources =
-        crate::CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
-            .unwrap()
-            .with_workspace_pool(pool.clone())
-            .unwrap();
-    let provider = crate::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
-    let k = kernel(2);
-    let f = fixture();
-    let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
-    let mut y = Owned::zeros_f32(&[2, 4]);
-    let request = requirement(&k, &inputs, &[y.view_mut()]);
-    assert_eq!(request.capacity.minimum(), expected as u64);
-    let first = provider
-        .allocate_workspace(
-            onnx_runtime_ep_api::CapacityRange::exact((expected) as u64),
-            request.alignment,
-            request.role(),
+    let kernels: [(Box<dyn Kernel>, usize); 2] = [
+        (Box::new(kernel(2)), workspace_bytes(16, 3)),
+        (
+            Box::new(RoutedMoe {
+                k: 2,
+                semantics: SoftmaxFirst,
+                first: BankFormat::Affine { block: 2, zero: 7 },
+                down: BankFormat::Affine { block: 2, zero: 7 },
+            }),
+            workspace_bytes(60, 7),
+        ),
+    ];
+    for (k, expected) in kernels {
+        let books = Arc::new(RecordingGovernor::new_host(expected as u64));
+        let manager = ProcessMemoryManager::new().unwrap();
+        let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+        let resources = crate::CpuMemoryResources::new(
+            books.weight_memory(HolderId::new(13)),
+            Default::default(),
         )
+        .unwrap()
+        .with_workspace_pool(pool.clone())
         .unwrap();
-    let identity = first.managed_owner().unwrap().identity();
-    assert!(
-        provider
-            .allocate_workspace(
-                onnx_runtime_ep_api::CapacityRange::exact((expected) as u64),
-                request.alignment,
-                request.role()
-            )
-            .is_err()
-    );
-    provider.deallocate_workspace(first).unwrap();
-    let before = (books.claims(), books.releases());
-    drop(
-        books
-            .reserve(Tier::Host, 0, request.role(), HolderId::new(99))
-            .unwrap(),
-    );
-    books.probe_zero_release();
-    assert_eq!(
-        (books.claims(), books.releases()),
-        (before.0 + 1, before.1 + 1)
-    );
-    let calls = (books.claims(), books.releases());
-    for _ in 0..4096 {
-        let request = requirement(&k, &inputs, &[y.view_mut()]);
+        let provider = crate::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
+        let f = fixture();
+        let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
+        let mut y = Owned::zeros_f32(&[2, 4]);
+        let request = requirement(k.as_ref(), &inputs, &[y.view_mut()]);
         assert_eq!(request.capacity.minimum(), expected as u64);
-        let mut allocation = provider
+        let first = provider
             .allocate_workspace(
                 onnx_runtime_ep_api::CapacityRange::exact((expected) as u64),
                 request.alignment,
                 request.role(),
             )
             .unwrap();
-        assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
-        let workspace = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
-        k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(workspace))
-            .unwrap();
-        provider.deallocate_workspace(allocation).unwrap();
+        let identity = first.managed_owner().unwrap().identity();
+        assert!(
+            provider
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact((expected) as u64),
+                    request.alignment,
+                    request.role()
+                )
+                .is_err()
+        );
+        provider.deallocate_workspace(first).unwrap();
+        let before = (books.claims(), books.releases());
+        drop(
+            books
+                .reserve(Tier::Host, 0, request.role(), HolderId::new(99))
+                .unwrap(),
+        );
+        books.probe_zero_release();
+        assert_eq!(
+            (books.claims(), books.releases()),
+            (before.0 + 1, before.1 + 1)
+        );
+        let calls = (books.claims(), books.releases());
+        for _ in 0..4096 {
+            let request = requirement(k.as_ref(), &inputs, &[y.view_mut()]);
+            assert_eq!(request.capacity.minimum(), expected as u64);
+            let mut allocation = provider
+                .allocate_workspace(
+                    onnx_runtime_ep_api::CapacityRange::exact((expected) as u64),
+                    request.alignment,
+                    request.role(),
+                )
+                .unwrap();
+            assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
+            let workspace =
+                WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
+            k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(workspace))
+                .unwrap();
+            provider.deallocate_workspace(allocation).unwrap();
+        }
+        assert_eq!(
+            (books.claims(), books.releases()),
+            calls,
+            "including zero-byte callbacks"
+        );
+        assert_eq!(books.used(Tier::Host), expected as u64);
+        assert!(y.to_f32().iter().all(|v| v.is_finite()));
+        pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
     }
-    assert_eq!(
-        (books.claims(), books.releases()),
-        calls,
-        "including zero-byte callbacks"
-    );
-    assert_eq!(books.used(Tier::Host), expected as u64);
-    assert!(y.to_f32().iter().all(|v| v.is_finite()));
-    pool.trim_idle(u64::MAX).unwrap();
-    assert_eq!(books.used(Tier::Host), 0);
-    assert_eq!(manager.process_used(Tier::Host), 0);
 }
 
 #[test]

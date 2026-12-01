@@ -24,7 +24,7 @@ impl SealedLaunchAccess {
 }
 
 pub mod activations;
-mod affine_moe;
+pub(crate) mod affine_moe;
 pub mod argreduce;
 pub mod attention;
 pub mod batch_normalization;
@@ -827,7 +827,7 @@ pub fn build_cuda_registry(runtime: Arc<CudaRuntime>) -> OpRegistry {
 pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<CudaRuntime>) {
     reg.register(
         OpKey::new(
-            onnx_runtime_optimizer::routed_moe::softmax_first::OP,
+            onnx_runtime_ir::routed_moe::softmax_first::OP,
             onnx_runtime_ir::RUNTIME_DOMAIN,
             1,
         ),

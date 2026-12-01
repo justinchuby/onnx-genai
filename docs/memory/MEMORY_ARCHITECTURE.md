@@ -273,6 +273,27 @@ also fuse when removing a static unit axis leaves exactly the router's token
 dimension, as in `[1,T,H]` or `[T,1,H]`. General symbolic products, repeated
 symbols and nonunit symbolic factors are not inferred by this matcher.
 
+The CPU also fuses the full-axis-Softmax-first affine grouped topology into
+`pkg.nxrt._private::AffineSoftmaxFirstMoE`. Full-axis Softmax remains outside;
+the fused operation ranks its rounded probabilities without renormalizing.
+It shares routed-MoE geometry, bank preparation, complete binding and final Y
+publication, with a separate typed mathematical policy. Its one operation lane
+holds three complete `T*k*I` float phases, `T*k` selected weights, staged Y,
+required activation/probability row snapshots and `E+T*k` indices. Keeping the
+whole activation phase lets it invoke the source CPU Exp primitive with the
+same SIMD dispatch length and tail. The negated gate is retained across Exp and
+negated back exactly for the source division numerator. This avoids substituting
+a different sigmoid or adding a fourth activation buffer.
+
+This topology uses contiguous gate/up halves and an unmasked, slot-ordered
+combine from +0: zero probability still multiplies a nonfinite expert result.
+CUDA declares its existing warp/footprint bounds inside the CUDA backend; CPU
+admits its own phase layout and has no warp-sized route limit. Affine logical
+depths may be odd on CPU; a trailing packed high nibble is padding. CUDA keeps
+its even-depth constraint in its own admission and runtime preparation. No token or
+expert independently acquires quota or scratch. These ownership and arithmetic
+contracts are not latency or whole-process-memory measurements.
+
 For the native CPU provider, a fitting Step workspace owner is shared by the
 sequential nodes of one execution. At completion the executor returns it to the
 CPU pool; the next run checks it out again. CPU does not expose the executor

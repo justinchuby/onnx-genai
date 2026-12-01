@@ -21,18 +21,22 @@ struct Actual<'a> {
 
 pub(crate) struct Factory;
 
-struct RoutedMoe {
-    k: usize,
+struct SelectedLogits {
     alpha: f32,
     beta: f32,
     limit: f32,
+}
+struct SoftmaxFirst;
+struct RoutedMoe<S = SelectedLogits> {
+    k: usize,
+    semantics: S,
     first: BankFormat,
     down: BankFormat,
 }
 
 impl KernelFactory for Factory {
     fn create(&self, n: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        RoutedMoe::parse(n).map(|config| Box::new(config) as Box<dyn Kernel>)
+        RoutedMoe::<SelectedLogits>::parse(n).map(|config| Box::new(config) as Box<dyn Kernel>)
     }
 
     fn unsupported_reason(
@@ -42,11 +46,13 @@ impl KernelFactory for Factory {
         _input_shapes: &[Shape],
         _input_dtypes: &[DataType],
     ) -> Option<String> {
-        RoutedMoe::parse(node).err().map(|error| error.to_string())
+        RoutedMoe::<SelectedLogits>::parse(node)
+            .err()
+            .map(|error| error.to_string())
     }
 }
 
-impl RoutedMoe {
+impl RoutedMoe<SelectedLogits> {
     fn parse(n: &Node) -> Result<Self> {
         if let Some(key) = n.attributes.keys().find(|key| {
             !matches!(
@@ -85,21 +91,26 @@ impl RoutedMoe {
         }
         Ok(Self {
             k: positive("k")?,
-            alpha: float("alpha")?,
-            beta: float("beta")?,
-            limit,
+            semantics: SelectedLogits {
+                alpha: float("alpha")?,
+                beta: float("beta")?,
+                limit,
+            },
             first: BankFormat::from_node(n, "first").map_err(error)?,
             down: BankFormat::from_node(n, "down").map_err(error)?,
         })
     }
 }
 
-impl RoutedMoe {
+impl<S: Semantics> RoutedMoe<S> {
+    fn error(message: impl std::fmt::Display) -> EpError {
+        error_for(S::OP, message)
+    }
     // Empty token batches still validate descriptors and affine scale values,
     // but never construct row loans, decode packed blocks, or request scratch.
     fn validate_empty(&self, inputs: &[TensorView], out: &TensorMut, g: &Geometry) -> Result<()> {
         for (name, view) in [("X", &inputs[0]), ("router", &inputs[1])] {
-            crate::strided::validate_host_storage::<f32>(OP, name, view)?;
+            crate::strided::validate_host_storage::<f32>(S::OP, name, view)?;
         }
         let output = TensorView::new(
             DevicePtr(out.data.0.cast_const()),
@@ -109,7 +120,7 @@ impl RoutedMoe {
             out.device,
         )
         .with_byte_offset(out.byte_offset);
-        crate::strided::validate_host_storage::<f32>(OP, "Y", &output)?;
+        crate::strided::validate_host_storage::<f32>(S::OP, "Y", &output)?;
         let (first, down) = self.prepare_banks(inputs, g)?;
         for (name, bank) in [
             ("first expert bank (inputs 2..4)", first),
@@ -118,7 +129,8 @@ impl RoutedMoe {
             // Packed preparation has already checked the complete descriptor.
             // Only affine encodings have payload-level scale invariants.
             if let Prepared::Affine(bank) = bank {
-                bank.validate().map_err(|e| error(format!("{name}: {e}")))?;
+                bank.validate()
+                    .map_err(|e| Self::error(format!("{name}: {e}")))?;
             }
         }
         Ok(())
@@ -128,14 +140,20 @@ impl RoutedMoe {
         inputs: &'a [TensorView<'a>],
         g: &Geometry,
     ) -> Result<(Prepared<'a>, Prepared<'a>)> {
-        let first = Prepared::new(&self.first, &inputs[2..5], [g.experts, g.inter2, g.hidden])
-            .map_err(|e| error(format!("first expert bank (inputs 2..4): {e}")))?;
+        let first = Prepared::new(
+            S::OP,
+            &self.first,
+            &inputs[2..5],
+            [g.experts, g.inter2, g.hidden],
+        )
+        .map_err(|e| Self::error(format!("first expert bank (inputs 2..4): {e}")))?;
         let down = Prepared::new(
+            S::OP,
             &self.down,
             &inputs[5..8],
             [g.experts, g.hidden, g.intermediate],
         )
-        .map_err(|e| error(format!("down expert bank (inputs 5..7): {e}")))?;
+        .map_err(|e| Self::error(format!("down expert bank (inputs 5..7): {e}")))?;
         Ok((first, down))
     }
     fn actual<'a>(
@@ -144,8 +162,8 @@ impl RoutedMoe {
         out: &TensorMut,
         g: &Geometry,
     ) -> Result<Actual<'a>> {
-        let x = Rows::new(OP, "X", &inputs[0])?;
-        let router = Rows::new(OP, "router", &inputs[1])?;
+        let x = Rows::new(S::OP, "X", &inputs[0])?;
+        let router = Rows::new(S::OP, "router", &inputs[1])?;
         let output = TensorView::new(
             DevicePtr(out.data.0.cast_const()),
             out.dtype,
@@ -154,7 +172,7 @@ impl RoutedMoe {
             out.device,
         )
         .with_byte_offset(out.byte_offset);
-        crate::strided::validate_host_storage::<f32>(OP, "Y", &output)?;
+        crate::strided::validate_host_storage::<f32>(S::OP, "Y", &output)?;
         let (first, down) = self.prepare_banks(inputs, g)?;
         Ok(Actual {
             x,
@@ -182,83 +200,79 @@ impl RoutedMoe {
             return self.validate_empty(inputs, &outputs[0], &g);
         }
         let actual = self.actual(inputs, &outputs[0], &g)?;
-        if g.tokens > 1
-            && (matches!(self.first, BankFormat::Packed(_))
-                || matches!(self.down, BankFormat::Packed(_)))
-            && let Some(tile) = tiles::TilePlan::select(
-                &g,
-                self.k,
-                actual.x.scratch_len(),
-                actual.router.scratch_len(),
-                workspace,
-            )?
-        {
-            return tile.run(self, &g, actual, workspace, &mut outputs[0]);
-        }
-        let plan = g.plan(self.k, actual.x.scratch_len(), actual.router.scratch_len())?;
+        S::execute(self, &g, actual, workspace, &mut outputs[0])
+    }
+    fn run_serial(
+        &self,
+        g: &Geometry,
+        actual: Actual<'_>,
+        workspace: Option<WorkspaceView>,
+        output: &mut TensorMut,
+    ) -> Result<()> {
+        let plan = S::plan(
+            g,
+            self.k,
+            actual.x.scratch_len(),
+            actual.router.scratch_len(),
+        )?;
         // SAFETY: execution owner supplies exclusive Host workspace disjoint
         // from tensors. Complete binding precedes every source value read.
         unsafe {
             plan.with_buffers(
                 workspace,
-                |[
-                    y,
-                    x_scratch,
-                    router_scratch,
-                    selected_logits,
-                    probabilities,
-                    activated,
-                ],
-                 indices| {
-                    let first = actual
-                        .first
-                        .validate()
-                        .map_err(|e| error(format!("first expert bank (inputs 2..4): {e}")))?;
+                |[y, x_scratch, router_scratch, phase_a, phase_b, phase_c], indices| {
+                    let first = actual.first.validate().map_err(|e| {
+                        Self::error(format!("first expert bank (inputs 2..4): {e}"))
+                    })?;
                     let down = actual
                         .down
                         .validate()
-                        .map_err(|e| error(format!("down expert bank (inputs 5..7): {e}")))?;
+                        .map_err(|e| Self::error(format!("down expert bank (inputs 5..7): {e}")))?;
                     // Resolve the encoding pair once, outside all token/expert/
                     // column loops. The shared core is statically dispatched.
                     let buffers = [
                         &mut *y,
                         x_scratch,
                         router_scratch,
-                        selected_logits,
-                        probabilities,
-                        activated,
+                        phase_a,
+                        phase_b,
+                        phase_c,
                     ];
                     match (first, down) {
-                        (Bank::Affine(first), Bank::Affine(down)) => self.compute(
-                            &g,
+                        (Bank::Affine(first), Bank::Affine(down)) => S::compute(
+                            self,
+                            g,
                             (&actual.x, &actual.router),
                             (&first, &down),
                             buffers,
                             indices,
                         )?,
-                        (Bank::Affine(first), Bank::Packed(down)) => self.compute(
-                            &g,
+                        (Bank::Affine(first), Bank::Packed(down)) => S::compute(
+                            self,
+                            g,
                             (&actual.x, &actual.router),
                             (&first, &down),
                             buffers,
                             indices,
                         )?,
-                        (Bank::Packed(first), Bank::Affine(down)) => self.compute(
-                            &g,
+                        (Bank::Packed(first), Bank::Affine(down)) => S::compute(
+                            self,
+                            g,
                             (&actual.x, &actual.router),
                             (&first, &down),
                             buffers,
                             indices,
                         )?,
-                        (Bank::Packed(first), Bank::Packed(down)) => self.compute(
-                            &g,
+                        (Bank::Packed(first), Bank::Packed(down)) => S::compute(
+                            self,
+                            g,
                             (&actual.x, &actual.router),
                             (&first, &down),
                             buffers,
                             indices,
                         )?,
                     }
-                    super::write_dense_f32(&mut outputs[0], y)
+                    super::write_dense_f32(output, y)
                 },
             )
         }
@@ -287,9 +301,13 @@ impl RoutedMoe {
     }
     fn activate(&self, gate: f32, up: f32) -> f32 {
         // ONNX Min propagates NaN, unlike f32::min.
-        let gate = if gate > self.limit { self.limit } else { gate };
-        let up = up.clamp(-self.limit, self.limit) + self.beta;
-        let z = self.alpha * gate;
+        let gate = if gate > self.semantics.limit {
+            self.semantics.limit
+        } else {
+            gate
+        };
+        let up = up.clamp(-self.semantics.limit, self.semantics.limit) + self.semantics.beta;
+        let z = self.semantics.alpha * gate;
         let exp = (-z.abs()).exp();
         let sigmoid = if z >= 0.0 {
             1.0 / (1.0 + exp)
@@ -366,7 +384,7 @@ impl RoutedMoe {
         Ok(())
     }
 }
-impl Kernel for RoutedMoe {
+impl<S: Semantics> Kernel for RoutedMoe<S> {
     fn supports_strided_input(&self, index: usize) -> bool {
         index < 8
             && match index {
@@ -384,7 +402,7 @@ impl Kernel for RoutedMoe {
         if g.tokens == 0 {
             return Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE));
         }
-        g.conservative(self.k)?;
+        S::plan(&g, self.k, g.hidden, g.experts)?;
         Ok(WorkspacePreparation::Deferred)
     }
     fn workspace_requirement_for_execution(
@@ -401,7 +419,7 @@ impl Kernel for RoutedMoe {
                 if !view.is_absent() != meta.present
                     || meta.present && (view.dtype != meta.dtype || view.shape != meta.shape)
                 {
-                    return Err(error(format!(
+                    return Err(Self::error(format!(
                         "input {index} differs from prepared metadata; refresh workspace for the actual bindings"
                     )));
                 }
@@ -410,7 +428,7 @@ impl Kernel for RoutedMoe {
                 || outputs[0].dtype != DataType::Float32
                 || outputs[0].shape != metadata[0].shape
             {
-                return Err(error(
+                return Err(Self::error(
                     "Y differs from prepared FLOAT X geometry; bind a matching output and refresh metadata",
                 ));
             }
@@ -423,14 +441,7 @@ impl Kernel for RoutedMoe {
             let actual = self.actual(inputs, &outputs[0], &g)?;
             let x_row = actual.x.scratch_len();
             let router_row = actual.router.scratch_len();
-            let mut requirement = g.plan(self.k, x_row, router_row)?.requirement();
-            if g.tokens > 1
-                && (matches!(self.first, BankFormat::Packed(_))
-                    || matches!(self.down, BankFormat::Packed(_)))
-            {
-                requirement.capacity =
-                    tiles::TilePlan::preferred_capacity(&g, self.k, x_row, router_row)?;
-            }
+            let requirement = S::requirement(self, &g, x_row, router_row)?;
             return Ok(WorkspaceExecutionPreparation::Ready(requirement));
         }
         if g.tokens == 0 {
@@ -439,7 +450,7 @@ impl Kernel for RoutedMoe {
             ));
         }
         Ok(WorkspaceExecutionPreparation::Ready(
-            g.conservative(self.k)?.requirement(),
+            S::plan(&g, self.k, g.hidden, g.experts)?.requirement(),
         ))
     }
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
@@ -455,9 +466,107 @@ impl Kernel for RoutedMoe {
     }
 }
 
-fn error(message: impl std::fmt::Display) -> EpError {
-    EpError::KernelFailed(format!("{OP}: {message}"))
+fn error_for(op: &str, message: impl std::fmt::Display) -> EpError {
+    EpError::KernelFailed(format!("{op}: {message}"))
 }
+fn error(message: impl std::fmt::Display) -> EpError {
+    error_for(OP, message)
+}
+
+trait Semantics: Sized + Send + Sync + 'static {
+    const OP: &'static str;
+    const ACTIVATION_RANKS: &'static [usize];
+    fn plan(
+        g: &Geometry,
+        k: usize,
+        x_row: usize,
+        router_row: usize,
+    ) -> Result<super::typed_workspace::ValueIndexWorkspace<f32, 6>>;
+    fn requirement(
+        config: &RoutedMoe<Self>,
+        g: &Geometry,
+        x_row: usize,
+        router_row: usize,
+    ) -> Result<WorkspaceRequirement> {
+        Ok(Self::plan(g, config.k, x_row, router_row)?.requirement())
+    }
+    fn execute(
+        config: &RoutedMoe<Self>,
+        g: &Geometry,
+        actual: Actual<'_>,
+        workspace: Option<WorkspaceView>,
+        output: &mut TensorMut,
+    ) -> Result<()>;
+    fn compute<A: Dot, B: Dot>(
+        config: &RoutedMoe<Self>,
+        g: &Geometry,
+        rows: (&Rows<'_>, &Rows<'_>),
+        banks: (&A, &B),
+        buffers: [&mut [f32]; 6],
+        indices: &mut [usize],
+    ) -> Result<()>;
+}
+impl Semantics for SelectedLogits {
+    const OP: &'static str = OP;
+    const ACTIVATION_RANKS: &'static [usize] = &[2, 3];
+    fn plan(
+        g: &Geometry,
+        k: usize,
+        x_row: usize,
+        router_row: usize,
+    ) -> Result<super::typed_workspace::ValueIndexWorkspace<f32, 6>> {
+        g.plan(k, x_row, router_row)
+    }
+    fn requirement(
+        config: &RoutedMoe<Self>,
+        g: &Geometry,
+        x_row: usize,
+        router_row: usize,
+    ) -> Result<WorkspaceRequirement> {
+        let mut requirement = g.plan(config.k, x_row, router_row)?.requirement();
+        if g.tokens > 1
+            && (matches!(config.first, BankFormat::Packed(_))
+                || matches!(config.down, BankFormat::Packed(_)))
+        {
+            requirement.capacity =
+                tiles::TilePlan::preferred_capacity(g, config.k, x_row, router_row)?;
+        }
+        Ok(requirement)
+    }
+    fn execute(
+        config: &RoutedMoe<Self>,
+        g: &Geometry,
+        actual: Actual<'_>,
+        workspace: Option<WorkspaceView>,
+        output: &mut TensorMut,
+    ) -> Result<()> {
+        if g.tokens > 1
+            && (matches!(config.first, BankFormat::Packed(_))
+                || matches!(config.down, BankFormat::Packed(_)))
+            && let Some(tile) = tiles::TilePlan::select(
+                g,
+                config.k,
+                actual.x.scratch_len(),
+                actual.router.scratch_len(),
+                workspace,
+            )?
+        {
+            return tile.run(config, g, actual, workspace, output);
+        }
+        config.run_serial(g, actual, workspace, output)
+    }
+    fn compute<A: Dot, B: Dot>(
+        config: &RoutedMoe<Self>,
+        g: &Geometry,
+        rows: (&Rows<'_>, &Rows<'_>),
+        banks: (&A, &B),
+        buffers: [&mut [f32]; 6],
+        indices: &mut [usize],
+    ) -> Result<()> {
+        config.compute(g, rows, banks, buffers, indices)
+    }
+}
+pub(crate) mod softmax_first;
 
 #[cfg(test)]
 mod tests {
@@ -468,9 +577,11 @@ mod tests {
     fn malformed_scale_reports_the_actual_projection_before_output_writes() {
         let kernel = RoutedMoe {
             k: 1,
-            alpha: 1.,
-            beta: 0.,
-            limit: 7.,
+            semantics: SelectedLogits {
+                alpha: 1.,
+                beta: 0.,
+                limit: 7.,
+            },
             first: BankFormat::Affine { block: 1, zero: 7 },
             down: BankFormat::Affine { block: 1, zero: 7 },
         };

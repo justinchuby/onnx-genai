@@ -1,14 +1,21 @@
-//! Bias-free FLOAT split-bank expert dispatch from Mobius's opset-29 grouped lowering.
+//! Bias-free FLOAT split-bank expert dispatch from standard opset-29 grouped projections.
 //! Keep the standard full-axis Softmax materialized: TopK must rank its rounded
 //! probabilities, not its logits (distinct logits can round to the same probability).
 
 use super::*;
 
-pub const OP: &str = "AffineSoftmaxFirstMoE";
-/// The native combine maps a token's selected routes onto one CUDA warp.
-pub const MAX_ROUTES_PER_TOKEN: usize = 32;
+use onnx_runtime_ir::routed_moe::softmax_first::{DispatchGeometry, OP};
 
-pub struct Fusion;
+pub struct Fusion {
+    admit: fn(DispatchGeometry) -> bool,
+}
+impl Fusion {
+    /// Targets declare physical resource/launch admission; the shared matcher
+    /// always validates logical geometry before consulting this capability.
+    pub fn new(admit: fn(DispatchGeometry) -> bool) -> Self {
+        Self { admit }
+    }
+}
 
 impl OptimizationPass for Fusion {
     fn name(&self) -> &str {
@@ -28,7 +35,7 @@ impl OptimizationPass for Fusion {
             let Some(root) = g.try_node(id).filter(|n| n.op_type == "ReduceSum") else {
                 continue;
             };
-            let Ok((region, replacement, out)) = candidate(g, ctx, root) else {
+            let Ok((region, replacement, out)) = candidate(g, ctx, root, self.admit) else {
                 continue;
             };
             let mut closed: Vec<_> = order
@@ -49,39 +56,6 @@ impl OptimizationPass for Fusion {
         }
         Ok(())
     }
-}
-
-/// Geometry shared by rewrite admission and CUDA workspace preparation.
-/// All products used for element/byte addresses fit on the host and device.
-pub fn route_extent(
-    tokens: usize,
-    k: usize,
-    experts: usize,
-    hidden: usize,
-    inter: usize,
-) -> Option<usize> {
-    if tokens == 0 || k == 0 || k > experts || k > MAX_ROUTES_PER_TOKEN || hidden == 0 || inter == 0
-    {
-        return None;
-    }
-    let routes = tokens.checked_mul(k)?;
-    let activation = routes.checked_mul(inter)?;
-    let output_bytes = tokens.checked_mul(hidden)?.checked_mul(4)?;
-    let bytes = routes
-        .checked_mul(12)?
-        .checked_add(activation.checked_mul(4)?)?
-        .checked_add(output_bytes)?
-        .checked_add(4)?;
-    for (a, b) in [
-        (tokens, experts),
-        (experts, hidden.checked_mul(2)?.checked_mul(inter)?),
-    ] {
-        if a.checked_mul(b)?.checked_mul(4)? > isize::MAX as usize {
-            return None;
-        }
-    }
-    let alignment = align_of::<i64>().max(align_of::<f32>());
-    (bytes.checked_next_multiple_of(alignment)? <= isize::MAX as usize).then_some(routes)
 }
 
 fn producer<'a>(g: &'a Graph, v: ValueId, op: &str) -> std::result::Result<&'a Node, &'static str> {
@@ -112,6 +86,7 @@ fn candidate(
     g: &Graph,
     ctx: &PassContext,
     root: &Node,
+    admit: fn(DispatchGeometry) -> bool,
 ) -> std::result::Result<(HashSet<NodeId>, Node, ValueId), &'static str> {
     require(root, "ReduceSum", &[("keepdims", 0)])?;
     let [Some(out)] = root.outputs.as_slice() else {
@@ -183,7 +158,7 @@ fn candidate(
         return Err("TopK probabilities must be [tokens, experts]");
     };
     let e = i64::try_from(experts).map_err(|_| "expert count exceeds INT64")?;
-    // The pinned export flattens the router and may surround it with no-op FLOAT casts.
+    // Expert-axis-preserving router reshapes may be surrounded by identity FLOAT casts.
     // These nodes remain live, preserving the exact values read by the standard TopK.
     let prob_source = without_cast(probabilities)?;
     let source = if let Ok(reshape) = producer(g, prob_source, "Reshape") {
@@ -263,8 +238,17 @@ fn candidate(
     let k = literal(g, ctx, kv)
         .and_then(|v| usize::try_from(*v.first()?).ok())
         .ok_or("expected static TopK K")?;
-    let routes = route_extent(tokens, k, experts, h, i)
-        .ok_or("invalid or unaddressable CUDA MoE geometry")?;
+    let geometry = DispatchGeometry {
+        tokens,
+        k,
+        experts,
+        hidden: h,
+        intermediate: i,
+    };
+    let routes = geometry
+        .checked_routes()
+        .filter(|_| admit(geometry))
+        .ok_or("invalid logical geometry or target resource/launch admission")?;
     let (kh, hh, ih) = (
         i64::try_from(k).map_err(|_| "TopK K exceeds INT64")?,
         i64::try_from(h).map_err(|_| "hidden exceeds INT64")?,
@@ -316,9 +300,7 @@ fn candidate(
         },
     ] = [&p1.encoding, &p2.encoding]
     else {
-        return Err(
-            "softmax-first CUDA fusion requires affine UINT4 banks; retain packed projections",
-        );
+        return Err("softmax-first fusion requires affine UINT4 banks; retain packed projections");
     };
     let first_scale = p1.slots[1].ok_or("first affine projection is missing scales")?;
     let down_scale = p2.slots[1].ok_or("down affine projection is missing scales")?;
@@ -327,8 +309,7 @@ fn candidate(
         (&p2, h, *down_block, down_scale),
     ] {
         let blocks = p.depth / block;
-        if !p.depth.is_multiple_of(2)
-            || dims(p.codes).as_deref() != Some(&[experts, width, p.depth / 2])
+        if dims(p.codes).as_deref() != Some(&[experts, width, p.depth.div_ceil(2)])
             || !float(scale)
             || dims(scale).as_deref() != Some(&[experts, width, blocks])
             || p.slots[2].is_some_and(|z| {

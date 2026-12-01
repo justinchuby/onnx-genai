@@ -439,6 +439,52 @@ fn opset_28_29_and_affine_rules_resolve_through_the_plugin() {
         ],
         &[2, 2, 3],
     );
+    let mut softmax_moe = node(
+        onnx_runtime_ir::routed_moe::softmax_first::OP,
+        8,
+        &[
+            ("k", 2),
+            ("first_block", 1),
+            ("first_zero", 7),
+            ("down_block", 1),
+            ("down_zero", 7),
+        ],
+        1,
+    );
+    softmax_moe.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
+    softmax_moe.inputs[4] = None;
+    softmax_moe.inputs[7] = None;
+    let first_codes = [0u8; 48];
+    let scales = [1f32; 96];
+    shape_only(
+        &softmax_moe,
+        &[
+            a,
+            view(DataType::Float32, &[2, 3], &[3, 1], f.as_ptr().cast()),
+            view(
+                DataType::Uint8,
+                &[3, 8, 2],
+                &[16, 2, 1],
+                first_codes.as_ptr(),
+            ),
+            view(
+                DataType::Float32,
+                &[3, 8, 4],
+                &[32, 4, 1],
+                scales.as_ptr().cast(),
+            ),
+            TensorView::absent(DataType::Undefined),
+            view(DataType::Uint8, &[3, 4, 2], &[8, 2, 1], codes.as_ptr()),
+            view(
+                DataType::Float32,
+                &[3, 4, 4],
+                &[16, 4, 1],
+                scales.as_ptr().cast(),
+            ),
+            TensorView::absent(DataType::Undefined),
+        ],
+        &[2, 4],
+    );
 }
 
 #[test]
