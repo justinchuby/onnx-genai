@@ -838,7 +838,11 @@
         "audio_feature_statistics_retry",
         "audio_feature_statistics_contracts",
         "native_audio_feature_statistics",
-        "audio_composed_feature_statistics"
+        "audio_composed_feature_statistics",
+        "tokenizer_memory_json_model",
+        "tokenizer_memory_json_sidecars",
+        "tokenizer_memory_json_errors",
+        "tokenizer_sidecar_io_context"
       ],
       "remaining": [
         "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 nonunit-rate/composition/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
@@ -8333,6 +8337,62 @@
       "execution_contract": "Source-linked borrowed GGUF metadata inspection only until revision-bound execution; not executable graph import, tokenizer construction, inference or HTTP acceptance.",
       "assertions": "Retained UINT32 alignment/quantization facts preserve canonical tensor payload bounds and reject incorrectly typed framing configuration.",
       "source_markers": []
+    },
+    "tokenizer_memory_json_model": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-ort/src/tokenizer.rs",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "target": "lib",
+      "test": "tokenizer::in_memory_source_tests::in_memory_json_preserves_policy_and_cached_facts_after_source_drop",
+      "required_features": [],
+      "execution_contract": "Source-linked in-memory tokenizer construction only until exact revision-bound execution; not GGML vocabulary conversion, loaded GGUF graph or HTTP acceptance.",
+      "assertions": "Known token IDs, independent add-special/parse-special policies, shared immutable clones and exact cached facts survive source destruction.",
+      "source_markers": [
+        "in_memory_json_preserves_policy_and_cached_facts_after_source_drop"
+      ]
+    },
+    "tokenizer_memory_json_sidecars": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-ort/src/tokenizer.rs",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "target": "lib",
+      "test": "tokenizer::in_memory_source_tests::in_memory_json_never_uses_file_sidecars_or_legacy_eos_spellings",
+      "required_features": [],
+      "execution_contract": "Source-linked in-memory tokenizer construction only until exact revision-bound execution; not GGML vocabulary conversion, loaded GGUF graph or HTTP acceptance.",
+      "assertions": "Diagnostic labels never authorize path/sidecar IO; explicit memory construction leaves legacy EOS empty while file construction retains its old sidecar policy.",
+      "source_markers": [
+        "in_memory_json_never_uses_file_sidecars_or_legacy_eos_spellings"
+      ]
+    },
+    "tokenizer_memory_json_errors": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-ort/src/tokenizer.rs",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "target": "lib",
+      "test": "tokenizer::in_memory_source_tests::in_memory_json_errors_name_source_and_allow_a_valid_retry",
+      "required_features": [],
+      "execution_contract": "Source-linked in-memory tokenizer construction only until exact revision-bound execution; not GGML vocabulary conversion, loaded GGUF graph or HTTP acceptance.",
+      "assertions": "Malformed JSON identifies the container/key with repair guidance; blank labels are rejected and subsequent valid construction succeeds.",
+      "source_markers": [
+        "in_memory_json_errors_name_source_and_allow_a_valid_retry"
+      ]
+    },
+    "tokenizer_sidecar_io_context": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-ort/src/tokenizer.rs",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "target": "lib",
+      "test": "tokenizer::in_memory_source_tests::tokenizer_sidecar_read_error_retains_path_and_original_io_cause",
+      "required_features": [],
+      "execution_contract": "Source-linked in-memory tokenizer construction only until exact revision-bound execution; not GGML vocabulary conversion, loaded GGUF graph or HTTP acceptance.",
+      "assertions": "File-side legacy metadata read failures preserve actual missing path and original IO error kind behind operation context.",
+      "source_markers": [
+        "tokenizer_sidecar_read_error_retains_path_and_original_io_cause"
+      ]
     }
   },
   "routes": [

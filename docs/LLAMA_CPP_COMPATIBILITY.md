@@ -870,6 +870,13 @@ parity. These upstream capabilities remain incomplete:
   and array spans alive; inspecting tokenizer facts does not construct a
   tokenizer or select an executable architecture. Ordinary LoRA still rejects
   unsupported `adapter.*` semantics while accepting general provenance.
+  The tokenizer adapter also accepts admitted HF tokenizer JSON bytes with a
+  container/key source label, without a temporary file or adjacent sidecar
+  reads. It owns the parsed immutable model and cached facts after the input
+  bytes are dropped. Memory construction does not infer legacy EOS spellings;
+  new packages declare their numeric special-token facts separately. This
+  input API is a prerequisite; GGML vocabulary conversion and raw GGUF graph
+  admission remain separate work.
 
 `/v1/systemone` executes text/structured-state decision profiles, with explicit
 model-authored prompting, calibration outputs, variants and answer policies.
