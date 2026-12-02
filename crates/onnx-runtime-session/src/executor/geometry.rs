@@ -13,43 +13,23 @@ pub(super) fn view_bounds(
 ) -> Result<()> {
     let esize = dtype.byte_size();
     if dtype.is_sub_byte() {
-        if shape.len() != strides.len() {
-            return Err(SessionError::from(
-                onnx_runtime_ep_api::EpError::InvalidTensorView {
-                    reason: format!(
-                        "rank mismatch: shape {} dims, strides {}",
-                        shape.len(),
-                        strides.len()
-                    ),
-                },
-            ));
-        }
-        if shape.contains(&0) {
+        let Some(range) = onnx_runtime_ir::ViewElementRange::new(shape, strides).map_err(
+            |error| match error {
+                onnx_runtime_ir::ViewElementRangeError::Overflow { .. } => {
+                    SessionError::ShapeOverflow {
+                        value: "sub-byte tensor view element range".into(),
+                        dims: shape.to_vec(),
+                    }
+                }
+                _ => SessionError::from(onnx_runtime_ep_api::EpError::InvalidTensorView {
+                    reason: error.to_string(),
+                }),
+            },
+        )?
+        else {
             return Ok(());
-        }
-        let mut min_element = 0_i128;
-        let mut max_element = 0_i128;
-        for (&dim, &stride) in shape.iter().zip(strides) {
-            let extent = ((dim - 1) as i128).checked_mul(stride as i128);
-            let Some(extent) = extent else {
-                return Err(SessionError::ShapeOverflow {
-                    value: "sub-byte tensor view element range".to_string(),
-                    dims: shape.to_vec(),
-                });
-            };
-            let bound = if extent < 0 {
-                &mut min_element
-            } else {
-                &mut max_element
-            };
-            let Some(next) = bound.checked_add(extent) else {
-                return Err(SessionError::ShapeOverflow {
-                    value: "sub-byte tensor view element range".to_string(),
-                    dims: shape.to_vec(),
-                });
-            };
-            *bound = next;
-        }
+        };
+        let (min_element, max_element) = (range.minimum(), range.maximum());
         let bits = dtype.bit_size() as i128;
         let origin = (byte_offset as i128).checked_mul(8);
         let lo = origin.and_then(|origin| {
