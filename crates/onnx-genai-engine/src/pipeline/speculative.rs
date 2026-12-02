@@ -3187,7 +3187,7 @@ impl WorkflowRuntime {
         for cell in &plan.contract.rollback_state {
             if self.plan.workflow.state.get(cell).is_some_and(|state| {
                 state.scope == onnx_genai_metadata::WorkflowStateScope::Session
-            }) && let Some(value) = committed.get(&(session_id.to_string(), cell.clone()))
+            }) && let Some(value) = committed.get_cell(session_id, cell)
             {
                 state.insert(cell.clone(), clone_value(value)?);
             }
@@ -3209,31 +3209,26 @@ impl WorkflowRuntime {
         let Some(session_id) = session_id else {
             return Ok(());
         };
-        let writes = plan
-            .contract
-            .rollback_state
-            .iter()
-            .filter(|cell| {
-                self.plan.workflow.state.get(*cell).is_some_and(|state| {
-                    state.scope == onnx_genai_metadata::WorkflowStateScope::Session
-                })
+        let scope = &self.worker.session_allocation_scope;
+        let mut writes = super::session_tables::StagedSessionWrites::new(scope);
+        for cell in plan.contract.rollback_state.iter().filter(|cell| {
+            self.plan.workflow.state.get(*cell).is_some_and(|state| {
+                state.scope == onnx_genai_metadata::WorkflowStateScope::Session
             })
-            .map(|cell| {
-                Ok((
-                    (session_id.to_string(), cell.clone()),
-                    clone_value(state.get(cell).with_context(|| {
-                        format!("DFlash commit has no transaction-local state '{cell}'")
-                    })?)?,
-                ))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let mut committed = self.worker.session_state.borrow_mut();
-        committed
-            .try_reserve(writes.len())
-            .context("failed to reserve the DFlash session-state commit write set")?;
-        for (identity, value) in writes {
-            committed.insert(identity, value);
+        }) {
+            let value = state.get(cell).with_context(|| {
+                format!("DFlash commit has no transaction-local state '{cell}'")
+            })?;
+            writes.push(
+                super::session_tables::PreparedSessionKey::cell(scope, session_id, cell)?,
+                super::WorkflowStateValue::capture(value, scope)?,
+            )?;
         }
+        self.worker
+            .session_state
+            .borrow_mut()
+            .prepare(writes)?
+            .publish();
         Ok(())
     }
 

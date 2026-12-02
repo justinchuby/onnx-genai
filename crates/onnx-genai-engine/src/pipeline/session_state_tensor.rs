@@ -1,5 +1,7 @@
 //! Admitted, aligned host payloads for durable workflow state copies.
-use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray};
+use crate::{
+    ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, ProcessorExternalAdmission,
+};
 use anyhow::Context;
 use onnx_genai_ort::{DataType, MemoryInfo, Value};
 use std::io::Read;
@@ -11,8 +13,28 @@ pub(super) struct SessionStateTensor {
     bytes: usize,
     shape: Vec<i64>,
     dtype: DataType,
+    scope: ProcessorAllocationScope,
+    // Owned shape and boxed capsule backing drop before this admission.
+    _descriptors: ProcessorExternalAdmission,
 }
 impl SessionStateTensor {
+    fn descriptor_bytes(rank: usize) -> anyhow::Result<u64> {
+        // Box-to-Arc conversion holds two capsule allocations at its peak.
+        // This conservative owner envelope remains attached to the capsule;
+        // Value's distinct shape vector has a separate late-dropping grant.
+        let header = (2 * std::mem::size_of::<usize>())
+            .checked_next_multiple_of(std::mem::align_of::<Self>())
+            .context("workflow owner Arc header alignment overflows")?;
+        let bytes = rank
+            .checked_mul(std::mem::size_of::<i64>())
+            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Self>().checked_mul(2)?))
+            .and_then(|bytes| bytes.checked_add(header))
+            .context(
+                "workflow state shape/capsule descriptor size overflows; reduce the declared rank",
+            )?;
+        Ok(u64::try_from(bytes)?)
+    }
+
     pub(super) fn capture(value: &Value, scope: &ProcessorAllocationScope) -> anyhow::Result<Self> {
         let source = value.as_raw_bytes().context("capture workflow state requires explicit Host residency; transfer device state through an admitted device participant")?;
         let expected = Self::payload_bytes(value.shape(), value.dtype())?;
@@ -48,6 +70,21 @@ impl SessionStateTensor {
         scope: &ProcessorAllocationScope,
     ) -> anyhow::Result<Self> {
         let bytes = Self::payload_bytes(shape, dtype)?;
+        let mut descriptors = scope.reserve_external(
+            Self::descriptor_bytes(shape.len())?, ProcessorAllocationRole::History,
+        ).context("admit workflow state shape and boxed capsule descriptors before copying; release Host headroom")?;
+        let mut owned_shape = Vec::new();
+        owned_shape
+            .try_reserve_exact(shape.len())
+            .context("reserve pre-admitted workflow state shape dimensions")?;
+        owned_shape.extend_from_slice(shape);
+        let actual = Self::descriptor_bytes(owned_shape.capacity())?;
+        anyhow::ensure!(
+            actual <= descriptors.bytes(),
+            "workflow state shape capacity {actual} exceeds admitted {} bytes; retry with exact-capacity descriptor storage",
+            descriptors.bytes()
+        );
+        descriptors.shrink_to(actual);
         let words = bytes
             .checked_add(7)
             .context("workflow state alignment padding overflows; reduce the state footprint")?
@@ -69,20 +106,59 @@ impl SessionStateTensor {
         Ok(Self {
             words: storage,
             bytes,
-            shape: shape.to_vec(),
+            shape: owned_shape,
             dtype,
+            scope: scope.clone(),
+            _descriptors: descriptors,
         })
     }
-    pub(super) fn into_value(mut self) -> anyhow::Result<Value> {
+    pub(super) fn into_state_value(mut self) -> anyhow::Result<WorkflowStateValue> {
         let pointer = self.words.as_mut_slice().as_mut_ptr().cast();
-        let shape = self.shape.clone();
+        let shape_bytes = self
+            .shape
+            .len()
+            .checked_mul(std::mem::size_of::<i64>())
+            .context("workflow publication shape size overflows; reduce the declared rank")?;
+        let descriptors = self
+            .scope
+            .reserve_external(
+                u64::try_from(shape_bytes)?,
+                ProcessorAllocationRole::History,
+            )
+            .context("admit durable workflow Value shape before constructing its owning view")?;
+        let value_scope = self.scope.clone();
+        let mut temporary = self
+            .scope
+            .reserve_external(
+                u64::try_from(shape_bytes)?,
+                ProcessorAllocationRole::Scratch,
+            )
+            .context(
+                "admit temporary workflow publication shape before copying; release Host headroom",
+            )?;
+        let mut shape = Vec::new();
+        shape
+            .try_reserve_exact(self.shape.len())
+            .context("reserve admitted workflow publication shape")?;
+        shape.extend_from_slice(&self.shape);
+        let actual = u64::try_from(
+            shape
+                .capacity()
+                .checked_mul(std::mem::size_of::<i64>())
+                .context("workflow publication shape capacity overflows")?,
+        )?;
+        anyhow::ensure!(
+            actual <= temporary.bytes(),
+            "workflow publication shape capacity exceeds its admitted bytes; retry exact-capacity storage"
+        );
+        temporary.shrink_to(actual);
         let dtype = self.dtype;
         let bytes = self.bytes;
         let memory = MemoryInfo::cpu()?;
         // SAFETY: the carrier is aligned for all supported scalar dtypes and
         // remains allocated by the complete owning capsule retained in Value.
         // Payload length/shape and canonical Bool bits were validated above.
-        unsafe {
+        let value = unsafe {
             Value::from_external_memory_with_owner(
                 pointer,
                 bytes,
@@ -92,7 +168,82 @@ impl SessionStateTensor {
                 Box::new(self),
             )
         }
-        .context("publish admitted workflow state tensor without detaching its capacity owner")
+        .context("publish admitted workflow state tensor without detaching its capacity owner")?;
+        WorkflowStateValue::fund(descriptors, value_scope, value)
+    }
+}
+
+/// Durable session value whose distinct owned shape backing remains charged.
+/// Payload memory is retained by Value's actual opaque allocation owner.
+pub struct WorkflowStateValue {
+    value: Value,
+    scope: ProcessorAllocationScope,
+    _descriptors: ProcessorExternalAdmission,
+}
+impl std::fmt::Debug for WorkflowStateValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkflowStateValue")
+            .field("shape", &self.value.shape())
+            .field("dtype", &self.value.dtype())
+            .finish_non_exhaustive()
+    }
+}
+impl std::ops::Deref for WorkflowStateValue {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        &self.value
+    }
+}
+impl WorkflowStateValue {
+    // Parameters drop backwards: Value backing precedes its grant on error.
+    fn fund(
+        mut descriptors: ProcessorExternalAdmission,
+        scope: ProcessorAllocationScope,
+        value: Value,
+    ) -> anyhow::Result<Self> {
+        let actual = u64::try_from(value.owned_descriptor_allocation_bytes()?)?;
+        anyhow::ensure!(
+            actual <= descriptors.bytes(),
+            "durable workflow Value shape capacity {actual} exceeds its admitted {} bytes; retry exact-capacity shape storage",
+            descriptors.bytes()
+        );
+        descriptors.shrink_to(actual);
+        Ok(Self {
+            value,
+            scope,
+            _descriptors: descriptors,
+        })
+    }
+    pub(super) fn capture(value: &Value, scope: &ProcessorAllocationScope) -> anyhow::Result<Self> {
+        if value.is_host_accessible() {
+            return SessionStateTensor::capture(value, scope)?.into_state_value();
+        }
+        // Keep the existing owning device participant. This is not a new
+        // device payload copy or an advertisement of CPU-portable support.
+        let shape_bytes = value.owned_descriptor_allocation_bytes()?;
+        let descriptors = scope.reserve_external(
+            u64::try_from(shape_bytes)?,
+            ProcessorAllocationRole::History,
+        )?;
+        let view = value.try_alias_clone().context("device workflow state has no owning provider; retain an explicit admitted device participant")??;
+        Self::fund(descriptors, scope.clone(), view)
+    }
+    pub(super) fn try_clone(&self, scope: &ProcessorAllocationScope) -> anyhow::Result<Self> {
+        if !self.scope.same_scope(scope) && self.value.is_host_accessible() {
+            return Self::capture(&self.value, scope);
+        }
+        let shape_bytes = self.value.owned_descriptor_allocation_bytes()?;
+        let descriptors = scope
+            .reserve_external(
+                u64::try_from(shape_bytes)?,
+                ProcessorAllocationRole::History,
+            )
+            .context("admit new durable workflow alias shape before copying")?;
+        let view = self
+            .value
+            .try_alias_clone()
+            .context("durable workflow state lost its actual backing owner; reload the worker")??;
+        Self::fund(descriptors, scope.clone(), view)
     }
 }
 
@@ -111,7 +262,9 @@ mod tests {
             SessionStateTensor::read_from(&mut reader, &[-1], DataType::Uint8, &denied).is_err()
         );
         assert_eq!(reader.position(), 0, "shape validation must precede reads");
-        let scope = ProcessorAllocationScope::standalone(24);
+        let scope = ProcessorAllocationScope::standalone(
+            SessionStateTensor::descriptor_bytes(1).unwrap() + 24 + 16,
+        );
         let mut short = std::io::Cursor::new(vec![1_u8; 16]);
         let error = SessionStateTensor::read_from(&mut short, &[17], DataType::Uint8, &scope)
             .err()
@@ -119,7 +272,7 @@ mod tests {
         assert!(format!("{error:#}").contains("untruncated state file"));
         let value = SessionStateTensor::read_from(&mut reader, &[17], DataType::Uint8, &scope)
             .unwrap()
-            .into_value()
+            .into_state_value()
             .unwrap();
         assert_eq!(value.as_raw_bytes().unwrap(), &[7_u8; 17]);
         drop(value);
@@ -130,7 +283,7 @@ mod tests {
         let value =
             SessionStateTensor::read_from(&mut &b"\x00\x01"[..], &[2], DataType::Bool, &scope)
                 .unwrap()
-                .into_value()
+                .into_state_value()
                 .unwrap();
         assert_eq!(value.as_raw_bytes().unwrap(), &[0, 1]);
     }
@@ -165,10 +318,15 @@ mod tests {
                     })
                     .collect();
                 let input = Value::from_raw_bytes(bytes.clone(), &shape, dtype).unwrap();
-                let scope = ProcessorAllocationScope::standalone(1024);
+                let payload_capacity =
+                    n.div_ceil(std::mem::size_of::<u64>()) * std::mem::size_of::<u64>();
+                let shape_peak = shape.len() * 2 * std::mem::size_of::<i64>();
+                let budget = SessionStateTensor::descriptor_bytes(shape.len()).unwrap()
+                    + u64::try_from(payload_capacity + shape_peak).unwrap();
+                let scope = ProcessorAllocationScope::standalone(budget);
                 let output = SessionStateTensor::capture(&input, &scope)
                     .unwrap()
-                    .into_value()
+                    .into_state_value()
                     .unwrap();
                 drop(input);
                 assert_eq!(output.dtype(), dtype);
@@ -177,33 +335,89 @@ mod tests {
                 if n != 0 {
                     assert_eq!(output.data_ptr_addr().unwrap() % dtype.align_of(), 0);
                 }
+                drop(output);
+                assert_eq!(
+                    scope
+                        .memory_governor()
+                        .used(onnx_runtime_memory_api::Tier::Host),
+                    0
+                );
             }
         }
     }
     #[test]
     fn denied_capture_preserves_source_and_value_retains_then_refunds_capacity() {
-        let scope = ProcessorAllocationScope::standalone(16);
+        let descriptors = SessionStateTensor::descriptor_bytes(1).unwrap();
+        let denied = ProcessorAllocationScope::standalone(descriptors + 16);
         let too_large = Value::from_raw_bytes(vec![7; 17], &[17], DataType::Uint8).unwrap();
-        let error = match SessionStateTensor::capture(&too_large, &scope) {
+        let error = match SessionStateTensor::capture(&too_large, &denied) {
             Err(error) => error,
             Ok(_) => panic!("17 bytes need 24 admitted aligned bytes"),
         };
         assert!(format!("{error:#}").contains("admit aligned workflow state payload"));
         assert_eq!(too_large.as_raw_bytes().unwrap(), [7; 17]);
+        let scope = ProcessorAllocationScope::standalone(descriptors + 16 + 16);
         let input = Value::from_vec_i64(vec![13, -9], &[2]).unwrap();
         let value = SessionStateTensor::capture(&input, &scope)
             .unwrap()
-            .into_value()
+            .into_state_value()
             .unwrap();
         assert!(
             SessionStateTensor::capture(&input, &scope).is_err(),
-            "published Value must retain the real 16-byte grant"
+            "published Value must retain its payload and descriptor grants"
         );
         assert_eq!(value.to_vec_i64().unwrap(), [13, -9]);
+        assert_eq!(
+            scope
+                .memory_governor()
+                .used(onnx_runtime_memory_api::Tier::Host),
+            descriptors + 16 + 8
+        );
         drop(value);
+        assert_eq!(
+            scope
+                .memory_governor()
+                .used(onnx_runtime_memory_api::Tier::Host),
+            0
+        );
         assert!(
             SessionStateTensor::capture(&input, &scope).is_ok(),
             "final Value drop refunds its payload owner"
         );
+    }
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::*;
+    use onnx_runtime_memory_api::Tier;
+
+    #[test]
+    fn zero_payload_high_rank_shape_requires_and_retains_its_own_descriptor_owner() {
+        let shape = vec![0; 257];
+        let descriptors = SessionStateTensor::descriptor_bytes(shape.len()).unwrap();
+        let denied = ProcessorAllocationScope::standalone(descriptors - 1);
+        let mut reader = std::io::Cursor::new([]);
+        assert!(
+            SessionStateTensor::read_from(&mut reader, &shape, DataType::Uint8, &denied).is_err()
+        );
+        assert_eq!(reader.position(), 0);
+        assert_eq!(denied.memory_governor().used(Tier::Host), 0);
+        let scope = ProcessorAllocationScope::standalone(descriptors + (shape.len() * 16) as u64);
+        let value = SessionStateTensor::read_from(&mut reader, &shape, DataType::Uint8, &scope)
+            .unwrap()
+            .into_state_value()
+            .unwrap();
+        assert!(value.as_raw_bytes().unwrap().is_empty());
+        assert_eq!(value.shape(), shape);
+        assert_eq!(
+            scope.memory_governor().used(Tier::Host),
+            descriptors + u64::try_from(shape.len() * std::mem::size_of::<i64>()).unwrap()
+        );
+        assert!(
+            SessionStateTensor::read_from(&mut reader, &shape, DataType::Uint8, &scope).is_err()
+        );
+        drop(value);
+        assert_eq!(scope.memory_governor().used(Tier::Host), 0);
     }
 }

@@ -47,6 +47,8 @@ mod row_state;
 mod runtime_state;
 mod session_snapshot;
 mod session_state_tensor;
+pub use session_state_tensor::WorkflowStateValue;
+mod session_tables;
 #[cfg(feature = "native-backend")]
 mod state_file;
 #[cfg(feature = "native-backend")]
@@ -538,10 +540,11 @@ mod dflash_constructor_admission_tests {
     }
 }
 
-/// Replayable snapshot of semantic session-scoped workflow state.
+/// Semantic cells only; complete Engine/kernel state uses the session snapshot participant.
 pub struct WorkflowSessionCheckpoint {
-    semantic_state: HashMap<String, Value>,
-    contracts: HashMap<String, TensorContract>,
+    semantic_state: Vec<(String, WorkflowStateValue)>,
+    plan: Arc<runtime_state::WorkflowPlan>,
+    _metadata: Arc<committed_state::WorkflowSnapshotFunding>,
 }
 
 use committed_state::CommittedWorkflowSessionState;
@@ -802,13 +805,14 @@ impl WorkflowRuntime {
 pub(crate) struct HostedWorkflowWorkerFactory {
     plan: Arc<runtime_state::WorkflowPlan>,
     directory: PipelineModelDirectory,
+    session_allocation_scope: crate::ProcessorAllocationScope,
 }
 
 impl HostedWorkflowWorkerFactory {
     pub(crate) fn build(&self) -> WorkflowRuntime {
         WorkflowRuntime {
             plan: Arc::clone(&self.plan),
-            worker: runtime_state::WorkerRuntimeState::default(),
+            worker: runtime_state::WorkerRuntimeState::new(self.session_allocation_scope.clone()),
             backend: runtime_state::WorkerBackend::new(
                 PipelineModels::hosted(self.directory.clone(), SessionOptions::default(), None),
                 Vec::new(),
@@ -980,6 +984,7 @@ impl WorkflowRuntime {
         memory_strategy_plan: MemoryStrategyPlan,
         models: PipelineModels,
         speculative: Option<onnx_genai_metadata::SpeculativeContract>,
+        session_allocation_scope: crate::ProcessorAllocationScope,
     ) -> anyhow::Result<Self> {
         let execution_admission = WorkflowExecutionAdmission::from_speculative(
             speculative.as_ref(),
@@ -1014,7 +1019,7 @@ impl WorkflowRuntime {
                 preprocessing: None,
                 speculative,
             }),
-            worker: runtime_state::WorkerRuntimeState::default(),
+            worker: runtime_state::WorkerRuntimeState::new(session_allocation_scope),
             backend: runtime_state::WorkerBackend::new(
                 models,
                 Vec::new(),
@@ -1033,6 +1038,7 @@ impl WorkflowRuntime {
         HostedWorkflowWorkerFactory {
             plan: Arc::clone(&self.plan),
             directory,
+            session_allocation_scope: self.worker.session_allocation_scope.clone(),
         }
     }
 
@@ -1408,6 +1414,11 @@ impl WorkflowRuntime {
         // requested, bound to the resolved native device/EP. The ORT
         // `PipelineModels` above holds only backend-neutral graph I/O in that
         // case (no ORT sessions were built).
+        let session_allocation_scope = crate::ProcessorAllocationScope::external_host(
+            Arc::new(resource_governor.memory().clone()),
+            &resource_governor.process_memory_manager(),
+        )
+        .context("bind workflow state tables to the actual Engine Host authority")?;
         #[cfg(feature = "native-backend")]
         let native_components = if decode_backend == EngineDecodeBackend::Native {
             let device = native_device
@@ -1426,12 +1437,7 @@ impl WorkflowRuntime {
                 // preserve its existing behavior until pre-admission is wired.
                 None,
             )?;
-            components.bind_semantic_payload_scope(
-                crate::ProcessorAllocationScope::external_host(
-                    Arc::new(resource_governor.memory().clone()),
-                    &resource_governor.process_memory_manager(),
-                )?,
-            )?;
+            components.bind_semantic_payload_scope(session_allocation_scope.clone())?;
             if config.native_state_files != crate::NativeStateFilePolicy::Disabled {
                 let support = (|| -> anyhow::Result<_> {
                     state_file::require_supported_platform()?;
@@ -1486,7 +1492,7 @@ impl WorkflowRuntime {
             "required workflow state files need complete Native CPU participants and package identity; select backend=native and a supported workflow"
         );
         let ort_environment = models.environment_handle();
-        let worker = runtime_state::WorkerRuntimeState::default();
+        let worker = runtime_state::WorkerRuntimeState::new(session_allocation_scope);
         if directory.adapters.is_some() {
             *worker.adapter_cache.borrow_mut() =
                 adapters::AdapterCache::new(std::rc::Rc::new(resource_governor.memory().clone()));
@@ -1686,7 +1692,7 @@ impl WorkflowRuntime {
         self.worker
             .session_effects
             .borrow()
-            .get(&(session_id.to_string(), effect.to_string()))
+            .get_cell(session_id, effect)
             .copied()
     }
 
@@ -1781,48 +1787,91 @@ impl WorkflowRuntime {
             "cannot capture workflow session '{session_id}' during an active turn; wait for commit or abort"
         );
         let state_plan = self.resolved_state_plan();
-        let session_state = self.worker.session_state.borrow();
-        let mut semantic_state = Vec::new();
+        let state_map = self.worker.session_state.borrow();
+        let effect_map = self.worker.session_effects.borrow();
+        let output_map = self.worker.session_outputs.borrow();
+        let cells = state_plan
+            .session_cells()
+            .filter(|(_, cell)| {
+                cell.transaction.required
+                    && state_map.get_cell(session_id, &cell.identity.0).is_some()
+            })
+            .count();
+        let effects_count = effect_map
+            .iter()
+            .filter(|((owner, _), _)| owner == session_id)
+            .count();
+        let outputs_count = output_map
+            .iter()
+            .filter(|((owner, _, _), _)| owner == session_id)
+            .count();
+        let mut names = 0u64;
+        let mut add_name = |name: &str| -> anyhow::Result<()> {
+            names = names
+                .checked_add(u64::try_from(name.len())?)
+                .context("workflow capture name inventory overflows")?;
+            Ok(())
+        };
         for (_, cell) in state_plan
             .session_cells()
             .filter(|(_, cell)| cell.transaction.required)
         {
-            if let Some(value) =
-                session_state.get(&(session_id.to_string(), cell.identity.0.clone()))
-            {
+            if state_map.get_cell(session_id, &cell.identity.0).is_some() {
+                add_name(&cell.identity.0)?;
+            }
+        }
+        for ((owner, name), _) in effect_map.iter() {
+            if owner == session_id {
+                add_name(name)?;
+            }
+        }
+        for ((owner, name, stream), _) in output_map.iter() {
+            if owner == session_id {
+                add_name(name)?;
+                add_name(&stream.0)?;
+            }
+        }
+        let metadata = scope.reserve_external(
+            CommittedWorkflowSessionState::metadata_bytes(cells, effects_count, outputs_count, names)?,
+            crate::ProcessorAllocationRole::History,
+        ).context("admit complete workflow snapshot entry/name descriptors before copying; release Host headroom")?;
+        let mut semantic_state = Vec::new();
+        semantic_state
+            .try_reserve_exact(cells)
+            .context("reserve admitted workflow snapshot state slots")?;
+        for (_, cell) in state_plan
+            .session_cells()
+            .filter(|(_, cell)| cell.transaction.required)
+        {
+            if let Some(value) = state_map.get_cell(session_id, &cell.identity.0) {
                 semantic_state.push((
-                    cell.identity.0.clone(),
-                    session_state_tensor::SessionStateTensor::capture(value, scope)
-                        .and_then(session_state_tensor::SessionStateTensor::into_value)
-                        .with_context(|| {
-                            format!(
-                                "failed to clone semantic workflow state '{}' ({:?}, rank {})",
-                                cell.identity.0,
-                                cell.contract.dtype,
-                                cell.contract.rank()
-                            )
-                        })?,
+                    session_tables::owned_string(&cell.identity.0)?,
+                    value.try_clone(scope).with_context(|| {
+                        format!("capture governed workflow state '{}'", cell.identity.0)
+                    })?,
                 ));
             }
         }
-        drop(session_state);
-
-        let effects = self
-            .worker
-            .session_effects
-            .borrow()
-            .iter()
-            .filter(|((session, _), _)| session == session_id)
-            .map(|((_, effect), cursor)| (effect.clone(), *cursor))
-            .collect();
+        let mut effects = Vec::new();
+        effects
+            .try_reserve_exact(effects_count)
+            .context("reserve admitted workflow snapshot effect slots")?;
+        for ((owner, name), cursor) in effect_map.iter() {
+            if owner == session_id {
+                effects.push((session_tables::owned_string(name)?, *cursor));
+            }
+        }
         let mut outputs = Vec::new();
-        for ((session, output, stream), state) in self.worker.session_outputs.borrow().iter() {
-            if session != session_id {
+        outputs
+            .try_reserve_exact(outputs_count)
+            .context("reserve admitted workflow snapshot output slots")?;
+        for ((owner, name, stream), state) in output_map.iter() {
+            if owner != session_id {
                 continue;
             }
             outputs.push((
-                output.clone(),
-                stream.clone(),
+                session_tables::owned_string(name)?,
+                OutputStreamId(session_tables::owned_string(&stream.0)?),
                 turn_transaction::CommittedOutputState {
                     head: state.head,
                     cursor: state.cursor,
@@ -1832,27 +1881,18 @@ impl WorkflowRuntime {
                     payload: state
                         .payload
                         .as_ref()
-                        .map(|value| {
-                            session_state_tensor::SessionStateTensor::capture(value, scope)
-                                .and_then(session_state_tensor::SessionStateTensor::into_value)
-                        })
-                        .transpose()
-                        .with_context(|| {
-                            format!(
-                                "failed to clone committed output '{output}' stream '{}'",
-                                stream.0
-                            )
-                        })?,
+                        .map(|value| value.try_clone(scope))
+                        .transpose()?,
                 },
             ));
         }
-        let maps = CommittedWorkflowSessionState {
+        CommittedWorkflowSessionState::fund_captured(
+            metadata,
             semantic_state,
             effects,
             outputs,
-            turn_version: self.session_turn_version(session_id),
-        };
-        Ok(maps)
+            self.session_turn_version(session_id),
+        )
     }
 
     pub(crate) fn capture_session_state(
@@ -2050,6 +2090,7 @@ impl WorkflowRuntime {
             self.plan.memory_strategy_plan.clone(),
             PipelineModels::hosted(directory, SessionOptions::default(), None),
             self.plan.speculative.clone(),
+            self.worker.session_allocation_scope.clone(),
         )?);
         self.worker
             .iteration_runtimes
@@ -2093,11 +2134,6 @@ impl WorkflowRuntime {
             .session_outputs
             .borrow_mut()
             .retain(|(session, _, _), _| session != session_id);
-        #[cfg(feature = "native-backend")]
-        self.worker
-            .portable_file_admissions
-            .borrow_mut()
-            .remove(session_id);
         Ok(())
     }
 
@@ -2178,10 +2214,31 @@ impl WorkflowRuntime {
             "this workflow declares no prompt continuation, so it has no conversation to seed",
         )?;
         let rows = i64::try_from(tokens.len())?;
-        self.worker.session_state.borrow_mut().insert(
-            (session_id.to_string(), cell.to_string()),
-            Value::from_slice_i64(tokens, &[1, rows])?,
-        );
+        let byte_len = tokens
+            .len()
+            .checked_mul(std::mem::size_of::<i64>())
+            .context("fixture continuation byte count overflows")?;
+        // SAFETY: initialized i64 storage is contiguous, and the borrowed
+        // bytes are consumed synchronously into separately admitted backing.
+        let source = unsafe { std::slice::from_raw_parts(tokens.as_ptr().cast::<u8>(), byte_len) };
+        let scope = &self.worker.session_allocation_scope;
+        let value = session_state_tensor::SessionStateTensor::read_from(
+            &mut &source[..],
+            &[1, rows],
+            onnx_genai_ort::DataType::Int64,
+            scope,
+        )?
+        .into_state_value()?;
+        let mut writes = session_tables::StagedSessionWrites::new(scope);
+        writes.push(
+            session_tables::PreparedSessionKey::cell(scope, session_id, cell)?,
+            value,
+        )?;
+        self.worker
+            .session_state
+            .borrow_mut()
+            .prepare(writes)?
+            .publish();
         Ok(())
     }
 
@@ -2192,7 +2249,7 @@ impl WorkflowRuntime {
         self.worker
             .session_state
             .borrow()
-            .get(&(session_id.to_string(), cell.to_string()))
+            .get_cell(session_id, cell)
             .and_then(|value| value.to_vec_i64().ok())
             .map(|tokens| tokens.len())
             .unwrap_or(0)
@@ -2209,7 +2266,7 @@ impl WorkflowRuntime {
             self.worker
                 .session_state
                 .borrow()
-                .get(&(session_id.to_string(), cell.to_string()))
+                .get_cell(session_id, cell)
                 .map(|value| value.to_vec_i64().unwrap_or_default())
                 .unwrap_or_default(),
         )
@@ -2430,23 +2487,75 @@ impl WorkflowRuntime {
         &self,
         session_id: &str,
     ) -> anyhow::Result<WorkflowSessionCheckpoint> {
+        let scope = &self.worker.session_allocation_scope;
         let session_state = self.worker.session_state.borrow();
-        let mut semantic_state = HashMap::new();
-        let mut contracts = HashMap::new();
-        for (cell, declaration) in &self.plan.workflow.state {
-            if declaration.scope != onnx_genai_metadata::WorkflowStateScope::Session
-                || declaration.class != onnx_genai_metadata::WorkflowStateClass::Semantic
+        let mut cells = self
+            .plan
+            .workflow
+            .state
+            .iter()
+            .filter(|(name, declaration)| {
+                declaration.scope == onnx_genai_metadata::WorkflowStateScope::Session
+                    && declaration.class == onnx_genai_metadata::WorkflowStateClass::Semantic
+                    && session_state.get_cell(session_id, name).is_some()
+            });
+        let (count, names) = cells.try_fold((0usize, 0u64), |(count, names), (name, _)| {
+            Ok::<_, anyhow::Error>((
+                count
+                    .checked_add(1)
+                    .context("semantic checkpoint count overflows")?,
+                names
+                    .checked_add(u64::try_from(name.len())?)
+                    .context("semantic checkpoint name inventory overflows")?,
+            ))
+        })?;
+        let mut metadata = scope
+            .reserve_external(
+                CommittedWorkflowSessionState::metadata_bytes_for(
+                    std::mem::size_of::<WorkflowSessionCheckpoint>(),
+                    count,
+                    0,
+                    0,
+                    names,
+                )?,
+                crate::ProcessorAllocationRole::History,
+            )
+            .context(
+                "admit semantic checkpoint descriptors before copying; release Host headroom",
+            )?;
+        let mut semantic_state = Vec::new();
+        semantic_state
+            .try_reserve_exact(count)
+            .context("reserve admitted semantic checkpoint slots")?;
+        for (name, declaration) in &self.plan.workflow.state {
+            if declaration.scope == onnx_genai_metadata::WorkflowStateScope::Session
+                && declaration.class == onnx_genai_metadata::WorkflowStateClass::Semantic
+                && let Some(value) = session_state.get_cell(session_id, name)
             {
-                continue;
-            }
-            if let Some(value) = session_state.get(&(session_id.to_string(), cell.clone())) {
-                semantic_state.insert(cell.clone(), clone_value(value)?);
-                contracts.insert(cell.clone(), declaration.contract.clone());
+                semantic_state.push((session_tables::owned_string(name)?, value.try_clone(scope)?));
             }
         }
+        let actual_names = semantic_state.iter().try_fold(0u64, |bytes, (name, _)| {
+            bytes
+                .checked_add(u64::try_from(name.capacity())?)
+                .context("semantic checkpoint name capacity overflows")
+        })?;
+        let actual = CommittedWorkflowSessionState::metadata_bytes_for(
+            std::mem::size_of::<WorkflowSessionCheckpoint>(),
+            semantic_state.capacity(),
+            0,
+            0,
+            actual_names,
+        )?;
+        anyhow::ensure!(
+            actual <= metadata.bytes(),
+            "semantic checkpoint descriptor capacity exceeds its admission; use exact-capacity storage"
+        );
+        metadata.shrink_to(actual);
         Ok(WorkflowSessionCheckpoint {
             semantic_state,
-            contracts,
+            plan: Arc::clone(&self.plan),
+            _metadata: committed_state::WorkflowSnapshotFunding::captured(metadata),
         })
     }
 
@@ -2455,37 +2564,51 @@ impl WorkflowRuntime {
         session_id: &str,
         checkpoint: &WorkflowSessionCheckpoint,
     ) -> anyhow::Result<()> {
-        for cell in checkpoint.semantic_state.keys() {
-            let Some(declaration) = self.plan.workflow.state.get(cell) else {
-                anyhow::bail!("workflow checkpoint references unknown state cell '{cell}'");
-            };
-            if declaration.scope != onnx_genai_metadata::WorkflowStateScope::Session
-                || declaration.class != onnx_genai_metadata::WorkflowStateClass::Semantic
-            {
-                anyhow::bail!("workflow checkpoint state '{cell}' is not semantic session state");
-            }
-            if checkpoint.contracts.get(cell) != Some(&declaration.contract) {
-                anyhow::bail!(
-                    "workflow checkpoint state '{cell}' has an incompatible tensor contract"
-                );
-            }
+        for (cell, _) in &checkpoint.semantic_state {
+            let declaration = self.plan.workflow.state.get(cell).with_context(|| format!("semantic checkpoint cell '{cell}' is absent from this workflow; restore its original declared contract"))?;
+            anyhow::ensure!(
+                declaration.scope == onnx_genai_metadata::WorkflowStateScope::Session
+                    && declaration.class == onnx_genai_metadata::WorkflowStateClass::Semantic,
+                "checkpoint cell '{cell}' is not semantic session state in this workflow; restore its original contract"
+            );
+            anyhow::ensure!(
+                checkpoint
+                    .plan
+                    .workflow
+                    .state
+                    .get(cell)
+                    .map(|old| &old.contract)
+                    == Some(&declaration.contract),
+                "semantic checkpoint cell '{cell}' tensor contract differs; restore a matching workflow checkpoint"
+            );
         }
-        let staged = checkpoint
-            .semantic_state
-            .iter()
-            .map(|(cell, value)| Ok((cell.clone(), clone_value(value)?)))
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let mut session_state = self.worker.session_state.borrow_mut();
-        for (cell, declaration) in &self.plan.workflow.state {
-            if declaration.scope == onnx_genai_metadata::WorkflowStateScope::Session
-                && declaration.class == onnx_genai_metadata::WorkflowStateClass::Semantic
-            {
-                session_state.remove(&(session_id.to_string(), cell.clone()));
-            }
+        let version = self.prepare_session_replacement_version(session_id)?;
+        let scope = &self.worker.session_allocation_scope;
+        let mut staged = session_tables::StagedSessionWrites::new(scope);
+        for (cell, value) in &checkpoint.semantic_state {
+            staged.push(
+                session_tables::PreparedSessionKey::cell(scope, session_id, cell)?,
+                value.try_clone(scope)?,
+            )?;
         }
-        for (cell, value) in staged {
-            session_state.insert((session_id.to_string(), cell), value);
-        }
+        self.worker
+            .session_state
+            .borrow_mut()
+            .prepare(staged)?
+            .publish_replacing(|(owner, cell), _| {
+                owner != session_id
+                    || !self
+                        .plan
+                        .workflow
+                        .state
+                        .get(cell)
+                        .is_some_and(|declaration| {
+                            declaration.scope == onnx_genai_metadata::WorkflowStateScope::Session
+                                && declaration.class
+                                    == onnx_genai_metadata::WorkflowStateClass::Semantic
+                        })
+            });
+        version.publish();
         Ok(())
     }
 }
@@ -3217,6 +3340,7 @@ mod speculative_admission_tests {
                 MemoryStrategyPlan::unknown(0, None, "candidate-tree admission test"),
                 PipelineModels::hosted(directory, SessionOptions::default(), None),
                 metadata.speculative,
+                crate::ProcessorAllocationScope::standalone(16 * 1024 * 1024),
             ),
             "WorkflowRuntime::hosted",
         );
@@ -3383,13 +3507,15 @@ mod state_split_contracts {
             .context("the conversation fixture must declare a prompt continuation")?;
         assert!(runtime.prepends_session_conversation());
 
-        runtime.worker.session_state.borrow_mut().insert(
+        runtime.worker.session_state.borrow_mut().seed_fixture(
             ("session-a".to_string(), cell.to_string()),
             Value::from_slice_i64(&[7, 8, 9], &[1, 3])?,
+            &runtime.worker.session_allocation_scope,
         );
-        runtime.worker.session_state.borrow_mut().insert(
+        runtime.worker.session_state.borrow_mut().seed_fixture(
             ("session-b".to_string(), cell.to_string()),
             Value::from_slice_i64(&[4], &[1, 1])?,
+            &runtime.worker.session_allocation_scope,
         );
 
         assert_eq!(

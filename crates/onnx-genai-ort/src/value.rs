@@ -278,6 +278,27 @@ impl Drop for OrtValueHandle {
 }
 
 impl Value {
+    /// Bytes of this value's owned shape vector and external placement name.
+    /// Inline Value fields and provider-private metadata are separate storage.
+    pub fn owned_descriptor_allocation_bytes(&self) -> Result<usize> {
+        let placement = match &self.backing {
+            TensorBacking::External {
+                placement: crate::allocator::MemoryDescriptor::Device { name, .. },
+                ..
+            } => name.capacity(),
+            _ => 0,
+        };
+        self.shape
+            .capacity()
+            .checked_mul(std::mem::size_of::<i64>())
+            .and_then(|bytes| bytes.checked_add(placement))
+            .ok_or_else(|| {
+                OrtError::InvalidArgument(
+                    "owned tensor descriptor capacity exceeds the supported Host range".into(),
+                )
+            })
+    }
+
     /// Attach an allocation/resource owner to a tensor and every no-copy view.
     /// The returned value shares its original backing; ordinary tensors pay no
     /// allocation cost until an owner is attached. No runtime is initialized.

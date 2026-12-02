@@ -6,13 +6,14 @@
 //! every replacement, and swaps complete committed maps only after every
 //! fallible operation has completed.
 
-use crate::decode::clone_value;
+use super::session_tables::{PreparedSessionKey, SessionTable, StagedSessionWrites};
+use crate::ProcessorAllocationScope;
 use anyhow::Context;
 use onnx_genai_metadata::{ResolvedStatePlan, StateIdentity};
 use onnx_genai_ort::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
-use super::{OutputSequence, OutputStreamId};
+use super::{OutputSequence, OutputStreamId, WorkflowStateValue};
 
 /// Stable identity of an admitted turn.  It is not an output revision number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -23,9 +24,13 @@ pub struct TurnTransactionId(pub u64);
 pub struct TurnBaselineId(pub u64);
 
 /// A semantic state value before a turn starts.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the value and its admission inline; boxing the present variant adds another heap allocation requiring a distinct backing owner and admission"
+)]
 pub enum TurnStateBaseline {
     Absent,
-    Present(Value),
+    Present(WorkflowStateValue),
 }
 
 impl std::fmt::Debug for TurnStateBaseline {
@@ -52,7 +57,7 @@ pub struct OutputPublicationBaseline {
     pub closed: bool,
     /// Independent event allocator for an implicit legacy output which may also materialize values.
     pub legacy_event_sequence: Option<OutputSequence>,
-    pub payload: Option<Value>,
+    pub payload: Option<WorkflowStateValue>,
 }
 
 /// The transport-safe portion of an output stream's admission baseline.
@@ -82,7 +87,7 @@ impl std::fmt::Debug for OutputPublicationBaseline {
             .field("lineage", &self.lineage)
             .field("closed", &self.closed)
             .field("legacy_event_sequence", &self.legacy_event_sequence)
-            .field("payload", &self.payload.as_ref().map(Value::shape))
+            .field("payload", &self.payload.as_ref().map(|value| value.shape()))
             .finish()
     }
 }
@@ -208,7 +213,7 @@ pub(crate) struct CommittedOutputState {
     pub(crate) lineage: u64,
     pub(crate) closed: bool,
     pub(crate) legacy_event_sequence: Option<OutputSequence>,
-    pub(crate) payload: Option<Value>,
+    pub(crate) payload: Option<WorkflowStateValue>,
 }
 
 impl std::fmt::Debug for CommittedOutputState {
@@ -220,14 +225,13 @@ impl std::fmt::Debug for CommittedOutputState {
             .field("lineage", &self.lineage)
             .field("closed", &self.closed)
             .field("legacy_event_sequence", &self.legacy_event_sequence)
-            .field("payload", &self.payload.as_ref().map(Value::shape))
+            .field("payload", &self.payload.as_ref().map(|value| value.shape()))
             .finish()
     }
 }
 
 /// The state staged by one turn.  Its fields are private so callers cannot
 /// partially commit state, effects, or output publication.
-#[derive(Debug)]
 pub(crate) struct TurnTransaction {
     baseline: TurnCommittedBaseline,
     session: Option<String>,
@@ -236,6 +240,21 @@ pub(crate) struct TurnTransaction {
     staged_outputs: BTreeMap<(String, OutputStreamId), CommittedOutputState>,
     publication_mode: TurnPublicationMode,
     resolution: Option<TurnTransactionResolution>,
+    workflow_scope: Option<ProcessorAllocationScope>,
+}
+impl std::fmt::Debug for TurnTransaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnTransaction")
+            .field("baseline", &self.baseline)
+            .field("session", &self.session)
+            .field("staged_states", &self.staged_states)
+            .field("staged_effects", &self.staged_effects)
+            .field("staged_outputs", &self.staged_outputs)
+            .field("publication_mode", &self.publication_mode)
+            .field("resolution", &self.resolution)
+            .field("workflow_scope_bound", &self.workflow_scope.is_some())
+            .finish()
+    }
 }
 
 impl TurnTransaction {
@@ -258,6 +277,7 @@ impl TurnTransaction {
             staged_outputs: BTreeMap::new(),
             publication_mode: TurnPublicationMode::CommitOnly,
             resolution: None,
+            workflow_scope: None,
         }
     }
 
@@ -268,10 +288,11 @@ impl TurnTransaction {
         state_plan: &ResolvedStatePlan,
         effect_domains: impl IntoIterator<Item = String>,
         outputs: impl IntoIterator<Item = String>,
-        session_state: &HashMap<(String, String), Value>,
-        session_effects: &HashMap<(String, String), u64>,
-        session_outputs: &HashMap<(String, String, OutputStreamId), CommittedOutputState>,
+        session_state: &SessionTable<(String, String), WorkflowStateValue>,
+        session_effects: &SessionTable<(String, String), u64>,
+        session_outputs: &SessionTable<(String, String, OutputStreamId), CommittedOutputState>,
         publication_mode: TurnPublicationMode,
+        scope: &ProcessorAllocationScope,
     ) -> Result<Self, TurnTransactionAdmissionError> {
         let mut states = BTreeMap::new();
         let mut staged_states = BTreeMap::new();
@@ -285,19 +306,18 @@ impl TurnTransaction {
                         state: cell.identity.0.clone(),
                     });
                 }
-                let baseline =
-                    match session_state.get(&(session.to_string(), cell.identity.0.clone())) {
-                        Some(value) => {
-                            TurnStateBaseline::Present(clone_value(value).map_err(|error| {
-                                TurnTransactionAdmissionError::StateSnapshot {
-                                    state: cell.identity.0.clone(),
-                                    message: format!("{error:#}"),
-                                }
-                            })?)
-                        }
-                        None => TurnStateBaseline::Absent,
-                    };
-                let staged = clone_state_baseline(&baseline).map_err(|error| {
+                let baseline = match session_state.get_cell(session, &cell.identity.0) {
+                    Some(value) => {
+                        TurnStateBaseline::Present(value.try_clone(scope).map_err(|error| {
+                            TurnTransactionAdmissionError::StateSnapshot {
+                                state: cell.identity.0.clone(),
+                                message: format!("{error:#}"),
+                            }
+                        })?)
+                    }
+                    None => TurnStateBaseline::Absent,
+                };
+                let staged = clone_state_baseline(&baseline, scope).map_err(|error| {
                     TurnTransactionAdmissionError::StateSnapshot {
                         state: cell.identity.0.clone(),
                         message: format!("{error:#}"),
@@ -314,7 +334,7 @@ impl TurnTransaction {
         let mut staged_outputs = BTreeMap::new();
         for effect in effect_domains {
             let cursor = session
-                .and_then(|session| session_effects.get(&(session.to_string(), effect.clone())))
+                .and_then(|session| session_effects.get_cell(session, &effect))
                 .copied()
                 .unwrap_or_default();
             staged_effects.insert(effect.clone(), cursor);
@@ -324,22 +344,24 @@ impl TurnTransaction {
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>();
         if let Some(session) = session {
-            for ((owner, output, stream), committed) in session_outputs {
+            for ((owner, output, stream), committed) in session_outputs.iter() {
                 if owner != session || !outputs.contains(output) {
                     continue;
                 }
-                let committed = clone_committed_output_state(committed).map_err(|error| {
-                    TurnTransactionAdmissionError::StateSnapshot {
-                        state: format!("output '{output}' stream '{}'", stream.0),
-                        message: format!("{error:#}"),
-                    }
-                })?;
-                let baseline = clone_output_state_as_baseline(&committed).map_err(|error| {
-                    TurnTransactionAdmissionError::StateSnapshot {
-                        state: format!("output '{output}' stream '{}'", stream.0),
-                        message: format!("{error:#}"),
-                    }
-                })?;
+                let committed =
+                    clone_committed_output_state(committed, scope).map_err(|error| {
+                        TurnTransactionAdmissionError::StateSnapshot {
+                            state: format!("output '{output}' stream '{}'", stream.0),
+                            message: format!("{error:#}"),
+                        }
+                    })?;
+                let baseline =
+                    clone_output_state_as_baseline(&committed, scope).map_err(|error| {
+                        TurnTransactionAdmissionError::StateSnapshot {
+                            state: format!("output '{output}' stream '{}'", stream.0),
+                            message: format!("{error:#}"),
+                        }
+                    })?;
                 output_baselines.insert((output.clone(), stream.clone()), baseline);
                 staged_outputs.insert((output.clone(), stream.clone()), committed);
             }
@@ -378,6 +400,7 @@ impl TurnTransaction {
             staged_outputs,
             publication_mode,
             resolution: None,
+            workflow_scope: Some(scope.clone()),
         })
     }
 
@@ -417,16 +440,30 @@ impl TurnTransaction {
         self.baseline
             .outputs
             .iter()
-            .map(|(identity, baseline)| Ok((identity.clone(), clone_output_baseline(baseline)?)))
+            .map(|(identity, baseline)| {
+                Ok((
+                    identity.clone(),
+                    clone_output_baseline(
+                        baseline,
+                        self.workflow_scope
+                            .as_ref()
+                            .context("workflow output baseline has no owning allocation scope")?,
+                    )?,
+                ))
+            })
             .collect()
     }
 
     pub(crate) fn stage_state(
         &mut self,
         state: StateIdentity,
-        value: Value,
-    ) -> Result<(), TurnTransactionResolutionError> {
+        value: &Value,
+    ) -> Result<(), TurnTransactionCommitError> {
         self.ensure_open("stage semantic state")?;
+        let scope = self.workflow_scope.as_ref().context("cannot stage workflow state through a runtime-only participant; admit through the owning workflow first")?;
+        let value = WorkflowStateValue::capture(value, scope).with_context(|| {
+            format!("admit durable semantic state '{}' before staging", state.0)
+        })?;
         self.staged_states
             .insert(state, TurnStateBaseline::Present(value));
         Ok(())
@@ -471,9 +508,10 @@ impl TurnTransaction {
     /// copying unrelated sessions' potentially large state tensors.
     pub(crate) fn commit(
         &mut self,
-        session_state: &mut HashMap<(String, String), Value>,
-        session_effects: &mut HashMap<(String, String), u64>,
-        session_outputs: &mut HashMap<(String, String, OutputStreamId), CommittedOutputState>,
+        session_state: &mut SessionTable<(String, String), WorkflowStateValue>,
+        session_effects: &mut SessionTable<(String, String), u64>,
+        session_outputs: &mut SessionTable<(String, String, OutputStreamId), CommittedOutputState>,
+        advisory: StagedSessionWrites<(String, String), WorkflowStateValue>,
     ) -> Result<TurnTransactionOutcome, TurnTransactionCommitError> {
         self.ensure_open("commit durable state")?;
         let Some(session) = &self.session else {
@@ -483,56 +521,39 @@ impl TurnTransaction {
                 baseline: self.baseline.id,
             });
         };
-        let state_writes = self
-            .staged_states
-            .iter()
-            .map(|(state, value)| {
-                Ok((
-                    (session.clone(), state.0.clone()),
-                    clone_state_baseline(value)?,
-                ))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let effect_writes = self
-            .staged_effects
-            .iter()
-            .map(|(effect, cursor)| ((session.clone(), effect.clone()), *cursor))
-            .collect::<Vec<_>>();
-        let output_writes = self
-            .staged_outputs
-            .iter()
-            .map(|((output, stream), state)| {
-                Ok((
-                    (session.clone(), output.clone(), stream.clone()),
-                    clone_committed_output_state(state)?,
-                ))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        session_state
-            .try_reserve(state_writes.len())
-            .context("failed to reserve the atomic turn state write set")?;
-        session_effects
-            .try_reserve(effect_writes.len())
-            .context("failed to reserve the atomic turn effect write set")?;
-        session_outputs
-            .try_reserve(output_writes.len())
-            .context("failed to reserve the atomic turn output write set")?;
-        for (key, value) in state_writes {
-            match value {
-                TurnStateBaseline::Absent => {
-                    session_state.remove(&key);
-                }
-                TurnStateBaseline::Present(value) => {
-                    session_state.insert(key, value);
-                }
+        let scope = self.workflow_scope.as_ref().context("cannot publish workflow maps through a runtime-only participant; use the owning workflow admission")?;
+        let mut state_writes = StagedSessionWrites::new(scope);
+        for (state, value) in &self.staged_states {
+            if let TurnStateBaseline::Present(value) = value {
+                state_writes.push(
+                    PreparedSessionKey::cell(scope, session, &state.0)?,
+                    value.try_clone(scope)?,
+                )?;
             }
         }
-        for (key, cursor) in effect_writes {
-            session_effects.insert(key, cursor);
+        state_writes.append(advisory)?;
+        let mut effect_writes = StagedSessionWrites::new(scope);
+        for (effect, cursor) in &self.staged_effects {
+            effect_writes.push(PreparedSessionKey::cell(scope, session, effect)?, *cursor)?;
         }
-        for (key, state) in output_writes {
-            session_outputs.insert(key, state);
+        let mut output_writes = StagedSessionWrites::new(scope);
+        for ((output, stream), value) in &self.staged_outputs {
+            output_writes.push(
+                PreparedSessionKey::output(scope, session, output, stream)?,
+                clone_committed_output_state(value, scope)?,
+            )?;
         }
+        let states = session_state.prepare(state_writes)?;
+        let effects = session_effects.prepare(effect_writes)?;
+        let outputs = session_outputs.prepare(output_writes)?;
+        states.publish_state_changes(
+            session,
+            self.staged_states.iter().filter_map(|(name, value)| {
+                matches!(value, TurnStateBaseline::Absent).then_some(name.0.as_str())
+            }),
+        );
+        effects.publish();
+        outputs.publish();
         self.resolution = Some(TurnTransactionResolution::Committed);
         Ok(TurnTransactionOutcome::Committed {
             transaction: self.baseline.transaction,
@@ -587,10 +608,14 @@ impl TurnTransaction {
     }
 }
 
-fn clone_state_baseline(value: &TurnStateBaseline) -> anyhow::Result<TurnStateBaseline> {
+fn clone_state_baseline(
+    value: &TurnStateBaseline,
+    scope: &ProcessorAllocationScope,
+) -> anyhow::Result<TurnStateBaseline> {
     match value {
         TurnStateBaseline::Absent => Ok(TurnStateBaseline::Absent),
-        TurnStateBaseline::Present(value) => clone_value(value)
+        TurnStateBaseline::Present(value) => value
+            .try_clone(scope)
             .map(TurnStateBaseline::Present)
             .context("failed to snapshot a semantic state participant"),
     }
@@ -598,6 +623,7 @@ fn clone_state_baseline(value: &TurnStateBaseline) -> anyhow::Result<TurnStateBa
 
 fn clone_output_baseline(
     value: &OutputPublicationBaseline,
+    scope: &ProcessorAllocationScope,
 ) -> anyhow::Result<OutputPublicationBaseline> {
     Ok(OutputPublicationBaseline {
         head: value.head,
@@ -605,12 +631,17 @@ fn clone_output_baseline(
         lineage: value.lineage,
         closed: value.closed,
         legacy_event_sequence: value.legacy_event_sequence,
-        payload: value.payload.as_ref().map(clone_value).transpose()?,
+        payload: value
+            .payload
+            .as_ref()
+            .map(|value| value.try_clone(scope))
+            .transpose()?,
     })
 }
 
 fn clone_committed_output_state(
     value: &CommittedOutputState,
+    scope: &ProcessorAllocationScope,
 ) -> anyhow::Result<CommittedOutputState> {
     Ok(CommittedOutputState {
         head: value.head,
@@ -618,12 +649,17 @@ fn clone_committed_output_state(
         lineage: value.lineage,
         closed: value.closed,
         legacy_event_sequence: value.legacy_event_sequence,
-        payload: value.payload.as_ref().map(clone_value).transpose()?,
+        payload: value
+            .payload
+            .as_ref()
+            .map(|value| value.try_clone(scope))
+            .transpose()?,
     })
 }
 
 fn clone_output_state_as_baseline(
     value: &CommittedOutputState,
+    scope: &ProcessorAllocationScope,
 ) -> anyhow::Result<OutputPublicationBaseline> {
     Ok(OutputPublicationBaseline {
         head: value.head,
@@ -631,12 +667,17 @@ fn clone_output_state_as_baseline(
         lineage: value.lineage,
         closed: value.closed,
         legacy_event_sequence: value.legacy_event_sequence,
-        payload: value.payload.as_ref().map(clone_value).transpose()?,
+        payload: value
+            .payload
+            .as_ref()
+            .map(|value| value.try_clone(scope))
+            .transpose()?,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::session_tables::{fixture_scope, fixture_table, fixture_value};
     use super::*;
 
     fn key(session: &str, output: &str, stream: &str) -> (String, String, OutputStreamId) {
@@ -671,16 +712,19 @@ mod tests {
             lineage,
             closed,
             legacy_event_sequence: None,
-            payload: Some(Value::from_slice_i64(&[payload], &[1])?),
+            payload: Some(fixture_value(Value::from_slice_i64(&[payload], &[1])?)),
         })
     }
 
     fn assert_resolution_error(
-        error: TurnTransactionResolutionError,
+        error: impl Into<TurnTransactionCommitError>,
         transaction: u64,
         resolution: TurnTransactionResolution,
         operation: &'static str,
     ) {
+        let TurnTransactionCommitError::Resolved(error) = error.into() else {
+            panic!("terminal misuse must refuse resolution before attempting any new admission");
+        };
         assert_eq!(
             error,
             TurnTransactionResolutionError {
@@ -700,15 +744,21 @@ mod tests {
 
     #[test]
     fn commit_advances_complete_effect_and_output_write_set() -> anyhow::Result<()> {
-        let mut states = HashMap::new();
-        let mut effects = HashMap::from([
-            (("session".to_string(), "grammar".to_string()), 4),
-            (("other".to_string(), "grammar".to_string()), 9),
-        ]);
-        let mut outputs = HashMap::from([(
-            key("session", "tokens", "text"),
-            output_state(3, 4, 5, false),
-        )]);
+        let mut states = SessionTable::default();
+        let mut effects = fixture_table(
+            [
+                (("session".to_string(), "grammar".to_string()), 4),
+                (("other".to_string(), "grammar".to_string()), 9),
+            ],
+            &fixture_scope(),
+        );
+        let mut outputs = fixture_table(
+            [(
+                key("session", "tokens", "text"),
+                output_state(3, 4, 5, false),
+            )],
+            &fixture_scope(),
+        );
         let mut turn = TurnTransaction::admit(
             TurnTransactionId(7),
             Some("session"),
@@ -719,6 +769,7 @@ mod tests {
             &effects,
             &outputs,
             TurnPublicationMode::CommitOnly,
+            &super::super::session_tables::fixture_scope(),
         )?;
         turn.stage_effects()?;
         turn.stage_outputs(BTreeMap::from([(
@@ -726,7 +777,12 @@ mod tests {
             output_state(5, 6, 7, false),
         )]))?;
         assert_eq!(
-            turn.commit(&mut states, &mut effects, &mut outputs)?,
+            turn.commit(
+                &mut states,
+                &mut effects,
+                &mut outputs,
+                StagedSessionWrites::new(&fixture_scope()),
+            )?,
             TurnTransactionOutcome::Committed {
                 transaction: TurnTransactionId(7),
                 baseline: TurnBaselineId(7),
@@ -755,10 +811,11 @@ mod tests {
             &ResolvedStatePlan::default(),
             std::iter::empty::<String>(),
             std::iter::empty::<String>(),
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
+            &SessionTable::default(),
+            &SessionTable::default(),
+            &SessionTable::default(),
             TurnPublicationMode::CommitOnly,
+            &super::super::session_tables::fixture_scope(),
         )?;
         assert_eq!(
             turn.abort(TurnAbortReason::Cancellation)?,
@@ -780,10 +837,11 @@ mod tests {
             &ResolvedStatePlan::default(),
             std::iter::empty::<String>(),
             ["tokens".to_string()],
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
+            &SessionTable::default(),
+            &SessionTable::default(),
+            &SessionTable::default(),
             TurnPublicationMode::ProvisionalRevisions,
+            &super::super::session_tables::fixture_scope(),
         )?;
         let TurnTransactionOutcome::AbortToBaseline { streams, .. } = turn.abort_for_streams(
             TurnAbortReason::Cancellation,
@@ -809,18 +867,21 @@ mod tests {
 
     #[test]
     fn named_stream_state_is_atomic_across_abort_and_commit() -> anyhow::Result<()> {
-        let mut states = HashMap::new();
-        let mut effects = HashMap::new();
-        let mut outputs = HashMap::from([
-            (
-                key("session", "answer", "analysis"),
-                output_state_with_payload(2, 3, 2, false, 20)?,
-            ),
-            (
-                key("session", "answer", "final"),
-                output_state_with_payload(4, 5, 4, true, 40)?,
-            ),
-        ]);
+        let mut states = SessionTable::default();
+        let mut effects = SessionTable::default();
+        let mut outputs = fixture_table(
+            [
+                (
+                    key("session", "answer", "analysis"),
+                    output_state_with_payload(2, 3, 2, false, 20)?,
+                ),
+                (
+                    key("session", "answer", "final"),
+                    output_state_with_payload(4, 5, 4, true, 40)?,
+                ),
+            ],
+            &fixture_scope(),
+        );
         let mut aborted = TurnTransaction::admit(
             TurnTransactionId(31),
             Some("session"),
@@ -831,6 +892,7 @@ mod tests {
             &effects,
             &outputs,
             TurnPublicationMode::CommitOnly,
+            &super::super::session_tables::fixture_scope(),
         )?;
         aborted.stage_outputs(BTreeMap::from([
             (
@@ -914,6 +976,7 @@ mod tests {
             &effects,
             &outputs,
             TurnPublicationMode::CommitOnly,
+            &super::super::session_tables::fixture_scope(),
         )?;
         committed.stage_outputs(BTreeMap::from([
             (
@@ -929,7 +992,12 @@ mod tests {
                 output_state_with_payload(1, 2, 1, true, 10)?,
             ),
         ]))?;
-        committed.commit(&mut states, &mut effects, &mut outputs)?;
+        committed.commit(
+            &mut states,
+            &mut effects,
+            &mut outputs,
+            StagedSessionWrites::new(&fixture_scope()),
+        )?;
         assert_eq!(
             (
                 outputs[&key("session", "answer", "analysis")].head,
@@ -957,14 +1025,23 @@ mod tests {
     #[test]
     fn abort_resolves_once_and_rejects_every_later_stage_or_terminal_action() -> anyhow::Result<()>
     {
-        let mut states = HashMap::new();
-        let mut effects = HashMap::from([(("session".to_string(), "grammar".to_string()), 4)]);
-        let mut outputs = HashMap::from([(
-            key("session", "answer", "answer"),
-            output_state_with_payload(2, 2, 2, false, 7)?,
-        )]);
+        let mut states = SessionTable::default();
+        let mut effects = fixture_table(
+            [(("session".to_string(), "grammar".to_string()), 4)],
+            &fixture_scope(),
+        );
+        let mut outputs = fixture_table(
+            [(
+                key("session", "answer", "answer"),
+                output_state_with_payload(2, 2, 2, false, 7)?,
+            )],
+            &fixture_scope(),
+        );
         let durable_before = (
-            effects.clone(),
+            effects
+                .iter()
+                .map(|(key, value)| (key.clone(), *value))
+                .collect::<BTreeMap<_, _>>(),
             outputs[&key("session", "answer", "answer")].head,
             outputs[&key("session", "answer", "answer")]
                 .payload
@@ -982,6 +1059,7 @@ mod tests {
             &effects,
             &outputs,
             TurnPublicationMode::CommitOnly,
+            &super::super::session_tables::fixture_scope(),
         )?;
 
         assert!(matches!(
@@ -991,7 +1069,7 @@ mod tests {
         assert_resolution_error(
             turn.stage_state(
                 StateIdentity("memory".to_string()),
-                Value::from_slice_i64(&[9], &[1])?,
+                &Value::from_slice_i64(&[9], &[1])?,
             )
             .expect_err("abort must close state staging"),
             41,
@@ -1013,7 +1091,12 @@ mod tests {
             "stage output publication state",
         );
         let TurnTransactionCommitError::Resolved(error) = turn
-            .commit(&mut states, &mut effects, &mut outputs)
+            .commit(
+                &mut states,
+                &mut effects,
+                &mut outputs,
+                StagedSessionWrites::new(&fixture_scope()),
+            )
             .expect_err("abort must close commit")
         else {
             panic!("post-abort commit returned a non-resolution error");
@@ -1033,7 +1116,10 @@ mod tests {
         );
         assert_eq!(
             (
-                effects,
+                effects
+                    .iter()
+                    .map(|(key, value)| (key.clone(), *value))
+                    .collect::<BTreeMap<_, _>>(),
                 outputs[&key("session", "answer", "answer")].head,
                 outputs[&key("session", "answer", "answer")]
                     .payload
@@ -1049,12 +1135,18 @@ mod tests {
 
     #[test]
     fn commit_resolves_once_and_rejects_every_later_stage_or_abort() -> anyhow::Result<()> {
-        let mut states = HashMap::new();
-        let mut effects = HashMap::from([(("session".to_string(), "grammar".to_string()), 4)]);
-        let mut outputs = HashMap::from([(
-            key("session", "answer", "answer"),
-            output_state_with_payload(2, 2, 2, false, 7)?,
-        )]);
+        let mut states = SessionTable::default();
+        let mut effects = fixture_table(
+            [(("session".to_string(), "grammar".to_string()), 4)],
+            &fixture_scope(),
+        );
+        let mut outputs = fixture_table(
+            [(
+                key("session", "answer", "answer"),
+                output_state_with_payload(2, 2, 2, false, 7)?,
+            )],
+            &fixture_scope(),
+        );
         let mut turn = TurnTransaction::admit(
             TurnTransactionId(42),
             Some("session"),
@@ -1065,6 +1157,7 @@ mod tests {
             &effects,
             &outputs,
             TurnPublicationMode::CommitOnly,
+            &super::super::session_tables::fixture_scope(),
         )?;
         turn.stage_effects()?;
         turn.stage_outputs(BTreeMap::from([(
@@ -1072,11 +1165,19 @@ mod tests {
             output_state_with_payload(3, 3, 3, true, 8)?,
         )]))?;
         assert!(matches!(
-            turn.commit(&mut states, &mut effects, &mut outputs)?,
+            turn.commit(
+                &mut states,
+                &mut effects,
+                &mut outputs,
+                StagedSessionWrites::new(&fixture_scope()),
+            )?,
             TurnTransactionOutcome::Committed { .. }
         ));
         let durable_after = (
-            effects.clone(),
+            effects
+                .iter()
+                .map(|(key, value)| (key.clone(), *value))
+                .collect::<BTreeMap<_, _>>(),
             outputs[&key("session", "answer", "answer")].head,
             outputs[&key("session", "answer", "answer")]
                 .payload
@@ -1107,7 +1208,12 @@ mod tests {
             "abort to the admitted baseline",
         );
         let TurnTransactionCommitError::Resolved(error) = turn
-            .commit(&mut states, &mut effects, &mut outputs)
+            .commit(
+                &mut states,
+                &mut effects,
+                &mut outputs,
+                StagedSessionWrites::new(&fixture_scope()),
+            )
             .expect_err("repeated commit must fail")
         else {
             panic!("repeated commit returned a non-resolution error");
@@ -1120,7 +1226,10 @@ mod tests {
         );
         assert_eq!(
             (
-                effects,
+                effects
+                    .iter()
+                    .map(|(key, value)| (key.clone(), *value))
+                    .collect::<BTreeMap<_, _>>(),
                 outputs[&key("session", "answer", "answer")].head,
                 outputs[&key("session", "answer", "answer")]
                     .payload

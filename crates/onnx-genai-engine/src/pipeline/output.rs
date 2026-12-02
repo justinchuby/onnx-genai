@@ -633,12 +633,13 @@ pub(crate) struct OutputPublicationJournal {
     publication_mode: TurnPublicationMode,
     outputs: BTreeMap<String, OutputProtocolFamily>,
     revisions: RevisionEnvelopeValidator,
-    revision_payloads: BTreeMap<(String, OutputStreamId), Option<Value>>,
+    revision_payloads: BTreeMap<(String, OutputStreamId), Option<super::WorkflowStateValue>>,
     event_sequences: BTreeMap<(String, OutputStreamId), u64>,
     materialized: BTreeMap<(String, OutputStreamId), CommittedOutputState>,
     publications: Vec<WorkflowOutputPublication>,
     provisional_delivery_cursor: usize,
     resolution: Option<OutputPublicationJournalResolution>,
+    allocation_scope: crate::ProcessorAllocationScope,
 }
 
 impl OutputPublicationJournal {
@@ -647,12 +648,14 @@ impl OutputPublicationJournal {
         transaction: TurnTransactionId,
         workflow: &WorkflowSpec,
         baselines: BTreeMap<(String, OutputStreamId), OutputPublicationBaseline>,
+        allocation_scope: &crate::ProcessorAllocationScope,
     ) -> Result<Self> {
         Self::new_with_publication_mode(
             transaction,
             workflow,
             baselines,
             TurnPublicationMode::from(workflow.publication_mode),
+            allocation_scope,
         )
     }
 
@@ -661,6 +664,7 @@ impl OutputPublicationJournal {
         workflow: &WorkflowSpec,
         baselines: BTreeMap<(String, OutputStreamId), OutputPublicationBaseline>,
         publication_mode: TurnPublicationMode,
+        allocation_scope: &crate::ProcessorAllocationScope,
     ) -> Result<Self> {
         ensure!(
             publication_mode == TurnPublicationMode::from(workflow.publication_mode),
@@ -813,6 +817,7 @@ impl OutputPublicationJournal {
             publications: Vec::new(),
             provisional_delivery_cursor: 0,
             resolution: None,
+            allocation_scope: allocation_scope.clone(),
         })
     }
 
@@ -935,7 +940,10 @@ impl OutputPublicationJournal {
                     format!("materialized output '{output}' exhausted its sequence cursor")
                 })?;
                 state.lineage = state.head;
-                state.payload = Some(clone_value(&payload)?);
+                state.payload = Some(super::WorkflowStateValue::capture(
+                    &payload,
+                    &self.allocation_scope,
+                )?);
                 self.publications
                     .push(WorkflowOutputPublication::Materialized {
                         output: output.to_string(),
@@ -1047,7 +1055,13 @@ impl OutputPublicationJournal {
             TypedRevisionOperation::Append | TypedRevisionOperation::Replace => {
                 self.revision_payloads.insert(
                     (output.to_string(), envelope.stream.clone()),
-                    envelope.payload.as_ref().map(clone_value).transpose()?,
+                    envelope
+                        .payload
+                        .as_ref()
+                        .map(|value| {
+                            super::WorkflowStateValue::capture(value, &self.allocation_scope)
+                        })
+                        .transpose()?,
                 );
             }
             TypedRevisionOperation::Retract => {
@@ -1120,11 +1134,15 @@ impl OutputPublicationJournal {
         }
         for state in self.materialized.values_mut() {
             if let Some(payload) = state.payload.as_mut() {
-                *payload = materialize(payload)?;
+                *payload = super::WorkflowStateValue::capture(
+                    &materialize(payload)?,
+                    &self.allocation_scope,
+                )?;
             }
         }
         for payload in self.revision_payloads.values_mut().flatten() {
-            *payload = materialize(payload)?;
+            *payload =
+                super::WorkflowStateValue::capture(&materialize(payload)?, &self.allocation_scope)?;
         }
         Ok(())
     }
@@ -1219,7 +1237,11 @@ impl OutputPublicationJournal {
                         lineage: state.lineage,
                         closed: state.closed,
                         legacy_event_sequence: state.legacy_event_sequence,
-                        payload: state.payload.as_ref().map(clone_value).transpose()?,
+                        payload: state
+                            .payload
+                            .as_ref()
+                            .map(|value| value.try_clone(&self.allocation_scope))
+                            .transpose()?,
                     },
                 ))
             })
@@ -1260,7 +1282,7 @@ impl OutputPublicationJournal {
                         .revision_payloads
                         .get(identity)
                         .and_then(Option::as_ref)
-                        .map(clone_value)
+                        .map(|value| value.try_clone(&self.allocation_scope))
                         .transpose()?,
                 },
             );
@@ -1275,6 +1297,9 @@ impl OutputPublicationJournal {
 
 #[cfg(test)]
 mod tests {
+    use super::super::session_tables::{
+        SessionTable, StagedSessionWrites, fixture_scope, fixture_table, fixture_value,
+    };
     use super::*;
     use crate::pipeline::TurnTransaction;
     use proptest::prelude::*;
@@ -1400,10 +1425,15 @@ mod tests {
     }
 
     fn assert_turn_resolution_error(
-        error: crate::pipeline::TurnTransactionResolutionError,
+        error: impl Into<crate::pipeline::turn_transaction::TurnTransactionCommitError>,
         resolution: OutputPublicationJournalResolution,
         operation: &'static str,
     ) {
+        let crate::pipeline::turn_transaction::TurnTransactionCommitError::Resolved(error) =
+            error.into()
+        else {
+            panic!("terminal misuse must refuse resolution before attempting any new admission");
+        };
         let resolution = match resolution {
             OutputPublicationJournalResolution::Committed => {
                 crate::pipeline::TurnTransactionResolution::Committed
@@ -1609,7 +1639,7 @@ mod tests {
             lineage: reference.lineage,
             closed: reference.closed,
             legacy_event_sequence: None,
-            payload: reference.payload.map(value),
+            payload: reference.payload.map(|raw| fixture_value(value(raw))),
         }
     }
 
@@ -1662,9 +1692,9 @@ mod tests {
     }
 
     fn map_fingerprints(
-        states: &std::collections::HashMap<(String, String), Value>,
-        effects: &std::collections::HashMap<(String, String), u64>,
-        outputs: &std::collections::HashMap<(String, String, OutputStreamId), CommittedOutputState>,
+        states: &SessionTable<(String, String), super::super::WorkflowStateValue>,
+        effects: &SessionTable<(String, String), u64>,
+        outputs: &SessionTable<(String, String, OutputStreamId), CommittedOutputState>,
     ) -> DurableMapFingerprint {
         let mut state_fingerprint = states
             .iter()
@@ -1720,24 +1750,30 @@ mod tests {
             "the property must admit a real semantic session-state participant"
         );
         let mut expected = reference_streams();
-        let mut session_states = std::collections::HashMap::from([
-            (("session".to_string(), "memory".to_string()), value(7)),
-            (("other".to_string(), "memory".to_string()), value(99)),
-        ]);
-        let mut session_effects = std::collections::HashMap::from([
-            (("session".to_string(), "grammar".to_string()), 4),
-            (("other".to_string(), "grammar".to_string()), 9),
-        ]);
-        let mut session_outputs = expected
-            .iter()
-            .map(|((output, stream), state)| {
+        let mut session_states = fixture_table(
+            [
+                (("session".to_string(), "memory".to_string()), value(7)),
+                (("other".to_string(), "memory".to_string()), value(99)),
+            ],
+            &fixture_scope(),
+        );
+        let mut session_effects = fixture_table(
+            [
+                (("session".to_string(), "grammar".to_string()), 4),
+                (("other".to_string(), "grammar".to_string()), 9),
+            ],
+            &fixture_scope(),
+        );
+        let mut session_outputs = fixture_table(
+            expected.iter().map(|((output, stream), state)| {
                 (
                     ("session".to_string(), output.clone(), stream.clone()),
                     session_output_state(state),
                 )
-            })
-            .collect::<std::collections::HashMap<_, _>>();
-        session_outputs.insert(
+            }),
+            &fixture_scope(),
+        );
+        session_outputs.seed_fixture(
             (
                 "other".to_string(),
                 "answer".to_string(),
@@ -1750,6 +1786,7 @@ mod tests {
                 closed: false,
                 payload: Some(99),
             }),
+            &fixture_scope(),
         );
         let durable_baseline =
             map_fingerprints(&session_states, &session_effects, &session_outputs);
@@ -1764,6 +1801,7 @@ mod tests {
             &session_effects,
             &session_outputs,
             mode,
+            &super::super::session_tables::fixture_scope(),
         )
         .expect("non-empty transaction admits");
         let Some(crate::pipeline::TurnStateBaseline::Present(baseline_state)) =
@@ -1782,12 +1820,13 @@ mod tests {
             &workflow,
             turn.output_baselines().expect("output baselines"),
             mode,
+            &super::super::session_tables::fixture_scope(),
         )
         .expect("revision journal admits");
         assert_journal_matches(&journal, &expected);
         turn.stage_state(
             onnx_genai_metadata::StateIdentity("memory".to_string()),
-            value(8),
+            &value(8),
         )
         .expect("pre-terminal state staging succeeds");
         turn.stage_effects()
@@ -1877,7 +1916,7 @@ mod tests {
                         assert_turn_resolution_error(
                             turn.stage_state(
                                 onnx_genai_metadata::StateIdentity("memory".to_string()),
-                                value(action.payload),
+                                &value(action.payload),
                             )
                             .expect_err("post-terminal state staging must fail closed"),
                             resolution,
@@ -1914,6 +1953,7 @@ mod tests {
                                 &mut session_states,
                                 &mut session_effects,
                                 &mut session_outputs,
+                                StagedSessionWrites::new(&fixture_scope()),
                             )
                             .expect_err("post-terminal commit must fail closed");
                         let crate::pipeline::TurnTransactionCommitError::Resolved(error) = error
@@ -2079,6 +2119,7 @@ mod tests {
                             &mut session_states,
                             &mut session_effects,
                             &mut session_outputs,
+                            StagedSessionWrites::new(&fixture_scope()),
                         )
                         .expect("real transaction commit succeeds");
                     assert_eq!(
@@ -2515,9 +2556,10 @@ mod tests {
                     lineage: 1,
                     closed: false,
                     legacy_event_sequence: None,
-                    payload: Some(value(1)),
+                    payload: Some(fixture_value(value(1))),
                 },
             )]),
+            &super::super::session_tables::fixture_scope(),
         ) {
             Ok(_) => panic!("a malformed admitted baseline must be unreconcilable"),
             Err(error) => error,
@@ -2570,6 +2612,7 @@ mod tests {
                     ..Default::default()
                 },
             )]),
+            &super::super::session_tables::fixture_scope(),
         )?;
         assert!(
             journal
@@ -2609,8 +2652,12 @@ mod tests {
             serving: None,
             steps: Default::default(),
         };
-        let mut journal =
-            OutputPublicationJournal::new(TurnTransactionId(2), &workflow, BTreeMap::new())?;
+        let mut journal = OutputPublicationJournal::new(
+            TurnTransactionId(2),
+            &workflow,
+            BTreeMap::new(),
+            &super::super::session_tables::fixture_scope(),
+        )?;
         journal.publish(
             "answer",
             Some("left"),
@@ -2684,8 +2731,12 @@ mod tests {
             serving: None,
             steps: Default::default(),
         };
-        let mut first =
-            OutputPublicationJournal::new(TurnTransactionId(10), &workflow, BTreeMap::new())?;
+        let mut first = OutputPublicationJournal::new(
+            TurnTransactionId(10),
+            &workflow,
+            BTreeMap::new(),
+            &super::super::session_tables::fixture_scope(),
+        )?;
         first.publish(
             "answer",
             Some("analysis"),
@@ -2750,13 +2801,21 @@ mod tests {
                         lineage: state.lineage,
                         closed: state.closed,
                         legacy_event_sequence: state.legacy_event_sequence,
-                        payload: state.payload.as_ref().map(clone_value).transpose()?,
+                        payload: state
+                            .payload
+                            .as_ref()
+                            .map(|value| value.try_clone(&fixture_scope()))
+                            .transpose()?,
                     },
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let mut second =
-            OutputPublicationJournal::new(TurnTransactionId(11), &workflow, baselines)?;
+        let mut second = OutputPublicationJournal::new(
+            TurnTransactionId(11),
+            &workflow,
+            baselines,
+            &super::super::session_tables::fixture_scope(),
+        )?;
         let error = second
             .publish(
                 "answer",
@@ -2787,13 +2846,21 @@ mod tests {
                         lineage: state.lineage,
                         closed: state.closed,
                         legacy_event_sequence: state.legacy_event_sequence,
-                        payload: state.payload.as_ref().map(clone_value).transpose()?,
+                        payload: state
+                            .payload
+                            .as_ref()
+                            .map(|value| value.try_clone(&fixture_scope()))
+                            .transpose()?,
                     },
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let mut retry =
-            OutputPublicationJournal::new(TurnTransactionId(12), &workflow, retry_baselines)?;
+        let mut retry = OutputPublicationJournal::new(
+            TurnTransactionId(12),
+            &workflow,
+            retry_baselines,
+            &super::super::session_tables::fixture_scope(),
+        )?;
         retry.publish(
             "answer",
             Some("retry"),
@@ -2860,8 +2927,12 @@ mod tests {
             serving: None,
             steps: Default::default(),
         };
-        let mut journal =
-            OutputPublicationJournal::new(TurnTransactionId(3), &workflow, BTreeMap::new())?;
+        let mut journal = OutputPublicationJournal::new(
+            TurnTransactionId(3),
+            &workflow,
+            BTreeMap::new(),
+            &super::super::session_tables::fixture_scope(),
+        )?;
         journal.publish(
             "event",
             Some("updates"),
@@ -2946,8 +3017,12 @@ mod tests {
             serving: None,
             steps: Default::default(),
         };
-        let mut journal =
-            OutputPublicationJournal::new(TurnTransactionId(19), &workflow, BTreeMap::new())?;
+        let mut journal = OutputPublicationJournal::new(
+            TurnTransactionId(19),
+            &workflow,
+            BTreeMap::new(),
+            &super::super::session_tables::fixture_scope(),
+        )?;
         journal.publish(
             "legacy_event",
             None,
@@ -2992,16 +3067,18 @@ mod tests {
             &onnx_genai_metadata::ResolvedStatePlan::default(),
             std::iter::empty::<String>(),
             ["answer".to_string(), "tool".to_string()],
-            &std::collections::HashMap::new(),
-            &std::collections::HashMap::new(),
-            &std::collections::HashMap::new(),
+            &SessionTable::default(),
+            &SessionTable::default(),
+            &SessionTable::default(),
             TurnPublicationMode::ProvisionalRevisions,
+            &super::super::session_tables::fixture_scope(),
         )?;
         let mut journal = OutputPublicationJournal::new_with_publication_mode(
             turn.id(),
             &workflow,
             turn.output_baselines()?,
             TurnPublicationMode::ProvisionalRevisions,
+            &super::super::session_tables::fixture_scope(),
         )?;
         journal.publish(
             "answer",
@@ -3012,9 +3089,10 @@ mod tests {
         journal.finalize_on_commit()?;
         turn.stage_outputs(journal.committed_states()?)?;
         let outcome = turn.commit(
-            &mut std::collections::HashMap::new(),
-            &mut std::collections::HashMap::new(),
-            &mut std::collections::HashMap::new(),
+            &mut SessionTable::default(),
+            &mut SessionTable::default(),
+            &mut SessionTable::default(),
+            StagedSessionWrites::new(&fixture_scope()),
         )?;
         journal.record_commit(&outcome)?;
         let snapshot = (
@@ -3090,16 +3168,18 @@ mod tests {
             &onnx_genai_metadata::ResolvedStatePlan::default(),
             std::iter::empty::<String>(),
             ["answer".to_string(), "tool".to_string()],
-            &std::collections::HashMap::new(),
-            &std::collections::HashMap::new(),
-            &std::collections::HashMap::new(),
+            &SessionTable::default(),
+            &SessionTable::default(),
+            &SessionTable::default(),
             TurnPublicationMode::ProvisionalRevisions,
+            &super::super::session_tables::fixture_scope(),
         )?;
         let mut journal = OutputPublicationJournal::new_with_publication_mode(
             turn.id(),
             &workflow,
             turn.output_baselines()?,
             TurnPublicationMode::ProvisionalRevisions,
+            &super::super::session_tables::fixture_scope(),
         )?;
         journal.publish(
             "answer",
@@ -3176,10 +3256,11 @@ mod tests {
             &onnx_genai_metadata::ResolvedStatePlan::default(),
             std::iter::empty::<String>(),
             ["answer".to_string()],
-            &std::collections::HashMap::new(),
-            &std::collections::HashMap::new(),
-            &std::collections::HashMap::new(),
+            &SessionTable::default(),
+            &SessionTable::default(),
+            &SessionTable::default(),
             TurnPublicationMode::ProvisionalRevisions,
+            &super::super::session_tables::fixture_scope(),
         )
         .expect("turn admits");
         let mut journal = OutputPublicationJournal::new_with_publication_mode(
@@ -3187,6 +3268,7 @@ mod tests {
             &workflow,
             turn.output_baselines()?,
             TurnPublicationMode::ProvisionalRevisions,
+            &super::super::session_tables::fixture_scope(),
         )?;
         journal.publish(
             "answer",
@@ -3281,6 +3363,7 @@ mod tests {
             TurnTransactionId(71),
             &workflow,
             BTreeMap::from([(key.clone(), OutputPublicationBaseline::default())]),
+            &super::super::session_tables::fixture_scope(),
         )?;
         journal.publish("answer", None, &WorkflowEmitMode::Append, Some(value(7)))?;
         journal.finalize_on_commit()?;
