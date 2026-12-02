@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum SentencePieceTokenKind {
+pub enum TokenEventKind {
     Normal,
     Unknown,
     Control,
@@ -11,7 +11,7 @@ pub enum SentencePieceTokenKind {
     Unused,
     Byte,
 }
-impl SentencePieceTokenKind {
+impl TokenEventKind {
     pub fn from_gguf(code: u32) -> Result<Self, String> {
         match code {
             1 => Ok(Self::Normal),
@@ -21,7 +21,7 @@ impl SentencePieceTokenKind {
             5 => Ok(Self::Unused),
             6 => Ok(Self::Byte),
             _ => Err(format!(
-                "GGUF token type {code} is not a declared SentencePiece token kind; restore token attributes 1..6"
+                "GGUF token type {code} is not a declared GGUF token kind; restore token attributes 1..6"
             )),
         }
     }
@@ -31,22 +31,43 @@ impl SentencePieceTokenKind {
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum SentencePiecePrependScheme {
+pub enum TokenEventPrependScheme {
     Always,
     First,
     Never,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SentencePieceDecodePolicy {
-    pub token_types: Vec<SentencePieceTokenKind>,
+pub struct TokenEventDecodePolicy {
+    pub token_types: Vec<TokenEventKind>,
     pub add_space_prefix: bool,
-    pub prepend_scheme: SentencePiecePrependScheme,
+    pub prepend_scheme: TokenEventPrependScheme,
     pub add_bos: bool,
     pub add_eos: bool,
     pub bos_token_id: Option<u32>,
     pub eos_token_id: Option<u32>,
     pub clean_spaces: bool,
+}
+impl TokenEventDecodePolicy {
+    pub(crate) fn validate_inventory(&self, count: usize) -> Result<(), String> {
+        if self.token_types.len() != count {
+            return Err(format!(
+                "token-event policy declares {} kinds for {count} vocabulary rows; restore its complete aligned inventory",
+                self.token_types.len()
+            ));
+        }
+        for (enabled, id, role) in [
+            (self.add_bos, self.bos_token_id, "BOS"),
+            (self.add_eos, self.eos_token_id, "EOS"),
+        ] {
+            if (enabled && id.is_none()) || id.is_some_and(|id| id as usize >= count) {
+                return Err(format!(
+                    "token-event {role} requires its declared in-range ID; restore explicit boundary metadata"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Copy)]
 pub enum SpecialTokenVisibility<'a> {
@@ -135,19 +156,43 @@ impl TokenEventPrefixState {
         }
     }
 }
+/// Lexical data supplied by an explicitly loaded GGUF encoder. No family-name
+/// inference is involved; NORMAL alone runs its declared byte transformation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TokenEventByteBounds {
+    pub maximum: usize,
+    pub rendered_total: usize,
+    pub spelling_total: usize,
+}
+pub(crate) trait TokenEventLexicon: Send + Sync {
+    fn policy(&self) -> Option<&TokenEventDecodePolicy>;
+    fn vocabulary_len(&self) -> usize;
+    fn token(&self, id: u32) -> Option<&str>;
+    fn normal_bytes(&self, token: &str) -> Result<Vec<u8>, String>;
+    fn byte(&self, _id: u32) -> Option<u8> {
+        None
+    }
+    fn byte_bounds(&self) -> TokenEventByteBounds;
+}
 /// Resolved token-event semantics, borrowed from the actual immutable model.
 pub struct TokenEventDecodeContract<'a> {
-    source: &'a super::gguf_sentencepiece::ScoredSentencePiece,
-    policy: &'a SentencePieceDecodePolicy,
+    source: &'a dyn TokenEventLexicon,
+    policy: &'a TokenEventDecodePolicy,
 }
 impl<'a> TokenEventDecodeContract<'a> {
-    pub(crate) fn new(source: &'a super::gguf_sentencepiece::ScoredSentencePiece) -> Option<Self> {
-        source
-            .decoding_policy()
-            .map(|policy| Self { source, policy })
+    pub(crate) fn new(source: &'a impl TokenEventLexicon) -> Option<Self> {
+        source.policy().map(|policy| Self { source, policy })
+    }
+    /// Sealed from the actual immutable vocabulary during its load boundary.
+    pub fn maximum_piece_bytes(&self) -> usize {
+        self.source.byte_bounds().maximum
+    }
+    pub fn catalogue_expansion_bytes(&self) -> usize {
+        let bounds = self.source.byte_bounds();
+        bounds.rendered_total.saturating_sub(bounds.spelling_total)
     }
     pub fn is_special(&self, id: u32) -> Result<bool, String> {
-        self.policy.token_types.get(id as usize).copied().map(SentencePieceTokenKind::is_special).ok_or_else(||format!("grammar token {id} is outside the resolved type inventory; supply vocabulary-valid IDs"))
+        self.policy.token_types.get(id as usize).copied().map(TokenEventKind::is_special).ok_or_else(||format!("grammar token {id} is outside the resolved type inventory; supply vocabulary-valid IDs"))
     }
     pub fn bos_token_id(&self) -> Option<u32> {
         self.policy.bos_token_id
@@ -156,19 +201,65 @@ impl<'a> TokenEventDecodeContract<'a> {
         self.policy.eos_token_id
     }
     pub fn vocab_size(&self) -> usize {
-        self.source.len()
+        self.source.vocabulary_len()
     }
     pub fn piece(
         &self,
         id: u32,
         visibility: SpecialTokenVisibility<'_>,
     ) -> Result<TokenEventPiece, String> {
-        self.source.decode_piece(id, visibility)
+        let token = self.source.token(id).ok_or_else(|| {
+            format!(
+                "token ID {id} is outside the {}-token inventory; supply vocabulary-valid IDs",
+                self.vocab_size()
+            )
+        })?;
+        let kind = self.policy.token_types[id as usize];
+        if kind.is_special() && !visibility.keeps(id) {
+            return Ok(TokenEventPiece::SkippedSpecial);
+        }
+        let bytes = match kind {
+            TokenEventKind::Normal => self.source.normal_bytes(token).map_err(|error| format!("NORMAL token {id}: {error}"))?,
+            TokenEventKind::Unused => Vec::new(),
+            TokenEventKind::Byte => vec![self.source.byte(id).ok_or_else(|| format!("BYTE token {id} lacks its validated byte mapping; restore the declared inventory"))?],
+            _ => token.as_bytes().to_vec(),
+        };
+        Ok(TokenEventPiece::Visible(bytes))
+    }
+    pub fn decode_bytes(
+        &self,
+        ids: &[u32],
+        visibility: SpecialTokenVisibility<'_>,
+    ) -> Result<Vec<u8>, String> {
+        let mut prefix = self.prefix_state();
+        let mut boundary = TokenEventBoundaryState::default();
+        let mut output = Vec::new();
+        for &id in ids {
+            // Validate even a boundary ID before deciding whether its bytes render.
+            let piece = self.piece(id, visibility)?;
+            let action = boundary.step(self.boundary_role(id, visibility));
+            if action.flush_eos {
+                let eos = self
+                    .eos_token_id()
+                    .ok_or_else(|| "pending EOS lacks its declared ID".to_owned())?;
+                output.extend_from_slice(prefix.observe(&self.piece(eos, visibility)?));
+            }
+            if action.current == TokenEventBoundaryCurrent::RemovedBos {
+                let _ = prefix.observe(&TokenEventPiece::SkippedSpecial);
+            } else if action.current == TokenEventBoundaryCurrent::Observe {
+                output.extend_from_slice(prefix.observe(&piece));
+            }
+        }
+        boundary.finish();
+        if self.clean_spaces() {
+            cleanup(&mut output);
+        }
+        Ok(output)
     }
     pub fn prefix_state(&self) -> TokenEventPrefixState {
         TokenEventPrefixState {
             initial: self.policy.add_space_prefix,
-            first_rendered: self.policy.prepend_scheme == SentencePiecePrependScheme::First,
+            first_rendered: self.policy.prepend_scheme == TokenEventPrependScheme::First,
         }
     }
     pub fn boundary_role(

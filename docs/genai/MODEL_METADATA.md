@@ -215,9 +215,31 @@ with the cleanup/BOS defaults of each declaration. Absent or empty pre uses
 the upstream default profile.
 Unregistered byte-BPE profiles fail explicitly. Token
 attributes and Boolean prefix/BOS/EOS/cleanup metadata are honored; an enabled
-BOS/EOS policy requires an explicit in-range token ID. Duplicate vocabulary
+BOS/EOS policy uses the declared in-range ID, or the byte-BPE algorithm default
+ID 11 when absent. Explicit invalid IDs fail instead of using the default. Duplicate vocabulary
 spellings or merge ranks are rejected. No model name or filename selects a
 profile. The same tokenizer construction allocation boundary applies.
+
+
+Byte-BPE decoding preserves declared token kinds across whole-text decoding,
+streamed output, raw token-piece queries, and grammar constraints. NORMAL
+spellings are inverted through the byte alphabet; USER_DEFINED, CONTROL and
+UNKNOWN spellings remain literal; UNUSED tokens emit no bytes. Special-token
+visibility and absolute BOS/EOS boundaries use the same token-event rules as
+scored SentencePiece below. Unmapped NORMAL symbols follow the pinned
+llama.cpp diagnostic, which embeds the complete original spelling for each
+unmapped symbol; checked expansion bounds participate in decoder workspace
+admission.
+
+Byte-BPE `metaspace.prepend_scheme: first` inserts a literal `▁` before the
+absolute first input fragment when it is raw text and needs a prefix, before
+regex splitting and byte encoding.
+`always` inserts it into each already byte-encoded word before merges.
+`add_space_prefix` controls removal during decoding independently of encoding.
+The Jina-v2 German/Spanish algorithm profiles declare ASCII whitespace stripping
+for `<mask>`; other explicit added-token rules can select the same six-byte
+ASCII whitespace domain. Standard HF JSON keeps Unicode whitespace semantics.
+Whitespace behavior is never inferred from `general.name`.
 
 The same `gguf_vocabulary` format imports scored SentencePiece BPE when
 `tokenizer.ggml.model` is `llama`. It requires the full vocabulary, a canonical

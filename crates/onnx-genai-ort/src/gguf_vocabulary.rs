@@ -6,6 +6,8 @@ use onnx_runtime_loader::{GgufMetadataValue as Fact, GgufScalarType, LoaderError
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "gguf_token_attributes.rs"]
+mod attributes;
 #[path = "gguf_sentencepiece_asset.rs"]
 mod sentencepiece;
 
@@ -18,6 +20,7 @@ struct Profile {
     ignore_merges: bool,
     add_bos: bool,
     clean_spaces: bool,
+    ascii_lstrip: &'static [&'static str],
 }
 fn profile(name: &str) -> Result<Profile> {
     let (patterns, ignore_merges, add_bos, clean_spaces): (&[&str], _, _, _) = match name {
@@ -82,11 +85,16 @@ fn profile(name: &str) -> Result<Profile> {
             )));
         }
     };
+    let ascii_lstrip: &'static [&'static str] = match name {
+        "jina-v2-de" | "jina-v2-es" => &["<mask>"],
+        _ => &[],
+    };
     Ok(Profile {
         patterns,
         ignore_merges,
         add_bos,
         clean_spaces,
+        ascii_lstrip,
     })
 }
 fn read_error(key: &str, source: LoaderError) -> OrtError {
@@ -168,6 +176,23 @@ fn token_id(facts: &Facts<'_>, key: &str, count: usize) -> Result<usize> {
     id.filter(|id| *id < count).ok_or_else(|| error(format!("GGUF {key} must name an explicit in-range token ID below {count}; provide the control token required by the enabled policy")))
 }
 
+// The explicit gpt2 GGUF algorithm assigns both boundaries to ID 11 before
+// metadata overrides (pinned b12887 llama-vocab.cpp). This is an algorithm
+// format default, independent of model identity or the token's lexical kind.
+const BYTE_BPE_DEFAULT_BOUNDARY_ID: usize = 11;
+fn boundary_id(facts: &Facts<'_>, key: &str, count: usize) -> Result<usize> {
+    if facts.contains_key(key) {
+        return token_id(facts, key, count);
+    }
+    if BYTE_BPE_DEFAULT_BOUNDARY_ID < count {
+        Ok(BYTE_BPE_DEFAULT_BOUNDARY_ID)
+    } else {
+        Err(error(format!(
+            "GGUF {key} is absent and byte-BPE default ID {BYTE_BPE_DEFAULT_BOUNDARY_ID} is outside {count} vocabulary rows; declare an in-range boundary ID"
+        )))
+    }
+}
+
 pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
     let model = text(facts, "tokenizer.ggml.model")?;
     if model == "llama" {
@@ -191,10 +216,7 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
     let profile = profile(name)?;
     // The HF byte-level decoder consumes spellings directly, including literal
     // empties. Canonical placeholders require the typed token-event projection.
-    let tokens: Vec<std::borrow::Cow<'_, str>> = strings(facts, "tokenizer.ggml.tokens")?
-        .into_iter()
-        .map(std::borrow::Cow::Borrowed)
-        .collect();
+    let tokens = vocabulary(facts)?;
     if tokens.is_empty() || u32::try_from(tokens.len()).is_err() {
         return Err(error(format!(
             "GGUF tokenizer.ggml.tokens has invalid cardinality {}; provide a nonempty vocabulary addressable by u32 IDs",
@@ -211,26 +233,8 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
     }
     // A byte-BPE model must represent every input byte; otherwise a tokenizer
     // without an unknown token could silently omit unsupported input bytes.
-    let mut escaped = 0;
-    for byte in 0..=255u32 {
-        let scalar = if (33..=126).contains(&byte)
-            || (161..=172).contains(&byte)
-            || (174..=255).contains(&byte)
-        {
-            byte
-        } else {
-            let scalar = 256 + escaped;
-            escaped += 1;
-            scalar
-        };
-        let symbol = char::from_u32(scalar)
-            .ok_or_else(|| {
-                error(
-                    "invalid byte alphabet scalar; report the tokenizer implementation error"
-                        .into(),
-                )
-            })?
-            .to_string();
+    for byte in 0..=u8::MAX {
+        let symbol = crate::gguf_byte_bpe::alphabet_symbol(byte).to_string();
         if !vocab.contains_key(&symbol) {
             return Err(error(format!(
                 "GGUF byte-BPE vocabulary lacks the symbol for byte {byte}; restore the complete byte alphabet or use a different declared algorithm"
@@ -287,18 +291,37 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
     } else {
         vec![1u32; tokens.len()]
     };
-    let added: Vec<Value> = tokens.iter().zip(types).enumerate().filter(|(_, (_, kind))| matches!(kind, 2..=4)).map(|(id, (token, kind))| json!({"id":id,"content":token,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":kind != 4})).collect();
+    let declared = types
+        .into_iter()
+        .map(crate::TokenEventKind::from_gguf)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(error)?;
+    let types = attributes::resolve(
+        facts,
+        &tokens,
+        &declared,
+        Some(BYTE_BPE_DEFAULT_BOUNDARY_ID),
+    )?;
+    let scheme = match facts.get("tokenizer.ggml.metaspace.prepend_scheme") {
+        None | Some(Fact::String("never")) => crate::TokenEventPrependScheme::Never,
+        Some(Fact::String("always")) => crate::TokenEventPrependScheme::Always,
+        Some(Fact::String("first")) => crate::TokenEventPrependScheme::First,
+        value => {
+            return Err(error(format!(
+                "GGUF tokenizer.ggml.metaspace.prepend_scheme must be always/first/never, got {value:?}; restore the declared prefix policy"
+            )));
+        }
+    };
+    let added: Vec<Value> = tokens.iter().zip(types.iter().copied()).enumerate().filter(|(_, (_, kind))| matches!(kind, crate::TokenEventKind::Unknown | crate::TokenEventKind::Control | crate::TokenEventKind::UserDefined)).map(|(id, (token, kind))| json!({"id":id,"content":token,"single_word":false,"lstrip":profile.ascii_lstrip.contains(&token.as_ref()),"rstrip":false,"strip_whitespace":"ascii","normalized":false,"special":kind.is_special()})).collect();
     let add_bos = flag(facts, "tokenizer.ggml.add_bos_token", profile.add_bos)?;
     let add_eos = flag(facts, "tokenizer.ggml.add_eos_token", false)?;
+    let bos_id = boundary_id(facts, "tokenizer.ggml.bos_token_id", tokens.len())?;
+    let eos_id = boundary_id(facts, "tokenizer.ggml.eos_token_id", tokens.len())?;
     let mut template = Vec::new();
     let mut special = Map::new();
-    for (enabled, key, before) in [
-        (add_bos, "tokenizer.ggml.bos_token_id", true),
-        (add_eos, "tokenizer.ggml.eos_token_id", false),
-    ] {
+    for (enabled, id, before) in [(add_bos, bos_id, true), (add_eos, eos_id, false)] {
         if before {
             if enabled {
-                let id = token_id(facts, key, tokens.len())?;
                 let token = tokens[id].as_ref();
                 special.insert(
                     token.to_owned(),
@@ -308,7 +331,6 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
             }
             template.push(json!({"Sequence":{"id":"A","type_id":0}}));
         } else if enabled {
-            let id = token_id(facts, key, tokens.len())?;
             let token = tokens[id].as_ref();
             special.insert(
                 token.to_owned(),
@@ -326,7 +348,20 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
         Value::Null
     };
     let mut pre: Vec<Value> = profile.patterns.iter().map(|pattern| json!({"type":"Split","pattern":{"Regex":pattern},"behavior":"Isolated","invert":false})).collect();
-    pre.push(json!({"type":"ByteLevel","add_prefix_space":flag(facts,"tokenizer.ggml.add_space_prefix",false)?,"trim_offsets":false,"use_regex":false}));
+    // Pinned BPE encoding consumes First before regex/byte encoding, only
+    // on the absolute first raw fragment. Added-token splits retain offsets.
+    if scheme == crate::TokenEventPrependScheme::First {
+        pre.insert(0, json!({"type":"Metaspace","replacement":"▁","prepend_scheme":"first","split":false,"replace_space":false}));
+    }
+    // add_space_prefix is a detokenization policy, independent of this encoder.
+    pre.push(
+        json!({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}),
+    );
+    // Always acts on the already byte-encoded regex words. Its raw U+2581
+    // may be an actual vocabulary/merge symbol; do not UTF-8 encode it again.
+    if scheme == crate::TokenEventPrependScheme::Always {
+        pre.push(json!({"type":"Metaspace","replacement":"▁","prepend_scheme":"always","split":true,"replace_space":false}));
+    }
     let mut decoders = vec![
         json!({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}),
     ];
@@ -345,7 +380,20 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
             decoders.push(json!({"type":"Replace","pattern":{"String":from},"content":to}));
         }
     }
-    let json = json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":added,"normalizer":null,"pre_tokenizer":{"type":"Sequence","pretokenizers":pre},"post_processor":processor,"decoder":{"type":"Sequence","decoders":decoders},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":profile.ignore_merges,"vocab":vocab,"merges":merges}});
+    let policy = crate::TokenEventDecodePolicy {
+        token_types: types,
+        add_space_prefix: flag(facts, "tokenizer.ggml.add_space_prefix", false)?,
+        prepend_scheme: scheme,
+        add_bos,
+        add_eos,
+        bos_token_id: Some(u32::try_from(bos_id).map_err(|e| error(e.to_string()))?),
+        eos_token_id: Some(u32::try_from(eos_id).map_err(|e| error(e.to_string()))?),
+        clean_spaces: flag(facts, "tokenizer.ggml.clean_spaces", profile.clean_spaces)?,
+    };
+    let mut json = json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":added,"normalizer":null,"pre_tokenizer":{"type":"Sequence","pretokenizers":pre},"post_processor":processor,"decoder":{"type":"Sequence","decoders":decoders},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":profile.ignore_merges,"vocab":vocab,"merges":merges}});
+    let encoder = json["model"].take();
+    json["model"] =
+        json!({"type":"GgufByteBPE","encoder":encoder,"tokens":tokens,"decode_policy":policy});
     let bytes = serde_json::to_vec(&json).map_err(|e| {
         error(format!(
             "construct GGUF byte-BPE tokenizer {origin}: {e}; restore valid vocabulary facts"

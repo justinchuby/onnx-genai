@@ -26,7 +26,7 @@ pub struct DecodedVocabulary {
 /// The constructor ([`ByteTokenizer::from_tokenizer`]) automatically applies several fixes
 /// to the underlying tokenizer:
 /// - Removes `Prepend` normalizers
-/// - Sets Metaspace pre-tokenizer `prepend_scheme` to `Never`
+/// - Disables input-prefix insertion in the cloned raw grammar pre-tokenizer
 /// - Detects whether the decoder is `ByteLevel` or `ByteFallback`
 /// - Identifies special tokens (EOS, end-of-turn, UNK, PAD) from added tokens
 pub type ModelTokenizer<M> =
@@ -127,8 +127,12 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
         }
 
         // fix pre-tokenizers that prepend spaces (e.g., Metaspace with prepend_scheme: First/Always)
-        fn fix_metaspace(pt: PreTokenizerWrapper) -> PreTokenizerWrapper {
+        fn raw_pre_tokenizer(pt: PreTokenizerWrapper) -> PreTokenizerWrapper {
             match pt {
+                PreTokenizerWrapper::ByteLevel(mut bytes) => {
+                    bytes.add_prefix_space = false;
+                    PreTokenizerWrapper::ByteLevel(bytes)
+                }
                 PreTokenizerWrapper::Metaspace(ms) => {
                     let mut ms = ms.clone();
                     ms.prepend_scheme = pre_tokenizers::metaspace::PrependScheme::Never;
@@ -138,7 +142,7 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
                     PreTokenizerWrapper::Sequence(pre_tokenizers::sequence::Sequence::new(
                         x.as_ref()
                             .iter()
-                            .map(|pt| fix_metaspace(pt.clone()))
+                            .map(|pt| raw_pre_tokenizer(pt.clone()))
                             .collect(),
                     ))
                 }
@@ -148,7 +152,7 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
 
         let pretok = hft.get_pre_tokenizer().cloned();
         if let Some(pt) = pretok {
-            hft.with_pre_tokenizer(Some(fix_metaspace(pt)));
+            hft.with_pre_tokenizer(Some(raw_pre_tokenizer(pt)));
         }
 
         Ok(())
@@ -160,7 +164,12 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
     ) -> Result<Self> {
         let mut hft = hft.into_model_tokenizer();
         let count = hft.get_vocab_size(true);
-        anyhow::ensure!(vocabulary.token_bytes.len()==count&&vocabulary.info.vocab_size as usize==count,"declared decoded vocabulary has {} rows/info {} for {count} model entries; supply the dense loaded inventory",vocabulary.token_bytes.len(),vocabulary.info.vocab_size);
+        anyhow::ensure!(
+            vocabulary.token_bytes.len() == count && vocabulary.info.vocab_size as usize == count,
+            "declared decoded vocabulary has {} rows/info {} for {count} model entries; supply the dense loaded inventory",
+            vocabulary.token_bytes.len(),
+            vocabulary.info.vocab_size
+        );
         for (role, id) in [
             (
                 "eos",
@@ -172,7 +181,10 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
             ("unk", vocabulary.info.tok_unk),
             ("end_of_turn", vocabulary.info.tok_end_of_turn),
         ] {
-            anyhow::ensure!(id.is_none_or(|id|(id as usize)<count),"declared grammar {role} ID {id:?} is outside the {count}-entry inventory; restore explicit token-role metadata");
+            anyhow::ensure!(
+                id.is_none_or(|id| (id as usize) < count),
+                "declared grammar {role} ID {id:?} is outside the {count}-entry inventory; restore explicit token-role metadata"
+            );
         }
         Self::prepare_raw_program(&mut hft)?;
         Ok(Self {
@@ -451,6 +463,22 @@ mod tests {
     use super::*;
     use std::str::FromStr;
     use tokenizers::Tokenizer;
+
+    #[test]
+    fn raw_environment_disables_bytelevel_prefix_without_mutating_canonical_encoder() {
+        let document = serde_json::json!({"version":"1.0", "truncation":null,"padding":null,
+            "added_tokens":[],"normalizer":null,"post_processor":null,
+            "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false,"use_regex":false},
+            "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+            "model":{"type":"BPE","vocab":{"Ġ":0,"a":1},"merges":[],"byte_fallback":false}});
+        let original = Tokenizer::from_bytes(serde_json::to_vec(&document).unwrap()).unwrap();
+        assert_eq!(original.encode("a", false).unwrap().get_ids(), &[0, 1]);
+        let raw = ByteTokenizer::from_tokenizer(original.clone()).unwrap();
+        assert_eq!(raw.hf_tokenizer.encode("a", false).unwrap().get_ids(), &[1]);
+        let env = ByteTokenizerEnv::new(raw, None).unwrap();
+        assert_eq!(env.tokenize_bytes(b"a"), vec![1]);
+        assert_eq!(original.encode("a", false).unwrap().get_ids(), &[0, 1]);
+    }
 
     const MINIMAL_TOKENIZER_JSON: &str = r#"{
         "version": "1.0",

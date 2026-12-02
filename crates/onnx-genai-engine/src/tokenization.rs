@@ -1,4 +1,8 @@
 //! Lossless tokenizer pieces for protocol consumers and byte-oriented tooling.
+#[cfg(test)]
+#[path = "byte_bpe_token_events_tests.rs"]
+mod byte_bpe_token_events_tests;
+
 use anyhow::{Context, bail, ensure};
 use onnx_genai_llguidance::toktrie::TokTrie;
 use onnx_genai_ort::Tokenizer;

@@ -27,8 +27,18 @@ pub struct Metaspace {
     replacement: char,
     pub prepend_scheme: PrependScheme,
     pub split: bool,
+    /// Whether pre-tokenization replaces ASCII spaces; false preserves literal input.
+    #[serde(skip_serializing_if = "is_true")]
+    replace_space: bool,
     #[serde(skip)]
     str_rep: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl<'de> Deserialize<'de> for Metaspace {
@@ -55,6 +65,8 @@ impl<'de> Deserialize<'de> for Metaspace {
             #[serde(default = "default_prepend_scheme_value")]
             pub prepend_scheme: PrependScheme,
             pub split: Option<bool>,
+            #[serde(default = "default_true")]
+            replace_space: bool,
             #[serde(rename = "str_rep")]
             _str_rep: Option<String>,
         }
@@ -68,11 +80,12 @@ impl<'de> Deserialize<'de> for Metaspace {
             }
             helper.prepend_scheme = PrependScheme::Never;
         }
-        let instance = Self::new(
+        let mut instance = Self::new(
             helper.replacement,
             helper.prepend_scheme,
             helper.split.unwrap_or(true),
         );
+        instance.replace_space = helper.replace_space;
         Ok(instance)
     }
 }
@@ -84,7 +97,16 @@ impl Metaspace {
             str_rep: replacement.to_string(),
             prepend_scheme,
             split,
+            replace_space: true,
         }
+    }
+
+    /// Select whether ASCII spaces are escaped during pre-tokenization.
+    /// The default preserves the external Hugging Face Metaspace contract.
+    #[must_use]
+    pub fn replace_space(mut self, enabled: bool) -> Self {
+        self.replace_space = enabled;
+        self
     }
 
     pub fn get_replacement(&self) -> char {
@@ -122,7 +144,9 @@ impl Default for Metaspace {
 impl PreTokenizer for Metaspace {
     fn pre_tokenize(&self, pretokenized: &mut PreTokenizedString) -> Result<()> {
         pretokenized.split(|_, mut normalized| {
-            normalized.replace(' ', &self.str_rep)?;
+            if self.replace_space {
+                normalized.replace(' ', &self.str_rep)?;
+            }
             match self.prepend_scheme {
                 PrependScheme::Always => {
                     if !normalized.get().starts_with(self.replacement) {
@@ -206,6 +230,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(metaspace_parsed, metaspace);
+    }
+
+    #[test]
+    fn first_literal_prefix_preserves_spaces_and_roundtrips_explicit_rule() {
+        let pretok = Metaspace::new('▁', PrependScheme::First, false).replace_space(false);
+        for (text, expected) in [(" h", "▁ h"), ("▁h", "▁h"), ("h h", "▁h h")] {
+            let mut input = PreTokenizedString::from(text);
+            pretok.pre_tokenize(&mut input).unwrap();
+            let pieces: Vec<_> = input
+                .get_splits(OffsetReferential::Normalized, OffsetType::Byte)
+                .into_iter()
+                .map(|(text, _, _)| text)
+                .collect();
+            assert_eq!(pieces, vec![expected]);
+        }
+        let json = serde_json::to_string(&pretok).unwrap();
+        assert!(json.contains("\"replace_space\":false"));
+        assert_eq!(serde_json::from_str::<Metaspace>(&json).unwrap(), pretok);
     }
 
     #[test]

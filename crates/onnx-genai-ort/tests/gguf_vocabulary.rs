@@ -368,8 +368,7 @@ fn scored_sentencepiece_model_uses_the_standard_tokenizer_pipeline_and_identity(
 #[test]
 fn sentencepiece_token_event_decode_matches_72_actual_official_c_api_results() {
     use onnx_genai_ort::{
-        SentencePieceDecodePolicy, SentencePiecePrependScheme, SentencePieceTokenKind,
-        SpecialTokenVisibility,
+        SpecialTokenVisibility, TokenEventDecodePolicy, TokenEventKind, TokenEventPrependScheme,
     };
     let reference: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/sentencepiece-score-reference.json")).unwrap();
@@ -381,7 +380,7 @@ fn sentencepiece_token_event_decode_matches_72_actual_official_c_api_results() {
     assert_eq!(cases.len(), 72);
     let types: Vec<_> = (0..base.len())
         .map(|i| {
-            SentencePieceTokenKind::from_gguf(if i == 0 {
+            TokenEventKind::from_gguf(if i == 0 {
                 2
             } else if i < 3 {
                 3
@@ -396,10 +395,10 @@ fn sentencepiece_token_event_decode_matches_72_actual_official_c_api_results() {
     for case in cases {
         let model = base
             .clone()
-            .with_decoding_policy(SentencePieceDecodePolicy {
+            .with_decoding_policy(TokenEventDecodePolicy {
                 token_types: types.clone(),
                 add_space_prefix: case["prefix"] == true,
-                prepend_scheme: SentencePiecePrependScheme::Always,
+                prepend_scheme: TokenEventPrependScheme::Always,
                 add_bos: case["bos_policy"] != "disabled",
                 add_eos: false,
                 bos_token_id: Some(1),

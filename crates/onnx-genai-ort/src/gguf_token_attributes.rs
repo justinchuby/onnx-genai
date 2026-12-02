@@ -1,8 +1,8 @@
-//! Resolved SentencePiece attributes from pinned b12887 llama-vocab.cpp
-//! 3066-3434. The declared SPM algorithm has DEFAULT pre_type; BPE-only FLINT
-//! and SOPRANO branches are deliberately unreachable here.
-use super::super::{Facts, error, token_id};
-use crate::{Result, SentencePieceTokenKind as Kind};
+//! Resolved GGUF token attributes from pinned b12887 llama-vocab.cpp3066-3434.
+//! Callers supply the declared tokenizer algorithm's EOS default. Current
+//! registered byte-BPE profiles and SPM do not select FLINT/SOPRANO rules.
+use super::{Facts, error, token_id};
+use crate::{Result, TokenEventKind as Kind};
 use std::borrow::Cow;
 
 #[derive(Clone, Copy)]
@@ -182,6 +182,7 @@ pub(super) fn resolve(
     facts: &Facts<'_>,
     tokens: &[Cow<'_, str>],
     declared: &[Kind],
+    default_eos: Option<usize>,
 ) -> Result<Vec<Kind>> {
     let count = tokens.len();
     // Validate the original BYTE declaration before any CONTROL override can
@@ -280,10 +281,10 @@ pub(super) fn resolve(
             *attr = Attr(Attr::USER);
         }
     }
-    // These are declared SPM tokenizer defaults, never model architecture
-    // guesses. Existing enabled-boundary explicit-ID requirements stay intact.
+    // The default is supplied by the explicit tokenizer algorithm; metadata
+    // overrides it. Enabled-boundary explicit-ID requirements stay intact.
     let eos = optional_id(facts, "tokenizer.ggml.eos_token_id", count)?
-        .or_else(|| (count > 2).then_some(2));
+        .or(default_eos.filter(|&id| id < count));
     for id in [eos, ids[0], ids[1]].into_iter().flatten() {
         eog[id] = true;
     }

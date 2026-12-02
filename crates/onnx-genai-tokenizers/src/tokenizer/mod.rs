@@ -665,7 +665,10 @@ where
             if effective_max_length < trunc_params.stride {
                 return Err(Box::new(TruncationParamError(format!(
                     "tokenizer stride set to {}, which is greater than or equal to its effective max length of {} (= {} original max length - {} added special tokens), ",
-                    trunc_params.stride, effective_max_length, trunc_params.max_length, n_added_tokens
+                    trunc_params.stride,
+                    effective_max_length,
+                    trunc_params.max_length,
+                    n_added_tokens
                 ))));
             }
         }
@@ -768,7 +771,7 @@ where
         let encode = |is_pre_tokenized, subseq_idx, subseq| -> Result<Encoding> {
             let normalized = self
                 .added_vocabulary
-                .extract_and_normalize(self.normalizer.as_ref(), subseq);
+                .extract_and_normalize(self.normalizer.as_ref(), subseq)?;
             let pre_tokenized = self.do_pre_tokenize(normalized)?;
             let subseq_encoding = self.do_tokenize(
                 pre_tokenized,
@@ -1085,7 +1088,9 @@ pub struct DecodeStream<'tok, M, N, PT, PP, D> {
 
 #[derive(thiserror::Error, Debug)]
 pub enum DecodeStreamError {
-    #[error("Invalid prefix encountered while decoding stream. Token ID: {token_id}, Expected prefix: '{expected_prefix}', Actual string: '{actual_string}'")]
+    #[error(
+        "Invalid prefix encountered while decoding stream. Token ID: {token_id}, Expected prefix: '{expected_prefix}', Actual string: '{actual_string}'"
+    )]
     InvalidPrefix {
         token_id: u32,
         expected_prefix: String,
@@ -1466,7 +1471,7 @@ where
                     |seq| {
                         let normalized = self
                             .added_vocabulary
-                            .extract_and_normalize(self.normalizer.as_ref(), seq.as_ref());
+                            .extract_and_normalize(self.normalizer.as_ref(), seq.as_ref())?;
                         let pre_tokenized = self.do_pre_tokenize(normalized)?;
                         Ok(pre_tokenized
                             .get_splits(OffsetReferential::Original, OffsetType::Byte)
@@ -1519,7 +1524,7 @@ where
             |seq| {
                 let normalized = self
                     .added_vocabulary
-                    .extract_and_normalize(self.normalizer.as_ref(), seq.as_ref());
+                    .extract_and_normalize(self.normalizer.as_ref(), seq.as_ref())?;
                 let pre_tokenized = self.do_pre_tokenize(normalized)?;
                 Ok(pre_tokenized
                     .get_splits(OffsetReferential::Original, OffsetType::Byte)

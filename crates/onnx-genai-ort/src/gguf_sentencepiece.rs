@@ -1,6 +1,6 @@
 //! Score-driven SentencePiece BPE. Scores choose merges; position breaks ties.
-use super::sentencepiece_decode::{
-    SentencePieceDecodePolicy, SentencePieceTokenKind as Kind, SpecialTokenVisibility, cleanup,
+use super::token_event_decode::{
+    SpecialTokenVisibility, TokenEventDecodePolicy, TokenEventKind as Kind,
 };
 use std::{
     cmp::Ordering,
@@ -11,13 +11,14 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct ScoredSentencePiece {
     inventory: Arc<Inventory>,
-    decoding: Option<Arc<SentencePieceDecodePolicy>>,
+    decoding: Option<Arc<TokenEventDecodePolicy>>,
 }
 #[derive(Debug)]
 struct Inventory {
     vocabulary: HashMap<Arc<str>, (u32, f32)>,
     tokens: Vec<Arc<str>>,
     bytes: [u32; 256],
+    byte_bounds: super::token_event_decode::TokenEventByteBounds,
 }
 #[derive(Clone, Copy)]
 struct Symbol {
@@ -60,6 +61,13 @@ impl ScoredSentencePiece {
         if tokens.len() != scores.len() || tokens.is_empty() {
             return Err("SentencePiece token/score cardinalities must match and be nonempty; restore the complete vocabulary".into());
         }
+        let total_bytes = tokens
+            .iter()
+            .try_fold(0usize, |sum, token| sum.checked_add(token.len()))
+            .ok_or_else(|| {
+                "SentencePiece lexical byte inventory overflows; reduce vocabulary size".to_owned()
+            })?;
+        let maximum_bytes = tokens.iter().map(String::len).max().unwrap_or(0);
         let mut vocabulary = HashMap::new();
         let mut spellings = Vec::with_capacity(tokens.len());
         for (id, (token, score)) in tokens.into_iter().zip(scores).enumerate() {
@@ -90,6 +98,11 @@ impl ScoredSentencePiece {
                 vocabulary,
                 tokens: spellings,
                 bytes,
+                byte_bounds: super::token_event_decode::TokenEventByteBounds {
+                    maximum: maximum_bytes,
+                    rendered_total: total_bytes,
+                    spelling_total: total_bytes,
+                },
             }),
         })
     }
@@ -114,30 +127,11 @@ impl ScoredSentencePiece {
             });
         }
     }
-    pub fn decoding_policy(&self) -> Option<&SentencePieceDecodePolicy> {
+    pub fn decoding_policy(&self) -> Option<&TokenEventDecodePolicy> {
         self.decoding.as_deref()
     }
-    pub fn with_decoding_policy(
-        mut self,
-        policy: SentencePieceDecodePolicy,
-    ) -> Result<Self, String> {
-        if policy.token_types.len() != self.len() {
-            return Err(format!(
-                "SentencePiece decoding has {} token attributes for {} tokens; restore the full aligned inventory",
-                policy.token_types.len(),
-                self.len()
-            ));
-        }
-        for (enabled, id, name) in [
-            (policy.add_bos, policy.bos_token_id, "BOS"),
-            (policy.add_eos, policy.eos_token_id, "EOS"),
-        ] {
-            if (enabled && id.is_none()) || id.is_some_and(|id| id as usize >= self.len()) {
-                return Err(format!(
-                    "SentencePiece {name} policy requires a declared in-range ID; restore control-token metadata"
-                ));
-            }
-        }
+    pub fn with_decoding_policy(mut self, policy: TokenEventDecodePolicy) -> Result<Self, String> {
+        policy.validate_inventory(self.len())?;
         for (id, kind) in policy.token_types.iter().enumerate() {
             if *kind == Kind::Byte && !self.inventory.bytes.contains(&(id as u32)) {
                 return Err(format!(
@@ -152,69 +146,23 @@ impl ScoredSentencePiece {
         &self,
         id: u32,
         visibility: SpecialTokenVisibility<'_>,
-    ) -> Result<super::sentencepiece_decode::TokenEventPiece, String> {
-        use super::sentencepiece_decode::TokenEventPiece;
-        let policy=self.decoding_policy().ok_or_else(||"token-event decoding policy is absent; resolve the declared vocabulary before decoding".to_owned())?;
-        let token = self.inventory.tokens.get(id as usize).ok_or_else(|| {
-            format!(
-                "token ID {id} is outside the {}-token inventory; supply vocabulary-valid IDs",
-                self.len()
-            )
-        })?;
-        let kind = policy.token_types[id as usize];
-        if kind.is_special() && !visibility.keeps(id) {
-            return Ok(TokenEventPiece::SkippedSpecial);
-        }
-        let bytes = match kind {
-            Kind::Normal => token.replace('▁', " ").into_bytes(),
-            Kind::Unused => Vec::new(),
-            Kind::Byte => {
-                let byte=self.inventory.bytes.iter().position(|candidate|*candidate==id).ok_or_else(||format!("BYTE token {id} lost its resolved byte mapping; reload the original vocabulary"))?;
-                vec![byte as u8]
-            }
-            _ => token.as_bytes().to_vec(),
-        };
-        Ok(TokenEventPiece::Visible(bytes))
+    ) -> Result<super::token_event_decode::TokenEventPiece, String> {
+        super::token_event_decode::TokenEventDecodeContract::new(self)
+            .ok_or_else(|| {
+                "token-event decoding policy is absent; restore the declared vocabulary".to_owned()
+            })?
+            .piece(id, visibility)
     }
     pub fn decode_bytes(
         &self,
         ids: &[u32],
         visibility: SpecialTokenVisibility<'_>,
     ) -> Result<Vec<u8>, String> {
-        use super::sentencepiece_decode::{
-            TokenEventBoundaryState, TokenEventDecodeContract, TokenEventPiece,
-        };
-        let codec = TokenEventDecodeContract::new(self).ok_or_else(|| {
-            "SentencePiece token-event proof is absent; resolve the complete decoding policy"
-                .to_owned()
-        })?;
-        let mut prefix = codec.prefix_state();
-        let mut boundary = TokenEventBoundaryState::default();
-        let mut output = Vec::new();
-        for &id in ids {
-            // Validate even a boundary ID before deciding whether its bytes render.
-            let piece = codec.piece(id, visibility)?;
-            let action = boundary.step(codec.boundary_role(id, visibility));
-            if action.flush_eos {
-                let eos = codec
-                    .eos_token_id()
-                    .ok_or_else(|| "pending EOS lacks its declared ID".to_owned())?;
-                output.extend_from_slice(prefix.observe(&codec.piece(eos, visibility)?));
-            }
-            if action.current == super::sentencepiece_decode::TokenEventBoundaryCurrent::RemovedBos
-            {
-                let _ = prefix.observe(&TokenEventPiece::SkippedSpecial);
-            } else if action.current
-                == super::sentencepiece_decode::TokenEventBoundaryCurrent::Observe
-            {
-                output.extend_from_slice(prefix.observe(&piece));
-            }
-        }
-        boundary.finish();
-        if codec.clean_spaces() {
-            cleanup(&mut output);
-        }
-        Ok(output)
+        super::token_event_decode::TokenEventDecodeContract::new(self)
+            .ok_or_else(|| {
+                "token-event decoding policy is absent; restore the declared vocabulary".to_owned()
+            })?
+            .decode_bytes(ids, visibility)
     }
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
         self.inventory.vocabulary.get(token).map(|v| v.0)
@@ -311,5 +259,30 @@ impl ScoredSentencePiece {
             next = symbol.next;
         }
         output
+    }
+}
+
+impl super::token_event_decode::TokenEventLexicon for ScoredSentencePiece {
+    fn policy(&self) -> Option<&TokenEventDecodePolicy> {
+        self.decoding_policy()
+    }
+    fn vocabulary_len(&self) -> usize {
+        self.inventory.tokens.len()
+    }
+    fn token(&self, id: u32) -> Option<&str> {
+        self.inventory.tokens.get(id as usize).map(|v| v.as_ref())
+    }
+    fn normal_bytes(&self, token: &str) -> Result<Vec<u8>, String> {
+        Ok(token.replace('▁', " ").into_bytes())
+    }
+    fn byte_bounds(&self) -> super::token_event_decode::TokenEventByteBounds {
+        self.inventory.byte_bounds
+    }
+    fn byte(&self, id: u32) -> Option<u8> {
+        self.inventory
+            .bytes
+            .iter()
+            .position(|&value| value == id)
+            .map(|v| v as u8)
     }
 }
