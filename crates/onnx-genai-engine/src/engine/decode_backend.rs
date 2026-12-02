@@ -2,6 +2,38 @@
 
 use super::*;
 
+/// Startup factor files explicitly require the proven Native low-rank capability.
+/// Resolve Auto/environment precedence once before workflow preflight; an explicit
+/// ORT choice and an unavailable build capability both fail without a fallback.
+pub(crate) fn admit_startup_lora_backend(config: EngineConfig) -> anyhow::Result<EngineConfig> {
+    if config.startup_lora.is_empty() {
+        return Ok(config);
+    }
+    let requested = requested_decode_backend(config.decode_backend)?;
+    anyhow::ensure!(
+        requested != EngineDecodeBackend::Ort,
+        "--lora/--lora-scaled startup registration requires Native CPU low-rank target execution; select --backend native and --device cpu instead of the unsupported ORT reference path"
+    );
+    if let Some(device) = &config.native_device {
+        anyhow::ensure!(
+            *device == crate::NativeDecodeDevice::Cpu,
+            "--lora/--lora-scaled startup registration requires Native CPU, received device {device:?}; explicitly select --device cpu instead of an implicit device fallback"
+        );
+    }
+    #[cfg(feature = "native-backend")]
+    {
+        let mut config = config;
+        config.decode_backend = EngineDecodeBackend::Native;
+        Ok(config)
+    }
+    #[cfg(not(feature = "native-backend"))]
+    {
+        anyhow::bail!(
+            "--lora/--lora-scaled requires the native-backend build feature; rebuild nxrt with --features native-backend and select Native CPU before registering adapter files"
+        )
+    }
+}
+
 /// A declared keyed container is a Native execution requirement, not a hint.
 pub(crate) fn admit_keyed_weight_backend(
     requested: EngineDecodeBackend,

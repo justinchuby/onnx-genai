@@ -1073,6 +1073,11 @@ impl std::fmt::Debug for WorkflowProviderTestObserver {
 /// Engine configuration.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
+    /// Ordered explicit startup LoRA files; source admission precedes publication.
+    pub startup_lora: Vec<crate::StartupLoraAdapter>,
+    /// Register and load startup files while initially selecting only base weights.
+    pub startup_lora_init_without_apply: bool,
+
     #[cfg(feature = "workflow-test-support")]
     #[doc(hidden)]
     pub workflow_selection_test_gate: Option<WorkflowSelectionTestGate>,
@@ -1173,6 +1178,8 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            startup_lora: Vec::new(),
+            startup_lora_init_without_apply: false,
             #[cfg(feature = "workflow-test-support")]
             workflow_selection_test_gate: None,
             #[cfg(feature = "workflow-test-support")]
@@ -1578,7 +1585,9 @@ pub struct GenerateOptions {
     pub max_prediction_time: Option<std::time::Duration>,
     /// Minimum space/tab characters after a generated newline; zero disables it.
     pub minimum_indent: usize,
-    /// Declared adapter composition per request row. Absence selects the base model.
+    /// Declared adapter composition per request row. Absence uses configured
+    /// startup adapter defaults, or selects the base model when no files were registered.
+    /// An explicit empty row selects the base model for this request.
     pub adapter_selection: Option<crate::pipeline::AdapterSelection>,
     /// Maximum tokens to produce after the prompt.
     pub max_new_tokens: usize,

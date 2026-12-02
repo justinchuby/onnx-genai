@@ -599,6 +599,10 @@ impl Engine {
     }
 
     pub fn adapter_lifecycle_diagnostic(&self) -> crate::pipeline::AdapterLifecycleDiagnostic {
+        #[cfg(feature = "native-backend")]
+        if let Some(adapters) = &self.native_adapters {
+            return adapters.diagnostic();
+        }
         WorkflowRuntime::adapter_lifecycle_diagnostic(&self.workflow)
     }
 

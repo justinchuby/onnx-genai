@@ -640,6 +640,10 @@ impl Default for ServerConfig {
 
 impl ServerConfig {
     fn validate(mut self) -> anyhow::Result<Self> {
+        // Server defaults must affect admission before an Engine is published,
+        // including catalogs larger than the active composition capacity.
+        self.engine_config.startup_lora_init_without_apply |= self.lora_init_without_apply;
+
         self.engine_config.audio_decode_limits = onnx_genai_preprocess::audio::AudioDecodeLimits {
             mp4_packet_staging: self.engine_config.audio_decode_limits.mp4_packet_staging,
             max_decoded_bytes: self.max_decoded_audio_bytes,

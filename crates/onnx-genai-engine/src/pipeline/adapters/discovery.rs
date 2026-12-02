@@ -18,7 +18,7 @@ pub(super) struct SourceArtifact {
 
 /// Header inspection can request lowering, but cannot authorize execution.
 pub(crate) struct NativeAdapterPlan {
-    service: Arc<AdapterServiceContract>,
+    service: super::startup::StartupSources,
     root: std::path::PathBuf,
     component: Arc<str>,
     targets: Vec<SourceTarget>,
@@ -36,6 +36,10 @@ pub(crate) struct NativeAdapterCatalogue {
 }
 
 impl NativeAdapterCatalogue {
+    pub(super) fn source_root(&self, alias: &str) -> &Path {
+        self.plan.service.root(alias, &self.plan.root)
+    }
+
     pub(super) fn weight(&self, alias: &str) -> anyhow::Result<&AdapterWeightArtifact> {
         let source = self.artifacts(alias)?;
         self.plan.service.artifacts.get(alias).and_then(|artifact| artifact.weights.get(source.weight_index)).with_context(|| format!("Native adapter {alias:?} selected source is absent from its immutable authored service; reload the catalogue"))
@@ -67,15 +71,87 @@ impl NativeAdapterRuntime {
         Self { cache, catalogue }
     }
 
+    pub(crate) fn diagnostic(&self) -> AdapterLifecycleDiagnostic {
+        self.cache.diagnostic()
+    }
+
+    pub(crate) fn preload_startup(&mut self) -> anyhow::Result<()> {
+        if self.catalogue.plan.service.has_startup_files() {
+            let startup = &self.catalogue.plan.service;
+            let active = startup.default_selection.rows[0]
+                .iter()
+                .filter(|activation| activation.scale != 0.0)
+                .count();
+            anyhow::ensure!(
+                active <= startup.selection.max_adapters(),
+                "startup LoRA selects {active} active adapters, exceeding adapters.selection.max_adapters={}; select --lora-init-without-apply or explicitly increase the authored composition capacity",
+                startup.selection.max_adapters()
+            );
+            for alias in &startup.aliases {
+                let artifact = &self.catalogue.plan.service.artifacts[alias];
+                self.cache.ensure_loaded(&self.catalogue.plan.root, &self.catalogue.plan.service, alias, artifact)
+                    .with_context(|| format!("load startup LoRA {alias:?} before publishing the Engine; no default activation has been committed"))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn startup_fingerprint(&self) -> anyhow::Result<Option<[u8; 32]>> {
+        if !self.catalogue.plan.service.has_startup_files() {
+            return Ok(None);
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"nxrt.startup-lora.v1");
+        for alias in &self.catalogue.plan.service.aliases {
+            let loaded = self.cache.entries.get(alias).with_context(|| format!("startup LoRA {alias:?} is no longer retained in the primary owner's factor cache; restore the source and reload the model before constructing more workers"))?;
+            let AdapterSourceIdentity::GgufContainer(identity) = loaded.source_identity else {
+                anyhow::bail!(
+                    "startup LoRA {alias:?} has no complete loaded GGUF container identity; reload using the admitted GGUF startup loader"
+                );
+            };
+            digest.update(u64::try_from(alias.len())?.to_le_bytes());
+            digest.update(alias.as_bytes());
+            digest.update(
+                u64::try_from(self.catalogue.plan.service.artifacts[alias].index)?.to_le_bytes(),
+            );
+            digest.update(identity.digest);
+            digest.update(identity.bytes.to_le_bytes());
+        }
+        Ok(Some(digest.finalize().into()))
+    }
+
+    pub(crate) fn startup_selection(&self) -> Option<&AdapterSelection> {
+        self.catalogue
+            .plan
+            .service
+            .has_startup_files()
+            .then_some(&self.catalogue.plan.service.default_selection)
+    }
+
     pub(crate) fn service(&self) -> &AdapterServiceContract {
         &self.catalogue.plan.service
     }
 
     pub(crate) fn bind(
         &mut self,
-        selection: &AdapterSelection,
+        selection: Option<&AdapterSelection>,
         native: &crate::native_decode::NativeDecodeSession,
     ) -> anyhow::Result<Option<crate::native_decode::NativeRequestBindings>> {
+        let catalogue = Rc::clone(&self.catalogue);
+        let empty;
+        let selection = match selection.or_else(|| {
+            catalogue
+                .plan
+                .service
+                .has_startup_files()
+                .then_some(&catalogue.plan.service.default_selection)
+        }) {
+            Some(selection) => selection,
+            None => {
+                empty = AdapterSelection::default().with_row([]);
+                &empty
+            }
+        };
         // The current factory ports represent one matrix, not an implicitly
         // guessed physical batch axis. Reject before reading any factors.
         anyhow::ensure!(
@@ -83,10 +159,14 @@ impl NativeAdapterRuntime {
             "ordinary Native adapter selection requires exactly one physical request row, received {}; row-varying low-rank ports need a declared batched lowering capability",
             selection.rows.len()
         );
+        let active_count = selection.rows[0]
+            .iter()
+            .filter(|activation| activation.scale != 0.0)
+            .count();
         anyhow::ensure!(
-            selection.rows[0].len() <= self.service().selection.max_adapters(),
-            "Native adapter row selects {} adapters, exceeding adapters.selection.max_adapters={}; reduce the composition or increase the declared capacity",
-            selection.rows[0].len(),
+            active_count <= self.service().selection.max_adapters(),
+            "Native adapter row selects {} active adapters, exceeding adapters.selection.max_adapters={}; reduce the composition or increase the declared capacity",
+            active_count,
             self.service().selection.max_adapters()
         );
         let context = self.cache.prepare(
@@ -193,7 +273,9 @@ impl NativeAdapterPlan {
         root: &Path,
         service: Arc<AdapterServiceContract>,
         authority: &dyn MemoryGovernor,
+        startup: Option<super::startup::StartupSources>,
     ) -> anyhow::Result<Self> {
+        let service = startup.unwrap_or_else(|| super::startup::StartupSources::authored(service));
         let AdapterTargetRequest::Discover {
             component,
             source_identity,
@@ -242,8 +324,9 @@ impl NativeAdapterPlan {
                 .context(
                     "selected portable adapter source is absent from its retained declaration",
                 )?;
-            let inventory = super::source_inventory::SourceInventory::inspect(root, weight, artifact, authority)
-                .with_context(|| format!("inspect automatic adapter {alias:?} saved source; no executable target is admitted yet"))?;
+            let source_root = service.root(alias, root);
+            let inventory = super::source_inventory::SourceInventory::inspect(source_root, weight, artifact, authority)
+                .with_context(|| format!("inspect automatic adapter {alias:?} saved source {:?}; no executable target is admitted yet", weight.location))?;
             let bytes = inventory
                 .factors
                 .entries

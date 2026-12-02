@@ -903,6 +903,10 @@ pub enum AdapterSourceParameterIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AdapterSourceParameterStorage {
+    /// Every actual linear consumer must prove the same coefficient orientation.
+    /// Neither matrix dimensions nor initializer spelling chooses these axes.
+    GraphUses,
+
     /// Coefficient delta is B@A in [output_features,input_features] axes.
     /// For packed sources these are decoded coefficient axes, not blob dimensions.
     OutIn,

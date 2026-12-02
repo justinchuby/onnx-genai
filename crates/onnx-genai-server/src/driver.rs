@@ -917,6 +917,7 @@ fn prepare_engine_worker<DropProbe>(
                         && engine.supports_adapter_sessions(),
                     embeddings: embedding_service.is_some(),
                 },
+                engine.startup_adapter_selection(),
             )
         })
         .transpose()?;

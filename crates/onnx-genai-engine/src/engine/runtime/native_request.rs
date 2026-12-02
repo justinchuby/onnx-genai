@@ -57,9 +57,7 @@ impl Engine {
         let native = self.native_session.as_ref().context(
             "admitted Native adapters lost their decoder participant; reload the worker",
         )?;
-        let empty = crate::pipeline::AdapterSelection::default().with_row([]);
-        let bindings =
-            adapters.bind(options.adapter_selection.as_ref().unwrap_or(&empty), native)?;
+        let bindings = adapters.bind(options.adapter_selection.as_ref(), native)?;
         // This selection has become worker-owned physical factor bindings.
         // The canonical hosted loop still prepares ordinary workflow seeds,
         // but must not reinterpret an already-consumed Native selection as

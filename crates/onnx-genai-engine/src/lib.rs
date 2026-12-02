@@ -12,6 +12,8 @@ pub(crate) mod batched;
 pub mod byte_grammar;
 mod byte_stream;
 pub mod config;
+mod startup_lora;
+pub use startup_lora::StartupLoraAdapter;
 pub(crate) mod connector_bridge;
 pub mod decision;
 pub(crate) mod decode;
