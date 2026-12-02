@@ -158,8 +158,10 @@ For example, a package with two image endpoints can receive:
 }
 ```
 
-Input order matches the upstream transport: `files`, then its `images` alias,
-then image parts in chat-state message order. State can be a messages array or
+Input order matches the upstream transport: `files`, then its `images` and
+`audio` aliases, then image parts in chat-state message order. The aliases use
+the same URI validation and request-local byte budget as `files`; their names
+do not override the media type declared by the URI. State can be a messages array or
 an object containing `messages`; `image_url` parts accept a data URI directly or
 `{url: data_uri}`. Those parts are removed from textual state while other parts,
 message fields and wrapper fields remain intact. Decision v2 admits image data URIs; v3 additionally admits the audio forms below.
@@ -193,7 +195,7 @@ state media and spoken instructions use distinct opaque application-sourced
 endpoints must be supplied; the declared mixed-media order is preserved.
 Both probabilities and actual prompt-token usage are required outputs.
 
-State media order is `files`, then `images`, then chat-state parts. Top-level
+State media order is `files`, then `images`, then `audio`, then chat-state parts. Top-level
 entries accept image/audio base64 data URIs. Embedded `input_audio` parts and
 spoken instructions accept `{data: base64_or_audio_data_uri}` or
 `{url: base64_or_audio_data_uri}` inside `input_audio`; `data` takes precedence.

@@ -584,6 +584,85 @@ mod bounded_template_tests {
         }
     }
     #[test]
+    fn replacement_growth_is_rejected_inside_the_callback_before_returning_a_value() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        for (content, expression) in [
+            ("a".repeat(256), "content.replace('a', replacement)"),
+            (
+                "a".repeat(256),
+                "content.replace('a', replacement, count=64)",
+            ),
+            (
+                "é🦀".repeat(128),
+                "content.replace('', replacement, count=64)",
+            ),
+        ] {
+            let refused_inside_callback = Arc::new(AtomicBool::new(false));
+            let observed = Arc::clone(&refused_inside_callback);
+            let mut env = minijinja::Environment::new();
+            env.set_fuel(Some(64));
+            env.set_unknown_method_callback(move |state, value, method, args| {
+                let result = python_method(state, value, method, args);
+                observed.store(
+                    result
+                        .as_ref()
+                        .is_err_and(|error| error.kind() == minijinja::ErrorKind::OutOfFuel),
+                    Ordering::Relaxed,
+                );
+                result
+            });
+            let source = format!("{{{{ {expression} | length }}}}");
+            env.add_template("growth", &source).unwrap();
+            let error = env
+                .get_template("growth")
+                .unwrap()
+                .render(minijinja::context!(
+                    content => content, replacement => "x".repeat(128),
+                ))
+                .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                minijinja::ErrorKind::OutOfFuel,
+                "{expression}"
+            );
+            // A later VM result-size failure also returns OutOfFuel, but would
+            // leave this false: the expanded string had already been returned.
+            assert!(
+                refused_inside_callback.load(Ordering::Relaxed),
+                "{expression}"
+            );
+        }
+        let kwargs = std::collections::BTreeMap::from([
+            ("content".into(), serde_json::json!("a".repeat(256))),
+            ("replacement".into(), serde_json::json!("x".repeat(128))),
+        ]);
+        let template = ChatTemplate::from_source(
+            "{{ content | replace('a', replacement, count=64) | length }}",
+        );
+        let error = template
+            .render_with_limited_kwargs(&[], None, false, None, &kwargs, limits(64, 64))
+            .unwrap_err()
+            .to_string();
+        assert!(error.to_lowercase().contains("fuel"), "{error}");
+        let template = ChatTemplate::from_source("{{ 'é🦀'.replace('', 'x', count=2) }}");
+        assert_eq!(
+            template
+                .render_with_limited_kwargs(
+                    &[],
+                    None,
+                    false,
+                    None,
+                    &Default::default(),
+                    limits(32, 100)
+                )
+                .unwrap(),
+            "xéx🦀"
+        );
+    }
+    #[test]
     fn bounded_template_enforces_rendered_bytes_and_interpreter_fuel() {
         let template = ChatTemplate::from_source("{% for i in range(1000) %}word{% endfor %}");
         let error = template
@@ -763,8 +842,8 @@ fn raise_exception(message: String) -> std::result::Result<(), minijinja::Error>
 }
 
 /// Keep Python's positional-only old/new and optional positional-or-keyword
-/// count semantics. Contrib pycompat currently treats a keyword dictionary as
-/// the positional i32 count; all other methods retain its canonical behavior.
+/// count semantics, Python Unicode strip and upstream keyword rules. Delegate other
+/// methods to the canonical contrib implementation.
 fn python_method(
     state: &mut minijinja::State<'_, '_>,
     value: &minijinja::Value,
@@ -772,6 +851,12 @@ fn python_method(
     args: &[minijinja::Value],
 ) -> std::result::Result<minijinja::Value, minijinja::Error> {
     use minijinja::value::{Kwargs, from_args};
+    if let Some(text) = value
+        .as_str()
+        .filter(|_| matches!(method, "strip" | "lstrip" | "rstrip"))
+    {
+        return python_strip_method(text, method, args);
+    }
     let Some(text) = value.as_str().filter(|_| method == "replace") else {
         return minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args);
     };
@@ -783,8 +868,57 @@ fn python_method(
         false,
     )?;
     Ok(minijinja::Value::from(replace_literal(
-        text, old, new, count,
-    )))
+        state, text, old, new, count,
+    )?))
+}
+
+fn python_strip_method(
+    text: &str,
+    method: &str,
+    args: &[minijinja::Value],
+) -> std::result::Result<minijinja::Value, minijinja::Error> {
+    use minijinja::value::{Kwargs, from_args};
+    let (positional, kwargs): (&[minijinja::Value], Kwargs) = from_args(args)?;
+    let (chars,): (Option<&minijinja::Value>,) = from_args(positional)?;
+    if !positional.is_empty() && kwargs.has("chars") {
+        return Err(minijinja::Error::new(
+            minijinja::ErrorKind::TooManyArguments,
+            format!(
+                "str.{method} chars was supplied both positionally and by keyword; provide one chars argument"
+            ),
+        ));
+    }
+    let chars = if kwargs.has("chars") {
+        Some(kwargs.get::<&minijinja::Value>("chars")?)
+    } else {
+        chars
+    };
+    kwargs.assert_all_used()?;
+    let chars = match chars {
+        None => None,
+        Some(value) if value.is_none() => None,
+        Some(value) => Some(value.as_str().ok_or_else(|| {
+            minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                format!("str.{method} chars must be a string or None; provide a character set or omit chars for Python whitespace"),
+            )
+        })?),
+    };
+    // Python includes the four ASCII information separators U+001C..U+001F,
+    // which Rust's Unicode White_Space predicate intentionally excludes.
+    let matches = |c: char| match chars {
+        Some(chars) => chars.contains(c),
+        None => matches!(c,
+            '\u{0009}'..='\u{000d}' | '\u{001c}'..='\u{0020}' |
+            '\u{0085}' | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' |
+            '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}'),
+    };
+    let stripped = match method {
+        "lstrip" => text.trim_start_matches(matches),
+        "rstrip" => text.trim_end_matches(matches),
+        _ => text.trim_matches(matches),
+    };
+    Ok(minijinja::Value::from(stripped))
 }
 
 // Keep MiniJinja's string conversion and the filter's String result/safety
@@ -804,12 +938,7 @@ fn python_replace_filter(
     if count < 0 {
         return minijinja::filters::replace(state, text, old, new).map(|value| value.to_string());
     }
-    Ok(replace_literal(
-        text.as_str(),
-        old.as_str(),
-        new.as_str(),
-        count,
-    ))
+    replace_literal(state, text.as_str(), old.as_str(), new.as_str(), count)
 }
 
 fn replacement_count(
@@ -842,14 +971,42 @@ fn replacement_count(
     }
 }
 
-fn replace_literal(text: &str, old: &str, new: &str, count: i64) -> String {
-    if count < 0 {
+fn replace_literal(
+    state: &minijinja::State<'_, '_>,
+    text: &str,
+    old: &str,
+    new: &str,
+    count: i64,
+) -> std::result::Result<String, minijinja::Error> {
+    let maximum = usize::try_from(count).unwrap_or(usize::MAX);
+    if new.len() > old.len() {
+        // Count actual non-overlapping UTF-8 matches, including character
+        // boundaries for an empty pattern, without allocating the result.
+        let growth = text
+            .matches(old)
+            .take(maximum)
+            .count()
+            .checked_mul(new.len() - old.len())
+            .filter(|growth| {
+                text.len().checked_add(*growth).is_some_and(|bytes| {
+                    std::alloc::Layout::array::<u8>(bytes).is_ok()
+                })
+            })
+            .ok_or_else(|| minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                "literal replacement exceeds the host address range; reduce the input, replacement or count",
+            ))?;
+        // Match contrib's pre-allocation charge: the VM's later result-size
+        // charge alone cannot stop an oversized intermediate allocation.
+        state.consume_fuel(u64::try_from(growth / 64).unwrap_or(u64::MAX))?;
+    }
+    Ok(if count < 0 {
         text.replace(old, new)
     } else {
         // A count beyond this platform's address space replaces every possible
         // occurrence, just as Python does; never truncate it by casting.
-        text.replacen(old, new, usize::try_from(count).unwrap_or(usize::MAX))
-    }
+        text.replacen(old, new, maximum)
+    })
 }
 
 fn python_replace_count(value: &minijinja::Value) -> std::result::Result<i64, minijinja::Error> {
@@ -1258,6 +1415,64 @@ mod tests {
         assert_eq!(
             template.render(&[], None, false).unwrap(),
             "True|True|True|b| keep "
+        );
+    }
+
+    #[test]
+    fn render_strip_methods_preserve_unicode_and_upstream_argument_rules() {
+        let render = |text: &str, expression: &str| {
+            ChatTemplate {
+                template: format!("{{{{ messages[0].content.{expression} }}}}"),
+                tool_template: None,
+                bos_token: None,
+                eos_token: None,
+            }
+            .render(&[ChatMessage::new(ChatRole::User, text)], None, false)
+        };
+        let whitespace = "\t\n\u{000b}\u{000c}\r\u{001c}\u{001d}\u{001e}\u{001f} \u{0085}\u{00a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+        let content = "中\u{200b}é";
+        let padded = format!("{whitespace}{content}{whitespace}");
+        for expression in ["strip()", "strip(None)", "strip(chars=None)"] {
+            assert_eq!(
+                render(&padded, expression).unwrap(),
+                content,
+                "{expression}"
+            );
+        }
+        assert_eq!(
+            render(&padded, "lstrip()").unwrap(),
+            format!("{content}{whitespace}")
+        );
+        assert_eq!(
+            render(&padded, "rstrip()").unwrap(),
+            format!("{whitespace}{content}")
+        );
+        for (expression, expected) in [
+            ("strip('é🦀')", "text"),
+            ("strip(chars='é🦀')", "text"),
+            ("lstrip(chars='é🦀')", "text🦀é"),
+            ("rstrip(chars='é🦀')", "é🦀text"),
+            ("strip('')", "é🦀text🦀é"),
+        ] {
+            assert_eq!(
+                render("é🦀text🦀é", expression).unwrap(),
+                expected,
+                "{expression}"
+            );
+        }
+        for expression in [
+            "strip(1)",
+            "lstrip(false)",
+            "rstrip([])",
+            "strip(None, chars='x')",
+            "strip(other='x')",
+            "strip('x', 'y')",
+        ] {
+            assert!(render("xtextx", expression).is_err(), "{expression}");
+        }
+        assert_eq!(
+            render("\u{200b}x\u{200b}", "strip()").unwrap(),
+            "\u{200b}x\u{200b}"
         );
     }
 

@@ -257,8 +257,9 @@ pub struct ChatCompletionRequest {
     pub top_a: f32,
     #[serde(default = "default_typical_p", rename = "typ_p")]
     pub typical_p: f32,
-    #[serde(default = "default_repetition_penalty", rename = "repeat_penalty")]
-    pub repetition_penalty: f32,
+    /// Canonical spelling wins over the alias; null behaves like omission.
+    #[serde(default)]
+    pub repeat_penalty: Option<f32>,
     #[serde(default = "default_repeat_last_n")]
     pub repeat_last_n: i64,
     #[serde(default)]
@@ -511,6 +512,28 @@ fn deserialize_grammar_collation<'de, D: Deserializer<'de>>(
 }
 
 impl ChatCompletionRequest {
+    pub(crate) fn repetition_penalty(&self) -> anyhow::Result<f32> {
+        let (field, value) = if let Some(value) = self.repeat_penalty {
+            ("repeat_penalty", value)
+        } else if let Some(value) = self
+            .extensions
+            .get("repetition_penalty")
+            .filter(|v| !v.is_null())
+        {
+            let value = f32::deserialize(value).map_err(|error| anyhow::anyhow!(
+                "repetition_penalty must be a positive finite number; send a number or null to inherit the default: {error}"
+            ))?;
+            ("repetition_penalty", value)
+        } else {
+            ("repeat_penalty", default_repetition_penalty())
+        };
+        anyhow::ensure!(
+            value.is_finite() && value > 0.0,
+            "{field} must be finite and greater than zero; send a positive numeric penalty or null to inherit the default"
+        );
+        Ok(value)
+    }
+
     pub(crate) fn grammar_activation(
         &self,
     ) -> anyhow::Result<Option<onnx_genai_engine::config::GrammarActivation>> {

@@ -1814,11 +1814,9 @@ pub(super) fn validate_request(
             "typ_p must be finite and between 0 and 1",
         ));
     }
-    if !request.repetition_penalty.is_finite() || request.repetition_penalty <= 0.0 {
-        return Err(ApiError::invalid_request(
-            "repeat_penalty must be finite and greater than zero",
-        ));
-    }
+    request
+        .repetition_penalty()
+        .map_err(|error| ApiError::invalid_request(error.to_string()))?;
     if !request.frequency_penalty.is_finite() {
         return Err(ApiError::invalid_request(
             "frequency_penalty must be finite",
@@ -2573,7 +2571,7 @@ fn requests_stochastic_sampling(request: &ChatCompletionRequest) -> bool {
 fn build_generate_options(
     request: &ChatCompletionRequest,
     output_budget: usize,
-) -> GenerateOptions {
+) -> anyhow::Result<GenerateOptions> {
     // Chat historically used greedy decoding even with its default temperature
     // and top-p fields. Preserve that default while treating the newly exposed
     // stochastic controls as an explicit request to sample.
@@ -2600,7 +2598,7 @@ fn build_generate_options(
         min_p: request.min_p,
         top_a: request.top_a,
         typical_p: request.typical_p,
-        repetition_penalty: request.repetition_penalty,
+        repetition_penalty: request.repetition_penalty()?,
         penalty_window: usize::try_from(request.repeat_last_n).ok(),
         frequency_penalty: request.frequency_penalty,
         presence_penalty: request.presence_penalty,
@@ -2671,7 +2669,7 @@ fn build_generate_options(
             }
         });
     }
-    options
+    Ok(options)
 }
 
 fn apply_tool_output_constraint(
@@ -2753,7 +2751,7 @@ pub(super) fn build_generate_options_with_tokenizer(
     output_budget: usize,
 ) -> anyhow::Result<GenerateOptions> {
     request.validate_grammar()?;
-    let mut options = build_generate_options(request, output_budget);
+    let mut options = build_generate_options(request, output_budget)?;
     if let Some(biases) = request.extensions.get("logit_bias") {
         use onnx_genai_engine::logits::LogitBias;
         let pairs: Vec<(serde_json::Value, serde_json::Value)> = match biases {
@@ -4197,7 +4195,7 @@ mod sampling_resolution_tests {
         ] {
             let request = chat_request(json!({"n_indent":value}));
             assert_eq!(
-                build_generate_options(&request, 10).minimum_indent,
+                build_generate_options(&request, 10).unwrap().minimum_indent,
                 expected
             );
         }
@@ -4228,20 +4226,26 @@ mod sampling_resolution_tests {
             let expected =
                 (milliseconds > 0).then(|| std::time::Duration::from_millis(milliseconds as u64));
             assert_eq!(
-                build_generate_options(&request, 4).max_prediction_time,
+                build_generate_options(&request, 4)
+                    .unwrap()
+                    .max_prediction_time,
                 expected
             );
         }
         for value in [json!(null), json!(0.5), json!(-1.9)] {
             let request = chat_request(json!({"t_max_predict_ms":value}));
             assert_eq!(
-                build_generate_options(&request, 4).max_prediction_time,
+                build_generate_options(&request, 4)
+                    .unwrap()
+                    .max_prediction_time,
                 None
             );
         }
         let request = chat_request(json!({"t_max_predict_ms":1.5}));
         assert_eq!(
-            build_generate_options(&request, 4).max_prediction_time,
+            build_generate_options(&request, 4)
+                .unwrap()
+                .max_prediction_time,
             Some(std::time::Duration::from_millis(1))
         );
         for value in [
@@ -4259,7 +4263,7 @@ mod sampling_resolution_tests {
     #[test]
     fn dynamic_temperature_controls_request_sampling_at_zero_base_temperature() {
         let request = chat_request(json!({"dynatemp_range":0.4,"dynatemp_exponent":2.0}));
-        let mut options = build_generate_options(&request, 4);
+        let mut options = build_generate_options(&request, 4).unwrap();
         options.resolve_sampling_defaults(
             Some(&declared(Some(false), Some(0.8))),
             &chat_sampling_overrides(&request),
@@ -4274,7 +4278,7 @@ mod sampling_resolution_tests {
             }
         );
         let request = chat_request(json!({"temperature":0.0,"dynatemp_range":0.4}));
-        let options = build_generate_options(&request, 4);
+        let options = build_generate_options(&request, 4).unwrap();
         assert!(
             !options.selects_greedily(),
             "a positive dynamic interval can sample even when its base temperature is zero"
@@ -4286,7 +4290,7 @@ mod sampling_resolution_tests {
     #[test]
     fn silent_chat_request_honors_model_do_sample() {
         let request = chat_request(json!({}));
-        let mut options = build_generate_options(&request, DEFAULT_MAX_OUTPUT_TOKENS);
+        let mut options = build_generate_options(&request, DEFAULT_MAX_OUTPUT_TOKENS).unwrap();
         assert!(options.greedy, "the base chat default is greedy");
         options.resolve_sampling_defaults(
             Some(&declared(Some(true), Some(0.6))),
@@ -4304,7 +4308,7 @@ mod sampling_resolution_tests {
     #[test]
     fn explicit_chat_controls_win_over_model() {
         let seeded = chat_request(json!({ "seed": 7 }));
-        let mut options = build_generate_options(&seeded, DEFAULT_MAX_OUTPUT_TOKENS);
+        let mut options = build_generate_options(&seeded, DEFAULT_MAX_OUTPUT_TOKENS).unwrap();
         options.resolve_sampling_defaults(
             Some(&declared(Some(false), None)),
             &chat_sampling_overrides(&seeded),
@@ -4312,7 +4316,7 @@ mod sampling_resolution_tests {
         assert!(!options.greedy, "an explicit seed requests sampling");
 
         let cold = chat_request(json!({ "temperature": 0.0 }));
-        let mut options = build_generate_options(&cold, DEFAULT_MAX_OUTPUT_TOKENS);
+        let mut options = build_generate_options(&cold, DEFAULT_MAX_OUTPUT_TOKENS).unwrap();
         options.resolve_sampling_defaults(
             Some(&declared(Some(true), Some(0.6))),
             &chat_sampling_overrides(&cold),
@@ -4328,7 +4332,7 @@ mod sampling_resolution_tests {
     #[test]
     fn silent_chat_request_keeps_model_top_k() {
         let request = chat_request(json!({}));
-        let mut options = build_generate_options(&request, DEFAULT_MAX_OUTPUT_TOKENS);
+        let mut options = build_generate_options(&request, DEFAULT_MAX_OUTPUT_TOKENS).unwrap();
         options.resolve_sampling_defaults(
             Some(&declared_top_k(64)),
             &chat_sampling_overrides(&request),
@@ -4336,14 +4340,14 @@ mod sampling_resolution_tests {
         assert_eq!(options.top_k, 64, "a silent request keeps declared top_k");
 
         let explicit = chat_request(json!({ "top_k": 5 }));
-        let mut options = build_generate_options(&explicit, DEFAULT_MAX_OUTPUT_TOKENS);
+        let mut options = build_generate_options(&explicit, DEFAULT_MAX_OUTPUT_TOKENS).unwrap();
         options.resolve_sampling_defaults(
             Some(&declared_top_k(64)),
             &chat_sampling_overrides(&explicit),
         );
         assert_eq!(options.top_k, 5, "an explicit top_k still wins");
         let disabled = chat_request(json!({ "top_k": 0 }));
-        let mut options = build_generate_options(&disabled, DEFAULT_MAX_OUTPUT_TOKENS);
+        let mut options = build_generate_options(&disabled, DEFAULT_MAX_OUTPUT_TOKENS).unwrap();
         options.resolve_sampling_defaults(
             Some(&declared_top_k(64)),
             &chat_sampling_overrides(&disabled),
@@ -4398,7 +4402,7 @@ mod sampling_resolution_tests {
     #[test]
     fn an_explicit_zero_temperature_still_selects_a_point_mass() {
         let request = chat_request(json!({ "temperature": 0.0 }));
-        let mut options = build_generate_options(&request, DEFAULT_MAX_OUTPUT_TOKENS);
+        let mut options = build_generate_options(&request, DEFAULT_MAX_OUTPUT_TOKENS).unwrap();
         options.resolve_sampling_defaults(
             Some(&declared(Some(true), Some(0.6))),
             &chat_sampling_overrides(&request),
@@ -4423,7 +4427,7 @@ mod sampling_resolution_tests {
             Some(1.0),
             "an explicitly sent 1.0 is a choice, not absence"
         );
-        let mut options = build_generate_options(&request, DEFAULT_MAX_OUTPUT_TOKENS);
+        let mut options = build_generate_options(&request, DEFAULT_MAX_OUTPUT_TOKENS).unwrap();
         options.resolve_sampling_defaults(
             Some(&declared(Some(true), Some(0.6))),
             &chat_sampling_overrides(&request),

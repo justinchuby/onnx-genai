@@ -10033,7 +10033,7 @@ grammar=root ::= "\"hello\""
         .unwrap();
         assert_eq!(request.output_budget(123), 123);
         assert_eq!(request.seed, None);
-        assert_eq!(request.repetition_penalty, 1.2);
+        assert_eq!(request.repetition_penalty().unwrap(), 1.2);
         assert_eq!(request.typical_p, 0.8);
         for body in [
             json!({"messages": [], "max_tokens": -2}),
@@ -10041,6 +10041,146 @@ grammar=root ::= "\"hello\""
         ] {
             assert!(serde_json::from_value::<ChatCompletionRequest>(body).is_err());
         }
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn repetition_penalty_alias_survives_http_validation_and_reports_effective_value() {
+        let model_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+        let router = app(AppState::load_with_config(
+            &model_dir,
+            Some("tiny-llm".to_string()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::ONE,
+                engine_config: onnx_genai_engine::EngineConfig {
+                    decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+                    native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("load Native CPU fixture"));
+        for fields in [
+            json!({"repetition_penalty":1.25}),
+            json!({"repeat_penalty":null,"repetition_penalty":1.25}),
+            json!({"repeat_penalty":1.25,"repetition_penalty":"ignored"}),
+        ] {
+            let mut request = json!({"prompt":"hello","n_predict":1,"temperature":0});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let (status, response) = call(router.clone(), "POST", "/completion", request).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert_eq!(
+                response["generation_settings"]["repeat_penalty"],
+                json!(1.25),
+                "{response}"
+            );
+        }
+        for path in ["/completion", "/v1/completions", "/v1/chat/completions"] {
+            let mut request = if path.ends_with("chat/completions") {
+                json!({"messages":[{"role":"user","content":"hello"}],"max_tokens":1})
+            } else {
+                json!({"prompt":"hello","max_tokens":1})
+            };
+            request["repetition_penalty"] = json!(-1);
+            let (status, response) = call(router.clone(), "POST", path, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {response}");
+            assert!(
+                response["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("repetition_penalty"),
+                "{path}: {response}"
+            );
+        }
+        // Rejected requests leave the same worker available for a valid retry.
+        let (status, response) = call(
+            router,
+            "POST",
+            "/completion",
+            json!({"prompt":"hello","n_predict":1,"repetition_penalty":1.0}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+    }
+
+    #[test]
+    fn repetition_penalty_alias_preserves_canonical_non_null_precedence() {
+        // A direct integer-to-f32 conversion must not double-round via f64.
+        let integer_halfway = (1_u64 << 63) + (1_u64 << 39) + 1;
+        for (mut body, expected) in [
+            (json!({}), 1.0),
+            (json!({"repetition_penalty":1.2}), 1.2),
+            (json!({"repeat_penalty":1.3,"repetition_penalty":1.2}), 1.3),
+            (json!({"repeat_penalty":null,"repetition_penalty":1.2}), 1.2),
+            (
+                json!({"repeat_penalty":null,"repetition_penalty":null}),
+                1.0,
+            ),
+            (
+                json!({"repeat_penalty":1.0,"repetition_penalty":"ignored"}),
+                1.0,
+            ),
+            (
+                json!({"repeat_penalty":1.25,"repetition_penalty":-10}),
+                1.25,
+            ),
+            (
+                json!({"repetition_penalty":integer_halfway}),
+                integer_halfway as f32,
+            ),
+        ] {
+            body["messages"] = json!([{"role":"user","content":"hello"}]);
+            let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+            assert_eq!(request.repetition_penalty().unwrap(), expected);
+            let options = build_generate_request(&request, &fixture_tokenizer())
+                .unwrap()
+                .options;
+            assert_eq!(options.repetition_penalty, expected);
+        }
+        for value in [
+            json!(0),
+            json!(-1),
+            json!("1.2"),
+            json!(true),
+            json!({}),
+            json!([]),
+            json!(1e100),
+        ] {
+            let request: ChatCompletionRequest = serde_json::from_value(json!({
+                "messages":[{"role":"user","content":"hello"}],"repetition_penalty":value
+            }))
+            .unwrap();
+            assert!(
+                request
+                    .repetition_penalty()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("repetition_penalty")
+            );
+            assert!(build_generate_request(&request, &fixture_tokenizer()).is_err());
+        }
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "messages":[],"repeat_penalty":0,"repetition_penalty":1.2
+        }))
+        .unwrap();
+        assert!(
+            request
+                .repetition_penalty()
+                .unwrap_err()
+                .to_string()
+                .contains("repeat_penalty")
+        );
+        assert!(
+            serde_json::from_value::<ChatCompletionRequest>(json!({
+                "messages":[],"repeat_penalty":"invalid","repetition_penalty":1.2
+            }))
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -15014,6 +15154,60 @@ mod systemone_audio {
             .await
             .unwrap();
         (response.status(), json_body(response).await)
+    }
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn systemone_audio_files_alias_executes_native_media_and_preserves_budget() {
+        let native_server = |limit| {
+            app(AppState::load_with_config(
+                &root(),
+                Some("audio-decisions".into()),
+                ServerConfig {
+                    parallel: ParallelWorkerCount::ONE,
+                    max_decision_media_bytes: std::num::NonZeroUsize::new(limit).unwrap(),
+                    engine_config: onnx_genai_engine::EngineConfig {
+                        decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+                        native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap())
+        };
+        let canonical = body();
+        let media = canonical["files"].as_array().unwrap().clone();
+        let server = native_server(1024 * 1024);
+        let (status, expected) = post(server.clone(), canonical.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{expected}");
+        for (files, images, audio) in [
+            (vec![], vec![], media.clone()),
+            (vec![media[0].clone()], vec![], vec![media[1].clone()]),
+            (vec![], vec![media[0].clone()], vec![media[1].clone()]),
+        ] {
+            let mut request = canonical.clone();
+            request["files"] = json!(files);
+            request["images"] = json!(images);
+            request["audio"] = json!(audio);
+            let (status, actual) = post(server.clone(), request).await;
+            assert_eq!(status, StatusCode::OK, "{actual}");
+            assert_eq!(actual, expected);
+        }
+        let mut request = canonical;
+        request.as_object_mut().unwrap().remove("files");
+        request["audio"] = json!(media);
+        let (status, error) = post(native_server(1), request.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        request["audio"] = json!(["https://example.invalid/audio.wav"]);
+        let (status, error) = post(server, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("audio[0]"),
+            "{error}"
+        );
     }
     #[tokio::test]
     async fn systemone_mp3_state_and_spoken_questions_execute_native_audio_preprocessing() {
