@@ -8,6 +8,10 @@ extern "C" {
 #endif
 #define NXRT_RESOURCE_API_VERSION 1u
 /* Obtain with OrtApi.GetExecutionProviderApi("nxrt", 1, &api).
+ * Version 0 is namespace discovery: it returns the current table with a stable
+ * readable uint32_t struct_size/version prefix. Read only that prefix until the
+ * version and complete size are supported. An unknown version is an error in
+ * the consumer, never evidence that the namespace or resource envelope is absent.
  * Check both version and struct_size before calling table fields.
  * These are read/retain views, never quota/admission interfaces.
  * All pointers must be live, correctly typed, aligned, and owned by this host.

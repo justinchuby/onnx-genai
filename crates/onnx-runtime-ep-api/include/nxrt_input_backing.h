@@ -8,6 +8,10 @@ extern "C" {
 #endif
 #define NXRT_INPUT_BACKING_API_VERSION 1u
 /* Obtain with OrtApi.GetExecutionProviderApi("nxrt.input_backing", 1, &api).
+ * Version 0 is namespace discovery: it returns the current table with a stable
+ * readable uint32_t struct_size/version prefix. Read only that prefix until the
+ * version and complete size are supported. An unknown version is an error in
+ * the consumer, never evidence that the namespace or resource envelope is absent.
  * Check version and struct_size before using any function. This is allocation
  * LIFETIME, not immutable source certification, access permission, synchronization
  * or quota admission. Mutable host inputs still require completion before

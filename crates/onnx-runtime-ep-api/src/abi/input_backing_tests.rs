@@ -394,11 +394,7 @@ fn input_lifetime_namespace_rejects_unknown_versions_without_affecting_resources
     // SAFETY: all names and output pointers are live; negotiation clears output
     // before reporting unsupported names/versions and never reads a context.
     unsafe {
-        for (name, version) in [
-            (c"nxrt.input_backing", 0),
-            (c"nxrt.input_backing", 2),
-            (c"nxrt.unknown", 1),
-        ] {
+        for (name, version) in [(c"nxrt.input_backing", 2), (c"nxrt.unknown", 1)] {
             let mut table = std::ptr::NonNull::<c_void>::dangling()
                 .as_ptr()
                 .cast_const();
@@ -412,6 +408,25 @@ fn input_lifetime_namespace_rejects_unknown_versions_without_affecting_resources
             );
             assert!(table.is_null());
         }
+        let mut discovered = ptr::null();
+        check(super::super::resources::get_api(
+            c"nxrt.input_backing".as_ptr(),
+            0,
+            &mut discovered,
+        ));
+        assert_eq!(
+            (*discovered.cast::<NxrtInputBackingApi>()).version,
+            API_VERSION
+        );
+        check(super::super::resources::get_api(
+            c"nxrt".as_ptr(),
+            0,
+            &mut discovered,
+        ));
+        assert_eq!(
+            (*discovered.cast::<super::super::resources::NxrtResourceApi>()).version,
+            super::super::resources::RESOURCE_API_VERSION
+        );
         let mut table = ptr::null();
         check(super::super::resources::get_api(
             c"nxrt".as_ptr(),
