@@ -438,12 +438,14 @@ fn benchmark_adapter_funds_and_offers_preferred_even_when_minimum_is_zero() {
         fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> Result<()> {
             panic!("the benchmark must offer its funded optional workspace")
         }
-        fn execute_with_workspace(
+        fn execute_in_context(
             &self,
             _: &[TensorView],
             _: &mut [TensorMut],
-            workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+            kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
         ) -> Result<()> {
+            let workspace = kernel_execution_context.workspace();
+
             let view = workspace.expect("zero minimum does not erase preferred capacity");
             assert_eq!(view.bytes(), 80);
             assert!(!view.ptr().0.is_null());

@@ -312,12 +312,14 @@ impl Kernel for BlockQuantizedMoEKernel {
         self.execute_prepared_experts(inputs, outputs, None)
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.execute_prepared_experts(inputs, outputs, workspace)
     }
 
@@ -1925,14 +1927,28 @@ mod tests {
                         "cached Ready/Deferred reuse metadata; only None queries again"
                     );
                     kernel
-                        .execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view))
+                        .execute_in_context(
+                            &inputs,
+                            &mut [y.view_mut()],
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                Some(view),
+                                None,
+                            ),
+                        )
                         .unwrap();
                     assert!(y.to_f32().iter().all(|v| *v == (HIDDEN * INTER) as f32));
                     assert!(scratch[expected / 4..].iter().all(|v| *v == 83.));
                     let unchanged = y.bytes.clone();
                     assert!(
                         kernel
-                            .execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view))
+                            .execute_in_context(
+                                &inputs,
+                                &mut [y.view_mut()],
+                                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                    Some(view),
+                                    None
+                                )
+                            )
                             .unwrap_err()
                             .to_string()
                             .contains("absent or consumed")
@@ -1961,7 +1977,14 @@ mod tests {
                     );
                     assert!(
                         kernel
-                            .execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view))
+                            .execute_in_context(
+                                &inputs,
+                                &mut [y.view_mut()],
+                                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                    Some(view),
+                                    None
+                                )
+                            )
                             .unwrap_err()
                             .to_string()
                             .contains("absent or consumed")
@@ -2091,7 +2114,14 @@ mod tests {
                 .require_ready()
                 .unwrap();
             kernel
-                .execute_with_workspace(&views, &mut [output.view_mut()], Some(workspace))
+                .execute_in_context(
+                    &views,
+                    &mut [output.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(workspace),
+                        None,
+                    ),
+                )
                 .unwrap();
             let dims = validate_runtime_shapes(&metadata, None, &kernel.attributes, kernel.formats)
                 .unwrap();
@@ -2280,7 +2310,7 @@ mod tests {
                     kernel.workspace_requirement_for_execution(
                         &views, &[output.view_mut()], &metadata, &[], None,
                     ).unwrap().require_ready().unwrap();
-                    kernel.execute_with_workspace(&views, &mut [output.view_mut()], Some(workspace)).unwrap();
+                    kernel.execute_in_context(&views, &mut [output.view_mut()], onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None)).unwrap();
                     cpu.deallocate_workspace(backing).unwrap();
                     assert_eq!(manager.process_used(onnx_runtime_memory_api::Tier::Host), req.capacity.minimum(),
                         "idle backing stays charged at the complete physical lane capacity");

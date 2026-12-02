@@ -216,9 +216,10 @@ impl Dispatched {
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
         driver: &mut dyn RoutedDriver,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
         let metadata: smallvec::SmallVec<[_; 8]> = inputs
             .iter()
             .map(|v| TensorMetadata::new(v.dtype, v.shape, !v.is_absent()))
@@ -270,6 +271,7 @@ impl Dispatched {
             buffers,
             driver,
             &mut outputs[0],
+            kernel_execution_context,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -284,6 +286,7 @@ impl Dispatched {
         buffers: Buffers<'_>,
         driver: &mut dyn RoutedDriver,
         output: &mut TensorMut,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
         let Buffers {
             y,
@@ -364,6 +367,7 @@ impl Dispatched {
                                 body_y,
                                 scratch,
                                 preparations.entries[group.len() - 1].preparation,
+                                kernel_execution_context,
                             )?;
                             for (local, task) in group.iter().enumerate() {
                                 let slot = task.slot - start * self.config.k;
@@ -433,6 +437,7 @@ impl Dispatched {
         output: &mut [f32],
         scratch: WorkspaceView,
         cached: WorkspacePreparation,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
         for (local, task) in group.iter().enumerate() {
             let row = x.get(task.row, &mut row_scratch[..x.scratch_len()])?;
@@ -460,7 +465,11 @@ impl Dispatched {
                     stride,
                     source.device,
                 )
-                .with_byte_offset(offset),
+                .with_byte_offset(offset)
+                // Preserve the original bank range; byte_offset already
+                // includes the expert slice. A source catalog must validate
+                // this provenance before granting an owned immutable import.
+                .with_backing(source.backing),
             );
         }
         let destination = TensorMut::new(
@@ -500,8 +509,11 @@ impl Dispatched {
         // failures. Even zero demand gets an explicit lane, never hidden grants.
         let layout = ScratchPlans::bounded_layout(resolved.requirement(), bound, group.len())?;
         let [used] = WorkspaceLayout::new([layout])?.bind(Some(scratch))?;
-        self.body
-            .execute_with_workspace(&views, &mut destinations, Some(used))
+        self.body.execute_in_context(
+            &views,
+            &mut destinations,
+            kernel_execution_context.for_workspace(Some(used)),
+        )
     }
 }
 impl Kernel for Dispatched {
@@ -553,15 +565,25 @@ impl Kernel for Dispatched {
         }))
     }
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.run(inputs, outputs, None, &mut ProviderLocalRoutedDriver)
+        self.run(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+            &mut ProviderLocalRoutedDriver,
+        )
     }
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
-        self.run(inputs, outputs, workspace, &mut ProviderLocalRoutedDriver)
+        self.run(
+            inputs,
+            outputs,
+            kernel_execution_context,
+            &mut ProviderLocalRoutedDriver,
+        )
     }
     fn routed_program(&self) -> Option<&dyn RoutedProgram> {
         Some(self)
@@ -572,10 +594,10 @@ impl RoutedProgram for Dispatched {
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
         driver: &mut dyn RoutedDriver,
     ) -> Result<()> {
-        self.run(inputs, outputs, workspace, driver)
+        self.run(inputs, outputs, kernel_execution_context, driver)
     }
 }
 

@@ -111,12 +111,20 @@ fn owner_case(op: &str, name: &str) {
                     WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), offered)
                 });
                 kernel
-                    .execute_with_workspace(&inputs, &mut [output(y.as_mut_ptr())], view)
+                    .execute_in_context(
+                        &inputs,
+                        &mut [output(y.as_mut_ptr())],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None),
+                    )
                     .unwrap();
                 for _ in 0..3 {
                     y.fill(91.);
                     let (result, counts) = watched(sizes, || {
-                        kernel.execute_with_workspace(&inputs, &mut [output(y.as_mut_ptr())], view)
+                        kernel.execute_in_context(
+                            &inputs,
+                            &mut [output(y.as_mut_ptr())],
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None),
+                        )
                     });
                     result.unwrap();
                     assert_eq!(counts, [0, 0]);

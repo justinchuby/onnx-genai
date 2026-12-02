@@ -1032,7 +1032,11 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
     let resolved = resolve(&k, &cpu, &inputs, &mut slot, preparation, minimum).unwrap();
     let mut wrong = Owned::f32(&[1, 2], &[37.; 2]);
     let error = k
-        .execute_with_workspace(&inputs, &mut [wrong.view_mut()], resolved.view())
+        .execute_in_context(
+            &inputs,
+            &mut [wrong.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(resolved.view(), None),
+        )
         .unwrap_err();
     assert!(error.to_string().contains("Y must have shape"), "{error}");
     assert_eq!(wrong.to_f32(), [37.; 2]);
@@ -1045,8 +1049,12 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
         .workspace_requirement_for_execution(&inputs, &[y.view_mut()], &facts, &[], None)
         .unwrap();
     let resolved = resolve(&k, &cpu, &inputs, &mut slot, preparation, minimum).unwrap();
-    k.execute_with_workspace(&inputs, &mut [y.view_mut()], resolved.view())
-        .unwrap();
+    k.execute_in_context(
+        &inputs,
+        &mut [y.view_mut()],
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(resolved.view(), None),
+    )
+    .unwrap();
     drop(resolved);
     assert_eq!(y.to_f32(), [32.; 4]);
     assert_eq!(k.node_state.cache.stats(), (1, dense_bytes));
@@ -1065,8 +1073,12 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
             .workspace_requirement_for_execution(&inputs, &[y.view_mut()], &facts, &[], None)
             .unwrap();
         let resolved = resolve(&k, &cpu, &inputs, &mut slot, preparation, minimum).unwrap();
-        k.execute_with_workspace(&inputs, &mut [y.view_mut()], resolved.view())
-            .unwrap();
+        k.execute_in_context(
+            &inputs,
+            &mut [y.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(resolved.view(), None),
+        )
+        .unwrap();
         drop(resolved);
         assert_eq!(y.to_f32(), [8. * factor as f32; 4]);
         assert_eq!(
@@ -1165,8 +1177,12 @@ fn dense_operation_workspace_uses_funded_peak_or_minimum_and_reuses_warm_credit(
                 )
                 .unwrap();
             let mut y = Owned::f32(&[2, 2], &[37.; 4]);
-            k.execute_with_workspace(&inputs, &mut [y.view_mut()], resolved.view())
-                .unwrap();
+            k.execute_in_context(
+                &inputs,
+                &mut [y.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(resolved.view(), None),
+            )
+            .unwrap();
             drop(resolved);
             assert_eq!(y.to_f32(), [32. * factor as f32; 4]);
             assert_eq!(k.node_state.cache.stats(), (1, 256));

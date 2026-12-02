@@ -367,7 +367,7 @@ fn unique_chain_graph() -> Graph {
 /// Reference execution: the whole graph on a single CPU EP.
 fn reference(graph: &Graph, inputs: &[(&str, &Tensor)]) -> Vec<Tensor> {
     let ep = cpu_slot(0).provider;
-    let mut exec = Executor::build(graph.clone(), weights(), ep, None).unwrap();
+    let mut exec = Executor::build(graph.clone(), weights(), ep, None, None).unwrap();
     exec.run(inputs).unwrap()
 }
 
@@ -739,8 +739,14 @@ fn kept_function_declined_by_assignment_ep_is_inlined_and_runs() {
 
     let x = Tensor::from_f32(&[4], &[-2.0, 4.0, -5.0, 100.0]).unwrap();
     let hetero = execute(&plan, &graph, &store, &providers, &[("x", &x)]).unwrap();
-    let mut reference_exec =
-        Executor::build(reference_graph, reference_store, cpu_slot(0).provider, None).unwrap();
+    let mut reference_exec = Executor::build(
+        reference_graph,
+        reference_store,
+        cpu_slot(0).provider,
+        None,
+        None,
+    )
+    .unwrap();
     let reference = reference_exec.run(&[("x", &x)]).unwrap();
     assert_byte_identical(&hetero, &reference);
 }
@@ -1074,7 +1080,8 @@ fn initializer_consumed_by_partition_and_returned_as_output_is_not_a_transfer() 
         1,
         "the initializer is attached to its partition, not planned as a transfer"
     );
-    let mut executor = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers).unwrap();
+    let mut executor =
+        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None).unwrap();
     let input = Tensor::from_f32(&[4], &[2.0, 4.0, -5.0, 8.0]).unwrap();
     let outputs = executor.run(&[("x", &input)]).unwrap();
 
@@ -1298,6 +1305,7 @@ fn ordered_executor_keeps_automatic_cuda_string_split_but_not_in_strict_mode() {
         false,
         false,
         Some(cpu_slot(2).provider),
+        None,
     )
     .unwrap();
     let report = exec.heterogeneous_placement_report().unwrap();
@@ -1310,6 +1318,7 @@ fn ordered_executor_keeps_automatic_cuda_string_split_but_not_in_strict_mode() {
         true,
         false,
         Some(cpu_slot(2).provider),
+        None,
     )
     .err()
     .expect("strict CUDA must reject managed strings instead of probing host providers");
@@ -1394,10 +1403,17 @@ fn ordered_executor_uses_explicit_fallback_for_an_unsplittable_sequence_graph() 
         crate::ExecutionProviderOrder::new(accel_slot(0, vec![]).provider)
             .then(accel_slot(1, vec![]).provider)
     };
-    let error =
-        Executor::build_ordered_with_mode(graph.clone(), weights(), order(), false, true, None)
-            .err()
-            .expect("an ineligible split must not introduce an implicit CPU provider");
+    let error = Executor::build_ordered_with_mode(
+        graph.clone(),
+        weights(),
+        order(),
+        false,
+        true,
+        None,
+        None,
+    )
+    .err()
+    .expect("an ineligible split must not introduce an implicit CPU provider");
     assert!(matches!(
         error,
         crate::error::SessionError::OrderedProviderDeclined { .. }
@@ -1409,6 +1425,7 @@ fn ordered_executor_uses_explicit_fallback_for_an_unsplittable_sequence_graph() 
         false,
         true,
         Some(cpu_slot(2).provider),
+        None,
     )
     .unwrap();
     assert_eq!(executor.device_id(), DeviceId::cpu());
@@ -1433,9 +1450,16 @@ fn ordered_executor_splits_across_explicit_providers_and_cpu_only_when_enabled()
     let tensor = Tensor::from_f32(&[4], &[-2.0, 1.0, -3.0, 4.0]).unwrap();
     let inputs = [("x", &tensor)];
     let expected = reference(&graph, &inputs);
-    let mut mixed =
-        Executor::build_ordered_with_mode(graph.clone(), weights(), order(), false, true, None)
-            .unwrap();
+    let mut mixed = Executor::build_ordered_with_mode(
+        graph.clone(),
+        weights(),
+        order(),
+        false,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
     let report = mixed.heterogeneous_placement_report().unwrap();
     assert!(report.contains("1 node(s) on accel_ep"));
     assert!(report.contains("1 node(s) on async_accel_ep"));
@@ -1454,6 +1478,7 @@ fn ordered_executor_splits_across_explicit_providers_and_cpu_only_when_enabled()
         false,
         false,
         Some(cpu_slot(2).provider),
+        None,
     )
     .unwrap();
     assert!(single.heterogeneous_placement_report().is_none());
@@ -1480,6 +1505,7 @@ fn ordered_executor_uses_single_fallback_for_ineligible_split_and_preserves_stri
         false,
         true,
         Some(cpu_slot(2).provider),
+        None,
     )
     .unwrap();
     assert!(single.heterogeneous_placement_report().is_none());
@@ -1489,9 +1515,10 @@ fn ordered_executor_uses_single_fallback_for_ineligible_split_and_preserves_stri
         single.run(&inputs).unwrap()[0].as_bytes(),
         reference(&graph, &inputs)[0].as_bytes()
     );
-    let error = Executor::build_ordered_with_mode(graph, weights(), order(), true, true, None)
-        .err()
-        .expect("strict CUDA must reject this non-CUDA primary");
+    let error =
+        Executor::build_ordered_with_mode(graph, weights(), order(), true, true, None, None)
+            .err()
+            .expect("strict CUDA must reject this non-CUDA primary");
     assert!(error.to_string().contains("ONNX_GENAI_REQUIRE_CUDA=1"));
 }
 
@@ -1507,6 +1534,7 @@ fn ordered_executor_keeps_mixed_kernel_errors_visible() {
         order,
         false,
         true,
+        None,
         None,
     )
     .err()
@@ -1558,7 +1586,8 @@ fn accel_cpu_accel_executes_with_two_planned_transfers_and_owned_lifetimes() {
 
     let first_boundary = value_by_name(&graph, "t0").unwrap();
     let second_boundary = value_by_name(&graph, "t1").unwrap();
-    let mut executor = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers).unwrap();
+    let mut executor =
+        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None).unwrap();
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
     let output = executor.run(&[("x", &x)]).unwrap();
     assert_eq!(output[0].to_vec_f32(), vec![-0.0, -2.0, -0.0, -4.0]);
@@ -1588,7 +1617,7 @@ fn default_executor_opt_in_uses_mixed_plan_instead_of_whole_cpu_fallback() {
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let accelerator: Arc<dyn ExecutionProvider> = Arc::new(AcceleratorEp::new(vec!["Relu", "Neg"]));
     let mut executor =
-        Executor::build_with_heterogeneous_enabled(graph, weights(), accelerator).unwrap();
+        Executor::build_with_heterogeneous_enabled(graph, weights(), accelerator, None).unwrap();
     assert!(
         executor.execution_provider_fallback_report().is_none(),
         "mixed execution must not retain a whole-session CPU fallback report"
@@ -1623,9 +1652,10 @@ fn strict_cuda_declines_text_before_partition_execution() {
     let graph = string_then_numeric_graph();
     let mut cuda = AcceleratorEp::new(vec!["Neg"]);
     cuda.device = DeviceId::new(DeviceType::Cuda, 0);
-    let error = Executor::build_with_mode(graph, weights(), Arc::new(cuda), true, false, None)
-        .err()
-        .expect("strict CUDA must reject a graph with managed string nodes");
+    let error =
+        Executor::build_with_mode(graph, weights(), Arc::new(cuda), true, false, None, None)
+            .err()
+            .expect("strict CUDA must reject a graph with managed string nodes");
     let crate::SessionError::HeterogeneousPlacementRequired { unsupported_nodes } = error else {
         panic!("unexpected strict CUDA failure: {error}");
     };
@@ -1673,6 +1703,7 @@ fn equal_string_strict_cuda_declines_and_hetero_transfers_only_bool() {
         Arc::clone(&cuda),
         true,
         false,
+        None,
         None,
     )
     .err()
@@ -1733,7 +1764,7 @@ fn producerless_string_output_keeps_cuda_nodes_and_declines_strict_cuda() {
         placement_summary(&placement, &graph, &providers)
             .contains("1 producerless string output(s) kept on host")
     );
-    let error = Executor::build_with_mode(graph, weights(), cuda, true, false, None)
+    let error = Executor::build_with_mode(graph, weights(), cuda, true, false, None, None)
         .err()
         .expect("strict CUDA must reject a host string output")
         .to_string();
@@ -1841,7 +1872,8 @@ fn mixed_string_outputs_stay_host_owned_and_keep_graph_order() {
         },
     ];
     let plan = plan(&graph, &providers).unwrap();
-    let mut executor = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers).unwrap();
+    let mut executor =
+        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None).unwrap();
     let x = Tensor::from_f32(&[4], &[1.0, 2.0, 3.0, 4.0]).unwrap();
     let text = Tensor::from_strings(
         vec![4],
@@ -1866,7 +1898,8 @@ fn async_destination_waits_for_transfer_before_consumer_runs() {
         cpu_slot(1),
     ];
     let plan = plan(&graph, &providers).unwrap();
-    let mut executor = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers).unwrap();
+    let mut executor =
+        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None).unwrap();
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
     let output = executor.run(&[("x", &x)]).unwrap();
     assert_eq!(output[0].to_vec_f32(), vec![-0.0, -2.0, -0.0, -4.0]);
@@ -1897,7 +1930,7 @@ fn view_producing_kernel_is_rejected_before_partition_execution() {
     let graph = build_chain(&["Transpose"]);
     let providers = vec![cpu_slot(0)];
     let plan = plan(&graph, &providers).unwrap();
-    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers)
+    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None)
         .err()
         .expect("view-producing boundary must fail closed")
         .to_string();
@@ -1933,7 +1966,7 @@ fn host_kernel_sized_unique_is_rejected_before_partition_execution() {
             .collect::<HashSet<_>>(),
         HashSet::from([EpId(0), EpId(1)])
     );
-    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers)
+    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None)
         .err()
         .expect("declared static shape must not admit runtime-sized Unique")
         .to_string();
@@ -1960,7 +1993,7 @@ fn real_cuda_device_workspace_unique_hits_the_generic_gate() {
         },
     ];
     let plan = plan(&graph, &providers).unwrap();
-    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers)
+    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None)
         .err()
         .expect("real CUDA Unique must hit the kernel-sized output gate")
         .to_string();
@@ -1998,7 +2031,7 @@ fn host_kernel_sized_nms_is_rejected_despite_static_declared_output() {
 
     let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
     let plan = plan(&graph, &providers).unwrap();
-    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers)
+    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None)
         .err()
         .expect("declared [3,3] must not preallocate a data-dependent NMS output")
         .to_string();
@@ -2029,7 +2062,7 @@ fn device_workspace_kernel_sized_policy_hits_the_same_capability_gate() {
 
     let providers = vec![accel_slot(0, vec!["Relu"]), device_sized_slot(1)];
     let plan = plan(&graph, &providers).unwrap();
-    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers)
+    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None)
         .err()
         .expect("device-workspace runtime cardinality must fail the generic kernel gate")
         .to_string();
@@ -2097,7 +2130,7 @@ fn borrowed_host_input_api_rejects_a_mixed_plan_before_running_it() {
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let accelerator: Arc<dyn ExecutionProvider> = Arc::new(AcceleratorEp::new(vec!["Relu", "Neg"]));
     let mut executor =
-        Executor::build_with_heterogeneous_enabled(graph, weights(), accelerator).unwrap();
+        Executor::build_with_heterogeneous_enabled(graph, weights(), accelerator, None).unwrap();
     assert!(executor.heterogeneous_placement_report().is_some());
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     let view = crate::HostTensorRef::new(DataType::Float32, &[4], input.as_bytes()).unwrap();

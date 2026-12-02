@@ -78,7 +78,13 @@ fn staged_results_protect_shifted_operand_and_bias_aliases_before_publication() 
                     )),
                 ] {
                     let error = kernel
-                        .execute_with_workspace(&invalid, &mut [make_output()], offer)
+                        .execute_in_context(
+                            &invalid,
+                            &mut [make_output()],
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                offer, None,
+                            ),
+                        )
                         .unwrap_err()
                         .to_string();
                     assert!(error.contains("workspace"), "{error}");
@@ -93,13 +99,16 @@ fn staged_results_protect_shifted_operand_and_bias_aliases_before_publication() 
                     }
                     backing.fill(u128::MAX);
                     kernel
-                        .execute_with_workspace(
+                        .execute_in_context(
                             &inputs,
                             &mut [make_output()],
-                            Some(WorkspaceView::new(
-                                DevicePtrMut(backing.as_mut_ptr().cast()),
-                                bytes,
-                            )),
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                Some(WorkspaceView::new(
+                                    DevicePtrMut(backing.as_mut_ptr().cast()),
+                                    bytes,
+                                )),
+                                None,
+                            ),
                         )
                         .unwrap();
                     let expected = if kind == 0 {
@@ -193,13 +202,16 @@ fn padded_and_reversed_half_weights_cannot_hide_an_output_overlap() {
                     }
                 }
                 kernel
-                    .execute_with_workspace(
+                    .execute_in_context(
                         &[a.view(), b],
                         &mut [make_output()],
-                        Some(WorkspaceView::new(
-                            DevicePtrMut(backing.as_mut_ptr().cast()),
-                            req.capacity.preferred() as usize,
-                        )),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(WorkspaceView::new(
+                                DevicePtrMut(backing.as_mut_ptr().cast()),
+                                req.capacity.preferred() as usize,
+                            )),
+                            None,
+                        ),
                     )
                     .unwrap();
                 let start = if reversed { 0 } else { 8 };
@@ -250,7 +262,11 @@ fn zero_k_and_dynamic_result_extents_use_complete_staging_and_keep_direct_empty(
                 )
             });
             kernel
-                .execute_with_workspace(inputs, &mut [output.view_mut()], offer)
+                .execute_in_context(
+                    inputs,
+                    &mut [output.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(offer, None),
+                )
                 .unwrap();
             let expected: Vec<_> = (0..rows)
                 .flat_map(|_| if kind == 0 { [0., 0.] } else { [0.5, 1.5] })
@@ -340,7 +356,11 @@ fn governed_result_storage_reuses_one_owner_without_warm_issuer_callbacks() {
         assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
         let view = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
         kernel
-            .execute_with_workspace(&inputs, &mut [output.view_mut()], Some(view))
+            .execute_in_context(
+                &inputs,
+                &mut [output.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+            )
             .unwrap();
         provider.deallocate_workspace(allocation).unwrap();
     }
@@ -407,7 +427,11 @@ fn empty_half_batches_preserve_descriptors_without_building_constant_weights_or_
             assert_eq!(req.capacity.minimum(), 0);
             for _ in 0..2 {
                 kernel
-                    .execute_with_workspace(inputs, &mut [output.view_mut()], None)
+                    .execute_in_context(
+                        inputs,
+                        &mut [output.view_mut()],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+                    )
                     .unwrap();
             }
             for slot in 0..inputs.len() {
@@ -415,7 +439,11 @@ fn empty_half_batches_preserve_descriptors_without_building_constant_weights_or_
                 invalid[slot].device = DeviceId::cuda(0);
                 invalid[slot].data = DevicePtr(4usize as *const std::ffi::c_void);
                 let error = kernel
-                    .execute_with_workspace(&invalid, &mut [output.view_mut()], None)
+                    .execute_in_context(
+                        &invalid,
+                        &mut [output.view_mut()],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+                    )
                     .unwrap_err()
                     .to_string();
                 assert!(

@@ -114,15 +114,22 @@ fn lpnorm_snapshot_has_no_matrix_sized_heap_allocation_and_keeps_one_lane() {
         let workspace = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), bytes);
         let mut outputs = [y];
         kernel
-            .execute_with_workspace(&[x], &mut outputs, Some(workspace))
+            .execute_in_context(
+                &[x],
+                &mut outputs,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
+            )
             .unwrap();
         let count = observed(bytes, || {
             for _ in 0..32 {
                 kernel
-                    .execute_with_workspace(
+                    .execute_in_context(
                         std::hint::black_box(&[x]),
                         std::hint::black_box(&mut outputs),
-                        Some(workspace),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(workspace),
+                            None,
+                        ),
                     )
                     .unwrap();
             }
@@ -207,14 +214,20 @@ fn mvn_direct_and_snapshot_routes_avoid_matrix_sized_heap_allocations() {
                 if strided { bytes as u64 } else { 0 }
             );
             let workspace = if strided { Some(ws) } else { None };
-            k.execute_with_workspace(&[x], std::slice::from_mut(&mut y), workspace)
-                .unwrap();
+            k.execute_in_context(
+                &[x],
+                std::slice::from_mut(&mut y),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+            )
+            .unwrap();
             let counts = observed(bytes, || {
                 for _ in 0..32 {
-                    k.execute_with_workspace(
+                    k.execute_in_context(
                         std::hint::black_box(&[x]),
                         std::slice::from_mut(&mut y),
-                        workspace,
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            workspace, None,
+                        ),
                     )
                     .unwrap();
                 }
@@ -308,14 +321,21 @@ fn softmax_and_logsoftmax_widening_reuse_one_lane_without_matrix_sized_allocatio
                     );
                     let mut backing = vec![0u128; 64];
                     let ws = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 1024);
-                    k.execute_with_workspace(&[x], std::slice::from_mut(&mut y), Some(ws))
-                        .unwrap();
+                    k.execute_in_context(
+                        &[x],
+                        std::slice::from_mut(&mut y),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(ws), None),
+                    )
+                    .unwrap();
                     let counts = observed(threshold, || {
                         for _ in 0..32 {
-                            k.execute_with_workspace(
+                            k.execute_in_context(
                                 std::hint::black_box(&[x]),
                                 std::slice::from_mut(&mut y),
-                                Some(ws),
+                                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                    Some(ws),
+                                    None,
+                                ),
                             )
                             .unwrap();
                         }
@@ -434,14 +454,20 @@ fn softmax_direct_float32_output_uses_admitted_sources_without_payload_allocatio
             let mut backing = [0u128; 64];
             let workspace = (!borrowed)
                 .then(|| WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 1024));
-            k.execute_with_workspace(&[x], std::slice::from_mut(&mut y), workspace)
-                .unwrap();
+            k.execute_in_context(
+                &[x],
+                std::slice::from_mut(&mut y),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+            )
+            .unwrap();
             let counts = observed(threshold, || {
                 for _ in 0..32 {
-                    k.execute_with_workspace(
+                    k.execute_in_context(
                         std::hint::black_box(&[x]),
                         std::slice::from_mut(&mut y),
-                        workspace,
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            workspace, None,
+                        ),
                     )
                     .unwrap();
                 }
@@ -528,14 +554,21 @@ fn batchnorm_reuses_one_snapshot_without_input_or_channel_payload_allocations() 
         }
         let mut backing = vec![0u128; bytes.div_ceil(16)];
         let workspace = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), bytes);
-        k.execute_with_workspace(&inputs, std::slice::from_mut(&mut y), Some(workspace))
-            .unwrap();
+        k.execute_in_context(
+            &inputs,
+            std::slice::from_mut(&mut y),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
+        )
+        .unwrap();
         let counts = observed(threshold, || {
             for _ in 0..32 {
-                k.execute_with_workspace(
+                k.execute_in_context(
                     std::hint::black_box(&inputs),
                     std::slice::from_mut(&mut y),
-                    Some(workspace),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(workspace),
+                        None,
+                    ),
                 )
                 .unwrap();
             }

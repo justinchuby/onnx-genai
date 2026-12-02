@@ -21,7 +21,11 @@ fn workspace_refusal_precedes_writes_and_fresh_storage_is_initialized() {
         )),
     ] {
         let error = k
-            .execute_with_workspace(&[x.view()], &mut [y.view_mut()], ws)
+            .execute_in_context(
+                &[x.view()],
+                &mut [y.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(ws, None),
+            )
             .unwrap_err();
         assert!(error.to_string().contains("workspace"), "{error}");
         assert_eq!(
@@ -30,23 +34,29 @@ fn workspace_refusal_precedes_writes_and_fresh_storage_is_initialized() {
         );
         assert_eq!(storage, [0x7fc01234; 8]);
     }
-    k.execute_with_workspace(
+    k.execute_in_context(
         &[x.view()],
         &mut [y.view_mut()],
-        Some(WorkspaceView::new(DevicePtrMut(pointer.cast()), 24)),
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+            Some(WorkspaceView::new(DevicePtrMut(pointer.cast()), 24)),
+            None,
+        ),
     )
     .unwrap();
     assert_eq!(storage[0], 0x7fc01234);
     assert_eq!(storage[7], 0x7fc01234);
     let expected = to_dense_f32_widen("test", &y.view()).unwrap().to_vec();
     let mut fresh = [std::mem::MaybeUninit::<f32>::uninit(); 6];
-    k.execute_with_workspace(
+    k.execute_in_context(
         &[x.view()],
         &mut [y.view_mut()],
-        Some(WorkspaceView::new(
-            DevicePtrMut(fresh.as_mut_ptr().cast()),
-            24,
-        )),
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+            Some(WorkspaceView::new(
+                DevicePtrMut(fresh.as_mut_ptr().cast()),
+                24,
+            )),
+            None,
+        ),
     )
     .unwrap();
     assert_eq!(
@@ -153,7 +163,11 @@ fn governed_softmax_staging_reuses_one_lane_without_warm_issuer_callbacks() {
             allocation.len(),
         );
         kernel
-            .execute_with_workspace(&inputs, &mut [y.view_mut()], Some(workspace))
+            .execute_in_context(
+                &inputs,
+                &mut [y.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
+            )
             .unwrap();
         assert_eq!(
             refined(&kernel, &widened_x.view(), &direct_y.view_mut())
@@ -163,10 +177,10 @@ fn governed_softmax_staging_reuses_one_lane_without_warm_issuer_callbacks() {
             32
         );
         kernel
-            .execute_with_workspace(
+            .execute_in_context(
                 &[widened_x.view()],
                 &mut [direct_y.view_mut()],
-                Some(workspace),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
             )
             .unwrap();
         provider.deallocate_workspace(allocation).unwrap();
@@ -210,13 +224,16 @@ fn invalid_views_are_rejected_before_staging_or_output_writes() {
             _ => output.device = DeviceId::cuda(0),
         }
         let error = kernel
-            .execute_with_workspace(
+            .execute_in_context(
                 &[input],
                 &mut [output],
-                Some(WorkspaceView::new(
-                    DevicePtrMut(backing.as_mut_ptr().cast()),
-                    24,
-                )),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                    Some(WorkspaceView::new(
+                        DevicePtrMut(backing.as_mut_ptr().cast()),
+                        24,
+                    )),
+                    None,
+                ),
             )
             .unwrap_err();
         assert!(
@@ -365,13 +382,16 @@ fn actual_views_preserve_zero_scratch_and_admit_alias_strided_and_unaligned_outp
     let output = alias.view_mut();
     assert_eq!(refined(&k, &input, &output).unwrap().capacity.minimum(), 24);
     let mut scratch = [0u32; 6];
-    k.execute_with_workspace(
+    k.execute_in_context(
         &[input],
         &mut [output],
-        Some(WorkspaceView::new(
-            onnx_runtime_ep_api::DevicePtrMut(scratch.as_mut_ptr().cast()),
-            24,
-        )),
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+            Some(WorkspaceView::new(
+                onnx_runtime_ep_api::DevicePtrMut(scratch.as_mut_ptr().cast()),
+                24,
+            )),
+            None,
+        ),
     )
     .unwrap();
     assert_eq!(alias.to_f32(), expected);
@@ -380,13 +400,16 @@ fn actual_views_preserve_zero_scratch_and_admit_alias_strided_and_unaligned_outp
     out.data = onnx_runtime_ep_api::DevicePtrMut(padded.as_mut_ptr().cast());
     out.strides = &[6, 2];
     assert_eq!(refined(&k, &x.view(), &out).unwrap().capacity.minimum(), 24);
-    k.execute_with_workspace(
+    k.execute_in_context(
         &[x.view()],
         &mut [out],
-        Some(WorkspaceView::new(
-            onnx_runtime_ep_api::DevicePtrMut(scratch.as_mut_ptr().cast()),
-            24,
-        )),
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+            Some(WorkspaceView::new(
+                onnx_runtime_ep_api::DevicePtrMut(scratch.as_mut_ptr().cast()),
+                24,
+            )),
+            None,
+        ),
     )
     .unwrap();
     for i in 0..6 {
@@ -399,13 +422,16 @@ fn actual_views_preserve_zero_scratch_and_admit_alias_strided_and_unaligned_outp
         packed.as_mut_ptr().cast::<u8>().add(1).cast()
     });
     assert_eq!(refined(&k, &x.view(), &out).unwrap().capacity.minimum(), 24);
-    k.execute_with_workspace(
+    k.execute_in_context(
         &[x.view()],
         &mut [out],
-        Some(WorkspaceView::new(
-            onnx_runtime_ep_api::DevicePtrMut(scratch.as_mut_ptr().cast()),
-            24,
-        )),
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+            Some(WorkspaceView::new(
+                onnx_runtime_ep_api::DevicePtrMut(scratch.as_mut_ptr().cast()),
+                24,
+            )),
+            None,
+        ),
     )
     .unwrap();
     for (i, &want) in expected.iter().enumerate() {
@@ -517,13 +543,16 @@ fn materialized_sources_use_one_admitted_snapshot_before_aliased_direct_output()
         let mut scratch = [std::mem::MaybeUninit::<f32>::uninit(); 6];
         let pointer = scratch.as_mut_ptr().cast();
         assert!(
-            k.execute_with_workspace(
+            k.execute_in_context(
                 &[x],
                 std::slice::from_mut(&mut y),
-                Some(WorkspaceView::new(
-                    onnx_runtime_ep_api::DevicePtrMut(pointer),
-                    23
-                )),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                    Some(WorkspaceView::new(
+                        onnx_runtime_ep_api::DevicePtrMut(pointer),
+                        23
+                    )),
+                    None
+                ),
             )
             .is_err()
         );
@@ -531,13 +560,16 @@ fn materialized_sources_use_one_admitted_snapshot_before_aliased_direct_output()
             backing, before,
             "short snapshot cannot touch aliased storage"
         );
-        k.execute_with_workspace(
+        k.execute_in_context(
             &[x],
             std::slice::from_mut(&mut y),
-            Some(WorkspaceView::new(
-                onnx_runtime_ep_api::DevicePtrMut(pointer),
-                24,
-            )),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                Some(WorkspaceView::new(
+                    onnx_runtime_ep_api::DevicePtrMut(pointer),
+                    24,
+                )),
+                None,
+            ),
         )
         .unwrap();
         for row in backing[..6].chunks_exact(3) {

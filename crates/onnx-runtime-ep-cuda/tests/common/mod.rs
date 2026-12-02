@@ -125,7 +125,11 @@ pub fn execute_kernel(
     workspace: &mut Option<WorkspaceAllocation>,
 ) -> onnx_runtime_ep_api::Result<()> {
     let workspace_view = prepare_kernel_workspace(ep, kernel, inputs, outputs, workspace)?;
-    kernel.execute_with_workspace(inputs, outputs, workspace_view)
+    kernel.execute_in_context(
+        inputs,
+        outputs,
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace_view, None),
+    )
 }
 
 /// A concrete input tensor: dtype, shape, and contiguous little-endian bytes.
@@ -518,7 +522,11 @@ pub fn execute_cpu_kernel(
     let workspace = owner
         .as_mut()
         .map(|buffer| WorkspaceView::new(DevicePtrMut(buffer.as_mut_ptr()), buffer.len()));
-    let result = kernel.execute_with_workspace(inputs, outputs, workspace);
+    let result = kernel.execute_in_context(
+        inputs,
+        outputs,
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+    );
     if let Some(owner) = owner {
         ep.deallocate_workspace(owner)?;
     }

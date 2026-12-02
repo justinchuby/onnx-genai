@@ -200,7 +200,11 @@ fn short_whole_loan_and_last_invalid_group_reject_before_weight_reads() {
     let mut scratch = [0xababababababababababababababababu128; 13];
     let short = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), 195);
     let error = kernel
-        .execute_with_workspace(&actual, &mut [output.view_mut()], Some(short))
+        .execute_in_context(
+            &actual,
+            &mut [output.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(short), None),
+        )
         .unwrap_err();
     assert!(error.to_string().contains("workspace"), "{error}");
     assert!(
@@ -219,7 +223,11 @@ fn short_whole_loan_and_last_invalid_group_reject_before_weight_reads() {
     );
     let full = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), 196);
     let error = kernel
-        .execute_with_workspace(&actual, &mut [output.view_mut()], Some(full))
+        .execute_in_context(
+            &actual,
+            &mut [output.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(full), None),
+        )
         .unwrap_err();
     assert!(error.to_string().contains("g_idx[15]=1"), "{error}");
     let bytes = unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), 196) };
@@ -288,7 +296,11 @@ fn governed_cache_hits_reuse_one_owner_without_snapshot_reads_or_warm_issuer_cal
         }
         let view = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
         kernel
-            .execute_with_workspace(&actual, &mut [output.view_mut()], Some(view))
+            .execute_in_context(
+                &actual,
+                &mut [output.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+            )
             .unwrap();
         assert_eq!(
             output.to_f32(),

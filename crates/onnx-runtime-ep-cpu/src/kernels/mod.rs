@@ -2969,7 +2969,11 @@ pub(crate) mod testutil {
             Ok((!backing.is_empty()).then(|| onnx_runtime_ep_api::WorkspaceView::new(
                 onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()), backing.len() * 16)))
         })?;
-        kernel.execute_with_workspace(inputs, outputs, resolved.view())
+        kernel.execute_in_context(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(resolved.view(), None),
+        )
     }
     impl<T: onnx_runtime_ep_api::Kernel> PreparedTestKernel for T {
         fn execute_prepared(
@@ -2995,7 +2999,7 @@ pub(crate) mod testutil {
         use onnx_runtime_ep_api::{
             HostAdmissionAttempt, HostAdmissionDecision, HostAdmissionRequirement,
             HostWorkspaceOffer, Kernel, TensorMetadata, WorkspaceExecutionPreparation,
-            WorkspaceRequirement, WorkspaceView,
+            WorkspaceRequirement,
         };
         struct Probe {
             pending: std::cell::Cell<bool>,
@@ -3041,12 +3045,16 @@ pub(crate) mod testutil {
             ) -> onnx_runtime_ep_api::Result<()> {
                 panic!("test adapter bypassed its workspace execution route")
             }
-            fn execute_with_workspace(
+            fn execute_in_context(
                 &self,
                 _: &[TensorView],
                 _: &mut [TensorMut],
-                workspace: Option<WorkspaceView>,
+                kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<
+                    '_,
+                >,
             ) -> onnx_runtime_ep_api::Result<()> {
+                let workspace = kernel_execution_context.workspace();
+
                 assert!(
                     self.pending.get(),
                     "cleanup guard must remain live through execution"

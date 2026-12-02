@@ -1306,7 +1306,7 @@ fn ep_compile_inner(
                     if ep.executor_kernel_scope(node) == onnx_runtime_ep_api::ExecutorKernelScope::Required {
                         return Err(onnx_runtime_ep_api::EpError::KernelFailed(format!("graph node #{} requires a native executor namespace; it cannot compile in an unscoped ORT callback", node.id.0)));
                     }
-                    ep.get_graph_kernel(onnx_runtime_ep_api::GraphKernelRequest {
+                    ep.get_graph_kernel(onnx_runtime_ep_api::GraphKernelRequest { initializer_resolver: None, execution_resources: None,
                         scope: onnx_runtime_ep_api::GraphKernelScope::Unscoped,
                         graph: ir_graph, node, inputs: &kernel_inputs,
                     }, &shapes, opset)

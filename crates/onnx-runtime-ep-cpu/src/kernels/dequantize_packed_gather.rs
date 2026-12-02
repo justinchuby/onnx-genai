@@ -2,10 +2,12 @@
 
 use std::{alloc::Layout, mem::MaybeUninit};
 
+#[cfg(test)]
+use onnx_runtime_ep_api::WorkspaceView;
 use onnx_runtime_ep_api::{
     CapacityRange, EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata,
     TensorMut, TensorView, WorkspaceExecutionPreparation, WorkspaceLayout, WorkspacePreparation,
-    WorkspaceRequirement, WorkspaceView,
+    WorkspaceRequirement,
 };
 use onnx_runtime_ir::dequantize_packed::Metadata;
 use onnx_runtime_ir::{DataType, DeviceType, Node, dequantize_packed_gather};
@@ -85,7 +87,11 @@ impl PackedGatherKernel {
 
 impl Kernel for PackedGatherKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.execute_with_workspace(inputs, outputs, None)
+        self.execute_in_context(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
     }
 
     fn workspace_requirement(
@@ -146,12 +152,14 @@ impl Kernel for PackedGatherKernel {
         }))
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let ([packed, indices], [output]) = (inputs, outputs) else {
             return Err(invalid(
                 "expected packed data and indices inputs and one output",

@@ -111,6 +111,7 @@ fn block_weight_state_is_node_scoped_across_shapes_eviction_and_sessions() {
                 Arc::new(WeightStore::new()),
                 cpu.clone(),
                 None,
+                None,
             )
             .unwrap();
             let expected = if constant {
@@ -172,7 +173,8 @@ fn block_weight_state_is_node_scoped_across_shapes_eviction_and_sessions() {
                 expected,
                 "retiring every compiled kernel must not retire node-owned weights"
             );
-            let mut peer = Executor::build(graph, Arc::new(WeightStore::new()), cpu, None).unwrap();
+            let mut peer =
+                Executor::build(graph, Arc::new(WeightStore::new()), cpu, None, None).unwrap();
             let input = Tensor::from_f32(&[1, 35], &[1.; 35]).unwrap();
             let mut bytes = vec![0x22; 13 * 2 * 17];
             for block in bytes.chunks_exact_mut(17) {

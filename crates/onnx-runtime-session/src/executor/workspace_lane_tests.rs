@@ -39,8 +39,14 @@ fn mixed_fixture(
     onnx_runtime_memory_governor::ProcessMemoryManager,
 ) {
     let (base, ep, books, manager) = completed_workspace_fixture(expose_registry);
-    let executor =
-        Executor::build(mixed_graph(), base.weights.clone(), base.ep.clone(), None).unwrap();
+    let executor = Executor::build(
+        mixed_graph(),
+        base.weights.clone(),
+        base.ep.clone(),
+        None,
+        None,
+    )
+    .unwrap();
     drop(base);
     (executor, ep, books, manager)
 }
@@ -293,7 +299,8 @@ fn nested_control_flow_borrows_both_lifetimes_without_child_idle_registration() 
     graph
         .subgraphs
         .insert((NodeId(0), "else_branch".into()), body);
-    let mut executor = Executor::build(graph, base.weights.clone(), base.ep.clone(), None).unwrap();
+    let mut executor =
+        Executor::build(graph, base.weights.clone(), base.ep.clone(), None, None).unwrap();
     drop(base);
     let input = completed_workspace_input(2);
     let cond = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();

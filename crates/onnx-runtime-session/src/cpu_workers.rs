@@ -31,6 +31,7 @@ use crate::{ExecutionProviderOrder, InferenceSession, SessionError, error::Resul
 /// policy proves no accounting coverage; inline/IR payloads remain outside it.
 #[derive(Clone)]
 pub struct CpuWorkerPlan {
+    execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     graph: Arc<Graph>,
     weights: Arc<WeightStore>,
     model_metadata: ModelMetadata,
@@ -47,6 +48,7 @@ impl InferenceSession {
         }
         let (graph, weights) = self.exec.cpu_worker_parts()?;
         Ok(CpuWorkerPlan {
+            execution_resources: self.exec.execution_resources().cloned(),
             graph: Arc::new(graph),
             weights,
             model_metadata: self.model_metadata.clone(),
@@ -78,8 +80,11 @@ impl CpuWorkerPlan {
             Path::new("."),
             EpContextDumpConfig::default(),
             self.model_metadata.clone(),
-            ExecutionProviderOrder::new(provider),
-            None,
+            crate::SessionExecutionConfig {
+                providers: ExecutionProviderOrder::new(provider),
+                fallback_provider: None,
+                execution_resources: self.execution_resources.clone(),
+            },
         )?;
         // Fresh placement must not silently introduce an inline constant or
         // initializer upload. Failure drops the newly constructed executor and

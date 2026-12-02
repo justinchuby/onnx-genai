@@ -101,12 +101,14 @@ impl Kernel for ReluKernel {
             super::matmul::wide::workspace(inputs, outputs, true)?,
         ))
     }
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         check_arity("Relu", inputs, outputs, 1, 1, 1)?;
         if super::matmul::wide::required(inputs, outputs) {
             return super::matmul::wide::relu(inputs, outputs, workspace);

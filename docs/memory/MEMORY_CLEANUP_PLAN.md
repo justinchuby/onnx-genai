@@ -1236,7 +1236,7 @@ suballocator.
 ### Reuse the existing workspace seam
 
 `onnx-runtime-ep-api/src/kernel.rs` already supplies `workspace_requirement`,
-`workspace_requirement_for_execution` and `execute_with_workspace`. Execution
+`workspace_requirement_for_execution` and `execute_in_context`. Execution
 returns Ready or Bind; only Bind uses the optional host-only
 `workspace_requirement_for_bound_execution` hook. The shared resolver uses the
 same caller owner for prefix and final admission, and permits no planning loop.
@@ -2193,7 +2193,7 @@ current CPU-only host.
 
 The general weight-delivery hook `execute_with_inputs` now accepts the existing
 borrowed `WorkspaceView`. Its resident adapter forwards to
-`execute_with_workspace`; paging-aware implementations consume handles and
+`execute_in_context`; paging-aware implementations consume handles and
 scratch together. The executor no longer rejects this combination after having
 already prepared its workspace. There is no second resource context, allocator,
 lease protocol or public compatibility signature. Resident dispatch keeps its

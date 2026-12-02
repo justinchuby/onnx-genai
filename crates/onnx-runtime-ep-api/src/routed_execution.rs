@@ -5,7 +5,7 @@
 //! snapshot and hold residency guards around that execution. It cannot replace
 //! it with a kernel that reroutes, or retain its borrowed payload beyond dispatch.
 use crate::{
-    EpError, Result, TensorMut, TensorView, WorkspaceView,
+    EpError, Result, TensorMut, TensorView,
     routed_experts::{ExpertGroupIndex, ExpertRoutes, ExpertSchedule},
 };
 use std::cell::Cell;
@@ -20,7 +20,7 @@ pub trait RoutedProgram {
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
         driver: &mut dyn RoutedDriver,
     ) -> Result<()>;
 }

@@ -277,8 +277,11 @@ impl PreparedKernel {
         outputs: &mut [TensorMut],
     ) -> onnx_runtime_ep_api::Result<()> {
         let workspace = self.workspace();
-        self.kernel
-            .execute_with_workspace(inputs, outputs, workspace)
+        self.kernel.execute_in_context(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+        )
     }
     fn execute_route(
         &mut self,

@@ -2,7 +2,7 @@
 //! their own graph compiler; this test provider proves transport and dispatch.
 use onnx_runtime_ep_api::{
     EpError, GraphKernelRequest, Kernel, KernelSizedOutput, Result, TensorMetadata, TensorMut,
-    TensorView, WorkspaceLayout, WorkspaceRequirement, WorkspaceView,
+    TensorView, WorkspaceLayout, WorkspaceRequirement,
 };
 use onnx_runtime_ir::{
     DataType, Graph, NodeId,
@@ -132,8 +132,10 @@ impl Kernel for IfKernel {
         inputs: &[TensorView],
         requested: &[bool],
 
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<Vec<Option<KernelSizedOutput>>> {
+        let workspace = kernel_execution_context.workspace();
+
         if inputs.len() != 2 || requested != [true] {
             return Err(EpError::KernelFailed(
                 "shared mock If has invalid boundary arity".into(),

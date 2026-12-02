@@ -294,13 +294,16 @@ fn floating_workspace_tracks_actual_layouts_across_cached_metadata_and_dirty_reu
                 );
                 let mut backing = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
                 let mut y = Owned::zeros_f32(&[ROWS, H]);
-                k.execute_with_workspace(
+                k.execute_in_context(
                     &inputs,
                     &mut [y.view_mut()],
-                    Some(WorkspaceView::new(
-                        onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
-                        req.capacity.minimum() as usize,
-                    )),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(WorkspaceView::new(
+                            onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+                            req.capacity.minimum() as usize,
+                        )),
+                        None,
+                    ),
                 )
                 .unwrap();
                 assert_eq!(
@@ -347,10 +350,14 @@ fn short_floating_workspace_rejects_before_conversion_routing_or_hash_reads() {
         req.capacity.minimum() as usize - 1,
     );
     assert!(
-        k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(workspace))
-            .unwrap_err()
-            .to_string()
-            .contains("workspace binding")
+        k.execute_in_context(
+            &inputs,
+            &mut [y.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None)
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("workspace binding")
     );
     assert_eq!(y.to_f32(), [37.; ROWS * H]);
     assert!(backing.iter().all(|&v| v == 91));

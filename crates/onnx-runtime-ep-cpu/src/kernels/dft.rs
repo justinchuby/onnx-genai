@@ -374,12 +374,14 @@ impl Kernel for DftKernel {
         self.run(inputs, outputs, None)
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.run(inputs, outputs, workspace)
     }
 }
@@ -1203,7 +1205,11 @@ mod tests {
             let calls = LOCAL_PLAN_CREATES.with(Cell::get);
             if n == 9 {
                 let error = kernel
-                    .execute_with_workspace(&inputs, &mut [output.view_mut()], old)
+                    .execute_in_context(
+                        &inputs,
+                        &mut [output.view_mut()],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(old, None),
+                    )
                     .unwrap_err();
                 assert!(error.to_string().contains("workspace needs"), "{error}");
                 assert!(output.to_f32().iter().all(|&value| value == 123.));
@@ -1215,7 +1221,14 @@ mod tests {
             }
             let current = WorkspaceView::new(workspace.ptr(), request.capacity.minimum() as usize);
             kernel
-                .execute_with_workspace(&inputs, &mut [output.view_mut()], Some(current))
+                .execute_in_context(
+                    &inputs,
+                    &mut [output.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(current),
+                        None,
+                    ),
+                )
                 .unwrap();
             let actual = output.to_f32();
             for batch in 0..2 {
@@ -1335,7 +1348,11 @@ mod tests {
             )),
         ] {
             let error = kernel
-                .execute_with_workspace(&[signal.view()], &mut [output.view_mut()], workspace)
+                .execute_in_context(
+                    &[signal.view()],
+                    &mut [output.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+                )
                 .unwrap_err();
             assert!(error.to_string().contains("workspace needs"), "{error}");
             assert_eq!(output.to_f32(), [123.; 8]);
@@ -1465,7 +1482,14 @@ mod tests {
                 allocation.len(),
             );
             kernel
-                .execute_with_workspace(&inputs, &mut [output.view_mut()], Some(workspace))
+                .execute_in_context(
+                    &inputs,
+                    &mut [output.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(workspace),
+                        None,
+                    ),
+                )
                 .unwrap();
             provider.deallocate_workspace(allocation).unwrap();
         }

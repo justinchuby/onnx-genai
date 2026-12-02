@@ -98,8 +98,10 @@ impl Kernel for IfPatternKernel {
         inputs: &[TensorView],
         requested: &[bool],
 
-        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> onnx_runtime_ep_api::Result<Vec<Option<KernelSizedOutput>>> {
+        let workspace = kernel_execution_context.workspace();
+
         assert_eq!(requested, [true]);
         for input in inputs {
             input.validate()?;
@@ -428,12 +430,19 @@ fn whole_graph_claim_executes_if_pattern_with_captures_and_changing_output_shape
         Arc::new(WeightStore::new()),
         ep.clone(),
         None,
+        None,
     )
     .unwrap();
     let mut cpu = CpuExecutionProvider::new();
     cpu.initialize(&EpConfig::default()).unwrap();
-    let mut reference =
-        Executor::build(graph, Arc::new(WeightStore::new()), Arc::new(cpu), None).unwrap();
+    let mut reference = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        Arc::new(cpu),
+        None,
+        None,
+    )
+    .unwrap();
     for (condition, values) in [
         (true, vec![1., 2.]),
         (false, vec![3., 4.]),
@@ -466,7 +475,8 @@ fn whole_graph_claim_executes_if_pattern_with_captures_and_changing_output_shape
 #[test]
 fn whole_graph_dynamic_output_payload_is_validated_before_publication() {
     let ep = Arc::new(PatternGraphEp::new(true));
-    let mut executor = Executor::build(if_graph(), Arc::new(WeightStore::new()), ep, None).unwrap();
+    let mut executor =
+        Executor::build(if_graph(), Arc::new(WeightStore::new()), ep, None, None).unwrap();
     let x = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
     let cond = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
     let error = executor
@@ -538,8 +548,10 @@ impl Kernel for AccumulatingKernel {
         inputs: &[TensorView],
         requested: &[bool],
 
-        _workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> onnx_runtime_ep_api::Result<Vec<Option<KernelSizedOutput>>> {
+        let _workspace = kernel_execution_context.workspace();
+
         assert_eq!(requested, [true, true]);
         for input in inputs.iter().filter(|input| !input.is_absent()) {
             input.validate()?;
@@ -696,12 +708,19 @@ fn whole_graph_claim_executes_loop_and_scan_without_host_control_flow() {
                 Arc::new(WeightStore::new()),
                 ep.clone(),
                 None,
+                None,
             )
             .unwrap();
             let mut cpu = CpuExecutionProvider::new();
             cpu.initialize(&EpConfig::default()).unwrap();
-            let mut reference =
-                Executor::build(graph, Arc::new(WeightStore::new()), Arc::new(cpu), None).unwrap();
+            let mut reference = Executor::build(
+                graph,
+                Arc::new(WeightStore::new()),
+                Arc::new(cpu),
+                None,
+                None,
+            )
+            .unwrap();
             for delta in [[0.5, 2.], [-1., 3.]] {
                 let initial = Tensor::from_f32(&[2], &[1., -2.]).unwrap();
                 let delta_tensor = Tensor::from_f32(&[2], &delta).unwrap();
@@ -750,10 +769,16 @@ fn whole_graph_invalid_claims_and_compile_errors_fail_without_fallback() {
     for ids in [vec![NodeId(0), NodeId(0)], vec![NodeId(u32::MAX)]] {
         let mut ep = PatternGraphEp::new(false);
         ep.claim_override = Some(ids);
-        let error = Executor::build(if_graph(), Arc::new(WeightStore::new()), Arc::new(ep), None)
-            .err()
-            .expect("invalid claim must fail")
-            .to_string();
+        let error = Executor::build(
+            if_graph(),
+            Arc::new(WeightStore::new()),
+            Arc::new(ep),
+            None,
+            None,
+        )
+        .err()
+        .expect("invalid claim must fail")
+        .to_string();
         assert!(
             error.contains("invalid or duplicate whole-graph claim"),
             "{error}"
@@ -762,8 +787,14 @@ fn whole_graph_invalid_claims_and_compile_errors_fail_without_fallback() {
     let mut ep = PatternGraphEp::new(false);
     ep.compile_failure = true;
     let ep = Arc::new(ep);
-    let mut executor =
-        Executor::build(if_graph(), Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+    let mut executor = Executor::build(
+        if_graph(),
+        Arc::new(WeightStore::new()),
+        ep.clone(),
+        None,
+        None,
+    )
+    .unwrap();
     let x = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
     let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
     let error = executor
@@ -793,7 +824,8 @@ fn whole_graph_dynamic_outputs_reject_incompatible_external_storage_before_writi
             .unwrap()
             .0;
         let ep = Arc::new(PatternGraphEp::new(false));
-        let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+        let mut executor =
+            Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
         let mut backing = [42f32; 4];
         let mut external = ExternalBindings::default();
         external.outputs.insert(
@@ -847,12 +879,19 @@ fn whole_graph_unknown_rank_inputs_follow_runtime_rank_changes() {
         Arc::new(WeightStore::new()),
         ep.clone(),
         None,
+        None,
     )
     .unwrap();
     let mut cpu = CpuExecutionProvider::new();
     cpu.initialize(&EpConfig::default()).unwrap();
-    let mut reference =
-        Executor::build(graph, Arc::new(WeightStore::new()), Arc::new(cpu), None).unwrap();
+    let mut reference = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        Arc::new(cpu),
+        None,
+        None,
+    )
+    .unwrap();
     for (shape, condition) in [(vec![2], true), (vec![1, 2], false), (vec![2, 1], true)] {
         let x = Tensor::from_f32(&shape, &[1., 2.]).unwrap();
         let condition = Tensor::from_raw(DataType::Bool, vec![], &[u8::from(condition)]).unwrap();
@@ -871,8 +910,14 @@ fn claimed_dynamic_outputs_use_prepared_scratch_without_lending_it_to_outputs() 
     let mut provider = PatternGraphEp::new(false);
     provider.scratch_bytes = 64;
     let ep = Arc::new(provider);
-    let mut executor =
-        Executor::build(if_graph(), Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+    let mut executor = Executor::build(
+        if_graph(),
+        Arc::new(WeightStore::new()),
+        ep.clone(),
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(
         executor.workspace_node_locations().len(),
         1,
@@ -942,8 +987,14 @@ fn claimed_dynamic_outputs_reject_short_frozen_or_misaligned_backing_before_exec
     let mut provider = PatternGraphEp::new(false);
     provider.scratch_bytes = 64;
     let ep = Arc::new(provider);
-    let mut executor =
-        Executor::build(if_graph(), Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+    let mut executor = Executor::build(
+        if_graph(),
+        Arc::new(WeightStore::new()),
+        ep.clone(),
+        None,
+        None,
+    )
+    .unwrap();
     let x = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
     let cond = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
     executor
@@ -995,6 +1046,7 @@ fn exact_collection_keeps_workspace_free_children_known() {
         if_graph(),
         Arc::new(WeightStore::new()),
         Arc::new(cpu),
+        None,
         None,
     )
     .unwrap();

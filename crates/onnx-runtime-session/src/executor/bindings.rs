@@ -1207,6 +1207,10 @@ impl Executor {
                 self.plan[pi]
                     .graph_kernel
                     .then_some(onnx_runtime_ep_api::GraphKernelRequest {
+                        initializer_resolver: Some(&super::build::WeightStoreInitializerResolver(
+                            self.weights.as_ref(),
+                        )),
+                        execution_resources: self.execution_resources.as_ref(),
                         scope: onnx_runtime_ep_api::GraphKernelScope::Executor {
                             provider: self.artifact_config.provider(),
                             executor: self.artifact_config.executor(),
@@ -1437,6 +1441,10 @@ impl Executor {
             let mut kernel = if graph_kernel {
                 self.ep.get_graph_kernel(
                     onnx_runtime_ep_api::GraphKernelRequest {
+                        initializer_resolver: Some(&super::build::WeightStoreInitializerResolver(
+                            self.weights.as_ref(),
+                        )),
+                        execution_resources: self.execution_resources.as_ref(),
                         scope: onnx_runtime_ep_api::GraphKernelScope::Executor {
                             provider: self.artifact_config.provider(),
                             executor: self.artifact_config.executor(),
@@ -2721,6 +2729,7 @@ mod workspace_symbol_dependency_tests {
             graph,
             Arc::new(WeightStore::new()),
             auto_detect_cpu_ep().unwrap(),
+            None,
             None,
         )
         .unwrap()

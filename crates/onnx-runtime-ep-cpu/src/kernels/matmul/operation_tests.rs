@@ -91,7 +91,11 @@ fn tiers(
         output = Owned::zeros(dtype, shape);
         let view = WorkspaceView::new(DevicePtrMut(origin.cast()), bytes);
         crate::dispatch_ledger::reset();
-        let result = kernel.execute_with_workspace(inputs, &mut [output.view_mut()], Some(view));
+        let result = kernel.execute_in_context(
+            inputs,
+            &mut [output.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+        );
         assert_eq!(origin, backing.as_mut_ptr());
         if bytes < minimum {
             assert!(result.unwrap_err().to_string().contains("workspace"));

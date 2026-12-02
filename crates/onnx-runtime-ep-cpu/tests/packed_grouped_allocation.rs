@@ -261,7 +261,14 @@ fn packed_projection_payloads_reuse_one_lane_for_all_supported_input_layouts() {
         for _ in 0..4 {
             let (_, payloads) = observed(threshold, || {
                 kernel
-                    .execute_with_workspace(&inputs, std::slice::from_mut(&mut out), Some(lane))
+                    .execute_in_context(
+                        &inputs,
+                        std::slice::from_mut(&mut out),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(lane),
+                            None,
+                        ),
+                    )
                     .unwrap()
             });
             assert_eq!(

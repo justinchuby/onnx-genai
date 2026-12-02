@@ -386,10 +386,13 @@ fn provider_case(
         let req = bound.refine(&inputs, &output.view_mut());
         if loan {
             let mut owner = checkout(provider.as_ref(), req);
-            let result = bound.kernel.execute_with_workspace(
+            let result = bound.kernel.execute_in_context(
                 &inputs,
                 &mut [output.view_mut()],
-                Some(view(&mut owner)),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                    Some(view(&mut owner)),
+                    None,
+                ),
             );
             let returned = provider.deallocate_workspace(owner);
             result.unwrap();
@@ -397,10 +400,13 @@ fn provider_case(
         } else {
             bound
                 .kernel
-                .execute_with_workspace(
+                .execute_in_context(
                     &inputs,
                     &mut [output.view_mut()],
-                    Some(view(held.unwrap())),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(view(held.unwrap())),
+                        None,
+                    ),
                 )
                 .unwrap();
         }

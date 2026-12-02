@@ -44,6 +44,8 @@ fn compile(graph: &Graph, node: NodeId, ep: &CpuExecutionProvider) -> Box<dyn Ke
         .collect();
     ep.get_graph_kernel(
         GraphKernelRequest {
+            initializer_resolver: None,
+            execution_resources: None,
             scope: GraphKernelScope::Unscoped,
             graph,
             node: graph.node(node),
@@ -145,7 +147,11 @@ fn native_compiler_executes_arbitrary_if_bodies_and_rebinds_dynamic_inputs() {
     assert_eq!(
         floats(
             &kernel
-                .execute_kernel_sized(&[view(&yes, &[]), view(&first, &[1])], &[true], None)
+                .execute_kernel_sized(
+                    &[view(&yes, &[]), view(&first, &[1])],
+                    &[true],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None)
+                )
                 .unwrap()
         ),
         [0., 3., 0., 5.]
@@ -153,7 +159,11 @@ fn native_compiler_executes_arbitrary_if_bodies_and_rebinds_dynamic_inputs() {
     assert_eq!(
         floats(
             &kernel
-                .execute_kernel_sized(&[view(&no, &[]), view(&first, &[1])], &[true], None)
+                .execute_kernel_sized(
+                    &[view(&no, &[]), view(&first, &[1])],
+                    &[true],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None)
+                )
                 .unwrap()
         ),
         [-1., 2., -3., 4., -1., 2., -3., 4.]
@@ -163,7 +173,11 @@ fn native_compiler_executes_arbitrary_if_bodies_and_rebinds_dynamic_inputs() {
     assert_eq!(
         floats(
             &kernel
-                .execute_kernel_sized(&[view(&yes, &[]), view(&second, &[1])], &[true], None)
+                .execute_kernel_sized(
+                    &[view(&yes, &[]), view(&second, &[1])],
+                    &[true],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None)
+                )
                 .unwrap()
         ),
         [6.; 4]
@@ -281,7 +295,15 @@ fn native_compiler_executes_loop_and_scan_with_the_same_leaf_and_weight_store() 
         };
         for _ in 0..2 {
             assert_eq!(
-                floats(&kernel.execute_kernel_sized(&views, &[true], None).unwrap()),
+                floats(
+                    &kernel
+                        .execute_kernel_sized(
+                            &views,
+                            &[true],
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None)
+                        )
+                        .unwrap()
+                ),
                 expected,
                 "{op}"
             );
@@ -305,6 +327,8 @@ fn compile_errors_name_the_missing_capture_or_unsupported_body() {
     let ep = provider(Arc::new(WeightStore::new()));
     let (mut graph, node) = if_graph();
     let request = GraphKernelRequest {
+        initializer_resolver: None,
+        execution_resources: None,
         scope: GraphKernelScope::Unscoped,
         graph: &graph,
         node: graph.node(node),
@@ -327,6 +351,8 @@ fn compile_errors_name_the_missing_capture_or_unsupported_body() {
     assert!(!ep.claim_graph(&graph).unwrap().contains(&node));
     let inputs = [graph.node(node).inputs[0], Some(graph.inputs[2])];
     let request = GraphKernelRequest {
+        initializer_resolver: None,
+        execution_resources: None,
         scope: GraphKernelScope::Unscoped,
         graph: &graph,
         node: graph.node(node),
@@ -409,7 +435,11 @@ fn scoped_capture_bank_needs_no_cold_or_warm_staging_and_forgets_addresses() {
         let bank = Tensor::from_f32(&[ELEMENTS], &vec![number; ELEMENTS]).unwrap();
         let cond = Tensor::from_raw(DataType::Bool, vec![], &[u8::from(condition)]).unwrap();
         let result = kernel
-            .execute_kernel_sized(&[view(&cond, &[]), view(&bank, &[1])], &[true], None)
+            .execute_kernel_sized(
+                &[view(&cond, &[]), view(&bank, &[1])],
+                &[true],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+            )
             .unwrap();
         assert_eq!(floats(&result), [number * ELEMENTS as f32]);
         let native = kernel
@@ -449,8 +479,14 @@ fn scoped_capture_bank_needs_no_cold_or_warm_staging_and_forgets_addresses() {
     }
     // Positive control: the public host-input API intentionally reserves owned
     // staging. The allocator must observe that allocation on a fresh executor.
-    let mut owned =
-        Executor::build(graph, Arc::new(WeightStore::new()), Arc::new(ep), None).unwrap();
+    let mut owned = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        Arc::new(ep),
+        None,
+        None,
+    )
+    .unwrap();
     let bank = Tensor::from_f32(&[ELEMENTS], &vec![1.; ELEMENTS]).unwrap();
     let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
     owned
@@ -511,7 +547,11 @@ fn native_required_empty_tensor_may_have_a_null_address() {
         onnx_runtime_ir::DeviceId::cpu(),
     );
     let result = kernel
-        .execute_kernel_sized(&[view(&condition, &[]), empty], &[true], None)
+        .execute_kernel_sized(
+            &[view(&condition, &[]), empty],
+            &[true],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
         .unwrap();
     let output = result[0].as_ref().unwrap();
     assert_eq!(output.shape, [0]);
@@ -555,7 +595,7 @@ fn native_branch_materializes_a_strided_view_of_scoped_capture() {
         .execute_kernel_sized(
             &[view(&condition, &[]), view(&bank, &[3, 1])],
             &[true],
-            None,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
         )
         .unwrap();
     assert_eq!(result[0].as_ref().unwrap().shape, [3, 2]);
@@ -610,7 +650,11 @@ fn native_output_retains_the_admitted_tensor_instead_of_copying_its_payload() {
     let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
     let bank = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
     let first = kernel
-        .execute_kernel_sized(&[view(&condition, &[]), view(&bank, &[1])], &[true], None)
+        .execute_kernel_sized(
+            &[view(&condition, &[]), view(&bank, &[1])],
+            &[true],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
         .unwrap();
     let pointer = first[0].as_ref().unwrap().bytes.as_ptr() as usize;
     assert!(
@@ -622,7 +666,7 @@ fn native_output_retains_the_admitted_tensor_instead_of_copying_its_payload() {
         .execute_kernel_sized(
             &[view(&condition, &[]), view(&next_bank, &[1])],
             &[true],
-            None,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
         )
         .unwrap();
     assert_eq!(floats(&first), [2., 3., 4., 5.]);
@@ -761,7 +805,15 @@ fn native_control_flow_fuses_standard_grouped_matmul_moe_inside_selected_bodies(
                     .zip(&strides)
                     .map(|((_, tensor), strides)| view(tensor, strides)),
             );
-            let got = floats(&kernel.execute_kernel_sized(&views, &[true], None).unwrap());
+            let got = floats(
+                &kernel
+                    .execute_kernel_sized(
+                        &views,
+                        &[true],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+                    )
+                    .unwrap(),
+            );
             let input_refs: Vec<_> = inputs
                 .iter()
                 .map(|(name, tensor)| (name.as_str(), tensor))
@@ -900,6 +952,8 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
     let weights = Arc::new(WeightStore::new());
     let ep = provider(weights.clone());
     let rejection = match ep.get_tensor_body_kernel(TensorBodyRequest {
+        initializer_resolver: None,
+        execution_resources: None,
         output_storage: onnx_runtime_ep_api::TensorBodyOutputStorage::CallerProvided,
         scope: GraphKernelScope::Unscoped,
         graph: &graph,
@@ -917,6 +971,8 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
     // Reorder runtime slots independently from source node operands.
     let expert = ep
         .get_tensor_body_kernel(TensorBodyRequest {
+            initializer_resolver: None,
+            execution_resources: None,
             output_storage: onnx_runtime_ep_api::TensorBodyOutputStorage::KernelOwned,
             scope: GraphKernelScope::Unscoped,
             graph: &graph,
@@ -947,7 +1003,7 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
     }
     graph.set_inputs(vec![x, first_weight, down_weight]);
     let leaf = ep.fork_for_native_execution().unwrap();
-    let mut full = Executor::build(graph, weights, leaf, None).unwrap();
+    let mut full = Executor::build(graph, weights, leaf, None, None).unwrap();
     for (values, first_values, down_values) in [
         (
             [1., 2., -3., 4.],
@@ -977,7 +1033,7 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
                         view(&first_tensor, &[3, 1])
                     ],
                     &[true],
-                    None,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
                 )
                 .is_err(),
             "bad activation geometry must fail without retaining its scoped input views"
@@ -991,7 +1047,7 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
                         view(&first_tensor, &[3, 1]),
                     ],
                     &[true],
-                    None,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
                 )
                 .unwrap(),
         );
@@ -1022,6 +1078,8 @@ fn tensor_body_compilation_rejects_invalid_regions_and_missing_compilers() {
     let missing = error(
         ep.as_ref(),
         TensorBodyRequest {
+            initializer_resolver: None,
+            execution_resources: None,
             output_storage: onnx_runtime_ep_api::TensorBodyOutputStorage::KernelOwned,
             scope: GraphKernelScope::Unscoped,
             graph: &graph,
@@ -1038,6 +1096,8 @@ fn tensor_body_compilation_rejects_invalid_regions_and_missing_compilers() {
     let unsupported = error(
         ep.as_ref(),
         TensorBodyRequest {
+            initializer_resolver: None,
+            execution_resources: None,
             output_storage: onnx_runtime_ep_api::TensorBodyOutputStorage::KernelOwned,
             scope: GraphKernelScope::Unscoped,
             graph: &graph,
@@ -1052,6 +1112,8 @@ fn tensor_body_compilation_rejects_invalid_regions_and_missing_compilers() {
     );
     let cpu = CpuExecutionProvider::new();
     let unsupported = match cpu.get_tensor_body_kernel(TensorBodyRequest {
+        initializer_resolver: None,
+        execution_resources: None,
         output_storage: onnx_runtime_ep_api::TensorBodyOutputStorage::KernelOwned,
         scope: GraphKernelScope::Unscoped,
         graph: &graph,
@@ -1133,6 +1195,8 @@ fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
     ));
     rejected.set_outputs(vec![unsupported, activated]);
     let refusal = match ep.get_tensor_body_kernel(TensorBodyRequest {
+        initializer_resolver: None,
+        execution_resources: None,
         output_storage: onnx_runtime_ep_api::TensorBodyOutputStorage::CallerProvided,
         scope: GraphKernelScope::Unscoped,
         graph: &rejected,
@@ -1146,6 +1210,8 @@ fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
     assert!(refusal.contains("requires one complete claim"), "{refusal}");
     let body = ep
         .get_tensor_body_kernel(TensorBodyRequest {
+            initializer_resolver: None,
+            execution_resources: None,
             output_storage: onnx_runtime_ep_api::TensorBodyOutputStorage::CallerProvided,
             scope: GraphKernelScope::Unscoped,
             graph: &graph,
@@ -1155,7 +1221,8 @@ fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
         })
         .unwrap();
     let leaf = host.fork_for_native_execution().unwrap();
-    let mut reference = Executor::build(graph, Arc::new(WeightStore::new()), leaf, None).unwrap();
+    let mut reference =
+        Executor::build(graph, Arc::new(WeightStore::new()), leaf, None, None).unwrap();
     for (expert, count) in [1usize, 3, 2].into_iter().enumerate() {
         let values: Vec<f32> = (0..count * 2).map(|i| (i as f32 - 2.) * 0.2).collect();
         let x = Tensor::from_f32(&[count, 2], &values).unwrap();
@@ -1213,14 +1280,20 @@ fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
 
 #[test]
 fn affine_expert_body_matches_original_grouped_matmul_source() {
-    expert_dispatch_fixture::check_affine_expert_source(false);
+    expert_dispatch_fixture::check_affine_expert_source(false, false);
 }
 
 #[test]
 #[ignore = "requires NXRT_MLX_PLUGIN_PATH and a real Apple GPU"]
 fn mlx_routed_dispatch_matches_original_grouped_matmul_source() {
-    expert_dispatch_fixture::check_affine_expert_source(true);
+    expert_dispatch_fixture::check_affine_expert_source(true, false);
 }
 
 #[path = "expert_dispatch_tests.rs"]
 mod expert_dispatch_fixture;
+
+#[test]
+#[ignore = "requires resource-enabled NXRT_MLX_PLUGIN_PATH and actual Metal device"]
+fn funded_mlx_routed_session_matches_original_grouped_matmul_source() {
+    expert_dispatch_fixture::check_affine_expert_source(true, true);
+}

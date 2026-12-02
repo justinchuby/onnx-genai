@@ -1588,8 +1588,10 @@ pub trait Kernel: Send + KernelType {
         inputs: &[TensorView],
         requested_outputs: &[bool],
 
-        workspace: Option<crate::WorkspaceView>,
+        kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<Vec<Option<KernelSizedOutput>>> {
+        let workspace = kernel_execution_context.workspace();
+
         let _ = (inputs, requested_outputs, workspace);
         Err(crate::EpError::KernelFailed(
             "kernel does not implement kernel-sized outputs".into(),
@@ -1605,8 +1607,10 @@ pub trait Kernel: Send + KernelType {
         &self,
         inputs: &[TensorView],
         requested_outputs: &[bool],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<Vec<Option<KernelSizedOutputMetadata>>> {
+        let workspace = kernel_execution_context.workspace();
+
         let _ = (inputs, requested_outputs, workspace);
         Err(crate::EpError::KernelFailed(
             "kernel does not implement device-workspace kernel-sized outputs".into(),
@@ -1623,8 +1627,10 @@ pub trait Kernel: Send + KernelType {
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let _ = (inputs, outputs, workspace);
         Err(crate::EpError::KernelFailed(
             "kernel does not implement device-workspace materialization".into(),
@@ -1715,12 +1721,14 @@ pub trait Kernel: Send + KernelType {
     }
 
     /// Execute using workspace prepared before request admission.
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let _ = workspace;
         self.execute(inputs, outputs)
     }
@@ -1731,14 +1739,16 @@ pub trait Kernel: Send + KernelType {
     /// resident kernels. Scratch ownership, admission and completion remain with
     /// the executor; this hook only borrows the regions during execution.
     /// The default accepts resident inputs and forwards both views and workspace
-    /// to [`Kernel::execute_with_workspace`]. A kernel consuming lazy handles
+    /// to [`Kernel::execute_in_context`]. A kernel consuming lazy handles
     /// overrides this hook without needing a separate scratch protocol.
     fn execute_with_inputs(
         &self,
         inputs: &[KernelInput<'_>],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let views = inputs
             .iter()
             .enumerate()
@@ -1750,7 +1760,11 @@ pub trait Kernel: Send + KernelType {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        self.execute_with_workspace(&views, outputs, workspace)
+        self.execute_in_context(
+            &views,
+            outputs,
+            kernel_execution_context.for_workspace(workspace),
+        )
     }
 
     /// Estimated FLOPs, if known (for the cost model).
@@ -2020,12 +2034,14 @@ mod tests {
             panic!("the general input adapter must retain the workspace")
         }
 
-        fn execute_with_workspace(
+        fn execute_in_context(
             &self,
             inputs: &[TensorView],
             _outputs: &mut [TensorMut],
-            workspace: Option<WorkspaceView>,
+            kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
         ) -> Result<()> {
+            let workspace = kernel_execution_context.workspace();
+
             assert_eq!(inputs.len(), 1);
             assert_eq!(inputs[0].shape, &[4]);
             let workspace = workspace.ok_or_else(|| {
@@ -2055,11 +2071,19 @@ mod tests {
         let mut scratch = [0u8; 4];
         let workspace = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), 4);
         WorkspaceAdapterKernel
-            .execute_with_inputs(&inputs, &mut [], Some(workspace))
+            .execute_with_inputs(
+                &inputs,
+                &mut [],
+                crate::resources::KernelExecutionContext::new(Some(workspace), None),
+            )
             .unwrap();
         assert_eq!(scratch[0], 37);
         let error = WorkspaceAdapterKernel
-            .execute_with_inputs(&inputs, &mut [], None)
+            .execute_with_inputs(
+                &inputs,
+                &mut [],
+                crate::resources::KernelExecutionContext::new(None, None),
+            )
             .unwrap_err();
         assert!(error.to_string().contains("requires a borrowed region"));
         scratch[0] = 0;
@@ -2067,7 +2091,11 @@ mod tests {
             crate::ResidentWeight::new(DataType::Uint8, vec![4], bytes.to_vec()).unwrap(),
         );
         let error = WorkspaceAdapterKernel
-            .execute_with_inputs(&[KernelInput::Weight(&handle)], &mut [], Some(workspace))
+            .execute_with_inputs(
+                &[KernelInput::Weight(&handle)],
+                &mut [],
+                crate::resources::KernelExecutionContext::new(Some(workspace), None),
+            )
             .unwrap_err()
             .to_string();
         assert!(
@@ -2094,7 +2122,13 @@ mod tests {
             DeviceId::cpu(),
         ))];
 
-        kernel.execute_with_inputs(&inputs, &mut [], None).unwrap();
+        kernel
+            .execute_with_inputs(
+                &inputs,
+                &mut [],
+                crate::resources::KernelExecutionContext::new(None, None),
+            )
+            .unwrap();
         assert!(called.load(Ordering::Relaxed));
     }
 }
@@ -3055,7 +3089,11 @@ mod host_admission_tests {
         assert_eq!(kernel.cleanup.get(), 0);
         assert!(kernel.pending.get());
         kernel
-            .execute_with_workspace(&[], &mut [], resolved.view())
+            .execute_in_context(
+                &[],
+                &mut [],
+                crate::resources::KernelExecutionContext::new(resolved.view(), None),
+            )
             .unwrap();
         assert!(!kernel.pending.get());
         drop(resolved);

@@ -24,8 +24,11 @@ use onnx_runtime_ir::{Graph, GraphView, NodeId, NodeIndex, ValueId, ValueIndex};
 use crate::error::{EpError, Result};
 use crate::kernel::{Kernel, KernelMatch};
 use crate::provider::{DeviceBuffer, EpConfig, EpId, ExecutionProvider, Fence};
+mod code;
 mod ffi_helpers;
 mod host;
+pub mod native_arena;
+pub mod resources;
 mod runtime;
 mod weights;
 
@@ -253,12 +256,14 @@ impl PluginExecutionPlan {
     /// foreign Compute scratch callbacks; clones preserve its resource domain.
     pub fn compile(
         graph: &Graph,
+        initializer_resolver: Option<&dyn onnx_runtime_optimizer::InitializerResolver>,
         library_path: impl AsRef<Path>,
         registration_name: Option<&CStr>,
         host_provider: Arc<dyn ExecutionProvider>,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
         Self::compile_with_device_label(
             graph,
+            initializer_resolver,
             library_path,
             registration_name,
             "plugin",
@@ -269,6 +274,7 @@ impl PluginExecutionPlan {
     /// Like [`Self::compile`], but uses `device_label` in fused-dispatch trace spans.
     pub fn compile_with_device_label(
         graph: &Graph,
+        initializer_resolver: Option<&dyn onnx_runtime_optimizer::InitializerResolver>,
         library_path: impl AsRef<Path>,
         registration_name: Option<&CStr>,
         device_label: impl Into<String>,
@@ -276,6 +282,7 @@ impl PluginExecutionPlan {
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
         Self::compile_checked(
             graph,
+            initializer_resolver,
             library_path.as_ref(),
             registration_name,
             device_label.into(),
@@ -289,6 +296,7 @@ impl PluginExecutionPlan {
     /// invoking plugin Compile; runtime input declarations are prepared by the caller.
     pub fn compile_tensor_body(
         graph: &Graph,
+        initializer_resolver: Option<&dyn onnx_runtime_optimizer::InitializerResolver>,
         library_path: impl AsRef<Path>,
         registration_name: Option<&CStr>,
         device_label: impl Into<String>,
@@ -296,6 +304,7 @@ impl PluginExecutionPlan {
     ) -> Result<(SubgraphClaim, PluginCompiledKernel)> {
         let (mut claims, plan) = Self::compile_checked(
             graph,
+            initializer_resolver,
             library_path.as_ref(),
             registration_name,
             device_label.into(),
@@ -310,6 +319,7 @@ impl PluginExecutionPlan {
 
     fn compile_checked(
         graph: &Graph,
+        initializer_resolver: Option<&dyn onnx_runtime_optimizer::InitializerResolver>,
         library_path: &Path,
         registration_name: Option<&CStr>,
         device_label: String,
@@ -326,7 +336,12 @@ impl PluginExecutionPlan {
         let mut support = HostSupportInfo::default();
         let legacy = LegacyOrtEp::load_with_registration_name(library_path, registration_name)?;
         let mut runtime = legacy.inner;
-        let host = HostGraph::new(graph).map_err(|reason| EpError::EpLoadFailed {
+        let host = HostGraph::new(
+            graph,
+            host_provider.resource_domain().cloned(),
+            initializer_resolver,
+        )
+        .map_err(|reason| EpError::EpLoadFailed {
             path: library_path.to_path_buf(),
             reason,
         })?;
@@ -392,18 +407,29 @@ impl PluginExecutionPlan {
         let mut subgraphs = Vec::with_capacity(claims.len());
         let mut fused_nodes = Vec::with_capacity(claims.len());
         for (index, claim) in claims.iter().enumerate() {
-            subgraphs.push(HostGraph::new_for_claim(graph, claim).map_err(|reason| {
-                EpError::EpLoadFailed {
+            subgraphs.push(
+                HostGraph::new_for_claim(
+                    graph,
+                    claim,
+                    host.resource_domain.clone(),
+                    initializer_resolver,
+                )
+                .map_err(|reason| EpError::EpLoadFailed {
                     path: library_path.to_path_buf(),
                     reason,
-                }
-            })?);
+                })?,
+            );
             fused_nodes.push(HostNode::fused(graph, claim, index).map_err(|reason| {
                 EpError::EpLoadFailed {
                     path: library_path.to_path_buf(),
                     reason,
                 }
             })?);
+        }
+        // Install before Compile, including its failure/partial-info cleanup.
+        // No source owner holds a Runtime/Plan back-reference.
+        for subgraph in &subgraphs {
+            subgraph.retain_initializer_owners(&mut runtime.initializer_owners);
         }
         let mut graph_ptrs: Vec<*const ort::OrtGraph> =
             subgraphs.iter().map(HostGraph::as_ort_graph).collect();
@@ -426,6 +452,11 @@ impl PluginExecutionPlan {
                 ep_context_nodes.as_mut_ptr(),
             )
         };
+        runtime.compute_infos = infos
+            .iter()
+            .copied()
+            .filter(|info| !info.is_null())
+            .collect();
         check_status(library_path, "OrtEp.Compile", status)?;
         if infos.iter().any(|info| info.is_null()) {
             return Err(EpError::EpLoadFailed {
@@ -435,7 +466,6 @@ impl PluginExecutionPlan {
                         .into(),
             });
         }
-        runtime.compute_infos = infos.clone();
         let inner = Arc::new(runtime);
         let mut kernels = Vec::with_capacity(infos.len());
         for (index, info) in infos.into_iter().enumerate() {
@@ -454,6 +484,7 @@ impl PluginExecutionPlan {
             kernels.push(Arc::new(PluginKernelShared {
                 runtime: Arc::clone(&inner),
                 host_provider: host_provider.clone(),
+                resource_domain: host.resource_domain.clone(),
                 scratch_peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 info,
                 create_state,
@@ -730,12 +761,15 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         &self,
         library_path: impl AsRef<Path>,
         registration_name: Option<&CStr>,
+        initializer_resolver: Option<&dyn onnx_runtime_optimizer::InitializerResolver>,
     ) -> Result<Vec<SubgraphClaim>> {
         let library_path = library_path.as_ref();
         let graph = self.view.graph();
-        let host = HostGraph::new(graph).map_err(|reason| EpError::EpLoadFailed {
-            path: library_path.to_path_buf(),
-            reason,
+        let host = HostGraph::new(graph, None, initializer_resolver).map_err(|reason| {
+            EpError::EpLoadFailed {
+                path: library_path.to_path_buf(),
+                reason,
+            }
         })?;
         let mut support = HostSupportInfo::default();
 

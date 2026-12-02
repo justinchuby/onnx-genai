@@ -126,7 +126,11 @@ fn affine_moe_publishes_only_validated_output_even_when_down_scales_alias() {
     )
     .unwrap();
     kernel
-        .execute_with_workspace(&views, &mut [output_at(output_ptr, 0)], lane)
+        .execute_in_context(
+            &views,
+            &mut [output_at(output_ptr, 0)],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(lane, None),
+        )
         .unwrap();
     let expected = read(output_ptr, OUTPUT_BYTES);
     let activated = (2.0f32 / (1.0 + (-2.0f32).exp())) * 2.0;
@@ -140,7 +144,11 @@ fn affine_moe_publishes_only_validated_output_even_when_down_scales_alias() {
         upload(slot, &0.0f32.to_ne_bytes());
         unsafe { runtime.htod(&sentinel, cuptr(output_ptr)).unwrap() };
         let err = kernel
-            .execute_with_workspace(&views, &mut [output_at(output_ptr, 0)], lane)
+            .execute_in_context(
+                &views,
+                &mut [output_at(output_ptr, 0)],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(lane, None),
+            )
             .unwrap_err();
         assert!(
             err.to_string()
@@ -162,10 +170,10 @@ fn affine_moe_publishes_only_validated_output_even_when_down_scales_alias() {
         backing[..inputs[DOWN_SCALES].bytes.len()].copy_from_slice(&inputs[DOWN_SCALES].bytes);
         upload(DOWN_SCALES, &backing);
         kernel
-            .execute_with_workspace(
+            .execute_in_context(
                 &views,
                 &mut [output_at(pointers[DOWN_SCALES], offset)],
-                lane,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(lane, None),
             )
             .unwrap();
         backing[offset..offset + OUTPUT_BYTES].copy_from_slice(&expected);
@@ -275,7 +283,11 @@ fn packed_validation_nodes_share_one_governed_flag_without_private_allocations()
         );
         let before = runtime.allocation_counts();
         let missing = kernel
-            .execute_with_workspace(&views, &mut outputs, None)
+            .execute_in_context(
+                &views,
+                &mut outputs,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+            )
             .unwrap_err()
             .to_string();
         assert!(
@@ -286,7 +298,11 @@ fn packed_validation_nodes_share_one_governed_flag_without_private_allocations()
             // Never rely on the previous node's successful status value.
             unsafe { runtime.htod(&[0xff; 4], origin as u64).unwrap() };
             kernel
-                .execute_with_workspace(&views, &mut outputs, Some(flag))
+                .execute_in_context(
+                    &views,
+                    &mut outputs,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(flag), None),
+                )
                 .unwrap();
             let mut actual = vec![0u8; expected.len()];
             unsafe { runtime.dtoh(&mut actual, cuptr(output.as_ptr())).unwrap() };
@@ -303,7 +319,11 @@ fn packed_validation_nodes_share_one_governed_flag_without_private_allocations()
                 .unwrap();
         }
         let invalid = kernel
-            .execute_with_workspace(&views, &mut outputs, Some(flag))
+            .execute_in_context(
+                &views,
+                &mut outputs,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(flag), None),
+            )
             .unwrap_err()
             .to_string();
         assert!(
@@ -319,7 +339,11 @@ fn packed_validation_nodes_share_one_governed_flag_without_private_allocations()
                 .unwrap();
         }
         kernel
-            .execute_with_workspace(&views, &mut outputs, Some(flag))
+            .execute_in_context(
+                &views,
+                &mut outputs,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(flag), None),
+            )
             .unwrap();
         let mut recovered = vec![0u8; expected.len()];
         unsafe {

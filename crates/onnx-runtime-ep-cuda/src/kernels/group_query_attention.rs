@@ -1337,7 +1337,7 @@ impl GqaWorkspaceLayout {
     fn bind(self, prepared: Option<WorkspaceView>) -> Result<WorkspaceView> {
         let range = self.checked_layout()?;
         let [view] = WorkspaceLayout::new([range])?.bind(prepared).map_err(|error| EpError::KernelFailed(format!(
-            "cuda_ep GroupQueryAttention: cannot bind complete prepared workspace: {error}; call workspace_requirement with the actual output geometry and execute_with_workspace"
+            "cuda_ep GroupQueryAttention: cannot bind complete prepared workspace: {error}; call workspace_requirement with the actual output geometry and execute_in_context"
         )))?;
         Ok(view)
     }
@@ -1389,7 +1389,7 @@ fn bind_gqa_blas_softmax_scratch(
         return Err(EpError::KernelFailed("cuda_ep GroupQueryAttention: cuBLASLt/softmax dispatch exceeds its planned attention scratch; reprepare this input geometry".into()));
     };
     let view = prepared.ok_or_else(|| EpError::KernelFailed(
-        "cuda_ep GroupQueryAttention: general half/bf16 attention requires executor-prepared scores/cuBLASLt workspace; call workspace_requirement and execute_with_workspace".into()
+        "cuda_ep GroupQueryAttention: general half/bf16 attention requires executor-prepared scores/cuBLASLt workspace; call workspace_requirement and execute_in_context".into()
     ))?;
     let pointer = gqa_carve(
         view,
@@ -3555,12 +3555,14 @@ impl Kernel for GroupQueryAttentionKernel {
         .map(onnx_runtime_ep_api::WorkspacePreparation::Ready)
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.run(inputs, outputs, workspace)
     }
 
@@ -3839,7 +3841,7 @@ mod tests {
                 .bind(None)
                 .unwrap_err()
                 .to_string()
-                .contains("execute_with_workspace")
+                .contains("execute_in_context")
         );
         assert!(
             layout

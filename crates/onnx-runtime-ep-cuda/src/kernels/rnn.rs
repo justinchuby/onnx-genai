@@ -4,7 +4,7 @@ use cudarc::driver::{LaunchConfig, PushKernelArg};
 use onnx_runtime_ep_api::rnn::{self, Config, Geometry};
 use onnx_runtime_ep_api::{
     CaptureSupport, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata, TensorMut,
-    TensorView, WorkspaceLifetime, WorkspacePreparation, WorkspaceRequirement, WorkspaceView,
+    TensorView, WorkspaceLifetime, WorkspacePreparation, WorkspaceRequirement,
 };
 use onnx_runtime_ir::{DataType, Node};
 
@@ -65,15 +65,21 @@ impl Kernel for Rnn {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.execute_with_workspace(inputs, outputs, None)
+        self.execute_in_context(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let g = self.config.validate(inputs, outputs)?;
         if inputs.iter().any(|t| !t.is_absent() && !t.is_contiguous())
             || outputs.iter().any(|t| !t.is_absent() && !t.is_contiguous())

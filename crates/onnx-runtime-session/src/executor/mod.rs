@@ -1240,3 +1240,5 @@ impl Executor {
 
 #[cfg(test)]
 mod initializer_build_tests;
+#[cfg(test)]
+mod resources_tests;

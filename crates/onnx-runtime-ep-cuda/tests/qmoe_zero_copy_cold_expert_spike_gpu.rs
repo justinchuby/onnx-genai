@@ -761,7 +761,7 @@ fn run_arm(
             .unwrap()
     };
     kernel
-        .execute_with_workspace(
+        .execute_in_context(
             &views,
             &mut [TensorMut::new(
                 DevicePtrMut(output_buf.as_mut_ptr()),
@@ -770,7 +770,7 @@ fn run_arm(
                 &output_strides,
                 device_id,
             )],
-            caller_view,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(caller_view, None),
         )
         .expect("QMoE execute must succeed for every residency arm");
     runtime.synchronize().unwrap();
@@ -1027,7 +1027,7 @@ fn median_arm_gpu_us(
     };
     let mut execute_once = || {
         kernel
-            .execute_with_workspace(
+            .execute_in_context(
                 &views,
                 &mut [TensorMut::new(
                     DevicePtrMut(output_buf.as_mut_ptr()),
@@ -1036,7 +1036,7 @@ fn median_arm_gpu_us(
                     &output_strides,
                     device_id,
                 )],
-                caller_view,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(caller_view, None),
             )
             .unwrap();
     };

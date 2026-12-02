@@ -5,9 +5,11 @@
 //! `fc2_experts_weights`, `fc2_experts_bias?`, `fc3_experts_weights?`,
 //! `fc3_experts_bias?`. Weights use ORT's expert-major canonical layout.
 
+#[cfg(test)]
+use onnx_runtime_ep_api::WorkspaceView;
 use onnx_runtime_ep_api::{
     EpError, Kernel, KernelFactory, Result, TensorMetadata, TensorMut, TensorView, WorkspaceLayout,
-    WorkspaceRequirement, WorkspaceView,
+    WorkspaceRequirement,
 };
 use onnx_runtime_ir::{DataType, Node};
 // Only the MLAS bucketing and the `#[cfg(test)]` reference algorithm still
@@ -375,15 +377,21 @@ impl Kernel for MoEKernel {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.execute_with_workspace(inputs, outputs, None)
+        self.execute_in_context(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         check_arity("MoE", inputs, outputs, 5, 8, 1)?;
         if outputs.len() != 1 {
             return Err(error(format!(
@@ -2458,13 +2466,16 @@ mod tests {
                         .cast(),
                 );
                 kernel
-                    .execute_with_workspace(
+                    .execute_in_context(
                         &views,
                         &mut [output],
-                        Some(WorkspaceView::new(
-                            onnx_runtime_ep_api::DevicePtrMut(workspace.as_mut_ptr().cast()),
-                            req.capacity.minimum() as usize,
-                        )),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(WorkspaceView::new(
+                                onnx_runtime_ep_api::DevicePtrMut(workspace.as_mut_ptr().cast()),
+                                req.capacity.minimum() as usize,
+                            )),
+                            None,
+                        ),
                     )
                     .unwrap();
                 let start = (1 + shift) as usize;
@@ -2530,13 +2541,21 @@ mod tests {
             );
             let mut y = Owned::zeros_f32(&[rows, hidden]);
             kernel
-                .execute_with_workspace(&inputs, &mut [y.view_mut()], None)
+                .execute_in_context(
+                    &inputs,
+                    &mut [y.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+                )
                 .unwrap();
             let mut invalid = inputs.clone();
             invalid[3].strides = &[i64::MAX, i64::MAX];
             assert!(
                 kernel
-                    .execute_with_workspace(&invalid, &mut [y.view_mut()], None)
+                    .execute_in_context(
+                        &invalid,
+                        &mut [y.view_mut()],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None)
+                    )
                     .is_err()
             );
         }
@@ -2611,7 +2630,14 @@ mod tests {
                     req.capacity.minimum() as usize - 1,
                 );
                 let error = kernel
-                    .execute_with_workspace(&inaccessible, &mut [y.view_mut()], Some(short))
+                    .execute_in_context(
+                        &inaccessible,
+                        &mut [y.view_mut()],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(short),
+                            None,
+                        ),
+                    )
                     .unwrap_err()
                     .to_string();
                 assert!(error.contains("workspace"), "slot {slot}: {error}");
@@ -2647,7 +2673,14 @@ mod tests {
                     req.capacity.minimum() as usize,
                 );
                 kernel
-                    .execute_with_workspace(&inputs, &mut [y.view_mut()], Some(full))
+                    .execute_in_context(
+                        &inputs,
+                        &mut [y.view_mut()],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(full),
+                            None,
+                        ),
+                    )
                     .unwrap();
                 cpu.deallocate_workspace(owner).unwrap();
                 assert_eq!(y.to_f32(), [2.; R * H]);
@@ -2768,7 +2801,13 @@ mod tests {
                     )),
                 ] {
                     let err = kernel
-                        .execute_with_workspace(&inputs, &mut [output.view_mut()], workspace)
+                        .execute_in_context(
+                            &inputs,
+                            &mut [output.view_mut()],
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                workspace, None,
+                            ),
+                        )
                         .unwrap_err();
                     assert!(err.to_string().contains("MoE execution workspace"), "{err}");
                     assert_eq!(output.to_f32(), [-123.; ROWS * H]);
@@ -2797,10 +2836,13 @@ mod tests {
                                     TensorView::absent(DataType::Float32),
                                     fc2.view(),
                                 ];
-                                kernel.execute_with_workspace(
+                                kernel.execute_in_context(
                                     &inputs,
                                     &mut [output.view_mut()],
-                                    Some(view),
+                                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                        Some(view),
+                                        None,
+                                    ),
                                 )
                             })
                             .unwrap();
@@ -3073,10 +3115,13 @@ mod tests {
                                         DevicePtrMut(backing.as_mut_ptr()),
                                         backing.len(),
                                     );
-                                    kernel.execute_with_workspace(
+                                    kernel.execute_in_context(
                                         &inputs,
                                         &mut [output.view_mut()],
-                                        Some(workspace),
+                                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                            Some(workspace),
+                                            None,
+                                        ),
                                     )
                                 })
                                 .unwrap();

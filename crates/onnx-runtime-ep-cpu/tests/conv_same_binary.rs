@@ -216,7 +216,7 @@ mod linked {
         for _ in 0..2 {
             output.fill(f32::NAN);
             kernel
-                .execute_with_workspace(
+                .execute_in_context(
                     &inputs,
                     &mut [TensorMut::new(
                         DevicePtrMut(output.as_mut_ptr().cast()),
@@ -225,7 +225,7 @@ mod linked {
                         &sy,
                         DeviceId::cpu(),
                     )],
-                    workspace,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
                 )
                 .unwrap();
             assert_eq!(output.len(), expected.len());

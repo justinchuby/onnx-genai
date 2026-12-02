@@ -1010,7 +1010,7 @@ fn attention_rejects_unsupported_dtype_and_rank() {
     let error = blas_softmax.execute(&inputs4, &mut [output4]).unwrap_err();
     let message = error.to_string();
     assert!(
-        message.contains("cuda_ep Attention") && message.contains("execute_with_workspace"),
+        message.contains("cuda_ep Attention") && message.contains("execute_in_context"),
         "{message}"
     );
 

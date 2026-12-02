@@ -143,7 +143,7 @@ fn host_view_reaches_actual_kernel_without_copying_or_retaining_the_source() {
     let ep = ProbeEp::new();
     let (graph, input) = graph(false);
     let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
     for data in [[-1., 2., -3., 4.], [-5., 6., -7., 8.]] {
         let source = Tensor::from_f32(&[4], &data).unwrap();
         assert!(
@@ -172,7 +172,7 @@ fn misaligned_host_view_uses_the_existing_copy_guard() {
     let ep = ProbeEp::new();
     let (graph, _) = graph(false);
     let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
     let bytes: Vec<u8> = std::iter::once(0)
         .chain([-1f32, 2., -3., 4.].into_iter().flat_map(f32::to_le_bytes))
         .collect();
@@ -197,7 +197,7 @@ fn passthrough_output_cannot_take_ownership_of_borrowed_host_storage() {
     let ep = ProbeEp::new();
     let (graph, _) = graph(true);
     let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
     let source = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
     let view = HostTensorRef::new(DataType::Float32, &[4], source.as_bytes()).unwrap();
     let mut outputs = executor.run_host_inputs(&[("input", view)]).unwrap();
@@ -215,7 +215,7 @@ fn borrowed_host_input_unwind_ends_the_real_loan_before_source_release() {
     let ep = ProbeEp::new();
     let (graph, input) = graph(false);
     let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
     let source = Tensor::from_f32(&[4], &[1.; 4]).unwrap();
     let view = HostTensorRef::new(DataType::Float32, &[4], source.as_bytes()).unwrap();
     ep.panic_next.store(true, Ordering::Relaxed);
@@ -245,7 +245,8 @@ fn pure_view_output_is_owned_before_the_borrowed_source_can_expire() {
     let ep = ProbeEp::new();
     let (mut graph, _) = graph(false);
     graph.node_mut(NodeId(0)).op_type = "Identity".into();
-    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
     let source = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     let input = HostTensorRef::new(DataType::Float32, &[4], source.as_bytes()).unwrap();
     let mut outputs = executor.run_host_inputs(&[("input", input)]).unwrap();

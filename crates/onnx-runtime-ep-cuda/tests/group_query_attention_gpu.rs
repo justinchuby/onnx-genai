@@ -617,7 +617,11 @@ fn execute_in_place_packed_f32_gqa_with_seqlens_shape(
         .collect::<Vec<_>>();
     let requirement = common::runtime_workspace_requirement(kernel, &inputs, &facts, &[])?;
     let view = common::prepare_workspace(ep, requirement, workspace)?;
-    kernel.execute_with_workspace(&inputs, &mut outputs, view)?;
+    kernel.execute_in_context(
+        &inputs,
+        &mut outputs,
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None),
+    )?;
     Ok(requirement)
 }
 
@@ -1717,7 +1721,7 @@ fn benchmark_gqa_case(
     let workspace_view = common::prepare_workspace(ep, requirement, &mut workspace).unwrap();
     let mut run = || {
         kernel
-            .execute_with_workspace(
+            .execute_in_context(
                 &inputs,
                 &mut [
                     TensorMut::new(
@@ -1742,7 +1746,7 @@ fn benchmark_gqa_case(
                         device,
                     ),
                 ],
-                workspace_view,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace_view, None),
             )
             .unwrap();
     };

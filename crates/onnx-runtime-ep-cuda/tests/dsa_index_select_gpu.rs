@@ -423,7 +423,11 @@ fn run_gpu_with_workspace_owner(
         })
         .collect();
     let workspace = workspace_view_for(kernel, &views, workspace_buffer, ep)?;
-    let result = kernel.execute_with_workspace(&views, &mut out_views, workspace);
+    let result = kernel.execute_in_context(
+        &views,
+        &mut out_views,
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+    );
     drop(out_views);
     drop(views);
 
@@ -529,7 +533,11 @@ fn run_gpu_capture_replay(
     // advertise capture eligibility.
     {
         let mut out_views = make_out_views(&mut out_buffers);
-        kernel.execute_with_workspace(&views, &mut out_views, workspace)?;
+        kernel.execute_in_context(
+            &views,
+            &mut out_views,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+        )?;
     }
     runtime.synchronize()?;
     assert!(
@@ -545,7 +553,11 @@ fn run_gpu_capture_replay(
         );
         for invalid in [None, Some(short), Some(misaligned)] {
             let error = kernel
-                .execute_with_workspace(&views, &mut make_out_views(&mut out_buffers), invalid)
+                .execute_in_context(
+                    &views,
+                    &mut make_out_views(&mut out_buffers),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(invalid, None),
+                )
                 .unwrap_err();
             assert!(
                 error.to_string().contains("bind caller workspace"),
@@ -556,11 +568,18 @@ fn run_gpu_capture_replay(
                 "failed binding must revoke old warm proof"
             );
         }
-        kernel.execute_with_workspace(&views, &mut make_out_views(&mut out_buffers), workspace)?;
+        kernel.execute_in_context(
+            &views,
+            &mut make_out_views(&mut out_buffers),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+        )?;
         runtime.synchronize()?;
         runtime.begin_graph_capture(&[kernel.as_ref()])?;
-        let refused =
-            kernel.execute_with_workspace(&views, &mut make_out_views(&mut out_buffers), workspace);
+        let refused = kernel.execute_in_context(
+            &views,
+            &mut make_out_views(&mut out_buffers),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+        );
         runtime.abort_graph_capture()?;
         assert!(
             refused
@@ -569,7 +588,11 @@ fn run_gpu_capture_replay(
                 .contains("real workspace owner")
         );
         assert!(!kernel.cuda_graph_compatible());
-        kernel.execute_with_workspace(&views, &mut make_out_views(&mut out_buffers), workspace)?;
+        kernel.execute_in_context(
+            &views,
+            &mut make_out_views(&mut out_buffers),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+        )?;
         runtime.synchronize()?;
     }
 
@@ -585,8 +608,11 @@ fn run_gpu_capture_replay(
             &[kernel.as_ref()],
             resource.into_iter().collect(),
         )?;
-        let record =
-            kernel.execute_with_workspace(&views, &mut make_out_views(&mut out_buffers), workspace);
+        let record = kernel.execute_in_context(
+            &views,
+            &mut make_out_views(&mut out_buffers),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+        );
         if let Err(error) = record {
             let _ = runtime.abort_graph_capture();
             return Err(error);
@@ -1783,7 +1809,11 @@ fn bench_config(
     {
         let mut out_views = make_out_views(&mut out_buffers);
         kernel
-            .execute_with_workspace(&views, &mut out_views, workspace)
+            .execute_in_context(
+                &views,
+                &mut out_views,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+            )
             .expect("warmup execute");
     }
     runtime.synchronize().expect("warmup sync");
@@ -1802,7 +1832,11 @@ fn bench_config(
         .begin_graph_capture_with_resources(&[kernel.as_ref()], vec![resource])
         .expect("begin owned capture");
     kernel
-        .execute_with_workspace(&views, &mut make_out_views(&mut out_buffers), workspace)
+        .execute_in_context(
+            &views,
+            &mut make_out_views(&mut out_buffers),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+        )
         .expect("captured execute");
     runtime.end_graph_capture().expect("end owned capture");
     let graph_lease = runtime

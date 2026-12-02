@@ -250,15 +250,22 @@ fn affine_grouped_projection_has_no_bank_sized_copies_for_any_bank_layout() {
             request.capacity.minimum() as usize,
         );
         kernel
-            .execute_with_workspace(&inputs, std::slice::from_mut(&mut y), Some(workspace))
+            .execute_in_context(
+                &inputs,
+                std::slice::from_mut(&mut y),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
+            )
             .unwrap();
         let counts = observed(threshold, || {
             for _ in 0..4 {
                 kernel
-                    .execute_with_workspace(
+                    .execute_in_context(
                         std::hint::black_box(&inputs),
                         std::slice::from_mut(&mut y),
-                        Some(workspace),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(workspace),
+                            None,
+                        ),
                     )
                     .unwrap();
             }
@@ -391,7 +398,14 @@ fn affine_grouped_payloads_are_admitted_once_without_heap_copies() {
         for _ in 0..4 {
             let (_, copies) = observed(threshold, || {
                 kernel
-                    .execute_with_workspace(&inputs, std::slice::from_mut(&mut out), Some(lane))
+                    .execute_in_context(
+                        &inputs,
+                        std::slice::from_mut(&mut out),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(lane),
+                            None,
+                        ),
+                    )
                     .unwrap()
             });
             assert_eq!(

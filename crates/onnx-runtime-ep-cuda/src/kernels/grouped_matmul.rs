@@ -9,7 +9,7 @@ use onnx_runtime_ep_api::packed_routed::{
 };
 use onnx_runtime_ep_api::{
     CaptureSupport, EpError, Kernel, KernelFactory, Result, TensorMetadata, TensorMut, TensorView,
-    WorkspacePreparation, WorkspaceView,
+    WorkspacePreparation,
 };
 use onnx_runtime_ir::{DataType, Node, dequantize_packed::Metadata, packed_routed::Op};
 
@@ -129,15 +129,21 @@ impl Kernel for Affine {
     }
 
     fn execute(&self, x: &[TensorView], y: &mut [TensorMut]) -> Result<()> {
-        self.execute_with_workspace(x, y, None)
+        self.execute_in_context(
+            x,
+            y,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         x: &[TensorView],
         y: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let l = self.config.layout(x, y)?;
         let op = Op::GroupedMatMul { transposed: true };
         if x.iter().any(|t| !t.is_contiguous()) || !y[0].is_contiguous() {
@@ -264,15 +270,21 @@ impl Kernel for Packed {
     }
 
     fn execute(&self, x: &[TensorView], y: &mut [TensorMut]) -> Result<()> {
-        self.execute_with_workspace(x, y, None)
+        self.execute_in_context(
+            x,
+            y,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         x: &[TensorView],
         y: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let l = packed_group_layout(&self.metadata, x, y)?;
         if x.iter().any(|tensor| !tensor.is_contiguous()) || !y[0].is_contiguous() {
             return Err(EpError::KernelFailed(
@@ -382,15 +394,21 @@ impl Kernel for Native {
     }
 
     fn execute(&self, x: &[TensorView], y: &mut [TensorMut]) -> Result<()> {
-        self.execute_with_workspace(x, y, None)
+        self.execute_in_context(
+            x,
+            y,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         x: &[TensorView],
         y: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let op = self.op;
         validate(op, x, y)?;
         if x.iter()

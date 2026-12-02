@@ -104,10 +104,13 @@ fn all_eight_source_spans_and_shifted_broadcast_aliases_stage_before_publication
                         );
                         let mut scratch = [u128::MAX; 16];
                         let error = k
-                            .execute_with_workspace(
+                            .execute_in_context(
                                 &inputs,
                                 std::slice::from_mut(&mut output),
-                                Some(lane(&mut scratch, req.capacity.minimum() as usize - 1)),
+                                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                    Some(lane(&mut scratch, req.capacity.minimum() as usize - 1)),
+                                    None,
+                                ),
                             )
                             .unwrap_err();
                         assert!(error.to_string().contains("QLinearMatMul"), "{error}");
@@ -123,10 +126,13 @@ fn all_eight_source_spans_and_shifted_broadcast_aliases_stage_before_publication
                             },
                             before
                         );
-                        k.execute_with_workspace(
+                        k.execute_in_context(
                             &inputs,
                             &mut [output],
-                            Some(lane(&mut scratch, req.capacity.minimum() as usize)),
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                Some(lane(&mut scratch, req.capacity.minimum() as usize)),
+                                None,
+                            ),
                         )
                         .unwrap();
                         // SAFETY: the completed synchronous launch retained no source or
@@ -190,7 +196,11 @@ fn full_strided_stage_is_required_before_any_parameter_payload_read() {
         Some(lane(&mut scratch, minimum - 1)),
     ] {
         let error = k
-            .execute_with_workspace(&inputs, std::slice::from_mut(&mut output), bad)
+            .execute_in_context(
+                &inputs,
+                std::slice::from_mut(&mut output),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(bad, None),
+            )
             .unwrap_err();
         assert!(
             error.to_string().contains(&format!("{minimum} bytes")),
@@ -220,10 +230,13 @@ fn reversed_sources_offsets_and_strided_output_publish_only_logical_bytes() {
     let req = request(&k, &inputs, &output);
     assert_eq!(req.capacity.minimum(), unsigned_direct_bytes() + 12 + 8);
     let mut scratch = [u128::MAX; 16];
-    k.execute_with_workspace(
+    k.execute_in_context(
         &inputs,
         std::slice::from_mut(&mut output),
-        Some(lane(&mut scratch, req.capacity.minimum() as usize)),
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+            Some(lane(&mut scratch, req.capacity.minimum() as usize)),
+            None,
+        ),
     )
     .unwrap();
     let mut expected = [0xa7u8; 19];
@@ -289,10 +302,13 @@ fn deferred_metadata_resolves_each_direct_alias_and_strided_binding() {
             req.capacity.minimum(),
             unsigned_direct_bytes() + if mode == 0 { 0 } else { 8 }
         );
-        k.execute_with_workspace(
+        k.execute_in_context(
             &inputs,
             std::slice::from_mut(&mut out),
-            Some(lane(&mut scratch, req.capacity.minimum() as usize)),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                Some(lane(&mut scratch, req.capacity.minimum() as usize)),
+                None,
+            ),
         )
         .unwrap();
         // SAFETY: the synchronous call retained no input/output references.
@@ -398,7 +414,11 @@ fn governed_publication_stage_reuses_one_owner_and_refunds_exact_bytes() {
             }
             let view = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
             kernel
-                .execute_with_workspace(&inputs, &mut [out], Some(view))
+                .execute_in_context(
+                    &inputs,
+                    &mut [out],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+                )
                 .unwrap();
             provider.deallocate_workspace(allocation).unwrap();
             let now = (books.claims(), books.releases());
@@ -489,7 +509,13 @@ fn empty_and_late_quantization_errors_preserve_unpublished_output() {
                     Some(lane(&mut scratch, req.capacity.minimum() as usize))
                 };
                 let error = k
-                    .execute_with_workspace(&inputs, std::slice::from_mut(&mut out), workspace)
+                    .execute_in_context(
+                        &inputs,
+                        std::slice::from_mut(&mut out),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            workspace, None,
+                        ),
+                    )
                     .unwrap_err();
                 assert!(
                     error
@@ -590,8 +616,12 @@ fn warm_immutable_pack_leaves_the_reserved_strided_b_snapshot_untouched() {
     let workspace = lane(&mut scratch, required);
     let b_lane = plan.bind(Some(workspace)).unwrap()[3];
     assert_eq!(b_lane.bytes(), 64 * 96);
-    k.execute_with_workspace(&inputs, &mut [out.view_mut()], Some(workspace))
-        .unwrap();
+    k.execute_in_context(
+        &inputs,
+        &mut [out.view_mut()],
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
+    )
+    .unwrap();
     assert_eq!(out.bytes, vec![64; 3 * 96]);
     let packed = k
         .packed_b
@@ -606,8 +636,12 @@ fn warm_immutable_pack_leaves_the_reserved_strided_b_snapshot_untouched() {
         unsafe { std::slice::from_raw_parts_mut(b_lane.ptr().0.cast::<u8>(), b_lane.bytes()) }
             .fill(0x6d);
         out.bytes.fill(0xa5);
-        k.execute_with_workspace(&inputs, &mut [out.view_mut()], Some(workspace))
-            .unwrap();
+        k.execute_in_context(
+            &inputs,
+            &mut [out.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
+        )
+        .unwrap();
         assert_eq!(out.bytes, vec![64; 3 * 96]);
         assert!(
             unsafe {

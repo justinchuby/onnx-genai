@@ -802,7 +802,11 @@ fn run_gpu_observed(
             )),
         ] {
             let message = kernel
-                .execute_with_workspace(&input_views, &mut out_views, offered)
+                .execute_in_context(
+                    &input_views,
+                    &mut out_views,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(offered, None),
+                )
                 .unwrap_err()
                 .to_string();
             assert!(message.contains("complete caller workspace"), "{message}");
@@ -2416,7 +2420,11 @@ fn run_gpu_capture_replay(
         let mut out_views = make_out_views(&mut out_buffers);
         assert!(
             kernel
-                .execute_with_workspace(&input_views, &mut out_views, view)
+                .execute_in_context(
+                    &input_views,
+                    &mut out_views,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None)
+                )
                 .unwrap_err()
                 .to_string()
                 .contains("real workspace owner")
@@ -2435,7 +2443,11 @@ fn run_gpu_capture_replay(
         let transfers = runtime.transfer_counts();
         let mut out_views = make_out_views(&mut out_buffers);
         let message = kernel
-            .execute_with_workspace(&input_views, &mut out_views, view)
+            .execute_in_context(
+                &input_views,
+                &mut out_views,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None),
+            )
             .unwrap_err()
             .to_string();
         assert!(message.contains("real workspace owner"), "{message}");
@@ -2450,7 +2462,11 @@ fn run_gpu_capture_replay(
     let captured = (|| -> onnx_runtime_ep_api::Result<()> {
         runtime.begin_graph_capture_with_resources(&[kernel.as_ref()], vec![resource])?;
         let mut out_views = make_out_views(&mut out_buffers);
-        if let Err(error) = kernel.execute_with_workspace(&input_views, &mut out_views, view) {
+        if let Err(error) = kernel.execute_in_context(
+            &input_views,
+            &mut out_views,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None),
+        ) {
             runtime.abort_graph_capture()?;
             return Err(error);
         }

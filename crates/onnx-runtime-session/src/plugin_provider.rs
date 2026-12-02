@@ -103,14 +103,20 @@ impl onnx_runtime_ep_api::Kernel for TensorBodyKernel {
         inputs: &[onnx_runtime_ep_api::TensorView],
         outputs: &mut [onnx_runtime_ep_api::TensorMut],
     ) -> onnx_runtime_ep_api::Result<()> {
-        self.execute_with_workspace(inputs, outputs, None)
+        self.execute_in_context(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
     }
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[onnx_runtime_ep_api::TensorView],
         outputs: &mut [onnx_runtime_ep_api::TensorMut],
-        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> onnx_runtime_ep_api::Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let inputs = self.inputs(inputs, outputs.len())?;
         let mut loans: smallvec::SmallVec<[_; 4]> = outputs.iter_mut().map(Some).collect();
         let mut ordered: smallvec::SmallVec<[_; 4]> = smallvec::SmallVec::new();
@@ -134,8 +140,11 @@ impl onnx_runtime_ep_api::Kernel for TensorBodyKernel {
             }
             ordered.push(view);
         }
-        self.kernel
-            .execute_with_workspace(&inputs, &mut ordered, workspace)
+        self.kernel.execute_in_context(
+            &inputs,
+            &mut ordered,
+            kernel_execution_context.for_workspace(workspace),
+        )
     }
     fn has_kernel_sized_outputs(&self) -> bool {
         self.kernel.has_kernel_sized_outputs()
@@ -144,17 +153,21 @@ impl onnx_runtime_ep_api::Kernel for TensorBodyKernel {
         &self,
         inputs: &[onnx_runtime_ep_api::TensorView],
         requested: &[bool],
-        workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> onnx_runtime_ep_api::Result<Vec<Option<onnx_runtime_ep_api::KernelSizedOutput>>> {
+        let workspace = kernel_execution_context.workspace();
+
         let inputs = self.inputs(inputs, requested.len())?;
         let requested: smallvec::SmallVec<[_; 4]> = self
             .output_order
             .iter()
             .map(|&slot| requested[slot])
             .collect();
-        let values = self
-            .kernel
-            .execute_kernel_sized(&inputs, &requested, workspace)?;
+        let values = self.kernel.execute_kernel_sized(
+            &inputs,
+            &requested,
+            kernel_execution_context.for_workspace(workspace),
+        )?;
         if values.len() != self.output_order.len() {
             return Err(EpError::KernelFailed(
                 "plugin tensor body changed its output arity; preserve the compiled claim outputs"
@@ -172,6 +185,10 @@ impl onnx_runtime_ep_api::Kernel for TensorBodyKernel {
 }
 
 impl ExecutionProvider for PluginExecutionProvider {
+    fn resource_domain(&self) -> Option<&onnx_runtime_ep_api::resources::ResourceDomain> {
+        self.cpu.resource_domain()
+    }
+
     fn workspace_preparation_context(&self) -> onnx_runtime_ep_api::WorkspaceContextReader {
         self.cpu.workspace_preparation_context()
     }
@@ -287,6 +304,7 @@ impl ExecutionProvider for PluginExecutionProvider {
             })?;
         let (claim, kernel) = PluginExecutionPlan::compile_tensor_body(
             &graph,
+            request.initializer_resolver,
             &self.library,
             registration.as_deref(),
             &self.device_label,
@@ -564,7 +582,7 @@ impl OptimizationPass for PluginFusionPass {
         "plugin_ep_fusion"
     }
 
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> onnx_runtime_optimizer::Result<()> {
+    fn run(&self, graph: &mut Graph, ctx: &PassContext) -> onnx_runtime_optimizer::Result<()> {
         let registration = self
             .registration_name
             .as_ref()
@@ -578,6 +596,7 @@ impl OptimizationPass for PluginFusionPass {
             .transpose()?;
         let (claims, plan) = PluginExecutionPlan::compile_with_device_label(
             graph,
+            ctx.initializer_resolver(),
             &self.library,
             registration.as_deref(),
             self.device_label.clone(),

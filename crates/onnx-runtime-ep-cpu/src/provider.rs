@@ -575,6 +575,10 @@ impl onnx_runtime_ep_api::SynchronousHostWorkspace for CpuExecutionProvider {
 }
 
 impl ExecutionProvider for CpuExecutionProvider {
+    fn resource_domain(&self) -> Option<&onnx_runtime_ep_api::resources::ResourceDomain> {
+        self.context.resources.resource_domain()
+    }
+
     fn supports_overridable_initializer_inputs(&self) -> bool {
         self.graph_compiler.is_none()
     }
@@ -638,6 +642,8 @@ impl ExecutionProvider for CpuExecutionProvider {
                 target
                     .provider
                     .get_tensor_body_kernel(onnx_runtime_ep_api::TensorBodyRequest {
+                        initializer_resolver: request.initializer_resolver,
+                        execution_resources: request.execution_resources,
                         output_storage:
                             onnx_runtime_ep_api::TensorBodyOutputStorage::CallerProvided,
                         scope: request.scope,
@@ -3495,6 +3501,8 @@ mod graph_execution_context_tests {
         assert!(leaf.claim_graph(&graph).unwrap().is_empty());
         let error = match root.get_graph_kernel(
             GraphKernelRequest {
+                initializer_resolver: None,
+                execution_resources: None,
                 scope: onnx_runtime_ep_api::GraphKernelScope::Unscoped,
                 graph: &graph,
                 node: graph.node(id),

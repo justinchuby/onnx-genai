@@ -138,7 +138,11 @@ fn public_dense_cache_sources_share_one_admitted_lane_and_leave_warm_scratch_unt
         }
         let view = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
         kernel
-            .execute_with_workspace(&inputs, std::slice::from_mut(&mut output), Some(view))
+            .execute_in_context(
+                &inputs,
+                std::slice::from_mut(&mut output),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+            )
             .unwrap();
         assert_eq!(
             values,

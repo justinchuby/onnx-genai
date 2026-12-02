@@ -398,7 +398,7 @@ fn assert_close(got: [f32; 4], want: [f32; 4], label: &str) {
 /// that the executor honours the workspace contract.
 ///
 /// The mock `Add` kernel's `execute()` always fails, so a correct result is
-/// only obtainable via `workspace_requirement` + `execute_with_workspace`.
+/// only obtainable via `workspace_requirement` + `execute_in_context`.
 #[test]
 fn shared_ep_session_runs_and_workspace_is_plumbed() {
     let _lock = lock_ort_ep();
@@ -427,7 +427,7 @@ fn shared_ep_session_runs_and_workspace_is_plumbed() {
         assert_eq!(
             fx.counter("nxrt_mock_shared_ep_execute_without_workspace"),
             0,
-            "executor called Kernel::execute() instead of execute_with_workspace() — \
+            "executor called Kernel::execute() instead of execute_in_context() — \
              workspace plumbing regressed"
         );
         assert_eq!(
@@ -501,7 +501,7 @@ fn shared_ep_routed_subgraph_intermediates_come_from_ort_scratch() {
         assert_eq!(
             fx.counter("nxrt_mock_shared_ep_execute_without_workspace"),
             0,
-            "routed path bypassed execute_with_workspace()"
+            "routed path bypassed execute_in_context()"
         );
         assert_eq!(
             fx.counter("nxrt_mock_shared_ep_workspace_missing"),
@@ -1173,6 +1173,7 @@ fn whole_graph_control_flow_crosses_the_plugin_bridge_and_executes() {
     }
     let (claims, plan) = PluginExecutionPlan::compile(
         &graph,
+        None,
         &f.plugin_path,
         Some(c"nxrt_mock_compile_only"),
         std::sync::Arc::new(
@@ -1222,7 +1223,13 @@ fn whole_graph_control_flow_crosses_the_plugin_bridge_and_executes() {
                 }
             })
             .collect::<Vec<_>>();
-        let mut result = kernel.execute_kernel_sized(&views, &[true], None).unwrap();
+        let mut result = kernel
+            .execute_kernel_sized(
+                &views,
+                &[true],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+            )
+            .unwrap();
         let result = result.remove(0).unwrap();
         let expected = if condition != 0 {
             vec![9., 4.]

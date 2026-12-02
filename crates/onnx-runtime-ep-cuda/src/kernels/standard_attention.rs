@@ -2631,12 +2631,14 @@ impl Kernel for StandardAttentionKernel {
             .map(onnx_runtime_ep_api::WorkspacePreparation::Ready)
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.run(inputs, outputs, workspace)
     }
 
@@ -2686,7 +2688,11 @@ fn execute_prepared(
         onnx_runtime_ep_api::DevicePtrMut(owner.ptr() as *mut c_void),
         requirement.capacity.minimum() as usize,
     );
-    let result = kernel.execute_with_workspace(inputs, outputs, Some(view));
+    let result = kernel.execute_in_context(
+        inputs,
+        outputs,
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+    );
     let complete = kernel
         .runtime
         .stream()
@@ -3412,7 +3418,11 @@ mod alias_tests {
                 TensorMut::new(dpm(key), DataType::Float32, &present, &present_st, device),
                 TensorMut::new(dpm(value), DataType::Float32, &present, &present_st, device),
             ];
-            kernel.execute_with_workspace(&inputs, &mut outputs, view)
+            kernel.execute_in_context(
+                &inputs,
+                &mut outputs,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None),
+            )
         };
         assert!(
             execute(&first, 1, key_a, value_a, y_a, None)
@@ -4004,7 +4014,7 @@ mod workspace_governance_tests {
 /// Regression guard for issue #736: the governed default-domain `Attention`
 /// score + staged-K/V composite is routed through
 /// `Kernel::workspace_requirement` + an executor-prepared workspace, consumed
-/// via `execute_with_workspace`.
+/// via `execute_in_context`.
 /// This CPU-only source scan fails if the governed dispatch reintroduces raw
 /// staged K/V allocation, and runs on CI without a GPU.
 #[cfg(test)]

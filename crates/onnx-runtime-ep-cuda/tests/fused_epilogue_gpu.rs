@@ -177,7 +177,11 @@ fn run_model(
         .as_mut()
         .map(|buffer| WorkspaceView::new(DevicePtrMut(buffer.as_mut_ptr()), buffer.len()));
     kernel
-        .execute_with_workspace(&inputs, &mut [output], workspace_view)
+        .execute_in_context(
+            &inputs,
+            &mut [output],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace_view, None),
+        )
         .unwrap();
     let mut bytes = vec![0; out_shape.iter().product::<usize>() * 4];
     // SAFETY: the destination exactly matches the output allocation.

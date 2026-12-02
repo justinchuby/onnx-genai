@@ -2909,7 +2909,6 @@ version = "0.1.0-dev.6"
 dependencies = [
  "getrandom 0.3.4",
  "libloading 0.8.9",
- "memmap2",
  "onnx-genai-ort-sys",
  "onnx-runtime-ir",
  "onnx-runtime-loader",
@@ -3237,6 +3236,7 @@ dependencies = [
  "onnx-runtime-tracer",
  "prost",
  "rayon",
+ "serde_json",
  "smallvec",
  "thiserror 2.0.21",
 ]

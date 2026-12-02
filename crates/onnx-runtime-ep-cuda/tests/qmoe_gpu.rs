@@ -547,7 +547,7 @@ fn run_gpu_impl(
             &[kernel.as_ref()],
             workspace_resources(&workspace),
         )?;
-        if let Err(error) = kernel.execute_with_workspace(
+        if let Err(error) = kernel.execute_in_context(
             &views,
             &mut [TensorMut::new(
                 DevicePtrMut(output_buffer.as_mut_ptr()),
@@ -556,7 +556,7 @@ fn run_gpu_impl(
                 &output_strides,
                 ep.device_id(),
             )],
-            caller_view,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(caller_view, None),
         ) {
             let _ = runtime.abort_graph_capture();
             return Err(error);
@@ -1607,7 +1607,7 @@ fn qmoe_prefill_handles_empty_experts_and_all_routes_to_one_expert() {
 // bandwidth. It is left as-is (still a valid "cost of calling this op from
 // scratch every time" measurement) but is NOT a kernel bandwidth probe. See
 // `qmoe_expert_gemv_bandwidth_probe` below for one that allocates/uploads
-// once and times only repeated `kernel.execute_with_workspace()` calls.
+// once and times only repeated `kernel.execute_in_context()` calls.
 // ---------------------------------------------------------------------------
 
 /// `hidden_size=2048`, `moe_intermediate_size=1408`, `n_routed_experts=64`,
@@ -1673,7 +1673,7 @@ fn qmoe_deepseek_decode_bench() {
 // Unlike `qmoe_deepseek_decode_bench` above, every device allocation and H2D
 // upload happens exactly once per (model shape, M) configuration, before any
 // timing loop starts (measurement-discipline: "allocate outside the timed
-// region"). Only repeated `kernel.execute_with_workspace()` calls are timed, so the number
+// region"). Only repeated `kernel.execute_in_context()` calls are timed, so the number
 // this reports is the expert-GEMV/GEMM kernel's own achieved bandwidth, not
 // the cost of rebuilding the graph/model or re-uploading expert weights.
 //
@@ -1688,7 +1688,7 @@ fn qmoe_deepseek_decode_bench() {
 // `BlockQuantizedMoEKernel::capture_support` is unconditionally `Unsupported`
 // -- relying on capture here would make the very thing this probe reports on
 // (fast-path/capture eligibility) also decide whether the timing methodology
-// itself is valid. Every sample below is instead `BATCH` raw `execute_with_workspace()`
+// itself is valid. Every sample below is instead `BATCH` raw `execute_in_context()`
 // launches between two events (the "repeat-launch + CUDA-event/single-sync"
 // pattern, not graph replay), which is also the honest cost of the *current*
 // uncaptured decode step in production.
@@ -2008,7 +2008,7 @@ fn is_fused_decode_eligible(case: Case) -> bool {
 }
 
 /// Persistent GPU state for one (shape, M) point: built and uploaded exactly
-/// once by [`setup_gemv_bench`], then reused for every timed `execute_with_workspace()`
+/// once by [`setup_gemv_bench`], then reused for every timed `execute_in_context()`
 /// call. No *device* allocation, H2D copy, or `Graph`/`Kernel` construction
 /// happens after `setup_gemv_bench` returns -- `execute_once` still builds a
 /// small host-side `Vec<TensorView>` per call (via `views`), which is
@@ -2066,10 +2066,10 @@ impl GemvBenchSetup {
     }
 
     fn execute_once(&self) -> onnx_runtime_ep_api::Result<()> {
-        self.kernel.execute_with_workspace(
+        self.kernel.execute_in_context(
             &self.views(),
             &mut [self.output_view()],
-            self.caller_view,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(self.caller_view, None),
         )
     }
 
@@ -2229,12 +2229,12 @@ fn setup_gemv_bench(
     Ok(setup)
 }
 
-/// Times one sample: `batch` raw `execute_with_workspace()` calls bracketed by two CUDA
+/// Times one sample: `batch` raw `execute_in_context()` calls bracketed by two CUDA
 /// events (single `event::synchronize` + `elapsed()`, divided by `batch`),
 /// and a separate wall-clock enqueue loop (drained for real only between
 /// reps, via `drain_for_unmap` -- see the module doc's correction above for
 /// why not `synchronize`). No graph capture is attempted (see the module doc
-/// above). `execute_with_workspace()` is fully async on its non-capturing path (as of
+/// above). `execute_in_context()` is fully async on its non-capturing path (as of
 /// cycle-5; see `src/kernels/qmoe.rs`), so `median_host_us` reflects real
 /// per-batch host dispatch cost, not a per-call blocking round trip; at
 /// large M it can still approach `median_gpu_us` once the host enqueues
@@ -2277,7 +2277,7 @@ fn median_us(
         let start = event::create(CUevent_flags::CU_EVENT_DEFAULT).unwrap();
         let end = event::create(CUevent_flags::CU_EVENT_DEFAULT).unwrap();
         // SAFETY: both events belong to this context and bracket `batch`
-        // back-to-back `execute_with_workspace()` launches on the runtime's own stream.
+        // back-to-back `execute_in_context()` launches on the runtime's own stream.
         unsafe {
             event::record(start, runtime.stream_ptr()).unwrap();
             for _ in 0..batch {
@@ -2526,7 +2526,7 @@ fn qmoe_expert_gemv_bandwidth_probe() {
 /// times. Identical event/drain discipline to `median_us` above, with
 /// `replay_graph()` in place of `setup.execute_once()` -- this is the only
 /// way to isolate the launch-dispatch saving a graph replay buys over
-/// `median_us`'s per-node `execute_with_workspace()` path from any change in the kernel's
+/// `median_us`'s per-node `execute_in_context()` path from any change in the kernel's
 /// own device-side cost (there is none: it is the same launches, replayed
 /// instead of re-recorded). Returns `(median_gpu_us_per_replay,
 /// median_host_us_per_replay, sorted_gpu_samples_us)`.
@@ -2946,9 +2946,9 @@ fn build_qmoe_kernel(
         .expect("QMoE kernel construction must succeed for a well-formed case")
 }
 
-/// Everything an in-flight `execute_with_workspace()` call owns until its output is read
+/// Everything an in-flight `execute_in_context()` call owns until its output is read
 /// back. Splitting "enqueue" from "read back" (unlike a single helper that
-/// does both) lets a caller issue several `execute_with_workspace()` calls on one kernel
+/// does both) lets a caller issue several `execute_in_context()` calls on one kernel
 /// back-to-back with **no** intervening drain -- which is the only way to
 /// create a genuine overlap window between independently owned caller lanes. A
 /// helper that always reads back immediately (via `dtoh`, which
@@ -3009,7 +3009,7 @@ impl PendingExecution {
     }
 }
 
-/// Uploads this call's inputs and issues one `execute_with_workspace()` call against an
+/// Uploads this call's inputs and issues one `execute_in_context()` call against an
 /// already-built kernel (unlike `run_gpu_impl`, which builds a fresh kernel
 /// every call), **without** reading the output back -- the returned
 /// [`PendingExecution`] must be read back (via `read_back_and_free`) for the
@@ -3238,11 +3238,11 @@ fn qmoe_factory_serves_one_caller_peak_and_warm_dispatch_adds_no_device_work_bou
 #[test]
 fn qmoe_execute_does_not_block_host_for_device_completion() {
     // Direct regression test for the change under test: a single, uncaptured
-    // `execute_with_workspace()` call on a genuinely slow (memory-bandwidth-bound) grouped
+    // `execute_in_context()` call on a genuinely slow (memory-bandwidth-bound) grouped
     // shape must return to the host in a small fraction of the time its own
     // kernels take to actually finish on the device. This would fail if an
     // unconditional device sync (`runtime.synchronize`/`force_synchronize`)
-    // were reintroduced at the end of `execute_with_workspace()`, independent of any queue-
+    // were reintroduced at the end of `execute_in_context()`, independent of any queue-
     // depth effects from batching (this test uses `batch=1`, one call per
     // sample, each rep separated by a real drain).
     let ep = require_cuda();
@@ -3338,7 +3338,7 @@ fn qmoe_drop_after_inflight_launch_leaves_runtime_usable() {
 // follow-up to #1777/#1788).
 //
 // `QMoEKernel::capture_support()` returns `Supported` purely from a
-// row-count-agnostic `warmed` flag set by any prior non-capturing `execute_with_workspace()`
+// row-count-agnostic `warmed` flag set by any prior non-capturing `execute_in_context()`
 // call. This is safe for the grouped/gather-scatter path (M>1) specifically
 // because:
 //   1. Every grouped-path launch grid (`launch_grouping`/`launch_gather`/
@@ -3349,7 +3349,7 @@ fn qmoe_drop_after_inflight_launch_leaves_runtime_usable() {
 //      handled by in-kernel bounds checks, not a smaller/dynamic launch grid.
 //      No launch-shape instability, no host dependency on device state.
 //   2. Complete caller bounds and real capture pins reject missing capacity.
-//   3. The only host readback in `execute_with_workspace()` (`dump_route_selection`) is
+//   3. The only host readback in `execute_in_context()` (`dump_route_selection`) is
 //      gated `if !capturing`, and the trailing `synchronize()` is gated the
 //      same way -- no hidden sync/drain in the captured region.
 //   4. No new global/second synchronization or allocation authority is used
@@ -3421,7 +3421,7 @@ impl Drop for CaptureGuard<'_> {
 )]
 #[test]
 fn qmoe_grouped_capture_support_denied_before_warmup_with_reason() {
-    // A freshly built kernel (never `execute_with_workspace()`d) must not claim capture
+    // A freshly built kernel (never `execute_in_context()`d) must not claim capture
     // support, and the SAME reason must independently block the runtime-level
     // `begin_graph_capture` audit -- proving the rejection is enforced
     // structurally (via `capture.rs::require_subgraph_graph_capturable`), not
@@ -3493,7 +3493,11 @@ fn qmoe_grouped_capture_rejects_unfunded_rewarm_and_keeps_installed_caller_owner
     let short = WorkspaceView::new(full.ptr(), required.capacity.minimum() as usize - 1);
     let error = a
         .kernel
-        .execute_with_workspace(&b.views(), &mut [b.output_view()], Some(short))
+        .execute_in_context(
+            &b.views(),
+            &mut [b.output_view()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(short), None),
+        )
         .unwrap_err();
     assert!(
         error.to_string().contains("bind complete caller QMoE"),
@@ -3502,9 +3506,11 @@ fn qmoe_grouped_capture_rejects_unfunded_rewarm_and_keeps_installed_caller_owner
     assert!(!a.kernel.capture_support().is_supported());
     a.execute_once().unwrap();
     let guard = CaptureGuard::begin(runtime, &[a.kernel.as_ref()], a.capture_resources()).unwrap();
-    let rejected =
-        a.kernel
-            .execute_with_workspace(&b.views(), &mut [b.output_view()], b.caller_view);
+    let rejected = a.kernel.execute_in_context(
+        &b.views(),
+        &mut [b.output_view()],
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(b.caller_view, None),
+    );
     assert!(
         rejected
             .unwrap_err()
@@ -3529,7 +3535,11 @@ fn qmoe_grouped_capture_rejects_unfunded_rewarm_and_keeps_installed_caller_owner
     // A second complete caller lane can rewarm the same kernel without moving
     // the owner already pinned by A's installed graph.
     a.kernel
-        .execute_with_workspace(&b.views(), &mut [b.output_view()], b.caller_view)
+        .execute_in_context(
+            &b.views(),
+            &mut [b.output_view()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(b.caller_view, None),
+        )
         .unwrap();
     runtime.replay_graph().unwrap();
     let mut bytes = vec![0; small.rows * small.hidden * dtype.byte_size()];
@@ -3551,7 +3561,7 @@ fn qmoe_grouped_capture_rejects_unfunded_rewarm_and_keeps_installed_caller_owner
 #[test]
 fn qmoe_grouped_capture_never_syncs_even_with_deferral_disabled() {
     // Regression test for the "no host sync/drain in captured region"
-    // taxonomy category: `execute_with_workspace()`'s trailing `synchronize()` call is
+    // taxonomy category: `execute_in_context()`'s trailing `synchronize()` call is
     // gated `if !capturing` (`src/kernels/qmoe.rs`), but under the DEFAULT
     // `ONNX_GENAI_DEFER_EAGER_SYNC=1` config, `CudaRuntime::synchronize` is
     // ALSO already a no-op regardless of `capturing` (#1383) -- so exercising
@@ -3569,9 +3579,9 @@ fn qmoe_grouped_capture_never_syncs_even_with_deferral_disabled() {
     let case = qmoe_64expert_case(4);
     let inputs = case_inputs(case, dtype);
     // `setup_gemv_bench` allocates every buffer and does its warm-up
-    // `execute_with_workspace()` call ONCE, up front -- so the only thing that runs between
+    // `execute_in_context()` call ONCE, up front -- so the only thing that runs between
     // `begin_graph_capture`/`end_graph_capture` below is `execute_once()`
-    // itself (a bare `kernel.execute_with_workspace()` against already-resident buffers),
+    // itself (a bare `kernel.execute_in_context()` against already-resident buffers),
     // never a device allocation or host->device copy, matching the
     // capture-safety contract every other capture path in this crate relies
     // on.
@@ -4210,7 +4220,7 @@ mod route_telemetry {
         let run_once = |output_buffer: &mut DeviceBuffer| {
             let views = views(&inputs, &buffers, &strides, ep.device_id());
             kernel
-                .execute_with_workspace(
+                .execute_in_context(
                     &views,
                     &mut [TensorMut::new(
                         DevicePtrMut(output_buffer.as_mut_ptr()),
@@ -4219,7 +4229,7 @@ mod route_telemetry {
                         &output_strides,
                         ep.device_id(),
                     )],
-                    caller_view,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(caller_view, None),
                 )
                 .expect("execute");
             drop(views);
@@ -4375,7 +4385,7 @@ mod route_telemetry {
         let run_once = |output_buffer: &mut DeviceBuffer| {
             let views = views(&inputs, &buffers, &strides, ep.device_id());
             kernel
-                .execute_with_workspace(
+                .execute_in_context(
                     &views,
                     &mut [TensorMut::new(
                         DevicePtrMut(output_buffer.as_mut_ptr()),
@@ -4384,7 +4394,7 @@ mod route_telemetry {
                         &output_strides,
                         ep.device_id(),
                     )],
-                    caller_view,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(caller_view, None),
                 )
                 .expect("execute");
             drop(views);
@@ -4768,7 +4778,7 @@ mod route_telemetry {
             let run_once = |output_buffer: &mut DeviceBuffer| {
                 let views = views(inputs, &buffers, &strides, ep.device_id());
                 kernel
-                    .execute_with_workspace(
+                    .execute_in_context(
                         &views,
                         &mut [TensorMut::new(
                             DevicePtrMut(output_buffer.as_mut_ptr()),
@@ -4777,7 +4787,10 @@ mod route_telemetry {
                             &output_strides,
                             ep.device_id(),
                         )],
-                        caller_view,
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            caller_view,
+                            None,
+                        ),
                     )
                     .expect("execute");
                 drop(views);

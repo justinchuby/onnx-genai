@@ -4,7 +4,7 @@ use cudarc::driver::{LaunchConfig, PushKernelArg};
 use onnx_runtime_ep_api::packed_routed::{fail, pack_layout, validate};
 use onnx_runtime_ep_api::{
     CaptureSupport, EpError, Kernel, KernelFactory, Result, TensorMetadata, TensorMut, TensorView,
-    WorkspacePreparation, WorkspaceView,
+    WorkspacePreparation,
 };
 use onnx_runtime_ir::{DataType, Node, packed_routed::Op};
 
@@ -67,15 +67,21 @@ impl Kernel for Native {
     }
 
     fn execute(&self, x: &[TensorView], y: &mut [TensorMut]) -> Result<()> {
-        self.execute_with_workspace(x, y, None)
+        self.execute_in_context(
+            x,
+            y,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         x: &[TensorView],
         y: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let op = self.op;
         validate(op, x, y)?;
         if x.iter()

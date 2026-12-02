@@ -134,7 +134,7 @@ than fabricating `size = 0`.
 declaring a workspace via `workspace_requirement()` — cuBLASLt GEMMs, tree
 reductions, FlashAttention scratch — could never receive one. Every dispatch
 (single-node and routed) now goes through `prepare_workspace` →
-`Kernel::execute_with_workspace`.
+`Kernel::execute_in_context`.
 
 **Mechanism.** Workspaces come from `KernelContext_GetScratchBuffer` against the
 memory info of the **dispatching node's own ORT-bound operands**
@@ -289,7 +289,7 @@ a kernel that asks for nothing never matters.
 
 Declining is **exactly behaviour-preserving against `main`**, which is why it is
 safe to ship without hardware: `main`'s executor calls bare `execute()` at both
-dispatch sites, and the `Kernel::execute_with_workspace` default forwards to
+dispatch sites, and the `Kernel::execute_in_context` default forwards to
 `execute()`, so passing `None` reproduces `main` node for node.
 
 ### 4.1 What declining actually means, per kernel
@@ -354,7 +354,7 @@ migration and current ORT adapter limitation are in the source-contract note abo
 | `IndexShare` | `index_share.rs:720` |
 
 Both declare `SessionPersistent` for all shapes, and both `execute()` and
-`execute_with_workspace(None)` return an error.
+`execute_in_context(KernelExecutionContext::new(None, None))` return an error.
 
 **(d) True `StepScoped` consumers — served by this executor.**
 
@@ -520,7 +520,7 @@ go red:
 - removing the align-up in `align_workspace_window` → four of the five ORT E2E
   tests fail with *"workspace pointer 0x… is not 256-byte aligned as requested
   by workspace_requirement"*;
-- reverting either `execute_with_workspace` call site to `execute()` → every
+- reverting either `execute_in_context` call site to `execute()` → every
   workspace test fails with *"WorkspaceAddKernel::execute called directly"*;
 - `device.rs`'s falsifier uses an EP whose `allocate()` **rejects** zero bytes,
   and a second poisons `alloc_sizes` before freeing, so both the normalisation

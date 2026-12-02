@@ -18,10 +18,12 @@ use crate::kernel::{ARG_BYTES, ARG_DEVICE, ARG_FLOPS, CAT_KERNEL_WORKER, Kernel}
 use crate::tensor::{TensorMut, TensorView};
 
 pub(super) struct PluginRuntime {
+    // Original payload/OrtValue owners survive Drop's ReleaseNodeComputeInfos,
+    // ReleaseEp, and ReleaseFactory, as well as every KernelShared ReleaseState.
+    pub(super) initializer_owners: Vec<Arc<super::host::HostInitializer>>,
     pub(super) path: std::path::PathBuf,
     // Kept as a lifetime anchor for every function pointer and plugin object released in Drop.
-    #[allow(dead_code)]
-    pub(super) lib: libloading::Library,
+    pub(super) lib: Arc<super::code::NativeCodeImage>,
     pub(super) factory: *mut ort::OrtEpFactory,
     pub(super) ep: *mut ort::OrtEp,
     pub(super) release_factory:
@@ -44,6 +46,7 @@ impl PluginRuntime {
                 ),
             }
         })?;
+        let lib = super::code::NativeCodeImage::new(lib);
         type CreateEpFactories = unsafe extern "C" fn(
             *const c_char,
             *const ort::OrtApiBase,
@@ -54,7 +57,7 @@ impl PluginRuntime {
         ) -> *mut ort::OrtStatus;
         type ReleaseEpFactory = unsafe extern "C" fn(*mut ort::OrtEpFactory) -> *mut ort::OrtStatus;
         // SAFETY: Symbol types match ONNX Runtime's plugin EP C ABI.
-        let create = unsafe { lib.get::<CreateEpFactories>(b"CreateEpFactories") }.map_err(|err| {
+        let create = unsafe { lib.library().get::<CreateEpFactories>(b"CreateEpFactories") }.map_err(|err| {
             EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
                 reason: format!(
@@ -64,7 +67,8 @@ impl PluginRuntime {
         })?;
         // SAFETY: Optional release symbol from the same plugin ABI.
         let release_factory = unsafe {
-            lib.get::<ReleaseEpFactory>(b"ReleaseEpFactory")
+            lib.library()
+                .get::<ReleaseEpFactory>(b"ReleaseEpFactory")
                 .ok()
                 .map(|symbol| *symbol)
         };
@@ -139,6 +143,7 @@ impl PluginRuntime {
             ep,
             release_factory,
             compute_infos: Vec::new(),
+            initializer_owners: Vec::new(),
         })
     }
 }
@@ -199,6 +204,7 @@ pub(super) struct PluginKernelShared {
     pub(super) device_label: Arc<str>,
     pub(super) dynamic_output_dtypes: Option<Vec<onnx_runtime_ir::DataType>>,
     pub(super) host_provider: Arc<dyn crate::ExecutionProvider>,
+    pub(super) resource_domain: Option<crate::resources::ResourceDomain>,
     pub(super) scratch_peak: Arc<AtomicUsize>,
 }
 
@@ -236,15 +242,24 @@ pub struct PluginCompiledKernel {
 }
 
 impl PluginCompiledKernel {
-    fn compute(
-        &self,
-        mut context: HostKernelContext,
-        workspace: Option<crate::WorkspaceView>,
-    ) -> Result<HostKernelContext> {
+    fn compute<'a>(
+        &'a self,
+        mut context: HostKernelContext<'a>,
+        execution: crate::resources::KernelExecutionContext<'a>,
+    ) -> Result<HostKernelContext<'a>> {
+        if let Some(resources) = execution.resources() {
+            let domain = self.shared.resource_domain.as_ref().ok_or_else(|| EpError::KernelFailed(
+                "plugin received native resources but compilation had no governed model domain; compile with the configured governed Host provider".into()))?;
+            if !resources.uses_domain(domain) {
+                return Err(EpError::KernelFailed("plugin execution resources belong to another model domain; prepare scopes from this compiled graph's domain".into()));
+            }
+        }
+        context.resources = execution.resources();
+        context.native_code = Some(&self.shared.runtime.lib);
         context.prepare_scratch(
             self.shared.host_provider.clone(),
             self.shared.scratch_peak.clone(),
-            workspace,
+            execution.workspace(),
         );
         let mut states = self.shared.states.lock().map_err(|_| {
             EpError::KernelFailed(
@@ -339,18 +354,24 @@ impl PluginCompiledKernel {
 
 impl Kernel for PluginCompiledKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.compute(HostKernelContext::new(inputs, outputs)?, None)
-            .map(|_| ())
+        self.compute(
+            HostKernelContext::new(inputs, outputs)?,
+            crate::resources::KernelExecutionContext::new(None, None),
+        )
+        .map(|_| ())
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<crate::WorkspaceView>,
+        kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
-        self.compute(HostKernelContext::new(inputs, outputs)?, workspace)
-            .map(|_| ())
+        self.compute(
+            HostKernelContext::new(inputs, outputs)?,
+            kernel_execution_context,
+        )
+        .map(|_| ())
     }
 
     fn has_kernel_sized_outputs(&self) -> bool {
@@ -362,14 +383,14 @@ impl Kernel for PluginCompiledKernel {
         inputs: &[TensorView],
         requested: &[bool],
 
-        workspace: Option<crate::WorkspaceView>,
+        kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<Vec<Option<crate::KernelSizedOutput>>> {
         let dtypes = self.shared.dynamic_output_dtypes.as_ref().ok_or_else(|| {
             EpError::KernelFailed("plugin kernel was compiled with static output allocation".into())
         })?;
         self.compute(
             HostKernelContext::dynamic(inputs, dtypes, requested)?,
-            workspace,
+            kernel_execution_context,
         )?
         .into_dynamic_outputs()
     }

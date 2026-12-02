@@ -364,12 +364,14 @@ impl Kernel for RmsNormKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.run(inputs, outputs, None)
     }
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.run(inputs, outputs, workspace)
     }
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -1201,10 +1203,10 @@ mod tests {
             )),
         ] {
             let error = kernel
-                .execute_with_workspace(
+                .execute_in_context(
                     &[x.view(), scale.view()],
                     &mut [y.view_mut(), stats.view_mut()],
-                    bad,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(bad, None),
                 )
                 .unwrap_err();
             assert!(error.to_string().contains("workspace"), "{error}");
@@ -1212,10 +1214,10 @@ mod tests {
             assert_eq!(stats.to_f32(), [-9876.; 2]);
         }
         kernel
-            .execute_with_workspace(
+            .execute_in_context(
                 &[x.view(), scale.view()],
                 &mut [y.view_mut(), stats.view_mut()],
-                Some(valid),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(valid), None),
             )
             .unwrap();
         assert_eq!(backing[0], 0x7fc0_1234);
@@ -1224,13 +1226,16 @@ mod tests {
         let expected_stats = stats.to_f32();
         let mut fresh = [MaybeUninit::<f32>::uninit(); 10];
         kernel
-            .execute_with_workspace(
+            .execute_in_context(
                 &[x.view(), scale.view()],
                 &mut [y.view_mut(), stats.view_mut()],
-                Some(WorkspaceView::new(
-                    DevicePtrMut(fresh.as_mut_ptr().cast()),
-                    40,
-                )),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                    Some(WorkspaceView::new(
+                        DevicePtrMut(fresh.as_mut_ptr().cast()),
+                        40,
+                    )),
+                    None,
+                ),
             )
             .unwrap();
         assert_eq!(y.to_f32(), expected_y);
@@ -1238,10 +1243,10 @@ mod tests {
         // The same retained lane can omit stats without touching its old suffix.
         backing[9..].fill(0x7fc0_1234);
         kernel
-            .execute_with_workspace(
+            .execute_in_context(
                 &[x.view(), scale.view()],
                 &mut [y.view_mut(), stats.view_mut().mark_absent()],
-                Some(valid),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(valid), None),
             )
             .unwrap();
         assert_eq!(y.to_f32(), expected_y);
@@ -1514,10 +1519,13 @@ mod tests {
                 allocation.len(),
             );
             kernel
-                .execute_with_workspace(
+                .execute_in_context(
                     &inputs,
                     &mut [y.view_mut(), stats.view_mut()],
-                    Some(workspace),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(workspace),
+                        None,
+                    ),
                 )
                 .unwrap();
             provider.deallocate_workspace(allocation).unwrap();

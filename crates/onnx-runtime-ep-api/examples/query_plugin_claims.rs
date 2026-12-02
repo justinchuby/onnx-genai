@@ -19,10 +19,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| CString::new(s.to_string_lossy().as_bytes()))
         .transpose()?;
 
-    let graph = FrozenGraph::build(onnx_runtime_loader::load_model(&model)?)?;
+    let (model_graph, weights) = onnx_runtime_loader::load_model_with_weights(&model)?;
+    struct Resolver(std::sync::Arc<onnx_runtime_loader::WeightStore>);
+    impl onnx_runtime_optimizer::InitializerResolver for Resolver {
+        fn bytes<'a>(&'a self, weight: &'a onnx_runtime_ir::WeightRef) -> Option<&'a [u8]> {
+            self.0.bytes(weight)
+        }
+        fn retained_bytes(
+            &self,
+            weight: &onnx_runtime_ir::WeightRef,
+        ) -> Option<onnx_runtime_ir::TensorBytes> {
+            self.0.retained_bytes(weight)
+        }
+    }
+    let resolver = Resolver(weights);
+    let graph = FrozenGraph::build(model_graph)?;
     let graph_view = graph.view();
     let view = OrtGraphView::new(&graph_view);
-    let claims = view.query_plugin_capabilities(&plugin, registration_name.as_deref())?;
+    let claims =
+        view.query_plugin_capabilities(&plugin, registration_name.as_deref(), Some(&resolver))?;
 
     println!("claims={}", claims.len());
     for (i, claim) in claims.iter().enumerate() {

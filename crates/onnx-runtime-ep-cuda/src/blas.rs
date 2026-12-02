@@ -1585,7 +1585,7 @@ mod raw_workspace_allocation_guard {
                 "{name} must report its cuBLASLt scratch during prepare-only planning"
             );
             assert!(
-                source.contains("fn execute_with_workspace"),
+                source.contains("fn execute_in_context"),
                 "{name} must consume the executor-prepared shared workspace"
             );
             assert!(

@@ -1180,6 +1180,8 @@ pub enum GraphKernelScope {
 /// Positional inputs retain ONNX slots; lexical captures follow them in stable
 /// value-ID order. The graph includes every sibling and recursively nested body.
 pub struct GraphKernelRequest<'a> {
+    pub initializer_resolver: Option<&'a dyn onnx_runtime_optimizer::InitializerResolver>,
+    pub execution_resources: Option<&'a Arc<crate::resources::ExecutionResources>>,
     pub scope: GraphKernelScope,
     pub graph: &'a Graph,
     pub node: &'a Node,
@@ -1200,6 +1202,8 @@ pub enum TensorBodyOutputStorage {
 /// are removed before compilation: selected expert slices are rebound per call,
 /// never materialized as whole banks by a body compiler.
 pub struct TensorBodyRequest<'a> {
+    pub initializer_resolver: Option<&'a dyn onnx_runtime_optimizer::InitializerResolver>,
+    pub execution_resources: Option<&'a Arc<crate::resources::ExecutionResources>>,
     pub output_storage: TensorBodyOutputStorage,
     pub scope: GraphKernelScope,
     pub graph: &'a Graph,
@@ -1470,6 +1474,12 @@ impl WorkspaceUpgradeAttempts {
 
 /// The core EP interface. Every backend crate implements this (§4.1).
 pub trait ExecutionProvider: Send + Sync {
+    /// The actual model funding domain, shared by provider forks. Ungoverned
+    /// providers expose no issuer; native-resource users must reject its absence.
+    fn resource_domain(&self) -> Option<&crate::resources::ResourceDomain> {
+        None
+    }
+
     /// EP identifier (snake_case, e.g. `"cpu_ep"`, `"cuda_ep"`).
     fn name(&self) -> &str;
 

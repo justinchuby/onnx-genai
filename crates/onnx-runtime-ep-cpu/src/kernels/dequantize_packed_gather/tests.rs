@@ -49,7 +49,11 @@ fn run(kernel: &PackedGatherKernel, inputs: &[TensorView], output: &mut TensorMu
         req.capacity.minimum() as usize,
     );
     kernel
-        .execute_with_workspace(inputs, std::slice::from_mut(output), Some(view))
+        .execute_in_context(
+            inputs,
+            std::slice::from_mut(output),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+        )
         .unwrap();
 }
 
@@ -190,10 +194,10 @@ fn refuses_short_workspace_and_invalid_last_index_before_packed_read() {
         req.capacity.minimum() as usize - 1,
     );
     let error = kernel
-        .execute_with_workspace(
+        .execute_in_context(
             &[packed, indices],
             std::slice::from_mut(&mut output),
-            Some(short),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(short), None),
         )
         .unwrap_err();
     assert!(error.to_string().contains("workspace"), "{error}");
@@ -203,10 +207,10 @@ fn refuses_short_workspace_and_invalid_last_index_before_packed_read() {
         req.capacity.minimum() as usize,
     );
     let error = kernel
-        .execute_with_workspace(
+        .execute_in_context(
             &[packed, indices],
             std::slice::from_mut(&mut output),
-            Some(full),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(full), None),
         )
         .unwrap_err();
     assert!(
@@ -267,10 +271,10 @@ fn scalar_empty_and_zero_width_keep_index_semantics() {
         0
     );
     kernel_nonempty
-        .execute_with_workspace(
+        .execute_in_context(
             &[source, empty_indices],
             std::slice::from_mut(&mut empty_output),
-            None,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
         )
         .unwrap();
     let zero_width = kernel(DataType::Float32, 3, 0);
@@ -301,10 +305,10 @@ fn scalar_empty_and_zero_width_keep_index_semantics() {
     let view = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), 16);
     assert!(
         zero_width
-            .execute_with_workspace(
+            .execute_in_context(
                 &[empty_source, scalar],
                 std::slice::from_mut(&mut empty_output),
-                Some(view)
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None)
             )
             .unwrap_err()
             .to_string()

@@ -176,7 +176,7 @@ fn native_qgemm_compensation_allocations_do_not_scale_with_batches() {
             ));
             let run = |y: &mut [u8]| {
                 kernel
-                    .execute_with_workspace(
+                    .execute_in_context(
                         &inputs,
                         &mut [TensorMut::new(
                             DevicePtrMut(y.as_mut_ptr().cast()),
@@ -185,7 +185,9 @@ fn native_qgemm_compensation_allocations_do_not_scale_with_batches() {
                             &y_strides,
                             DeviceId::cpu(),
                         )],
-                        workspace,
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            workspace, None,
+                        ),
                     )
                     .unwrap()
             };

@@ -73,13 +73,16 @@ impl Kernel for ContextCountingKernel {
     fn discard_host_workspace_admission(&self) {
         self.inner.discard_host_workspace_admission();
     }
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         i: &[TensorView],
         o: &mut [TensorMut],
-        w: Option<onnx_runtime_ep_api::WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> onnx_runtime_ep_api::Result<()> {
-        self.inner.execute_with_workspace(i, o, w)
+        let w = kernel_execution_context.workspace();
+
+        self.inner
+            .execute_in_context(i, o, kernel_execution_context.for_workspace(w))
     }
 }
 impl onnx_runtime_ep_api::SynchronousHostWorkspace for ContextCountingCpu {
@@ -445,7 +448,8 @@ fn check_live_context(
         metadata_queries: Arc::default(),
         workspace_calls: calls.clone(),
     });
-    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
     let one = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
@@ -586,7 +590,8 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
         previous = y;
     }
     graph.add_output(previous);
-    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
     assert_eq!(calls.snapshot(), (0, 0, 0));
     let input = Tensor::from_f32(&[3, 32], &[127.; 96]).unwrap();
     let run = |executor: &mut Executor| {
@@ -669,7 +674,8 @@ fn native_no_workspace_nodes_keep_original_unmemoized_dispatch() {
     graph.add_input(x);
     graph.add_output(y);
     graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
-    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
     assert_eq!(
         executor.plan[0].workspace_planning,
         onnx_runtime_ep_api::WorkspacePlanning::None
@@ -748,7 +754,7 @@ fn native_deferred_memo_keeps_one_kernel_while_actual_packed_strides_change() {
             graph.add_input(w1);
             graph.add_output(w1);
             let mut executor =
-                Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+                Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
             let x = Tensor::from_f32(&[3, 32], &[1.; 96]).unwrap();
             let router = Tensor::from_f32(&[3, 4], &[0.; 12]).unwrap();
             let codes = (0..4 * 64)
@@ -899,6 +905,7 @@ fn partial_collection_memo_skips_deferred_queries_until_execution_context_change
         block_context_graph(false),
         Arc::new(WeightStore::new()),
         provider,
+        None,
         None,
     )
     .unwrap();
@@ -1070,12 +1077,14 @@ impl Kernel for HostAdmissionProbeKernel {
     fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> onnx_runtime_ep_api::Result<()> {
         panic!("Session must dispatch the workspace-aware probe")
     }
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> onnx_runtime_ep_api::Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let workspace = workspace.expect("probe requires real workspace backing");
         self.state
             .executed_bytes
@@ -1211,7 +1220,8 @@ fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota
         }
         graph.add_output(value);
         let metadata_queries = ep.metadata_queries.clone();
-        let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+        let mut executor =
+            Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
         let input = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
         if explicit_prepare {
             let report = executor
@@ -1381,7 +1391,7 @@ fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
         ));
         graph.add_output(output);
         let mut executor =
-            Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+            Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
         let input = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
         let mut parent_step = None;
         let output_bytes = if let Some(replacement) = borrowed {
@@ -1617,7 +1627,8 @@ fn inherited_parent_floor_is_restored_before_a_nested_host_weight_ticket() {
         vec![output],
     ));
     graph.add_output(output);
-    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
     let input = Tensor::from_f32(&[4], &[1., 2., 3., 4.]).unwrap();
     let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
     let inputs = [("input", &input), ("condition", &condition)];
@@ -1689,7 +1700,8 @@ fn automatic_run_metadata_tracks_dynamic_block_shapes_without_explicit_prepare()
                 .unwrap();
             graph.add_input(weight);
         }
-        let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+        let mut executor =
+            Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
         let mut pointer = None;
         let mut previous = None;
         let mut previous_queries = 0;
@@ -1817,7 +1829,7 @@ fn actual_if_child_metadata_protects_later_minimum_without_retiring_unknown_pare
             .subgraphs
             .insert((NodeId(0), "else_branch".into()), body);
         let mut executor =
-            Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+            Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
         assert!(
             !executor.has_workspace_metadata,
             "the enclosing If has no leaf metadata site"
@@ -2047,6 +2059,7 @@ fn moe_control_flow_workspace_fixture(
         moe_control_flow_workspace_graph(op, kind),
         Arc::new(WeightStore::new()),
         ep,
+        None,
         None,
     )
     .unwrap();
@@ -2325,7 +2338,8 @@ fn run_metadata_exact_policy_does_not_compile_reservation_bounds() {
             vec![Some(unique)],
             vec![output],
         ));
-        let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+        let mut executor =
+            Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
         executor.capture_growing_symbols.extend([dynamic, capacity]);
         let input = Tensor::from_f32(&[8], &[1., 2., 3., 4., 1., 2., 3., 4.]).unwrap();
         let cap = Tensor::from_f32(&[2], &[0.; 2]).unwrap();
@@ -2550,7 +2564,7 @@ fn run_exact_metadata_does_not_construct_unselected_child_kernels() {
         .subgraphs
         .insert((NodeId(0), "else_branch".into()), no);
     let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
     assert!(
         executor.has_workspace_metadata,
         "the auxiliary root leaf must enable automatic collection"
@@ -2657,8 +2671,14 @@ fn exact_collection_keeps_one_full_path_witness_for_deep_child_workspaces() {
             .insert((owner, attribute.into()), child.clone());
     }
     let cpu = CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap();
-    let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), Arc::new(cpu), None).unwrap();
+    let mut executor = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        Arc::new(cpu),
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(
         executor.workspace_node_locations.len(),
         4,

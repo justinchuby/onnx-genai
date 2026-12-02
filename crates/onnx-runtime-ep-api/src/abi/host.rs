@@ -7,7 +7,6 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use memmap2::Mmap;
 use onnx_genai_ort_sys as ort;
 use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, ValueId};
 
@@ -101,6 +100,41 @@ pub(super) struct HostOrtValue {
     pub(super) storage: HostOrtValueStorage,
 }
 
+/// An immutable initializer can cross threads; mutable Compute values cannot.
+/// Private construction admits only retained immutable bytes or owned strings.
+#[repr(transparent)]
+pub(super) struct HostInitializer(HostOrtValue);
+impl HostInitializer {
+    pub(super) fn numeric(
+        tensor: HostTensorTypeAndShapeInfo,
+        bytes: onnx_runtime_ir::TensorBytes,
+    ) -> Arc<Self> {
+        Arc::new(Self(HostOrtValue {
+            tensor,
+            storage: HostOrtValueStorage::Retained(bytes),
+        }))
+    }
+    pub(super) fn strings(tensor: HostTensorTypeAndShapeInfo, strings: Vec<Vec<u8>>) -> Arc<Self> {
+        Arc::new(Self(HostOrtValue {
+            tensor,
+            storage: HostOrtValueStorage::Strings(strings),
+        }))
+    }
+    fn as_ort_value(&self) -> *const ort::OrtValue {
+        (&self.0 as *const HostOrtValue).cast()
+    }
+}
+impl std::ops::Deref for HostInitializer {
+    type Target = HostOrtValue;
+    fn deref(&self) -> &HostOrtValue {
+        &self.0
+    }
+}
+// SAFETY: private constructors exclude borrowed/mutable storage. All payload and
+// tensor metadata are owned, immutable, Send+Sync; mutable ABI data access fails.
+unsafe impl Send for HostInitializer {}
+unsafe impl Sync for HostInitializer {}
+
 pub(super) enum HostOrtValueStorage {
     Owned(Vec<u8>),
     Strings(Vec<Vec<u8>>),
@@ -108,18 +142,8 @@ pub(super) enum HostOrtValueStorage {
         ptr: *mut c_void,
         len: usize,
     },
-    /// A window onto a mapped weight file.
-    ///
-    /// Copying instead would mean a heap copy of every initializer for every
-    /// subgraph a plugin claims -- on a 0.5B model claimed as 97 subgraphs
-    /// that is the whole weight set nearly a hundred times over, which the
-    /// kernel answers by killing the process. The `Arc` keeps the mapping
-    /// alive for as long as any value points into it.
-    Mapped {
-        map: Arc<Mmap>,
-        offset: usize,
-        len: usize,
-    },
+    /// Original immutable bytes, including their actual map/grant/policy.
+    Retained(onnx_runtime_ir::TensorBytes),
 }
 
 impl HostOrtValue {
@@ -128,7 +152,7 @@ impl HostOrtValue {
             HostOrtValueStorage::Owned(data) => data.as_ptr().cast(),
             HostOrtValueStorage::Strings(_) => ptr::null(),
             HostOrtValueStorage::Borrowed { ptr, .. } => (*ptr).cast_const(),
-            HostOrtValueStorage::Mapped { map, offset, .. } => map[*offset..].as_ptr().cast(),
+            HostOrtValueStorage::Retained(bytes) => bytes.as_ptr().cast(),
         }
     }
 
@@ -141,7 +165,7 @@ impl HostOrtValue {
             // aliasing one mutably to satisfy a caller would be worse than
             // refusing. The accessor turns this into an error status rather
             // than reporting success with a null pointer.
-            HostOrtValueStorage::Mapped { .. } => ptr::null_mut(),
+            HostOrtValueStorage::Retained(_) => ptr::null_mut(),
         }
     }
 
@@ -150,7 +174,7 @@ impl HostOrtValue {
             HostOrtValueStorage::Owned(data) => data.len(),
             HostOrtValueStorage::Strings(data) => data.iter().map(Vec::len).sum(),
             HostOrtValueStorage::Borrowed { len, .. } => *len,
-            HostOrtValueStorage::Mapped { len, .. } => *len,
+            HostOrtValueStorage::Retained(bytes) => bytes.len(),
         }
     }
 }
@@ -345,15 +369,21 @@ impl Drop for HostScratch {
 }
 
 #[repr(C)]
-pub(super) struct HostKernelContext {
+pub(super) struct HostKernelContext<'a> {
+    pub(super) native_code: Option<&'a Arc<super::code::NativeCodeImage>>,
+    pub(super) resources: Option<&'a crate::resources::ExecutionResources>,
+    // Borrow original descriptors through this Compute only. No Arc/source
+    // owner or metadata allocation per input; provenance is not an owner proof.
+    pub(super) input_views: &'a [TensorView<'a>],
     inputs: Vec<Option<HostOrtValue>>,
     outputs: Vec<HostOrtValue>,
     requested_outputs: Option<Vec<bool>>,
     scratch: Option<Mutex<HostScratch>>,
 }
 
-impl HostKernelContext {
-    pub(super) fn new(inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<Self> {
+impl<'a> HostKernelContext<'a> {
+    pub(super) fn new(inputs: &'a [TensorView<'a>], outputs: &mut [TensorMut<'_>]) -> Result<Self> {
+        let input_views = inputs;
         let inputs = inputs
             .iter()
             .map(|input| {
@@ -398,22 +428,26 @@ impl HostKernelContext {
                 Ok(HostOrtValue {
                     tensor: HostTensorTypeAndShapeInfo::concrete(output.dtype, output.shape).map_err(EpError::KernelFailed)?,
                     storage: HostOrtValueStorage::Borrowed {
-                        ptr: output.data.0,
+                        ptr: (output.data.0 as *mut u8)
+                            .wrapping_add(output.byte_offset).cast(),
                         len: output.byte_size(),
                     },
                 })
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
+            input_views,
             inputs,
             outputs,
             requested_outputs: None,
             scratch: None,
+            resources: None,
+            native_code: None,
         })
     }
 
     pub(super) fn dynamic(
-        inputs: &[TensorView<'_>],
+        inputs: &'a [TensorView<'a>],
         dtypes: &[DataType],
         requested: &[bool],
     ) -> Result<Self> {
@@ -493,7 +527,7 @@ pub(super) struct HostValueInfo {
     id: ValueId,
     name: CString,
     type_info: HostTypeInfo,
-    initializer: Option<Box<HostOrtValue>>,
+    initializer: Option<Arc<HostInitializer>>,
     producer: Option<*const ort::OrtNode>,
     is_constant_initializer: bool,
 }
@@ -529,6 +563,7 @@ pub(super) struct HostNode {
 
 #[repr(C)]
 pub(super) struct HostGraph {
+    pub(super) resource_domain: Option<crate::resources::ResourceDomain>,
     ir_version: i64,
     model_metadata: Arc<[onnx_runtime_ir::onnx::StringStringEntryProto]>,
     opsets: Vec<(CString, i64)>,
@@ -609,6 +644,8 @@ impl HostSupportInfo {
 
 /// Model metadata and lexical bindings inherited by one projected scope.
 struct HostGraphScope<'a> {
+    initializer_resolver: Option<&'a dyn onnx_runtime_optimizer::InitializerResolver>,
+    resource_domain: Option<crate::resources::ResourceDomain>,
     opsets: &'a HashMap<String, u64>,
     values: &'a HashMap<String, *const ort::OrtValueInfo>,
     ir_version: Option<i64>,
@@ -658,7 +695,26 @@ fn projected_value_names<'a>(
 }
 
 impl HostGraph {
-    pub(super) fn new(graph: &Graph) -> std::result::Result<Self, String> {
+    /// Byte and OrtValue owners outlive every compiled state/info callback.
+    /// Payloads were restricted to this projection's actual closed dependencies.
+    pub(super) fn retain_initializer_owners(&self, out: &mut Vec<Arc<HostInitializer>>) {
+        out.extend(
+            self.values
+                .values()
+                .filter_map(|value| value.initializer.clone()),
+        );
+        for node in &self.nodes {
+            for (_, child) in &node.subgraphs {
+                child.retain_initializer_owners(out);
+            }
+        }
+    }
+
+    pub(super) fn new(
+        graph: &Graph,
+        resource_domain: Option<crate::resources::ResourceDomain>,
+        initializer_resolver: Option<&dyn onnx_runtime_optimizer::InitializerResolver>,
+    ) -> std::result::Result<Self, String> {
         let order = graph.topological_order().map_err(|err| {
             format!("cannot expose graph to plugin because topological ordering failed: {err}")
         })?;
@@ -669,10 +725,12 @@ impl HostGraph {
             graph.outputs.clone(),
             0,
             HostGraphScope {
+                initializer_resolver,
                 opsets: &HashMap::new(),
                 values: &HashMap::new(),
                 ir_version: None,
                 model_metadata: graph.model_metadata_props.clone(),
+                resource_domain,
             },
         )
     }
@@ -680,6 +738,8 @@ impl HostGraph {
     pub(super) fn new_for_claim(
         graph: &Graph,
         claim: &SubgraphClaim,
+        resource_domain: Option<crate::resources::ResourceDomain>,
+        initializer_resolver: Option<&dyn onnx_runtime_optimizer::InitializerResolver>,
     ) -> std::result::Result<Self, String> {
         let selected: HashSet<NodeId> = claim.node_ids.iter().copied().collect();
         let order = graph
@@ -697,10 +757,12 @@ impl HostGraph {
             claim.output_values.clone(),
             0,
             HostGraphScope {
+                initializer_resolver,
                 opsets: &HashMap::new(),
                 values: &HashMap::new(),
                 ir_version: None,
                 model_metadata: graph.model_metadata_props.clone(),
+                resource_domain,
             },
         )
     }
@@ -723,12 +785,35 @@ impl HostGraph {
         let mut scope_opsets = inherited.opsets.clone();
         scope_opsets.extend(graph.opset_imports.clone());
         let names = projected_value_names(graph, inherited.values.keys())?;
+        // A claim exposes only its closed initializer dependencies. Keep the
+        // complete topology for capability discovery without retaining unrelated
+        // file sources in the eventual compiled runtime.
+        let captures = graph.captured_inputs_by_node();
+        let mut required: HashSet<ValueId> =
+            graph_inputs.iter().chain(&graph_outputs).copied().collect();
+        for &id in &order {
+            let node = graph.node(id);
+            required.extend(node.inputs.iter().flatten().copied());
+            required.extend(node.outputs.iter().flatten().copied());
+            if let Some(values) = captures.get(&id) {
+                required.extend(values.iter().copied());
+            }
+        }
         let mut values: HashMap<ValueId, Box<HostValueInfo>> = HashMap::new();
         for (value_id, value) in graph.values.iter() {
             let initializer = graph
                 .initializers
                 .get(&value_id)
-                .and_then(host_ort_value_for_weight);
+                .filter(|_| required.contains(&value_id))
+                .map(|weight| host_ort_value_for_weight(weight, inherited.initializer_resolver))
+                .transpose()
+                .map_err(|reason| {
+                    format!(
+                        "initializer {} ({value_id:?}): {reason}",
+                        names[&value_id].to_string_lossy()
+                    )
+                })?
+                .flatten();
             values.insert(
                 value_id,
                 Box::new(HostValueInfo {
@@ -851,10 +936,12 @@ impl HostGraph {
                         body.outputs.clone(),
                         depth + 1,
                         HostGraphScope {
+                            initializer_resolver: inherited.initializer_resolver,
                             opsets: &scope_opsets,
                             values: &lexical_values,
                             ir_version,
                             model_metadata: inherited.model_metadata.clone(),
+                            resource_domain: inherited.resource_domain.clone(),
                         },
                     )
                     .map_err(|reason| format!("node {node_id:?} subgraph {attribute}: {reason}"))?,
@@ -886,6 +973,7 @@ impl HostGraph {
         let initializers = graph
             .initializers
             .keys()
+            .filter(|v| required.contains(v))
             .filter_map(|v| values.get(v).map(|value| value_ptr(value)))
             .collect();
         let mut opsets = scope_opsets
@@ -903,6 +991,7 @@ impl HostGraph {
         Ok(Self {
             ir_version: ir_version.unwrap_or(0),
             model_metadata: inherited.model_metadata,
+            resource_domain: inherited.resource_domain,
             opsets,
             parent: ptr::null(),
             values,
@@ -1027,8 +1116,11 @@ pub(super) fn ort_api() -> *const ort::OrtApi {
     static API: OnceLock<ort::OrtApi> = OnceLock::new();
     API.get_or_init(|| ort::OrtApi {
         CreateStatus: Some(host_create_status),
+        GetErrorCode: Some(host_get_error_code),
+        GetErrorMessage: Some(host_get_error_message),
         ReleaseStatus: Some(host_release_status),
         GetEpApi: Some(host_get_ep_api),
+        GetExecutionProviderApi: Some(super::resources::get_api),
         GetOnnxTypeFromTypeInfo: Some(host_get_onnx_type_from_type_info),
         CastTypeInfoToTensorInfo: Some(host_cast_type_info_to_tensor_info),
         GetTensorElementType: Some(host_get_tensor_element_type),
@@ -1263,6 +1355,21 @@ unsafe extern "C" fn host_create_status(
     Box::into_raw(Box::new(HostStatus { code, msg })).cast::<ort::OrtStatus>()
 }
 
+unsafe extern "C" fn host_get_error_code(input: *const ort::OrtStatus) -> ort::OrtErrorCode {
+    if input.is_null() {
+        return ort::ORT_INVALID_ARGUMENT;
+    }
+    // SAFETY: this host's live status handles are Box<HostStatus>, read-only here.
+    unsafe { (*input.cast::<HostStatus>()).code }
+}
+unsafe extern "C" fn host_get_error_message(input: *const ort::OrtStatus) -> *const c_char {
+    if input.is_null() {
+        return c"status pointer is null; pass a live status before release".as_ptr();
+    }
+    // SAFETY: the borrowed message lives until ReleaseStatus consumes this handle.
+    unsafe { (*input.cast::<HostStatus>()).msg.as_ptr() }
+}
+
 unsafe extern "C" fn host_release_status(input: *mut ort::OrtStatus) {
     release_status(input);
 }
@@ -1274,7 +1381,7 @@ pub(super) fn release_status(input: *mut ort::OrtStatus) {
     }
 }
 
-fn status_error(message: &str) -> *mut ort::OrtStatus {
+pub(super) fn status_error(message: &str) -> *mut ort::OrtStatus {
     let sanitized = message.replace('\0', "\\0");
     let c = CString::new(sanitized).expect("sanitized status has no NUL");
     Box::into_raw(Box::new(HostStatus {
@@ -1811,6 +1918,19 @@ unsafe extern "C" fn host_get_tensor_mutable_data(
             "GetTensorMutableData failed: null value/output pointer; fix the plugin to pass valid ORT pointers",
         );
     }
+    // Reject immutable Arc-backed initializers through a shared borrow before
+    // ever forming &mut HostOrtValue; other readers may be on another thread.
+    unsafe {
+        *out = ptr::null_mut();
+    }
+    if matches!(
+        &ort_value_from_ptr(value).storage,
+        HostOrtValueStorage::Retained(_) | HostOrtValueStorage::Strings(_)
+    ) {
+        return status_error(
+            "GetTensorMutableData failed: read-only initializer storage has no mutable pointer; read it with GetTensorData or GetStringTensorContent",
+        );
+    }
     let data = ort_value_from_mut_ptr(value).data_mut_ptr();
     if data.is_null() {
         // Reporting success while handing back null would invite the caller to
@@ -1875,9 +1995,7 @@ unsafe extern "C" fn host_value_info_get_initializer_value(
     let init = value_from_ptr(value_info)
         .initializer
         .as_deref()
-        .map_or(ptr::null(), |v| {
-            (v as *const HostOrtValue).cast::<ort::OrtValue>()
-        });
+        .map_or(ptr::null(), HostInitializer::as_ort_value);
     // SAFETY: out is checked non-null and returned pointer borrows HostValueInfo.
     unsafe {
         *value = init;
@@ -2531,7 +2649,7 @@ unsafe extern "C" fn host_kernel_context_input_count(
         return status_error("KernelContext_GetInputCount: null context/output pointer");
     }
     unsafe {
-        *out = (&*context.cast::<HostKernelContext>()).inputs.len();
+        *out = (&*context.cast::<HostKernelContext>()).input_views.len();
     }
     ptr::null_mut()
 }
@@ -2695,6 +2813,484 @@ mod tests {
     use super::*;
     use onnx_runtime_ir::{Node, static_shape};
 
+    struct ColdResolver(Arc<onnx_runtime_loader::WeightStore>);
+    impl onnx_runtime_optimizer::InitializerResolver for ColdResolver {
+        fn bytes<'a>(&'a self, weight: &'a onnx_runtime_ir::WeightRef) -> Option<&'a [u8]> {
+            self.0.bytes(weight)
+        }
+        fn retained_bytes(
+            &self,
+            weight: &onnx_runtime_ir::WeightRef,
+        ) -> Option<onnx_runtime_ir::TensorBytes> {
+            self.0.retained_bytes(weight)
+        }
+    }
+    struct InitializerProbe {
+        owner: std::sync::Weak<HostInitializer>,
+        pointer: usize,
+        valid: std::sync::atomic::AtomicBool,
+        events: Mutex<Vec<&'static str>>,
+    }
+    impl InitializerProbe {
+        fn record(&self, event: &'static str) {
+            let valid = self.owner.upgrade().is_some_and(|value| {
+                value.data_ptr() as usize == self.pointer
+                    && value.byte_len() == 4
+                    && unsafe { std::slice::from_raw_parts(value.data_ptr().cast::<u8>(), 4) }
+                        == [1, 2, 3, 4]
+            });
+            self.valid.fetch_and(valid, Ordering::SeqCst);
+            self.events.lock().unwrap().push(event);
+        }
+    }
+    #[repr(C)]
+    struct InitializerFactory {
+        base: ort::OrtEpFactory,
+        probe: Arc<InitializerProbe>,
+    }
+    #[repr(C)]
+    struct InitializerEp {
+        base: ort::OrtEp,
+        probe: Arc<InitializerProbe>,
+    }
+    unsafe extern "C" fn initializer_release_factory(
+        raw: *mut ort::OrtEpFactory,
+    ) -> ort::OrtStatusPtr {
+        let factory = unsafe { Box::from_raw(raw.cast::<InitializerFactory>()) };
+        factory.probe.record("factory");
+        ptr::null_mut()
+    }
+    unsafe extern "C" fn initializer_release_ep(_: *mut ort::OrtEpFactory, raw: *mut ort::OrtEp) {
+        let ep = unsafe { Box::from_raw(raw.cast::<InitializerEp>()) };
+        ep.probe.record("ep");
+    }
+    unsafe extern "C" fn initializer_release_infos(
+        raw: *mut ort::OrtEp,
+        infos: *mut *mut ort::OrtNodeComputeInfo,
+        len: usize,
+    ) {
+        unsafe {
+            (&*raw.cast::<InitializerEp>()).probe.record("infos");
+            for &info in std::slice::from_raw_parts(infos, len) {
+                drop(Box::from_raw(info));
+            }
+        }
+    }
+    unsafe extern "C" fn initializer_create_state(
+        _: *mut ort::OrtNodeComputeInfo,
+        _: *mut ort::OrtNodeComputeContext,
+        _: *mut *mut c_void,
+    ) -> ort::OrtStatusPtr {
+        ptr::null_mut()
+    }
+    unsafe extern "C" fn initializer_compute(
+        _: *mut ort::OrtNodeComputeInfo,
+        _: *mut c_void,
+        _: *mut ort::OrtKernelContext,
+    ) -> ort::OrtStatusPtr {
+        ptr::null_mut()
+    }
+    unsafe extern "C" fn initializer_release_state(
+        _: *mut ort::OrtNodeComputeInfo,
+        state: *mut c_void,
+    ) {
+        let probe = unsafe { Box::from_raw(state.cast::<Arc<InitializerProbe>>()) };
+        probe.record("state");
+    }
+    #[test]
+    fn cold_initializer_owners_survive_model_projection_and_all_runtime_release_callbacks() {
+        use super::super::runtime::{PluginKernelShared, PluginRuntime};
+        use onnx_runtime_ir::{TensorData, WeightRef};
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{
+            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+        };
+        for external in [false, true] {
+            let manager = ProcessMemoryManager::new().unwrap();
+            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                DeviceKey::HOST,
+                0,
+                1024,
+                0,
+            )));
+            let authority = manager
+                .register_authority(
+                    DeviceKey::HOST,
+                    "cold actual books",
+                    Arc::new(()),
+                    books.clone(),
+                )
+                .unwrap();
+            let domain = crate::resources::ResourceDomain::new(&manager);
+            let funding = domain
+                .register_funding(authority, "cold original maps")
+                .unwrap();
+            let token = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path =
+                std::env::temp_dir().join(format!("nxrt-cold-{}-{token}.bin", std::process::id()));
+            let unused_path = path.with_extension("unused");
+            std::fs::write(&path, [0, 0, 1u8, 2, 3, 4, 0, 0]).unwrap();
+            std::fs::write(&unused_path, [9u8; 8]).unwrap();
+            let mut store = onnx_runtime_loader::WeightStore::with_mapping_admission(Arc::new(
+                crate::sources::ResourceMappingAdmission::new(funding).unwrap(),
+            ));
+            store.map_external(&path).unwrap();
+            store.map_external(&unused_path).unwrap();
+            let weight = if external {
+                WeightRef::External {
+                    path: path.clone(),
+                    offset: 2,
+                    length: 4,
+                    dtype: DataType::Uint8,
+                    dims: vec![4],
+                }
+            } else {
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Uint8,
+                    vec![4],
+                    vec![1, 2, 3, 4],
+                )))
+            };
+            let pointer = store.retained_bytes(&weight).unwrap().as_ptr() as usize;
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 29);
+            let x = graph.create_named_value("x", DataType::Uint8, static_shape([4]));
+            graph.add_input(x);
+            let w = graph.create_named_value("w", DataType::Uint8, static_shape([4]));
+            graph.initializers.insert(w, weight);
+            let z = graph.create_named_value("z", DataType::Uint8, static_shape([4]));
+            graph.add_output(z);
+            let unused = graph.create_named_value("unused", DataType::Uint8, static_shape([4]));
+            graph.initializers.insert(
+                unused,
+                WeightRef::External {
+                    path: unused_path.clone(),
+                    offset: 0,
+                    length: 4,
+                    dtype: DataType::Uint8,
+                    dims: vec![4],
+                },
+            );
+            let other = graph.create_named_value("other", DataType::Uint8, static_shape([4]));
+            graph.add_output(other);
+            graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(w)], vec![z]));
+            graph.insert_node(Node::new(
+                NodeId(1),
+                "Add",
+                vec![Some(x), Some(unused)],
+                vec![other],
+            ));
+            let resolver = ColdResolver(Arc::new(store));
+            let host = HostGraph::new(&graph, Some(domain.clone()), Some(&resolver)).unwrap();
+            let claim = SubgraphClaim {
+                ep_id: EpId(0),
+                node_ids: vec![NodeId(0)],
+                input_values: vec![x],
+                output_values: vec![z],
+                meta_def: None,
+            };
+            let claimed =
+                HostGraph::new_for_claim(&graph, &claim, Some(domain), Some(&resolver)).unwrap();
+            let mut owners = Vec::new();
+            claimed.retain_initializer_owners(&mut owners);
+            assert_eq!(
+                owners.len(),
+                1,
+                "unclaimed file owners must not escape compilation"
+            );
+            assert_eq!(
+                owners[0].data_ptr() as usize,
+                pointer,
+                "projection must retain original bytes without copy or remap"
+            );
+            assert!(matches!(
+                owners[0].storage,
+                HostOrtValueStorage::Retained(_)
+            ));
+            let probe = Arc::new(InitializerProbe {
+                owner: Arc::downgrade(&owners[0]),
+                pointer,
+                valid: std::sync::atomic::AtomicBool::new(true),
+                events: Mutex::new(Vec::new()),
+            });
+            let mut factory = Box::new(InitializerFactory {
+                base: unsafe { std::mem::zeroed() },
+                probe: probe.clone(),
+            });
+            factory.base.ReleaseEp = Some(initializer_release_ep);
+            let mut ep = Box::new(InitializerEp {
+                base: unsafe { std::mem::zeroed() },
+                probe: probe.clone(),
+            });
+            ep.base.ReleaseNodeComputeInfos = Some(initializer_release_infos);
+            let infos: Vec<_> = (0..2)
+                .map(|_| {
+                    Box::into_raw(Box::new(unsafe {
+                        std::mem::zeroed::<ort::OrtNodeComputeInfo>()
+                    }))
+                })
+                .collect();
+            let runtime = Arc::new(PluginRuntime {
+                initializer_owners: owners,
+                path: "cold-fixture".into(),
+                lib: super::super::code::NativeCodeImage::current_process(),
+                factory: Box::into_raw(factory).cast(),
+                ep: Box::into_raw(ep).cast(),
+                release_factory: Some(initializer_release_factory),
+                compute_infos: infos.clone(),
+            });
+            let (provider, _) = scratch_provider(1024);
+            let kernels: Vec<_> = infos
+                .into_iter()
+                .enumerate()
+                .map(|(index, info)| {
+                    Arc::new(PluginKernelShared {
+                        runtime: runtime.clone(),
+                        info,
+                        create_state: initializer_create_state,
+                        compute: initializer_compute,
+                        release_state: Some(initializer_release_state),
+                        states: Mutex::new(HashMap::from([(
+                            std::thread::current().id(),
+                            Box::into_raw(Box::new(probe.clone())).cast(),
+                        )])),
+                        index,
+                        calls: std::sync::atomic::AtomicU64::new(0),
+                        device_label: Arc::from("fixture"),
+                        dynamic_output_dtypes: None,
+                        host_provider: provider.clone(),
+                        resource_domain: None,
+                        scratch_peak: Arc::new(AtomicUsize::new(0)),
+                    })
+                })
+                .collect();
+            drop(host);
+            drop(claimed);
+            drop(graph);
+            drop(resolver);
+            drop(runtime);
+            #[cfg(unix)]
+            std::fs::remove_file(&path).unwrap();
+            std::fs::remove_file(&unused_path).unwrap();
+            assert_eq!(
+                books.used(Tier::Host),
+                if external { 8 } else { 0 },
+                "only the original claimed mapping remains"
+            );
+            let mut kernels = kernels.into_iter();
+            drop(kernels.next().unwrap());
+            assert!(
+                probe.owner.upgrade().is_some(),
+                "remaining compute info still borrows initializer storage"
+            );
+            drop(kernels.next().unwrap());
+            drop(kernels);
+            assert!(probe.owner.upgrade().is_none());
+            assert!(probe.valid.load(Ordering::SeqCst));
+            assert_eq!(
+                *probe.events.lock().unwrap(),
+                ["state", "state", "infos", "ep", "factory"]
+            );
+            assert_eq!(books.used(Tier::Host), 0);
+            assert_eq!(manager.process_used(Tier::Host), 0);
+            #[cfg(not(unix))]
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    #[test]
+    fn external_initializer_projection_without_original_owner_fails_before_any_file_io() {
+        let weight = onnx_runtime_ir::WeightRef::External {
+            path: "/definitely/missing/nxrt-original-source.bin".into(),
+            offset: 0,
+            length: 4,
+            dtype: DataType::Uint8,
+            dims: vec![4],
+        };
+        let reason = match host_ort_value_for_weight(&weight, None) {
+            Ok(_) => panic!("unowned external bytes must not be remapped"),
+            Err(reason) => reason,
+        };
+        assert!(reason.contains("retained original backing") && reason.contains("retained_bytes"));
+    }
+
+    #[test]
+    fn retained_initializers_reject_short_packed_payloads_and_mutable_aliases() {
+        use onnx_runtime_ir::{TensorData, WeightRef};
+        for (dtype, dims, data) in [
+            (DataType::Float32, vec![2], vec![0; 4]),
+            (DataType::Int4, vec![3], vec![0; 1]),
+        ] {
+            let weight = WeightRef::Inline(Arc::new(TensorData::from_raw(dtype, dims, data)));
+            let reason = match host_ort_value_for_weight(&weight, None) {
+                Err(reason) => reason,
+                Ok(_) => {
+                    panic!("short immutable storage must not expose an out-of-bounds ABI pointer")
+                }
+            };
+            assert!(reason.contains("requires") && reason.contains("retained original backing"));
+        }
+        let weight = WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Uint8,
+            vec![4],
+            vec![1, 2, 3, 4],
+        )));
+        let owner = host_ort_value_for_weight(&weight, None).unwrap().unwrap();
+        let reader = owner.clone();
+        let thread = std::thread::spawn(move || {
+            assert_eq!(
+                unsafe { std::slice::from_raw_parts(reader.data_ptr().cast::<u8>(), 4) },
+                &[1, 2, 3, 4]
+            );
+        });
+        let mut output = std::ptr::NonNull::<c_void>::dangling().as_ptr();
+        let status =
+            unsafe { host_get_tensor_mutable_data(owner.as_ort_value().cast_mut(), &mut output) };
+        assert!(!status.is_null());
+        assert!(output.is_null());
+        release_status(status);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn retained_empty_initializer_accepts_overflowing_prefix_before_zero() {
+        let weight =
+            onnx_runtime_ir::WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                DataType::Uint8,
+                vec![usize::MAX / 2, 3, 0],
+                Vec::new(),
+            )));
+        let value = host_ort_value_for_weight(&weight, None).unwrap().unwrap();
+        assert_eq!(value.byte_len(), 0);
+        assert!(matches!(value.storage, HostOrtValueStorage::Retained(_)));
+    }
+
+    fn model_domain() -> crate::resources::ResourceDomain {
+        use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+        let manager = ProcessMemoryManager::new().unwrap();
+        let authority = manager
+            .register_authority(
+                onnx_runtime_memory_api::DeviceKey::HOST,
+                "graph model authority",
+                Arc::new(()),
+                Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                    onnx_runtime_memory_api::DeviceKey::HOST,
+                    0,
+                    128,
+                    0,
+                ))),
+            )
+            .unwrap();
+        {
+            let domain = crate::resources::ResourceDomain::new(&manager);
+            domain
+                .register_funding(authority, "graph native resources")
+                .unwrap();
+            domain
+        }
+    }
+
+    #[test]
+    fn compute_borrows_original_provenance_and_applies_input_output_offsets_once() {
+        let source = [10u8, 20, 30, 40, 50];
+        let shape = [2usize];
+        let stride = [1i64];
+        let tag = crate::TensorBacking::ExternalMmap(crate::ExternalMmapRegion {
+            mapping_id: 7,
+            offset: 4096,
+            len: source.len(),
+        });
+        let inputs = [
+            TensorView::new(
+                crate::DevicePtr(source.as_ptr().cast()),
+                DataType::Uint8,
+                &shape,
+                &stride,
+                onnx_runtime_ir::DeviceId::cpu(),
+            )
+            .with_byte_offset(1)
+            .with_backing(tag),
+            TensorView::absent(DataType::Uint8),
+        ];
+        let mut destination = [0xeeu8; 8];
+        let mut outputs = [TensorMut::new(
+            crate::DevicePtrMut(destination.as_mut_ptr().cast()),
+            DataType::Uint8,
+            &shape,
+            &stride,
+            onnx_runtime_ir::DeviceId::cpu(),
+        )
+        .with_byte_offset(3)];
+        let mut context = HostKernelContext::new(&inputs, &mut outputs).unwrap();
+        assert_eq!(
+            context.input_views.as_ptr(),
+            inputs.as_ptr(),
+            "no extra per-input provenance allocation/copy"
+        );
+        assert_eq!(context.input_views[0].backing, tag);
+        assert_eq!(context.input_views[0].byte_offset, 1);
+        let api = unsafe { &*ort_api() };
+        let raw = (&mut context as *mut HostKernelContext).cast();
+        unsafe {
+            let mut count = 0;
+            assert!(api.KernelContext_GetInputCount.unwrap()(raw, &mut count).is_null());
+            assert_eq!(count, 2);
+            let mut input = ptr::null();
+            assert!(api.KernelContext_GetInput.unwrap()(raw, 0, &mut input).is_null());
+            let mut data = ptr::null();
+            assert!(api.GetTensorData.unwrap()(input, &mut data).is_null());
+            assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(), 2), &[20, 30]);
+            assert!(api.KernelContext_GetInput.unwrap()(raw, 1, &mut input).is_null());
+            assert!(input.is_null(), "omitted input keeps its positional slot");
+            let dims = [2i64];
+            let mut output = ptr::null_mut();
+            assert!(
+                api.KernelContext_GetOutput.unwrap()(
+                    raw,
+                    0,
+                    dims.as_ptr(),
+                    dims.len(),
+                    &mut output
+                )
+                .is_null()
+            );
+            let mut writable = ptr::null_mut();
+            assert!(api.GetTensorMutableData.unwrap()(output, &mut writable).is_null());
+            *writable.cast::<u8>() = 77;
+            *writable.cast::<u8>().add(1) = 88;
+        }
+        drop(context);
+        assert_eq!(destination, [0xee, 0xee, 0xee, 77, 88, 0xee, 0xee, 0xee]);
+    }
+
+    #[test]
+    fn status_code_and_message_are_readable_through_public_ort_api() {
+        let api = unsafe { &*ort_api() };
+        unsafe {
+            let status = api.CreateStatus.unwrap()(
+                ort::ORT_INVALID_ARGUMENT,
+                c"native arena has no prepared Step scope; prepare resources before execution"
+                    .as_ptr(),
+            );
+            assert_eq!(api.GetErrorCode.unwrap()(status), ort::ORT_INVALID_ARGUMENT);
+            let text = api.GetErrorMessage.unwrap()(status);
+            assert_eq!(
+                CStr::from_ptr(text).to_str().unwrap(),
+                "native arena has no prepared Step scope; prepare resources before execution"
+            );
+            assert_eq!(text, api.GetErrorMessage.unwrap()(status));
+            api.ReleaseStatus.unwrap()(status);
+            api.ReleaseStatus.unwrap()(ptr::null_mut());
+            assert_eq!(
+                api.GetErrorCode.unwrap()(ptr::null()),
+                ort::ORT_INVALID_ARGUMENT
+            );
+            assert!(!api.GetErrorMessage.unwrap()(ptr::null()).is_null());
+        }
+    }
+
     #[test]
     fn live_unnamed_values_have_unique_stable_ort_identities_across_claims() {
         let mut graph = Graph::new();
@@ -2723,8 +3319,12 @@ mod tests {
             output_values: vec![y],
             meta_def: None,
         };
-        let host = HostGraph::new(&graph).unwrap();
-        let selected = HostGraph::new_for_claim(&graph, &claim).unwrap();
+        let domain = model_domain();
+        let host = HostGraph::new(&graph, Some(domain.clone()), None).unwrap();
+        let selected =
+            HostGraph::new_for_claim(&graph, &claim, host.resource_domain.clone(), None).unwrap();
+        assert!(domain.is_same_domain(host.resource_domain.as_ref().unwrap()));
+        assert!(domain.is_same_domain(selected.resource_domain.as_ref().unwrap()));
         let fused = HostNode::fused(&graph, &claim, 0).unwrap();
         let names: HashSet<_> = host
             .values
@@ -2770,7 +3370,7 @@ mod tests {
         graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(x)], vec![y]));
         graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(y)], vec![z]));
         graph.add_output(z);
-        let host = HostGraph::new(&graph).unwrap();
+        let host = HostGraph::new(&graph, None, None).unwrap();
         assert_eq!(host.nodes[0].inputs[0], value_ptr(&host.values[&x]));
         assert_eq!(host.nodes[1].inputs[0], value_ptr(&host.values[&y]));
         assert_ne!(host.values[&x].name, host.values[&y].name);
@@ -2781,7 +3381,8 @@ mod tests {
         let mut root = Graph::new();
         let outer = root.create_named_value("__nxrt_value_0", DataType::Float32, static_shape([1]));
         root.add_input(outer);
-        let root_host = HostGraph::new(&root).unwrap();
+        let domain = model_domain();
+        let root_host = HostGraph::new(&root, Some(domain.clone()), None).unwrap();
         let lexical = HashMap::from([(
             "__nxrt_value_0".into(),
             value_ptr(&root_host.values[&outer]),
@@ -2824,13 +3425,20 @@ mod tests {
             child.outputs.clone(),
             1,
             HostGraphScope {
+                initializer_resolver: None,
                 opsets: &root.opset_imports,
                 values: &lexical,
                 ir_version: None,
                 model_metadata: root.model_metadata_props.clone(),
+                resource_domain: root_host.resource_domain.clone(),
             },
         )
         .unwrap();
+        assert!(domain.is_same_domain(child_host.resource_domain.as_ref().unwrap()));
+        assert_eq!(child_host.nodes[0].subgraphs.len(), 2);
+        for (_, nested) in &child_host.nodes[0].subgraphs {
+            assert!(domain.is_same_domain(nested.resource_domain.as_ref().unwrap()));
+        }
         assert_ne!(
             child_host.values[&anonymous].name,
             root_host.values[&outer].name
@@ -2846,7 +3454,7 @@ mod tests {
         let mut graph = Graph::new();
         graph.create_named_value("same", DataType::Float32, static_shape([1]));
         graph.create_named_value("same", DataType::Float32, static_shape([1]));
-        let reason = HostGraph::new(&graph).err().unwrap();
+        let reason = HostGraph::new(&graph, None, None).err().unwrap();
         assert!(reason.contains("duplicate value name \"same\""), "{reason}");
     }
 
@@ -2868,7 +3476,7 @@ mod tests {
             },
         )
         .collect();
-        let host = HostGraph::new(&graph).unwrap();
+        let host = HostGraph::new(&graph, None, None).unwrap();
         // SAFETY: use only this host's valid API handles; every returned status,
         // metadata owner and allocation is released by its paired callback.
         unsafe {
@@ -2949,7 +3557,7 @@ mod tests {
                     .into(),
                 ),
             );
-            let host = HostGraph::new(&graph).unwrap();
+            let host = HostGraph::new(&graph, None, None).unwrap();
             let mut constant = !expected;
             assert!(
                 unsafe {
@@ -3138,7 +3746,7 @@ mod tests {
             .subgraphs
             .insert((node, "then_branch".into()), body.clone());
         graph.subgraphs.insert((node, "else_branch".into()), body);
-        let host = HostGraph::new(&graph).unwrap();
+        let host = HostGraph::new(&graph, None, None).unwrap();
         let parent = (&*host.nodes[0] as *const HostNode).cast::<ort::OrtNode>();
         // Moving the outer owner must not invalidate child or parent pointers.
         let moved = Box::new(host);
@@ -3202,7 +3810,7 @@ mod tests {
             vec![z],
         ));
 
-        let host = HostGraph::new(&graph).expect("host graph");
+        let host = HostGraph::new(&graph, None, None).expect("host graph");
         let mut count = 0usize;
         unsafe { host_graph_get_num_nodes(host.as_ort_graph(), &mut count) };
         assert_eq!(count, 2);

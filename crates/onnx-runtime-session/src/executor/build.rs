@@ -52,11 +52,19 @@ fn default_domain_scan_count(graph: &Graph) -> usize {
         .count()
 }
 
-pub(super) struct WeightStoreInitializerResolver(Arc<WeightStore>);
+pub(super) struct WeightStoreInitializerResolver<T>(pub(super) T);
 
-impl InitializerResolver for WeightStoreInitializerResolver {
+impl<T: std::borrow::Borrow<WeightStore> + Send + Sync> InitializerResolver
+    for WeightStoreInitializerResolver<T>
+{
+    fn retained_bytes(
+        &self,
+        weight: &onnx_runtime_ir::WeightRef,
+    ) -> Option<onnx_runtime_ir::TensorBytes> {
+        self.0.borrow().retained_bytes(weight)
+    }
     fn bytes<'a>(&'a self, weight: &'a onnx_runtime_ir::WeightRef) -> Option<&'a [u8]> {
-        self.0.bytes(weight)
+        self.0.borrow().bytes(weight)
     }
 }
 
@@ -1154,7 +1162,38 @@ impl Drop for PendingExecutorBuild<'_, '_> {
     }
 }
 
+struct BuildEnvironment {
+    node_state_scope: Option<Arc<NodeStateScope>>,
+    placement_mode: BuildPlacement,
+    fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+    execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
+}
+
+fn validate_native_execution_resources(
+    provider: &dyn ExecutionProvider,
+    resources: Option<&onnx_runtime_ep_api::resources::ExecutionResources>,
+) -> Result<()> {
+    if let Some(resources) = resources {
+        let domain = provider.resource_domain().ok_or_else(|| SessionError::Ep(onnx_runtime_ep_api::EpError::KernelFailed(format!("provider '{}' has no governed model domain for prepared native resources; configure its actual model memory resources before building this session", provider.name()))))?;
+        if !resources.uses_domain(domain) {
+            return Err(SessionError::Ep(
+                onnx_runtime_ep_api::EpError::KernelFailed(format!(
+                    "provider '{}' and prepared native resources belong to different model domains; prepare scopes from this provider's actual model domain",
+                    provider.name()
+                )),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Executor {
+    pub(crate) fn execution_resources(
+        &self,
+    ) -> Option<&Arc<onnx_runtime_ep_api::resources::ExecutionResources>> {
+        self.execution_resources.as_ref()
+    }
+
     pub(crate) fn host_tensor_allocator(&self) -> Result<crate::tensor::HostTensorAllocator> {
         if self.heterogeneous.is_some() {
             return Err(SessionError::Internal("host tensor allocation requires an explicit single host provider; mixed-provider sessions must select their host allocation owner explicitly".into()));
@@ -1188,6 +1227,9 @@ impl Executor {
         weights: Arc<WeightStore>,
         ep: Arc<dyn ExecutionProvider>,
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+        execution_resources: Option<
+            std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
+        >,
     ) -> Result<Self> {
         Self::build_with_mode(
             graph,
@@ -1196,6 +1238,7 @@ impl Executor {
             onnx_genai_runtime_config::runtime_config().require_cuda,
             hetero_placement_env_enabled(),
             fallback_ep,
+            execution_resources.clone(),
         )
     }
 
@@ -1204,6 +1247,9 @@ impl Executor {
         weights: Arc<WeightStore>,
         providers: crate::ExecutionProviderOrder,
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+        execution_resources: Option<
+            std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
+        >,
     ) -> Result<Self> {
         Self::build_ordered_with_mode(
             graph,
@@ -1212,6 +1258,7 @@ impl Executor {
             onnx_genai_runtime_config::runtime_config().require_cuda,
             hetero_placement_env_enabled(),
             fallback_ep,
+            execution_resources.clone(),
         )
     }
 
@@ -1222,6 +1269,9 @@ impl Executor {
         require_cuda: bool,
         hetero_enabled: bool,
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+        execution_resources: Option<
+            std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
+        >,
     ) -> Result<Self> {
         use crate::hetero::{PlacementDecision, ProviderPlacement};
         use onnx_runtime_ep_api::EpId;
@@ -1245,6 +1295,7 @@ impl Executor {
                 require_cuda,
                 hetero_enabled,
                 fallback_ep,
+                execution_resources.clone(),
             );
         }
         // Compiled EPContext artifacts are restored specifically on the primary
@@ -1253,7 +1304,15 @@ impl Executor {
             .next()
             .is_some()
         {
-            return Self::build_with_mode(graph, weights, primary, false, false, fallback_ep);
+            return Self::build_with_mode(
+                graph,
+                weights,
+                primary,
+                false,
+                false,
+                fallback_ep,
+                execution_resources.clone(),
+            );
         }
         if let Some(fallback) = &fallback_ep {
             validate_cpu_fallback(fallback.as_ref())?;
@@ -1272,6 +1331,7 @@ impl Executor {
                 },
                 fallback_ep.clone(),
                 None,
+                execution_resources.clone(),
             ) {
                 Ok(exec) => return Ok(exec),
                 Err(error @ SessionError::OrderedProviderDeclined { .. }) => {
@@ -1298,6 +1358,7 @@ impl Executor {
                 false,
                 hetero_enabled,
                 fallback_ep,
+                execution_resources.clone(),
             );
         }
         if split_eligible && hetero_enabled {
@@ -1319,7 +1380,15 @@ impl Executor {
                             || transfer.to.device_type == DeviceType::Cpu
                     }) =>
                 {
-                    Self::build_mixed(*plan, &graph, &weights, &slots, &cpu).map(Some)
+                    Self::build_mixed(
+                        *plan,
+                        &graph,
+                        &weights,
+                        &slots,
+                        &cpu,
+                        execution_resources.clone(),
+                    )
+                    .map(Some)
                 }
                 Ok(_) => Ok(None),
                 Err(error) => Err(error),
@@ -1346,9 +1415,18 @@ impl Executor {
                 },
                 fallback_ep,
                 None,
+                execution_resources.clone(),
             )
         } else if let Some(cpu) = fallback_ep {
-            Self::build_with_mode(graph, weights, cpu, false, false, None)
+            Self::build_with_mode(
+                graph,
+                weights,
+                cpu,
+                false,
+                false,
+                None,
+                execution_resources.clone(),
+            )
         } else {
             Err(primary_decline.ok_or_else(|| {
                 SessionError::Internal(
@@ -1364,6 +1442,9 @@ impl Executor {
         weights: Arc<WeightStore>,
         ep: Arc<dyn ExecutionProvider>,
         require_cuda: bool,
+        execution_resources: Option<
+            std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
+        >,
     ) -> Result<Self> {
         Self::build_with_mode(
             graph,
@@ -1372,6 +1453,7 @@ impl Executor {
             require_cuda,
             hetero_placement_env_enabled(),
             None,
+            execution_resources.clone(),
         )
     }
 
@@ -1380,8 +1462,19 @@ impl Executor {
         graph: Graph,
         weights: Arc<WeightStore>,
         ep: Arc<dyn ExecutionProvider>,
+        execution_resources: Option<
+            std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
+        >,
     ) -> Result<Self> {
-        Self::build_with_mode(graph, weights, ep, false, true, None)
+        Self::build_with_mode(
+            graph,
+            weights,
+            ep,
+            false,
+            true,
+            None,
+            execution_resources.clone(),
+        )
     }
 
     #[cfg(test)]
@@ -1400,10 +1493,16 @@ impl Executor {
             graph,
             weights,
             ep,
-            false,
-            true,
-            None,
-            Some(child_scope),
+            BuildEnvironment {
+                placement_mode: BuildPlacement {
+                    require_cuda: false,
+                    hetero_enabled: true,
+                    ordered_probe: false,
+                },
+                fallback_ep: None,
+                node_state_scope: Some(child_scope),
+                execution_resources: None,
+            },
         )?;
         Ok((exec, parent_scope.ensure_inventory()))
     }
@@ -1415,15 +1514,22 @@ impl Executor {
         require_cuda: bool,
         hetero_enabled: bool,
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+        execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     ) -> Result<Self> {
         Self::build_with_mode_and_state(
             graph,
             weights,
             ep,
-            require_cuda,
-            hetero_enabled,
-            fallback_ep,
-            None,
+            BuildEnvironment {
+                placement_mode: BuildPlacement {
+                    require_cuda,
+                    hetero_enabled,
+                    ordered_probe: false,
+                },
+                fallback_ep,
+                node_state_scope: None,
+                execution_resources,
+            },
         )
     }
 
@@ -1433,15 +1539,22 @@ impl Executor {
         ep: Arc<dyn ExecutionProvider>,
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
         state: Arc<NodeStateScope>,
+        execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     ) -> Result<Self> {
         Self::build_with_mode_and_state(
             graph,
             weights,
             ep,
-            onnx_genai_runtime_config::runtime_config().require_cuda,
-            hetero_placement_env_enabled(),
-            fallback_ep,
-            Some(state),
+            BuildEnvironment {
+                placement_mode: BuildPlacement {
+                    require_cuda: onnx_genai_runtime_config::runtime_config().require_cuda,
+                    hetero_enabled: hetero_placement_env_enabled(),
+                    ordered_probe: false,
+                },
+                fallback_ep,
+                node_state_scope: Some(state),
+                execution_resources,
+            },
         )
     }
 
@@ -1449,11 +1562,19 @@ impl Executor {
         mut graph: Graph,
         weights: Arc<WeightStore>,
         ep: Arc<dyn ExecutionProvider>,
-        require_cuda: bool,
-        hetero_enabled: bool,
-        fallback_ep: Option<Arc<dyn ExecutionProvider>>,
-        node_state_scope: Option<Arc<NodeStateScope>>,
+        environment: BuildEnvironment,
     ) -> Result<Self> {
+        let BuildEnvironment {
+            placement_mode,
+            fallback_ep,
+            node_state_scope,
+            execution_resources,
+        } = environment;
+        let BuildPlacement {
+            require_cuda,
+            hetero_enabled,
+            ..
+        } = placement_mode;
         if let Some(fallback) = &fallback_ep {
             validate_cpu_fallback(fallback.as_ref())?;
         }
@@ -1479,7 +1600,14 @@ impl Executor {
             {
                 // Preserve ordinary mixed child execution. The logical parent
                 // must not later serialize this untransferred template state.
-                let exec = Self::build_mixed(*plan, &graph, &weights, &providers, &cpu)?;
+                let exec = Self::build_mixed(
+                    *plan,
+                    &graph,
+                    &weights,
+                    &providers,
+                    &cpu,
+                    execution_resources.clone(),
+                )?;
                 if let Some(scope) = &node_state_scope {
                     scope.mark_mixed_placement()?;
                 }
@@ -1498,6 +1626,7 @@ impl Executor {
             },
             fallback_ep,
             node_state_scope,
+            execution_resources.clone(),
         )
     }
 
@@ -1508,6 +1637,9 @@ impl Executor {
         placement: BuildPlacement,
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
         node_state_scope: Option<Arc<NodeStateScope>>,
+        execution_resources: Option<
+            std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
+        >,
     ) -> Result<Self> {
         ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
         let instance_id = issue_executor_instance_id()?;
@@ -1520,9 +1652,12 @@ impl Executor {
             ep,
             instance_id,
             &mut artifact_transaction,
-            placement,
-            fallback_ep,
-            node_state_scope,
+            BuildEnvironment {
+                placement_mode: placement,
+                fallback_ep,
+                execution_resources,
+                node_state_scope,
+            },
         );
         match build {
             Ok(mut exec) => {
@@ -1546,13 +1681,21 @@ impl Executor {
         weights: &Arc<WeightStore>,
         providers: &[crate::hetero::ProviderPlacement],
         cpu: &Arc<dyn ExecutionProvider>,
+        execution_resources: Option<
+            std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
+        >,
     ) -> Result<Self> {
         if graph.overridable_initializer_inputs().next().is_some() {
             return Err(SessionError::UnsupportedModel { reason: "heterogeneous execution does not support overridable initializer inputs; select a single provider declaring mutable parameter-default support or export immutable initializers".into() });
         }
         let planned_graph = plan.legalized_graph.as_deref().unwrap_or(graph).clone();
-        let heterogeneous =
-            crate::hetero::HeterogeneousExecutor::build(plan, graph, weights, providers)?;
+        let heterogeneous = crate::hetero::HeterogeneousExecutor::build(
+            plan,
+            graph,
+            weights,
+            providers,
+            execution_resources.clone(),
+        )?;
         // No whole-model CPU kernels, weights or activations in the coordinator.
         let mut coordinator = Self::build_with_mode(
             Graph::new(),
@@ -1561,6 +1704,7 @@ impl Executor {
             false,
             false,
             None,
+            execution_resources.clone(),
         )?;
         eprintln!(
             "[onnx-genai-info] heterogeneous placement: {}",
@@ -1581,10 +1725,15 @@ impl Executor {
         mut ep: Arc<dyn ExecutionProvider>,
         instance_id: ExecutorInstanceId,
         artifact_transaction: &mut ExecutorArtifactBuildTransaction,
-        placement_mode: BuildPlacement,
-        fallback_ep: Option<Arc<dyn ExecutionProvider>>,
-        node_state_scope: Option<Arc<NodeStateScope>>,
+        environment: BuildEnvironment,
     ) -> Result<Self> {
+        let BuildEnvironment {
+            node_state_scope,
+            placement_mode,
+            fallback_ep,
+            execution_resources,
+        } = environment;
+        validate_native_execution_resources(ep.as_ref(), execution_resources.as_deref())?;
         let execution_provider_fallback_report = Self::place_graph(
             &mut graph,
             &weights,
@@ -1594,6 +1743,7 @@ impl Executor {
             placement_mode,
             fallback_ep.as_ref(),
         )?;
+        validate_native_execution_resources(ep.as_ref(), execution_resources.as_deref())?;
         // Placement and provider passes may change the graph or selected provider.
         // Validate the actual executor contract as well as the pre-allocation guard.
         ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
@@ -1698,6 +1848,7 @@ impl Executor {
         let node_run_states = Arc::clone(&node_state_scope.registry);
         let (buffers, artifact_transaction) = pending_buffers.into_parts();
         let mut exec = Self {
+            execution_resources,
             instance_id,
             artifact_config,
             artifact_ownership: ExecutorArtifactOwnership::BuildTransaction,
@@ -1943,6 +2094,7 @@ impl Executor {
             Arc::clone(&self.weights),
             Arc::clone(&self.ep),
             self.fallback_ep.clone(),
+            self.execution_resources.clone(),
         )?;
         Ok(Some(sibling))
     }
@@ -1978,6 +2130,7 @@ impl Executor {
             Arc::clone(&self.weights),
             Arc::clone(&self.ep),
             self.fallback_ep.clone(),
+            self.execution_resources.clone(),
         )?;
         sibling.graph_slot = DeviceGraphSlot::Verify;
         // Pin the sibling's StepScoped workspace. The sibling ONLY ever runs the
@@ -3256,6 +3409,10 @@ impl Executor {
                 self.plan[i]
                     .graph_kernel
                     .then_some(onnx_runtime_ep_api::GraphKernelRequest {
+                        initializer_resolver: Some(&super::build::WeightStoreInitializerResolver(
+                            self.weights.as_ref(),
+                        )),
+                        execution_resources: self.execution_resources.as_ref(),
                         scope: onnx_runtime_ep_api::GraphKernelScope::Executor {
                             provider: self.artifact_config.provider(),
                             executor: self.artifact_config.executor(),

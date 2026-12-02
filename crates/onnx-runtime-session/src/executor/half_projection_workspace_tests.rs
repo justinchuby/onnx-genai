@@ -148,7 +148,7 @@ fn fixture(
     .with_workspace_pool(pool.clone())
     .unwrap();
     let ep = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-    let executor = Executor::build(graph(), Arc::new(WeightStore::new()), ep, None).unwrap();
+    let executor = Executor::build(graph(), Arc::new(WeightStore::new()), ep, None, None).unwrap();
     (executor, books, manager, pool)
 }
 

@@ -1,10 +1,12 @@
 //! Portable standalone DequantizePacked-29. GGML-derived decoding is covered
 //! by the MIT notice in onnx-runtime-quantization.
 
+#[cfg(test)]
+use onnx_runtime_ep_api::WorkspaceView;
 use onnx_runtime_ep_api::{
     CapacityRange, EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata,
     TensorMut, TensorView, WorkspaceExecutionPreparation, WorkspaceLayout, WorkspacePreparation,
-    WorkspaceRequirement, WorkspaceView,
+    WorkspaceRequirement,
 };
 use onnx_runtime_ir::dequantize_packed::{Format, Metadata};
 use onnx_runtime_ir::{DataType, DeviceType, Node};
@@ -100,15 +102,21 @@ impl Kernel for PackedKernel {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.execute_with_workspace(inputs, outputs, None)
+        self.execute_in_context(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         super::check_arity("DequantizePacked", inputs, outputs, 1, 1, 1)?;
         let x = &inputs[0];
         let y = &mut outputs[0];

@@ -114,8 +114,12 @@ fn execute(
 ) -> Vec<u32> {
     let mut backing = vec![u128::MAX; (req.capacity.minimum() as usize).div_ceil(16)];
     let mut y = Owned::zeros_f32(&[ROWS, H]);
-    k.execute_with_workspace(inputs, &mut [y.view_mut()], Some(view(&mut backing)))
-        .unwrap();
+    k.execute_in_context(
+        inputs,
+        &mut [y.view_mut()],
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view(&mut backing)), None),
+    )
+    .unwrap();
     assert!(y.to_f32().iter().all(|v| v.is_finite()));
     y.to_f32().into_iter().map(f32::to_bits).collect()
 }
@@ -298,7 +302,11 @@ fn logically_present_missing_bank_rejects_before_admission_and_clears_old_plan()
         assert!(k.prepared_projection.get().is_none());
         let mut y = Owned::f32(&[ROWS, H], &[37.; ROWS * H]);
         let error = k
-            .execute_with_workspace(&original, &mut [y.view_mut()], None)
+            .execute_in_context(
+                &original,
+                &mut [y.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+            )
             .unwrap_err();
         assert!(error.to_string().contains("absent or consumed"), "{error}");
         assert_eq!(y.to_f32(), [37.; ROWS * H]);
@@ -339,8 +347,12 @@ fn dense_cache_hits_leave_the_noncontiguous_copy_lane_untouched() {
     assert_eq!(regions[4].bytes(), H * 34);
     refine(&k, &inputs, &metadata);
     let mut y = Owned::zeros_f32(&[ROWS, H]);
-    k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(view(&mut backing)))
-        .unwrap();
+    k.execute_in_context(
+        &inputs,
+        &mut [y.view_mut()],
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view(&mut backing)), None),
+    )
+    .unwrap();
     assert_eq!(
         y.to_f32().into_iter().map(f32::to_bits).collect::<Vec<_>>(),
         expected
@@ -410,10 +422,13 @@ fn nonconstant_packed_banks_can_overlap_y_until_final_publication() {
                         &[H as i64, 1],
                         DeviceId::cpu(),
                     );
-                    k.execute_with_workspace(
+                    k.execute_in_context(
                         &inputs,
                         std::slice::from_mut(&mut y),
-                        Some(view(&mut scratch)),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(view(&mut scratch)),
+                            None,
+                        ),
                     )
                     .unwrap();
                     // SAFETY: execution is synchronous. Read scalar output
@@ -480,7 +495,11 @@ fn incomplete_composite_refuses_before_any_packed_hash_or_copy() {
                 bytes.map(|len| WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), len));
             let mut y = Owned::f32(&[ROWS, H], &[37.; ROWS * H]);
             let error = k
-                .execute_with_workspace(&inputs, &mut [y.view_mut()], workspace)
+                .execute_in_context(
+                    &inputs,
+                    &mut [y.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+                )
                 .unwrap_err();
             assert!(
                 error

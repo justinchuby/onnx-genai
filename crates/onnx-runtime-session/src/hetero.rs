@@ -1335,6 +1335,7 @@ impl HeterogeneousExecutor {
         graph: &Graph,
         weights: &Arc<WeightStore>,
         providers: &[ProviderPlacement],
+        execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     ) -> Result<Self> {
         let graph = plan
             .legalized_graph
@@ -1465,6 +1466,7 @@ impl HeterogeneousExecutor {
                     .iter()
                     .find(|entry| entry.provider.device_type() == DeviceType::Cpu)
                     .map(|entry| Arc::clone(&entry.provider)),
+                execution_resources.clone(),
             )?;
             partition_executors.push(PartitionExecutor {
                 partition: partition.clone(),
@@ -1928,7 +1930,7 @@ pub fn execute(
     providers: &[ProviderPlacement],
     inputs: &[(&str, &Tensor)],
 ) -> Result<Vec<Tensor>> {
-    HeterogeneousExecutor::build(plan.clone(), graph, weights, providers)?.run(inputs)
+    HeterogeneousExecutor::build(plan.clone(), graph, weights, providers, None)?.run(inputs)
 }
 
 #[cfg(test)]

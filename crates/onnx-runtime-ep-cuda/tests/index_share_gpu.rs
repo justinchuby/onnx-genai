@@ -465,7 +465,11 @@ fn run_gpu(
         .collect();
     let mut workspace_buffer = None;
     let workspace = workspace_view_for(kernel.as_ref(), &input_views, &mut workspace_buffer, ep)?;
-    let result = kernel.execute_with_workspace(&input_views, &mut out_views, workspace);
+    let result = kernel.execute_in_context(
+        &input_views,
+        &mut out_views,
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+    );
     drop(out_views);
     drop(input_views);
 
@@ -1087,7 +1091,11 @@ fn run_gpu_capture_replay(
     // capture eligibility.
     {
         let mut out_views = make_out_views(&mut out_buffers);
-        kernel.execute_with_workspace(&input_views, &mut out_views, workspace)?;
+        kernel.execute_in_context(
+            &input_views,
+            &mut out_views,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+        )?;
     }
     runtime.synchronize()?;
     assert!(
@@ -1124,7 +1132,11 @@ fn run_gpu_capture_replay(
             })?;
         }
         let mut out_views = make_out_views(&mut out_buffers);
-        let record = kernel.execute_with_workspace(&input_views, &mut out_views, workspace);
+        let record = kernel.execute_in_context(
+            &input_views,
+            &mut out_views,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+        );
         drop(out_views);
         // Always end capture to leave the stream clean, even on error.
         // SAFETY: `stream` is capturing; `graph_handle` is a valid out-pointer.
@@ -1460,7 +1472,11 @@ fn captured_replay_latches_capture_error_on_invalid_index() {
     {
         let mut out = make_out(&mut out_buffer);
         kernel
-            .execute_with_workspace(&input_views, &mut out, workspace)
+            .execute_in_context(
+                &input_views,
+                &mut out,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+            )
             .expect("warmup execute");
     }
     runtime.synchronize().expect("sync");
@@ -1497,7 +1513,11 @@ fn captured_replay_latches_capture_error_on_invalid_index() {
             })?;
         }
         let mut out = make_out(&mut out_buffer);
-        let record = kernel.execute_with_workspace(&input_views, &mut out, workspace);
+        let record = kernel.execute_in_context(
+            &input_views,
+            &mut out,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+        );
         drop(out);
         // SAFETY: `stream` is capturing; `graph_handle` is a valid out-pointer.
         let end = unsafe { cuStreamEndCapture(stream, &mut graph_handle) }

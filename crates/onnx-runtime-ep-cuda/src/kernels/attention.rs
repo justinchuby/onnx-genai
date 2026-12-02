@@ -418,7 +418,7 @@ impl BlasSoftmaxScratch {
     ) -> Result<Self> {
         let [scores, blas] = layout.bind(workspace).map_err(|error| {
             EpError::KernelFailed(format!(
-                "cuda_ep Attention: cannot bind prepared scores/cuBLASLt workspace: {error}; call workspace_requirement and execute_with_workspace using executor-prepared backing"
+                "cuda_ep Attention: cannot bind prepared scores/cuBLASLt workspace: {error}; call workspace_requirement and execute_in_context using executor-prepared backing"
             ))
         })?;
         Ok(Self {
@@ -1010,12 +1010,14 @@ impl Kernel for AttentionKernel {
         ))
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.run(inputs, outputs, workspace)
     }
 
@@ -1143,7 +1145,7 @@ mod tests {
                 Err(error) => error.to_string(),
             };
             assert!(
-                message.contains("cuda_ep Attention") && message.contains("execute_with_workspace"),
+                message.contains("cuda_ep Attention") && message.contains("execute_in_context"),
                 "{message}"
             );
         }

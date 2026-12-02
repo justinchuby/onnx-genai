@@ -1374,7 +1374,11 @@ fn matmul_nbits_gpu_accuracy4_m1_capture_replay_is_bit_exact() {
                     &output_strides,
                     device,
                 );
-                kernel.execute_with_workspace(&input_views, &mut [output_view], $view)
+                kernel.execute_in_context(
+                    &input_views,
+                    &mut [output_view],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new($view, None),
+                )
             }};
         }
         macro_rules! execute {

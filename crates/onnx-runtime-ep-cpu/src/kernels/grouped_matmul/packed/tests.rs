@@ -139,8 +139,12 @@ fn every_profile_and_strided_x_routes_match_previous_accumulation_bits() {
                     DevicePtrMut(backing.as_mut_ptr().cast()),
                     backing.len() * 16,
                 );
-                k.execute_with_workspace(&inputs, &mut [output.view_mut()], Some(lane))
-                    .unwrap();
+                k.execute_in_context(
+                    &inputs,
+                    &mut [output.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(lane), None),
+                )
+                .unwrap();
                 assert_eq!(
                     bits(output.to_f32()),
                     bits(expected.clone()),
@@ -178,8 +182,12 @@ fn short_or_misaligned_lane_refuses_before_value_reads_or_initialization() {
             )),
         ] {
             assert!(
-                k.execute_with_workspace(&inputs, &mut [y.view_mut()], lane)
-                    .is_err()
+                k.execute_in_context(
+                    &inputs,
+                    &mut [y.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(lane, None)
+                )
+                .is_err()
             );
             assert!(backing.iter().all(|&v| v == 0xaaaaaaaaaaaaaaaau128));
             assert_eq!(y.to_f32(), [123.; 8]);
@@ -428,8 +436,12 @@ fn one_retained_packed_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
             .unwrap();
         assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
         let workspace = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
-        k.execute_with_workspace(inputs, &mut [y.view_mut()], Some(workspace))
-            .unwrap();
+        k.execute_in_context(
+            inputs,
+            &mut [y.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
+        )
+        .unwrap();
         provider.deallocate_workspace(allocation).unwrap();
     }
     assert_eq!(
@@ -486,8 +498,12 @@ fn metadata_cache_refines_every_format_for_actual_rows_and_rejects_stale_geometr
                 DevicePtrMut(backing.as_mut_ptr().cast()),
                 req.capacity.minimum() as usize,
             );
-            k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(lane))
-                .unwrap();
+            k.execute_in_context(
+                &inputs,
+                &mut [y.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(lane), None),
+            )
+            .unwrap();
             assert_eq!(bits(y.to_f32()), bits(reference(&k, &inputs)));
         }
         let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
@@ -549,8 +565,15 @@ fn repeated_expert_occurrences_preserve_all_lanes_and_nonfinite_accumulation_bit
                         DevicePtrMut(backing.as_mut_ptr().cast()),
                         req.capacity.preferred() as usize,
                     );
-                    k.execute_with_workspace(&inputs, &mut [output.view_mut()], Some(lane))
-                        .unwrap();
+                    k.execute_in_context(
+                        &inputs,
+                        &mut [output.view_mut()],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(lane),
+                            None,
+                        ),
+                    )
+                    .unwrap();
                     assert_eq!(
                         bits(output.to_f32()),
                         bits(expected.clone()),
@@ -662,8 +685,15 @@ fn snapshot_tiles_keep_minimum_and_bound_preference_across_partial_and_tail_tile
                         DevicePtrMut(backing.as_mut_ptr().cast()),
                         capacity as usize,
                     );
-                    k.execute_with_workspace(&inputs, &mut [output.view_mut()], Some(lane))
-                        .unwrap();
+                    k.execute_in_context(
+                        &inputs,
+                        &mut [output.view_mut()],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(lane),
+                            None,
+                        ),
+                    )
+                    .unwrap();
                     assert_eq!(
                         bits(output.to_f32()),
                         expected,
@@ -727,8 +757,15 @@ fn snapshot_tiles_cpu_release_ab() {
                     for &capacity in &caps {
                         let lane =
                             WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), capacity);
-                        k.execute_with_workspace(&inputs, &mut [output.view_mut()], Some(lane))
-                            .unwrap();
+                        k.execute_in_context(
+                            &inputs,
+                            &mut [output.view_mut()],
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                Some(lane),
+                                None,
+                            ),
+                        )
+                        .unwrap();
                         let actual = bits(output.to_f32());
                         if let Some(expected) = &expected {
                             assert_eq!(&actual, expected);
@@ -754,10 +791,13 @@ fn snapshot_tiles_cpu_release_ab() {
                                     .require_ready()
                                     .unwrap(),
                                 );
-                                k.execute_with_workspace(
+                                k.execute_in_context(
                                     black_box(&inputs),
                                     &mut [output.view_mut()],
-                                    Some(lane),
+                                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                        Some(lane),
+                                        None,
+                                    ),
                                 )
                                 .unwrap();
                             }
@@ -869,8 +909,12 @@ fn snapshot_tiles_publish_after_all_shifted_alias_sources_and_tail_reads() {
                 let capacity = tile.workspace.requirement().capacity.minimum() as usize;
                 let mut backing = vec![0u128; capacity.div_ceil(16)];
                 let lane = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), capacity);
-                k.execute_with_workspace(&inputs, std::slice::from_mut(&mut out), Some(lane))
-                    .unwrap();
+                k.execute_in_context(
+                    &inputs,
+                    std::slice::from_mut(&mut out),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(lane), None),
+                )
+                .unwrap();
                 let actual = (0..28)
                     .map(|i| unsafe { destination.add(i * 4).cast::<f32>().read_unaligned() })
                     .collect();
@@ -903,7 +947,11 @@ fn preferred_snapshot_tile_validates_the_last_route_before_reading_any_x_or_bank
         req.capacity.preferred() as usize,
     );
     let error = k
-        .execute_with_workspace(&inputs, &mut [output.view_mut()], Some(lane))
+        .execute_in_context(
+            &inputs,
+            &mut [output.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(lane), None),
+        )
         .unwrap_err()
         .to_string();
     assert!(error.contains("group_indices[13] is 3"), "{error}");

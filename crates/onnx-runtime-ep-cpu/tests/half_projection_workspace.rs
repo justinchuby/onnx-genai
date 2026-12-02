@@ -102,7 +102,11 @@ fn half_projection_factories_declare_and_require_their_complete_operation_lane()
                 let short = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 47);
                 for loan in [None, Some(short)] {
                     let error = kernel
-                        .execute_with_workspace(&inputs, &mut [out.view_mut()], loan)
+                        .execute_in_context(
+                            &inputs,
+                            &mut [out.view_mut()],
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(loan, None),
+                        )
                         .unwrap_err()
                         .to_string();
                     assert!(
@@ -127,7 +131,14 @@ fn half_projection_factories_declare_and_require_their_complete_operation_lane()
                 for _ in 0..2 {
                     out = Tensor::floats(FloatDType::F16, &[2, 2], &[f32::NAN; 4]);
                     kernel
-                        .execute_with_workspace(&inputs, &mut [out.view_mut()], Some(lane))
+                        .execute_in_context(
+                            &inputs,
+                            &mut [out.view_mut()],
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                Some(lane),
+                                None,
+                            ),
+                        )
                         .unwrap();
                     assert_eq!(
                         out.to_f32(),
@@ -171,7 +182,11 @@ fn half_inputs_with_direct_f32_bias_output_need_no_half_lane() {
                 "proven widened/direct path never consumes blocked-half panels"
             );
             kernel
-                .execute_with_workspace(&inputs, &mut [out.view_mut()], None)
+                .execute_in_context(
+                    &inputs,
+                    &mut [out.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+                )
                 .unwrap();
             assert_eq!(out.to_f32(), [-2., 5., -2., 5.]);
         });
@@ -231,7 +246,11 @@ fn bias_aliasing_f32_output_uses_staging_and_keeps_original_bias_readable() {
                 "bias/output alias must exclude the zero-half-lane direct branch"
             );
             let error = kernel
-                .execute_with_workspace(&inputs, &mut [output(y.as_mut_ptr())], None)
+                .execute_in_context(
+                    &inputs,
+                    &mut [output(y.as_mut_ptr())],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+                )
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("workspace needs 48 bytes"), "{error}");
@@ -239,7 +258,11 @@ fn bias_aliasing_f32_output_uses_staging_and_keeps_original_bias_readable() {
             let mut storage = [MaybeUninit::<u128>::uninit(); 3];
             let lane = WorkspaceView::new(DevicePtrMut(storage.as_mut_ptr().cast()), 48);
             kernel
-                .execute_with_workspace(&inputs, &mut [output(y.as_mut_ptr())], Some(lane))
+                .execute_in_context(
+                    &inputs,
+                    &mut [output(y.as_mut_ptr())],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(lane), None),
+                )
                 .unwrap();
             assert_eq!(y, [-2., 5., -2., 5.]);
         });
@@ -256,10 +279,10 @@ fn direct_f32_output_rejects_oversized_buffer_before_writing() {
     let bias = Tensor::floats(FloatDType::F16, &[2], &[1.; 2]);
     let mut y = Tensor::floats(FloatDType::F32, &[3, 2], &[73.; 6]);
     let error = kernel
-        .execute_with_workspace(
+        .execute_in_context(
             &[a.view(), b.view(), bias.view()],
             &mut [y.view_mut()],
-            None,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
         )
         .unwrap_err()
         .to_string();
@@ -278,10 +301,10 @@ fn empty_direct_f32_output_accepts_zero_width_bias_without_workspace() {
     let bias = Tensor::floats(FloatDType::F16, &[0], &[]);
     let mut y = Tensor::floats(FloatDType::F32, &[2, 0], &[]);
     kernel
-        .execute_with_workspace(
+        .execute_in_context(
             &[a.view(), b.view(), bias.view()],
             &mut [y.view_mut()],
-            None,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
         )
         .unwrap();
     assert!(y.to_f32().is_empty());

@@ -138,10 +138,10 @@ fn run_case() {
         assert_eq!(origin, backing.as_mut_ptr());
         dispatch_ledger::reset();
         let offer = WorkspaceView::new(onnx_runtime_ep_api::DevicePtrMut(origin.cast()), available);
-        let result = kernel.execute_with_workspace(
+        let result = kernel.execute_in_context(
             &[a.view(), b.view(), bias.view()],
             &mut [output.view_mut()],
-            Some(offer),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(offer), None),
         );
         let bytes = unsafe { std::slice::from_raw_parts(origin.cast::<u8>(), backing.len() * 16) };
         if available < minimum {
@@ -195,10 +195,10 @@ fn run_case() {
     );
     let offer = WorkspaceView::new(onnx_runtime_ep_api::DevicePtrMut(origin.cast()), preferred);
     kernel
-        .execute_with_workspace(
+        .execute_in_context(
             &[a.view(), b.view(), bias.view()],
             &mut [alias],
-            Some(offer),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(offer), None),
         )
         .unwrap();
     let actual = a.to_f32();

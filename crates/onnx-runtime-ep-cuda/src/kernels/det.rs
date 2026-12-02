@@ -5,7 +5,7 @@ use cudarc::driver::{LaunchConfig, PushKernelArg};
 use onnx_runtime_ep_api::{
     CaptureSupport, DeviceId, EpError, Kernel, KernelFactory, OutputMetadata, Result,
     TensorMetadata, TensorMut, TensorView, WorkspaceLifetime, WorkspacePreparation,
-    WorkspaceRequirement, WorkspaceView, det,
+    WorkspaceRequirement, det,
 };
 use onnx_runtime_ir::{DataType, Node};
 
@@ -55,7 +55,11 @@ fn workspace_for(g: &det::Geometry) -> Result<WorkspaceRequirement> {
 
 impl Kernel for Det {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.execute_with_workspace(inputs, outputs, None)
+        self.execute_in_context(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
     }
 
     fn workspace_requirement(
@@ -71,12 +75,14 @@ impl Kernel for Det {
         workspace_for(&det::Geometry::from_shape(input.shape)?).map(WorkspacePreparation::Ready)
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let g = det::validate(inputs, outputs, self.opset)?;
         let x = &inputs[0];
         let y = &mut outputs[0];

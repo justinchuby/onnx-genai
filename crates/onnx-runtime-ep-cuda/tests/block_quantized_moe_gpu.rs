@@ -649,13 +649,16 @@ fn run_gpu_node(
     let workspace_bytes = usize::try_from(requirement.capacity.minimum())
         .map_err(|_| onnx_runtime_ep_api::EpError::KernelFailed("workspace too large".into()))?;
     let mut workspace = ep.allocate(workspace_bytes, requirement.alignment)?;
-    kernel.execute_with_workspace(
+    kernel.execute_in_context(
         &views,
         &mut [output_view],
-        Some(WorkspaceView::new(
-            DevicePtrMut(workspace.as_mut_ptr()),
-            workspace_bytes,
-        )),
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+            Some(WorkspaceView::new(
+                DevicePtrMut(workspace.as_mut_ptr()),
+                workspace_bytes,
+            )),
+            None,
+        ),
     )?;
     let mut output = vec![0u8; output_len * 4];
     // SAFETY: the destination exactly covers the f32 output allocation.
@@ -900,7 +903,7 @@ fn block_quantized_moe_rejects_raw_substituted_and_mutated_projection_views() {
     let output_strides = compute_contiguous_strides(&output_shape)
         .expect("fixture shape has representable contiguous strides");
     let run = |candidate: &[TensorView]| {
-        kernel.execute_with_workspace(
+        kernel.execute_in_context(
             candidate,
             &mut [TensorMut::new(
                 DevicePtrMut(output_ptr_mut),
@@ -909,10 +912,13 @@ fn block_quantized_moe_rejects_raw_substituted_and_mutated_projection_views() {
                 &output_strides,
                 ep.device_id(),
             )],
-            Some(WorkspaceView::new(
-                DevicePtrMut(workspace_ptr),
-                workspace_bytes,
-            )),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                Some(WorkspaceView::new(
+                    DevicePtrMut(workspace_ptr),
+                    workspace_bytes,
+                )),
+                None,
+            ),
         )
     };
 
@@ -1121,7 +1127,14 @@ fn block_quantized_moe_mixed_decode_capture_replays_without_fallback() {
     let workspace_view = || WorkspaceView::new(DevicePtrMut(workspace_ptr), workspace_bytes);
 
     kernel
-        .execute_with_workspace(&views, &mut [output_view()], Some(workspace_view()))
+        .execute_in_context(
+            &views,
+            &mut [output_view()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                Some(workspace_view()),
+                None,
+            ),
+        )
         .unwrap();
     runtime.synchronize().unwrap();
     let mut eager = vec![0u8; config.hidden * 4];
@@ -1150,7 +1163,11 @@ fn block_quantized_moe_mixed_decode_capture_replays_without_fallback() {
         )),
     ] {
         let error = kernel
-            .execute_with_workspace(&views, &mut [output_view()], offered)
+            .execute_in_context(
+                &views,
+                &mut [output_view()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(offered, None),
+            )
             .unwrap_err()
             .to_string();
         assert!(
@@ -1166,7 +1183,14 @@ fn block_quantized_moe_mixed_decode_capture_replays_without_fallback() {
     let synchronizations = runtime.forced_synchronization_count();
     let preparation = onnx_runtime_ep_cuda::block_quantized_moe_preparation_counts();
     let (warmed_result, host_allocations) = count_host_allocations(|| {
-        kernel.execute_with_workspace(&views, &mut [output_view()], Some(workspace_view()))
+        kernel.execute_in_context(
+            &views,
+            &mut [output_view()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                Some(workspace_view()),
+                None,
+            ),
+        )
     });
     warmed_result.unwrap();
     assert_eq!(host_allocations, 0, "warmed eager host allocations");
@@ -1189,7 +1213,14 @@ fn block_quantized_moe_mixed_decode_capture_replays_without_fallback() {
         )
         .unwrap();
     let error = kernel
-        .execute_with_workspace(&views, &mut [output_view()], Some(workspace_view()))
+        .execute_in_context(
+            &views,
+            &mut [output_view()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                Some(workspace_view()),
+                None,
+            ),
+        )
         .unwrap_err()
         .to_string();
     assert!(error.contains("real workspace owner"), "{error}");
@@ -1200,7 +1231,14 @@ fn block_quantized_moe_mixed_decode_capture_replays_without_fallback() {
     runtime.begin_graph_capture(&[kernel.as_ref()]).unwrap();
     let before_missing_pin = runtime.allocation_counts();
     let error = kernel
-        .execute_with_workspace(&views, &mut [output_view()], Some(workspace_view()))
+        .execute_in_context(
+            &views,
+            &mut [output_view()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                Some(workspace_view()),
+                None,
+            ),
+        )
         .unwrap_err()
         .to_string();
     assert!(error.contains("real workspace owner"), "{error}");
@@ -1213,7 +1251,14 @@ fn block_quantized_moe_mixed_decode_capture_replays_without_fallback() {
         .begin_graph_capture_with_resources(&[], vec![only_workspace_pin])
         .unwrap();
     let error = kernel
-        .execute_with_workspace(&views, &mut [output_view()], Some(workspace_view()))
+        .execute_in_context(
+            &views,
+            &mut [output_view()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                Some(workspace_view()),
+                None,
+            ),
+        )
         .unwrap_err()
         .to_string();
     assert!(
@@ -1234,7 +1279,14 @@ fn block_quantized_moe_mixed_decode_capture_replays_without_fallback() {
         .begin_graph_capture_with_resources(&[kernel.as_ref()], vec![workspace_pin])
         .unwrap();
     kernel
-        .execute_with_workspace(&views, &mut [output_view()], Some(workspace_view()))
+        .execute_in_context(
+            &views,
+            &mut [output_view()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                Some(workspace_view()),
+                None,
+            ),
+        )
         .unwrap();
     runtime.end_graph_capture().unwrap();
     assert_eq!(runtime.graph_segment_count().unwrap(), 1, "captures");
@@ -1429,7 +1481,14 @@ fn measure_captured_moe(
     let workspace_view = || WorkspaceView::new(DevicePtrMut(workspace_ptr), workspace_bytes);
 
     kernel
-        .execute_with_workspace(&views, &mut [output_view()], Some(workspace_view()))
+        .execute_in_context(
+            &views,
+            &mut [output_view()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                Some(workspace_view()),
+                None,
+            ),
+        )
         .unwrap();
     runtime.synchronize().unwrap();
     let workspace_pin = onnx_runtime_ep_api::DeviceGraphResource::for_workspace(
@@ -1442,7 +1501,14 @@ fn measure_captured_moe(
         .begin_graph_capture_with_resources(&[kernel.as_ref()], vec![workspace_pin])
         .unwrap();
     kernel
-        .execute_with_workspace(&views, &mut [output_view()], Some(workspace_view()))
+        .execute_in_context(
+            &views,
+            &mut [output_view()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                Some(workspace_view()),
+                None,
+            ),
+        )
         .unwrap();
     runtime.end_graph_capture().unwrap();
     assert_eq!(runtime.graph_segment_count().unwrap(), 1);
@@ -2071,13 +2137,16 @@ mod route_telemetry_impl {
             .and_then(onnx_runtime_ep_api::WorkspacePreparation::require_ready)?;
         let workspace_bytes = usize::try_from(requirement.capacity.minimum()).unwrap();
         let mut workspace = ep.allocate(workspace_bytes, requirement.alignment)?;
-        kernel.execute_with_workspace(
+        kernel.execute_in_context(
             &views,
             &mut [output_view],
-            Some(WorkspaceView::new(
-                DevicePtrMut(workspace.as_mut_ptr()),
-                workspace_bytes,
-            )),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                Some(WorkspaceView::new(
+                    DevicePtrMut(workspace.as_mut_ptr()),
+                    workspace_bytes,
+                )),
+                None,
+            ),
         )?;
         let mut output = vec![0u8; output_len * 4];
         // SAFETY: destination exactly covers the f32 output allocation.

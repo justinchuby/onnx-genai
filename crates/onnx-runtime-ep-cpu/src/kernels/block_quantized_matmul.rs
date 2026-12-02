@@ -634,12 +634,14 @@ impl Kernel for BlockQuantizedMatMulKernel {
         self.execute_prepared_projection(inputs, outputs, None)
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.execute_prepared_projection(inputs, outputs, workspace)
     }
 
@@ -679,7 +681,11 @@ impl BlockQuantizedMatMulKernel {
             .map(PreparedProjection::preparation)
             .transpose()?;
         let Some(preparation) = preparation else {
-            return self.execute_with_workspace(inputs, outputs, workspace);
+            return self.execute_in_context(
+                inputs,
+                outputs,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+            );
         };
         let provider = matches!(
             preparation,
@@ -697,7 +703,11 @@ impl BlockQuantizedMatMulKernel {
                 };
                 Ok(workspace)
             })?;
-        self.execute_with_workspace(inputs, outputs, resolved.view())
+        self.execute_in_context(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(resolved.view(), None),
+        )
     }
 
     fn metadata_rows(&self, inputs: &[TensorMetadata<'_>]) -> Result<usize> {

@@ -728,12 +728,14 @@ impl Kernel for IndexShareKernel {
         ))
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let workspace = workspace
             .ok_or_else(|| error("IndexShare requires executor-provided persistent workspace"))?;
         if !(6..=7).contains(&inputs.len()) {

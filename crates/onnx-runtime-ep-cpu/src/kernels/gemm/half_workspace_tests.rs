@@ -47,7 +47,11 @@ fn half_panels_require_the_complete_operation_loan_before_publication() {
         );
         for loan in [None, Some(short)] {
             let error = k
-                .execute_with_workspace(&inputs, &mut [out.view_mut()], loan)
+                .execute_in_context(
+                    &inputs,
+                    &mut [out.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(loan, None),
+                )
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("workspace needs 64 bytes"), "{error}");
@@ -57,14 +61,22 @@ fn half_panels_require_the_complete_operation_loan_before_publication() {
             onnx_runtime_ep_api::DevicePtrMut(storage.as_mut_ptr().cast()),
             64,
         );
-        k.execute_with_workspace(&inputs, &mut [out.view_mut()], Some(region))
-            .unwrap();
+        k.execute_in_context(
+            &inputs,
+            &mut [out.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(region), None),
+        )
+        .unwrap();
         assert_eq!(out.to_f32(), [6., 8., 8., 10.]);
         // Reuse the dirty lane with new source values, not a memoized payload.
         let a = make(&[3, 2], &[2., 4., 6., 8., 10., 12.]);
         out = Owned::f32(&[2, 2], &[f32::NAN; 4]);
-        k.execute_with_workspace(&[a.view(), b.view()], &mut [out.view_mut()], Some(region))
-            .unwrap();
+        k.execute_in_context(
+            &[a.view(), b.view()],
+            &mut [out.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(region), None),
+        )
+        .unwrap();
         assert_eq!(out.to_f32(), [12., 16., 16., 20.]);
     }
 }
@@ -166,8 +178,15 @@ fn nd_transposed_half_batches_reuse_one_ragged_panel_lane() {
                         "sequential batches share one lane rather than summing panel capacity"
                     );
                     let mut out = make(&y_shape, &vec![f32::NAN; batches * m * n]);
-                    k.execute_with_workspace(&inputs, &mut [out.view_mut()], Some(lane))
-                        .unwrap();
+                    k.execute_in_context(
+                        &inputs,
+                        &mut [out.view_mut()],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(lane),
+                            None,
+                        ),
+                    )
+                    .unwrap();
                     let values = if dtype == DataType::Float16 {
                         out.to_f16_as_f32()
                     } else {

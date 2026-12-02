@@ -454,8 +454,10 @@ impl Kernel for NonMaxSuppressionKernel {
         inputs: &[TensorView],
         requested_outputs: &[bool],
 
-        _workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<Vec<Option<KernelSizedOutput>>> {
+        let _workspace = kernel_execution_context.workspace();
+
         if requested_outputs != [true] {
             return Err(EpError::KernelFailed(format!(
                 "NonMaxSuppression: required selected_indices output must be present; got \
@@ -1783,7 +1785,7 @@ mod tests {
                 score.view(),
             ],
             &[true],
-            None,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
         )
         .unwrap();
         assert_eq!(NMS_SELECTION_RUNS.with(std::cell::Cell::get), 1);
@@ -1914,7 +1916,11 @@ mod tests {
         let output = NonMaxSuppressionKernel {
             center_point_box: 0,
         }
-        .execute_kernel_sized(&[boxes.view(), scores.view()], &[true], None)
+        .execute_kernel_sized(
+            &[boxes.view(), scores.view()],
+            &[true],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
         .unwrap();
         assert_eq!(output[0].as_ref().unwrap().shape, [0, 3]);
 
@@ -1931,7 +1937,7 @@ mod tests {
                 TensorView::absent(DataType::Float32),
             ],
             &[true],
-            None,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
         )
         .unwrap();
         assert_eq!(output[0].as_ref().unwrap().shape, [2, 3]);
@@ -1957,7 +1963,11 @@ mod tests {
         let error = NonMaxSuppressionKernel {
             center_point_box: 0,
         }
-        .execute_kernel_sized(&[view, scores.view()], &[true], None)
+        .execute_kernel_sized(
+            &[view, scores.view()],
+            &[true],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
         .unwrap_err();
         assert!(error.to_string().contains("host-only"));
         assert_eq!(NMS_SELECTION_RUNS.with(std::cell::Cell::get), 0);
