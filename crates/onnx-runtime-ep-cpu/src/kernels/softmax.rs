@@ -1220,12 +1220,14 @@ impl Kernel for SoftmaxKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.run(inputs, outputs, None)
     }
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.run(inputs, outputs, workspace)
     }
     fn supports_strided_input(&self, _input_idx: usize) -> bool {

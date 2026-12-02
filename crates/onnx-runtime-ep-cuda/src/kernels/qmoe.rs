@@ -1469,13 +1469,19 @@ impl Kernel for SharedQMoEKernel {
         self.0.execute(inputs, outputs)
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
-        self.0.execute_with_workspace(inputs, outputs, workspace)
+        let workspace = kernel_execution_context.workspace();
+
+        self.0.execute_in_context(
+            inputs,
+            outputs,
+            kernel_execution_context.for_workspace(workspace),
+        )
     }
     fn workspace_requirement(
         &self,
@@ -2042,12 +2048,14 @@ impl Kernel for QMoEKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.run(inputs, outputs, None)
     }
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.run(inputs, outputs, workspace)
     }
     fn workspace_requirement(

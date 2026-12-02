@@ -317,7 +317,11 @@ fn eager_shape_metadata_reuses_one_owner_without_private_allocations() {
         ] {
             assert!(
                 kernel
-                    .execute_with_workspace(&views, &mut output, invalid)
+                    .execute_in_context(
+                        &views,
+                        &mut output,
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(invalid, None)
+                    )
                     .is_err()
             );
             assert_eq!(
@@ -327,7 +331,11 @@ fn eager_shape_metadata_reuses_one_owner_without_private_allocations() {
             );
         }
         kernel
-            .execute_with_workspace(&views, &mut output, Some(view))
+            .execute_in_context(
+                &views,
+                &mut output,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+            )
             .unwrap();
         let after_first = runtime.transfer_counts();
         assert_eq!(
@@ -359,7 +367,11 @@ fn eager_shape_metadata_reuses_one_owner_without_private_allocations() {
             )
             .unwrap();
             kernel
-                .execute_with_workspace(&views, &mut output, fitted)
+                .execute_in_context(
+                    &views,
+                    &mut output,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(fitted, None),
+                )
                 .unwrap();
         }
         assert_eq!(
@@ -390,7 +402,11 @@ fn eager_shape_metadata_reuses_one_owner_without_private_allocations() {
             }
             let before = runtime.transfer_counts();
             let error = kernel
-                .execute_with_workspace(&views, &mut output, Some(view))
+                .execute_in_context(
+                    &views,
+                    &mut output,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+                )
                 .unwrap_err();
             assert!(error.to_string().contains(case.op), "{error}");
             assert_eq!(
@@ -403,7 +419,11 @@ fn eager_shape_metadata_reuses_one_owner_without_private_allocations() {
                     .unwrap();
             }
             kernel
-                .execute_with_workspace(&views, &mut output, Some(view))
+                .execute_in_context(
+                    &views,
+                    &mut output,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+                )
                 .unwrap();
         } else if case.op == "QLinearMatMul" {
             let mut updated = case.inputs.clone();
@@ -414,7 +434,11 @@ fn eager_shape_metadata_reuses_one_owner_without_private_allocations() {
                     .unwrap();
             }
             kernel
-                .execute_with_workspace(&views, &mut output, Some(view))
+                .execute_in_context(
+                    &views,
+                    &mut output,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+                )
                 .unwrap();
             let updated_expected = common::run_cpu(
                 case.op,
@@ -450,7 +474,11 @@ fn eager_shape_metadata_reuses_one_owner_without_private_allocations() {
                     .unwrap();
             }
             kernel
-                .execute_with_workspace(&views, &mut output, Some(view))
+                .execute_in_context(
+                    &views,
+                    &mut output,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+                )
                 .unwrap();
             let wanted = common::run_cpu(
                 case.op,
@@ -484,7 +512,11 @@ fn eager_shape_metadata_reuses_one_owner_without_private_allocations() {
             }
             let before = runtime.transfer_counts();
             let error = kernel
-                .execute_with_workspace(&views, &mut output, Some(view))
+                .execute_in_context(
+                    &views,
+                    &mut output,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+                )
                 .unwrap_err();
             assert!(error.to_string().contains("Resize"), "{error}");
             assert_eq!(
@@ -500,7 +532,11 @@ fn eager_shape_metadata_reuses_one_owner_without_private_allocations() {
         // A raw recording cannot bypass the kernel's eager-upload restriction.
         runtime.begin_graph_capture(&[]).unwrap();
         let error = kernel
-            .execute_with_workspace(&views, &mut output, Some(view))
+            .execute_in_context(
+                &views,
+                &mut output,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+            )
             .unwrap_err();
         assert!(error.to_string().contains("CUDA graph capture"), "{error}");
         runtime.abort_graph_capture().unwrap();

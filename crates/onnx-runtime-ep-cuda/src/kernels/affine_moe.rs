@@ -4,7 +4,6 @@ use cudarc::driver::{LaunchConfig, PushKernelArg};
 use onnx_runtime_ep_api::{
     CaptureSupport, EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata,
     TensorMut, TensorView, WorkspaceLayout, WorkspacePreparation, WorkspaceRequirement,
-    WorkspaceView,
 };
 use onnx_runtime_ir::routed_moe::{
     BankEncoding,
@@ -244,15 +243,21 @@ impl Kernel for Native {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.execute_with_workspace(inputs, outputs, None)
+        self.execute_in_context(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let metadata: Vec<_> = inputs
             .iter()
             .map(|t| TensorMetadata::new(t.dtype, t.shape, !t.is_absent()))

@@ -57,7 +57,11 @@ fn bf16_conv_runs_at_opset_11_when_semantics_match() {
         backing.len() * 16,
     );
     kernel
-        .execute_with_workspace(&inputs, &mut outputs, Some(workspace))
+        .execute_in_context(
+            &inputs,
+            &mut outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
+        )
         .unwrap();
 
     assert_eq!(output.to_f32(), vec![3.75, 6.25, 11.25, 13.75]);

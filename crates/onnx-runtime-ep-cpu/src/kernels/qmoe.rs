@@ -422,15 +422,21 @@ impl Kernel for QMoEKernel {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.execute_with_workspace(inputs, outputs, None)
+        self.execute_in_context(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.run_with_driver(
             inputs,
             outputs,
@@ -449,9 +455,11 @@ impl onnx_runtime_ep_api::routed_execution::RoutedProgram for QMoEKernel {
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
         driver: &mut dyn onnx_runtime_ep_api::routed_execution::RoutedDriver,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.run_with_driver(inputs, outputs, workspace, driver)
     }
 }
@@ -2989,10 +2997,13 @@ mod tests {
                             .require_ready()
                             .unwrap();
                         let err = kernel
-                            .execute_with_workspace(
+                            .execute_in_context(
                                 &inputs,
                                 &mut [output.view_mut()],
-                                Some(invalid),
+                                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                    Some(invalid),
+                                    None,
+                                ),
                             )
                             .unwrap_err();
                         assert!(err.to_string().contains("QMoE expert workspace"), "{err}");
@@ -3031,7 +3042,14 @@ mod tests {
                         let view =
                             WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr()), backing.len());
                         kernel
-                            .execute_with_workspace(&inputs, &mut [output.view_mut()], Some(view))
+                            .execute_in_context(
+                                &inputs,
+                                &mut [output.view_mut()],
+                                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                    Some(view),
+                                    None,
+                                ),
+                            )
                             .unwrap();
                         // Dense local weights must never initialize streamed-only storage.
                         // SAFETY: CPU backing is live and exclusively owned after execution.
@@ -3111,7 +3129,11 @@ mod tests {
         );
         assert!(
             kernel
-                .execute_with_workspace(&bad, &mut [y.view_mut()], Some(short))
+                .execute_in_context(
+                    &bad,
+                    &mut [y.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(short), None)
+                )
                 .unwrap_err()
                 .to_string()
                 .contains("QMoE expert workspace")
@@ -3124,7 +3146,11 @@ mod tests {
         );
         assert!(
             kernel
-                .execute_with_workspace(&original, &mut [y.view_mut()], Some(view))
+                .execute_in_context(
+                    &original,
+                    &mut [y.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None)
+                )
                 .unwrap_err()
                 .to_string()
                 .contains("absent or consumed")
@@ -3135,7 +3161,11 @@ mod tests {
             .require_ready()
             .unwrap();
         kernel
-            .execute_with_workspace(&original, &mut [y.view_mut()], Some(view))
+            .execute_in_context(
+                &original,
+                &mut [y.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+            )
             .unwrap();
         assert_eq!(y.to_f32(), vec![0.; rows * hidden]);
     }
@@ -3815,18 +3845,18 @@ mod tests {
                                 assert_eq!(WORKSPACE_METADATA_QUERIES.with(std::cell::Cell::get) - queries_before,
                                     usize::from(preparation.is_none()),
                                     "Ready and Deferred memoize metadata; every dispatch still refines actual source layouts");
-                                kernel.execute_with_workspace(
+                                kernel.execute_in_context(
                                     &inputs,
                                     &mut [output.view_mut()],
-                                    Some(view),
+                                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
                                 )?;
                                 if warm == 0 {
                                     let before = output.bytes.clone();
                                     let consumed = kernel
-                                        .execute_with_workspace(
+                                        .execute_in_context(
                                             &inputs,
                                             &mut [output.view_mut()],
-                                            Some(view),
+                                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
                                         )
                                         .unwrap_err()
                                         .to_string();
@@ -3852,10 +3882,10 @@ mod tests {
                                             .is_err()
                                     );
                                     let cleared = kernel
-                                        .execute_with_workspace(
+                                        .execute_in_context(
                                             &inputs,
                                             &mut [output.view_mut()],
-                                            Some(view),
+                                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
                                         )
                                         .unwrap_err()
                                         .to_string();
@@ -8243,7 +8273,12 @@ mod tests {
             });
             let mut driver = Probe { mode, calls: 0 };
             let result = catch_unwind(AssertUnwindSafe(|| {
-                program.execute_routed(&inputs, &mut [output.view_mut()], workspace, &mut driver)
+                program.execute_routed(
+                    &inputs,
+                    &mut [output.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+                    &mut driver,
+                )
             }));
             assert_eq!(driver.calls, usize::from(mode != 5));
             if mode == 0 || mode == 6 {

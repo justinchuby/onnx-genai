@@ -1955,12 +1955,14 @@ impl Kernel for MatMulNBitsKernel {
         self.execute_with_float_workspace(inputs, outputs, None)
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.execute_with_float_workspace(inputs, outputs, workspace)
     }
 
@@ -11380,7 +11382,13 @@ mod tests {
                 )),
             ] {
                 let e = kernel
-                    .execute_with_workspace(&inputs, &mut [output.view_mut()], workspace)
+                    .execute_in_context(
+                        &inputs,
+                        &mut [output.view_mut()],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            workspace, None,
+                        ),
+                    )
                     .unwrap_err()
                     .to_string();
                 assert!(
@@ -11404,10 +11412,13 @@ mod tests {
                 bytes,
             );
             kernel
-                .execute_with_workspace(
+                .execute_in_context(
                     &[reversed, b.view(), scales.view()],
                     &mut [output.view_mut()],
-                    Some(workspace),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(workspace),
+                        None,
+                    ),
                 )
                 .unwrap();
             assert_eq!(output.to_f32(), [7.5, 7.5, 23.5, 23.5]);
@@ -11548,10 +11559,13 @@ mod tests {
             );
             let mut output = Owned::zeros_f32(&[1, 2]);
             kernels[index]
-                .execute_with_workspace(
+                .execute_in_context(
                     &[a[index].view(), b.view(), scales.view()],
                     &mut [output.view_mut()],
-                    Some(workspace),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(workspace),
+                        None,
+                    ),
                 )
                 .unwrap();
             assert_eq!(output.to_f32(), [if index == 0 { 8. } else { 16. }; 2]);
@@ -11712,7 +11726,7 @@ mod tests {
         // from a `fetch_add` and so are still named by hand.
         const PERTURBS_INDIRECT: [&str; 4] = [
             ".execute_prepared(",
-            ".execute_with_workspace(",
+            ".execute_in_context(",
             "try_mlas_sqnbit(",
             "borrowed_int4_prefill_block_enabled(",
         ];

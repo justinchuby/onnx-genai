@@ -309,8 +309,12 @@ fn affine_moe_refuses_before_data_reads_or_partial_workspace_initialization() {
         )),
     ] {
         assert!(
-            k.execute_with_workspace(&inputs, &mut [out.view_mut()], view)
-                .is_err()
+            k.execute_in_context(
+                &inputs,
+                &mut [out.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None)
+            )
+            .is_err()
         );
         assert_eq!(out.to_f32(), [123.; 8]);
         assert!(backing.iter().all(|&v| v == 0xaaaaaaaaaaaaaaaau128));
@@ -460,8 +464,12 @@ fn one_retained_moe_workspace_has_no_warm_issuer_callbacks_and_trims_exactly() {
             assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
             let workspace =
                 WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
-            k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(workspace))
-                .unwrap();
+            k.execute_in_context(
+                &inputs,
+                &mut [y.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
+            )
+            .unwrap();
             provider.deallocate_workspace(allocation).unwrap();
         }
         assert_eq!(

@@ -4,7 +4,7 @@ use cudarc::driver::{LaunchConfig, PushKernelArg, result::memset_d8_async};
 use onnx_runtime_ep_api::{
     CaptureSupport, EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata,
     TensorMut, TensorView, WorkspaceExecutionPreparation, WorkspaceLayout, WorkspaceLifetime,
-    WorkspacePreparation, WorkspaceRequirement, WorkspaceView,
+    WorkspacePreparation, WorkspaceRequirement,
 };
 use onnx_runtime_ir::Node;
 use onnx_runtime_ir::max_unpool::{self as rules, Geometry};
@@ -85,7 +85,11 @@ struct MaxUnpool {
 
 impl Kernel for MaxUnpool {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.execute_with_workspace(inputs, outputs, None)
+        self.execute_in_context(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
     }
 
     fn workspace_requirement(
@@ -142,12 +146,14 @@ impl Kernel for MaxUnpool {
             .map(WorkspaceExecutionPreparation::Ready)
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let invalid = EpError::KernelFailed;
         if !(2..=3).contains(&inputs.len())
             || inputs[..2].iter().any(TensorView::is_absent)

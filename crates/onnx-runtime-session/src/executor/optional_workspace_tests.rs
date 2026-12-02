@@ -52,12 +52,14 @@ impl Kernel for OptionalKernel {
     fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> onnx_runtime_ep_api::Result<()> {
         panic!("the executor must preserve optional admission")
     }
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         _: &[TensorView],
         outputs: &mut [TensorMut],
-        view: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> onnx_runtime_ep_api::Result<()> {
+        let view = kernel_execution_context.workspace();
+
         let bytes = if self.requirement().capacity.is_empty() {
             assert!(view.is_none());
             0
@@ -214,7 +216,7 @@ fn optional_only_session_reports_admits_and_reuses_zero_partial_and_full_owners(
                 offered: offered.clone(),
             });
             let mut executor =
-                Executor::build(graph(), Arc::new(WeightStore::new()), ep, None).unwrap();
+                Executor::build(graph(), Arc::new(WeightStore::new()), ep, None, None).unwrap();
             let report = executor
                 .prepare_with_device_bindings(&[], &mut [])
                 .unwrap()
@@ -281,7 +283,8 @@ fn empty_session_demand_still_has_no_admission_or_owner() {
         preferred: Arc::new(AtomicU64::new(0)),
         offered: Default::default(),
     });
-    let mut executor = Executor::build(graph(), Arc::new(WeightStore::new()), ep, None).unwrap();
+    let mut executor =
+        Executor::build(graph(), Arc::new(WeightStore::new()), ep, None, None).unwrap();
     let before = books.callbacks();
     for _ in 0..3 {
         assert_eq!(executor.run(&[]).unwrap()[0].to_vec_f32(), [0.]);
@@ -361,7 +364,7 @@ fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls(
                         CpuExecutionProvider::initialized_with_resources(resources).unwrap(),
                     );
                     let mut executor =
-                        Executor::build(make_graph(), Arc::new(WeightStore::new()), ep, None)
+                        Executor::build(make_graph(), Arc::new(WeightStore::new()), ep, None, None)
                             .unwrap();
                     let a = Tensor::from_f32(&[2, 16], &[1.; 32]).unwrap();
                     let b = Tensor::from_f32(&[16, 3], &[1.; 48]).unwrap();
@@ -471,7 +474,7 @@ fn native_conv_session_funds_one_matrix_lane_and_reuses_it_without_warm_issuer_c
         let (resources, books, manager, pool) = resources(budget);
         let ep = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
         let mut executor =
-            Executor::build(make_graph(), Arc::new(WeightStore::new()), ep, None).unwrap();
+            Executor::build(make_graph(), Arc::new(WeightStore::new()), ep, None, None).unwrap();
         let a = Tensor::from_f32(&[2, 4, 5, 7], &[1.; 280]).unwrap();
         let b = Tensor::from_f32(&[6, 2, 2, 3], &[1.; 72]).unwrap();
         let result = executor.prepare_with_device_bindings(&[("a", &a), ("b", &b)], &mut []);
@@ -575,7 +578,7 @@ fn deform_conv_session_reuses_one_whole_operation_without_warm_issuer_calls() {
         let (resources, books, manager, pool) = resources(budget);
         let ep = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
         let mut executor =
-            Executor::build(make_graph(), Arc::new(WeightStore::new()), ep, None).unwrap();
+            Executor::build(make_graph(), Arc::new(WeightStore::new()), ep, None, None).unwrap();
         let a = Tensor::from_f32(&[2, 6, 1, 131], &[1.; 2 * 6 * 131]).unwrap();
         let b = Tensor::from_f32(&[4, 3, 1, 1], &[1.; 12]).unwrap();
         let offsets = Tensor::from_f32(&[2, 6, 1, 131], &[0.; 2 * 6 * 131]).unwrap();

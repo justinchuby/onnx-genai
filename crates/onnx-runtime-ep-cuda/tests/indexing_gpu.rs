@@ -354,7 +354,11 @@ fn with_warmed_capture(
                 })
                 .collect::<Vec<_>>();
             match override_view {
-                Some(view) => kernel.execute_with_workspace(&input_views, &mut output_views, view),
+                Some(view) => kernel.execute_in_context(
+                    &input_views,
+                    &mut output_views,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None),
+                ),
                 None => common::execute_kernel(
                     &ep,
                     kernel.as_ref(),

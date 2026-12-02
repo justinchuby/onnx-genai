@@ -482,7 +482,7 @@ impl MhaWorkspace {
 
     fn bind(&self, workspace: Option<WorkspaceView>) -> Result<[WorkspaceView; 7]> {
         self.regions.bind(workspace).map_err(|error| mha_error(format!(
-            "cannot bind prepared workspace: {error}; query workspace_requirement and pass executor-owned backing to execute_with_workspace"
+            "cannot bind prepared workspace: {error}; query workspace_requirement and pass executor-owned backing to execute_in_context"
         )))
     }
 }
@@ -1687,12 +1687,14 @@ impl Kernel for MultiHeadAttentionKernel {
             .requirement()
             .map(onnx_runtime_ep_api::WorkspacePreparation::Ready)
     }
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.run(inputs, outputs, workspace)
     }
 
@@ -2236,8 +2238,7 @@ mod tests {
         ] {
             let message = layout.bind(backing).unwrap_err().to_string();
             assert!(
-                message.contains("MultiHeadAttention")
-                    && message.contains("execute_with_workspace"),
+                message.contains("MultiHeadAttention") && message.contains("execute_in_context"),
                 "{message}"
             );
         }

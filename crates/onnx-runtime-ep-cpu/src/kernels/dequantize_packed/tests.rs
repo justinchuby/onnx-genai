@@ -74,7 +74,11 @@ fn every_format_and_output_dtype_preserves_direct_and_overlapping_decode() {
             assert_eq!(direct.capacity.minimum(), 0);
             // Disjoint storage needs neither admission nor output copying.
             kernel
-                .execute_with_workspace(&[source], std::slice::from_mut(&mut output), None)
+                .execute_in_context(
+                    &[source],
+                    std::slice::from_mut(&mut output),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+                )
                 .unwrap();
             let reference =
                 unsafe { std::slice::from_raw_parts(reference.as_ptr().cast::<u8>(), bytes) }
@@ -166,7 +170,11 @@ fn q8_decode_keeps_values_and_float_encoding() {
             DeviceId::cpu(),
         );
         kernel
-            .execute_with_workspace(&[source], std::slice::from_mut(&mut view), None)
+            .execute_in_context(
+                &[source],
+                std::slice::from_mut(&mut view),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+            )
             .unwrap();
         let bytes = unsafe {
             std::slice::from_raw_parts(output.as_ptr().cast::<u8>(), kernel.0.output_bytes())
@@ -213,7 +221,11 @@ fn short_overlap_workspace_refuses_before_any_payload_or_scratch_write() {
         req.capacity.minimum() as usize - 1,
     );
     let error = kernel
-        .execute_with_workspace(&[source], &mut [output], Some(short))
+        .execute_in_context(
+            &[source],
+            &mut [output],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(short), None),
+        )
         .unwrap_err();
     assert!(
         error.to_string().contains("DequantizePacked") && error.to_string().contains("workspace"),
@@ -241,12 +253,20 @@ fn empty_decode_validates_descriptors_and_address_overflow_fails_closed() {
         DeviceId::cpu(),
     );
     empty
-        .execute_with_workspace(&[source], std::slice::from_mut(&mut output), None)
+        .execute_in_context(
+            &[source],
+            std::slice::from_mut(&mut output),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
         .unwrap();
     output.strides = &[1];
     assert!(
         empty
-            .execute_with_workspace(&[source], std::slice::from_mut(&mut output), None)
+            .execute_in_context(
+                &[source],
+                std::slice::from_mut(&mut output),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None)
+            )
             .is_err()
     );
     let kernel = kernel(Format::Q8_0, DataType::Float32, 1);

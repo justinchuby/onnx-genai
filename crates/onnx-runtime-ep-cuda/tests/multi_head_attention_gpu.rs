@@ -602,10 +602,7 @@ fn mha_prepared_workspace_reuses_backing_and_preserves_present_output_holes() {
             )],
         )
         .unwrap_err();
-    assert!(
-        error.to_string().contains("execute_with_workspace"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("execute_in_context"), "{error}");
     let mut workspace = None;
     ep.copy_from_host(&common::raw(&[-31f32; 8]), &mut output)
         .unwrap();

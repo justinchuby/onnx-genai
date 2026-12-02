@@ -219,29 +219,29 @@ fn workspace_refusal_precedes_initialization_and_fresh_backing_is_valid() {
         )),
     ] {
         let error = k
-            .execute_with_workspace(&inputs, &mut [y.view_mut()], workspace)
+            .execute_in_context(&inputs, &mut [y.view_mut()], onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None))
             .unwrap_err();
         assert!(error.to_string().contains("workspace"), "{error}");
         assert_eq!(y.to_f64(), [123.; 24]);
         assert_eq!(backing, [0xa5a5a5a5a5a5a5a5; 26]);
     }
-    k.execute_with_workspace(
+    k.execute_in_context(
         &inputs,
         &mut [y.view_mut()],
-        Some(WorkspaceView::new(DevicePtrMut(pointer.cast()), 192)),
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(WorkspaceView::new(DevicePtrMut(pointer.cast()), 192)), None),
     )
     .unwrap();
     assert_eq!(backing[0], 0xa5a5a5a5a5a5a5a5);
     assert_eq!(backing[25], 0xa5a5a5a5a5a5a5a5);
     let expected = y.to_f64();
     let mut fresh = [std::mem::MaybeUninit::<f64>::uninit(); 24];
-    k.execute_with_workspace(
+    k.execute_in_context(
         &inputs,
         &mut [y.view_mut()],
-        Some(WorkspaceView::new(
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(WorkspaceView::new(
             DevicePtrMut(fresh.as_mut_ptr().cast()),
             192,
-        )),
+        )), None),
     )
     .unwrap();
     assert_eq!(y.to_f64(), expected);
@@ -347,13 +347,13 @@ fn bad_host_and_address_proofs_refuse_before_any_scratch_or_output_write() {
             }
         }
         let error = k
-            .execute_with_workspace(
+            .execute_in_context(
                 &inputs,
                 &mut [output],
-                Some(WorkspaceView::new(
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(WorkspaceView::new(
                     DevicePtrMut(scratch.as_mut_ptr().cast()),
                     192,
-                )),
+                )), None),
             )
             .unwrap_err();
         let message = error.to_string();
@@ -484,7 +484,7 @@ fn one_retained_snapshot_has_no_warm_issuer_callbacks_and_trims_exactly() {
             .unwrap();
         assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
         let workspace = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
-        k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(workspace))
+        k.execute_in_context(&inputs, &mut [y.view_mut()], onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None))
             .unwrap();
         provider.deallocate_workspace(allocation).unwrap();
     }

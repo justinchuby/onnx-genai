@@ -15,9 +15,6 @@ default = []
 getrandom = "0.3"
 onnx-runtime-memory-api = { workspace = true }
 onnx-runtime-memory-governor = { workspace = true }
-# Maps a model's external weight file once and shares it across every tensor a
-# plugin asks about, instead of re-reading the file per lookup.
-memmap2 = { workspace = true }
 libloading = { workspace = true }
 onnx-genai-ort-sys = { workspace = true }
 onnx-runtime-ir = { workspace = true }

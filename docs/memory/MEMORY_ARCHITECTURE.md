@@ -3024,7 +3024,7 @@ reference-attention score buffer — `batch * num_heads * sq *
 present_capacity * sizeof(f32)`, quadratic in `sq * present_capacity` and the
 largest remaining live GQA scratch — now routes through
 `Kernel::workspace_requirement` (reporting the exact bytes), prepare-only
-planning, and a prepared workspace consumed by `execute_with_workspace`. Planning
+planning, and a prepared workspace consumed by `execute_in_context`. Planning
 and execution size the reservation through the **same** `gqa_reference_scores_bytes`
 helper, so they cannot drift; a shortfall errors deterministically rather than
 under-allocating. Because `sq * present_capacity` is prompt-dependent, the
@@ -3090,7 +3090,7 @@ Every default-domain `Attention` dispatch materializes
 `B=1, H=32, q_seq=total_seq=2048` that is **512 MiB** — larger than the
 already-governed cuBLASLt/softmax range (#753). It now routes through
 `Kernel::workspace_requirement`, prepare-only planning, and a prepared workspace
-consumed by `execute_with_workspace`; planning and execution size the reservation
+consumed by `execute_in_context`; planning and execution size the reservation
 through the **same** `std_attention_scores_bytes` helper, so they cannot drift,
 and a shortfall errors deterministically rather than under-allocating. Capacity
 refusal surfaces as the pre-header **429** typed path (`TierExhausted` /
@@ -3146,7 +3146,7 @@ and execution agree exactly); the capacity-dependent score matrix is last and
 unpadded, so its exact geometry extends into the reserved peak without perturbing
 the staging offsets, and the composite total equals exactly the score bytes when
 no staging is present (preserving the #795 accounting). Planning
-(`workspace_requirement`) and execution (`execute_with_workspace` → the split
+(`workspace_requirement`) and execution (`execute_in_context` → the split
 branch of `run`) size every region through the **same**
 `gqa_workspace_layout`/`gqa_packed_staging_bytes`/`gqa_reference_scores_bytes`
 helpers, and `gqa_carve` refuses a short view deterministically rather than
@@ -7443,3 +7443,218 @@ transfers cold retained records to a process-lifetime orphan holder. These are
 fail-closed ownership rules, not proof of GPU performance, MLX-internal funding,
 or completed integration of every retained pool. Full boundaries and remaining
 limitations are in [ALLOCATOR_RELEASE.md](ALLOCATOR_RELEASE.md).
+
+
+## Native operation resource envelopes
+
+`KernelExecutionContext` carries two independent borrowed views: the existing
+Host workspace and an optional `ExecutionResources` envelope. Replacing the
+workspace with `for_workspace` preserves the envelope. Routed expert dispatch,
+resident input forwarding and the plugin Compute bridge must preserve that
+same envelope; a child cannot obtain its own quota issuer from this view.
+
+`ResourceDomain` retains model identity and the actual process manager. Each
+explicit `ResourceFunding` retains one registered physical authority and holder.
+A model can register both Host and Device sources; missing sources fail without
+falling back to another tier. Persistent preparation or the enclosing operation
+reserves a `ResourceGrant` from an explicit source with an explicit role. A backend's unsafe `NativeResourceLease`
+then owns the funded native backing. Its binding identifies the compatible
+native ABI **and provider context**; its target device is independent of the
+physical funding tier, including Host-funded UMA devices. Safe callers cannot
+relabel the lease's binding, device or resource class.
+
+A `ResourceScope` retains that lease. Borrowing it performs no admission;
+cloning it retains the same lease for asynchronous completion or escaped data.
+The native implementation must keep its backing, original borrowed-source
+owners and provider code/context alive for all outstanding work and data.
+Returning an operation's loan must not refund retained native backing. The
+funding reservation is destroyed before its source holder and model domain can retire.
+
+This execution interface does not by itself govern an EP's allocations.
+Production integration must still prepare scopes from the compilation domain,
+partition persistent caches from operation scratch, expose the native binding
+to the plugin, and prove completion and escaped-output ownership on hardware.
+A functional bounded-arena test is not a latency or throughput measurement.
+
+
+### Native callback code residency
+
+The C resource view API is negotiated with
+`OrtApi.GetExecutionProviderApi("nxrt", 1, ...)`; its contract is
+[`nxrt_resources.h`](../../crates/onnx-runtime-ep-api/include/nxrt_resources.h).
+Borrowed views expire with their graph/Compute callback. A plugin retaining a
+scope passes its original Compute context, which validates the scope's origin
+and supplies its caller code image. This adds no quota request.
+
+An async callback may release the last scope and then return into the plugin.
+Dropping the last dynamic-library reference inside that release would permit
+unmapping its return address. ORT provides no post-callback quiescence handshake,
+so modules opting into async scope exports retain one loader reference per
+loader handle until process exit. Warm retains do not lock the residency table.
+Ordinary providers without async exports keep their normal unload behavior.
+
+The code pin owns neither `PluginRuntime` nor a compiled plan. This avoids a
+plan/cache-array/scope/runtime reference cycle and allows model data to retire.
+The native lease must still independently own its arena/provider context and
+borrowed source data; code residency alone does not establish those lifetimes.
+This mechanism is not a proof of safe module unload or complete inference
+memory accounting. C/C++ header checks and a native callback-return fixture
+exercise the ABI boundary independently of GPU arithmetic tests.
+
+
+### Explicit retained Session resources
+
+`SessionBuilder::execution_resources` accepts an `Arc<ExecutionResources>`
+prepared from the selected provider's actual model domain. It is installed
+before warmup and retained for the session; this mode does not automatically
+return idle native capacity after each Run. `model_graph(graph, weights)` can
+supply a programmatically prepared graph and its original weight owners through
+the same builder.
+
+Construction validates the selected domain before and after placement. Root,
+control-flow signature plans, native graph kernels, heterogeneous partitions,
+decode/verify siblings and explicit CPU worker plans inherit the same envelope.
+Their construction may clone the Arc; resident, lazy, routed and kernel-sized
+execution borrow it. Native graph compilation carries that same configuration
+and rejects a different envelope at execution rather than silently ignoring it.
+
+Scope cloning grants lifetime, not exclusive access. A binding must support
+concurrent shared use or serialize the full conflicting operation internally;
+separate suballocations cannot overlap and recycling waits for device completion.
+Allocator mutex/epoch tests alone do not prove an entire provider execution or
+stream implementation can run concurrently. Operation-level serialization, when
+required by a backend, belongs to its binding rather than each expert.
+
+These paths prove delivery of caller-prepared resources. Automatic native arena
+factory selection, pressure retirement and full-model throughput/residency
+measurements remain separate integration work. Explicit factory preparation and
+role-aware MLX consumer paths are described below.
+
+
+### Explicit native arena preparation and cache lifetime
+
+`NativeArenaFactory::load(...).prepare_scope(...)` uses the selected image's
+`nxrt_get_native_arena_factory` export and the `nxrt_native_arena.h` contract.
+The caller explicitly selects registered physical funding. The adapter checks
+that source against the factory, queries rounded backing capacity, reserves once,
+and transfers the unique grant on entry to native `create`. Native owns that grant
+on success and failure; the Host never reconstructs it from a failed result.
+The lease independently pins callback code, not the compiled plan.
+
+The resource API's `context_has_resources` reports envelope presence explicitly.
+An absent envelope and a missing requested slot are distinct states: missing slots
+remain errors. Consumers must not infer optional mode by parsing an error message
+or treating any failed lookup as permission to use ungoverned allocation.
+
+The MLX integration fixture allocates actual Metal backing and a real MLX array
+under an allocator Loan that retains its ResourceScope. After explicit scope and
+model preparation references drop, the escaped array keeps its physical grant;
+cross-thread final array destruction returns the charge. This proves the factory
+and escaped allocation lifetime, not role-aware full-model execution or latency.
+
+Persistent cache integration must enter the correct scope **before construction
+and first evaluation**, because MLX allocation can be lazy. Initializer copies,
+constant casts and constant repacks use Weights; generated persistent auxiliaries
+and trace constants use SessionWorkspace; generation-bound cross-attention copies
+use KvCache; runtime operands, activations and outputs use StepWorkspace. A cache
+insertion helper cannot relabel an already allocated Step array. Runtime expert
+values cannot become constant merely because their shape repeats. Trace handles
+must follow compiled specialization lifetime, without accumulating historical
+Step-backed inputs in Plan state.
+
+The resource-enabled MLX consumer now borrows Step once per Compute, switches
+scope only for persistent construction misses or generation-bound copies, and
+never calls reserve/create from Compute or an expert. `build_cached` evaluates
+inside the declared role before publishing. Trace callback context/resources are
+installed only during apply and cleared by RAII. The ordinary no-envelope path
+remains available to stock ORT; an explicitly supplied envelope with a missing
+Step scope fails before publishing output. The bridge implements the standard
+OrtApi status readers, so resource failures carry their native error text.
+
+Actual funded public Session and nested If tests compare mixed expert execution
+against the original standard GroupedMatMul source over changing bank/scale/zero
+values and group rows, observe one shared Step identity and three fixed native
+grants, and require complete retirement after Plan/envelope destruction. A
+separate int4/int8 block32 projection test requires compiled cache HITs while
+runtime weights change. Its old-binary control fails on the second invocation:
+Host-read repacking captured the first weights. Dynamic repacking now uses the
+seeded MLX tensor's packed-word view instead. These tests establish those paths,
+not full-model performance or real KV-cache behavior.
+
+The EP no longer keeps `trace_transient` or takes the TranslationContext arena
+into Plan. MLX vector/array values own graph edges, and its compile cache owns
+each specialization's inputs, outputs and tape; keeping every trace's C wrappers
+was redundant. Original initializer backing remains independently owned. An
+actual Metal test keeps one direct plugin Plan live across nine calls with
+1–4 rows, requires compiled MISS/HIT/RETRACE and two outputs sharing an Identity
+value, and supplies a fresh Step scope for each call. Each previous Step charge
+returns before the next call while persistent SessionWorkspace remains charged.
+The production retained Session envelope still holds its Step by design; this
+test exercises retirement, not per-token admission policy. MLX's own active
+specialization cache and its Host metadata remain separate memory-policy work.
+
+The MLX lock preserves all original external versions/checksums. It corrects the
+stale root package version, adds the declared IR dependency with thiserror2/syn3,
+and adds the already-transitive cc build dependency; unrelated upgrades were
+removed. Separate MLX all-target lint cleanup remains before publication.
+
+Generic Arena/Loan managed-input wrapping still copies into funded backing.
+The resource-enabled MLX candidate separately imports certified immutable sources:
+non-donatable Data and its Metal buffer independently retain the original source,
+while a dedicated source allocator avoids retaining the Step workspace. Page
+rounding must remain inside the certified full backing; unsupported ranges use
+the existing scoped-copy path. Eager and compiled paths share a Plan cache keyed
+by actual source identity, range, dtype, and shape. Real tests verify one import
+across repeated calls, original grant retention after Store drop, independent
+Step retirement, unchanged dynamic banks, and float64 CPU execution. This does
+not establish large-bank throughput or resource-overhead neutrality. Packaging
+the scoped MLX dependency and cleaning its separate lint gate remain pending.
+
+
+### Source provenance transport
+
+Selected foreign expert views retain the original bank's `TensorBacking` and
+accumulate the expert slice only in `byte_offset`; the backing range is not
+narrowed a second time. Host Compute borrows the original positional TensorViews
+for the callback duration rather than allocating another owner per input. This
+preserves provenance and omitted input positions without promoting a tag to an
+immutable-source or funding certificate. The Host output bridge also applies
+`TensorMut.byte_offset` once when exposing writable storage through OrtApi.
+
+The source catalog matches these tags against original retained maps and the
+private receipt issued by `ResourceMappingAdmission`. It checks actual same-model
+Domain, Weights/Host funding, full backing capacity, address, and checked view
+bounds. Public provenance or an address alone grants no permission. C source
+queries borrow the live Compute context; explicit retain creates an independent
+original map/grant/policy owner plus a code-image pin. Lookup and retain never
+map another file, copy payload bytes, or issue another payload grant.
+
+
+### Original initializer ownership during plugin compilation
+
+Plugin graph projection borrows the model's explicit `InitializerResolver` only
+while preparing a claim. Its `retained_bytes` method returns the original
+`TensorBytes`, including the backing map, mapping admission, and grant owners.
+The ABI bridge does not reopen weight files, maintain a process-wide mmap cache,
+or copy numeric inline initializer payloads. A missing external owner fails with
+an error naming the initializer and the required resolver contract.
+
+Each claim retains only its closed initializer dependencies: positional
+boundaries, selected nodes, and recursively captured lexical constants. This
+preserves whole-graph capability inspection without making a compiled claim pin
+unrelated files. Runtime expert-bank inputs remain runtime inputs rather than
+being promoted to fixed initializers.
+
+The compiled `PluginRuntime` acquires immutable initializer owners **before**
+calling foreign `Compile`, including partial-info/error cleanup. These owners
+outlive every kernel `ReleaseState`, `ReleaseNodeComputeInfos`, EP release, and
+factory release callback; they are destroyed before the code-image owner. Owners
+held only by a temporary `HostGraph` or an individual kernel are insufficient,
+since the runtime releases compute infos as a batch after its final reference.
+
+`HostInitializer` admits only owned immutable bytes or strings. The mutable-data
+ABI rejects this storage through a shared borrow, before forming a mutable Rust
+reference. Numeric storage length uses the IR's checked packed-byte geometry,
+including empty tensors with a zero extent after an overflowing dimension prefix.
+Session graph-kernel preparation passes a stack-borrowed resolver, so this cold
+ownership protocol adds no per-dispatch Arc retain/release or payload admission.

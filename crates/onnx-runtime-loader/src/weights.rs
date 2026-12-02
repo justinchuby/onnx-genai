@@ -14,15 +14,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use memmap2::{Mmap, MmapOptions};
-use onnx_runtime_ir::{DataType, TensorData, ValueId, WeightRef};
+use onnx_runtime_ir::{DataType, TensorByteStorage, TensorBytes, TensorData, ValueId, WeightRef};
 
 use crate::proto::onnx::{ModelProto, TensorProto, tensor_proto};
 use crate::{LoaderError, pathsafe::guarded_join};
 
 /// Grant retained until an external mapping is unmapped. This represents
 /// conservative backing capacity, not measured RSS or unique resident pages.
-pub trait ExternalMappingLease: std::fmt::Debug + Send + Sync {}
-impl<T: std::fmt::Debug + Send + Sync> ExternalMappingLease for T {}
+pub trait ExternalMappingLease: std::fmt::Debug + Send + Sync + 'static {
+    /// Inspect the actual retained receipt, never a copied limit or permission flag.
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+impl<T: std::fmt::Debug + Send + Sync + 'static> ExternalMappingLease for T {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
 
 /// Explicit admission before opening or touching external payload bytes.
 /// Metadata/path inspection may precede this call. Every successful map keeps
@@ -48,30 +55,39 @@ pub struct WeightStore {
     // Original root initializer names, independent of optimized graph liveness.
     initializer_names: HashMap<String, ValueId>,
     /// Live memory maps for external-data files, keyed by absolute path.
-    mmaps: HashMap<PathBuf, MappedFile>,
+    mmaps: HashMap<PathBuf, Arc<MappedFile>>,
     mapping_aliases: HashMap<PathBuf, PathBuf>,
     // Last: callbacks/registration remain alive through mapping/grant teardown.
     mapping_admission: Option<Arc<dyn ExternalMappingAdmission>>,
 }
 
-/// An immutable original initializer and the canonical store backing its bytes.
-/// Cloning this handle shares inline payloads and external mapping grants. It
-/// neither retains the original graph nor retroactively admits inline storage.
+/// An immutable original initializer and its actual byte/admission owner.
+/// A handle retains only its backing allocation, not the entire model catalog
+/// or unrelated mapped files. Unresolved declarations retain metadata only.
 #[derive(Debug, Clone)]
 pub struct NamedInitializer {
-    store: Arc<WeightStore>,
-    value: ValueId,
+    weight: WeightRef,
+    bytes: Option<TensorBytes>,
 }
-
 impl NamedInitializer {
     pub fn weight(&self) -> &WeightRef {
-        // Only WeightStore::named_initializer can construct a handle, and the
-        // retained Arc prevents subsequent mutation of its source catalog.
-        &self.store.weights[&self.value]
+        &self.weight
     }
-
     pub fn bytes(&self) -> Option<&[u8]> {
-        self.store.bytes(self.weight())
+        self.bytes.as_deref()
+    }
+}
+
+/// One checked region sharing the original file's mmap, capacity grant and
+/// admission-policy lifetime. No new map, read, reservation or payload copy.
+#[derive(Debug)]
+struct MappedTensorBytes {
+    backing: Arc<MappedFile>,
+    range: Range<usize>,
+}
+impl TensorByteStorage for MappedTensorBytes {
+    fn as_bytes(&self) -> &[u8] {
+        &self.backing.mmap[self.range.clone()]
     }
 }
 
@@ -81,6 +97,25 @@ struct MappedFile {
     mmap: Mmap,
     // Last: unmap the backing before returning its authority/process capacity.
     _lease: Option<Box<dyn ExternalMappingLease>>,
+    // Last: a retained source must keep the policy/registration through grant drop.
+    _admission: Option<Arc<dyn ExternalMappingAdmission>>,
+}
+
+/// The original read-only mapping and its original admission receipt/policy.
+/// Only WeightStore can construct this handle. Clones retain one actual map;
+/// they never open files, reserve capacity, or retain unrelated model mappings.
+#[derive(Debug, Clone)]
+pub struct RetainedExternalMapping(Arc<MappedFile>);
+impl RetainedExternalMapping {
+    pub fn identity(&self) -> usize {
+        self.0.id
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.0.mmap
+    }
+    pub fn admission_lease(&self) -> Option<&dyn ExternalMappingLease> {
+        self.0._lease.as_deref()
+    }
 }
 
 static NEXT_MAPPING_ID: AtomicUsize = AtomicUsize::new(1);
@@ -105,13 +140,46 @@ impl WeightStore {
     }
 
     /// Look up an original root initializer without retaining an original graph.
-    pub fn named_initializer(self: &Arc<Self>, name: &str) -> Option<NamedInitializer> {
+    pub fn named_initializer(&self, name: &str) -> Option<NamedInitializer> {
         let value = *self.initializer_names.get(name)?;
-        self.weights.get(&value)?;
-        Some(NamedInitializer {
-            store: Arc::clone(self),
-            value,
-        })
+        let weight = self.weights.get(&value)?.clone();
+        let bytes = self.retained_bytes(&weight);
+        Some(NamedInitializer { weight, bytes })
+    }
+
+    /// Retain immutable initializer bytes and their exact original backing owner.
+    /// External windows share the already admitted map; this never opens a file
+    /// or retroactively funds inline storage. Missing/out-of-range/unresolved
+    /// descriptors return None, so callers must not infer a valid owner from a path.
+    pub fn retained_bytes(&self, weight: &WeightRef) -> Option<TensorBytes> {
+        match weight {
+            WeightRef::Inline(tensor) => Some(tensor.data.clone()),
+            WeightRef::Unresolved { .. } => None,
+            WeightRef::External {
+                path,
+                offset,
+                length,
+                ..
+            } => {
+                let key = self
+                    .mapping_aliases
+                    .get(path)
+                    .map_or(path.as_path(), PathBuf::as_path);
+                let backing = Arc::clone(self.mmaps.get(key)?);
+                let end = offset.checked_add(*length)?;
+                backing.mmap.get(*offset..end)?;
+                Some(TensorBytes::from_storage(MappedTensorBytes {
+                    backing,
+                    range: *offset..end,
+                }))
+            }
+        }
+    }
+
+    /// Retain each original canonical map once. The caller must separately
+    /// verify its actual receipt before claiming same-domain funding.
+    pub fn retained_external_mappings(&self) -> impl Iterator<Item = RetainedExternalMapping> + '_ {
+        self.mmaps.values().cloned().map(RetainedExternalMapping)
     }
 
     /// Construct a store whose future external maps all require this policy.
@@ -140,11 +208,13 @@ impl WeightStore {
         })
     }
     fn mapped_file(&self, path: &Path) -> Option<&MappedFile> {
-        self.mmaps.get(
-            self.mapping_aliases
-                .get(path)
-                .map_or(path, PathBuf::as_path),
-        )
+        self.mmaps
+            .get(
+                self.mapping_aliases
+                    .get(path)
+                    .map_or(path, PathBuf::as_path),
+            )
+            .map(Arc::as_ref)
     }
     /// Total bytes of external-data file currently mapped by this store.
     ///
@@ -889,11 +959,12 @@ impl WeightStore {
             })?;
         self.mmaps.insert(
             canonical.clone(),
-            MappedFile {
+            Arc::new(MappedFile {
                 id,
                 mmap,
                 _lease: lease,
-            },
+                _admission: self.mapping_admission.clone(),
+            }),
         );
         self.mapping_aliases.insert(path.to_path_buf(), canonical);
         Ok(())
@@ -1583,9 +1654,11 @@ mod tests {
             source.bytes().unwrap(),
             [1.0_f32.to_le_bytes(), 2.0_f32.to_le_bytes()].concat()
         );
-        assert!(weak.upgrade().is_some());
+        assert!(
+            weak.upgrade().is_none(),
+            "the source retains bytes, not the complete model catalog"
+        );
         drop(source);
-        assert!(weak.upgrade().is_none());
     }
 
     #[test]
@@ -1638,6 +1711,78 @@ mod tests {
         drop(second);
         assert_eq!(active.load(Ordering::SeqCst), 0);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn retained_bytes_keep_only_their_map_grant_and_policy_after_store_drop() {
+        let first_path = admission_test_path("retained-first");
+        let second_path = admission_test_path("retained-second");
+        std::fs::write(&first_path, [1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        std::fs::write(&second_path, [9_u8; 8]).unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let policy: Arc<dyn ExternalMappingAdmission> = Arc::new(TestMappingAdmission {
+            active: active.clone(),
+            action: std::sync::Mutex::new(None),
+        });
+        let weak_policy = Arc::downgrade(&policy);
+        let mut store = WeightStore::with_mapping_admission(policy.clone());
+        store.map_external(&first_path).unwrap();
+        store.map_external(&second_path).unwrap();
+        let weight = WeightRef::External {
+            path: first_path.clone(),
+            offset: 2,
+            length: 3,
+            dtype: DataType::Uint8,
+            dims: vec![3],
+        };
+        let original_pointer = store.bytes(&weight).unwrap().as_ptr();
+        let source = store.retained_bytes(&weight).unwrap();
+        assert_eq!(
+            source.as_ptr(),
+            original_pointer,
+            "retention must not copy or remap original bytes"
+        );
+        assert_eq!(active.load(Ordering::SeqCst), 2);
+        assert!(
+            WeightStore::new().retained_bytes(&weight).is_none(),
+            "a descriptor cannot bypass mapping admission"
+        );
+        for (offset, length) in [(7, 3), (usize::MAX, 2)] {
+            let invalid = WeightRef::External {
+                path: first_path.clone(),
+                offset,
+                length,
+                dtype: DataType::Uint8,
+                dims: vec![length],
+            };
+            assert!(store.retained_bytes(&invalid).is_none());
+        }
+        let retained = source.clone();
+        drop(source);
+        drop(policy);
+        drop(store);
+        assert_eq!(
+            active.load(Ordering::SeqCst),
+            1,
+            "unrelated mapping must retire while the source escapes"
+        );
+        assert!(
+            weak_policy.upgrade().is_some(),
+            "registration/policy must outlive the escaped grant"
+        );
+        #[cfg(unix)]
+        std::fs::remove_file(&first_path).unwrap();
+        std::fs::remove_file(second_path).unwrap();
+        std::thread::spawn(move || {
+            assert_eq!(retained.as_ref(), &[3, 4, 5]);
+            drop(retained);
+        })
+        .join()
+        .unwrap();
+        #[cfg(not(unix))]
+        std::fs::remove_file(&first_path).unwrap();
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(weak_policy.upgrade().is_none());
     }
 
     #[test]

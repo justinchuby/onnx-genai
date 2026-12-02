@@ -286,6 +286,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             request.node.outputs.len(),
             leaf_provider,
             &format!("native graph node #{}", request.node.id.0),
+            request.execution_resources,
         )
     }
 
@@ -316,6 +317,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             request.outputs.len(),
             leaf_provider,
             "native tensor body",
+            request.execution_resources,
         )
     }
 }
@@ -328,6 +330,7 @@ impl NativeGraphCompiler {
         output_slots: usize,
         leaf_provider: Arc<dyn ExecutionProvider>,
         context: &str,
+        execution_resources: Option<&Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
         let mut inputs = Vec::new();
         for &value in &graph.inputs.clone() {
@@ -360,6 +363,7 @@ impl NativeGraphCompiler {
             false,
             false,
             Some(leaf_provider),
+            execution_resources.cloned(),
         )
         .map_err(|error| EpError::KernelFailed(format!("compile {context}: {error}")))?;
         if executor.execution_provider_fallback_report().is_some() {
@@ -398,8 +402,10 @@ impl Kernel for NativeGraphKernel {
         &self,
         values: &[TensorView],
         requested: &[bool],
-        _: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> onnx_runtime_ep_api::Result<Vec<Option<KernelSizedOutput>>> {
+        let _ = kernel_execution_context.workspace();
+
         if values.len() != self.input_slots || requested.len() != self.output_slots {
             return Err(EpError::KernelFailed(format!(
                 "native graph expected {} input and {} output slots, got {} and {}; preserve the compiled ONNX boundary",
@@ -440,6 +446,11 @@ impl Kernel for NativeGraphKernel {
             ));
         }
         let mut executor = self.executor.lock().map_err(|_| EpError::KernelFailed("native graph execution was poisoned by an earlier panic; rebuild the session before executing it again".into()))?;
+        match (executor.execution_resources.as_deref(), kernel_execution_context.resources()) {
+            (None, None) => {},
+            (Some(prepared), Some(actual)) if std::ptr::eq(prepared, actual) => {},
+            _ => return Err(EpError::KernelFailed("native graph resource envelope differs from its compilation configuration; compile the complete nested graph with the enclosing session's prepared resources".into())),
+        }
         let outputs = executor
             .run_scoped_host_inputs(&inputs)
             .map_err(|error| EpError::KernelFailed(format!("execute native graph: {error}")))?;

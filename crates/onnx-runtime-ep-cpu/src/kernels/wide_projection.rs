@@ -533,7 +533,11 @@ mod tests {
         let mut scratch = [0f64; 2];
         let bad = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), 8);
         let error = kernel
-            .execute_with_workspace(&inputs, std::slice::from_mut(&mut alias), Some(bad))
+            .execute_in_context(
+                &inputs,
+                std::slice::from_mut(&mut alias),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(bad), None),
+            )
             .unwrap_err()
             .to_string();
         assert!(
@@ -545,7 +549,11 @@ mod tests {
         assert_eq!(required.capacity, CapacityRange::exact(16));
         let good = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), 16);
         kernel
-            .execute_with_workspace(&inputs, std::slice::from_mut(&mut alias), Some(good))
+            .execute_in_context(
+                &inputs,
+                std::slice::from_mut(&mut alias),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(good), None),
+            )
             .unwrap();
         assert_eq!(storage.to_f64(), [7.0, 10.0]);
     }
@@ -695,7 +703,11 @@ mod tests {
         assert_eq!(manager.process_used(Tier::Host), 16);
         let scratch = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
         kernel
-            .execute_with_workspace(&inputs, std::slice::from_mut(&mut alias), Some(scratch))
+            .execute_in_context(
+                &inputs,
+                std::slice::from_mut(&mut alias),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(scratch), None),
+            )
             .unwrap();
         provider.deallocate_workspace(allocation).unwrap();
         assert_eq!(storage.to_f64(), [7.0, 10.0]);
@@ -861,8 +873,12 @@ mod tests {
         assert_eq!((read(&input, 0), read(&input, 1)), (1e200, -1e200));
         let mut scratch = [0f64; 2];
         let view = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), 16);
-        relu.execute_with_workspace(&[input], std::slice::from_mut(&mut alias), Some(view))
-            .unwrap();
+        relu.execute_in_context(
+            &[input],
+            std::slice::from_mut(&mut alias),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+        )
+        .unwrap();
         assert_eq!(storage.to_f64(), [1e200, 0.0]);
     }
 }

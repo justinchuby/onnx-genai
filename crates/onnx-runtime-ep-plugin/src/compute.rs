@@ -2851,7 +2851,7 @@ fn align_workspace_window(
 /// Compute: execute the kernel(s) for this subgraph.
 ///
 /// For single-node subgraphs (the common case for CPU EP), this calls
-/// `kernel.execute_with_workspace()` once. For multi-node fused subgraphs with
+/// `kernel.execute_in_context()` once. For multi-node fused subgraphs with
 /// a `SubgraphRouting` table, it allocates intermediate buffers, threads them
 /// between nodes in topological order, and writes only true subgraph outputs
 /// back to ORT.
@@ -2864,7 +2864,7 @@ fn align_workspace_window(
 /// Unknown ordering is an actionable error, never a downgrade to ORT scratch.
 ///
 /// Kernels declaring [`WorkspaceRequirement::NONE`] behave exactly as before:
-/// `execute_with_workspace`'s default forwards to `execute`.
+/// `execute_in_context`'s default forwards to `execute`.
 ///
 /// Intermediate buffers keep #832's derivation — the subgraph-level
 /// [`device_mem_info`] — deliberately unchanged, since that is the allocation
@@ -3397,7 +3397,10 @@ unsafe extern "C" fn compute_execute(
                             if let Err(error) = entry.kernel.materialize_kernel_sized_device(
                                 &kernel_inputs,
                                 &mut output_views,
-                                workspace.view(),
+                                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                    workspace.view(),
+                                    None,
+                                ),
                             ) {
                                 return fail_status(&format!(
                                     "Compute: device kernel-sized materialization failed: {error}"
@@ -3962,10 +3965,13 @@ unsafe extern "C" fn compute_execute(
                     };
 
                     let kernel_probe = crate::dispatch_probe::Phase::KernelInvoke.enter();
-                    if let Err(e) = entry.kernel.execute_with_workspace(
+                    if let Err(e) = entry.kernel.execute_in_context(
                         &kernel_inputs,
                         all_output_views,
-                        workspace.view(),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            workspace.view(),
+                            None,
+                        ),
                     ) {
                         return fail_status(&format!("Compute: kernel execution failed: {e}"));
                     }
@@ -4174,7 +4180,10 @@ unsafe extern "C" fn compute_execute(
                         if let Err(error) = entry.kernel.materialize_kernel_sized_device(
                             kernel_inputs,
                             &mut output_views,
-                            workspace.view(),
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                workspace.view(),
+                                None,
+                            ),
                         ) {
                             return fail_status(&format!(
                                 "Compute: device kernel-sized materialization failed: {error}"
@@ -4469,10 +4478,13 @@ unsafe extern "C" fn compute_execute(
                 };
                 lookup2_probe.end();
                 let kernel_probe = crate::dispatch_probe::Phase::KernelInvoke.enter();
-                if let Err(e) = entry.kernel.execute_with_workspace(
+                if let Err(e) = entry.kernel.execute_in_context(
                     kernel_inputs,
                     output_views,
-                    workspace.view(),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        workspace.view(),
+                        None,
+                    ),
                 ) {
                     return fail_status(&format!("Compute: kernel execution failed: {e}"));
                 }
@@ -4569,7 +4581,11 @@ fn run_kernel_sized(
     }
 
     let outputs = kernel
-        .execute_kernel_sized(inputs, requested_outputs, workspace)
+        .execute_kernel_sized(
+            inputs,
+            requested_outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+        )
         .map_err(|error| format!("{context}: kernel-sized execution failed: {error}"))?;
     validate_kernel_sized_outputs(&outputs, requested_outputs, declared_dtypes, context)?;
     Ok(outputs)
@@ -4599,7 +4615,11 @@ fn run_device_kernel_sized(
         ));
     }
     let outputs = kernel
-        .prepare_kernel_sized_device(inputs, requested_outputs, workspace)
+        .prepare_kernel_sized_device(
+            inputs,
+            requested_outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+        )
         .map_err(|error| format!("{context}: device metadata phase failed: {error}"))?;
     validate_kernel_sized_metadata(&outputs, requested_outputs, declared_dtypes, context)?;
     Ok(outputs)
@@ -6691,8 +6711,10 @@ mod tests {
             &self,
             _: &[TensorView],
             requested_outputs: &[bool],
-            _: Option<WorkspaceView>,
+            kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
         ) -> onnx_runtime_ep_api::Result<Vec<Option<KernelSizedOutputMetadata>>> {
+            let _ = kernel_execution_context.workspace();
+
             self.prepares.fetch_add(1, Ordering::Relaxed);
             Ok(requested_outputs
                 .iter()
@@ -6714,8 +6736,10 @@ mod tests {
             &self,
             _: &[TensorView],
             _: &mut [TensorMut],
-            _: Option<WorkspaceView>,
+            kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
         ) -> onnx_runtime_ep_api::Result<()> {
+            let _ = kernel_execution_context.workspace();
+
             self.materializes.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
@@ -6741,8 +6765,10 @@ mod tests {
             _inputs: &[TensorView],
             requested_outputs: &[bool],
 
-            _workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+            kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
         ) -> onnx_runtime_ep_api::Result<Vec<Option<KernelSizedOutput>>> {
+            let _workspace = kernel_execution_context.workspace();
+
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(requested_outputs
                 .iter()
@@ -6818,7 +6844,11 @@ mod tests {
             absent_output_view(),
         ];
         kernel
-            .materialize_kernel_sized_device(&[], &mut outputs, None)
+            .materialize_kernel_sized_device(
+                &[],
+                &mut outputs,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+            )
             .unwrap();
         assert_eq!(materializes.load(Ordering::Relaxed), 1);
     }

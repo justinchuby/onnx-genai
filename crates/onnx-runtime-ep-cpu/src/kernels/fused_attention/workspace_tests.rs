@@ -71,7 +71,13 @@ fn attention_preserves_shifted_q_k_v_and_mask_aliases_with_one_complete_loan() {
                     )),
                 ] {
                     let error = kernel
-                        .execute_with_workspace(&invalid, &mut [make_output()], offer)
+                        .execute_in_context(
+                            &invalid,
+                            &mut [make_output()],
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                offer, None,
+                            ),
+                        )
                         .unwrap_err()
                         .to_string();
                     assert!(error.contains("workspace"), "{error}");
@@ -90,13 +96,16 @@ fn attention_preserves_shifted_q_k_v_and_mask_aliases_with_one_complete_loan() {
                     }
                     backing.fill(u128::MAX);
                     kernel
-                        .execute_with_workspace(
+                        .execute_in_context(
                             &inputs,
                             &mut [make_output()],
-                            Some(WorkspaceView::new(
-                                DevicePtrMut(backing.as_mut_ptr().cast()),
-                                bytes as usize,
-                            )),
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                Some(WorkspaceView::new(
+                                    DevicePtrMut(backing.as_mut_ptr().cast()),
+                                    bytes as usize,
+                                )),
+                                None,
+                            ),
                         )
                         .unwrap();
                     for (index, want) in expected.into_iter().enumerate() {
@@ -144,10 +153,10 @@ fn attention_zero_score_contraction_and_empty_query_keep_complete_result_extents
                 )
             });
             kernel
-                .execute_with_workspace(
+                .execute_in_context(
                     &[q.view(), k.view(), v.view()],
                     &mut [output.view_mut()],
-                    offer,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(offer, None),
                 )
                 .unwrap();
             assert_eq!(output.to_f32(), vec![0.; sq * 4]);
@@ -224,7 +233,11 @@ fn attention_scores_and_result_share_one_governed_owner_without_warm_issuer_call
         assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
         let view = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
         kernel
-            .execute_with_workspace(&inputs, &mut [output.view_mut()], Some(view))
+            .execute_in_context(
+                &inputs,
+                &mut [output.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+            )
             .unwrap();
         provider.deallocate_workspace(allocation).unwrap();
     }
@@ -288,7 +301,11 @@ fn empty_attention_preserves_host_checks_and_shared_destination_errors_precede_r
         invalid[slot].device = DeviceId::cuda(0);
         invalid[slot].data = DevicePtr(4usize as *const std::ffi::c_void);
         let error = kernel
-            .execute_with_workspace(&invalid, &mut [output.view_mut()], None)
+            .execute_in_context(
+                &invalid,
+                &mut [output.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+            )
             .unwrap_err()
             .to_string();
         assert!(

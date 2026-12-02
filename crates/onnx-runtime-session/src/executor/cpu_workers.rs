@@ -259,7 +259,7 @@ mod mapped_range_tests {
         ));
         let provider =
             Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
-        let mut executor = Executor::build(graph, Arc::new(weights), provider, None).unwrap();
+        let mut executor = Executor::build(graph, Arc::new(weights), provider, None, None).unwrap();
         executor.validate_cpu_worker_ownership().unwrap();
         let descriptor = executor.graph.initializers.get(&weight).unwrap();
         let canonical = executor.weights.bytes(descriptor).unwrap();

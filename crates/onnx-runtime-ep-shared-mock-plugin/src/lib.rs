@@ -31,7 +31,7 @@
 //! [`WorkspaceAddKernel`] (op `Add`) declares a non-zero
 //! [`WorkspaceRequirement`] and its [`Kernel::execute`] **always fails**. The
 //! only way a model containing `Add` can run is if the executor honours the
-//! `workspace_requirement` / `execute_with_workspace` contract and hands over
+//! `workspace_requirement` / `execute_in_context` contract and hands over
 //! a non-null, correctly-sized, correctly-aligned workspace. A regression that
 //! drops workspace plumbing turns every E2E test in this crate red.
 //!
@@ -52,10 +52,12 @@ mod control_flow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(test)]
+use onnx_runtime_ep_api::WorkspaceView;
 use onnx_runtime_ep_api::{
     Cost, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, Kernel, KernelMatch,
     Result as EpResult, TensorMetadata, TensorMut, TensorView, WorkspaceLifetime,
-    WorkspaceRequirement, WorkspaceView,
+    WorkspaceRequirement,
 };
 use onnx_runtime_ep_plugin::device::DeviceSupport;
 use onnx_runtime_ep_plugin::ep::KernelRegistryEntry;
@@ -141,13 +143,13 @@ counter_export!(
 counter_export!(
     nxrt_mock_shared_ep_workspace_missing,
     KERNEL_WORKSPACE_MISSING,
-    "Dispatches where `execute_with_workspace` was called with `None` despite \
+    "Dispatches where `execute_in_context` was called with `None` despite \
      a non-zero `workspace_requirement` (plumbing regression)."
 );
 counter_export!(
     nxrt_mock_shared_ep_execute_without_workspace,
     KERNEL_EXECUTE_WITHOUT_WORKSPACE,
-    "Dispatches that bypassed `execute_with_workspace` entirely and called \
+    "Dispatches that bypassed `execute_in_context` entirely and called \
      `execute` (plumbing regression)."
 );
 counter_export!(
@@ -484,7 +486,7 @@ impl Kernel for WorkspaceAddKernel {
         KERNEL_EXECUTE_WITHOUT_WORKSPACE.fetch_add(1, Ordering::SeqCst);
         Err(EpError::KernelFailed(
             "WorkspaceAddKernel::execute called directly: this kernel declares a non-zero \
-             WorkspaceRequirement and must be dispatched through execute_with_workspace(). \
+             WorkspaceRequirement and must be dispatched through execute_in_context(). \
              The executor is not honouring the workspace contract."
                 .to_string(),
         ))
@@ -554,12 +556,14 @@ impl Kernel for WorkspaceAddKernel {
         .map(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready)
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> EpResult<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let (a, b, numel) = f32_operands(inputs, "Add")?;
         let need = numel * std::mem::size_of::<f32>();
 
@@ -824,7 +828,7 @@ mod tests {
             .execute(&[av, bv], std::slice::from_mut(&mut ov))
             .expect_err("execute() must fail — the kernel demands a workspace");
         assert!(
-            err.to_string().contains("execute_with_workspace"),
+            err.to_string().contains("execute_in_context"),
             "error must name the contract it needs: {err}"
         );
     }
@@ -883,7 +887,11 @@ mod tests {
 
         let ws = WorkspaceView::new(DevicePtrMut(aligned.cast()), 4);
         let err = k
-            .execute_with_workspace(&[av, bv], std::slice::from_mut(&mut ov), Some(ws))
+            .execute_in_context(
+                &[av, bv],
+                std::slice::from_mut(&mut ov),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(ws), None),
+            )
             .expect_err("undersized workspace must be rejected");
         assert!(err.to_string().contains("too small"), "{err}");
     }
@@ -926,8 +934,12 @@ mod tests {
         );
 
         let ws = WorkspaceView::new(DevicePtrMut(aligned.cast()), 4 * 4);
-        k.execute_with_workspace(&[av, bv], std::slice::from_mut(&mut ov), Some(ws))
-            .expect("valid workspace must succeed");
+        k.execute_in_context(
+            &[av, bv],
+            std::slice::from_mut(&mut ov),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(ws), None),
+        )
+        .expect("valid workspace must succeed");
         assert_eq!(out, [11.0, 22.0, 33.0, 44.0]);
     }
 

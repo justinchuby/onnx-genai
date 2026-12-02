@@ -236,12 +236,14 @@ impl Kernel for StftKernel {
         self.run(inputs, outputs, None)
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.run(inputs, outputs, workspace)
     }
 }
@@ -545,13 +547,24 @@ mod tests {
                 )),
             ] {
                 let error = kernel
-                    .execute_with_workspace(&inputs, &mut [output.view_mut()], bad)
+                    .execute_in_context(
+                        &inputs,
+                        &mut [output.view_mut()],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(bad, None),
+                    )
                     .unwrap_err();
                 assert!(error.to_string().contains("workspace needs"), "{error}");
                 assert!(output.to_f32().iter().all(|&value| value == 123.));
             }
             kernel
-                .execute_with_workspace(&inputs, &mut [output.view_mut()], Some(storage))
+                .execute_in_context(
+                    &inputs,
+                    &mut [output.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(storage),
+                        None,
+                    ),
+                )
                 .unwrap();
             let expected = reference(&[1., 2., 3., 4., 5., 6., 7., 8.], 1, 2, n, None, false);
             assert_close(&output.to_f32(), &expected);
@@ -706,7 +719,14 @@ mod tests {
                 allocation.len(),
             );
             kernel
-                .execute_with_workspace(&inputs, &mut [output.view_mut()], Some(workspace))
+                .execute_in_context(
+                    &inputs,
+                    &mut [output.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(workspace),
+                        None,
+                    ),
+                )
                 .unwrap();
             provider.deallocate_workspace(allocation).unwrap();
         }

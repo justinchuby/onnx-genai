@@ -523,7 +523,7 @@ fn validate_outputs(
 impl Kernel for UniqueKernel {
     fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> Result<()> {
         Err(EpError::KernelFailed(
-            "cuda_ep Unique requires governed workspace; call execute_with_workspace".into(),
+            "cuda_ep Unique requires governed workspace; call execute_in_context".into(),
         ))
     }
 
@@ -539,8 +539,10 @@ impl Kernel for UniqueKernel {
         &self,
         inputs: &[TensorView],
         requested_outputs: &[bool],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<Vec<Option<KernelSizedOutputMetadata>>> {
+        let workspace = kernel_execution_context.workspace();
+
         self.prepare(inputs, requested_outputs, workspace)
     }
 
@@ -548,8 +550,10 @@ impl Kernel for UniqueKernel {
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.materialize(inputs, outputs, workspace)
     }
 
@@ -577,12 +581,14 @@ impl Kernel for UniqueKernel {
         ))
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let requested: Vec<bool> = outputs.iter().map(|output| !output.is_absent()).collect();
         let metadata = self.prepare(inputs, &requested, workspace)?;
         for (slot, (metadata, output)) in metadata.iter().zip(outputs.iter()).enumerate() {
@@ -925,7 +931,11 @@ mod tests {
         });
         let transfers_before = runtime.transfer_counts();
         let metadata = kernel
-            .prepare_kernel_sized_device(&[input], requested, workspace)
+            .prepare_kernel_sized_device(
+                &[input],
+                requested,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+            )
             .unwrap();
         let mut device_outputs: Vec<DeviceOutput> = metadata
             .iter()
@@ -957,7 +967,11 @@ mod tests {
             .map(DeviceOutput::view_mut)
             .collect();
         kernel
-            .materialize_kernel_sized_device(&[input], &mut output_views, workspace)
+            .materialize_kernel_sized_device(
+                &[input],
+                &mut output_views,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+            )
             .unwrap();
         runtime.synchronize().unwrap();
         let transfers_after_algorithm = runtime.transfer_counts();
@@ -1195,7 +1209,11 @@ mod tests {
             DeviceId::cuda(0),
         );
         let error = legacy
-            .prepare_kernel_sized_device(&[input], &[true], None)
+            .prepare_kernel_sized_device(
+                &[input],
+                &[true],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+            )
             .unwrap_err();
         assert!(error.to_string().contains("requires opset 28"));
     }

@@ -150,7 +150,11 @@ fn run_model_with(
     let mut outputs = [output];
     execute(&mut || {
         kernel
-            .execute_with_workspace(&inputs, &mut outputs, workspace)
+            .execute_in_context(
+                &inputs,
+                &mut outputs,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+            )
             .unwrap();
     });
     if let Some(buffer) = buffer {

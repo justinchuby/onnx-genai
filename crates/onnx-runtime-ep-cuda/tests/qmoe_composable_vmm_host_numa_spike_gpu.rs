@@ -1040,7 +1040,7 @@ fn execute_over_arenas(
             .unwrap()
     };
     kernel
-        .execute_with_workspace(
+        .execute_in_context(
             &views,
             &mut [TensorMut::new(
                 DevicePtrMut(output_buf.as_mut_ptr()),
@@ -1049,7 +1049,7 @@ fn execute_over_arenas(
                 &output_strides,
                 device_id,
             )],
-            caller_view,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(caller_view, None),
         )
         .expect("QMoE execute over a composable device/host-NUMA arena must succeed");
     runtime.synchronize().unwrap();
@@ -1900,7 +1900,7 @@ fn run_performance_sweep(shape: QmoeShape) {
         };
         let mut execute_once = || {
             kernel
-                .execute_with_workspace(
+                .execute_in_context(
                     &views,
                     &mut [TensorMut::new(
                         DevicePtrMut(output_buf.as_mut_ptr()),
@@ -1909,7 +1909,7 @@ fn run_performance_sweep(shape: QmoeShape) {
                         &output_strides,
                         device_id,
                     )],
-                    caller_view,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(caller_view, None),
                 )
                 .unwrap();
         };

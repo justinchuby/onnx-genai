@@ -71,6 +71,7 @@ fn nested_workspace_loans_grow_one_root_owner_and_warm_calls_skip_the_issuer() {
         base.weights.clone(),
         base.ep.clone(),
         None,
+        None,
     )
     .unwrap();
     drop(base);
@@ -117,6 +118,7 @@ fn nested_workspace_growth_obeys_the_root_secondary_capture_slot() {
         nested_workspace_graph(),
         base.weights.clone(),
         base.ep.clone(),
+        None,
         None,
     )
     .unwrap();
@@ -170,6 +172,7 @@ fn nested_workspace_replace_refusal_returns_final_slots_without_a_stale_address(
         nested_workspace_graph(),
         base.weights.clone(),
         base.ep.clone(),
+        None,
         None,
     )
     .unwrap();
@@ -251,6 +254,7 @@ fn child_workspace_scope_returns_owners_on_planner_kernel_error_and_unwind() {
             child.weights.clone(),
             child.ep.clone(),
             None,
+            None,
         )
         .unwrap();
         parent.workspace_completion = WorkspaceCompletion::Completed;
@@ -313,6 +317,7 @@ fn child_workspace_scope_refuses_a_private_idle_owner_and_a_different_provider()
         child.weights.clone(),
         child.ep.clone(),
         None,
+        None,
     )
     .unwrap();
     let callbacks = books.callbacks();
@@ -337,6 +342,7 @@ fn child_workspace_scope_refuses_a_private_idle_owner_and_a_different_provider()
         child.graph.clone(),
         child.weights.clone(),
         auto_detect_cpu_ep().unwrap(),
+        None,
         None,
     )
     .unwrap();

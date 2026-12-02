@@ -143,8 +143,12 @@ fn short_or_misaligned_workspace_refuses_before_source_reads_and_initialization(
         )),
     ] {
         assert!(
-            k.execute_with_workspace(&inputs, &mut [out.view_mut()], lane)
-                .is_err()
+            k.execute_in_context(
+                &inputs,
+                &mut [out.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(lane, None)
+            )
+            .is_err()
         );
         assert_eq!(out.to_f32(), [123.; 12]);
         assert!(memory.iter().all(|&v| v == 0xaaaaaaaaaaaaaaaau128));
@@ -413,8 +417,12 @@ fn one_retained_affine_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
             .unwrap();
         assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
         let workspace = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
-        k.execute_with_workspace(inputs, &mut [y.view_mut()], Some(workspace))
-            .unwrap();
+        k.execute_in_context(
+            inputs,
+            &mut [y.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
+        )
+        .unwrap();
         provider.deallocate_workspace(allocation).unwrap();
     }
     assert_eq!(
@@ -514,8 +522,12 @@ fn cached_geometry_is_refined_for_each_actual_row_layout() {
             DevicePtrMut(backing.as_mut_ptr().cast()),
             req.capacity.minimum() as usize,
         );
-        k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(lane))
-            .unwrap();
+        k.execute_in_context(
+            &inputs,
+            &mut [y.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(lane), None),
+        )
+        .unwrap();
         assert_eq!(bits(y.to_f32()), bits(reference(&inputs)));
     }
     let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();

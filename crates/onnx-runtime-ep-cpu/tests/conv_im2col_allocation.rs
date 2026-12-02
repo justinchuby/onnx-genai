@@ -127,7 +127,7 @@ fn native_conv_im2col_buffer_is_optional_and_reused_across_batches_and_groups() 
                     let workspace=(!backing.is_empty()).then(||onnx_runtime_ep_api::WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()),backing.len()*16));
                     let mut run = || {
                         kernel
-                            .execute_with_workspace(
+                            .execute_in_context(
                                 &[
                                     TensorView::new(
                                         DevicePtr(x.as_ptr().cast()),
@@ -151,7 +151,7 @@ fn native_conv_im2col_buffer_is_optional_and_reused_across_batches_and_groups() 
                                     &ys,
                                     DeviceId::cpu(),
                                 )],
-                                workspace,
+                                onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
                             )
                             .unwrap()
                     };

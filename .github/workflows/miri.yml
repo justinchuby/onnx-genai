@@ -113,6 +113,10 @@ jobs:
             env MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --locked -p onnx-runtime-ep-api --lib abi::
           run_miri "onnx-runtime-ep-api epcontext" \
             env MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --locked -p onnx-runtime-ep-api --lib epcontext::
+          # Real file mappings/dynamic-loader callbacks stay in native tests.
+          # Resource domain, grant and scope ownership invariants run in Miri.
+          run_miri "onnx-runtime-ep-api resource invariants" \
+            cargo +nightly miri test --locked -p onnx-runtime-ep-api --lib resources::tests
           run_miri "onnx-runtime-ep-api kernel" \
             cargo +nightly miri test --locked -p onnx-runtime-ep-api --lib kernel::
           run_miri "onnx-runtime-ep-api provider" \

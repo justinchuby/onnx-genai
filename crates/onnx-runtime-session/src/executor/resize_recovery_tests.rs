@@ -227,7 +227,7 @@ fn fixture(limit: u64) -> (Executor, Arc<ManagedCpu>, ValueId) {
         vec![output],
     ));
     let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
     // Isolate actual backing replacement from unrelated in-place/dead-value
     // optimizations; all inference still uses the real CPU Neg kernels.
     executor.compute_in_place_enabled = false;

@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use onnx_runtime_ir::{Graph, WeightRef};
+use onnx_runtime_ir::{Graph, TensorBytes, WeightRef};
 use onnx_runtime_tracer::{Args, SpanGuard};
 
 use crate::error::{OptimizerError, Result};
@@ -19,6 +19,15 @@ fn optimizer_span(pass_name: &str) -> Option<SpanGuard> {
 pub trait InitializerResolver: Send + Sync {
     /// Resolve an initializer descriptor to its raw little-endian bytes.
     fn bytes<'a>(&'a self, weight: &'a WeightRef) -> Option<&'a [u8]>;
+
+    /// Retain the original immutable bytes and their backing/admission owners.
+    /// A borrowed slice is insufficient for a compiled plan that escapes this pass.
+    fn retained_bytes(&self, weight: &WeightRef) -> Option<TensorBytes> {
+        match weight {
+            WeightRef::Inline(tensor) => Some(tensor.data.clone()),
+            WeightRef::External { .. } | WeightRef::Unresolved { .. } => None,
+        }
+    }
 }
 
 /// Shared, read-only context threaded through every pass.
@@ -65,6 +74,11 @@ impl PassContext {
     pub fn with_initializer_resolver(mut self, resolver: Arc<dyn InitializerResolver>) -> Self {
         self.initializer_resolver = Some(resolver);
         self
+    }
+
+    /// Original cold initializer source, borrowed only while a pass compiles.
+    pub fn initializer_resolver(&self) -> Option<&dyn InitializerResolver> {
+        self.initializer_resolver.as_deref()
     }
 
     /// Resolve an initializer's raw bytes. Inline initializers are always

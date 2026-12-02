@@ -165,12 +165,14 @@ impl Kernel for LogSoftmaxKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.run(inputs, outputs, None)
     }
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.run(inputs, outputs, workspace)
     }
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -377,29 +379,39 @@ mod tests {
             )),
         ] {
             let error = k
-                .execute_with_workspace(&[x.view()], &mut [y.view_mut()], ws)
+                .execute_in_context(
+                    &[x.view()],
+                    &mut [y.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(ws, None),
+                )
                 .unwrap_err();
             assert!(error.to_string().contains("workspace"), "{error}");
             assert_eq!(y.to_f32(), [-123.; 6]);
             assert_eq!(storage, [0x7fc01234; 8]);
         }
-        k.execute_with_workspace(
+        k.execute_in_context(
             &[x.view()],
             &mut [y.view_mut()],
-            Some(WorkspaceView::new(DevicePtrMut(pointer.cast()), 24)),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                Some(WorkspaceView::new(DevicePtrMut(pointer.cast()), 24)),
+                None,
+            ),
         )
         .unwrap();
         assert_eq!(storage[0], 0x7fc01234);
         assert_eq!(storage[7], 0x7fc01234);
         let expected = y.to_f32();
         let mut fresh = [std::mem::MaybeUninit::<f32>::uninit(); 6];
-        k.execute_with_workspace(
+        k.execute_in_context(
             &[x.view()],
             &mut [y.view_mut()],
-            Some(WorkspaceView::new(
-                DevicePtrMut(fresh.as_mut_ptr().cast()),
-                24,
-            )),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                Some(WorkspaceView::new(
+                    DevicePtrMut(fresh.as_mut_ptr().cast()),
+                    24,
+                )),
+                None,
+            ),
         )
         .unwrap();
         assert_eq!(y.to_f32(), expected);
@@ -655,7 +667,14 @@ mod tests {
                 allocation.len(),
             );
             kernel
-                .execute_with_workspace(&inputs, &mut [y.view_mut()], Some(workspace))
+                .execute_in_context(
+                    &inputs,
+                    &mut [y.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(workspace),
+                        None,
+                    ),
+                )
                 .unwrap();
             provider.deallocate_workspace(allocation).unwrap();
         }
@@ -695,13 +714,16 @@ mod tests {
                 _ => output.device = DeviceId::cuda(0),
             }
             let error = kernel
-                .execute_with_workspace(
+                .execute_in_context(
                     &[input],
                     &mut [output],
-                    Some(WorkspaceView::new(
-                        DevicePtrMut(backing.as_mut_ptr().cast()),
-                        24,
-                    )),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(WorkspaceView::new(
+                            DevicePtrMut(backing.as_mut_ptr().cast()),
+                            24,
+                        )),
+                        None,
+                    ),
                 )
                 .unwrap_err();
             assert!(

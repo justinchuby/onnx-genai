@@ -102,8 +102,14 @@ fn coarse_col_and_nn_tiers_keep_dirty_reuse_groups_and_epilogues() {
                     crate::dispatch_ledger::reset();
                     let inputs = [x.view(), w.view(), bias.view()];
                     let offer = WorkspaceView::new(DevicePtrMut(origin.cast()), available);
-                    let result =
-                        kernel.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(offer));
+                    let result = kernel.execute_in_context(
+                        &inputs,
+                        &mut [y.view_mut()],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(offer),
+                            None,
+                        ),
+                    );
                     // SAFETY: read-only inspection of the complete fixture backing.
                     let bytes = unsafe {
                         std::slice::from_raw_parts(origin.cast::<u8>(), backing.len() * 16)
@@ -207,7 +213,11 @@ fn grouped_workspace_pool_reuses_one_owner_without_warm_issuer_callbacks() {
         assert_eq!(owner.managed_owner().unwrap().identity(), identity);
         let offer = WorkspaceView::new(DevicePtrMut(owner.as_mut_ptr()), owner.len());
         kernel
-            .execute_with_workspace(&[x.view(), w.view()], &mut [y.view_mut()], Some(offer))
+            .execute_in_context(
+                &[x.view(), w.view()],
+                &mut [y.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(offer), None),
+            )
             .unwrap();
         provider.deallocate_workspace(owner).unwrap();
     }
@@ -430,7 +440,11 @@ fn fallible_bnns_attempt_keeps_untouched_or_funded_complete_fallback() {
         );
         let mut y = Owned::zeros_f32(&g.output);
         kernel
-            .execute_with_workspace(&[x.view(), w.view()], &mut [y.view_mut()], Some(lane))
+            .execute_in_context(
+                &[x.view(), w.view()],
+                &mut [y.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(lane), None),
+            )
             .unwrap();
         let expected = scalar_ref_execute(
             &xdata,

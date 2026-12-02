@@ -671,12 +671,14 @@ impl Kernel for QLinearMatMulKernel {
         self.run(inputs, outputs, None)
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.run(inputs, outputs, workspace)
     }
 
@@ -2866,7 +2868,11 @@ mod tests {
             allocation.len(),
         );
         kernel
-            .execute_with_workspace(&inputs, &mut [output.view_mut()], Some(workspace))
+            .execute_in_context(
+                &inputs,
+                &mut [output.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
+            )
             .unwrap();
         provider.deallocate_workspace(allocation).unwrap();
         let packed_bytes = books.used(Tier::Host) - manager.process_used(Tier::Host);
@@ -2888,7 +2894,14 @@ mod tests {
                 allocation.len(),
             );
             kernel
-                .execute_with_workspace(&inputs, &mut [output.view_mut()], Some(workspace))
+                .execute_in_context(
+                    &inputs,
+                    &mut [output.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(workspace),
+                        None,
+                    ),
+                )
                 .unwrap();
             provider.deallocate_workspace(allocation).unwrap();
         }
@@ -2994,10 +3007,13 @@ mod tests {
                             allocation.len(),
                         );
                         kernel
-                            .execute_with_workspace(
+                            .execute_in_context(
                                 &inputs,
                                 &mut [output.view_mut()],
-                                Some(workspace),
+                                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                    Some(workspace),
+                                    None,
+                                ),
                             )
                             .unwrap();
                         assert_eq!(output.bytes, [4, 5, 10, 11, 6, 7, 12, 13]);
@@ -3053,10 +3069,10 @@ mod tests {
         );
         PRODUCT_INITIALIZATIONS.with(|count| count.set(0));
         kernel
-            .execute_with_workspace(
+            .execute_in_context(
                 &data.each_ref().map(|value| value.view()),
                 &mut [output.view_mut()],
-                Some(workspace),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
             )
             .unwrap();
         assert_eq!(output.bytes, [100; 12]);
@@ -3069,10 +3085,10 @@ mod tests {
         data[2] = Owned::u8(&[3, 2, 1], &[0; 6]);
         PRODUCT_INITIALIZATIONS.with(|count| count.set(0));
         kernel
-            .execute_with_workspace(
+            .execute_in_context(
                 &data.each_ref().map(|value| value.view()),
                 &mut [output.view_mut()],
-                Some(workspace),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
             )
             .unwrap();
         assert_eq!(output.bytes, [100; 12]);
@@ -4151,7 +4167,11 @@ mod tests {
             y_zero.view(),
         ];
         kernel
-            .execute_with_workspace(&inputs, &mut [output.view_mut()], workspace)
+            .execute_in_context(
+                &inputs,
+                &mut [output.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+            )
             .unwrap();
     }
 

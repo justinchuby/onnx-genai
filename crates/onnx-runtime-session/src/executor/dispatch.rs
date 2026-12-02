@@ -688,6 +688,7 @@ impl Executor {
         let weights = &self.weights;
         let workspace_owners = self.workspaces.active_mut();
         let mut ctx = KernelDispatchContext {
+            execution_resources: self.execution_resources.as_ref(),
             retirement_scope: self
                 .workspace_collection_memo
                 .as_deref()
@@ -776,6 +777,10 @@ impl Executor {
                     ep.as_ref(),
                     graph_tokens,
                     graph_kernel.then_some(onnx_runtime_ep_api::GraphKernelRequest {
+                        initializer_resolver: Some(&super::build::WeightStoreInitializerResolver(
+                            weights.as_ref(),
+                        )),
+                        execution_resources: ctx.execution_resources,
                         scope: onnx_runtime_ep_api::GraphKernelScope::Executor {
                             provider: artifact_config.provider(),
                             executor: artifact_config.executor(),
@@ -872,7 +877,14 @@ impl Executor {
                 node,
                 workspace_planning,
             )?;
-            let result = kernel.execute_kernel_sized(&views, &requested, workspace.view())?;
+            let result = kernel.execute_kernel_sized(
+                &views,
+                &requested,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                    workspace.view(),
+                    ctx.execution_resources.map(Arc::as_ref),
+                ),
+            )?;
             validate_kernel_sized_outputs(
                 &result,
                 &requested,
@@ -1877,6 +1889,7 @@ fn materialize_strided_inputs(
 /// order without ever borrowing `self` whole (which would collide with the
 /// resolved kernel's borrow of `self.cache`). No field is cloned.
 struct KernelDispatchContext<'a> {
+    execution_resources: Option<&'a Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     retirement_scope: Option<&'a WorkspaceCollectionMemo>,
     executor: ExecutorInstanceId,
     ep: &'a Arc<dyn ExecutionProvider>,
@@ -2422,12 +2435,22 @@ impl KernelDispatchContext<'_> {
                 workspace_planning,
             )?;
             match &kernel_inputs {
-                Some(inputs) => kernel.execute_with_inputs(inputs, outs, workspace.view()),
+                Some(inputs) => kernel.execute_with_inputs(
+                    inputs,
+                    outs,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        workspace.view(),
+                        self.execution_resources.map(Arc::as_ref),
+                    ),
+                ),
                 None => match routed_program {
                     Some(program) => program.execute_routed(
                         views,
                         outs,
-                        workspace.view(),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            workspace.view(),
+                            self.execution_resources.map(Arc::as_ref),
+                        ),
                         &mut SnapshotResidencyDriver {
                             provider: self.ep.as_ref(),
                             executor: self.executor,
@@ -2435,7 +2458,14 @@ impl KernelDispatchContext<'_> {
                             catalogs: self.expert_region_candidates,
                         },
                     ),
-                    None => kernel.execute_with_workspace(views, outs, workspace.view()),
+                    None => kernel.execute_in_context(
+                        views,
+                        outs,
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            workspace.view(),
+                            self.execution_resources.map(Arc::as_ref),
+                        ),
+                    ),
                 },
             }
         };

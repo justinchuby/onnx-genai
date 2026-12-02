@@ -743,7 +743,7 @@ one host-only bound refinement, and admits the complete final requirement throug
 the same owner. Final admission may move backing; address-dependent kernels must
 preserve their algorithm contract and bind final parameters before submission.
 Warm Ready results skip the bound hook. Zero bytes never request backing. The
-prepared entry then invokes `execute_with_workspace`, including zero demand. Step ownership is returned on success, error, or
+prepared entry then invokes `execute_in_context`, including zero demand. Step ownership is returned on success, error, or
 panic. Execution and consuming-release errors are both preserved; a consuming
 release is never retried. Persistent ownership survives ordinary dispatches.
 

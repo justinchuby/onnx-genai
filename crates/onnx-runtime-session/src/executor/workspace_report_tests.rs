@@ -48,7 +48,8 @@ fn mixed_report_fixture() -> (
         graph.insert_node(node);
         graph.add_output(output);
     }
-    let executor = Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+    let executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
     (executor, ep, books, pool, manager)
 }
 
@@ -205,7 +206,7 @@ fn nested_unknown_rank_defers_instead_of_becoming_a_scalar_specialization() {
             .subgraphs
             .insert((NodeId(0), "else_branch".into()), branch);
         let mut executor =
-            Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+            Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
         let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
         let data = Tensor::from_f32(&[], &[1.]).unwrap();
         let report = executor
@@ -269,7 +270,7 @@ fn complete_metadata_memo_reacquires_storage_and_failed_growth_preserves_signatu
         vec![output],
     ));
     let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
     let input = completed_workspace_input(3);
     for iteration in 0..8 {
         let before = ep.plans.lock().unwrap().len();
@@ -450,7 +451,7 @@ fn workspace_collector_distinguishes_equal_node_ids_in_nested_scopes() {
     };
     let mut root = graph();
     root.subgraphs.insert((NodeId(0), "nested".into()), graph());
-    let mut executor = Executor::build(root, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let mut executor = Executor::build(root, Arc::new(WeightStore::new()), ep, None, None).unwrap();
     let context = executor.ep.workspace_preparation_context().read();
     let collected = executor
         .collect_workspace_requirements(
@@ -541,7 +542,8 @@ fn failed_reservation_keeps_previous_partial_collection_and_retry_still_admits_b
         vec![],
         vec![deferred],
     ));
-    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
     let input = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
     let first = executor
         .prepare_with_device_bindings(&[("input", &input)], &mut [])
@@ -645,7 +647,8 @@ fn bounded_ready_collection_is_complete_but_cannot_certify_another_roots_floor()
         graph.insert_node(node);
         graph.add_output(output);
     }
-    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
     let context = executor.ep.workspace_preparation_context().read();
     let collected = executor
         .collect_workspace_requirements(
@@ -758,7 +761,8 @@ fn collection_memo_invalidates_when_a_missing_root_or_nested_binding_appears() {
         } else {
             graph = site;
         }
-        let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+        let mut executor =
+            Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
         let external = ExternalBindings::default();
         let context = executor.ep.workspace_preparation_context().read();
         let collected = executor
@@ -856,7 +860,7 @@ fn temporary_nested_kernel_estimate_does_not_certify_retirement_for_the_root() {
     let mut root = graph(false);
     root.subgraphs
         .insert((NodeId(0), "nested".into()), graph(true));
-    let mut executor = Executor::build(root, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let mut executor = Executor::build(root, Arc::new(WeightStore::new()), ep, None, None).unwrap();
     let context = executor.ep.workspace_preparation_context().read();
     let collected = executor
         .collect_workspace_requirements(
@@ -923,7 +927,7 @@ fn unrelated_dynamic_kernel_eviction_preserves_the_workspace_collection_memo() {
         vec![output],
     ));
     let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
     assert_eq!(
         executor
             .plan
@@ -1076,7 +1080,8 @@ fn actual_capacity_pinning_revokes_the_previous_workspace_collection() {
     node.attributes
         .insert("workspace_known".into(), Attribute::Int(1));
     graph.insert_node(node);
-    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
     let external = ExternalBindings::default();
     let context = executor.ep.workspace_preparation_context().read();
     let symbols = HashMap::from([(seq, 16)]);
@@ -1182,7 +1187,8 @@ fn run_refresh_frontier_selects_only_consumers_of_changed_symbols() {
             .insert("workspace_known".into(), Attribute::Int(1));
         graph.insert_node(node);
     }
-    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
     let first = completed_workspace_input(1);
     let second = completed_workspace_input(2);
     executor
@@ -1268,7 +1274,7 @@ fn dirty_preparation_patches_only_changed_nodes_and_preserves_transaction_failur
         graph.insert_node(node);
     }
     let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None).unwrap();
+        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
     let first = completed_workspace_input(1);
     executor
         .prepare_with_device_bindings(&[("input", &first)], &mut [])
@@ -1505,7 +1511,8 @@ fn dirty_patch_uses_recorded_plan_position_across_nodes_without_workspace() {
         vec![Some(input)],
         vec![middle],
     ));
-    let mut executor = Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
+    let mut executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
     let first = completed_workspace_input(1);
     executor
         .prepare_with_device_bindings(&[("input", &first)], &mut [])

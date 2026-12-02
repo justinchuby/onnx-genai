@@ -256,6 +256,7 @@ fn completion_from_another_executor_cannot_idle_or_reuse_the_pending_owner() {
         Arc::new(WeightStore::new()),
         ep.clone(),
         None,
+        None,
     )
     .unwrap();
     let mut first_bindings = bindings(&mut first);

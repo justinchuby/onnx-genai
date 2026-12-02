@@ -175,7 +175,11 @@ fn exercise(packed: bool) {
     upload(&changed);
     let transfers = runtime.transfer_counts();
     kernel
-        .execute_with_workspace(&inputs, &mut outputs, view)
+        .execute_in_context(
+            &inputs,
+            &mut outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None),
+        )
         .unwrap();
     assert_eq!(
         runtime.transfer_counts().device_to_host,
@@ -190,7 +194,11 @@ fn exercise(packed: bool) {
     let (large, view) = prepare(&ep, kernel.as_ref(), &inputs, &outputs, &mut owner);
     assert_eq!(large.capacity.minimum(), 256 + 2 * 4 * 4);
     kernel
-        .execute_with_workspace(&inputs, &mut outputs, view)
+        .execute_in_context(
+            &inputs,
+            &mut outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None),
+        )
         .unwrap();
     assert_eq!(
         read(),
@@ -226,12 +234,20 @@ fn exercise(packed: bool) {
         let transfers = runtime.transfer_counts();
         let allocations = runtime.allocation_counts();
         let message = kernel
-            .execute_with_workspace(&inputs, &mut outputs, bad_view)
+            .execute_in_context(
+                &inputs,
+                &mut outputs,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(bad_view, None),
+            )
             .unwrap_err()
             .to_string();
         assert!(message.contains("complete caller workspace"), "{message}");
         let message = kernel
-            .execute_with_workspace(&inputs, &mut outputs, Some(good))
+            .execute_in_context(
+                &inputs,
+                &mut outputs,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(good), None),
+            )
             .unwrap_err()
             .to_string();
         assert!(message.contains("missing prepared invocation"), "{message}");
@@ -244,7 +260,11 @@ fn exercise(packed: bool) {
     let transfers = runtime.transfer_counts();
     assert!(
         kernel
-            .execute_with_workspace(&stale, &mut outputs, view)
+            .execute_in_context(
+                &stale,
+                &mut outputs,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None)
+            )
             .unwrap_err()
             .to_string()
             .contains("prepared input")
@@ -261,7 +281,11 @@ fn exercise(packed: bool) {
     );
     assert!(
         kernel
-            .execute_with_workspace(&inputs, &mut outputs, view)
+            .execute_in_context(
+                &inputs,
+                &mut outputs,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None)
+            )
             .unwrap_err()
             .to_string()
             .contains("missing prepared invocation")
@@ -291,7 +315,11 @@ fn exercise(packed: bool) {
         } else {
             assert!(
                 kernel
-                    .execute_with_workspace(&inputs, &mut outputs, view)
+                    .execute_in_context(
+                        &inputs,
+                        &mut outputs,
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None)
+                    )
                     .unwrap_err()
                     .to_string()
                     .contains("finish CUDA graph capture")
@@ -306,7 +334,11 @@ fn exercise(packed: bool) {
         runtime.test_end_unregistered_graph_capture().unwrap();
         assert!(
             kernel
-                .execute_with_workspace(&inputs, &mut outputs, view)
+                .execute_in_context(
+                    &inputs,
+                    &mut outputs,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None)
+                )
                 .unwrap_err()
                 .to_string()
                 .contains("missing prepared invocation")
@@ -314,7 +346,11 @@ fn exercise(packed: bool) {
     }
     let (_, view) = prepare(&ep, kernel.as_ref(), &inputs, &outputs, &mut owner);
     kernel
-        .execute_with_workspace(&inputs, &mut outputs, view)
+        .execute_in_context(
+            &inputs,
+            &mut outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None),
+        )
         .unwrap();
     assert_eq!(read(), if packed { vec![3., 7.] } else { vec![3., 3.] });
 
@@ -370,7 +406,11 @@ fn exercise(packed: bool) {
     );
     let transfers = runtime.transfer_counts();
     kernel
-        .execute_with_workspace(&empty_inputs, &mut empty_outputs, None)
+        .execute_in_context(
+            &empty_inputs,
+            &mut empty_outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
         .unwrap();
     assert_eq!(runtime.transfer_counts(), transfers);
     assert_eq!(runtime.allocation_counts(), allocations);

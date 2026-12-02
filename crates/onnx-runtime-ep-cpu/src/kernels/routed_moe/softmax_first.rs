@@ -448,7 +448,11 @@ mod tests {
         let before = backing.clone();
         let workspace = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), count - 1);
         let message = kernel
-            .execute_with_workspace(&inputs, &mut [output.view_mut()], Some(workspace))
+            .execute_in_context(
+                &inputs,
+                &mut [output.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
+            )
             .unwrap_err()
             .to_string();
         assert!(message.contains(OP), "{message}");
@@ -485,13 +489,16 @@ mod tests {
             let request = requirement(&kernel, &inputs, &output);
             let mut storage = vec![0u64; (request.capacity.minimum() as usize).div_ceil(8)];
             kernel
-                .execute_with_workspace(
+                .execute_in_context(
                     &inputs,
                     std::slice::from_mut(&mut output),
-                    Some(WorkspaceView::new(
-                        DevicePtrMut(storage.as_mut_ptr().cast()),
-                        request.capacity.minimum() as usize,
-                    )),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(WorkspaceView::new(
+                            DevicePtrMut(storage.as_mut_ptr().cast()),
+                            request.capacity.minimum() as usize,
+                        )),
+                        None,
+                    ),
                 )
                 .unwrap();
             let got = f[source].bytes[..32]
@@ -795,13 +802,16 @@ mod tests {
                 let request = requirement(&kernel, &inputs, &output);
                 let mut storage = vec![0u64; (request.capacity.minimum() as usize).div_ceil(8)];
                 kernel
-                    .execute_with_workspace(
+                    .execute_in_context(
                         &inputs,
                         std::slice::from_mut(&mut output),
-                        Some(WorkspaceView::new(
-                            DevicePtrMut(storage.as_mut_ptr().cast()),
-                            request.capacity.minimum() as usize,
-                        )),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(WorkspaceView::new(
+                                DevicePtrMut(storage.as_mut_ptr().cast()),
+                                request.capacity.minimum() as usize,
+                            )),
+                            None,
+                        ),
                     )
                     .unwrap();
                 assert_eq!(
@@ -824,13 +834,16 @@ mod tests {
             let original = storage.clone();
             assert!(
                 kernel
-                    .execute_with_workspace(
+                    .execute_in_context(
                         &inputs,
                         &mut [output.view_mut()],
-                        Some(WorkspaceView::new(
-                            DevicePtrMut(storage.as_mut_ptr().cast()),
-                            request.capacity.minimum() as usize - 1
-                        ))
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(WorkspaceView::new(
+                                DevicePtrMut(storage.as_mut_ptr().cast()),
+                                request.capacity.minimum() as usize - 1
+                            )),
+                            None
+                        )
                     )
                     .is_err()
             );

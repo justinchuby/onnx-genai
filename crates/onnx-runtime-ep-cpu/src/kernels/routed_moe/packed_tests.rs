@@ -159,8 +159,12 @@ fn packed_and_mixed_rows_use_exact_arena_and_refuse_before_all_source_reads() {
                 )),
             ] {
                 assert!(
-                    k.execute_with_workspace(&inputs, &mut [out.view_mut()], lane)
-                        .is_err()
+                    k.execute_in_context(
+                        &inputs,
+                        &mut [out.view_mut()],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(lane, None)
+                    )
+                    .is_err()
                 );
                 assert_eq!(out.to_f32(), [123.; 64]);
                 assert!(memory.iter().all(|&v| v == 0xaaaaaaaaaaaaaaaau128));
@@ -213,8 +217,15 @@ fn packed_and_mixed_output_staging_protects_every_present_source_and_padding() {
                         DevicePtrMut(scratch.as_mut_ptr().cast()),
                         scratch.len() * 16,
                     );
-                    k.execute_with_workspace(&inputs, std::slice::from_mut(&mut out), Some(lane))
-                        .unwrap();
+                    k.execute_in_context(
+                        &inputs,
+                        std::slice::from_mut(&mut out),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(lane),
+                            None,
+                        ),
+                    )
+                    .unwrap();
                 } else {
                     k.execute_prepared(&inputs, std::slice::from_mut(&mut out))
                         .unwrap();
@@ -376,8 +387,15 @@ fn tiled_rank_waves_match_baseline_bits_across_formats_layouts_and_partial_tiles
                                 capacity
                             );
                             let mut actual = Owned::f32(&[7, hidden], &vec![123.; 7 * hidden]);
-                            k.execute_with_workspace(&inputs, &mut [actual.view_mut()], Some(lane))
-                                .unwrap();
+                            k.execute_in_context(
+                                &inputs,
+                                &mut [actual.view_mut()],
+                                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                    Some(lane),
+                                    None,
+                                ),
+                            )
+                            .unwrap();
                             assert_eq!(
                                 bits(actual.to_f32()),
                                 bits(expected.to_f32()),
@@ -485,8 +503,12 @@ fn retained_tile_lane_has_no_warm_issuer_callbacks_and_trims_exactly() {
             backing.len()
         };
         let lane = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr()), bytes);
-        k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(lane))
-            .unwrap();
+        k.execute_in_context(
+            &inputs,
+            &mut [y.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(lane), None),
+        )
+        .unwrap();
         assert_eq!(bits(y.to_f32()), bits(baseline.to_f32()));
         provider.deallocate_workspace(backing).unwrap();
     }
@@ -538,13 +560,24 @@ fn profile_routed_tile_capacity_ab() {
                 WorkspaceView::new(pointer, min),
                 WorkspaceView::new(pointer, memory.len() * 16),
             ];
-            k.execute_with_workspace(&inputs, &mut [out.view_mut()], Some(loans[0]))
-                .unwrap();
+            k.execute_in_context(
+                &inputs,
+                &mut [out.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(loans[0]), None),
+            )
+            .unwrap();
             let expected = bits(out.to_f32());
             for &loan in &loans {
                 for _ in 0..3 {
-                    k.execute_with_workspace(&inputs, &mut [out.view_mut()], Some(loan))
-                        .unwrap();
+                    k.execute_in_context(
+                        &inputs,
+                        &mut [out.view_mut()],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(loan),
+                            None,
+                        ),
+                    )
+                    .unwrap();
                 }
                 assert_eq!(bits(out.to_f32()), expected);
             }
@@ -553,8 +586,15 @@ fn profile_routed_tile_capacity_ab() {
                 for arm in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
                     let start = Instant::now();
                     for _ in 0..5 {
-                        k.execute_with_workspace(&inputs, &mut [out.view_mut()], Some(loans[arm]))
-                            .unwrap();
+                        k.execute_in_context(
+                            &inputs,
+                            &mut [out.view_mut()],
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                Some(loans[arm]),
+                                None,
+                            ),
+                        )
+                        .unwrap();
                         std::hint::black_box(&out);
                     }
                     samples[arm].push(start.elapsed().as_secs_f64() * 1000.0 / 5.0);
@@ -614,8 +654,12 @@ fn declared_preference_runs_cold_tiles_and_preserves_minimum_only_execution() {
             assert_eq!(owner.len() as u64, budget);
             let mut actual = Owned::zeros_f32(&[7, 32]);
             let loan = WorkspaceView::new(DevicePtrMut(owner.as_mut_ptr()), owner.len());
-            k.execute_with_workspace(&inputs, &mut [actual.view_mut()], Some(loan))
-                .unwrap();
+            k.execute_in_context(
+                &inputs,
+                &mut [actual.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(loan), None),
+            )
+            .unwrap();
             assert_eq!(bits(actual.to_f32()), bits(expected.to_f32()));
             assert_eq!(books.used(Tier::Host), budget);
             provider.deallocate_workspace(owner).unwrap();
@@ -654,8 +698,12 @@ fn empty_tokens_validate_banks_without_workspace_or_output_writes() {
             .unwrap(),
             WorkspaceRequirement::NONE
         );
-        k.execute_with_workspace(&inputs, std::slice::from_mut(&mut output_view), None)
-            .unwrap();
+        k.execute_in_context(
+            &inputs,
+            std::slice::from_mut(&mut output_view),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
+        .unwrap();
         assert_eq!(output.to_f32(), [123.]);
     }
 }

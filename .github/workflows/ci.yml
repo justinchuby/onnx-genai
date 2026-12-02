@@ -278,6 +278,22 @@ jobs:
         run: python scripts/benchmark_muse_native_local.py --self-test --require-numpy
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Check resource plugin header as C11
+        if: ${{ !cancelled() }}
+        run: >-
+          cc -std=c11 -Wall -Wextra -Werror -fsyntax-only
+          -Icrates/onnx-runtime-ep-api/include
+          -Icrates/onnx-genai-ort/ort-sys/third_party/onnxruntime/include
+          .github/tests/resources_header.c
+
+      - name: Check resource plugin header as C++17
+        if: ${{ !cancelled() }}
+        run: >-
+          c++ -x c++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only
+          -Icrates/onnx-runtime-ep-api/include
+          -Icrates/onnx-genai-ort/ort-sys/third_party/onnxruntime/include
+          .github/tests/resources_header.c
+
       - name: Check vendored grammar compiler provenance
         run: python scripts/check_llguidance_vendor.py
       - name: Check pinned Llama Chat assets
@@ -629,6 +645,19 @@ jobs:
           packages="$(python .github/scripts/workspace_test_packages.py cargo-args lint)"
           test -n "$packages" || { echo "::error::lane 'lint' resolved to an empty package set"; exit 1; }
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked --all-targets $packages -- -D warnings
+
+      - name: Check final native export release can return to plugin code
+        run: |
+          cc -shared -fPIC -Wall -Wextra -Werror \
+            .github/tests/native_code_callback.c \
+            -o "$RUNNER_TEMP/nxrt-native-code-callback.so"
+          export NXRT_NATIVE_CODE_TEST_LIBRARY="$RUNNER_TEMP/nxrt-native-code-callback.so"
+          # shellcheck source=scripts/test_step.sh
+          . ./scripts/test_step.sh
+          run_test_step "native callback code lifetime" \
+            cargo test --locked -p onnx-runtime-ep-api --lib \
+            abi::code::tests::callback_can_release_last_export_and_return_to_resident_code \
+            -- --ignored --exact
 
       # Wrapped in `run_test_step` because the selector is a bare test NAME,
       # which libtest does not police: an exact-name filter that matches nothing

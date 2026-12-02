@@ -489,12 +489,14 @@ impl Kernel for GemmKernel {
         self.run(inputs, outputs, None)
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.run(inputs, outputs, workspace)
     }
 
@@ -989,7 +991,14 @@ mod tests {
                 );
                 let lane = WorkspaceView::new(DevicePtrMut(storage.as_mut_ptr().cast()), bytes);
                 kernel
-                    .execute_with_workspace(&inputs, std::slice::from_mut(&mut output), Some(lane))
+                    .execute_in_context(
+                        &inputs,
+                        std::slice::from_mut(&mut output),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(lane),
+                            None,
+                        ),
+                    )
                     .unwrap();
                 let got = f[source].bytes[offset..offset + 16]
                     .chunks_exact(4)
@@ -1012,7 +1021,11 @@ mod tests {
             )),
         ] {
             let message = kernel
-                .execute_with_workspace(&inputs, &mut [output.view_mut()], offer)
+                .execute_in_context(
+                    &inputs,
+                    &mut [output.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(offer, None),
+                )
                 .unwrap_err()
                 .to_string();
             assert!(message.contains("Gemm"), "{message}");
@@ -1043,13 +1056,16 @@ mod tests {
                 let mut output = Owned::f32(&[2, 2], &[91.; 4]);
                 let mut storage = [0u128; 1];
                 kernel
-                    .execute_with_workspace(
+                    .execute_in_context(
                         &inputs,
                         &mut [output.view_mut()],
-                        Some(WorkspaceView::new(
-                            onnx_runtime_ep_api::DevicePtrMut(storage.as_mut_ptr().cast()),
-                            16,
-                        )),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(WorkspaceView::new(
+                                onnx_runtime_ep_api::DevicePtrMut(storage.as_mut_ptr().cast()),
+                                16,
+                            )),
+                            None,
+                        ),
                     )
                     .unwrap();
                 for (got, c) in output
@@ -1216,8 +1232,12 @@ mod tests {
                 bytes,
             )
         });
-        k.execute_with_workspace(&ins, &mut outputs, workspace)
-            .unwrap();
+        k.execute_in_context(
+            &ins,
+            &mut outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1305,10 +1325,13 @@ mod tests {
                 allocation.len(),
             );
             kernel
-                .execute_with_workspace(
+                .execute_in_context(
                     &[a.view(), b.view()],
                     &mut [out.view_mut()],
-                    Some(workspace),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(workspace),
+                        None,
+                    ),
                 )
                 .unwrap();
             provider.deallocate_workspace(allocation).unwrap();
@@ -1403,10 +1426,13 @@ mod tests {
                 &(1..=6).map(|v| v as f32 * scale).collect::<Vec<_>>(),
             );
             kernel
-                .execute_with_workspace(
+                .execute_in_context(
                     &[a.view(), b.view()],
                     &mut [out.view_mut()],
-                    Some(workspace),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(workspace),
+                        None,
+                    ),
                 )
                 .unwrap();
             assert_eq!(
@@ -1536,7 +1562,11 @@ mod tests {
         );
         assert!(
             kernel
-                .execute_with_workspace(&[a.view(), b.view()], &mut [out.view_mut()], Some(view))
+                .execute_in_context(
+                    &[a.view(), b.view()],
+                    &mut [out.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None)
+                )
                 .is_err()
         );
         assert_eq!(out.to_f32(), [73.; 8]);

@@ -253,7 +253,11 @@ fn short_composite_loan_refuses_before_unreadable_sources_or_output_writes() {
     );
     let before = output.bytes.clone();
     let error = kernel
-        .execute_with_workspace(&actual, &mut [output.view_mut()], Some(view))
+        .execute_in_context(
+            &actual,
+            &mut [output.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+        )
         .unwrap_err();
     assert!(
         error.to_string().contains("MatMulNBits float workspace"),
@@ -377,7 +381,11 @@ fn composite_float_workspace_reuses_one_governed_owner_without_warm_issuer_calls
         }
         let view = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
         kernel
-            .execute_with_workspace(&actual, &mut [output.view_mut()], Some(view))
+            .execute_in_context(
+                &actual,
+                &mut [output.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+            )
             .unwrap();
         for (i, lane) in output.bytes.chunks_exact(2).enumerate() {
             assert_eq!(
@@ -433,7 +441,11 @@ fn empty_result_keeps_zero_requirement_and_never_reads_weight_or_bias_payloads()
         WorkspaceRequirement::NONE
     );
     kernel
-        .execute_with_workspace(&actual, &mut [output.view_mut()], None)
+        .execute_in_context(
+            &actual,
+            &mut [output.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
         .unwrap();
 }
 
@@ -476,14 +488,28 @@ fn prefill_decoder_bound_tracks_real_rayon_shards_and_unit_n_publication() {
                     WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), expected - 1);
                 assert!(
                     kernel
-                        .execute_with_workspace(&inputs, &mut [output.view_mut()], Some(short))
+                        .execute_in_context(
+                            &inputs,
+                            &mut [output.view_mut()],
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                Some(short),
+                                None
+                            )
+                        )
                         .is_err()
                 );
                 assert_eq!(scratch, before);
                 assert_eq!(output.to_f32(), vec![73.; 3 * n]);
                 let full = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), expected);
                 kernel
-                    .execute_with_workspace(&inputs, &mut [output.view_mut()], Some(full))
+                    .execute_in_context(
+                        &inputs,
+                        &mut [output.view_mut()],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(full),
+                            None,
+                        ),
+                    )
                     .unwrap();
                 let expected_output: Vec<_> = (0..3)
                     .flat_map(|_| (1..=n).map(|i| i as f32 * 4.))
@@ -548,7 +574,7 @@ fn prefill_workspace_and_retained_weights_compete_in_the_same_governed_budget() 
                 if let Some(owner) = owner { assert_eq!(identity, owner); } else { owner = Some(identity); }
                 unsafe { std::ptr::write_bytes(allocation.as_mut_ptr(), 0xab, phase_bytes as usize); }
                 let view = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
-                kernel.execute_with_workspace(&inputs, &mut [output.view_mut()], Some(view)).unwrap();
+                kernel.execute_in_context(&inputs, &mut [output.view_mut()], onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None)).unwrap();
                 assert_eq!(output.to_f32(), vec![16. * value; 15]);
                 retained = kernel.as_any().downcast_ref::<MatMulNBitsKernel>().unwrap().dense_weights.stats().1;
                 if retained > 0 && iteration > 0 {
@@ -629,7 +655,13 @@ fn grouped_two_bit_prefill_reaches_the_funded_dense_nn_fallback() {
         DevicePtrMut(storage.as_mut_ptr().cast()),
         storage.len() * 16,
     );
-    Kernel::execute_with_workspace(&kernel, &inputs, &mut [output.view_mut()], Some(view)).unwrap();
+    Kernel::execute_in_context(
+        &kernel,
+        &inputs,
+        &mut [output.view_mut()],
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+    )
+    .unwrap();
     assert_eq!(output.to_f32(), vec![8.; 6]);
     let decode_a = Owned::f32(&[1, 16], &[0.5; 16]);
     let decode_inputs = [
@@ -824,8 +856,11 @@ fn optional_nn_uses_only_the_current_offer_after_nt_admission_refusal() {
             assert_eq!(storage.as_mut_ptr(), origin);
             let before = books.claims();
             let view = WorkspaceView::new(DevicePtrMut(origin.cast()), available);
-            let result =
-                kernel.execute_with_workspace(&inputs, &mut [output.view_mut()], Some(view));
+            let result = kernel.execute_in_context(
+                &inputs,
+                &mut [output.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+            );
             let bytes =
                 unsafe { std::slice::from_raw_parts(origin.cast::<u8>(), storage.len() * 16) };
             if available < minimum {

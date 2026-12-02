@@ -293,7 +293,14 @@ fn gemm_uses_admitted_result_staging_without_tensor_sized_allocations() {
                 );
                 let count = observed_bytes(|| {
                     kernel
-                        .execute_with_workspace(&views, std::slice::from_mut(&mut out), Some(loan))
+                        .execute_in_context(
+                            &views,
+                            std::slice::from_mut(&mut out),
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                Some(loan),
+                                None,
+                            ),
+                        )
                         .unwrap()
                 });
                 assert_eq!(
@@ -431,10 +438,13 @@ fn projection_results_use_the_complete_loan_for_strided_publication() {
                     );
                     let bytes = observed_bytes(|| {
                         kernel
-                            .execute_with_workspace(
+                            .execute_in_context(
                                 &inputs,
                                 std::slice::from_mut(&mut out),
-                                Some(loan),
+                                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                    Some(loan),
+                                    None,
+                                ),
                             )
                             .unwrap()
                     });
@@ -566,7 +576,14 @@ fn attention_scores_and_results_use_the_admitted_loan_without_large_rust_allocat
             );
             let bytes = observed_bytes(|| {
                 kernel
-                    .execute_with_workspace(&inputs, std::slice::from_mut(&mut out), Some(loan))
+                    .execute_in_context(
+                        &inputs,
+                        std::slice::from_mut(&mut out),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(loan),
+                            None,
+                        ),
+                    )
                     .unwrap()
             });
             assert_eq!(

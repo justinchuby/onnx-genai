@@ -419,7 +419,11 @@ fn skip_norm_workspace_bf16_broadcast_holes_capture_and_failure_revoke_warm_proo
                 ep.device_id(),
             ),
         ];
-        kernel.execute_with_workspace(&views, &mut outputs, workspace)
+        kernel.execute_in_context(
+            &views,
+            &mut outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+        )
     };
     execute(Some(scratch)).unwrap();
     runtime.synchronize().unwrap();

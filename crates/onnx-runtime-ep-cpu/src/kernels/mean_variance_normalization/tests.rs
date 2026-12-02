@@ -138,13 +138,13 @@ fn all_storage_and_interleaved_axes_match_immutable_coordinates_in_every_route()
                 );
                 assert_eq!(bits(&overlapped), bits(&before));
                 let mut scratch = vec![0u128; bytes.div_ceil(16)];
-                k.execute_with_workspace(
+                k.execute_in_context(
                     &[source],
                     std::slice::from_mut(&mut y),
-                    Some(WorkspaceView::new(
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(WorkspaceView::new(
                         onnx_runtime_ep_api::DevicePtrMut(scratch.as_mut_ptr().cast()),
                         bytes,
-                    )),
+                    )), None),
                 )
                 .unwrap();
                 assert_eq!(
@@ -387,7 +387,7 @@ fn complete_fallback_binding_is_checked_before_initialization_or_output_writes()
         )),
     ] {
         assert!(
-            k.execute_with_workspace(&[x.view()], std::slice::from_mut(&mut view), ws)
+            k.execute_in_context(&[x.view()], std::slice::from_mut(&mut view), onnx_runtime_ep_api::resources::KernelExecutionContext::new(ws, None))
                 .unwrap_err()
                 .to_string()
                 .contains("workspace")
@@ -395,25 +395,25 @@ fn complete_fallback_binding_is_checked_before_initialization_or_output_writes()
         assert_eq!(output, [-99.; 12]);
         assert_eq!(backing, [0x7fc01234; 8]);
     }
-    k.execute_with_workspace(
+    k.execute_in_context(
         &[x.view()],
         std::slice::from_mut(&mut view),
-        Some(WorkspaceView::new(
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(WorkspaceView::new(
             onnx_runtime_ep_api::DevicePtrMut(ptr.cast()),
             24,
-        )),
+        )), None),
     )
     .unwrap();
     assert_eq!((backing[0], backing[7]), (0x7fc01234, 0x7fc01234));
     let expected = output;
     let mut fresh = [std::mem::MaybeUninit::<f32>::uninit(); 6];
-    k.execute_with_workspace(
+    k.execute_in_context(
         &[x.view()],
         std::slice::from_mut(&mut view),
-        Some(WorkspaceView::new(
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(WorkspaceView::new(
             onnx_runtime_ep_api::DevicePtrMut(fresh.as_mut_ptr().cast()),
             24,
-        )),
+        )), None),
     )
     .unwrap();
     assert_eq!(output, expected);
@@ -525,13 +525,13 @@ fn governed_snapshot_reuses_one_peak_and_direct_calls_make_no_warm_issuer_callba
             )
             .unwrap();
         assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
-        k.execute_with_workspace(
+        k.execute_in_context(
             &[x.view()],
             std::slice::from_mut(&mut output),
-            Some(WorkspaceView::new(
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(WorkspaceView::new(
                 onnx_runtime_ep_api::DevicePtrMut(allocation.as_mut_ptr()),
                 allocation.len(),
-            )),
+            )), None),
         )
         .unwrap();
         provider.deallocate_workspace(allocation).unwrap();

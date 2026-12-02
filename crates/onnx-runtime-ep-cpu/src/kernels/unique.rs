@@ -99,8 +99,10 @@ impl Kernel for UniqueKernel {
         inputs: &[TensorView],
         requested_outputs: &[bool],
 
-        _workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<Vec<Option<KernelSizedOutput>>> {
+        let _workspace = kernel_execution_context.workspace();
+
         self.compute_owned_outputs(inputs, requested_outputs)
     }
 
@@ -516,7 +518,11 @@ mod tests {
             let output = provider
                 .get_kernel(&node, &[vec![2]], opset)
                 .unwrap()
-                .execute_kernel_sized(&[input.view()], &[true], None);
+                .execute_kernel_sized(
+                    &[input.view()],
+                    &[true],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+                );
             if opset == 27 {
                 assert!(claim.reason().unwrap().contains("requires opset 28"));
                 assert!(
@@ -559,7 +565,11 @@ mod tests {
             sorted: false,
             opset: 28,
         }
-        .execute_kernel_sized(&[input.view()], &[true; 4], None)
+        .execute_kernel_sized(
+            &[input.view()],
+            &[true; 4],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
         .unwrap();
         let output = |index: usize| outputs[index].as_ref().unwrap();
         let expected = [0x7fc1u16, 0x8000, 0x7fc1]
@@ -699,7 +709,11 @@ mod tests {
             sorted: false,
             opset: 11,
         }
-        .execute_kernel_sized(&[input.view()], &[true, true, true, true], None)
+        .execute_kernel_sized(
+            &[input.view()],
+            &[true, true, true, true],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
         .unwrap();
 
         assert_eq!(
@@ -729,7 +743,11 @@ mod tests {
             sorted: true,
             opset: 11,
         }
-        .execute_kernel_sized(&[input.view()], &[true, false, true, false], None)
+        .execute_kernel_sized(
+            &[input.view()],
+            &[true, false, true, false],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
         .unwrap();
 
         assert_eq!(output_f32(outputs[0].as_ref().unwrap()), [1., 2., 3.]);
@@ -751,7 +769,11 @@ mod tests {
                 sorted: true,
                 opset: 11,
             }
-            .execute_kernel_sized(&[input.view()], &[true], None)
+            .execute_kernel_sized(
+                &[input.view()],
+                &[true],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+            )
             .unwrap();
             assert_eq!(output_f32(outputs[0].as_ref().unwrap()), expected);
         }
@@ -765,7 +787,11 @@ mod tests {
             sorted: false,
             opset: 11,
         }
-        .execute_kernel_sized(&[input.view()], &[true], None)
+        .execute_kernel_sized(
+            &[input.view()],
+            &[true],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
         .unwrap();
         assert_eq!(
             output_f32(outputs[0].as_ref().unwrap()),
@@ -792,7 +818,11 @@ mod tests {
             sorted: true,
             opset: 11,
         }
-        .execute_kernel_sized(&[view], &[true], None)
+        .execute_kernel_sized(
+            &[view],
+            &[true],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
         .unwrap_err();
         assert!(error.to_string().contains("host-only"));
         assert_eq!(UNIQUE_PLAN_RUNS.with(std::cell::Cell::get), 0);

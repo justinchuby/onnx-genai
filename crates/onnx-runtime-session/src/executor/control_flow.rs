@@ -181,6 +181,7 @@ impl ChildExecutor {
             .collect();
 
         Ok(Self {
+            execution_resources: None,
             name,
             template: body,
             inherited_opsets,
@@ -286,6 +287,7 @@ impl ChildExecutor {
                     self.ep.clone(),
                     self.fallback_ep.clone(),
                     Arc::clone(&self.node_state_scope),
+                    self.execution_resources.clone(),
                 )?;
                 exec.set_trace_context(self.trace.clone());
                 exec.set_release_dead_values(self.release_dead_values);
@@ -970,6 +972,7 @@ impl Executor {
                 self.fallback_ep.clone(),
                 Some(self.node_state_scope.child(key)?),
             )?;
+            child.execution_resources = self.execution_resources.clone();
             child.set_trace_context(self.trace.clone());
             child.set_release_dead_values(self.release_dead_values_enabled);
             self.subgraph_execs.insert(key.clone(), child);

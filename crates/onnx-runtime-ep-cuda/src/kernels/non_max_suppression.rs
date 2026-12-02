@@ -479,7 +479,7 @@ impl NonMaxSuppressionKernel {
 impl Kernel for NonMaxSuppressionKernel {
     fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> Result<()> {
         Err(EpError::KernelFailed(
-            "cuda_ep NMS requires governed workspace; call execute_with_workspace".into(),
+            "cuda_ep NMS requires governed workspace; call execute_in_context".into(),
         ))
     }
 
@@ -495,8 +495,10 @@ impl Kernel for NonMaxSuppressionKernel {
         &self,
         inputs: &[TensorView],
         requested_outputs: &[bool],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<Vec<Option<KernelSizedOutputMetadata>>> {
+        let workspace = kernel_execution_context.workspace();
+
         self.prepare(inputs, requested_outputs, workspace)
     }
 
@@ -504,8 +506,10 @@ impl Kernel for NonMaxSuppressionKernel {
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.materialize(inputs, outputs, workspace)
     }
 
@@ -544,12 +548,14 @@ impl Kernel for NonMaxSuppressionKernel {
         ))
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let metadata = self.prepare(inputs, &[true], workspace)?;
         let expected = metadata[0].as_ref().expect("required NMS output");
         if outputs.len() != 1

@@ -3,7 +3,7 @@
 //!
 //! Creates the real CPU EP kernel through `ExecutionProvider::get_kernel` and
 //! prepares benchmark-owned workspace outside timing. Timed calls go through
-//! `common::PreparedKernel` live refinement + `Kernel::execute_with_workspace`,
+//! `common::PreparedKernel` live refinement + `Kernel::execute_in_context`,
 //! including dispatch and output narrowing. This is a kernel adapter interval,
 //! not Session workspace admission or a complete Session run.
 //!
@@ -52,7 +52,7 @@
 //! row sweep.
 
 // Fixed scratch preparation is outside each timer. Measured calls use
-// common::PreparedKernel: live refinement plus execute_with_workspace, with
+// common::PreparedKernel: live refinement plus execute_in_context, with
 // benchmark-owned (not governed) storage. Earlier raw-execute timings omit that
 // adapter work and are not automatically comparable to this repaired harness.
 mod common;

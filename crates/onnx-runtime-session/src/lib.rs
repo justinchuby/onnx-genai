@@ -610,11 +610,22 @@ impl ExecutionProviderOrder {
     }
 }
 
+struct SessionExecutionConfig {
+    providers: ExecutionProviderOrder,
+    fallback_provider: Option<Provider>,
+    execution_resources: Option<std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
+}
+
 /// Builder for advanced session configuration (§20.6).
 #[derive(Default)]
 pub struct SessionBuilder {
     model_path: Option<PathBuf>,
     model_bytes: Option<Vec<u8>>,
+    model_graph: Option<(
+        onnx_runtime_ir::Graph,
+        std::sync::Arc<onnx_runtime_loader::WeightStore>,
+    )>,
+    execution_resources: Option<std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     keyed_weight_files: Vec<KeyedWeightFile>,
     external_mapping_admission:
         Option<std::sync::Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
@@ -644,12 +655,36 @@ impl SessionBuilder {
     }
 
     pub fn model(mut self, path: impl AsRef<Path>) -> Self {
+        self.model_graph = None;
         self.model_path = Some(path.as_ref().to_path_buf());
         self
     }
 
     pub fn model_bytes(mut self, bytes: &[u8]) -> Self {
+        self.model_graph = None;
         self.model_bytes = Some(bytes.to_vec());
+        self
+    }
+
+    /// Supply an already loaded graph and its original weight owners.
+    pub fn model_graph(
+        mut self,
+        graph: onnx_runtime_ir::Graph,
+        weights: std::sync::Arc<onnx_runtime_loader::WeightStore>,
+    ) -> Self {
+        self.model_path = None;
+        self.model_bytes = None;
+        self.model_graph = Some((graph, weights));
+        self
+    }
+    /// Retain explicitly prepared native arenas throughout this session.
+    /// Child plans borrow these same scopes without per-run/expert admission.
+    /// This is retained capacity, not an automatic idle-return policy.
+    pub fn execution_resources(
+        mut self,
+        resources: std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
+    ) -> Self {
+        self.execution_resources = Some(resources);
         self
     }
 
@@ -874,8 +909,11 @@ impl SessionBuilder {
                         .supports_op(node, opset, &[], dtypes, &[])
                         .is_supported()
                 };
-            match (self.model_path, self.model_bytes) {
-                (Some(path), _) => {
+            match (self.model_path, self.model_bytes, self.model_graph) {
+                (_, _, Some((graph, weights))) => {
+                    (graph, weights, PathBuf::from("."), ModelMetadata::default())
+                }
+                (Some(path), _, None) => {
                     // The EPContext load path resolves `embed_mode=0` external blob
                     // paths relative to the model file's directory (§55.3), so
                     // retain it (same base dir the loader used for external data).
@@ -905,7 +943,7 @@ impl SessionBuilder {
                     )?;
                     (g, w, model_dir, metadata)
                 }
-                (None, Some(bytes)) => {
+                (None, Some(bytes), None) => {
                     let metadata = {
                         let mut span = trace_span("load.model_metadata", "load");
                         let metadata = model_metadata_from_bytes(&bytes)?;
@@ -927,7 +965,7 @@ impl SessionBuilder {
                     )?;
                     (g, w, PathBuf::from("."), metadata)
                 }
-                (None, None) => return Err(SessionError::NoModelSource),
+                (None, None, None) => return Err(SessionError::NoModelSource),
             }
         };
         executor::prepare_execution(&mut graph)?;
@@ -980,8 +1018,11 @@ impl SessionBuilder {
             &model_dir,
             ep_context_config,
             model_metadata,
-            providers,
-            self.fallback_execution_provider,
+            SessionExecutionConfig {
+                providers,
+                fallback_provider: self.fallback_execution_provider,
+                execution_resources: self.execution_resources,
+            },
         )?;
         if !self.warmup_shapes.is_empty() {
             let mut span = trace_span("session.warmup", "session");
@@ -1422,8 +1463,11 @@ impl InferenceSession {
             Path::new("."),
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
-            ExecutionProviderOrder::new(executor::auto_detect_cpu_ep()?),
-            None,
+            SessionExecutionConfig {
+                providers: ExecutionProviderOrder::new(executor::auto_detect_cpu_ep()?),
+                fallback_provider: None,
+                execution_resources: None,
+            },
         )
     }
 
@@ -1471,8 +1515,11 @@ impl InferenceSession {
             model_dir,
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
-            providers,
-            fallback,
+            SessionExecutionConfig {
+                providers,
+                fallback_provider: fallback,
+                execution_resources: None,
+            },
         )
     }
 
@@ -1482,9 +1529,13 @@ impl InferenceSession {
         model_dir: &Path,
         ep_context_config: EpContextDumpConfig,
         model_metadata: ModelMetadata,
-        providers: ExecutionProviderOrder,
-        fallback_provider: Option<std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
+        execution: SessionExecutionConfig,
     ) -> Result<Self> {
+        let SessionExecutionConfig {
+            providers,
+            fallback_provider,
+            execution_resources,
+        } = execution;
         // Establish the canonical-domain invariant for programmatically built
         // graphs (the loader already normalizes at proto-materialization time):
         // the default ONNX domain is `""`, never `"ai.onnx"`. The executor and
@@ -1543,8 +1594,13 @@ impl InferenceSession {
 
         let exec = {
             let mut span = trace_span("session.executor_build", "session");
-            let exec =
-                executor::Executor::build_ordered(graph, weights, providers, fallback_provider)?;
+            let exec = executor::Executor::build_ordered(
+                graph,
+                weights,
+                providers,
+                fallback_provider,
+                execution_resources,
+            )?;
             if let Some(span) = span.as_mut() {
                 span.set_args(Args::new().with("cache_entries", exec.cache_stats().entries as u64));
             }
@@ -2476,8 +2532,11 @@ mod device_binding_tests {
             Path::new("."),
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
-            ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
-            None,
+            SessionExecutionConfig {
+                providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
+                fallback_provider: None,
+                execution_resources: None,
+            },
         )
         .unwrap();
         let mut input = session
@@ -2556,8 +2615,11 @@ mod device_binding_tests {
             Path::new("."),
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
-            ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
-            None,
+            SessionExecutionConfig {
+                providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
+                fallback_provider: None,
+                execution_resources: None,
+            },
         )
         .unwrap();
 
@@ -2666,8 +2728,11 @@ mod device_binding_tests {
             Path::new("."),
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
-            ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
-            None,
+            SessionExecutionConfig {
+                providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
+                fallback_provider: None,
+                execution_resources: None,
+            },
         )
         .unwrap();
 
@@ -2825,8 +2890,11 @@ mod device_binding_tests {
             Path::new("."),
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
-            ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
-            None,
+            SessionExecutionConfig {
+                providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
+                fallback_provider: None,
+                execution_resources: None,
+            },
         )
         .unwrap();
 

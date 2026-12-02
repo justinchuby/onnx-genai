@@ -17,6 +17,7 @@ onnx-runtime-ir = { workspace = true }
 onnx-runtime-loader = { workspace = true }
 
 [dev-dependencies]
+onnx-runtime-ep-api = { workspace = true }
 prost = { workspace = true }
 
 [lints]

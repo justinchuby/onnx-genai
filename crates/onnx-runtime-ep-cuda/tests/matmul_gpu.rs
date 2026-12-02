@@ -658,7 +658,7 @@ fn matmul_dense_plans_borrow_one_caller_workspace_gpu() {
     }
     macro_rules! execute {
         ($view:expr) => {
-            kernel.execute_with_workspace(&inputs, &mut [output!()], $view)
+            kernel.execute_in_context(&inputs, &mut [output!()], $view)
         };
     }
     let external_after_tensors = injected.cumemalloc_calls();

@@ -258,7 +258,14 @@ fn admitted_native_snapshots_keep_float_borrows_and_replace_payload_allocations(
             for _ in 0..4 {
                 let (_, payloads) = observed(threshold, || {
                     kernel
-                        .execute_with_workspace(&inputs, std::slice::from_mut(&mut out), Some(lane))
+                        .execute_in_context(
+                            &inputs,
+                            std::slice::from_mut(&mut out),
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                Some(lane),
+                                None,
+                            ),
+                        )
                         .unwrap()
                 });
                 assert_eq!(payloads, 0, "{dt:?}/{mode}");

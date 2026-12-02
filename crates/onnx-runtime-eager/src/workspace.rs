@@ -220,8 +220,11 @@ impl PreparedKernel {
                     .view(requirement)
                     .map(Some)
             })?;
-            self.kernel
-                .execute_with_workspace(inputs, outputs, workspace.view())?;
+            self.kernel.execute_in_context(
+                inputs,
+                outputs,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace.view(), None),
+            )?;
             Ok(())
         })();
         // The synchronous registration witness also covers preparation/launch
@@ -367,12 +370,14 @@ mod tests {
                 },
             ))
         }
-        fn execute_with_workspace(
+        fn execute_in_context(
             &self,
             inputs: &[TensorView],
             outputs: &mut [TensorMut],
-            workspace: Option<WorkspaceView>,
+            kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
         ) -> onnx_runtime_ep_api::Result<()> {
+            let workspace = kernel_execution_context.workspace();
+
             assert_eq!(
                 workspace.is_some(),
                 self.0.bytes.load(Ordering::Relaxed) != 0
@@ -616,13 +621,19 @@ mod tests {
                 lifetime: self.probe.lifetime,
             })
         }
-        fn execute_with_workspace(
+        fn execute_in_context(
             &self,
             inputs: &[TensorView],
             outputs: &mut [TensorMut],
-            workspace: Option<WorkspaceView>,
+            kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
         ) -> onnx_runtime_ep_api::Result<()> {
-            ProbeKernel(self.probe.clone()).execute_with_workspace(inputs, outputs, workspace)?;
+            let workspace = kernel_execution_context.workspace();
+
+            ProbeKernel(self.probe.clone()).execute_in_context(
+                inputs,
+                outputs,
+                kernel_execution_context.for_workspace(workspace),
+            )?;
             self.warmed.store(true, Ordering::Relaxed);
             Ok(())
         }
@@ -740,13 +751,19 @@ mod tests {
                 },
             ))
         }
-        fn execute_with_workspace(
+        fn execute_in_context(
             &self,
             inputs: &[TensorView],
             outputs: &mut [TensorMut],
-            workspace: Option<WorkspaceView>,
+            kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
         ) -> onnx_runtime_ep_api::Result<()> {
-            ProbeKernel(self.0.clone()).execute_with_workspace(inputs, outputs, workspace)
+            let workspace = kernel_execution_context.workspace();
+
+            ProbeKernel(self.0.clone()).execute_in_context(
+                inputs,
+                outputs,
+                kernel_execution_context.for_workspace(workspace),
+            )
         }
     }
 
@@ -800,17 +817,23 @@ mod tests {
                 },
             ))
         }
-        fn execute_with_workspace(
+        fn execute_in_context(
             &self,
             inputs: &[TensorView],
             outputs: &mut [TensorMut],
-            workspace: Option<WorkspaceView>,
+            kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
         ) -> onnx_runtime_ep_api::Result<()> {
+            let workspace = kernel_execution_context.workspace();
+
             assert_eq!(
                 outputs[0].data.0 as usize + outputs[0].byte_offset,
                 self.origin.load(Ordering::Relaxed)
             );
-            ProbeKernel(self.probe.clone()).execute_with_workspace(inputs, outputs, workspace)
+            ProbeKernel(self.probe.clone()).execute_in_context(
+                inputs,
+                outputs,
+                kernel_execution_context.for_workspace(workspace),
+            )
         }
     }
 
@@ -1108,12 +1131,14 @@ mod host_admission_tests {
         fn discard_host_workspace_admission(&self) {
             drop(self.pending.take());
         }
-        fn execute_with_workspace(
+        fn execute_in_context(
             &self,
             inputs: &[TensorView],
             outputs: &mut [TensorMut],
-            workspace: Option<WorkspaceView>,
+            kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
         ) -> onnx_runtime_ep_api::Result<()> {
+            let workspace = kernel_execution_context.workspace();
+
             self.executed_bytes
                 .lock()
                 .unwrap()

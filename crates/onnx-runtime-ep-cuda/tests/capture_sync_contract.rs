@@ -343,7 +343,7 @@ fn reachable_host_syncs(
 
     let mut queue = VecDeque::from([
         "execute".to_string(),
-        "execute_with_workspace".to_string(),
+        "execute_in_context".to_string(),
         "prepare_kernel_sized_device".to_string(),
         "materialize_kernel_sized_device".to_string(),
     ]);
@@ -423,7 +423,7 @@ fn allowlisted_unconditional_syncs() -> BTreeSet<String> {
         "attention.rs::run_attention_blas_softmax".to_string(),
         // Det returns step-scoped scratch only after the launch completes, and
         // its capture_support declaration rejects graph capture accordingly.
-        "det.rs::execute_with_workspace".to_string(),
+        "det.rs::execute_in_context".to_string(),
         "fused_gemm.rs::run".to_string(),
         "gemm.rs::run".to_string(),
         // MHA declares CaptureSupport::unsupported for the existing cuBLASLt/softmax,

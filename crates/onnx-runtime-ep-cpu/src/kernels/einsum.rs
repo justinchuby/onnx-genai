@@ -894,12 +894,14 @@ impl Kernel for EinsumKernel {
         ))
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.execute_with_route(inputs, outputs, workspace)
             .map(|_| ())
     }
@@ -3296,7 +3298,7 @@ pub fn benchmark_last_workspace_bytes(kernel: &dyn Kernel) -> Option<usize> {
 
 /// Execute one validation dispatch and return the native branch that fired.
 ///
-/// The timed benchmark calls [`Kernel::execute_with_workspace`]. This probe uses
+/// The timed benchmark calls [`Kernel::execute_in_context`]. This probe uses
 /// the same dispatcher once before timing so route evidence is observed rather
 /// than inferred from the equation or expected layout.
 #[doc(hidden)]
@@ -3517,15 +3519,23 @@ mod tests {
         let mut scratch = [MaybeUninit::<u64>::uninit(); 2];
         let workspace = WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), 16);
         reduction
-            .execute_with_workspace(&[input.view()], &mut [output.view_mut()], Some(workspace))
+            .execute_in_context(
+                &[input.view()],
+                &mut [output.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
+            )
             .unwrap();
         assert_eq!(output.to_f64(), [6., 15.]);
         for mode in [ExecutionMode::GenericNative, ExecutionMode::Oracle] {
             let zero = kernel("ij->i", &[vec![2, 0]], mode);
             let empty = Owned::f32(&[2, 0], &[]);
             let mut output = Owned::f32(&[2], &[73.; 2]);
-            zero.execute_with_workspace(&[empty.view()], &mut [output.view_mut()], Some(workspace))
-                .unwrap();
+            zero.execute_in_context(
+                &[empty.view()],
+                &mut [output.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
+            )
+            .unwrap();
             assert_eq!(output.to_f32(), [0.; 2]);
         }
         let empty = kernel("ij->i", &[vec![0, 3]], ExecutionMode::GenericNative);
@@ -3611,7 +3621,11 @@ mod tests {
             allocation.len(),
         ));
         kernels[0]
-            .execute_with_workspace(&[input64.view()], &mut [output64.view_mut()], workspace)
+            .execute_in_context(
+                &[input64.view()],
+                &mut [output64.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+            )
             .unwrap();
         providers[0].deallocate_workspace(allocation).unwrap();
         let calls = (books.claims(), books.releases());
@@ -3642,7 +3656,11 @@ mod tests {
                 allocation.len(),
             ));
             kernel
-                .execute_with_workspace(&[input.view()], &mut [output.view_mut()], workspace)
+                .execute_in_context(
+                    &[input.view()],
+                    &mut [output.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+                )
                 .unwrap();
             provider.deallocate_workspace(allocation).unwrap();
         }
@@ -4155,10 +4173,13 @@ mod tests {
                 let short = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 63);
                 assert!(
                     kernel
-                        .execute_with_workspace(
+                        .execute_in_context(
                             &[a.view(), b.view()],
                             &mut [y.view_mut()],
-                            Some(short)
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                Some(short),
+                                None
+                            )
                         )
                         .is_err()
                 );
@@ -4166,10 +4187,13 @@ mod tests {
                 let full = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 64);
                 for _ in 0..2 {
                     kernel
-                        .execute_with_workspace(
+                        .execute_in_context(
                             &[a.view(), b.view()],
                             &mut [y.view_mut()],
-                            Some(full),
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                Some(full),
+                                None,
+                            ),
                         )
                         .unwrap();
                     assert_eq!(y.to_f16_as_f32(), vec![4., 2., 10., 5.]);
@@ -4254,10 +4278,10 @@ mod tests {
         let mut backing = [0u128; 1];
         let workspace = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 16);
         kernel
-            .execute_with_workspace(
+            .execute_in_context(
                 &[av, b.view()],
                 std::slice::from_mut(&mut output),
-                Some(workspace),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
             )
             .unwrap();
         assert_eq!(a.to_f16_as_f32(), vec![4., 2., 10., 5., 5., 6.]);

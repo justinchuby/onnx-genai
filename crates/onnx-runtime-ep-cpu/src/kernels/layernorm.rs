@@ -508,12 +508,14 @@ impl Kernel for LayerNormKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.run(inputs, outputs, None)
     }
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         self.run(inputs, outputs, workspace)
     }
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -839,7 +841,7 @@ mod tests {
             )),
         ] {
             let error = kernel
-                .execute_with_workspace(
+                .execute_in_context(
                     &inputs,
                     &mut [
                         y.view_mut(),
@@ -847,7 +849,7 @@ mod tests {
                         inv.view_mut(),
                         sum.view_mut(),
                     ],
-                    bad,
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(bad, None),
                 )
                 .unwrap_err();
             assert!(
@@ -861,7 +863,7 @@ mod tests {
             assert!(backing.iter().all(|&v| v == poison));
         }
         kernel
-            .execute_with_workspace(
+            .execute_in_context(
                 &inputs,
                 &mut [
                     y.view_mut(),
@@ -869,7 +871,7 @@ mod tests {
                     inv.view_mut(),
                     sum.view_mut(),
                 ],
-                Some(valid),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(valid), None),
             )
             .unwrap();
         let expected = [y.to_f32(), mean.to_f32(), inv.to_f32(), sum.to_f32()];
@@ -877,7 +879,7 @@ mod tests {
         assert!(backing[21..].iter().all(|&v| v == poison));
         let mut fresh = [MaybeUninit::<f32>::uninit(); 20];
         kernel
-            .execute_with_workspace(
+            .execute_in_context(
                 &inputs,
                 &mut [
                     y.view_mut(),
@@ -885,10 +887,13 @@ mod tests {
                     inv.view_mut(),
                     sum.view_mut(),
                 ],
-                Some(WorkspaceView::new(
-                    DevicePtrMut(fresh.as_mut_ptr().cast()),
-                    80,
-                )),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                    Some(WorkspaceView::new(
+                        DevicePtrMut(fresh.as_mut_ptr().cast()),
+                        80,
+                    )),
+                    None,
+                ),
             )
             .unwrap();
         assert_eq!(
@@ -897,7 +902,7 @@ mod tests {
         );
         backing[9..].fill(poison);
         standard()
-            .execute_with_workspace(
+            .execute_in_context(
                 &[
                     x.view(),
                     scale.view(),
@@ -908,7 +913,7 @@ mod tests {
                     mean.view_mut().mark_absent(),
                     inv.view_mut().mark_absent(),
                 ],
-                Some(valid),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(valid), None),
             )
             .unwrap();
         assert!(
@@ -1272,7 +1277,11 @@ mod tests {
                 sum.view_mut(),
             ];
             kernels[which]
-                .execute_with_workspace(inputs, &mut out[..nout], Some(view))
+                .execute_in_context(
+                    inputs,
+                    &mut out[..nout],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None),
+                )
                 .unwrap();
             provider.deallocate_workspace(allocation).unwrap();
         }

@@ -143,7 +143,11 @@ fn run_nms(ep: &CudaExecutionProvider, inputs: &[Tensor], attrs: &[(&str, Attrib
     let mut workspace = None;
     let workspace_view = prepare_workspace(ep, requirement, &mut workspace).unwrap();
     let output_metadata = kernel
-        .prepare_kernel_sized_device(&views, &[true], workspace_view)
+        .prepare_kernel_sized_device(
+            &views,
+            &[true],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace_view, None),
+        )
         .unwrap();
     let output_metadata = output_metadata[0].as_ref().unwrap();
     let mut output_buffer = ep
@@ -165,7 +169,11 @@ fn run_nms(ep: &CudaExecutionProvider, inputs: &[Tensor], attrs: &[(&str, Attrib
         ep.device_id(),
     );
     kernel
-        .materialize_kernel_sized_device(&views, std::slice::from_mut(&mut output), workspace_view)
+        .materialize_kernel_sized_device(
+            &views,
+            std::slice::from_mut(&mut output),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace_view, None),
+        )
         .unwrap();
     let mut bytes = vec![0u8; output_metadata.shape.iter().product::<usize>() * 8];
     if !bytes.is_empty() {

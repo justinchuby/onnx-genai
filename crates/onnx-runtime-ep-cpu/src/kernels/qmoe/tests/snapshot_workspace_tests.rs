@@ -109,7 +109,11 @@ fn run(
     let mut storage = vec![marker; bytes.div_ceil(16) + 1];
     let workspace = WorkspaceView::new(DevicePtrMut(storage.as_mut_ptr().cast()), bytes);
     kernel
-        .execute_with_workspace(inputs, &mut [output.view_mut()], Some(workspace))
+        .execute_in_context(
+            inputs,
+            &mut [output.view_mut()],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
+        )
         .unwrap();
     // SAFETY: synchronous execution has returned; the complete backing is
     // still live and can be inspected as bytes, including alignment padding.
@@ -171,7 +175,14 @@ fn every_strided_payload_is_charged_and_cached_metadata_still_refines_current_la
             );
             // Fake aligned storage must never be read before full capacity binding.
             let failure = kernel
-                .execute_with_workspace(&fake, &mut [output.view_mut()], Some(workspace))
+                .execute_in_context(
+                    &fake,
+                    &mut [output.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(workspace),
+                        None,
+                    ),
+                )
                 .unwrap_err()
                 .to_string();
             assert!(failure.contains("workspace"), "{failure}");
@@ -245,13 +256,16 @@ fn staged_result_allows_exact_and_shifted_aliases_of_every_source() {
                         DeviceId::cpu(),
                     );
                     kernel
-                        .execute_with_workspace(
+                        .execute_in_context(
                             &actual,
                             &mut [target],
-                            Some(WorkspaceView::new(
-                                DevicePtrMut(workspace.as_mut_ptr().cast()),
-                                req.capacity.minimum() as usize,
-                            )),
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                Some(WorkspaceView::new(
+                                    DevicePtrMut(workspace.as_mut_ptr().cast()),
+                                    req.capacity.minimum() as usize,
+                                )),
+                                None,
+                            ),
                         )
                         .unwrap();
                     let got = inputs[selected].bytes[offset..offset + size]
@@ -322,13 +336,16 @@ fn all_snapshots_share_one_reused_owner_and_warm_loans_call_no_issuer() {
                 owner = Some(pointer);
             }
             kernel
-                .execute_with_workspace(
+                .execute_in_context(
                     &actual,
                     &mut [output.view_mut()],
-                    Some(WorkspaceView::new(
-                        DevicePtrMut(backing.as_mut_ptr()),
-                        backing.len(),
-                    )),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(WorkspaceView::new(
+                            DevicePtrMut(backing.as_mut_ptr()),
+                            backing.len(),
+                        )),
+                        None,
+                    ),
                 )
                 .unwrap();
             let values = output.to_f32();
@@ -381,7 +398,11 @@ fn empty_rows_preserve_output_descriptor_validation() {
     let mut invalid = output.view_mut();
     invalid.strides = &[1];
     let failure = kernel
-        .execute_with_workspace(&actual, &mut [invalid], None)
+        .execute_in_context(
+            &actual,
+            &mut [invalid],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
         .unwrap_err()
         .to_string();
     assert!(failure.contains("stride"), "{failure}");

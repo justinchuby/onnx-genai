@@ -302,7 +302,11 @@ fn incomplete_lane_and_non_host_views_refuse_before_values_or_initialization() {
             )),
         ] {
             let error = k
-                .execute_with_workspace(&inputs, &mut [y.view_mut()], bad)
+                .execute_in_context(
+                    &inputs,
+                    &mut [y.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(bad, None),
+                )
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("workspace needs"), "{error}");
@@ -569,8 +573,12 @@ fn one_retained_native_workspace_has_no_warm_issuer_callbacks_and_trims_exactly(
             assert_eq!(allocation.managed_owner().unwrap().identity(), identity);
             let workspace =
                 WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
-            k.execute_with_workspace(&inputs, &mut [y.view_mut()], Some(workspace))
-                .unwrap();
+            k.execute_in_context(
+                &inputs,
+                &mut [y.view_mut()],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
+            )
+            .unwrap();
             provider.deallocate_workspace(allocation).unwrap();
         }
         assert_eq!(

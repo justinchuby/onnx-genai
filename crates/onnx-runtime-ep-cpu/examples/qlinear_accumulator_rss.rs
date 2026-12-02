@@ -147,10 +147,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         admitted.fetch_add(1, Ordering::Relaxed);
         let workspace_view = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
         for _ in 0..iters {
-            kernel.execute_with_workspace(
+            kernel.execute_in_context(
                 &inputs,
                 &mut [TensorMut::new(DevicePtrMut(output.as_mut_ptr().cast()), DataType::Uint8, &y_shape, &y_strides, DeviceId::cpu())],
-                Some(workspace_view),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace_view), None),
             ).expect("execute the admitted QLinearMatMul lane");
         }
         let accumulated = (-14i32).wrapping_mul(k as i32);

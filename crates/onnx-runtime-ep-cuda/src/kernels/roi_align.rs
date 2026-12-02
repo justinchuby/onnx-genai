@@ -4,7 +4,7 @@ use cudarc::driver::{LaunchConfig, PushKernelArg};
 use onnx_runtime_ep_api::{
     CaptureSupport, EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata,
     TensorMut, TensorView, WorkspaceLayout, WorkspaceLifetime, WorkspacePreparation,
-    WorkspaceRequirement, WorkspaceView,
+    WorkspaceRequirement,
 };
 use onnx_runtime_ir::{
     DataType, Node,
@@ -67,15 +67,21 @@ impl Kernel for Native {
     }
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        self.execute_with_workspace(inputs, outputs, None)
+        self.execute_in_context(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
     }
 
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         let [x, rois, indices] = inputs else {
             return Err(EpError::KernelFailed(
                 "CUDA RoiAlign requires X, rois and batch_indices".into(),

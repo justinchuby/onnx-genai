@@ -416,7 +416,11 @@ fn fp16_zero_append_shared_cache_matches_cpu_and_replays() {
                 .collect::<Vec<_>>();
             let requirement = common::runtime_workspace_requirement(&kernel, &inputs, &facts, &[])?;
             let view = common::prepare_workspace(&ep, requirement, workspace)?;
-            kernel.execute_with_workspace(&inputs, &mut outputs, view)?;
+            kernel.execute_in_context(
+                &inputs,
+                &mut outputs,
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(view, None),
+            )?;
             Ok::<_, onnx_runtime_ep_api::EpError>(requirement)
         };
 

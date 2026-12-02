@@ -90,6 +90,7 @@ pub struct CpuMemoryResources {
     cache_retention: CpuCacheRetention,
     workspace: Option<onnx_runtime_memory_governor::HostWorkspacePool>,
     buffers: Option<crate::CpuBufferMemory>,
+    native_domain: Option<onnx_runtime_ep_api::resources::ResourceDomain>,
 }
 
 impl Default for CpuMemoryResources {
@@ -121,6 +122,7 @@ impl CpuMemoryResources {
             cache_retention: CpuCacheRetention::default(),
             workspace: None,
             buffers: None,
+            native_domain: None,
         })
     }
 
@@ -154,6 +156,14 @@ impl CpuMemoryResources {
                 reason: "CPU ordinary buffers and workspace require the same Host authority and exact process manager; construct both domains from the same model resources",
             });
         }
+        if self.buffers.is_none() || self.native_domain.is_none() {
+            let (manager, authority) = pool.registered_funding();
+            self.native_domain = if authority.memory_authority_id().is_some() {
+                Some(self.native_domain(manager, authority)?)
+            } else {
+                None
+            };
+        }
         self.workspace = Some(pool);
         Ok(self)
     }
@@ -181,9 +191,46 @@ impl CpuMemoryResources {
                 reason: "CPU ordinary buffers, derived weights and workspace require one Host authority and workspace process manager; construct their resources from the same model books",
             });
         }
+        if self.workspace.is_none() || self.native_domain.is_none() {
+            let (manager, authority) = memory.registered_funding();
+            self.native_domain = Some(self.native_domain(manager, authority)?);
+        }
         self.buffers = Some(memory);
         Ok(self)
     }
+    fn native_domain(
+        &self,
+        manager: &onnx_runtime_memory_governor::ProcessMemoryManager,
+        authority: &onnx_runtime_memory_governor::RegisteredMemoryAuthority,
+    ) -> std::result::Result<onnx_runtime_ep_api::resources::ResourceDomain, MemoryError> {
+        if let Some(domain) = &self.native_domain
+            && domain
+                .uses_registered_funding(manager, authority)
+                .map_err(|error| MemoryError::AllocationFailed {
+                    tier: Tier::Host.name(),
+                    requested: 0,
+                    reason: format!("verify existing model native funding: {error}"),
+                })?
+        {
+            return Ok(domain.clone());
+        }
+        let domain = onnx_runtime_ep_api::resources::ResourceDomain::new(manager);
+        domain
+            .register_funding(authority.clone(), "CPU model native resources")
+            .map_err(|error| MemoryError::AllocationFailed {
+                tier: Tier::Host.name(),
+                requested: 0,
+                reason: format!("register model native funding: {error}"),
+            })?;
+        Ok(domain)
+    }
+
+    pub(crate) fn resource_domain(
+        &self,
+    ) -> Option<&onnx_runtime_ep_api::resources::ResourceDomain> {
+        self.native_domain.as_ref()
+    }
+
     /// Actual ordinary-buffer capability; `is_governed` describes derived weights only.
     pub fn buffer_memory(&self) -> Option<&crate::CpuBufferMemory> {
         self.buffers.as_ref()
@@ -454,6 +501,74 @@ mod tests {
         LeaseAccounting, LeaseLedger, LedgerGovernor, MemoryAuthorityId,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn native_domains_keep_actual_books_and_provider_forks_in_both_attachment_orders() {
+        use onnx_runtime_ep_api::{ExecutionProvider, resources::ResourceClass};
+        use onnx_runtime_memory_api::DeviceKey;
+        use onnx_runtime_memory_governor::{HostWorkspacePool, ProcessMemoryManager};
+        for workspace_first in [false, true] {
+            let manager = ProcessMemoryManager::new().unwrap();
+            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                DeviceKey::HOST,
+                0,
+                128,
+                0,
+            )));
+            let workspace = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+            let buffers = crate::CpuBufferMemory::governed(&manager, books.clone()).unwrap();
+            let resources = if workspace_first {
+                CpuMemoryResources::default()
+                    .with_workspace_pool(workspace)
+                    .unwrap()
+                    .with_buffer_memory(buffers)
+                    .unwrap()
+            } else {
+                CpuMemoryResources::default()
+                    .with_buffer_memory(buffers)
+                    .unwrap()
+                    .with_workspace_pool(workspace)
+                    .unwrap()
+            };
+            let domain = resources.resource_domain().unwrap().clone();
+            let resources = resources
+                .clone()
+                .with_workspace_pool(resources.workspace_pool().unwrap().clone())
+                .unwrap();
+            assert!(domain.is_same_domain(resources.resource_domain().unwrap()));
+            let resources = resources
+                .clone()
+                .with_buffer_memory(resources.buffer_memory().unwrap().clone())
+                .unwrap();
+            assert!(domain.is_same_domain(resources.resource_domain().unwrap()));
+            let provider =
+                crate::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
+            let fork = provider.fork_for_native_execution().unwrap();
+            assert!(domain.is_same_domain(provider.resource_domain().unwrap()));
+            assert!(domain.is_same_domain(fork.resource_domain().unwrap()));
+            let grant = domain
+                .funding(DeviceKey::HOST)
+                .unwrap()
+                .reserve(ResourceClass::StepWorkspace, 128)
+                .unwrap();
+            assert_eq!(books.used(Tier::Host), 128);
+            assert!(
+                domain
+                    .funding(DeviceKey::HOST)
+                    .unwrap()
+                    .reserve(ResourceClass::Weights, 1)
+                    .is_err()
+            );
+            drop(provider);
+            drop(fork);
+            drop(domain);
+            assert_eq!(manager.process_used(Tier::Host), 128);
+            drop(grant);
+            assert_eq!(books.used(Tier::Host), 0);
+            assert_eq!(manager.process_used(Tier::Host), 0);
+        }
+        assert!(CpuMemoryResources::default().resource_domain().is_none());
+    }
 
     #[derive(Clone, Copy)]
     enum Response {

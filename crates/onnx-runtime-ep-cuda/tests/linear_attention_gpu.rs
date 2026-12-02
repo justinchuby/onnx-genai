@@ -1247,7 +1247,11 @@ fn capture_recurrent_state_with_workspace(d_k: usize) {
         .begin_graph_capture_with_resources(&kernels, resources)
         .unwrap();
     kernel
-        .execute_with_workspace(&captured_views, &mut captured_outputs, workspace)
+        .execute_in_context(
+            &captured_views,
+            &mut captured_outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+        )
         .unwrap();
     runtime.end_graph_capture().unwrap();
 

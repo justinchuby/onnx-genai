@@ -167,8 +167,11 @@ impl<'a> PreparedKernel<'a> {
                     DevicePtrMut(scratch.as_mut_ptr().cast()), capacity)))
             },
         )?;
-        self.kernel
-            .execute_with_workspace(inputs, outputs, resolved.view())
+        self.kernel.execute_in_context(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(resolved.view(), None),
+        )
     }
 }
 

@@ -258,6 +258,12 @@ impl HostWorkspacePool {
         Ok(pool)
     }
 
+    /// Actual registration owners for cold native-resource preparation. This
+    /// borrows the registered authority; it does not reconstruct an ID or limit.
+    pub fn registered_funding(&self) -> (&ProcessMemoryManager, &RegisteredMemoryAuthority) {
+        (&self.0.manager, &self.0.authority)
+    }
+
     /// Whether this domain uses the exact supplied process manager instance.
     pub fn uses_process_manager(&self, manager: &ProcessMemoryManager) -> bool {
         self.0.manager.is_same_instance(manager)

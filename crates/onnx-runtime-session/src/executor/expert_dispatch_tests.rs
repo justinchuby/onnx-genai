@@ -3,7 +3,7 @@ use super::*;
 // Compare the exported body with the source graph's unweighted projection,
 // before any routing, threshold masking or final reduction is reconstructed.
 // The GPU variant also executes the actual factory-built mixed kernel and native Executor.
-pub(super) fn check_affine_expert_source(use_mlx: bool) {
+pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
     use onnx_runtime_ep_api::routed_experts::{ExpertRoutes, RouteDecision};
     use onnx_runtime_ir::routed_moe::expert_body::AffineExpertBody;
     use onnx_runtime_optimizer::{OptimizationPass, PassContext};
@@ -71,7 +71,55 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
     let body = AffineExpertBody::from_source(&fused, source_node).unwrap();
     assert_eq!(body.operands()[0].body_shape(), [96, 3, 8]);
     assert_eq!(body.operands()[2].body_shape(), [96, 2]);
-    let host = provider(Arc::new(WeightStore::new()));
+    use onnx_runtime_ep_api::resources::{ExecutionResources, ResourceClass};
+    use onnx_runtime_memory_api::{DeviceKey, Tier};
+    use onnx_runtime_memory_governor::{
+        LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    };
+    let manager = ProcessMemoryManager::new().unwrap();
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        256 << 20,
+        0,
+    )));
+    let host = if funded {
+        let memory =
+            onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone()).unwrap();
+        let resources = onnx_runtime_ep_cpu::CpuMemoryResources::default()
+            .with_buffer_memory(memory)
+            .unwrap();
+        Arc::new(
+            onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)
+                .unwrap(),
+        )
+    } else {
+        provider(Arc::new(WeightStore::new()))
+    };
+    let mut step_slot = None;
+    let envelope = funded.then(|| {
+        assert!(use_mlx);
+        let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
+        let factory =
+            onnx_runtime_ep_api::abi::native_arena::NativeArenaFactory::load(path).unwrap();
+        let domain = host.resource_domain().unwrap().clone();
+        let funding = domain.funding(DeviceKey::HOST).unwrap();
+        let scopes = [
+            ResourceClass::Weights,
+            ResourceClass::SessionWorkspace,
+            ResourceClass::StepWorkspace,
+        ]
+        .into_iter()
+        .map(|class| {
+            let scope = factory.prepare_scope(&funding, class, 16 << 20).unwrap();
+            if class == ResourceClass::StepWorkspace {
+                step_slot = Some(scope.slot());
+            }
+            scope
+        })
+        .collect();
+        Arc::new(ExecutionResources::new(domain, scopes).unwrap())
+    });
     let plugin = use_mlx.then(|| {
         let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH")
             .expect("set NXRT_MLX_PLUGIN_PATH to the real MLX plugin library");
@@ -95,6 +143,8 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
     let ids = graph.topological_order().unwrap();
     let kernel = target
         .get_tensor_body_kernel(TensorBodyRequest {
+            initializer_resolver: None,
+            execution_resources: envelope.as_ref(),
             output_storage: if use_mlx {
                 onnx_runtime_ep_api::TensorBodyOutputStorage::CallerProvided
             } else {
@@ -108,6 +158,12 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
         })
         .unwrap();
     let observed = Arc::new(ExpertBodyObservation::default());
+    let expected_step = envelope.as_ref().map(|resources| {
+        let slot = step_slot.unwrap();
+        let scope = resources.require(slot).unwrap();
+        *observed.expected_scope.lock().unwrap() = Some((slot, scope.identity()));
+        scope.identity()
+    });
     let mut mixed = {
         let inner: Arc<dyn ExecutionProvider> = match &plugin {
             Some(plugin) => plugin.clone(),
@@ -135,14 +191,16 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
             kernel.routed_program().is_some(),
             "factory must finish an actual routed kernel"
         );
-        let executor = crate::InferenceSession::from_graph_with_provider(
-            fused.clone(),
-            Arc::new(WeightStore::new()),
-            std::path::Path::new("."),
-            configured.clone(),
-            None,
-        )
-        .unwrap();
+        let build_session = |graph, provider: Arc<dyn ExecutionProvider>| {
+            let mut builder = crate::InferenceSession::builder()
+                .model_graph(graph, Arc::new(WeightStore::new()))
+                .execution_provider(provider);
+            if let Some(resources) = &envelope {
+                builder = builder.execution_resources(resources.clone());
+            }
+            builder.build().unwrap()
+        };
+        let executor = build_session(fused.clone(), configured.clone());
         let mut nested_graph = Graph::new();
         nested_graph.opset_imports = fused.opset_imports.clone();
         let condition =
@@ -175,8 +233,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
         nested_graph
             .subgraphs
             .insert((owner, "else_branch".into()), branch);
-        let nested =
-            Executor::build(nested_graph, Arc::new(WeightStore::new()), configured, None).unwrap();
+        let nested = build_session(nested_graph, configured);
         Some((kernel, executor, nested))
     };
     let mut observed_rows = std::collections::BTreeSet::new();
@@ -364,10 +421,55 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
                         &[48, 1],
                         onnx_runtime_ir::DeviceId::cpu(),
                     );
-                    kernel.execute(&views, &mut [target]).unwrap();
+                    let mut targets = [target];
+                    if funded && iteration == 0 {
+                        output.fill(42.);
+                        let missing = onnx_runtime_ep_api::resources::ExecutionResources::new(
+                            host.resource_domain().unwrap().clone(),
+                            vec![],
+                        )
+                        .unwrap();
+                        let error = kernel
+                            .execute_in_context(
+                                &views,
+                                &mut targets,
+                                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                    None,
+                                    Some(&missing),
+                                ),
+                            )
+                            .unwrap_err()
+                            .to_string();
+                        assert!(error.contains("no prepared scope"), "{error}");
+                        assert!(
+                            output.iter().all(|&value| value == 42.),
+                            "missing Step scope must fail before publishing GPU output"
+                        );
+                    }
+                    kernel
+                        .execute_in_context(
+                            &views,
+                            &mut targets,
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                None,
+                                envelope.as_deref(),
+                            ),
+                        )
+                        .unwrap();
                     output
                 } else {
-                    floats(&kernel.execute_kernel_sized(&views, &[true], None).unwrap())
+                    floats(
+                        &kernel
+                            .execute_kernel_sized(
+                                &views,
+                                &[true],
+                                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                    None,
+                                    envelope.as_deref(),
+                                ),
+                            )
+                            .unwrap(),
+                    )
                 };
                 if !use_mlx && expert == 1 {
                     assert!(
@@ -467,7 +569,14 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
             let loan = WorkspaceView::new(onnx_runtime_ep_api::DevicePtrMut(base.cast()), capacity);
             let before = observed.calls.load(std::sync::atomic::Ordering::Relaxed);
             kernel
-                .execute_with_workspace(&views, std::slice::from_mut(&mut destination), Some(loan))
+                .execute_in_context(
+                    &views,
+                    std::slice::from_mut(&mut destination),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                        Some(loan),
+                        envelope.as_deref(),
+                    ),
+                )
                 .unwrap();
             let foreign_rows = routes
                 .groups()
@@ -493,6 +602,43 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
                 }
             };
             check_y(&actual);
+            if !use_mlx && iteration == 0 {
+                // Synthetic tags test forwarding only. They are not source
+                // ownership/funding proof and must not authorize native import.
+                let mut tagged = views.clone();
+                let mut tags = Vec::new();
+                for (index, operand) in body.operands().iter().enumerate() {
+                    let source = &mut tagged[operand.source().get()];
+                    let tag = onnx_runtime_ep_api::TensorBacking::ExternalMmap(
+                        onnx_runtime_ep_api::ExternalMmapRegion {
+                            mapping_id: 1000 + index,
+                            offset: 4096 * (index + 1),
+                            len: source.byte_size(),
+                        },
+                    );
+                    source.backing = tag;
+                    tags.push(tag);
+                }
+                *observed.expected_backings.lock().unwrap() = Some(tags);
+                kernel
+                    .execute_in_context(
+                        &tagged,
+                        std::slice::from_mut(&mut destination),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(loan),
+                            envelope.as_deref(),
+                        ),
+                    )
+                    .unwrap();
+                *observed.expected_backings.lock().unwrap() = None;
+                assert!(
+                    observed
+                        .provenance_calls
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        > 0
+                );
+                check_y(&actual);
+            }
             let before = observed.calls.load(std::sync::atomic::Ordering::Relaxed);
             let published = executor.run(&borrowed).unwrap();
             check_y(&published[0].to_vec_f32());
@@ -534,10 +680,13 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
                     actual.fill(42.);
                     let before = observed.calls.load(std::sync::atomic::Ordering::Relaxed);
                     let message = kernel
-                        .execute_with_workspace(
+                        .execute_in_context(
                             &bad,
                             std::slice::from_mut(&mut destination),
-                            Some(invalid),
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                Some(invalid),
+                                envelope.as_deref(),
+                            ),
                         )
                         .unwrap_err()
                         .to_string();
@@ -553,10 +702,13 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
                     .fail_after_compute
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 let message = kernel
-                    .execute_with_workspace(
+                    .execute_in_context(
                         &views,
                         std::slice::from_mut(&mut destination),
-                        Some(loan),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(loan),
+                            envelope.as_deref(),
+                        ),
                     )
                     .unwrap_err()
                     .to_string();
@@ -573,10 +725,13 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
                     "failure after real GPU compute cannot publish partial Y"
                 );
                 kernel
-                    .execute_with_workspace(
+                    .execute_in_context(
                         &views,
                         std::slice::from_mut(&mut destination),
-                        Some(loan),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(loan),
+                            envelope.as_deref(),
+                        ),
                     )
                     .unwrap();
                 check_y(&actual);
@@ -596,10 +751,13 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
                 actual.fill(42.);
                 let before = observed.calls.load(std::sync::atomic::Ordering::Relaxed);
                 let message = kernel
-                    .execute_with_workspace(
+                    .execute_in_context(
                         &strided,
                         std::slice::from_mut(&mut destination),
-                        Some(loan),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(loan),
+                            envelope.as_deref(),
+                        ),
                     )
                     .unwrap_err()
                     .to_string();
@@ -655,10 +813,41 @@ pub(super) fn check_affine_expert_source(use_mlx: bool) {
         observed_rows.contains(&1) && observed_rows.contains(&2) && observed_rows.contains(&3),
         "one compiled body must handle changing group rows: {observed_rows:?}"
     );
+    if let Some(identity) = expected_step {
+        let ids = observed.scopes.lock().unwrap();
+        assert!(!ids.is_empty(), "funded target must actually execute");
+        assert!(ids.iter().all(|&id| id == identity));
+        drop(ids);
+        assert_eq!(
+            manager.snapshot().unwrap().external_capacities.len(),
+            3,
+            "no per-expert native arena admission"
+        );
+        drop(mixed);
+        drop(kernel);
+        drop(plugin);
+        drop(envelope);
+        drop(host);
+        assert!(
+            manager.snapshot().unwrap().external_capacities.is_empty(),
+            "dropping plans and final envelope must retire all native backing"
+        );
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert_eq!(books.used(Tier::Host), 0);
+    }
 }
 
 #[derive(Default)]
 struct ExpertBodyObservation {
+    expected_backings: std::sync::Mutex<Option<Vec<onnx_runtime_ep_api::TensorBacking>>>,
+    provenance_calls: std::sync::atomic::AtomicUsize,
+    expected_scope: std::sync::Mutex<
+        Option<(
+            onnx_runtime_ep_api::resources::ResourceSlot,
+            onnx_runtime_ep_api::resources::ResourceScopeId,
+        )>,
+    >,
+    scopes: std::sync::Mutex<Vec<onnx_runtime_ep_api::resources::ResourceScopeId>>,
     calls: std::sync::atomic::AtomicUsize,
     compiles: std::sync::atomic::AtomicUsize,
     preparations: std::sync::atomic::AtomicUsize,
@@ -710,14 +899,41 @@ impl Kernel for ObservedExpertBody {
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
     ) -> onnx_runtime_ep_api::Result<()> {
-        self.execute_with_workspace(inputs, outputs, None)
+        self.execute_in_context(
+            inputs,
+            outputs,
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
     }
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> onnx_runtime_ep_api::Result<()> {
+        if let Some((slot, identity)) = *self.observation.expected_scope.lock().unwrap() {
+            let scope = kernel_execution_context.resource_scope(slot)?;
+            assert_eq!(scope.identity(), identity);
+            self.observation
+                .scopes
+                .lock()
+                .unwrap()
+                .push(scope.identity());
+        }
+        if let Some(tags) = &*self.observation.expected_backings.lock().unwrap() {
+            assert_eq!(inputs.len(), tags.len() + 1);
+            for (input, &expected) in inputs[1..].iter().zip(tags) {
+                assert_eq!(
+                    input.backing, expected,
+                    "expert views preserve the full original bank provenance; expert offset is applied only in byte_offset"
+                );
+            }
+            self.observation
+                .provenance_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let workspace = kernel_execution_context.workspace();
+
         assert!(
             workspace.is_some(),
             "operation must explicitly lend scratch, forbidding hidden grants"
@@ -735,8 +951,11 @@ impl Kernel for ObservedExpertBody {
         self.observation
             .calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.inner
-            .execute_with_workspace(inputs, outputs, workspace)?;
+        self.inner.execute_in_context(
+            inputs,
+            outputs,
+            kernel_execution_context.for_workspace(workspace),
+        )?;
         if self
             .observation
             .fail_after_compute
@@ -931,12 +1150,14 @@ impl Kernel for ZeroExpertBody {
             ..onnx_runtime_ep_api::WorkspaceRequirement::NONE
         })
     }
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> onnx_runtime_ep_api::Result<()> {
+        let workspace = kernel_execution_context.workspace();
+
         assert!(
             self.prepared.replace(false),
             "live refinement must prepare each execution"
@@ -1126,7 +1347,11 @@ fn routed_expert_empty_batch_uses_no_workspace_or_body_calls() {
         .unwrap();
     assert_eq!(requirement.capacity.minimum(), 0);
     kernel
-        .execute_with_workspace(&views, &mut [output], None)
+        .execute_in_context(
+            &views,
+            &mut [output],
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
         .unwrap();
     assert_eq!(
         observation.calls.load(std::sync::atomic::Ordering::Relaxed),

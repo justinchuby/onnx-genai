@@ -227,7 +227,14 @@ fn moe_payload_allocations_are_funded_by_one_workspace() {
         for _ in 0..4 {
             let (_, payloads) = observed(k * 4, || {
                 kernel
-                    .execute_with_workspace(&inputs, std::slice::from_mut(&mut output), Some(lane))
+                    .execute_in_context(
+                        &inputs,
+                        std::slice::from_mut(&mut output),
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(lane),
+                            None,
+                        ),
+                    )
                     .unwrap()
             });
             assert_eq!(

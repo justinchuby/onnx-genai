@@ -158,7 +158,7 @@ pipeline, or a maintained cuDNN frontend SDPA wrapper.
 `com.microsoft::Attention` obtains its cuBLASLt/softmax scores and cuBLASLt scratch
 through the executor workspace contract. Session/plugin and direct callers
 obtain the requirement from input metadata and pass an exclusive prepared view
-to `execute_with_workspace`. Planning and binding share `WorkspaceLayout`, with
+to `execute_in_context`. Planning and binding share `WorkspaceLayout`, with
 checked shape multiplication and alignment. Short, null, misaligned, wrapping,
 or unaddressable prepared workspace is rejected with preparation guidance.
 

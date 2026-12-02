@@ -134,10 +134,12 @@ fn map_session_error(err: &SessionError) -> OrtErrorCode {
         // not a runtime fault.
         | E::ExternalBuffer { .. } => OrtErrorCode::InvalidArgument,
         E::NoModelSource => OrtErrorCode::NoModel,
-        E::UnsupportedCpuWorkerPlan { .. }
+        E::UnsupportedExecutionState { .. }
+        | E::UnsupportedCpuWorkerPlan { .. }
         | E::UnsupportedOp { .. }
         | E::UnsupportedModel { .. } => OrtErrorCode::NotImplemented,
-        E::Ep(_)
+        E::NodeExecutionStateInventory { .. }
+        | E::Ep(_)
         | E::CudaKernelCreationFailed { .. }
         | E::ExecutionProviderUnavailable(_)
         | E::OrderedProviderDeclined { .. }
@@ -159,10 +161,12 @@ fn map_session_error(err: &SessionError) -> OrtErrorCode {
         // Preserve their full message; do not blame the caller for an
         // internal lowering failure or classify by matching reason text.
         E::ParameterOverlay(_) => OrtErrorCode::Fail,
-        E::NotInitialized
+        E::ExecutionStateVisitor { .. }
+        | E::NotInitialized
         | E::Internal(_)
         | E::HostTensorInitialization { .. }
         | E::UnresolvedShape { .. }
+        | E::UnresolvedTensorType { .. }
         | E::ShapeOverflow { .. }
         | E::OutputShapeCountMismatch { .. }
         | E::SequenceOp { .. }
@@ -1025,6 +1029,57 @@ mod tests {
             message.contains(reason) && message.contains("keep a single executor"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn semantic_state_and_unresolved_type_errors_preserve_status_and_context() {
+        use onnx_runtime_session::{NodeExecutionStatePath, SessionError as E};
+        let node = NodeExecutionStatePath {
+            graphs: std::sync::Arc::from([]),
+            node: onnx_runtime_ir::NodeId(7),
+        };
+        let cases = [
+            (
+                E::UnsupportedExecutionState {
+                    reason: "provider has no portable codec".into(),
+                },
+                OrtErrorCode::NotImplemented,
+                "portable codec",
+            ),
+            (
+                E::NodeExecutionStateInventory {
+                    node: node.clone(),
+                    source: std::sync::Arc::new(onnx_runtime_ep_api::EpError::KernelFailed(
+                        "codec inventory incomplete".into(),
+                    )),
+                },
+                OrtErrorCode::EpFail,
+                "root/node#7",
+            ),
+            (
+                E::ExecutionStateVisitor {
+                    node,
+                    source: Box::new(std::io::Error::other("snapshot writer refused payload")),
+                },
+                OrtErrorCode::Fail,
+                "snapshot writer refused payload",
+            ),
+            (
+                E::UnresolvedTensorType {
+                    value: "hidden_state".into(),
+                    dims: vec![2, 3],
+                },
+                OrtErrorCode::Fail,
+                "hidden_state",
+            ),
+        ];
+        for (error, expected_code, context) in cases {
+            let expected_message = error.to_string();
+            let (code, message) = session_err(error);
+            assert_eq!(code, expected_code);
+            assert_eq!(message, expected_message);
+            assert!(message.contains(context));
+        }
     }
 
     #[test]

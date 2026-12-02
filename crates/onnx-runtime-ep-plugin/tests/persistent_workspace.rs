@@ -348,12 +348,14 @@ impl Kernel for ScratchKernel {
             "fixture requires its caller workspace".into(),
         ))
     }
-    fn execute_with_workspace(
+    fn execute_in_context(
         &self,
         _: &[TensorView<'_>],
         _: &mut [TensorMut<'_>],
-        workspace: Option<WorkspaceView>,
+        kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> EpResult<()> {
+        let workspace = kernel_execution_context.workspace();
+
         if self.requested.load(Ordering::SeqCst) == 0 && self.preferred == 0 {
             assert!(workspace.is_none());
             self.calls.fetch_add(1, Ordering::SeqCst);
