@@ -2825,6 +2825,7 @@ dependencies = [
 name = "onnx-runtime-capi"
 version = "0.1.0-dev.6"
 dependencies = [
+ "onnx-runtime-ep-api",
  "onnx-runtime-ir",
  "onnx-runtime-loader",
  "onnx-runtime-session",

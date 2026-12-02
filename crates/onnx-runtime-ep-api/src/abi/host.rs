@@ -2898,6 +2898,10 @@ mod tests {
         probe.record("state");
     }
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "requires OS file mappings or the native dynamic loader; exercised by native unit and callback tests"
+    )]
     fn cold_initializer_owners_survive_model_projection_and_all_runtime_release_callbacks() {
         use super::super::runtime::{PluginKernelShared, PluginRuntime};
         use onnx_runtime_ir::{TensorData, WeightRef};

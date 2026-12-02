@@ -654,6 +654,10 @@ mod tests {
         .unwrap();
     }
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "requires OS file mappings or the native dynamic loader; exercised by native unit and callback tests"
+    )]
     fn certified_c_source_retains_original_mapping_and_books_after_compute_drop() {
         use crate::{
             DevicePtr, ExternalMmapRegion, TensorBacking, TensorView,
@@ -806,6 +810,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "requires OS file mappings or the native dynamic loader; exercised by native unit and callback tests"
+    )]
     fn negotiated_scope_views_survive_context_and_model_drop_without_another_grant() {
         let manager = ProcessMemoryManager::new().unwrap();
         let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
