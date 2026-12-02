@@ -213,8 +213,30 @@ The registry supports 46 upstream declarations, including GPT-2, Llama 3,
 Qwen 2/3.5, digit-first, Falcon, Bloom, Viking, and DeepSeek Coder rules,
 with the cleanup/BOS defaults of each declaration. Absent or empty pre uses
 the upstream default profile.
-Other vocabulary algorithms and profiles currently fail explicitly. Token
+Unregistered byte-BPE profiles fail explicitly. Token
 attributes and Boolean prefix/BOS/EOS/cleanup metadata are honored; an enabled
 BOS/EOS policy requires an explicit in-range token ID. Duplicate vocabulary
 spellings or merge ranks are rejected. No model name or filename selects a
 profile. The same tokenizer construction allocation boundary applies.
+
+The same `gguf_vocabulary` format imports scored SentencePiece BPE when
+`tokenizer.ggml.model` is `llama`. It requires the full vocabulary, a canonical
+`<0xNN>` entry for each byte, and an aligned `tokenizer.ggml.token_type` array.
+Declared token types determine decoding: a NORMAL token spelled `<0x41>`
+remains literal text, while a BYTE token emits its byte. USER_DEFINED tokens
+retain their spelling and UNUSED tokens emit no bytes. Empty vocabulary
+spellings use the upstream `[EMPTY_id]` representation.
+
+`tokenizer.ggml.scores` accepts FLOAT32 or INT32 arrays with at least one score
+per token; trailing entries are ignored and an absent array supplies zero
+scores. Scores must be finite. Merges select the highest score, resolving ties
+from left to right. Prefix handling follows `tokenizer.ggml.add_space_prefix`
+and `tokenizer.ggml.metaspace.prepend_scheme`; BOS/EOS policies require explicit
+in-range IDs. Boundary removal applies only to the absolute first BOS and
+absolute last EOS, independently of their lexical token types; matching IDs
+inside the sequence still render according to their declared type. Hidden and
+empty token events still affect those sequence boundaries. Full decoding
+preserves byte runs before its UTF-8 projection and applies declared whitespace
+cleanup. Other vocabulary algorithms fail
+explicitly. This imports tokenizer facts; executable graph loading and complete
+constructor allocation accounting retain the boundaries described above.
