@@ -179,3 +179,13 @@ selection or strength must retain the same conditioning/KV rules as ordinary
 decoding; a map checkpoint cannot replace that physical verification. The
 HTTP combination case covers both map kinds, two owners, buffered/SSE and
 signed/empty selection changes against a no-speculation oracle.
+
+### Consumer-proved coefficient axes
+
+`source_storage: {kind: graph_uses}` asks the Native factory to prove coefficient
+orientation from every admitted linear use: actual operand side, source-view
+transpose and Gemm transpose attributes. All uses must agree, including any
+packed-source decoded-axis requirement. Shapes validate this result and never
+select it. This is the default for explicit startup GGUF files when a contracted
+single decoder has no authored adapter service; source identities remain exact
+initializer names. An authored source identity/storage contract takes precedence.

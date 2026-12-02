@@ -56,7 +56,11 @@
         "startup_constraint_native_format",
         "startup_constraint_trusted_owner",
         "startup_constraint_error_context",
-        "startup_constraint_deferred_origin"
+        "startup_constraint_deferred_origin",
+        "lora_startup_csv",
+        "lora_startup_cli",
+        "lora_startup_http",
+        "lora_startup_backend"
       ],
       "remaining": [
         "Fresh complete browser acceptance on the final revision; source-linked drivers are not current results.",
@@ -284,7 +288,11 @@
         "native_eagle_file_preflight",
         "native_eagle_asset_identity",
         "native_eagle_cache_layouts",
-        "native_eagle_cache_metadata"
+        "native_eagle_cache_metadata",
+        "lora_startup_rollback",
+        "lora_startup_process_retry",
+        "lora_startup_worker_identity",
+        "lora_startup_header_budget"
       ],
       "remaining": [
         "Finish destructive native-cache rollback audit for device-owned state; refresh full expiry/pressure/cancellation acceptance.",
@@ -763,6 +771,16 @@
         "native_symbolic_squeeze_loop",
         "native_symbolic_squeeze_empty_rejection",
         "native_unresolved_dtype_error",
+        "lora_startup_native",
+        "lora_startup_rollback",
+        "lora_startup_process_retry",
+        "lora_startup_deferred",
+        "lora_startup_worker_identity",
+        "lora_startup_header_budget",
+        "lora_startup_csv",
+        "lora_startup_cli",
+        "lora_startup_http",
+        "lora_startup_backend",
         "workflow_file_declared_tokenizer_asset",
         "workflow_file_funding_fork"
       ],
@@ -10194,6 +10212,146 @@
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
     },
+    "lora_startup_native": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/startup_lora.rs",
+      "target": "test:startup_lora",
+      "test": "startup_lora_real_native_signed_defaults_reset_and_without_apply_keep_base_immutable",
+      "execution_contract": "Source-linked synthetic Native CPU startup LoRA case; consult exact revision-bound positive discovery/execution receipts. No all-device, all-format or complete Host/RSS claim.",
+      "assertions": "Real Native matrix source registration, scalar/Q4_A factors, explicit/consumer-proved target axes, signed model-output log-odds, independent no-adapter baseline and immutable base.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "lora_startup_rollback": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/startup_lora.rs",
+      "target": "test:startup_lora",
+      "test": "startup_lora_invalid_source_does_not_publish_and_corrected_registration_retries",
+      "execution_contract": "Source-linked synthetic Native CPU startup LoRA case; consult exact revision-bound positive discovery/execution receipts. No all-device, all-format or complete Host/RSS claim.",
+      "assertions": "Invalid second source rejects the unpublished registration; corrected source retries through actual Native output.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "lora_startup_process_retry": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/startup_lora.rs",
+      "target": "test:startup_lora",
+      "test": "startup_lora_process_budget_refusal_releases_and_same_authority_retries",
+      "execution_contract": "Source-linked synthetic Native CPU startup LoRA case; consult exact revision-bound positive discovery/execution receipts. No all-device, all-format or complete Host/RSS claim.",
+      "assertions": "Actual request process-admission refusal releases owners; the retained authority/manager retries after a limit change and executes signed Native output.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "lora_startup_deferred": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/startup_lora.rs",
+      "target": "test:startup_lora",
+      "test": "startup_lora_without_apply_loads_beyond_active_composition_capacity_and_enables_later",
+      "execution_contract": "Source-linked synthetic Native CPU startup LoRA case; consult exact revision-bound positive discovery/execution receipts. No all-device, all-format or complete Host/RSS claim.",
+      "assertions": "Deferred mode actually loads both factor sources despite active composition capacity one, leaves base output unchanged and enables one registered source later.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "lora_startup_worker_identity": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/startup_lora.rs",
+      "target": "test:startup_lora",
+      "test": "startup_lora_worker_factory_rejects_changed_external_payload_and_retries_same_proof",
+      "execution_contract": "Source-linked synthetic Native CPU startup LoRA case; consult exact revision-bound positive discovery/execution receipts. No all-device, all-format or complete Host/RSS claim.",
+      "assertions": "Secondary owner detects a changed full same-path source payload before publication, returns exact Host/process counters, and retries after immutable source restoration.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "lora_startup_header_budget": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/adapters/startup.rs",
+      "target": "lib",
+      "test": "pipeline::adapters::startup::tests::startup_registration_real_header_budget_and_late_error_release_owned_catalogue_then_retry",
+      "execution_contract": "Source-linked synthetic Native CPU startup LoRA case; consult exact revision-bound positive discovery/execution receipts. No all-device, all-format or complete Host/RSS claim.",
+      "assertions": "Real GGUF header admission refuses a bounded Host ledger, late source error drops the owned catalogue before its grants, and the same ledger retries without residual credit.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "lora_startup_csv": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/startup_lora.rs",
+      "target": "lib",
+      "test": "startup_lora::tests::startup_lora_csv_preserves_paths_and_signed_scales",
+      "execution_contract": "Source-linked synthetic Native CPU startup LoRA case; consult exact revision-bound positive discovery/execution receipts. No all-device, all-format or complete Host/RSS claim.",
+      "assertions": "Pinned CSV quoting, default unity, finite signed/zero scales and actionable malformed arguments.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "lora_startup_cli": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/cli.rs",
+      "target": "lib",
+      "test": "cli::tests::lora_startup_flags_preserve_csv_signed_scale_and_cross_flag_registration_order",
+      "execution_contract": "Source-linked synthetic Native CPU startup LoRA case; consult exact revision-bound positive discovery/execution receipts. No all-device, all-format or complete Host/RSS claim.",
+      "assertions": "Actual shared ServeArgs/ServeInvocation parses repeated --lora/--lora-scaled in cross-flag order, quotes, signed scales and deferred policy; malformed values fail before model loading.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "lora_startup_http": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/automatic_lora_http.rs",
+      "target": "test:automatic_lora_http",
+      "test": "native_startup_lora_external_file_signed_defaults_deferred_apply_reset_and_two_owners",
+      "execution_contract": "Source-linked synthetic Native CPU startup LoRA case; consult exact revision-bound positive discovery/execution receipts. No all-device, all-format or complete Host/RSS claim.",
+      "assertions": "Real loopback HTTP on two independently loaded Native CPU owners verifies external startup sources, catalog scales, Server-only deferred flag propagation across active-capacity admission, later activation, empty reset and atomic bad updates.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "lora_startup_backend": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/startup_lora.rs",
+      "target": "test:startup_lora",
+      "test": "startup_lora_auto_uses_native_and_explicit_ort_or_device_requests_fail_without_fallback",
+      "execution_contract": "Source-linked synthetic Native CPU startup LoRA definition; inspect the revision-bound actual receipt. No CUDA device execution claim.",
+      "assertions": "Auto resolves the explicit low-rank capability to actual Native generation; explicit ORT and CUDA device choices reject before publication without switching to base output or another device.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
     "mp4_affine_pcm": {
       "kind": "rust",
       "package": "onnx-genai-preprocess",
@@ -10447,9 +10605,14 @@
         "peft_patterns_signed",
         "peft_patterns_governor",
         "peft_patterns_http",
-        "lora_packed_http"
+        "lora_packed_http",
+        "lora_startup_cli",
+        "lora_startup_http",
+        "lora_startup_native",
+        "lora_startup_deferred",
+        "lora_startup_worker_identity"
       ],
-      "assertions": "Explicit declared scalar and supported packed GGUF/HF PEFT catalogues/default/request scales drive actual Native generation and raw embeddings; signed source alpha obeys the schema1.21 policy and invalid selections preserve defaults. Independently resolved bounded PEFT rank/alpha patterns obey explicit target binding policy. MatMulNBits v1 packed-base automatic Native CPU discovery retains the original baseline and applies saved factors through low-rank activation paths.",
+      "assertions": "Explicit declared scalar and supported packed GGUF/HF PEFT catalogues/default/request scales drive actual Native generation and raw embeddings; signed source alpha obeys the schema1.21 policy and invalid selections preserve defaults. Independently resolved bounded PEFT rank/alpha patterns obey explicit target binding policy. MatMulNBits v1 packed-base automatic Native CPU discovery retains the original baseline and applies saved factors through low-rank activation paths. Explicit ordered --lora/--lora-scaled GGUF startup files use proved Native CPU source/target contracts, finite signed defaults and deferred initial activation; startup errors reject publication and independently loaded owners verify immutable full-source identity.",
       "remaining": [
         "Additional GGUF encodings, broader automatic target model/operator coverage, Python regex features beyond the bounded ASCII PEFT subset, composite/nonordinary adapter semantics, device-fused LoRA and broader state/cache/model combinations. Source-linked cases require fresh revision-bound execution."
       ]
@@ -10841,9 +11004,14 @@
         "peft_patterns_signed",
         "peft_patterns_governor",
         "peft_patterns_http",
-        "lora_packed_http"
+        "lora_packed_http",
+        "lora_startup_cli",
+        "lora_startup_http",
+        "lora_startup_native",
+        "lora_startup_deferred",
+        "lora_startup_worker_identity"
       ],
-      "assertions": "Explicit declared scalar and supported packed GGUF/HF PEFT catalogues/default/request scales drive actual Native generation and raw embeddings; signed source alpha obeys the schema1.21 policy and invalid selections preserve defaults. Independently resolved bounded PEFT rank/alpha patterns obey explicit target binding policy. MatMulNBits v1 packed-base automatic Native CPU discovery retains the original baseline and applies saved factors through low-rank activation paths.",
+      "assertions": "Explicit declared scalar and supported packed GGUF/HF PEFT catalogues/default/request scales drive actual Native generation and raw embeddings; signed source alpha obeys the schema1.21 policy and invalid selections preserve defaults. Independently resolved bounded PEFT rank/alpha patterns obey explicit target binding policy. MatMulNBits v1 packed-base automatic Native CPU discovery retains the original baseline and applies saved factors through low-rank activation paths. Explicit ordered --lora/--lora-scaled GGUF startup files use proved Native CPU source/target contracts, finite signed defaults and deferred initial activation; startup errors reject publication and independently loaded owners verify immutable full-source identity.",
       "remaining": [
         "Additional GGUF encodings, broader automatic target model/operator coverage, Python regex features beyond the bounded ASCII PEFT subset, composite/nonordinary adapter semantics, device-fused LoRA and broader state/cache/model combinations. Source-linked cases require fresh revision-bound execution."
       ]
