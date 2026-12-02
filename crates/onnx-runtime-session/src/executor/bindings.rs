@@ -774,7 +774,7 @@ impl Executor {
     pub(super) fn refresh_workspace_metadata_for_run(
         &mut self,
         symbols: &HashMap<SymbolId, usize>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<bool> {
         let context = self.ep.workspace_preparation_context().read();
         if let Some(candidate) = self.workspace_collection_candidate(
@@ -796,7 +796,7 @@ impl Executor {
     pub(super) fn workspace_collection_candidate(
         &mut self,
         symbols: &HashMap<SymbolId, usize>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
         policy: WorkspaceCollectionPolicy,
     ) -> Result<Option<WorkspaceCollectionCandidate>> {
@@ -889,7 +889,7 @@ impl Executor {
     pub(super) fn workspace_collection_matches(
         &self,
         symbols: &HashMap<SymbolId, usize>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         context: onnx_runtime_ep_api::WorkspaceContextKey,
         policy: WorkspaceCollectionPolicy,
     ) -> bool {
@@ -902,7 +902,7 @@ impl Executor {
 
     fn workspace_collection_configuration_matches(
         &self,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         context: onnx_runtime_ep_api::WorkspaceContextKey,
         policy: WorkspaceCollectionPolicy,
     ) -> bool {
@@ -921,7 +921,7 @@ impl Executor {
     pub(super) fn update_workspace_refresh_frontier(
         &mut self,
         symbols: &HashMap<SymbolId, usize>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         context: onnx_runtime_ep_api::WorkspaceContextKey,
     ) {
         if self.workspace_collection_memo.as_ref().is_some_and(|memo| {
@@ -944,7 +944,7 @@ impl Executor {
 
     pub(super) fn publish_workspace_collection(
         &mut self,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         context: onnx_runtime_ep_api::WorkspaceContextKey,
         collected: CollectedWorkspaceRequirements,
     ) {
@@ -959,7 +959,7 @@ impl Executor {
 
     pub(super) fn publish_workspace_candidate(
         &mut self,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         context: onnx_runtime_ep_api::WorkspaceContextKey,
         candidate: WorkspaceCollectionCandidate,
     ) -> Result<()> {
@@ -1013,7 +1013,7 @@ impl Executor {
     pub(super) fn collect_workspace_requirements(
         &mut self,
         symbols: &HashMap<SymbolId, usize>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         workspace_context: onnx_runtime_ep_api::WorkspaceContextKey,
         policy: WorkspaceCollectionPolicy,
     ) -> Result<CollectedWorkspaceRequirements> {
@@ -1103,7 +1103,7 @@ impl Executor {
         pi: usize,
         site: WorkspaceSiteId,
         symbols: &impl WorkspaceSymbolBindings,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         query: WorkspaceMetadataQuery,
         validity: &mut WorkspaceCollectionBuilder,
     ) -> Result<WorkspaceSitePreparation> {
@@ -1582,7 +1582,7 @@ impl Executor {
     pub(super) fn bind_symbols<I: RunInput>(
         &mut self,
         inputs: &[(&str, I)],
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<HashMap<SymbolId, usize>> {
         self.supplied_host_inputs.clear();
         let result = (|| {
@@ -1780,7 +1780,7 @@ impl Executor {
             Some(validation_submission),
             None,
         );
-        self.scratch_external_bindings = external;
+        self.scratch_external_bindings = external.into_scratch();
         self.release_workspaces()?;
         let outputs = match result? {
             ScopedRunResult::Executed(outputs) => outputs,
@@ -1857,7 +1857,7 @@ impl Executor {
             None,
             None,
         );
-        self.scratch_external_bindings = external;
+        self.scratch_external_bindings = external.into_scratch();
         self.release_workspaces()?;
         match result? {
             ScopedRunResult::Executed(outputs) => {
@@ -2001,7 +2001,7 @@ impl Executor {
             Some(validation_submission),
             Some(artifact_requirement),
         );
-        self.scratch_external_bindings = external;
+        self.scratch_external_bindings = external.into_scratch();
         self.release_workspaces()?;
         match result? {
             // `run_scoped_mode` clears `capture_schedule` when a branch flip
@@ -2249,10 +2249,10 @@ impl Executor {
         })
     }
 
-    pub(super) fn prepare_external_bindings(
+    pub(super) fn prepare_external_bindings<'input>(
         &mut self,
-        bindings: &mut [DeviceIoBinding],
-    ) -> Result<ExternalBindings> {
+        bindings: &'input mut [DeviceIoBinding],
+    ) -> Result<ExternalBindings<'input>> {
         let external = std::mem::take(&mut self.scratch_external_bindings);
         self.refill_external_bindings(external, bindings, false)
     }
@@ -2276,20 +2276,20 @@ impl Executor {
     /// prefix and fits under it. For logical-exposing bindings, declared static
     /// axes remain fixed after logical/capacity validation; padding on those
     /// axes still contributes to physical strides/backing, not logical growth.
-    pub(super) fn prepare_external_bindings_mode(
+    pub(super) fn prepare_external_bindings_mode<'input>(
         &self,
-        bindings: &mut [DeviceIoBinding],
+        bindings: &'input mut [DeviceIoBinding],
         plan_capacity: bool,
-    ) -> Result<ExternalBindings> {
+    ) -> Result<ExternalBindings<'input>> {
         self.refill_external_bindings(ExternalBindings::default(), bindings, plan_capacity)
     }
 
-    fn refill_external_bindings(
+    fn refill_external_bindings<'input>(
         &self,
-        mut external: ExternalBindings,
-        bindings: &mut [DeviceIoBinding],
+        mut external: ExternalBindings<'input>,
+        bindings: &'input mut [DeviceIoBinding],
         plan_capacity: bool,
-    ) -> Result<ExternalBindings> {
+    ) -> Result<ExternalBindings<'input>> {
         external.lifetime = RunBindingLifetime::Persistent;
         external.inputs.retain(|vid, _| {
             self.graph.value(*vid).name.as_deref().is_some_and(|name| {
@@ -2325,7 +2325,7 @@ impl Executor {
                 }
             }
         }
-        for binding in bindings.iter_mut() {
+        for (binding_index, binding) in bindings.iter_mut().enumerate() {
             let ptr = binding.buffer_mut().as_mut_ptr();
             let input_name = binding.input_name();
             let bind_input = binding.binds_input();
@@ -2358,6 +2358,7 @@ impl Executor {
                     .inputs
                     .entry(input_vid)
                     .or_insert_with(|| ExternalValue {
+                        backing_source: None,
                         dtype,
                         shape: Vec::new(),
                         accepts_subshape: false,
@@ -2368,6 +2369,7 @@ impl Executor {
                         alignment,
                         device,
                     });
+                value.backing_source = Some(RunBackingSource::DeviceBinding(binding_index));
                 value.dtype = dtype;
                 if plan_capacity {
                     refill_binding_capacity_shape(
@@ -2431,6 +2433,7 @@ impl Executor {
                     .outputs
                     .entry(output_vid)
                     .or_insert_with(|| ExternalValue {
+                        backing_source: None,
                         dtype,
                         shape: Vec::new(),
                         accepts_subshape: false,
@@ -2441,6 +2444,7 @@ impl Executor {
                         alignment,
                         device,
                     });
+                value.backing_source = Some(RunBackingSource::DeviceBinding(binding_index));
                 value.dtype = dtype;
                 value.shape.clear();
                 value.shape.extend_from_slice(binding.physical_shape());
@@ -2463,6 +2467,7 @@ impl Executor {
                 value.device = device;
             }
         }
+        external.device_bindings = bindings;
         Ok(external)
     }
 }
@@ -2556,7 +2561,7 @@ fn workspace_output_metadata(
     graph: &Graph,
     node: &Node,
     symbols: &impl WorkspaceSymbolBindings,
-    external: Option<&ExternalBindings>,
+    external: Option<&ExternalBindings<'_>>,
 ) -> SmallVec<[OutputMetadata<'static>; 8]> {
     node.outputs
         .iter()
@@ -2626,6 +2631,7 @@ mod output_workspace_metadata_tests {
         external.outputs.insert(
             unknown,
             ExternalValue {
+                backing_source: None,
                 dtype: DataType::Float32,
                 shape: vec![3],
                 accepts_subshape: false,

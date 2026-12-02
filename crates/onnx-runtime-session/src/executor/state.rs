@@ -657,7 +657,7 @@ pub(crate) struct Executor {
     pub(super) scratch_output_strides: Vec<Vec<i64>>,
     pub(super) scratch_materialized_inputs: Vec<Option<(Vec<u8>, Vec<i64>)>>,
     /// Persistent run metadata reused by device-bound eager execution.
-    pub(super) scratch_external_bindings: ExternalBindings,
+    pub(super) scratch_external_bindings: ExternalBindings<'static>,
     pub(super) scratch_resolved_shapes: HashMap<ValueId, Vec<usize>>,
     /// Stable value traversal order prepared once with the executor.
     pub(super) all_value_ids: Vec<ValueId>,
@@ -1730,7 +1730,7 @@ struct WorkspaceOutputBinding {
 }
 
 impl WorkspaceOutputBindings {
-    pub(super) fn from_external(external: &ExternalBindings) -> Self {
+    pub(super) fn from_external(external: &ExternalBindings<'_>) -> Self {
         let mut outputs = external
             .outputs
             .iter()
@@ -1747,7 +1747,7 @@ impl WorkspaceOutputBindings {
         Self(outputs)
     }
 
-    pub(super) fn matches(&self, external: &ExternalBindings) -> bool {
+    pub(super) fn matches(&self, external: &ExternalBindings<'_>) -> bool {
         self.0.len() == external.outputs.len()
             && self.0.iter().all(|output| {
                 external.outputs.get(&output.value).is_some_and(|bound| {
@@ -2159,6 +2159,7 @@ pub(super) fn scan_inline_single_trip_env_enabled() -> bool {
 /// yields its recorded strides/offset over its source buffer. `present` is false
 /// for an omitted optional input (an absent placeholder).
 pub(super) struct InInfo {
+    pub(super) backing_source_value: Option<ValueId>,
     pub(super) present: bool,
     pub(super) dtype: DataType,
     pub(super) shape: Vec<usize>,
@@ -2178,8 +2179,16 @@ pub(super) struct InInfo {
     pub(super) prepared_unresolved: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum RunBackingSource {
+    DeviceBinding(usize),
+    HostInput(usize),
+    ParentValue(ValueId),
+}
+
 #[derive(Clone)]
 pub(super) struct ExternalValue {
+    pub(super) backing_source: Option<RunBackingSource>,
     pub(super) dtype: DataType,
     pub(super) shape: Vec<usize>,
     pub(super) accepts_subshape: bool,
@@ -2252,7 +2261,10 @@ pub(super) enum RunBindingLifetime {
 }
 
 #[derive(Default)]
-pub(super) struct ExternalBindings {
+pub(super) struct ExternalBindings<'input> {
+    pub(super) device_bindings: &'input [DeviceIoBinding],
+    pub(super) host_inputs: &'input [(&'input str, crate::HostTensorRef<'input>)],
+    pub(super) parent_sources: Option<&'input ExternalBindings<'input>>,
     pub(super) lifetime: RunBindingLifetime,
     pub(super) inputs: HashMap<ValueId, ExternalValue>,
     pub(super) outputs: HashMap<ValueId, ExternalValue>,
@@ -2274,7 +2286,40 @@ pub(super) struct ExternalCaptureSig {
     pub(super) len: usize,
 }
 
-impl ExternalBindings {
+impl<'input> ExternalBindings<'input> {
+    /// Consume the invocation loan. Reuse map/geometry allocations, but never
+    /// retain a source handle or an index into an ended invocation.
+    pub(super) fn into_scratch(mut self) -> ExternalBindings<'static> {
+        for value in self.inputs.values_mut().chain(self.outputs.values_mut()) {
+            value.backing_source = None;
+        }
+        ExternalBindings {
+            lifetime: self.lifetime,
+            inputs: self.inputs,
+            outputs: self.outputs,
+            device_bindings: &[],
+            host_inputs: &[],
+            parent_sources: None,
+        }
+    }
+
+    pub(super) fn input_backing(
+        &self,
+        value: ValueId,
+    ) -> Option<&dyn onnx_runtime_ep_api::RetainedInputBacking> {
+        let value = self
+            .inputs
+            .get(&value)
+            .or_else(|| self.outputs.get(&value))?;
+        match value.backing_source? {
+            RunBackingSource::DeviceBinding(index) => {
+                self.device_bindings.get(index)?.borrowed_input_backing()
+            }
+            RunBackingSource::HostInput(index) => self.host_inputs.get(index)?.1.retained_backing(),
+            RunBackingSource::ParentValue(value) => self.parent_sources?.input_backing(value),
+        }
+    }
+
     fn capture_shape(value: &ExternalValue) -> &[usize] {
         value.fixed_stride_shape.as_deref().unwrap_or(&value.shape)
     }
@@ -2409,13 +2454,13 @@ pub(super) struct PreparedSubgraph<'scope> {
     /// Direct captures plus transitive captures needed only by nested bodies.
     pub(super) captures: HashMap<String, Tensor>,
     pub(super) scoped_captures: HashMap<String, ExternalValue>,
-    pub(super) source_scope: &'scope ExternalBindings,
+    pub(super) source_scope: &'scope ExternalBindings<'scope>,
 }
 
 pub(super) struct ChildCaptureScope<'scope> {
     pub(super) owned: &'scope HashMap<String, Tensor>,
     pub(super) scoped: &'scope HashMap<String, ExternalValue>,
-    pub(super) source: &'scope ExternalBindings,
+    pub(super) source: &'scope ExternalBindings<'scope>,
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ pub struct HostTensorRef<'a> {
     shape: &'a [usize],
     backing: &'a [u8],
     logical_bytes: usize,
+    retained_backing: Option<&'a dyn onnx_runtime_ep_api::RetainedInputBacking>,
 }
 
 impl<'a> HostTensorRef<'a> {
@@ -45,7 +46,24 @@ impl<'a> HostTensorRef<'a> {
             shape,
             backing,
             logical_bytes,
+            retained_backing: None,
         })
+    }
+
+    /// Only genuine borrowed input adapters may carry this capability. Owned
+    /// staging/materialization starts from new(), which deliberately has None.
+    pub(crate) fn with_retained_backing(
+        mut self,
+        backing: Option<&'a dyn onnx_runtime_ep_api::RetainedInputBacking>,
+    ) -> Self {
+        self.retained_backing = backing;
+        self
+    }
+
+    pub(crate) fn retained_backing(
+        &self,
+    ) -> Option<&'a dyn onnx_runtime_ep_api::RetainedInputBacking> {
+        self.retained_backing
     }
 
     pub fn dtype(&self) -> DataType {

@@ -358,3 +358,56 @@ fn unregister_refusal_retains_validation_state_and_provider_context() {
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
 }
+
+#[test]
+fn borrowed_views_follow_permutation_without_cloning_until_native_retain() {
+    let Fixture {
+        mut binding,
+        memory,
+        manager,
+        books,
+        observed,
+    } = fixture();
+    binding.write_bytes(0, &[6; 64]).unwrap();
+    let registration = binding.retain_input_backing().unwrap();
+    let identity = registration.identity();
+    let strong = Arc::strong_count(&registration.0);
+    let native = {
+        let owner = binding.borrowed_input_backing().unwrap();
+        let ordinary = onnx_runtime_ep_api::TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(binding.device_ptr()),
+            DataType::Uint8,
+            &[64],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let retained = ordinary.with_retained_backing(Some(owner));
+        let permuted = [ordinary, retained, retained];
+        assert!(permuted[0].retained_backing().is_none());
+        assert_eq!(permuted[1].retained_backing().unwrap().identity(), identity);
+        assert_eq!(permuted[2].retained_backing().unwrap().identity(), identity);
+        assert_eq!(
+            Arc::strong_count(&registration.0),
+            strong,
+            "view copies only borrow"
+        );
+        let host = crate::HostTensorRef::new(DataType::Uint8, &[64], host_bytes(binding.buffer()))
+            .unwrap()
+            .with_retained_backing(retained.retained_backing());
+        assert_eq!(host.retained_backing().unwrap().identity(), identity);
+        // This tests genuine borrowed metadata transport. C export must still
+        // validate each current view before granting an owned native lease.
+        assert_eq!(Arc::strong_count(&registration.0), strong);
+        retained.retained_backing().unwrap().retain()
+    };
+    assert_eq!(Arc::strong_count(&registration.0), strong + 1);
+    drop(registration);
+    drop(binding);
+    assert_eq!(observed.deallocations.load(Ordering::SeqCst), 0);
+    assert_eq!(native.identity(), identity);
+    drop(native);
+    assert_eq!(observed.deallocations.load(Ordering::SeqCst), 1);
+    memory.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+}

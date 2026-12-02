@@ -2,12 +2,12 @@
 //! never enter persistent pointer signatures or survive the synchronous call.
 use super::*;
 
-struct ScopedBindings<'exec, Source> {
+struct ScopedBindings<'exec, 'input, Source> {
     executor: &'exec mut Executor,
-    bindings: ExternalBindings,
+    bindings: ExternalBindings<'input>,
     _source: Source,
 }
-impl<'exec, Source> ScopedBindings<'exec, Source> {
+impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
     fn new(executor: &'exec mut Executor, source: Source) -> Self {
         let mut bindings = std::mem::take(&mut executor.scratch_external_bindings);
         bindings.lifetime = RunBindingLifetime::Scoped;
@@ -20,7 +20,7 @@ impl<'exec, Source> ScopedBindings<'exec, Source> {
     }
     fn with_external(
         executor: &'exec mut Executor,
-        mut bindings: ExternalBindings,
+        mut bindings: ExternalBindings<'input>,
         source: Source,
     ) -> Self {
         bindings.lifetime = RunBindingLifetime::Scoped;
@@ -31,15 +31,16 @@ impl<'exec, Source> ScopedBindings<'exec, Source> {
         }
     }
 
-    fn bind_host_inputs<'input>(
+    fn bind_host_inputs(
         &mut self,
-        inputs: &[(&'input str, crate::HostTensorRef<'input>)],
+        inputs: &'input [(&'input str, crate::HostTensorRef<'input>)],
         preserved: HashSet<ValueId>,
     ) -> Result<SmallVec<[(&'input str, crate::HostTensorRef<'input>); 8]>> {
+        self.bindings.host_inputs = inputs;
         let mut bound = preserved;
         let mut provided = bound.clone();
         let mut copied = SmallVec::new();
-        for &(name, input) in inputs {
+        for (source_index, &(name, input)) in inputs.iter().enumerate() {
             let id = *self
                 .executor
                 .input_index
@@ -66,6 +67,11 @@ impl<'exec, Source> ScopedBindings<'exec, Source> {
                     bytes.len(),
                     alignment,
                 )?;
+                self.bindings
+                    .inputs
+                    .get_mut(&id)
+                    .expect("bound Host input metadata exists")
+                    .backing_source = Some(RunBackingSource::HostInput(source_index));
                 bound.insert(id);
             } else {
                 copied.push((name, input));
@@ -94,6 +100,7 @@ impl<'exec, Source> ScopedBindings<'exec, Source> {
             .inputs
             .entry(id)
             .or_insert_with(|| ExternalValue {
+                backing_source: None,
                 dtype,
                 shape: Vec::new(),
                 accepts_subshape: false,
@@ -104,6 +111,7 @@ impl<'exec, Source> ScopedBindings<'exec, Source> {
                 alignment,
                 device: self.executor.ep.device_id(),
             });
+        value.backing_source = None;
         value.dtype = dtype;
         value.shape.clear();
         value.shape.extend_from_slice(shape);
@@ -117,7 +125,7 @@ impl<'exec, Source> ScopedBindings<'exec, Source> {
         Ok(id)
     }
 }
-impl<Source> Drop for ScopedBindings<'_, Source> {
+impl<Source> Drop for ScopedBindings<'_, '_, Source> {
     fn drop(&mut self) {
         for value in self
             .bindings
@@ -129,7 +137,7 @@ impl<Source> Drop for ScopedBindings<'_, Source> {
         }
         // Keep only geometry/capacity for the next call. The backing borrow is
         // still held by _source throughout cleanup, including unwind.
-        self.executor.scratch_external_bindings = std::mem::take(&mut self.bindings);
+        self.executor.scratch_external_bindings = std::mem::take(&mut self.bindings).into_scratch();
     }
 }
 
@@ -138,13 +146,15 @@ impl Executor {
         &self,
         value: ValueId,
         resolved: &HashMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<Option<ExternalValue>> {
         if external.lifetime != RunBindingLifetime::Scoped {
             return Ok(None);
         }
         if let Some(binding) = external.inputs.get(&value) {
-            return Ok(Some(binding.clone()));
+            let mut captured = binding.clone();
+            captured.backing_source = Some(RunBackingSource::ParentValue(value));
+            return Ok(Some(captured));
         }
         let Some(view) = self.views.get(&value) else {
             return Ok(None);
@@ -186,6 +196,7 @@ impl Executor {
             return Ok(None);
         }
         Ok(Some(ExternalValue {
+            backing_source: Some(RunBackingSource::ParentValue(view.source)),
             dtype,
             shape: shape.clone(),
             ptr: pointer,
@@ -262,7 +273,7 @@ impl Executor {
         let submission = self.begin_device_validation_submission_for_bindings(bindings)?;
         let external = self.prepare_external_bindings(bindings)?;
         let preserved = external.inputs.keys().copied().collect();
-        let mut scope = ScopedBindings::with_external(self, external, (inputs, bindings));
+        let mut scope = ScopedBindings::with_external(self, external, inputs);
         let copied = scope.bind_host_inputs(inputs, preserved)?;
         let result = scope.executor.run_scoped_mode(
             &copied,
@@ -292,6 +303,7 @@ impl Executor {
             return self.run_scoped(inputs, captures.owned, &ExternalBindings::default());
         }
         let mut scope = ScopedBindings::new(self, (inputs, captures));
+        scope.bindings.parent_sources = Some(captures.source);
         let mut bound: SmallVec<[ValueId; 16]> = SmallVec::new();
         let mut copied: SmallVec<[(&str, &Tensor); 8]> = SmallVec::new();
         for &(name, tensor) in inputs {
@@ -316,14 +328,21 @@ impl Executor {
             copied.push((name, tensor));
         }
         for (name, value) in captures.scoped {
-            bound.push(scope.bind(
+            let id = scope.bind(
                 name,
                 value.dtype,
                 &value.shape,
                 value.ptr,
                 value.len,
                 value.alignment,
-            )?);
+            )?;
+            scope
+                .bindings
+                .inputs
+                .get_mut(&id)
+                .expect("capture metadata exists")
+                .backing_source = value.backing_source;
+            bound.push(id);
         }
         scope.bindings.inputs.retain(|id, _| bound.contains(id));
         scope

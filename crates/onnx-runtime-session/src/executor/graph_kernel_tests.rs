@@ -831,6 +831,7 @@ fn whole_graph_dynamic_outputs_reject_incompatible_external_storage_before_writi
         external.outputs.insert(
             selected,
             ExternalValue {
+                backing_source: None,
                 dtype: DataType::Float32,
                 shape,
                 accepts_subshape: false,

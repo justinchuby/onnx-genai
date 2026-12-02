@@ -51,6 +51,30 @@ pub struct ExternalMmapRegion {
     pub len: usize,
 }
 
+/// Lifetime capability for one actual managed, physically stable allocation.
+/// This grants neither immutability, exclusive access nor device completion.
+///
+/// # Safety
+/// Implementations must report the exact original allocation identity, device,
+/// base and extent, and retain its real owner, original grants and release/code
+/// context until the final retained handle is dropped. `retain` must extend that
+/// same ownership, never manufacture a replacement or merely pin a quota token.
+/// Physical backing must remain unchanged for the entire retained lifetime.
+/// Query methods must not allocate, clone ownership or issue quota requests.
+/// Consumers must validate the CURRENT view against this extent before export:
+/// public TensorView fields may have changed since attachment.
+pub unsafe trait RetainedInputBacking: std::fmt::Debug + Send + Sync {
+    fn identity(&self) -> AllocationIdentity;
+    fn device(&self) -> DeviceId;
+    fn base(&self) -> DevicePtr;
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Cold cache installation/replacement only. Queries borrow this handle.
+    fn retain(&self) -> Box<dyn RetainedInputBacking>;
+}
+
 /// Provenance relevant to kernels that can consume lazy external weights.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TensorBacking {
@@ -159,6 +183,7 @@ pub struct TensorView<'a> {
     pub byte_offset: usize,
     pub device: DeviceId,
     pub backing: TensorBacking,
+    retained_backing: Option<&'a dyn RetainedInputBacking>,
     _marker: PhantomData<&'a ()>,
 }
 
@@ -179,6 +204,7 @@ impl<'a> TensorView<'a> {
             byte_offset: 0,
             device,
             backing: TensorBacking::Opaque,
+            retained_backing: None,
             _marker: PhantomData,
         }
     }
@@ -199,6 +225,7 @@ impl<'a> TensorView<'a> {
             byte_offset: 0,
             device: DeviceId::cpu(),
             backing: TensorBacking::Opaque,
+            retained_backing: None,
             _marker: PhantomData,
         }
     }
@@ -220,6 +247,18 @@ impl<'a> TensorView<'a> {
     pub fn with_backing(mut self, backing: TensorBacking) -> Self {
         self.backing = backing;
         self
+    }
+
+    /// Attach an invocation-bounded lifetime capability. This does not certify
+    /// the current shape/strides/address or grant access to its bytes. Aliases
+    /// may inherit it; copies, casts, gathers and snapshots must start with None.
+    pub fn with_retained_backing(mut self, backing: Option<&'a dyn RetainedInputBacking>) -> Self {
+        self.retained_backing = backing;
+        self
+    }
+
+    pub fn retained_backing(&self) -> Option<&'a dyn RetainedInputBacking> {
+        self.retained_backing
     }
 
     /// Check invariants and return the logical element count. See

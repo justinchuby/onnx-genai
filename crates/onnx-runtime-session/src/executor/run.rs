@@ -85,7 +85,7 @@ impl Executor {
         &mut self,
         inputs: &[(&str, &Tensor)],
         outer_scope: &HashMap<String, Tensor>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<ScopedOutputs> {
         match self.run_scoped_mode(inputs, outer_scope, external, RunMode::Eager, None, None)? {
             ScopedRunResult::Executed(outputs) => Ok(outputs),
@@ -97,7 +97,7 @@ impl Executor {
         &mut self,
         inputs: &[(&str, I)],
         outer_scope: &HashMap<String, Tensor>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         mode: RunMode,
         validation_submission: Option<DeviceValidationSubmission>,
         artifact_requirement: Option<CapturedProviderArtifactRequirement>,
@@ -123,7 +123,7 @@ impl Executor {
         &mut self,
         inputs: &[(&str, I)],
         outer_scope: &HashMap<String, Tensor>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         mode: RunMode,
         validation_submission: Option<DeviceValidationSubmission>,
         artifact_requirement: Option<CapturedProviderArtifactRequirement>,
@@ -406,7 +406,7 @@ impl Executor {
         mode: RunMode,
         nested: bool,
         outer_scope: &HashMap<String, Tensor>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
         decode_memo_eligible: bool,
         stage2: Stage2RunState,
@@ -530,14 +530,18 @@ impl Executor {
         Ok(())
     }
 
-    pub(super) fn input_is_supplied(&self, value: ValueId, external: &ExternalBindings) -> bool {
+    pub(super) fn input_is_supplied(
+        &self,
+        value: ValueId,
+        external: &ExternalBindings<'_>,
+    ) -> bool {
         self.supplied_host_inputs.contains(value) || external.inputs.contains_key(&value)
     }
 
     pub(super) fn validate_required_inputs<I>(
         &mut self,
         inputs: &[(&str, I)],
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         self.supplied_host_inputs
             .validate(inputs, |value| external.inputs.contains_key(&value))?;
@@ -572,7 +576,7 @@ impl Executor {
     fn prepare_resolved_shapes(
         &mut self,
         bindings: &HashMap<SymbolId, usize>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         mode: RunMode,
         nested: bool,
         decode_memo_eligible: bool,
@@ -690,7 +694,7 @@ impl Executor {
     /// runtime-value read or kernel execution occurs in this phase.
     pub(super) fn prepare_run_storage(
         &mut self,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         resolved: &HashMap<ValueId, Vec<usize>>,
         stage2_excluded: Option<&HashSet<ValueId>>,
     ) -> Result<()> {
@@ -904,7 +908,7 @@ impl Executor {
         mode: RunMode,
         nested: bool,
         outer_scope: &HashMap<String, Tensor>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
         decode_memo_eligible: bool,
         mut stage2: Stage2RunState,
@@ -1158,7 +1162,7 @@ impl Executor {
 
     fn collect_run_outputs(
         &mut self,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
         nested: bool,
         decode_memo_eligible: bool,

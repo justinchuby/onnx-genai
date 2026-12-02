@@ -469,7 +469,8 @@ impl Dispatched {
                 // Preserve the original bank range; byte_offset already
                 // includes the expert slice. A source catalog must validate
                 // this provenance before granting an owned immutable import.
-                .with_backing(source.backing),
+                .with_backing(source.backing)
+                .with_retained_backing(source.retained_backing()),
             );
         }
         let destination = TensorMut::new(

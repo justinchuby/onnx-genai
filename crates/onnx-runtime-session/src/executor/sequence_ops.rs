@@ -33,7 +33,7 @@ impl Executor {
         &mut self,
         pi: usize,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         let node_id = self.plan[pi].node_id;
         let inputs = self.plan[pi].inputs.clone();
@@ -223,7 +223,7 @@ impl Executor {
         inputs: &[Option<ValueId>],
         outputs: &[ValueId],
         resolved: &mut HashMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         let node = self.graph.node(node_id);
         let axis_attr =
@@ -478,7 +478,7 @@ impl Executor {
         vid: ValueId,
         elem: SeqTensor,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         if elem.device() != self.ep.device_id() {
             return Err(SessionError::SequenceOp {
@@ -518,7 +518,7 @@ impl Executor {
         dims: Vec<usize>,
         bytes: &[u8],
         resolved: &mut HashMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         self.prepare_tensor_output(vid, dtype, dims, bytes.len(), resolved, external)?;
         if let Some(value) = external.outputs.get(&vid) {
@@ -540,7 +540,7 @@ impl Executor {
         dims: Vec<usize>,
         bytes: usize,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         self.seq_elem_values.remove(&vid);
         self.views.remove(&vid);

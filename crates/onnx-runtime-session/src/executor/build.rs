@@ -2874,7 +2874,7 @@ impl Executor {
     pub(super) fn resolve_soft_decode_memo(
         &mut self,
         bindings: &HashMap<SymbolId, usize>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> HashMap<ValueId, Vec<usize>> {
         // L-abstracted fingerprint of the persistent binding set (KV cache). Pure
         // length growth leaves it unchanged; a structural change forces a rebuild.
@@ -3012,7 +3012,7 @@ impl Executor {
     /// or a dtype change yields a different one.
     pub(super) fn decode_external_signature(
         &self,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Vec<DecodeBindingSig> {
         let mut sig: Vec<DecodeBindingSig> = external
             .inputs

@@ -96,6 +96,7 @@ fn refill_in_info(
         }
         None => refill_contiguous_strides(&mut info.strides, shape)?,
     }
+    info.backing_source_value = None;
     info.present = present;
     info.dtype = dtype;
     info.shape.clear();
@@ -165,7 +166,7 @@ impl Executor {
         pi: usize,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         capture: OpCaptureTrace<'_>,
     ) -> Result<()> {
         // Dispatch by op-type/domain borrowed straight from the node, so a
@@ -256,7 +257,7 @@ impl Executor {
         &mut self,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         elided: Option<&HashSet<usize>>,
     ) -> Result<()> {
         let elided = elided.filter(|set| !set.is_empty());
@@ -316,7 +317,7 @@ impl Executor {
     /// still be resident. Measured cost of the conservative choice on the
     /// vision encoder is 36 MiB out of ~12 GB reclaimed, which does not buy an
     /// aliasing analysis that has to be right across runs.
-    fn release_dead_values(&mut self, pi: usize, external: &ExternalBindings) {
+    fn release_dead_values(&mut self, pi: usize, external: &ExternalBindings<'_>) {
         if !self.release_dead_values_enabled {
             return;
         }
@@ -433,7 +434,7 @@ impl Executor {
         mode: RunMode,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<bool> {
         let ep = Arc::clone(&self.ep);
         // Set once a control-flow branch flip retires the installed graph mid
@@ -588,7 +589,7 @@ impl Executor {
         &mut self,
         pi: usize,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         capture: OpCaptureTrace<'_>,
     ) -> Result<()> {
         // Whole-node dispatch span: its lifetime minus `exec_kernel.compute` is
@@ -732,7 +733,11 @@ impl Executor {
                     info.device,
                 )
                 .with_byte_offset(info.byte_offset)
-                .with_backing(info.backing),
+                .with_backing(info.backing)
+                .with_retained_backing(
+                    info.backing_source_value
+                        .and_then(|value| external.input_backing(value)),
+                ),
             );
         }
 
@@ -853,7 +858,7 @@ impl Executor {
                 node,
                 std::mem::take(&mut self.scratch_materialized_inputs),
             )?;
-            let views = kernel_input_views(kernel, &in_infos, &materialized, node)?;
+            let views = kernel_input_views(kernel, &in_infos, &materialized, node, external)?;
             let requested = node.outputs.iter().map(Option::is_some).collect::<Vec<_>>();
             let declared = node
                 .outputs
@@ -1016,7 +1021,7 @@ impl Executor {
         // Rebuild input views, swapping any materialized slot to its contiguous
         // temp (offset 0, contiguous strides over the fresh buffer).
         drop(views);
-        let views = kernel_input_views(kernel, &in_infos, &mat, node)?;
+        let views = kernel_input_views(kernel, &in_infos, &mat, node, external)?;
 
         // Build non-owning output views while their backing stays in the
         // executor. SSA/in-place validation establishes the aliasing contract;
@@ -1082,7 +1087,7 @@ impl Executor {
         input_dtypes: &[DataType],
         input_shapes: &[Vec<usize>],
         resolved: &mut HashMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<Vec<Vec<usize>>> {
         let node = self.graph.node(node_id);
         if let Some(output_shape) = runtime_elementwise_output_shape(node, input_shapes) {
@@ -1344,13 +1349,14 @@ impl Executor {
         inputs: &[Option<ValueId>],
         input_dtypes: &[DataType],
         input_shapes: &[Vec<usize>],
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
         accepts_lazy_weights: bool,
         capabilities: &ExecutionProviderCapabilities,
         mapping_source: &'source dyn MmapRegionSource,
     ) -> Result<(Vec<InInfo>, SmallVec<[LazyInputBinding<'source>; 16]>)> {
         let mut weight_bindings = SmallVec::new();
         in_infos.resize_with(inputs.len(), || InInfo {
+            backing_source_value: None,
             present: false,
             dtype: DataType::Float32,
             shape: Vec::new(),
@@ -1403,6 +1409,7 @@ impl Executor {
                     false,
                     false,
                 )?;
+                info.backing_source_value = Some(vid);
                 view_bounds(&info.shape, &info.strides, 0, value.dtype, value.len)?;
                 continue;
             }
@@ -1613,6 +1620,9 @@ impl Executor {
                 false,
                 false,
             )?;
+            if external_root.is_some() {
+                info.backing_source_value = Some(root);
+            }
             view_bounds(
                 &info.shape,
                 &info.strides,
@@ -1756,7 +1766,7 @@ fn build_output_bindings<'o>(
     output_shapes: &'o [Vec<usize>],
     out_strides: &'o [Vec<i64>],
     output_dtypes: &[DataType],
-    external: &ExternalBindings,
+    external: &ExternalBindings<'_>,
 ) -> Result<SmallVec<[TensorMut<'o>; 8]>> {
     let mut outs = SmallVec::new();
     for (index, &vid) in outputs.iter().enumerate() {
@@ -1799,6 +1809,7 @@ fn kernel_input_views<'a>(
     in_infos: &'a [InInfo],
     mat: &'a MaterializedInputs,
     node: &Node,
+    external: &'a ExternalBindings<'a>,
 ) -> Result<SmallVec<[TensorView<'a>; 16]>> {
     let mut views: SmallVec<[TensorView; 16]> = SmallVec::new();
     for (i, info) in in_infos.iter().enumerate() {
@@ -1823,7 +1834,11 @@ fn kernel_input_views<'a>(
                     info.device,
                 )
                 .with_byte_offset(info.byte_offset)
-                .with_backing(info.backing),
+                .with_backing(info.backing)
+                .with_retained_backing(
+                    info.backing_source_value
+                        .and_then(|value| external.input_backing(value)),
+                ),
             ),
         }
     }
@@ -1894,7 +1909,7 @@ struct KernelDispatchContext<'a> {
     executor: ExecutorInstanceId,
     ep: &'a Arc<dyn ExecutionProvider>,
     graph: &'a Graph,
-    external: &'a ExternalBindings,
+    external: &'a ExternalBindings<'a>,
     weight_handles: &'a HashMap<ValueId, WeightHandle>,
     expert_region_candidates: &'a HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
     buffers: &'a mut HashMap<ValueId, DeviceBuffer>,
@@ -2049,7 +2064,7 @@ impl KernelDispatchContext<'_> {
         outputs: &[ValueId],
         output_shapes: &[Vec<usize>],
         output_dtypes: &[DataType],
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         for (oi, &ovid) in outputs.iter().enumerate() {
             let dims = &output_shapes[oi];
@@ -2513,7 +2528,7 @@ pub(super) fn bound_kernel_output_shape<'a>(
     index: usize,
     value: ValueId,
     logical: &[usize],
-    external: &'a ExternalBindings,
+    external: &'a ExternalBindings<'a>,
 ) -> Option<&'a [usize]> {
     if !node.is_default_domain() || node.op_type != "Attention" || index == 0 {
         return None;
@@ -2566,6 +2581,7 @@ mod output_binding_tests {
         external.outputs.insert(
             value,
             ExternalValue {
+                backing_source: None,
                 dtype: DataType::Float32,
                 shape: vec![2],
                 accepts_subshape: false,
@@ -2678,6 +2694,7 @@ mod stride_refill_tests {
     #[test]
     fn failed_input_info_refill_does_not_publish_any_new_field() {
         let mut info = InInfo {
+            backing_source_value: None,
             present: true,
             dtype: DataType::Float32,
             shape: vec![2, 3],
@@ -2719,3 +2736,7 @@ mod stride_refill_tests {
         assert!(!info.lazy_unresolved && !info.prepared_unresolved);
     }
 }
+
+#[cfg(test)]
+#[path = "borrowed_input_tests.rs"]
+mod borrowed_input_tests;
