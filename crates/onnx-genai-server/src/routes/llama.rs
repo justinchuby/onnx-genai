@@ -181,6 +181,7 @@ pub(crate) async fn props(
 pub(crate) struct TokenizeRequest {
     #[serde(default)]
     model: String,
+    #[serde(default = "empty_tokenize_content")]
     content: super::prompt::MixedPrompt,
     #[serde(default)]
     add_special: bool,
@@ -188,6 +189,11 @@ pub(crate) struct TokenizeRequest {
     parse_special: Option<bool>,
     #[serde(default)]
     with_pieces: bool,
+}
+
+// An absent content field has no fragments, so add_special must not insert BOS/EOS.
+fn empty_tokenize_content() -> super::prompt::MixedPrompt {
+    super::prompt::MixedPrompt::Parts(Vec::new())
 }
 
 pub(crate) async fn tokenize(

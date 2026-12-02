@@ -125,3 +125,49 @@ async fn native_detokenize_preserves_raw_spaces_and_joins_bytes_before_utf8_proj
     }
     assert_eq!(post(router, "/detokenize", json!({})).await["content"], "");
 }
+
+#[tokio::test]
+async fn native_tokenize_missing_content_returns_empty_without_inserting_special_tokens() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+    let package = fixture::package(&source, false).unwrap();
+    let router =
+        app(
+            AppState::load_with_config(package.path(), Some("empty-content".into()), config())
+                .unwrap(),
+        );
+    for request in [
+        json!({}),
+        json!({"add_special": true}),
+        json!({"with_pieces": true, "add_special": true}),
+        json!({"parse_special": false, "with_pieces": true}),
+        json!({"content": [], "add_special": true}),
+    ] {
+        assert_eq!(
+            post(router.clone(), "/tokenize", request.clone()).await,
+            json!({"tokens": []}),
+            "request {request}"
+        );
+    }
+    // Explicit null remains malformed content rather than becoming an omitted field.
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/tokenize")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"content": null}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("input must be text or an array"),
+        "{error}"
+    );
+}
