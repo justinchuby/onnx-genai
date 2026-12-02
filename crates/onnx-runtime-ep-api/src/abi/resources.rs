@@ -198,14 +198,20 @@ pub(super) unsafe extern "C" fn get_api(
                 "provider_name/output is null; supply nxrt and a writable API output".into(),
             );
         }
-        if unsafe { CStr::from_ptr(name) }.to_bytes() != b"nxrt" || version != RESOURCE_API_VERSION
-        {
-            return Err(format!(
-                "unsupported provider/version; request nxrt resource API version {RESOURCE_API_VERSION}"
-            ));
-        }
+        let table = match unsafe { CStr::from_ptr(name) }.to_bytes() {
+            b"nxrt" if version == RESOURCE_API_VERSION => (&API as *const NxrtResourceApi).cast(),
+            super::input_backing::API_NAME if version == super::input_backing::API_VERSION => {
+                super::input_backing::api_ptr()
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported provider/version; request nxrt resource API version {RESOURCE_API_VERSION} or nxrt.input_backing version {}",
+                    super::input_backing::API_VERSION,
+                ));
+            }
+        };
         unsafe {
-            *out = (&API as *const NxrtResourceApi).cast();
+            *out = table;
         }
         Ok(())
     })
