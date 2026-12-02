@@ -199,8 +199,12 @@ pub(super) unsafe extern "C" fn get_api(
             );
         }
         let table = match unsafe { CStr::from_ptr(name) }.to_bytes() {
-            b"nxrt" if version == RESOURCE_API_VERSION => (&API as *const NxrtResourceApi).cast(),
-            super::input_backing::API_NAME if version == super::input_backing::API_VERSION => {
+            b"nxrt" if version == 0 || version == RESOURCE_API_VERSION => {
+                (&API as *const NxrtResourceApi).cast()
+            }
+            super::input_backing::API_NAME
+                if version == 0 || version == super::input_backing::API_VERSION =>
+            {
                 super::input_backing::api_ptr()
             }
             _ => {
