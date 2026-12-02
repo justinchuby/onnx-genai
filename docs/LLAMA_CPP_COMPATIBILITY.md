@@ -1194,15 +1194,21 @@ snapshot; this is not a PCM memory lease or an atomic concurrent-memory guarante
 Ogg and WebM/Matroska Opus have distinct bounded presentation contracts.
 WebM/Matroska concatenates valid packet intervals using exact priming/discard
 trims; it does not render an A/V timeline or certify browser-produced files.
-MP4 Opus admits complete nonfragmented files with finite positive sample-exact
-unit-rate edits through the maintained reader. Empty edits render silence;
-repeated/backward source cuts preserve the decoded media history. Canonical dOps
-fields and one presentation authority prevent duplicate pre-skip/tail padding.
-General timelines require separately admitted raw-media plus output PCM; a single
-media edit retains packet trims. Implicit-duration/rate edits, composition offsets, fragmented/live files and
-random-access pre-roll remain unsupported; legacy default audio tracks keep
-their existing behavior. Independent real-container PCM, malformed/budget/retry
-and Native workflow cases are source-linked and need fresh revision-bound runs. The maintained Ogg reader admits legal code-3 packets
+MP4 Opus admits complete nonfragmented files with finite rational-clock edits
+through the maintained reader. Signed 16.16 rates, reverse playback and dwell
+map onto one global output grid; fractional positions use explicit linear
+interpolation and integer unit-rate cuts retain their exact packet trim path.
+Missing/empty lists imply valid complete media; resolvable implicit edits and
+finite edit-list repeats preserve exact sample phase. Backward physical chunks
+preserve logical decoder history. Empty movie intervals render silence.
+Canonical dOps fields and one presentation authority prevent duplicate skip.
+General timelines separately admit raw-media plus output PCM. Validated zero
+composition offsets preserve decode time; nonzero composition, fragmented/live
+presentation and random-access pre-roll remain unsupported. Legacy default
+non-Opus tracks retain upstream edit behavior. Independent real-container PCM,
+exact sample/time, malformed/budget/retry and Native workflow cases remain
+source-linked and require fresh revision-bound runs; this is not full ISO BMFF
+playback or aggregate Host memory accounting. The maintained Ogg reader admits legal code-3 packets
 with 32–48 frames and exact positive-origin/cropped presentation, including
 single-EOS origin inference. Independent coded/PCM and timestamp regressions are
 defined; current-revision execution is required before treating them as passing

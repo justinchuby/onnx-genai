@@ -366,6 +366,7 @@ impl<'s> IsoMp4Reader<'s> {
                 &mut reader.tracks[index],
                 &reader.moov.traks[index],
                 reader.moov.mvhd.timescale.get(),
+                reader.moov.mvhd.duration,
                 reader.moov.is_fragmented(),
             )?;
         }
@@ -538,14 +539,17 @@ impl<'s> IsoMp4Reader<'s> {
         // Get the sample data descriptor.
         let sample_data_desc = seg.sample_data(track.track_num, track.next_sample, false)?;
 
-        // The sample base position in the sample data descriptor remains constant if the sample
-        // followed immediately after the previous sample. In this case, the track state's
-        // next_sample_pos is the position of the current sample. If the base position has jumped,
-        // then the base position is the position of current the sample.
-        let pos = if sample_data_desc.base_pos > track.next_sample_pos {
-            sample_data_desc.base_pos
-        } else {
-            track.next_sample_pos
+        // Every chunk/run boundary provides an explicit offset. Interior
+        // sequential samples continue the preceding sample, without inferring
+        // group identity from monotonically increasing file positions.
+        let pos = match sample_data_desc.offset {
+            Some(offset) => sample_data_desc
+                .base_pos
+                .checked_add(offset)
+                .ok_or_else(|| {
+                    crate::opus::invalid("MP4 sample byte position overflows; repair chunk offsets")
+                })?,
+            None => track.next_sample_pos,
         };
 
         let next_sample = track.next_sample.checked_add(1).ok_or_else(|| {
@@ -702,16 +706,23 @@ impl<'s> IsoMp4Reader<'s> {
         // Get the sample information.
         let data_desc = seg.sample_data(track_num, seek_loc.sample_num, true)?;
 
-        // Update the track's next sample information to point to the seeked sample.
-        let track = &mut self.track_states[track_num];
-
-        track.cur_seg = seek_loc.seg_idx;
-        track.next_sample = seek_loc.sample_num;
-        track.next_sample_pos = data_desc.base_pos
-            + match data_desc.offset {
+        // Validate the entire prospective cursor before publishing any field.
+        let next_sample_pos = data_desc
+            .base_pos
+            .checked_add(match data_desc.offset {
                 Some(o) => o,
                 None => return seek_error(SeekErrorKind::OutOfRange),
-            };
+            })
+            .ok_or_else(|| {
+                crate::opus::invalid(
+                    "MP4 seek sample byte position overflows; repair chunk offsets",
+                )
+            })?;
+
+        let track = &mut self.track_states[track_num];
+        track.cur_seg = seek_loc.seg_idx;
+        track.next_sample = seek_loc.sample_num;
+        track.next_sample_pos = next_sample_pos;
 
         debug!(
             "seeked track_num={} (track_id={}) to packet_ts={} (delta={})",

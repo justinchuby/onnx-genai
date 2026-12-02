@@ -55,7 +55,9 @@ pub trait StreamSegment: Send + Sync {
     /// `sample_num` for track `track_num`, and it's size.
     ///
     /// Optionally, the offset of the sample relative to the aforementioned byte position can be
-    /// returned.
+    /// returned. The first sample of every chunk/run always carries its offset
+    /// (zero), so sequential delivery can identify a new group even when its
+    /// physical byte position moves backwards or reuses an earlier chunk.
     fn sample_data(
         &self,
         track_num: usize,
@@ -268,7 +270,7 @@ impl StreamSegment for MoofSegment {
             }
 
             if sample_num_rel < trun.sample_count {
-                let (offset, size) = if get_offset {
+                let (offset, size) = if get_offset || sample_num_rel == 0 {
                     // Get the size and offset of the sample.
                     let (offset, size) = trun.sample_offset(sample_num_rel, default_size);
                     (Some(offset), size)
@@ -434,10 +436,11 @@ impl StreamSegment for MoovSegment {
 
         // Determine the absolute sample byte position if requested by calculating the offset of
         // the sample from the base position of the chunk.
-        let offset = if get_offset {
-            // Index of the sample relative to the chunk containing the sample.
-            let sample_in_chunk = sample_in_group - (chunk_in_group * group.samples_per_chunk);
-
+        // Group identity comes from the sample table, not the ordering of its
+        // physical offsets. Computing an interior variable-size offset remains
+        // optional for the sequential path.
+        let sample_in_chunk = sample_in_group - (chunk_in_group * group.samples_per_chunk);
+        let offset = if get_offset || sample_in_chunk == 0 {
             // Calculat the byte offset of the sample relative to the chunk containing it.
             let offset = match stsz.sample_sizes {
                 SampleSize::Constant(size) => {

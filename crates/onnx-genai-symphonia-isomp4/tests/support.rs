@@ -40,12 +40,7 @@ pub fn rewrite(bytes: &[u8], target: &[u8; 4], change: impl Fn(&mut Vec<u8>)) ->
     boxes(bytes, target, &change)
 }
 pub fn edit(bytes: &[u8], start: i32, duration: u32) -> Vec<u8> {
-    rewrite(bytes, b"elst", |p| {
-        assert_eq!(p[0], 0);
-        assert_eq!(u32::from_be_bytes(p[4..8].try_into().unwrap()), 1);
-        p[8..12].copy_from_slice(&duration.to_be_bytes());
-        p[12..16].copy_from_slice(&start.to_be_bytes());
-    })
+    edits(bytes, &[(start, duration)])
 }
 pub fn edit_v1(bytes: &[u8]) -> Vec<u8> {
     rewrite(bytes, b"elst", |p| {
@@ -169,5 +164,111 @@ pub fn finite_movie_milliseconds(bytes: &[u8]) -> Vec<u8> {
             assert_eq!(n % 48, 0);
             p[offset..offset + 4].copy_from_slice(&(n / 48).to_be_bytes());
         }
+    })
+}
+
+/// Exact signed 16.16 rates and an independently declared movie clock/end.
+pub fn affine_edits(
+    bytes: &[u8],
+    rows: &[(i32, u32, i32)],
+    movie_scale: u32,
+    movie_duration: u32,
+) -> Vec<u8> {
+    let simple: Vec<_> = rows
+        .iter()
+        .map(|(start, duration, _)| (*start, *duration))
+        .collect();
+    let b = edits(bytes, &simple);
+    let b = rewrite(&b, b"elst", |p| {
+        for (i, (_, _, rate)) in rows.iter().enumerate() {
+            p[16 + i * 12..20 + i * 12].copy_from_slice(&rate.to_be_bytes());
+        }
+    });
+    let b = rewrite(&b, b"mvhd", |p| {
+        p[12..16].copy_from_slice(&movie_scale.to_be_bytes());
+        p[16..20].copy_from_slice(&movie_duration.to_be_bytes());
+    });
+    rewrite(&b, b"tkhd", |p| {
+        p[20..24].copy_from_slice(&movie_duration.to_be_bytes())
+    })
+}
+
+/// Repack the authored fixture's one media chunk into one chunk per packet,
+/// physically in reverse order. Logical packet order and decoder history stay
+/// identical; a monotone byte-offset heuristic cannot read this valid layout.
+pub fn reverse_physical_chunks(bytes: &[u8]) -> Vec<u8> {
+    use std::cell::RefCell;
+    let sizes = RefCell::new(Vec::new());
+    rewrite(bytes, b"stsz", |p| {
+        let fixed = u32::from_be_bytes(p[4..8].try_into().unwrap());
+        let count = u32::from_be_bytes(p[8..12].try_into().unwrap()) as usize;
+        *sizes.borrow_mut() = (0..count)
+            .map(|i| {
+                if fixed != 0 {
+                    fixed as usize
+                } else {
+                    u32::from_be_bytes(p[12 + 4 * i..16 + 4 * i].try_into().unwrap()) as usize
+                }
+            })
+            .collect();
+    });
+    let start = RefCell::new(0usize);
+    rewrite(bytes, b"stco", |p| {
+        assert_eq!(u32::from_be_bytes(p[4..8].try_into().unwrap()), 1);
+        *start.borrow_mut() = u32::from_be_bytes(p[8..12].try_into().unwrap()) as usize;
+    });
+    let sizes = sizes.into_inner();
+    let start = start.into_inner();
+    let mut cursor = start;
+    let mut packets = Vec::new();
+    for size in &sizes {
+        packets.push(&bytes[cursor..cursor + size]);
+        cursor += size;
+    }
+    let mut changed = bytes.to_vec();
+    cursor = start;
+    let mut offsets = vec![0u32; packets.len()];
+    for i in (0..packets.len()).rev() {
+        offsets[i] = cursor.try_into().unwrap();
+        changed[cursor..cursor + packets[i].len()].copy_from_slice(packets[i]);
+        cursor += packets[i].len();
+    }
+    let changed = rewrite(&changed, b"stco", |p| {
+        p.truncate(4);
+        p.extend(u32::try_from(offsets.len()).unwrap().to_be_bytes());
+        for offset in &offsets {
+            p.extend(offset.to_be_bytes());
+        }
+    });
+    rewrite(&changed, b"stsc", |p| {
+        p.truncate(4);
+        for value in [1u32, 1, 1, 1] {
+            p.extend(value.to_be_bytes());
+        }
+    })
+}
+
+/// Keep one original coded packet, with an independently authored valid tail.
+/// Remaining mdat bytes are unreferenced; no production packet is re-encoded.
+pub fn first_packet_media(bytes: &[u8], valid: u32) -> Vec<u8> {
+    let b = rewrite(bytes, b"stts", |p| {
+        p.truncate(4);
+        for n in [1u32, 1, valid] {
+            p.extend(n.to_be_bytes());
+        }
+    });
+    let b = rewrite(&b, b"stsz", |p| {
+        let fixed = u32::from_be_bytes(p[4..8].try_into().unwrap());
+        p[8..12].copy_from_slice(&1_u32.to_be_bytes());
+        p.truncate(if fixed == 0 { 16 } else { 12 });
+    });
+    let b = rewrite(&b, b"stsc", |p| {
+        p.truncate(4);
+        for n in [1u32, 1, 1, 1] {
+            p.extend(n.to_be_bytes());
+        }
+    });
+    rewrite(&b, b"mdhd", |p| {
+        p[16..20].copy_from_slice(&valid.to_be_bytes())
     })
 }

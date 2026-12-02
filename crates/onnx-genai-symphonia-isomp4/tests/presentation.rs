@@ -261,3 +261,37 @@ fn finite_mp4_edits_keep_media_clock_and_budget_retry_before_eof() {
     });
     assert!(reader(bad).is_err());
 }
+
+#[test]
+fn backward_physical_chunks_keep_packet_bytes_and_same_reader_quota_retry_cursor() {
+    use std::num::NonZeroUsize;
+    let mut original = reader(fixture()).unwrap();
+    let mut packets = Vec::new();
+    while let Some(packet) = original.next_packet().unwrap() {
+        packets.push(packet);
+    }
+    assert_eq!(packets.len(), 13);
+    let changed = support::reverse_physical_chunks(&fixture());
+    let mut actual = reader(changed).unwrap();
+    let budget = PacketBudget::new(PacketStagingLimit::new(
+        NonZeroUsize::new(packets[0].data.len()).unwrap(),
+    ));
+    let mut held = None;
+    for expected in packets {
+        if held.is_some() {
+            let error = actual.next_owned_packet(&budget).err().unwrap().to_string();
+            assert!(error.contains("allocation has not started"), "{error}");
+            drop(held.take());
+            assert_eq!(budget.live_bytes(), 0);
+        }
+        let delivered = actual.next_owned_packet(&budget).unwrap().unwrap();
+        assert_eq!(delivered.packet().data, expected.data);
+        assert_eq!(delivered.packet().pts, expected.pts);
+        assert_eq!(delivered.packet().trim_start, expected.trim_start);
+        assert_eq!(delivered.packet().trim_end, expected.trim_end);
+        held = Some(delivered);
+    }
+    drop(held);
+    assert_eq!(budget.live_bytes(), 0);
+    assert!(actual.next_owned_packet(&budget).unwrap().is_none());
+}

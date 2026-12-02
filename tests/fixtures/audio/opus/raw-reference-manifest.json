@@ -1,0 +1,59 @@
+{
+  "oracle": "FFmpeg stream-copy packets, directly decoded serially with libopus opus_decode_float; no candidate output",
+  "generator_sha256": "5cd6f64be83bc476a47e09aba8da70779779076fba8f48a91c6f1b8b6d065796",
+  "input": {
+    "name": "celt-2.mp4",
+    "sha256": "190d282629db1f87b22276241e2a89d481bbc6990aa4194247cd6f3c6f927268"
+  },
+  "output": {
+    "name": "celt-2.raw-reference.f32",
+    "sha256": "153371b2290f17765ce0040d44b9e809ed31870ad14b83423a5b5cdbcb991389"
+  },
+  "sample_rate": 48000,
+  "channels": 2,
+  "raw_frames": 12480,
+  "packet_sizes": [
+    240,
+    240,
+    240,
+    240,
+    240,
+    240,
+    240,
+    240,
+    240,
+    240,
+    240,
+    240,
+    240
+  ],
+  "packet_frames": [
+    960,
+    960,
+    960,
+    960,
+    960,
+    960,
+    960,
+    960,
+    960,
+    960,
+    960,
+    960,
+    960
+  ],
+  "packet_bytes_sha256": "99b9eed0ad7e1c585c0c6804a97b40a9a5007d8c912e6b0e697fd15497ebc670",
+  "presented_reference": {
+    "name": "celt-2.reference.f32",
+    "sha256": "0562ce88e6afef75923f546163cea6686320957aa77a5ce3ee59987c4fe36f81",
+    "origin_frames": 120,
+    "frames": 11520,
+    "maximum_delta": 1.52587890625e-05,
+    "tolerance": 3.0517578125e-05
+  },
+  "tools": {
+    "libopus": "libopus 1.6.1",
+    "ffmpeg": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
+    "ffprobe": "ffprobe version 9.0.2 Copyright (c) 2007-2026 the FFmpeg developers"
+  }
+}

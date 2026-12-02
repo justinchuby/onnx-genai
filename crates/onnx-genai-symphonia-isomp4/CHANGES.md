@@ -37,3 +37,23 @@
   before assembly; nonunit rates/composition/fragment/live/random access still reject.
 - Add independent full-channel libopus cut/silence oracles, media/movie clock
   conversion, output-expansion/metadata refusal, packet retry and Native workflow tests.
+
+- Extend the selected Opus timeline to signed 16.16 rates, dwell, reverse,
+  implicit edits and finite repeat flags, using exact rational clocks and one
+  global output sample grid. Fractional positions use explicit linear
+  interpolation; existing integer unit cuts remain bit-exact.
+- Admit a fractional valid duration only for the final Opus packet, preserving
+  strict full-TOC timing for all preceding packets. Parse canonical ctts run
+  inventory without allocation and admit validated zero offsets.
+- Explicitly position every chunk/run start, including backward physical
+  offsets, instead of a monotone max-offset heuristic. Preserve O(1) sequential
+  packet advance inside each chunk and exact same-reader quota retries.
+- Add actual stereo/surround libopus sample/time oracles and bounded expansion,
+  malformed-metadata, EOF and corrected-retry regressions. Nonzero composition,
+  fragmented/live presentation and random-access pre-roll remain open.
+
+- Validate affine source bounds at actual global-grid samples, symmetrically
+  for positive/negative rates. Preserve exact (unrounded) valid media end.
+  Deferred repeated-phase checks run only after finite PCM peak admission;
+  invalid late samples discard private PCM and remain retryable. Add complete
+  reverse-to-zero, forward exclusive-end, later-cycle and huge-output oracles.

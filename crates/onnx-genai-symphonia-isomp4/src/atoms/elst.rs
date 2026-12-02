@@ -25,13 +25,14 @@ pub struct ElstEntry {
 #[derive(Debug)]
 pub struct ElstAtom {
     pub entry_count: u32,
+    pub flags: u32,
     pub entries: Vec<ElstEntry>,
     pub exceeds_presentation_limit: bool,
 }
 
 impl Atom for ElstAtom {
     fn read<R: ReadAtom>(it: &mut AtomIterator<R>, header: &AtomHeader) -> Result<Self> {
-        let (version, _) = it.read_extended_header()?;
+        let (version, flags) = it.read_extended_header()?;
 
         if version > 1 {
             return decode_error("isomp4 (elst): invalid elst version");
@@ -86,6 +87,7 @@ impl Atom for ElstAtom {
         }
         Ok(ElstAtom {
             entry_count,
+            flags,
             entries,
             exceeds_presentation_limit,
         })

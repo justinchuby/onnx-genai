@@ -100,21 +100,19 @@ fn actual_mp4_invalid_headers_edits_and_packet_clocks_fail_then_valid_retry_work
         ),
         (support::rewrite(&source, b"dOps", |p| p[1] = 0), "channel"),
         (support::rewrite(&source, b"dOps", |p| p[10] = 2), "header"),
-        (support::edit(&source, -2, 240), "unsupported"),
-        (support::edits(&source, &[]), "no explicit edit"),
-        (support::edit(&source, 120, 0), "unsupported"),
+        (support::edit(&source, -2, 240), "invalid media_time"),
         (support::edit(&source, 120, 1000000), "exceeds"),
         (
             support::rewrite(&source, b"elst", |p| {
                 p[16..18].copy_from_slice(&2_i16.to_be_bytes())
             }),
-            "unit-rate",
+            "exceeds complete media",
         ),
         (
             support::rewrite(&source, b"mvhd", |p| {
                 p[12..16].copy_from_slice(&1001_u32.to_be_bytes())
             }),
-            "sample-exact",
+            "exceeds complete media",
         ),
         (
             support::rewrite(&source, b"stts", |p| {
@@ -285,10 +283,13 @@ fn actual_mp4_finite_edit_metadata_boundary_and_late_entry_errors_are_exact() {
             support::edits(&source, &[(120, 960), (20000, 480)]),
             "edit 1 exceeds",
         ),
-        (support::edits(&source, &[(120, 960), (-1, 0)]), "edit 1"),
+        (
+            support::edits(&source, &[(-1, 0), (-1, 0)]),
+            "multiple implicit",
+        ),
         (
             support::rewrite(&valid, b"elst", |p| {
-                p[30..32].copy_from_slice(&1_i16.to_be_bytes())
+                p[24..28].copy_from_slice(&20000_i32.to_be_bytes())
             }),
             "edit 1",
         ),
@@ -307,4 +308,280 @@ fn actual_mp4_finite_edit_metadata_boundary_and_late_entry_errors_are_exact() {
         oracle.resize(1440, 0.0);
         check(&valid, &oracle);
     }
+}
+
+// Oracle addresses the archived independent libopus PCM, not candidate output.
+fn interpolate(reference: &[f32], numerator: i64, denominator: i64) -> f32 {
+    assert!(numerator >= 0 && denominator > 0);
+    let i = (numerator / denominator) as usize;
+    let fraction = (numerator % denominator) as f32 / denominator as f32;
+    let a = reference[i];
+    if fraction == 0.0 {
+        a
+    } else {
+        a + (reference[i + 1] - a) * fraction
+    }
+}
+fn independent_timeline_oracle(name: &str, reference: &[f32]) -> Vec<f32> {
+    let data: serde_json::Value =
+        serde_json::from_slice(&bytes("edit-timeline-oracles.json")).unwrap();
+    data["cases"][name]["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| {
+            if point.is_null() {
+                0.0
+            } else {
+                interpolate(
+                    reference,
+                    point[0].as_i64().unwrap(),
+                    point[1].as_i64().unwrap(),
+                )
+            }
+        })
+        .collect()
+}
+#[test]
+fn actual_mp4_affine_rates_dwell_reverse_and_fractional_media_have_independent_pcm() {
+    for (name, channels, origin) in [
+        ("celt-2", 2, 120),
+        ("mapping1-6", 6, 120),
+        ("silk-1", 1, 312),
+    ] {
+        let source = bytes(&format!("{name}.mp4"));
+        let reference = expected(name, channels);
+        for (rate, count) in [
+            (2 * 65536, 960),
+            (32768, 1920),
+            (98304, 640),
+            (65537, 1280),
+            (0, 97),
+            (-65536, 240),
+            (-32768, 240),
+        ] {
+            let start = if rate < 0 { 479 } else { 0 };
+            let changed =
+                support::affine_edits(&source, &[(origin + start, count, rate)], 48000, count);
+            let oracle: Vec<_> = (0..count)
+                .map(|n| {
+                    interpolate(
+                        &reference,
+                        i64::from(start) * 65536 + i64::from(n) * i64::from(rate),
+                        65536,
+                    )
+                })
+                .collect();
+            check(&changed, &oracle);
+        }
+        // Half a decoded sample source phase comes from actual media timescale.
+        let doubled = support::double_media_clock(&source);
+        let changed = support::affine_edits(&doubled, &[(2 * origin + 1, 240, 0)], 48000, 240);
+        check(&changed, &vec![interpolate(&reference, 1, 2); 240]);
+    }
+}
+#[test]
+fn actual_mp4_fractional_movie_grid_keeps_global_phase_across_many_edits() {
+    let source = bytes("celt-2.mp4");
+    let reference = expected("celt-2", 2);
+    // One movie tick is 48000/1001 samples. Independently generated Python
+    // Fraction positions pin the global grid before candidate Rust execution.
+    let rows: Vec<_> = (0..30)
+        .map(|i| (120 + i * 240, 1, if i % 2 == 0 { 98304 } else { 32768 }))
+        .collect();
+    let changed = support::affine_edits(&source, &rows, 1001, 30);
+    let oracle = independent_timeline_oracle("fractional_movie_grid", &reference);
+    check(&changed, &oracle);
+}
+#[test]
+fn actual_mp4_implicit_duration_dwell_and_trailing_empty_are_rendered_and_retryable() {
+    let source = bytes("celt-2.mp4");
+    let reference = expected("celt-2", 2);
+    // The independent reference excludes codec priming and final raw padding.
+    // Implicit duration follows stts valid media, never raw packet TOC totals.
+    for rate in [65536, 131072] {
+        let changed = support::affine_edits(&source, &[(120, 0, rate)], 48000, 0);
+        let oracle: Vec<_> = (0..reference.len() * 65536 / rate as usize)
+            .map(|n| interpolate(&reference, n as i64 * i64::from(rate), 65536))
+            .collect();
+        check(&changed, &oracle);
+    }
+    let dwell = support::affine_edits(&source, &[(243, 0, 0)], 48000, 321);
+    check(&dwell, &vec![reference[123]; 321]);
+    let trailing = support::affine_edits(&source, &[(120, 240, 65536)], 48000, 480);
+    let mut oracle = reference[..240].to_vec();
+    oracle.resize(480, 0.0);
+    check(&trailing, &oracle);
+    let expand = support::affine_edits(&source, &[(120, 100000, 0)], 48000, 100000);
+    assert!(
+        decode_audio(&expand, limit(150000))
+            .unwrap_err()
+            .to_string()
+            .contains("timeline PCM peak")
+    );
+    check(&dwell, &vec![reference[123]; 321]);
+}
+
+#[test]
+fn actual_mp4_backward_physical_chunks_preserve_logical_decoder_history_and_retry() {
+    for (name, channels) in [("celt-2", 2), ("mapping1-6", 6), ("silk-1", 1)] {
+        let original = bytes(&format!("{name}.mp4"));
+        let changed = support::reverse_physical_chunks(&original);
+        check(&changed, &expected(name, channels));
+        let mut limits = limit(1024 * 1024);
+        limits.mp4_packet_staging =
+            onnx_genai_preprocess::audio::Mp4PacketStagingLimit::new(NonZeroUsize::new(1).unwrap());
+        assert!(
+            decode_audio(&changed, limits)
+                .unwrap_err()
+                .to_string()
+                .contains("allocation has not started")
+        );
+        check(&changed, &expected(name, channels));
+    }
+}
+#[test]
+fn actual_mp4_missing_and_empty_edit_lists_imply_complete_media_including_priming() {
+    let source = bytes("celt-2.mp4");
+    let reference = expected("celt-2", 2);
+    let raw = pcm("celt-2.raw-reference.f32")
+        .chunks_exact(2)
+        .map(|frame| ((f64::from(frame[0]) + f64::from(frame[1])) / 2.0) as f32)
+        .collect::<Vec<_>>();
+    for changed in [
+        support::rewrite(&source, b"edts", Vec::clear),
+        support::edits(&source, &[]),
+    ] {
+        check(&changed, &raw[..120 + reference.len()]);
+    }
+}
+#[test]
+fn actual_mp4_zero_composition_offsets_are_equivalent_and_nonzero_tables_fail_then_retry() {
+    let source = bytes("celt-2.mp4");
+    let with_ctts = |version: u8, offset: u32, count: u32| {
+        support::rewrite(&source, b"stbl", |p| {
+            p.extend(24_u32.to_be_bytes());
+            p.extend(b"ctts");
+            p.extend([version, 0, 0, 0]);
+            p.extend(1_u32.to_be_bytes());
+            p.extend(count.to_be_bytes());
+            p.extend(offset.to_be_bytes());
+        })
+    };
+    for version in [0, 1] {
+        check(&with_ctts(version, 0, 13), &expected("celt-2", 2));
+        let error = decode_audio(&with_ctts(version, 1, 13), limit(1024 * 1024))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nonzero composition offsets"), "{error}");
+    }
+    assert!(
+        decode_audio(&with_ctts(0, 0, 12), limit(1024 * 1024))
+            .unwrap_err()
+            .to_string()
+            .contains("sample count")
+    );
+    check(&source, &expected("celt-2", 2));
+}
+#[test]
+fn actual_mp4_fractional_final_valid_clock_keeps_exact_global_sample_grid() {
+    let source = support::double_media_clock(&bytes("celt-2.mp4"));
+    // Extend the final valid duration by half a decoded frame while keeping
+    // all preceding packet timestamps and raw TOC durations unchanged.
+    let changed = support::rewrite(&source, b"stts", |p| {
+        let n = u32::from_be_bytes(p[4..8].try_into().unwrap()) as usize;
+        let offset = 12 + (n - 1) * 8;
+        let duration = u32::from_be_bytes(p[offset..offset + 4].try_into().unwrap());
+        p[offset..offset + 4].copy_from_slice(&(duration + 1).to_be_bytes());
+    });
+    let changed = support::affine_edits(&changed, &[(240, 0, 65536)], 48000, 0);
+    let reference = expected("celt-2", 2);
+    let raw = pcm("celt-2.raw-reference.f32")
+        .chunks_exact(2)
+        .map(|frame| ((f64::from(frame[0]) + f64::from(frame[1])) / 2.0) as f32)
+        .collect::<Vec<_>>();
+    check(&changed, &raw[120..120 + reference.len() + 1]);
+}
+
+#[test]
+fn actual_mp4_finite_repeated_edit_list_preserves_fractional_phase_without_rounding() {
+    let source = bytes("celt-2.mp4");
+    let reference = expected("celt-2", 2);
+    let repeated = support::affine_edits(&source, &[(120, 42, 98304), (-1, 1, 65536)], 1001, 139);
+    let repeated = support::rewrite(&repeated, b"elst", |p| p[3] = 1);
+    let oracle = independent_timeline_oracle("finite_repeat", &reference);
+    check(&repeated, &oracle);
+    let bad = support::rewrite(&repeated, b"elst", |p| p[3] = 2);
+    assert!(
+        decode_audio(&bad, limit(1024 * 1024))
+            .unwrap_err()
+            .to_string()
+            .contains("reserved edit-list flags")
+    );
+    check(&repeated, &oracle);
+}
+
+#[test]
+fn actual_mp4_sampling_endpoints_touch_zero_and_exclude_only_real_out_of_range_points() {
+    let source = support::first_packet_media(&bytes("celt-2.mp4"), 480);
+    let raw = pcm("celt-2.raw-reference.f32")
+        .chunks_exact(2)
+        .map(|v| ((f64::from(v[0]) + f64::from(v[1])) / 2.0) as f32)
+        .collect::<Vec<_>>();
+    let valid = support::affine_edits(&source, &[(479, 480, -65536)], 48000, 480);
+    check(&valid, &independent_timeline_oracle("reverse_zero", &raw));
+    let implicit = support::affine_edits(&source, &[(479, 0, -65536)], 48000, 0);
+    check(
+        &implicit,
+        &independent_timeline_oracle("reverse_zero", &raw),
+    );
+    let slower = support::affine_edits(&source, &[(479, 0, -32768)], 48000, 0);
+    let expected: Vec<_> = (0..959).map(|n| interpolate(&raw, 958 - n, 2)).collect();
+    check(&slower, &expected);
+    let bad = support::affine_edits(&source, &[(479, 481, -65536)], 48000, 481);
+    assert!(
+        decode_audio(&bad, limit(1024 * 1024))
+            .unwrap_err()
+            .to_string()
+            .contains("actual global-grid sample")
+    );
+    check(&valid, &independent_timeline_oracle("reverse_zero", &raw));
+    // The same point rule applies forward: the unsampled endpoint may exceed
+    // media, but every returned sample must remain strictly inside valid time.
+    let source = support::first_packet_media(&source, 479);
+    let valid = support::affine_edits(&source, &[(0, 639, 196608)], 192000, 639);
+    check(
+        &valid,
+        &independent_timeline_oracle("forward_unsampled_endpoint", &raw),
+    );
+    let bad = support::affine_edits(&source, &[(0, 641, 196608)], 192000, 641);
+    assert!(
+        decode_audio(&bad, limit(1024 * 1024))
+            .unwrap_err()
+            .to_string()
+            .contains("actual global-grid sample")
+    );
+}
+#[test]
+fn actual_mp4_repeated_fractional_phases_validate_later_cycles_and_retry() {
+    let source = support::first_packet_media(&bytes("celt-2.mp4"), 2);
+    let raw = pcm("celt-2.raw-reference.f32")
+        .chunks_exact(2)
+        .map(|v| ((f64::from(v[0]) + f64::from(v[1])) / 2.0) as f32)
+        .collect::<Vec<_>>();
+    let repeated = |end| {
+        support::rewrite(
+            &support::affine_edits(&source, &[(1, 7, -65536)], 240000, end),
+            b"elst",
+            |p| p[3] = 1,
+        )
+    };
+    // Python Fraction oracle: phases0,1,3/5,1/5 then6/5; source=1-phase.
+    let expected = independent_timeline_oracle("repeat_phase_prefix", &raw);
+    check(&repeated(20), &expected);
+    let error = decode_audio(&repeated(35), limit(1024 * 1024))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("actual global-grid sample"), "{error}");
+    check(&repeated(20), &expected);
 }
