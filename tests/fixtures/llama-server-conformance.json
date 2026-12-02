@@ -211,10 +211,69 @@
         "ngram_mod_clone_preflight",
         "ngram_mod_callback_commit",
         "ngram_mod_pressure",
-        "ngram_mod_http_disconnect"
+        "ngram_mod_http_disconnect",
+        "nested_node_state_if",
+        "nested_node_state_loop",
+        "nested_node_state_scan",
+        "nested_node_state_depth",
+        "nested_node_state_unseeded",
+        "nested_node_state_errors",
+        "native_nested_node_state_file",
+        "nested_mixed_child_ordinary_execution",
+        "workflow_component_abort",
+        "workflow_component_reset_close",
+        "workflow_component_close_failure",
+        "workflow_component_delivery",
+        "workflow_component_fork",
+        "semantic_capsule_scope_clone",
+        "native_core_fork_rng",
+        "native_core_fork_inactive",
+        "native_core_fork_versions",
+        "native_core_fork_delivery",
+        "native_core_fork_funding",
+        "native_core_fork_boundaries",
+        "native_core_fork_provider",
+        "native_core_fork_recurrent",
+        "native_core_fork_compressed",
+        "native_core_fork_ngram",
+        "native_core_fork_conditioning",
+        "native_core_fork_advisory_pressure",
+        "native_derived_weight_state",
+        "native_core_fork_version_limit",
+        "native_core_fork_http",
+        "native_core_fork_http_capacity",
+        "native_core_fork_http_engine_limit",
+        "native_core_fork_source_lease",
+        "native_core_fork_registry_race",
+        "component_only_turn_version",
+        "reset_session_incarnation",
+        "named_tensor_turn_version",
+        "named_version_overflow",
+        "named_close_incarnation",
+        "dflash_named_version",
+        "named_replacement_token",
+        "native_mtp_fork_rng",
+        "native_mtp_local_restore",
+        "native_mtp_owner_pressure",
+        "native_mtp_stream_abort",
+        "native_target_sequential_rng",
+        "native_target_prefix_proof",
+        "native_mtp_declared_ports",
+        "native_mtp_default_stream",
+        "native_mtp_kernel_none_fork",
+        "native_mtp_local_abort",
+        "native_mtp_kernel_metadata",
+        "native_mtp_complete_file",
+        "native_mtp_complete_file_preflight",
+        "native_draft_complete_file",
+        "native_draft_complete_file_preflight",
+        "native_core_file_quota_replacement",
+        "native_mtp_closed_state_capability",
+        "native_mtp_file_opt_in"
       ],
       "remaining": [
-        "Finish destructive native-cache rollback audit for device-owned state; refresh full expiry/pressure/cancellation acceptance."
+        "Finish destructive native-cache rollback audit for device-owned state; refresh full expiry/pressure/cancellation acceptance.",
+        "Native core fork definitions cover actual host-state capsules and derived ngram caches. Separate mutable draft/MTP/Eagle proposer participants, device-owned state and final revision-bound full acceptance remain open."
       ]
     },
     {
@@ -528,7 +587,8 @@
         "contextual_regex_ort_whole_turn",
         "contextual_regex_literal_capture_http",
         "contextual_regex_raw_grammars",
-        "contextual_regex_lora_parameter_frames"
+        "contextual_regex_lora_parameter_frames",
+        "native_explicit_cold_control"
       ],
       "remaining": [
         "Continuous batching progress and the full control/default/reporting cross-product remain open. These source definitions do not claim fresh complete-cohort execution.",
@@ -667,14 +727,32 @@
         "lora_packed_axes",
         "lora_packed_admission",
         "lora_packed_http",
+        "native_nested_node_state_file",
+        "workflow_file_complete_boundary",
+        "workflow_file_refusal",
+        "workflow_file_loaded_tokenizer",
+        "workflow_file_artifact_metadata",
+        "workflow_file_limits_io",
+        "workflow_file_disabled_ort",
+        "workflow_file_nested_inventory",
+        "workflow_file_policy_schema",
+        "workflow_file_effect_output_protocol",
+        "workflow_file_legacy_allocators",
+        "legacy_output_materialized_head",
+        "legacy_output_abort_wire",
         "gguf_metadata_scalars",
         "gguf_metadata_arrays",
         "gguf_metadata_invalid",
-        "gguf_metadata_tensor_bounds"
+        "gguf_metadata_tensor_bounds",
+        "native_symbolic_squeeze_if",
+        "native_symbolic_squeeze_loop",
+        "native_symbolic_squeeze_empty_rejection",
+        "native_unresolved_dtype_error"
       ],
       "remaining": [
         "Bounded independent Native CPU owner pools are now source-linked; device/multi-sequence persistence, shared KV/weights and undeclared composite/plugin multi-owner execution remain open. These definitions are not fresh final-revision runtime results. Explicitly mapped PEFT/GGUF scalar F32/F16/BF16 and GGUF Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K factors, including mixed A/B encodings and finite signed nonzero source alpha under schema1.21, have source-linked synthetic Native CPU/F32 computation definitions and HTTP generation/raw embedding cases. These definitions do not establish fresh full-matrix execution, general model import, all GGUF encodings or device fusion. Ordinary Native CPU automatic target discovery and request-owned application now have source-linked numerical/HTTP definitions. Broader models/devices, other packed-base formats, unproved fused/composite or nonordinary adapters and storage/computation/state permutations remain required work.",
-        "PEFT patterns cover a bounded ASCII Python regex common subset with explicit binding authority; full Python regex/Unicode matching and broader model/storage permutations remain open; ordinary Native discovery consumes saved pairs rather than interpreting those unsupported PEFT module-selection forms. Linked definitions require fresh revision-bound execution."
+        "PEFT patterns cover a bounded ASCII Python regex common subset with explicit binding authority; full Python regex/Unicode matching and broader model/storage permutations remain open; ordinary Native discovery consumes saved pairs rather than interpreting those unsupported PEFT module-selection forms. Linked definitions require fresh revision-bound execution.",
+        "Workflow file participants are limited to ordinary Native CPU profiles. Device-owned, speculative, adapter-service and execution-island participants remain open; logical tokens do not establish a materialized cursor or server-slot capability. Source definitions require fresh revision-bound execution receipts."
       ]
     },
     {
@@ -4155,7 +4233,7 @@
       "target": "lib",
       "test": "engine::runtime::native_stream::tests::native_ngram_batch_cancel_queue_refusal_and_forward_error_preserve_named_and_cached_prefix",
       "execution_contract": "Real analytical Native CPU transformer/cache graph, named and cached histories; no GPU/recurrent claim",
-      "assertions": "A period-three target really accepts two copied candidates plus guaranteed seed and bonus. The first four-token batch survives explicit cancel, next queue refusal, next forward error and next-verifier cancellation; independent same-shape physical KV oracle, ordinary target text/history and subsequent continuation agree.",
+      "assertions": "A period-three target really accepts two copied candidates plus guaranteed seed and bonus. The first four-token batch survives explicit cancel, next queue refusal, next forward error and next-verifier cancellation; independent same-shape physical KV oracle, ordinary target text/history and subsequent continuation agree. Explicit None preserves the real target prefix on warm continuation, and re-enabling the proposer preserves that prefix and matches an independent ordinary target plus a byte-exact physical oracle.",
       "source_markers": []
     },
     "ngram_native_quota": {
@@ -4197,9 +4275,9 @@
       "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
       "source": "crates/onnx-genai-engine/src/engine/runtime/native_stream.rs",
       "target": "lib",
-      "test": "engine::runtime::native_stream::tests::metadata_mtp_default_stream_stays_single_token_and_explicit_none_disables_proposer_execution",
+      "test": "engine::runtime::native_stream::tests::metadata_mtp_explicit_none_stream_stays_single_token_and_disables_proposer_execution",
       "execution_contract": "Synthetic canonical MTP auto-enable contract and real Native CPU target/head execution",
-      "assertions": "Positive buffered control verifies MTP; explicit none does not load/execute the proposer; ordinary default-MTP streaming remains M=1 and matches plain target output.",
+      "assertions": "Positive buffered control verifies MTP; explicit none does not load/execute the proposer; explicit-none streaming remains M=1 and matches plain target output; automatically selected MTP batches have their own complete participant coverage.",
       "source_markers": []
     },
     "ngram_queue_capacity": {
@@ -4241,9 +4319,9 @@
       "package_manifest": "crates/onnx-genai-server/Cargo.toml",
       "source": "crates/onnx-genai-server/tests/ngram_stream_http.rs",
       "target": "test:ngram_stream_http",
-      "test": "default_metadata_mtp_http_stream_stays_plain_and_explicit_none_disables_real_verification",
+      "test": "metadata_mtp_http_inherits_for_buffered_and_streaming_while_explicit_none_disables_real_verification",
       "execution_contract": "Real flag parsing and synthetic canonical MTP auto-enable contract through Native HTTP",
-      "assertions": "Default buffered positive control actually proposes/verifies; explicit none and ordinary streaming do not execute MTP, preserving exact target text and M=1 records.",
+      "assertions": "Inherited canonical metadata executes actual MTP verification in both buffered and streaming delivery; explicit CLI none disables it in both. Resolved JSON reports draft-mtp versus none, exact target text matches, and SSE records contain one token each. Request-level speculation input remains undeclared pending pinned-upstream contract verification.",
       "source_markers": []
     },
     "ngram_publication_destination": {
@@ -4458,7 +4536,7 @@
       "target": "test:metrics_contract",
       "test": "real_speculative_http_observations_reconcile_proposals_acceptance_and_positions",
       "execution_contract": "Actual Native CPU period-3 target through HTTP for PromptLookup and NgramSimple; source definition only, final integration runtime pending",
-      "assertions": "Both modes independently propose2/accept2/verify1 with exactly positions0,1. PromptLookup physical width2 emits[a,b,c]; NgramSimple width3 includes seed and emits[a,b,c,a]. Complete coverage, token totals and physical input ledger reconcile; no constant N1 repetition assumption.",
+      "assertions": "Actual HTTP crosses declared sequential/prefix-equivalent target verification and seeded/unseeded proposals against an independent ordinary Native target. Exact draft/acceptance/position totals exclude guaranteed seeds, provider calls and input rows reflect actual execution, final selected tokens remain pending, and Prometheus observations reconcile.",
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
@@ -4581,7 +4659,7 @@
       "target": "lib",
       "test": "execution_metrics::tests::actual_native_speculative_cancel_distinguishes_proposal_verify_and_selection",
       "execution_contract": "Native CPU period-3 decoder, real proposer/provider and deterministic GenerationControl checkpoints; source definition only, no fresh run",
-      "assertions": "Both PromptLookup and NgramSimple retain proposed2 before AfterProposer cancellation, count completed physical verification only after its provider, and keep accepted/predicted0 before matching/selection; owners retire cleanly.",
+      "assertions": "Both PromptLookup and NgramSimple retain proposed2 before cancellation. Sequential verification counts only its actual one-token provider forwards, not the borrowed base logits. AfterVerifier cancellation discards provisional selections before prediction/acceptance observations or token publication; owners retire cleanly.",
       "source_markers": [
         "actual_native_speculative_cancel_distinguishes_proposal_verify_and_selection"
       ]
@@ -4592,11 +4670,11 @@
       "package": "onnx-genai-engine",
       "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
       "target": "lib",
-      "test": "execution_metrics::tests::actual_native_speculative_eos_stop_and_publication_failure_keep_full_matched_acceptance",
+      "test": "execution_metrics::tests::actual_native_speculative_stops_count_only_verified_prefix_and_publication_failure_keeps_matched_acceptance",
       "execution_contract": "Native CPU period-3 decoder with actual EOS, token stop and buffered publication failure; source definition only, no fresh run",
-      "assertions": "Both modes retain proposed2/accepted2/positions[1,1]/verification1 despite early stop or failed delivery; physical width is2 versus3, selected-token counts distinguish stop from postcommit delivery failure.",
+      "assertions": "Default sequential EOS/token stop verifies only the selected prefix (no unexecuted draft acceptance). Postcommit delivery failure preserves full actual matching, while physical verifier inputs/steps count one versus two successor forwards and selected output counts exclude a nonexistent free bonus.",
       "source_markers": [
-        "actual_native_speculative_eos_stop_and_publication_failure_keep_full_matched_acceptance"
+        "actual_native_speculative_stops_count_only_verified_prefix_and_publication_failure_keeps_matched_acceptance"
       ]
     },
     "metrics_spec_partial": {
@@ -4607,7 +4685,7 @@
       "target": "lib",
       "test": "execution_metrics::tests::actual_native_speculative_partial_acceptance_offsets_the_seed_position",
       "execution_contract": "Actual Native CPU period-3 transformer/cache graph with an analytical transition changed for partial rejection; source definition only, no fresh run",
-      "assertions": "Independent target transitions cause exactly one genuine draft acceptance in each mode; guaranteed seed never becomes position0, stats and ledger reconcile, and physical verification inputs remain2 versus3.",
+      "assertions": "Independent target transitions cause exactly one genuine draft acceptance in each mode; guaranteed seed never becomes draft position0, stats and ledger reconcile, and actual sequential verification inputs/steps are one versus two without double-counting base logits.",
       "source_markers": [
         "actual_native_speculative_partial_acceptance_offsets_the_seed_position"
       ]
@@ -7415,7 +7493,7 @@
       "target": "test:automatic_lora_http",
       "test": "native_automatic_lora_slot_file_restores_conditioning_across_source_owner_reload",
       "execution_contract": "Source-linked synthetic Native CPU ordinary-linear adapter definition; inspect exact revision-bound runtime receipts. No CUDA, bare-GGUF model import, arbitrary fused/composite or universal model claim.",
-      "assertions": "After actual graceful HTTP teardown releases slot storage, NXRTST02 conditioning survives fresh owner reload and restore onto both physical lanes; positive/negative/empty selections match fresh oracles.",
+      "assertions": "After actual graceful HTTP teardown releases slot storage, NXRTST03 conditioning survives fresh owner reload and restore onto both physical lanes; positive/negative/empty selections match fresh oracles.",
       "source_markers": []
     },
     "lora_auto_http_audio_cancel": {
@@ -7978,127 +8056,6 @@
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
     },
-    "audio_preemphasis_coefficients": {
-      "kind": "rust",
-      "package": "onnx-genai-preprocess",
-      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
-      "source": "crates/onnx-genai-preprocess/tests/audio_preemphasis.rs",
-      "target": "test:audio_preemphasis",
-      "test": "preemphasis_executes_declared_coefficients_and_both_first_sample_boundaries",
-      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
-      "assertions": "Declared finite float32 zero, negative and greater-than-one coefficients, both first-sample boundaries, exact rational scalar results and original sibling PCM.",
-      "source_markers": []
-    },
-    "audio_preemphasis_float32": {
-      "kind": "rust",
-      "package": "onnx-genai-preprocess",
-      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
-      "source": "crates/onnx-genai-preprocess/tests/audio_preemphasis.rs",
-      "target": "test:audio_preemphasis",
-      "test": "preemphasis_matches_independent_numpy_float32_reference_bits",
-      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
-      "assertions": "24 independent NumPy float32 references include 0.97/nonbinary coefficients, negative and greater-than-one values, singleton/multiple sample lengths, both boundaries, and exact output bit patterns after actual WAV decode.",
-      "source_markers": []
-    },
-    "audio_preemphasis_timeline": {
-      "kind": "rust",
-      "package": "onnx-genai-preprocess",
-      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
-      "source": "crates/onnx-genai-preprocess/tests/audio_preemphasis.rs",
-      "target": "test:audio_preemphasis",
-      "test": "preemphasis_preserves_padding_validity_and_independent_batch_histories",
-      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
-      "assertions": "Actual PCM dataflow keeps left padding unchanged, independent clip histories and earlier branches, masks/sample counts, and empty real intervals containing nonzero padding.",
-      "source_markers": []
-    },
-    "audio_preemphasis_contracts": {
-      "kind": "rust",
-      "package": "onnx-genai-preprocess",
-      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
-      "source": "crates/onnx-genai-preprocess/tests/audio_preemphasis.rs",
-      "target": "test:audio_preemphasis",
-      "test": "preemphasis_rejects_invalid_contracts_before_decoding_audio",
-      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
-      "assertions": "Missing/nonfinite/out-of-float32 coefficients, unsupported boundary and frequency-feature inputs refuse at compile with transform/parameter context before decode.",
-      "source_markers": []
-    },
-    "audio_preemphasis_retry": {
-      "kind": "rust",
-      "package": "onnx-genai-preprocess",
-      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
-      "source": "crates/onnx-genai-preprocess/tests/audio_preemphasis.rs",
-      "target": "test:audio_preemphasis",
-      "test": "preemphasis_defines_singletons_and_refuses_overflow_without_poisoning_retry",
-      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
-      "assertions": "Default first-sample convention on singleton PCM; real arithmetic overflow refuses with context, followed by valid retry on the same compiled program.",
-      "source_markers": []
-    },
-    "native_audio_preemphasis": {
-      "kind": "rust",
-      "package": "onnx-genai-engine",
-      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
-      "source": "crates/onnx-genai-engine/tests/audio_waveform.rs",
-      "target": "test:audio_waveform",
-      "test": "native_preemphasis_waveform_and_validity_reach_the_authored_head",
-      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
-      "assertions": "Actual Native CPU waveform preprocessing reaches an ONNX ReduceMean head with both declared boundaries, multiple clip lengths/repeated source, original raw branch, padding/masks/logical lengths, and independent scalar oracle.",
-      "source_markers": []
-    },
-    "audio_centered_dft": {
-      "kind": "rust",
-      "package": "onnx-genai-preprocess",
-      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
-      "source": "crates/onnx-genai-preprocess/tests/audio_centered_analysis.rs",
-      "target": "test:audio_centered_analysis",
-      "test": "centered_boundaries_and_odd_even_frame_counts_match_independent_dft",
-      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU audio math/Native workflow, not full frontend, streaming, device or HTTP parity.",
-      "assertions": "Independent double-precision DFT over72 boundary/frame/odd-even/hop/clip combinations, including frame shapes and valid masks.",
-      "source_markers": []
-    },
-    "audio_centered_contracts": {
-      "kind": "rust",
-      "package": "onnx-genai-preprocess",
-      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
-      "source": "crates/onnx-genai-preprocess/tests/audio_centered_analysis.rs",
-      "target": "test:audio_centered_analysis",
-      "test": "unknown_centered_geometry_is_rejected_before_audio_decode",
-      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU audio math/Native workflow, not full frontend, streaming, device or HTTP parity.",
-      "assertions": "Unknown padding/frame strategies rejected with authored parameter context before decode.",
-      "source_markers": []
-    },
-    "audio_centered_mel": {
-      "kind": "rust",
-      "package": "onnx-genai-preprocess",
-      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
-      "source": "crates/onnx-genai-preprocess/tests/audio_centered_analysis.rs",
-      "target": "test:audio_centered_analysis",
-      "test": "log_mel_uses_the_same_explicit_centered_frame_contract",
-      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU audio math/Native workflow, not full frontend, streaming, device or HTTP parity.",
-      "assertions": "Log-mel shares explicitly selected zero-centered complete-window frame geometry for odd/even FFT.",
-      "source_markers": []
-    },
-    "native_audio_centered_geometry": {
-      "kind": "rust",
-      "package": "onnx-genai-engine",
-      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
-      "source": "crates/onnx-genai-engine/tests/audio_spectrogram.rs",
-      "target": "test:audio_spectrogram",
-      "test": "native_centered_padding_and_extra_frame_reach_the_actual_head",
-      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU audio math/Native workflow, not full frontend, streaming, device or HTTP parity.",
-      "assertions": "Native CPU four-point analytical DFT, real head score/run counter, extra-frame masks and repeated clips across zero/reflected boundaries.",
-      "source_markers": []
-    },
-    "audio_centered_fixed_frames": {
-      "kind": "rust",
-      "package": "onnx-genai-preprocess",
-      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
-      "source": "crates/onnx-genai-preprocess/tests/audio_centered_analysis.rs",
-      "target": "test:audio_centered_analysis",
-      "test": "fixed_frames_and_source_clip_bound_follow_the_selected_frame_geometry",
-      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU audio math/Native workflow, not full frontend, streaming, device or HTTP parity.",
-      "assertions": "Fixed normalized output count and exact source clipping bound across odd/even FFT, hops1/2/3, requested1/2/4 frames, including a real padding-only frame with zero source bound; invalid source rate rejected.",
-      "source_markers": []
-    },
     "lora_packed_scalar": {
       "kind": "rust",
       "package": "onnx-runtime-session",
@@ -8230,6 +8187,127 @@
       "test": "jinja_string_negative_indices_survive_concatenation_and_trailing_newline_guards",
       "execution_contract": "Actual production ChatTemplate rendering; source definition until fresh revision-bound execution. No ONNX inference, browser, arbitrary-template or all-model parity claim.",
       "assertions": "Actual runtime concatenation supports negative indices in loops and trailing-newline guards preserve exactly one existing newline, append one when absent, and preserve empty input.",
+      "source_markers": []
+    },
+    "audio_preemphasis_coefficients": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_preemphasis.rs",
+      "target": "test:audio_preemphasis",
+      "test": "preemphasis_executes_declared_coefficients_and_both_first_sample_boundaries",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
+      "assertions": "Declared finite float32 zero, negative and greater-than-one coefficients, both first-sample boundaries, exact rational scalar results and original sibling PCM.",
+      "source_markers": []
+    },
+    "audio_preemphasis_float32": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_preemphasis.rs",
+      "target": "test:audio_preemphasis",
+      "test": "preemphasis_matches_independent_numpy_float32_reference_bits",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
+      "assertions": "24 independent NumPy float32 references include 0.97/nonbinary coefficients, negative and greater-than-one values, singleton/multiple sample lengths, both boundaries, and exact output bit patterns after actual WAV decode.",
+      "source_markers": []
+    },
+    "audio_preemphasis_timeline": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_preemphasis.rs",
+      "target": "test:audio_preemphasis",
+      "test": "preemphasis_preserves_padding_validity_and_independent_batch_histories",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
+      "assertions": "Actual PCM dataflow keeps left padding unchanged, independent clip histories and earlier branches, masks/sample counts, and empty real intervals containing nonzero padding.",
+      "source_markers": []
+    },
+    "audio_preemphasis_contracts": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_preemphasis.rs",
+      "target": "test:audio_preemphasis",
+      "test": "preemphasis_rejects_invalid_contracts_before_decoding_audio",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
+      "assertions": "Missing/nonfinite/out-of-float32 coefficients, unsupported boundary and frequency-feature inputs refuse at compile with transform/parameter context before decode.",
+      "source_markers": []
+    },
+    "audio_preemphasis_retry": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_preemphasis.rs",
+      "target": "test:audio_preemphasis",
+      "test": "preemphasis_defines_singletons_and_refuses_overflow_without_poisoning_retry",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
+      "assertions": "Default first-sample convention on singleton PCM; real arithmetic overflow refuses with context, followed by valid retry on the same compiled program.",
+      "source_markers": []
+    },
+    "native_audio_preemphasis": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/audio_waveform.rs",
+      "target": "test:audio_waveform",
+      "test": "native_preemphasis_waveform_and_validity_reach_the_authored_head",
+      "execution_contract": "Source definition until exact revision-bound execution; authored synthetic waveform DSP or Native workflow, not full Conformer/HTTP/browser/device/streaming-history or FFT-memory governance.",
+      "assertions": "Actual Native CPU waveform preprocessing reaches an ONNX ReduceMean head with both declared boundaries, multiple clip lengths/repeated source, original raw branch, padding/masks/logical lengths, and independent scalar oracle.",
+      "source_markers": []
+    },
+    "audio_centered_dft": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_centered_analysis.rs",
+      "target": "test:audio_centered_analysis",
+      "test": "centered_boundaries_and_odd_even_frame_counts_match_independent_dft",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU audio math/Native workflow, not full frontend, streaming, device or HTTP parity.",
+      "assertions": "Independent double-precision DFT over72 boundary/frame/odd-even/hop/clip combinations, including frame shapes and valid masks.",
+      "source_markers": []
+    },
+    "audio_centered_contracts": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_centered_analysis.rs",
+      "target": "test:audio_centered_analysis",
+      "test": "unknown_centered_geometry_is_rejected_before_audio_decode",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU audio math/Native workflow, not full frontend, streaming, device or HTTP parity.",
+      "assertions": "Unknown padding/frame strategies rejected with authored parameter context before decode.",
+      "source_markers": []
+    },
+    "audio_centered_mel": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_centered_analysis.rs",
+      "target": "test:audio_centered_analysis",
+      "test": "log_mel_uses_the_same_explicit_centered_frame_contract",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU audio math/Native workflow, not full frontend, streaming, device or HTTP parity.",
+      "assertions": "Log-mel shares explicitly selected zero-centered complete-window frame geometry for odd/even FFT.",
+      "source_markers": []
+    },
+    "native_audio_centered_geometry": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/audio_spectrogram.rs",
+      "target": "test:audio_spectrogram",
+      "test": "native_centered_padding_and_extra_frame_reach_the_actual_head",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU audio math/Native workflow, not full frontend, streaming, device or HTTP parity.",
+      "assertions": "Native CPU four-point analytical DFT, real head score/run counter, extra-frame masks and repeated clips across zero/reflected boundaries.",
+      "source_markers": []
+    },
+    "audio_centered_fixed_frames": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_centered_analysis.rs",
+      "target": "test:audio_centered_analysis",
+      "test": "fixed_frames_and_source_clip_bound_follow_the_selected_frame_geometry",
+      "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU audio math/Native workflow, not full frontend, streaming, device or HTTP parity.",
+      "assertions": "Fixed normalized output count and exact source clipping bound across odd/even FFT, hops1/2/3, requested1/2/4 frames, including a real padding-only frame with zero source bound; invalid source rate rejected.",
       "source_markers": []
     },
     "audio_logarithm_reference": {
@@ -8375,6 +8453,758 @@
       "assertions": "Retained UINT32 alignment/quantization facts preserve canonical tensor payload bounds and reject incorrectly typed framing configuration.",
       "source_markers": []
     },
+    "nested_node_state_if": {
+      "kind": "rust",
+      "package": "onnx-runtime-session",
+      "package_manifest": "crates/onnx-runtime-session/Cargo.toml",
+      "source": "crates/onnx-runtime-session/tests/nested_execution_state.rs",
+      "target": "test:nested_execution_state",
+      "test": "if_branches_share_progress_across_shapes_and_eviction_but_not_each_other",
+      "execution_contract": "Source definition requiring an exact revision-bound receipt; authored real CPU control-flow or Native fixture, not whole workflow/device/inline-sibling/RSS or real-model quality parity.",
+      "assertions": "If sibling leaf IDs/names deliberately collide; exact lexical paths isolate streams while six real child builds per branch exceed the four-plan cache. Independent IEEE f32 goldens and same/fresh-Session continuation.",
+      "source_markers": []
+    },
+    "nested_node_state_loop": {
+      "kind": "rust",
+      "package": "onnx-runtime-session",
+      "package_manifest": "crates/onnx-runtime-session/Cargo.toml",
+      "source": "crates/onnx-runtime-session/tests/nested_execution_state.rs",
+      "target": "test:nested_execution_state",
+      "test": "loop_body_progress_survives_shape_plan_eviction_and_fresh_restore",
+      "execution_contract": "Source definition requiring an exact revision-bound receipt; authored real CPU control-flow or Native fixture, not whole workflow/device/inline-sibling/RSS or real-model quality parity.",
+      "assertions": "Actual two-iteration Loop carries dynamic-width tensors; six body builds prove eviction. Source and fresh-Session restore continue the independently calculated counter stream.",
+      "source_markers": []
+    },
+    "nested_node_state_scan": {
+      "kind": "rust",
+      "package": "onnx-runtime-session",
+      "package_manifest": "crates/onnx-runtime-session/Cargo.toml",
+      "source": "crates/onnx-runtime-session/tests/nested_execution_state.rs",
+      "target": "test:nested_execution_state",
+      "test": "scan_body_progress_survives_shape_plan_eviction_and_fresh_restore",
+      "execution_contract": "Source definition requiring an exact revision-bound receipt; authored real CPU control-flow or Native fixture, not whole workflow/device/inline-sibling/RSS or real-model quality parity.",
+      "assertions": "Actual Scan rows consume the independent stream across changing widths, eviction and same/fresh-Session restore; output shape and exact values are checked.",
+      "source_markers": []
+    },
+    "nested_node_state_depth": {
+      "kind": "rust",
+      "package": "onnx-runtime-session",
+      "package_manifest": "crates/onnx-runtime-session/Cargo.toml",
+      "source": "crates/onnx-runtime-session/tests/nested_execution_state.rs",
+      "target": "test:nested_execution_state",
+      "test": "nested_if_state_outlives_eviction_of_the_outer_loop_shape_plan",
+      "execution_contract": "Source definition requiring an exact revision-bound receipt; authored real CPU control-flow or Native fixture, not whole workflow/device/inline-sibling/RSS or real-model quality parity.",
+      "assertions": "A Loop body contains If with two independently inventoried paths. Mutable inner state survives eviction of its outer compiled shape plan and restores into a fresh Session.",
+      "source_markers": []
+    },
+    "nested_node_state_unseeded": {
+      "kind": "rust",
+      "package": "onnx-runtime-session",
+      "package_manifest": "crates/onnx-runtime-session/Cargo.toml",
+      "source": "crates/onnx-runtime-session/tests/nested_execution_state.rs",
+      "target": "test:nested_execution_state",
+      "test": "initialized_unseeded_branch_keys_and_counters_restore_without_reseeding",
+      "execution_contract": "Source definition requiring an exact revision-bound receipt; authored real CPU control-flow or Native fixture, not whole workflow/device/inline-sibling/RSS or real-model quality parity.",
+      "assertions": "Both actual unseeded branches initialize keys before capture; complete payload and subsequent recorded output restore exactly in same/fresh Sessions. Does not predict future entropy for an uninitialized branch.",
+      "source_markers": []
+    },
+    "nested_node_state_errors": {
+      "kind": "rust",
+      "package": "onnx-runtime-session",
+      "package_manifest": "crates/onnx-runtime-session/Cargo.toml",
+      "source": "crates/onnx-runtime-session/tests/nested_execution_state.rs",
+      "target": "test:nested_execution_state",
+      "test": "nested_visitor_error_keeps_the_exact_path_and_original_error_source",
+      "execution_contract": "Source definition requiring an exact revision-bound receipt; authored real CPU control-flow or Native fixture, not whole workflow/device/inline-sibling/RSS or real-model quality parity.",
+      "assertions": "Nested codec caller errors retain the full typed graph path and original error source rather than losing scope in an ambiguous flat node ID.",
+      "source_markers": []
+    },
+    "native_nested_node_state_file": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/portable_execution_state.rs",
+      "target": "test:portable_execution_state",
+      "test": "native_nested_if_file_preserves_executed_and_unseen_branch_paths",
+      "execution_contract": "Source definition requiring an exact revision-bound receipt; authored real CPU control-flow or Native fixture, not whole workflow/device/inline-sibling/RSS or real-model quality parity.",
+      "assertions": "A real authored Native If decoder saves executed and unseen same-ID branch streams; fresh-worker file continuation is causal. Correct-checksum wrong graph name/index rejects before payload reads and preserves exact saved state.",
+      "source_markers": []
+    },
+    "nested_mixed_child_ordinary_execution": {
+      "kind": "rust",
+      "package": "onnx-runtime-session",
+      "package_manifest": "crates/onnx-runtime-session/Cargo.toml",
+      "source": "crates/onnx-runtime-session/src/hetero/tests.rs",
+      "target": "lib",
+      "test": "hetero::tests::logical_child_mixed_execution_preserves_outputs_but_invalidates_parent_portability",
+      "execution_contract": "Source definition requiring an exact revision-bound receipt; CPU-backed distinct logical providers exercise actual mixed placement/transfer; not real GPU or portable mixed-provider state support.",
+      "assertions": "A logical child executes mixed-provider stateless operations with reference-identical bytes, while the owning parent scope explicitly refuses portable capture after placement instead of serializing unused template state.",
+      "source_markers": []
+    },
+    "workflow_component_abort": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "native_component_postforward_failure_and_cancel_restore_both_logical_owners",
+      "execution_contract": "Source definition requiring exact revision-bound Native CPU workflow runtime receipt; generic hidden seeded RandomUniformLike component, not device/all-workflow/portable-file parity.",
+      "assertions": "Actual hidden RandomUniformLike kernel progression rolls back after failure/cancel at the real postforward semantic commit boundary, preserving displaced owner and retry continuation.",
+      "source_markers": []
+    },
+    "workflow_component_reset_close": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "native_component_active_and_inactive_reset_and_close_preserve_other_owners",
+      "execution_contract": "Source definition requiring exact revision-bound Native CPU workflow runtime receipt; generic hidden seeded RandomUniformLike component, not device/all-workflow/portable-file parity.",
+      "assertions": "Active and dormant reset/close preserve the other actual component stream and restart the reset owner at its declared initial state.",
+      "source_markers": []
+    },
+    "workflow_component_close_failure": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "native_component_close_allocation_failure_keeps_the_session_handle_and_continuation",
+      "execution_contract": "Source definition requiring exact revision-bound Native CPU workflow runtime receipt; generic hidden seeded RandomUniformLike component, not device/all-workflow/portable-file parity.",
+      "assertions": "Real Host process-budget exhaustion denies active-owner undo capture; failed close retains the public session handle and exact kernel continuation, and succeeds after budget restoration.",
+      "source_markers": []
+    },
+    "workflow_component_delivery": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "native_component_postcommit_delivery_failure_keeps_the_advanced_stream",
+      "execution_contract": "Source definition requiring exact revision-bound Native CPU workflow runtime receipt; generic hidden seeded RandomUniformLike component, not device/all-workflow/portable-file parity.",
+      "assertions": "A real postcommit output callback error reports delivery failure while retaining committed hidden component progression for the next turn.",
+      "source_markers": []
+    },
+    "workflow_component_fork": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "native_component_fork_continues_the_parents_actual_kernel_stream",
+      "execution_contract": "Source definition requiring an exact revision-bound receipt. Authored Native CPU numeric regression; retain the actual failing baseline until real component fork participants pass it.",
+      "assertions": "A seeded independent control proves initial draw 1 differs from continuation 0; parent and forked child must each continue draw 0 after the committed fork rather than restart hidden component state.",
+      "source_markers": []
+    },
+    "semantic_capsule_scope_clone": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_decode/node_state.rs",
+      "target": "lib",
+      "test": "native_decode::node_state::tests::semantic_capsule_clone_retains_its_real_host_process_scope_after_session_drop",
+      "execution_contract": "Source definition requiring an exact revision-bound receipt; actual CPU codec payload with canonical Host/process allowance and lifetime, not whole-worker/RSS accounting.",
+      "assertions": "Capturing and cloning retain exact original Host/process funding after Session/scope drop; the same process limit denies another clone before allocation, failed clone releases admission, and final capsule drops release its payload bytes.",
+      "source_markers": []
+    },
+    "component_only_turn_version": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_position",
+      "execution_contract": "Source definition requiring exact revision-bound execution receipts; authored Native CPU or explicit ORT test model, not all-device/workflow-file/RSS acceptance.",
+      "assertions": "Real tensor-only hidden-kernel turns with no authored session cells invalidate old fork plans while the actual logical token position remains zero; a current zero-position fork still continues the kernel.",
+      "source_markers": []
+    },
+    "reset_session_incarnation": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "native_component_fork_rejects_a_plan_from_before_reset_at_the_same_position",
+      "execution_contract": "Source definition requiring exact revision-bound execution receipts; authored Native CPU or explicit ORT test model, not all-device/workflow-file/RSS acceptance.",
+      "assertions": "Reset and same-length regeneration replace the actual conversation and keep a prior fork stale; the current committed fork succeeds.",
+      "source_markers": []
+    },
+    "named_tensor_turn_version": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/workflow.rs",
+      "target": "lib",
+      "test": "pipeline::workflow::node_host_tests::named_tensor_turns_lease_validate_and_advance_without_authored_session_cells",
+      "execution_contract": "Source definition requiring exact revision-bound execution receipts; authored Native CPU or explicit ORT test model, not all-device/workflow-file/RSS acceptance.",
+      "assertions": "A named tensor workflow without session cells acquires its lease, rejects stale prepared turns before execution, advances once per successful commit and retains its version on postforward abort.",
+      "source_markers": []
+    },
+    "named_version_overflow": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/workflow.rs",
+      "target": "lib",
+      "test": "pipeline::workflow::node_host_tests::named_turn_version_overflow_refuses_before_forward_or_reset",
+      "execution_contract": "Source definition requiring exact revision-bound execution receipts; authored Native CPU or explicit ORT test model, not all-device/workflow-file/RSS acceptance.",
+      "assertions": "Version overflow is rejected before any actual hosted forward or reset mutation and preserves the committed boundary.",
+      "source_markers": []
+    },
+    "named_close_incarnation": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/workflow.rs",
+      "target": "lib",
+      "test": "pipeline::workflow::node_host_tests::final_close_releases_version_slots_and_raw_name_reuse_never_revives_old_plans",
+      "execution_contract": "Source definition requiring exact revision-bound execution receipts; authored Native CPU or explicit ORT test model, not all-device/workflow-file/RSS acceptance.",
+      "assertions": "Final close releases the complete live version slot including exhausted counters; a zero-version raw plan cannot resume after close and same-name rebinding because its opaque incarnation differs.",
+      "source_markers": []
+    },
+    "dflash_named_version": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/speculative.rs",
+      "target": "lib",
+      "test": "pipeline::speculative::named_version_driver_tests::dflash_named_versions_are_admitted_before_forward_and_publish_only_on_commit",
+      "execution_contract": "Source definition requiring exact revision-bound execution receipts; authored Native CPU or explicit ORT test model, not all-device/workflow-file/RSS acceptance.",
+      "assertions": "Actual ORT target/proposer forwards share named lease/version admission before execution; successful specialized commits advance once, postforward fault/cancel does not advance, overflow refuses before verifier execution, and final close releases an exhausted slot.",
+      "source_markers": []
+    },
+    "named_replacement_token": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/workflow.rs",
+      "target": "lib",
+      "test": "pipeline::workflow::node_host_tests::replacement_version_token_admits_once_and_abort_releases_only_its_placeholder",
+      "execution_contract": "Source definition requiring exact revision-bound execution receipt; worker-local incarnation authority, not complete portable workflow-file acceptance.",
+      "assertions": "A pre-admitted replacement owns the destination lease; failed/new preparation releases its placeholder, abort preserves an existing exact incarnation, a successful equal-scalar replacement gets a distinct origin, and foreign-worker tokens are rejected.",
+      "source_markers": []
+    },
+    "workflow_file_complete_boundary": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "workflow_file_restores_real_component_stream_cells_effects_and_outputs_across_engines",
+      "execution_contract": "Source definition requiring positive discovery and exact revision-bound execution receipts. Synthetic ordinary Native CPU fixtures with explicit ORT reference only where stated; not all-model/device/RSS acceptance.",
+      "assertions": "Actual seeded Native CPU component progression continues across fresh/active/inactive destinations, preserving required cells and unrelated owners. Exact re-encoding controls and future kernel outputs; no physical cursor or server-slot claim.",
+      "source_markers": []
+    },
+    "workflow_file_refusal": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "workflow_file_corrupt_inventory_checksum_eof_and_quota_refuse_without_mutation",
+      "execution_contract": "Source definition requiring positive discovery and exact revision-bound execution receipts. Synthetic ordinary Native CPU fixtures with explicit ORT reference only where stated; not all-model/device/RSS acceptance.",
+      "assertions": "Unknown/duplicate inventory, invalid geometry, checksum/short/trailing bytes and actual zero-headroom Host/process admission refuse without publication and refund capacity. Reader admission refuses at byte56.",
+      "source_markers": []
+    },
+    "workflow_file_loaded_tokenizer": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "workflow_file_fixed_loaded_identity_and_local_restore_version_are_not_imported_authority",
+      "execution_contract": "Source definition requiring positive discovery and exact revision-bound execution receipts. Synthetic ordinary Native CPU fixtures with explicit ORT reference only where stated; not all-model/device/RSS acceptance.",
+      "assertions": "Loaded tokenizer/EOS identity stays fixed after tokenizer-file edits, a newly loaded incompatible worker refuses before manifest reads, and restore invalidates a previously prepared fork at the same logical position using local authority.",
+      "source_markers": []
+    },
+    "workflow_file_artifact_metadata": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "workflow_file_identity_is_fixed_for_actual_artifacts_and_semantic_metadata",
+      "execution_contract": "Source definition requiring positive discovery and exact revision-bound execution receipts. Synthetic ordinary Native CPU fixtures with explicit ORT reference only where stated; not all-model/device/RSS acceptance.",
+      "assertions": "Actual component text-artifact and semantic metadata edits do not relabel a loaded worker; a newly loaded worker refuses old files at byte56. This does not authorize mutation of live mapped weight bytes.",
+      "source_markers": []
+    },
+    "workflow_file_limits_io": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "workflow_file_explicit_limits_and_io_errors_refund_without_publication",
+      "execution_contract": "Source definition requiring positive discovery and exact revision-bound execution receipts. Synthetic ordinary Native CPU fixtures with explicit ORT reference only where stated; not all-model/device/RSS acceptance.",
+      "assertions": "Finite file/manifest/inventory/logical bounds refuse before payload reads. Injected mid-payload read and staged write failures preserve all committed state and refund actual Host/process admissions.",
+      "source_markers": []
+    },
+    "workflow_file_disabled_ort": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "workflow_file_policy_refuses_disabled_and_ort_without_reading_or_changing_streams",
+      "execution_contract": "Source definition requiring positive discovery and exact revision-bound execution receipts. Synthetic ordinary Native CPU fixtures with explicit ORT reference only where stated; not all-model/device/RSS acceptance.",
+      "assertions": "Disabled Native files refuse before reading/writing and leave actual next RNG outputs unchanged. Required ORT reference loading rejects unavailable Native participants explicitly.",
+      "source_markers": []
+    },
+    "workflow_file_nested_inventory": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "workflow_file_preserves_nested_lexical_kernel_capsules_including_unexecuted_branches",
+      "execution_contract": "Source definition requiring positive discovery and exact revision-bound execution receipts. Synthetic ordinary Native CPU fixtures with explicit ORT reference only where stated; not all-model/device/RSS acceptance.",
+      "assertions": "Actual cross-worker file restore preserves complete nested If lexical capsules, including an unexecuted branch, using the original legal model-construction literals without intermediate/capture value_info. The scalar Bool condition and captured types are inferred; future seeded kernel continuation remains exact.",
+      "source_markers": []
+    },
+    "workflow_file_policy_schema": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "workflow_file_schema_refuses_absent_unsupported_carriers_and_ort_when_supported_infers",
+      "execution_contract": "Source definition requiring positive discovery and exact revision-bound execution receipts. Synthetic ordinary Native CPU fixtures with explicit ORT reference only where stated; not all-model/device/RSS acceptance.",
+      "assertions": "All file policies retain authoritative tensor-schema rejection of a declared absent String output. A valid ORT reference under WhenSupported really infers and refuses Native workflow file operations before reading the header.",
+      "source_markers": []
+    },
+    "workflow_file_effect_output_protocol": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/state_file/tests.rs",
+      "target": "lib",
+      "test": "pipeline::state_file::tests::workflow_file_preserves_real_effect_and_output_protocol_continuations_across_workers",
+      "execution_contract": "Canonical boundary harness over actual loaded ordinary Native CPU component packages; no external tool implementation, device, all-model or global RSS claim.",
+      "assertions": "Actual canonical transaction/publication boundary over loaded Native CPU workers preserves effect3→4, nontrivial revision head/cursor/lineage/retract/closure/payload, new-stream allocator and event sequence2→3. Checksummed malformed facts refuse before payloads and refund without publication. The harness implements no external service/tool effects.",
+      "source_markers": []
+    },
+    "workflow_file_legacy_allocators": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/state_file/tests.rs",
+      "target": "lib",
+      "test": "pipeline::state_file::tests::workflow_file_and_fork_preserve_mixed_legacy_allocators_payload_and_abort_baselines",
+      "execution_contract": "Canonical boundary harness over actual loaded ordinary Native CPU component packages; no external tool implementation, device, all-model or global RSS claim.",
+      "assertions": "Legal implicit legacy Event+Append on one stream retains independent event/materialized allocators through a portable file, public in-memory fork, abort baseline and subsequent publications; the fork child remains independent.",
+      "source_markers": []
+    },
+    "legacy_output_materialized_head": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/output.rs",
+      "target": "lib",
+      "test": "pipeline::output::tests::legacy_zero_baseline_does_not_override_committed_materialized_head",
+      "execution_contract": "Production output-journal unit over the canonical empty admission baseline; no model inference, device or RSS claim.",
+      "assertions": "An empty implicit event baseline cannot overwrite a committed materialized append head/payload. Minimal actual red (0,0,0) versus expected(1,1,1) is retained separately from fresh green execution.",
+      "source_markers": []
+    },
+    "legacy_output_abort_wire": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/sse.rs",
+      "target": "lib",
+      "test": "sse::reasoning_wire_tests::legacy_mixed_allocator_abort_facts_match_buffered_and_sse",
+      "execution_contract": "Actual buffered/SSE encoder unit boundary only; no socket, model inference, GPU or whole-RSS claim.",
+      "assertions": "Buffered and SSE abort serialization preserve the independent legacy event sequence alongside materialized head/sequence/lineage. Serialization-only contract; no HTTP client or inference claim.",
+      "source_markers": []
+    },
+    "native_core_fork_rng": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/session_fork/native/tests.rs",
+      "target": "lib",
+      "test": "engine::session_fork::native::tests::native_core_fork_copies_actual_rng_kv_and_pending_cursor",
+      "execution_contract": "Source-linked actual Native CPU core fork definition; inspect exact revision-bound receipts. Does not establish separate draft/MTP/Eagle proposer, device-owned snapshots, all models, future uninitialized OS entropy or whole-worker RSS accounting.",
+      "assertions": "Independent parent/child continuation preserves actual seeded kernel payload bytes, tensor/CPU KV contents, selected-token cursor and immutable hidden values.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_core_fork_inactive": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/session_fork/native/tests.rs",
+      "target": "lib",
+      "test": "engine::session_fork::native::tests::native_core_fork_dormant_capsule_and_empty_boundary",
+      "execution_contract": "Source-linked actual Native CPU core fork definition; inspect exact revision-bound receipts. Does not establish separate draft/MTP/Eagle proposer, device-owned snapshots, all models, future uninitialized OS entropy or whole-worker RSS accounting.",
+      "assertions": "Declared initial boundary and inactive actual funded capsule fork without executing saved tokens; seeded continuations remain independent.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_core_fork_versions": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/session_fork/native/tests.rs",
+      "target": "lib",
+      "test": "engine::session_fork::native::tests::native_core_fork_actual_no_emission_commit_invalidates_plan",
+      "execution_contract": "Source-linked actual Native CPU core fork definition; inspect exact revision-bound receipts. Does not establish separate draft/MTP/Eagle proposer, device-owned snapshots, all models, future uninitialized OS entropy or whole-worker RSS accounting.",
+      "assertions": "An actual equal-history prefill commit advances independent semantic version and invalidates an older fork plan.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_core_fork_delivery": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/session_fork/native/tests.rs",
+      "target": "lib",
+      "test": "engine::session_fork::native::tests::native_core_fork_postcommit_delivery_failure_invalidates_plan",
+      "execution_contract": "Source-linked actual Native CPU core fork definition; inspect exact revision-bound receipts. Does not establish separate draft/MTP/Eagle proposer, device-owned snapshots, all models, future uninitialized OS entropy or whole-worker RSS accounting.",
+      "assertions": "Actual committed streaming callback failure preserves the semantic commit and invalidates the pre-request plan.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_core_fork_funding": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/session_fork/native/tests.rs",
+      "target": "lib",
+      "test": "engine::session_fork::native::tests::native_core_fork_funding_denial_and_shared_owner_lifetime",
+      "execution_contract": "Source-linked actual Native CPU core fork definition; inspect exact revision-bound receipts. Does not establish separate draft/MTP/Eagle proposer, device-owned snapshots, all models, future uninitialized OS entropy or whole-worker RSS accounting.",
+      "assertions": "Host ledger refusal precedes capture, preserves physical state, and retries; immutable capsule sharing keeps its original lease until the final child drops without a duplicate charge.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_core_fork_boundaries": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/session_fork/native/tests.rs",
+      "target": "lib",
+      "test": "engine::session_fork::native::tests::native_core_fork_capacity_and_position_are_nonmutating",
+      "execution_contract": "Source-linked actual Native CPU core fork definition; inspect exact revision-bound receipts. Does not establish separate draft/MTP/Eagle proposer, device-owned snapshots, all models, future uninitialized OS entropy or whole-worker RSS accounting.",
+      "assertions": "Past/future positions and full child capacity refuse without child allocation, owner switches or source eviction; later capacity retry succeeds.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_core_fork_provider": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/session_fork/native/tests.rs",
+      "target": "lib",
+      "test": "engine::session_fork::native::tests::native_core_fork_foreign_engine_and_provider_reject_before_publication",
+      "execution_contract": "Source-linked actual Native CPU core fork definition; inspect exact revision-bound receipts. Does not establish separate draft/MTP/Eagle proposer, device-owned snapshots, all models, future uninitialized OS entropy or whole-worker RSS accounting.",
+      "assertions": "Foreign engine origin and replaced physical decoder/provider origin reject before child publication.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_core_fork_recurrent": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/session_fork/native/tests.rs",
+      "target": "lib",
+      "test": "engine::session_fork::native::tests::native_core_fork_recurrent_carries_are_independent",
+      "execution_contract": "Source-linked actual Native CPU core fork definition; inspect exact revision-bound receipts. Does not establish separate draft/MTP/Eagle proposer, device-owned snapshots, all models, future uninitialized OS entropy or whole-worker RSS accounting.",
+      "assertions": "Real Native recurrent carry tensors and continuation state match parent and child, using the explicit Engine Host/process scope.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_core_fork_compressed": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/session_fork/native/tests.rs",
+      "target": "lib",
+      "test": "engine::session_fork::native::tests::native_core_fork_compressed_records_and_partial_carries_are_independent",
+      "execution_contract": "Source-linked actual Native CPU core fork definition; inspect exact revision-bound receipts. Does not establish separate draft/MTP/Eagle proposer, device-owned snapshots, all models, future uninitialized OS entropy or whole-worker RSS accounting.",
+      "assertions": "Actual compressed-state graph records and partial carries retain identical independent continuation and physical bytes.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_core_fork_ngram": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/session_fork/native/tests.rs",
+      "target": "lib",
+      "test": "engine::session_fork::native::tests::native_core_fork_starts_derived_ngram_cache_cold_without_changing_continuation",
+      "execution_contract": "Source-linked actual Native CPU core fork definition; inspect exact revision-bound receipts. Does not establish separate draft/MTP/Eagle proposer, device-owned snapshots, all models, future uninitialized OS entropy or whole-worker RSS accounting.",
+      "assertions": "Actual ngram-map cycle-graph parent cache is committed; child starts its derived cache cold and reproduces the same continuation and KV bytes.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_core_fork_conditioning": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_decode/tests.rs",
+      "target": "lib",
+      "test": "native_decode::tests::native_core_fork_preserves_conditioning_and_rebuilds_changed_request_kv",
+      "execution_contract": "Source-linked actual Native CPU core fork definition; inspect exact revision-bound receipts. Does not establish separate draft/MTP/Eagle proposer, device-owned snapshots, all models, future uninitialized OS entropy or whole-worker RSS accounting.",
+      "assertions": "An authored conditioned graph preserves actual static-input identity and KV bytes; changed conditioning rebuilds request KV to match a fresh same-input oracle.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_core_fork_advisory_pressure": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/runtime.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_owner_pressure_tests::native_core_fork_advisory_kv_pressure_preserves_ordinary_switch_and_prepared_capsule",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source-linked actual Native CPU owner-transfer boundary; fresh revision-bound receipts required. Tests explicit Host ledger pressure, not universal physical allocator/RSS behavior.",
+      "assertions": "Full semantic inventory distinguishes ordinary advisory KV retention from required RNG state. TierExhausted permits an ordinary owner switch without a fabricated inactive fork; an already funded plan survives advisory retirement. RNG refusal preserves actual state and allows later identical continuation.",
+      "source_markers": []
+    },
+    "native_derived_weight_state": {
+      "kind": "rust",
+      "package": "onnx-runtime-ep-cpu",
+      "package_manifest": "crates/onnx-runtime-ep-cpu/Cargo.toml",
+      "source": "crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs",
+      "target": "lib",
+      "test": "kernels::block_quantized_matmul::tests::derived_block_weight_state_shares_funding_without_a_semantic_codec",
+      "execution_contract": "Source-linked actual Native CPU derived weight ownership definition; inspect revision-bound receipts. No fake portable codec, universal format or whole-worker accounting claim.",
+      "assertions": "Actual governed dense weight backing shares one original grant across shape variants, rejects a distinct grant source on the same Host books, and refunds the final owner. The factory remains semantically stateless and the semantic binder is unused.",
+      "source_markers": []
+    },
+    "native_core_fork_version_limit": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/model.rs",
+      "target": "lib",
+      "test": "engine::model::native_commit_version_tests::native_core_fork_exhausted_version_refuses_before_any_physical_forward",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source-linked actual Native CPU seeded decoder plus explicit semantic-version exhaustion; inspect exact revision-bound receipts. Not arbitrary device or full proposer coverage.",
+      "assertions": "Both buffered and committed-stream requests refuse an exhausted logical commit version before any observed physical forward; real RNG/KV bytes and history remain unchanged, and the previously prepared actual capsule still starts an independent child at the next authored RNG pair.",
+      "source_markers": []
+    },
+    "native_core_fork_http": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/http.rs",
+      "target": "test:http",
+      "test": "native_core_fork_http_preserves_actual_seeded_state_after_committed_tokens",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source-linked Native CPU HTTP/worker publication definition; inspect exact revision-bound receipts. No all-proposer/device or full frontend acceptance claim.",
+      "assertions": "Actual Native HTTP completion/fork/independent continuation matches the authored seeded counter oracle after committed tokens, including contextual probability text; both conversations close with zero worker sessions.",
+      "source_markers": []
+    },
+    "native_core_fork_http_capacity": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/http.rs",
+      "target": "test:http",
+      "test": "native_core_fork_http_capacity_never_evicts_source_or_existing_sessions_and_retries",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source-linked Native CPU HTTP/worker publication definition; inspect exact revision-bound receipts. No all-proposer/device or full frontend acceptance claim.",
+      "assertions": "Server bounds1/2 reject repeated fork publication with429, preserve source and other bindings, close unpublished Engine children and refund worker reservations; removing an unused session enables retry.",
+      "source_markers": []
+    },
+    "native_core_fork_http_engine_limit": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/http.rs",
+      "target": "test:http",
+      "test": "native_core_fork_http_engine_session_limit_is_retryable_without_source_eviction",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source-linked Native CPU HTTP/worker publication definition; inspect exact revision-bound receipts. No all-proposer/device or full frontend acceptance claim.",
+      "assertions": "Typed Native Engine session-capacity refusal becomes429 with an actionable limit message and no source eviction or leaked worker child.",
+      "source_markers": []
+    },
+    "native_core_fork_source_lease": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/driver.rs",
+      "target": "lib",
+      "test": "driver::native_fork_publication_tests::driver_fork_retains_source_lease_until_registry_publication_or_cleanup",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source-linked Native CPU HTTP/worker publication definition; inspect exact revision-bound receipts. No all-proposer/device or full frontend acceptance claim.",
+      "assertions": "Actual worker retains the exclusive source lease while a typed publication acknowledgement is pending. Dropping unpublished output makes that same worker close its child before processing its next command, then releases the source; no cancelable async cleanup future is required.",
+      "source_markers": []
+    },
+    "native_core_fork_registry_race": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/session.rs",
+      "target": "lib",
+      "test": "session::tests::concurrent_fork_publications_use_one_available_slot_without_eviction",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source-linked Native CPU HTTP/worker publication definition; inspect exact revision-bound receipts. No all-proposer/device or full frontend acceptance claim.",
+      "assertions": "Concurrent no-eviction registry publishers consume exactly one available slot, preserve source and exact local session gauge, and reject the loser without evicting a winner.",
+      "source_markers": []
+    },
+    "native_core_fork_owner_admission_atomic": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/runtime.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_owner_pressure_tests::native_core_fork_required_owner_admission_failure_preserves_whole_request_boundary",
+      "execution_contract": "Source-linked actual Native CPU core fork definition; inspect exact revision-bound receipts. Does not establish separate draft/MTP/Eagle proposer, device-owned snapshots, all models, future uninitialized OS entropy or whole-worker RSS accounting.",
+      "assertions": "Actual buffered and committed-stream request entrypoints refuse dormant semantic-owner capture before cold abort authority, preserve live KV/seeded kernel payload/cursor/version, emit no tokens, refund temporary Host ledger grants, and retry successfully after pressure releases. Independent reference continuation verifies source preservation.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_fork_rng": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer_state::tests::native_mtp_fork_copies_real_head_rng_for_active_dormant_and_empty_owners",
+      "execution_contract": "Source-linked Native CPU MTP/target regression. Exact revision-bound receipts are required; does not establish complete portable proposer files, Draft/Eagle integration, device snapshots or whole-worker RSS. The seeded head kernel stream is explicitly session_retained; default proposal-local reset has separate coverage.",
+      "assertions": "Active, dormant and empty owner forks copy actual head RNG with unchanged source and independent future continuation.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_local_restore": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer_state::tests::native_mtp_local_capture_restores_head_and_retains_the_displaced_owner",
+      "execution_contract": "Source-linked Native CPU MTP/target regression. Exact revision-bound receipts are required; does not establish complete portable proposer files, Draft/Eagle integration, device snapshots or whole-worker RSS. The seeded head kernel stream is explicitly session_retained; default proposal-local reset has separate coverage.",
+      "assertions": "Complete local capture restores actual head RNG and preserves the displaced physical owner without token replay.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_owner_pressure": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer_state::tests::native_mtp_required_head_alone_makes_owner_admission_atomic",
+      "execution_contract": "Source-linked Native CPU MTP/target regression. Exact revision-bound receipts are required; does not establish complete portable proposer files, Draft/Eagle integration, device snapshots or whole-worker RSS. The seeded head kernel stream is explicitly session_retained; default proposal-local reset has separate coverage.",
+      "assertions": "After normal idle-cache reclamation, actual Host authority pressure refuses before replacing live main/head state and retries after release.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_stream_abort": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer_state::tests::native_mtp_stream_abort_restores_head_after_real_second_verifier_execution",
+      "execution_contract": "Source-linked Native CPU MTP/target regression. Exact revision-bound receipts are required; does not establish complete portable proposer files, Draft/Eagle integration, device snapshots or whole-worker RSS. The seeded head kernel stream is explicitly session_retained; default proposal-local reset has separate coverage.",
+      "assertions": "Failure after the second real verifier restores head and target to the durable stream boundary.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_target_sequential_rng": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer_state::tests::native_mtp_sequential_random_target_rejection_matches_plain_rng_kv_and_continuation",
+      "execution_contract": "Source-linked Native CPU MTP/target regression. Exact revision-bound receipts are required; does not establish complete portable proposer files, Draft/Eagle integration, device snapshots or whole-worker RSS. The seeded head kernel stream is explicitly session_retained; default proposal-local reset has separate coverage.",
+      "assertions": "Real seeded random target rejects hypotheses and matches ordinary per-token outputs, RNG, KV, cursor and named conditioning through abort and retry.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_target_prefix_proof": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer_state::tests::native_mtp_declared_prefix_batch_retains_plain_last_token_cursor_and_features",
+      "execution_contract": "Source-linked Native CPU MTP/target regression. Exact revision-bound receipts are required; does not establish complete portable proposer files, Draft/Eagle integration, device snapshots or whole-worker RSS. The seeded head kernel stream is explicitly session_retained; default proposal-local reset has separate coverage.",
+      "assertions": "An independently exact zero-coefficient target with explicit prefix-equivalence declaration matches ordinary KV, last-token lag and conditioning.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_declared_ports": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer_state::tests::native_mtp_uses_declared_input_ports_and_rejects_missing_bindings",
+      "execution_contract": "Source-linked Native CPU MTP/target regression. Exact revision-bound receipts are required; does not establish complete portable proposer files, Draft/Eagle integration, device snapshots or whole-worker RSS. The seeded head kernel stream is explicitly session_retained; default proposal-local reset has separate coverage.",
+      "assertions": "Renamed metadata/ONNX input ports execute the real MTP head; a declared input missing from ONNX fails admission with its name.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_default_stream": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer_state::tests::native_mtp_default_stream_loads_real_head_batches_and_matches_plain_target",
+      "execution_contract": "Actual default Native MTP auto-loading and default request selection; authored Native CPU target/head. Requires exact revision-bound execution receipt; not full portable/Draft/Eagle/device/RSS acceptance.",
+      "assertions": "Without an auto_enable_mtp or request mode override, a complete successful stream executes the real independent seeded head, publishes a multi-token durable quantum, and matches independently ordinary target output, physical KV and last-token cursor. The explicit-none test is a separate control, not a substitute for this default-path assertion. Its actual execution count increases while the default proposal-local head kernel returns to its declared initial boundary.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
     "tokenizer_memory_json_model": {
       "kind": "rust",
       "source": "crates/onnx-genai-ort/src/tokenizer.rs",
@@ -8430,6 +9260,103 @@
       "source_markers": [
         "tokenizer_sidecar_read_error_retains_path_and_original_io_cause"
       ]
+    },
+    "native_symbolic_squeeze_if": {
+      "kind": "rust",
+      "package": "onnx-runtime-session",
+      "package_manifest": "crates/onnx-runtime-session/Cargo.toml",
+      "source": "crates/onnx-runtime-session/tests/squeeze_symbolic.rs",
+      "target": "test:squeeze_symbolic",
+      "test": "symbolic_squeeze_if_executes_without_intermediate_or_capture_types",
+      "execution_contract": "Source definition requiring positive discovery and exact revision-bound outcomes. Ordinary Native CPU serialized ONNX fixtures; not all-model/device or server-slot acceptance.",
+      "assertions": "Legal serialized If infers a Bool scalar from an explicit Squeeze axis over a symbolic extent without intermediate/capture value_info; true/false outputs match and a nonunit runtime axis refuses.",
+      "source_markers": []
+    },
+    "native_symbolic_squeeze_loop": {
+      "kind": "rust",
+      "package": "onnx-runtime-session",
+      "package_manifest": "crates/onnx-runtime-session/Cargo.toml",
+      "source": "crates/onnx-runtime-session/tests/squeeze_symbolic.rs",
+      "target": "test:squeeze_symbolic",
+      "test": "symbolic_squeeze_loop_executes_without_intermediate_types",
+      "execution_contract": "Source definition requiring positive discovery and exact revision-bound outcomes. Ordinary Native CPU serialized ONNX fixtures; not all-model/device or server-slot acceptance.",
+      "assertions": "Legal serialized Loop consumes the inferred Bool scalar without intermediate value_info; actual three-step and condition-false continuations match their authored values.",
+      "source_markers": []
+    },
+    "native_symbolic_squeeze_empty_rejection": {
+      "kind": "rust",
+      "package": "onnx-runtime-session",
+      "package_manifest": "crates/onnx-runtime-session/Cargo.toml",
+      "source": "crates/onnx-runtime-session/tests/squeeze_symbolic.rs",
+      "target": "test:squeeze_symbolic",
+      "test": "symbolic_squeeze_rejects_nonunit_axis_despite_zero_retained_dimension",
+      "execution_contract": "Source definition requiring positive discovery and exact revision-bound outcomes. Ordinary Native CPU serialized ONNX fixtures; not all-model/device or server-slot acceptance.",
+      "assertions": "Runtime Squeeze accepts the valid unit axis, rejects extent2 even when a retained zero dimension makes both total element counts zero, and remains retryable.",
+      "source_markers": []
+    },
+    "native_unresolved_dtype_error": {
+      "kind": "rust",
+      "package": "onnx-runtime-session",
+      "package_manifest": "crates/onnx-runtime-session/Cargo.toml",
+      "source": "crates/onnx-runtime-session/src/executor/tests.rs",
+      "target": "lib",
+      "test": "executor::tests::ensure_buffer_names_unresolved_dtype_without_claiming_shape_overflow",
+      "execution_contract": "Source definition requiring positive discovery and exact revision-bound outcomes. Ordinary Native CPU serialized ONNX fixtures; not all-model/device or server-slot acceptance.",
+      "assertions": "Actual Native buffer sizing identifies the graph value and Undefined dtype with an actionable type-inference error, rather than claiming an arithmetic shape overflow.",
+      "source_markers": []
+    },
+    "native_explicit_cold_control": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/runtime/native_stream.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_stream::tests::native_explicit_cold_recomputes_the_full_prompt_after_a_warm_none_continuation",
+      "execution_contract": "Actual Native CPU analytical transition over authored transformer/KV; exact revision-bound execution receipt required, not arbitrary model prefix-equivalence or proposer-file acceptance.",
+      "assertions": "An explicit cold_start request with None mode after existing warm state reports zero reused tokens and produces the exact physical KV of an independently fresh full-prompt forward. Mode-option presence alone is not a cold-start request.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_kernel_none_fork": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer_state::tests::native_mtp_local_and_retained_kernels_survive_warm_none_then_fork_and_reenable",
+      "execution_contract": "Actual Native CPU target and seeded head with complete local capsules; revision-bound execution required. Complete proposer portable files, accepted-prefix alignment, Eagle and whole-worker RSS are separate open scope.",
+      "assertions": "For both omitted proposal-local and explicit session-retained kernel policies: actual warm target hit, no head work or state change during explicit None, fork with no lazy synchronization, and reenabled parent/child exact head draw, target CPU KV and owning contents.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_local_abort": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer_state::tests::native_mtp_default_local_cancel_after_real_proposal_restores_initial_kernel_and_retries",
+      "execution_contract": "Actual Native CPU target and seeded head with complete local capsules; revision-bound execution required. Complete proposer portable files, accepted-prefix alignment, Eagle and whole-worker RSS are separate open scope.",
+      "assertions": "After actual default-local head proposal, cancellation publishes nothing, preserves empty logical history, restores the actual initial kernel draw and permits retry with exact independent target KV.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_kernel_metadata": {
+      "kind": "rust",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "source": "crates/onnx-genai-metadata/tests/canonical_speculation.rs",
+      "target": "test:canonical_speculation",
+      "test": "mtp_kernel_lifetime_omission_preserves_each_original_state_contract",
+      "execution_contract": "Typed canonical metadata roundtrip and original lifetime derivation; runtime execution is covered separately.",
+      "assertions": "Omission derives proposal-local or accepted-prefix from its original state; explicit session-retained kernel policy leaves the private proposal-local state unchanged.",
+      "source_markers": []
     },
     "tokenizer_asset_explicit_format": {
       "kind": "rust",
@@ -8619,6 +9546,104 @@
       "assertions": "Metadata keys and tensor names containing NUL are rejected; ordinary string values retain NUL unchanged in both canonical entry points.",
       "source_markers": [
         "gguf_rejects_nul_in_identifiers_but_preserves_string_values"
+      ]
+    },
+    "native_mtp_complete_file": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer_state::tests::native_mtp_state_file_roundtrip_preserves_complete_head_target_and_warm_none",
+      "execution_contract": "Actual Local and session-retained Native MTP complete-frame restart with target/head state; exact revision-bound execution required. Broader accepted-prefix profiles, Eagle, device state and whole-worker RSS remain open.",
+      "assertions": "Loaded MTP remains in the complete file after warm explicit None; source drop, file drop and reenable preserve exact output, head RNG and target KV without prompt replay.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_complete_file_preflight": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer_state::tests::native_mtp_complete_file_rejects_proposer_inventory_before_any_target_payload_and_retries",
+      "execution_contract": "Actual Native CPU complete-frame missing/foreign MTP inventory rejection; exact revision-bound execution required.",
+      "assertions": "A missing head or foreign final schema refuses after JSON and before any target payload byte, leaves target/head/history unchanged and permits a valid retry.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_draft_complete_file": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer::tests::native_engine_draft_complete_frame_restart_warm_none_and_fork_preserve_actual_private_state",
+      "execution_contract": "Actual Native CPU independently loaded target and Draft complete-frame restart and fork; exact revision-bound execution required. Not Eagle or device acceptance.",
+      "assertions": "A dormant loaded Draft retains private prefix, KV, conditioning, cached logits and semantic stream across explicit None, complete file export/import, source drop and independent parent/child continuation.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_draft_complete_file_preflight": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer::tests::native_engine_draft_complete_frame_inventory_refuses_before_target_payload_then_valid_retry",
+      "execution_contract": "Actual Native CPU missing/foreign Draft inventory rejection; exact revision-bound execution required.",
+      "assertions": "Missing Draft or a foreign token-ID vocabulary refuses before target payload reads and preserves live target/private state before a valid retry.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_core_file_quota_replacement": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_decode/state_file_tests.rs",
+      "target": "lib",
+      "test": "native_decode::state_file::tests::complete_file_capture_restore_replaces_legacy_quota_and_keeps_imported_metadata_until_last_owner",
+      "execution_contract": "Actual Native CPU import/capture/restore grant lifetime; exact revision-bound execution required. This does not establish physical CPU binding metadata or whole-worker RSS governance.",
+      "assertions": "Eight complete capture/restore cycles replace rather than accumulate legacy quota, keep imported metadata charged while shared and refund it after the last owner.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_closed_state_capability": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer_state::tests::native_mtp_unimplemented_accepted_prefix_contract_is_not_reinterpreted_or_advertised_as_closed_state",
+      "execution_contract": "Typed valid accepted-private metadata plus actual Native kernel-profile admission; not accepted-prefix Native implementation or completion. Exact revision-bound execution required.",
+      "assertions": "Valid independent head KV declarations preserve omitted accepted-prefix kernel meaning and receive no closed-profile proof. A loaded local-private/accepted-kernel profile rejects Required loading and pre-I/O files/capture/fork while explicit None still executes the ordinary target without head work.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_file_opt_in": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/native_component/execution_state.rs",
+      "target": "lib",
+      "test": "pipeline::native_component::execution_state::tests::mtp_portable_disabled_load_does_not_issue_an_export_identity",
+      "execution_contract": "Actual Native graph load with portable files disabled; exact revision-bound execution required.",
+      "assertions": "Disabled loading does not issue a portable content identity, and export requests name the explicit Required policy needed to opt in.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
       ]
     },
     "jinja_python_arithmetic_rejects_zero_divisors_with_render_context": {
