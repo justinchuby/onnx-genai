@@ -129,6 +129,25 @@ pub trait DeviceAllocator: Send + Sync + Debug {
         align: usize,
     ) -> AllocationReleaseOutcome;
 
+    /// Release backing without retaining this allocation in an idle pool.
+    /// Absence fails without mutation; a pooled `release` result cannot prove
+    /// this stronger boundary. Callers preserve ownership on noncompletion.
+    ///
+    /// # Safety
+    /// Same exact-owner/layout and single-release requirements as `release`.
+    unsafe fn release_backing(
+        &self,
+        _ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> AllocationReleaseOutcome {
+        AllocationReleaseOutcome::failed(format!(
+            "allocator {:?} on {:?} cannot release {bytes} bytes aligned to {align} without idle retention; implement release_backing with truthful physical settlement before using constructor rollback",
+            self,
+            self.device()
+        ))
+    }
+
     fn device(&self) -> DeviceKey;
 
     /// Whether this allocator maps physical memory lazily **and** charges a
@@ -201,6 +220,16 @@ impl DeviceAllocator for HostAllocator {
         crate::AllocationReleaseOutcome::complete(crate::ReleaseAccounting::eager(bytes as u64))
     }
 
+    unsafe fn release_backing(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> AllocationReleaseOutcome {
+        // SAFETY: same exact allocation/layout contract; HostAllocator never pools.
+        unsafe { self.release(ptr, bytes, align) }
+    }
+
     fn device(&self) -> DeviceKey {
         DeviceKey::HOST
     }
@@ -230,6 +259,27 @@ mod tests {
 
         fn device(&self) -> DeviceKey {
             DeviceKey::HOST
+        }
+    }
+
+    #[test]
+    fn unsupported_backing_release_preserves_the_exact_live_allocation() {
+        let allocator: &dyn DeviceAllocator = &EagerOnly;
+        let ptr = allocator.allocate(64, 16).unwrap();
+        // SAFETY: uniquely owned Host allocation with the exact original layout.
+        unsafe {
+            ptr.as_ptr().write_bytes(23, 64);
+            let outcome = allocator.release_backing(ptr, 64, 16);
+            assert!(!outcome.is_complete());
+            assert!(format!("{outcome:?}").contains("cannot release 64 bytes aligned to 16"));
+            assert_eq!(std::slice::from_raw_parts(ptr.as_ptr(), 64), &[23; 64]);
+            // The refused operation did not consume or mutate ownership.
+            assert!(allocator.release(ptr, 64, 16).is_complete());
+        }
+        let ptr = HostAllocator.allocate(64, 16).unwrap();
+        // SAFETY: fresh exact allocation; explicit Host backing release is supported.
+        unsafe {
+            assert!(HostAllocator.release_backing(ptr, 64, 16).is_complete());
         }
     }
 

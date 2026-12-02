@@ -34,12 +34,14 @@ impl HostTensorAllocator {
         let bytes = length.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| SessionError::Internal(format!(
             "host array length {length} with element width {} overflows; reduce the payload length", std::mem::size_of::<T>()
         )))?;
-        let backing = self.zeros(DataType::Uint8, vec![bytes])?;
+        let mut pending =
+            crate::tensor::PendingHostTensor::new(self.zeros(DataType::Uint8, vec![bytes])?);
+        let backing = pending.tensor_mut();
         if !(backing.as_bytes().as_ptr() as usize).is_multiple_of(std::mem::align_of::<T>()) {
             return Err(SessionError::Internal("host array backing is insufficiently aligned; fix the provider's host allocation alignment contract".into()));
         }
         Ok(OwnedHostArray {
-            backing,
+            backing: pending.publish(),
             allocator: self.clone(),
             length,
             element: PhantomData,
@@ -144,6 +146,7 @@ mod tests {
         HostTensorAllocator,
         ProcessMemoryManager,
         Arc<LedgerGovernor>,
+        CpuBufferMemory,
     ) {
         let manager = ProcessMemoryManager::new().unwrap();
         let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
@@ -156,16 +159,21 @@ mod tests {
         let cpu = Arc::new(
             CpuExecutionProvider::initialized_with_resources(
                 CpuMemoryResources::default()
-                    .with_buffer_memory(memory)
+                    .with_buffer_memory(memory.clone())
                     .unwrap(),
             )
             .unwrap(),
         );
-        (HostTensorAllocator::new(cpu).unwrap(), manager, books)
+        (
+            HostTensorAllocator::new(cpu).unwrap(),
+            manager,
+            books,
+            memory,
+        )
     }
     #[test]
     fn grow_denial_preserves_values_and_retry_uses_honest_old_new_peak() {
-        let (context, manager, books) = fixture(24);
+        let (context, manager, books, memory) = fixture(24);
         let mut values = context.array::<f32>(2).unwrap();
         values.as_mut_slice().copy_from_slice(&[1.25, -7.5]);
         let blocker = context.array::<u8>(16).unwrap();
@@ -175,6 +183,9 @@ mod tests {
         drop(blocker);
         values.try_resize(3).unwrap();
         assert_eq!(values.as_slice(), &[1.25, -7.5, 0.0]);
+        assert_eq!(books.used(Tier::Host), 20);
+        assert_eq!(memory.retained_bytes(), 8);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 8);
         assert_eq!(books.used(Tier::Host), 12);
         let copy = values.try_clone().unwrap();
         assert_eq!(books.used(Tier::Host), 24);
@@ -182,12 +193,14 @@ mod tests {
         assert_eq!(copy.as_slice(), &[1.25, -7.5, 0.0]);
         drop(values);
         drop(copy);
+        assert_eq!(books.used(Tier::Host), 24);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 24);
         assert_eq!(manager.process_used(Tier::Host), 0);
         assert!(manager.snapshot().unwrap().allocations.is_empty());
     }
     #[test]
     fn bool_values_and_zero_length_keep_valid_initialized_storage_and_capacity() {
-        let (context, manager, books) = fixture(9);
+        let (context, manager, books, memory) = fixture(9);
         let mut flags = context.array::<bool>(4).unwrap();
         assert_eq!(flags.as_slice(), &[false; 4]);
         flags.as_mut_slice()[2] = true;
@@ -204,12 +217,14 @@ mod tests {
         drop(flags);
         drop(copied);
         drop(empty);
+        assert_eq!(books.used(Tier::Host), 8);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 8);
         assert_eq!(books.used(Tier::Host), 0);
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
     #[test]
     fn explicit_sequence_sources_and_concat_share_real_payload_limit() {
-        let (context, manager, books) = fixture(10);
+        let (context, manager, books, memory) = fixture(10);
         let first =
             crate::sequence::SeqTensor::from_raw_in(&context, DataType::Uint8, vec![3], &[1, 2, 3])
                 .unwrap();
@@ -229,15 +244,20 @@ mod tests {
         drop(sequence);
         drop(first);
         drop(second);
+        assert_eq!(books.used(Tier::Host), 10);
+        assert_eq!(memory.retained_bytes(), 5);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 5);
         assert_eq!(books.used(Tier::Host), 5);
         assert_eq!(result.contiguous_bytes().unwrap(), [1, 2, 3, 9, 8]);
         drop(result);
+        assert_eq!(books.used(Tier::Host), 5);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 5);
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
 
     #[test]
     fn f32_tensor_transfer_keeps_pointer_and_full_funded_capacity() {
-        let (context, manager, books) = fixture(24);
+        let (context, manager, books, memory) = fixture(24);
         let tensor = context
             .from_f32(&[2, 3], &[1., 2., 3., 4., 5., 6.])
             .unwrap();
@@ -248,13 +268,15 @@ mod tests {
         assert_eq!(books.used(Tier::Host), 24);
         assert!(context.array::<u8>(1).is_err());
         drop(array);
+        assert_eq!(books.used(Tier::Host), 24);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 24);
         assert_eq!(books.used(Tier::Host), 0);
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
 
     #[test]
     fn invalid_strided_span_rejects_before_allocation_with_original_owner_intact() {
-        let (context, manager, books) = fixture(32);
+        let (context, manager, books, memory) = fixture(32);
         let mut source = context.from_f32(&[2, 2], &[1., 2., 3., 4.]).unwrap();
         for strides in [vec![i64::MAX, i64::MAX], vec![-2, 1], vec![3, 1]] {
             source.layout = onnx_runtime_ir::TensorLayout::strided(strides);
@@ -268,6 +290,8 @@ mod tests {
         source.layout = onnx_runtime_ir::TensorLayout::contiguous();
         assert_eq!(source.try_as_slice_f32().unwrap(), &[1., 2., 3., 4.]);
         drop(source);
+        assert_eq!(books.used(Tier::Host), 16);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 16);
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
 }

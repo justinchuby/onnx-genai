@@ -769,6 +769,17 @@ impl DeviceAllocator for LargeAllocCache {
         unsafe { self.inner.release(ptr, bytes, align) }
     }
 
+    unsafe fn release_backing(
+        &self,
+        ptr: NonNull<u8>,
+        bytes: usize,
+        align: usize,
+    ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
+        // SAFETY: forward the exact unique allocation; bypass only this cache,
+        // and require the inner mechanism to prove its stronger release too.
+        unsafe { self.inner.release_backing(ptr, bytes, align) }
+    }
+
     fn device(&self) -> DeviceKey {
         self.inner.device()
     }
@@ -789,6 +800,34 @@ mod tests {
 
     fn cache() -> LargeAllocCache {
         LargeAllocCache::with_floor(DEFAULT_CACHE_BUDGET_BYTES, TEST_FLOOR)
+    }
+
+    #[test]
+    fn required_backing_release_bypasses_raw_cache_without_trimming_other_blocks() {
+        let cache = cache();
+        let bytes = TEST_FLOOR;
+        let idle = cache.allocate(bytes, 64).unwrap();
+        let failed = cache.allocate(bytes, 64).unwrap();
+        // SAFETY: both exact unique allocations came from this cache.
+        unsafe {
+            assert!(cache.release(idle, bytes, 64).is_complete());
+        }
+        assert_eq!(cache.stats().retained_bytes, bytes as u64);
+        // SAFETY: failed is still uniquely live with this exact layout.
+        unsafe {
+            assert!(cache.release_backing(failed, bytes, 64).is_complete());
+        }
+        assert_eq!(cache.stats().retained_bytes, bytes as u64);
+        let reused = cache.allocate(bytes, 64).unwrap();
+        assert_eq!(
+            reused, idle,
+            "physical rollback must not flush unrelated warm storage"
+        );
+        // SAFETY: reused was removed from idle and is uniquely live again.
+        unsafe {
+            assert!(cache.release_backing(reused, bytes, 64).is_complete());
+        }
+        assert_eq!(cache.stats().retained_bytes, 0);
     }
 
     #[test]

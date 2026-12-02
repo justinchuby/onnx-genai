@@ -592,6 +592,24 @@ pub(crate) struct CudaSealedAllocation {
     observer: Arc<dyn ReleaseObserver>,
 }
 
+/// CUDA's physical pool has no per-owner nonretaining release operation yet.
+/// Never silently weaken a stronger request into ordinary pooled settlement.
+/// No device memory is touched here; unproven/pending work remains quarantined.
+fn require_supported_retirement(
+    ownership: BoundBufferOwnership,
+    require_backing_release: bool,
+) -> Result<BoundBufferOwnership> {
+    if !require_backing_release {
+        return Ok(ownership);
+    }
+    let identity = ownership.owner().identity();
+    let outcome = prepare_native_release(ownership)?
+        .quarantine(onnx_runtime_memory_api::QuarantineReason::AllocatorRefused);
+    Err(EpError::KernelFailed(format!(
+        "cuda_ep: allocation {identity:?} requires backing release, but the CUDA physical pool does not support ordered nonretaining retirement; original ownership remains funded in quarantine ({outcome:?}). Implement the pool's per-owner physical-release path before retrying this operation; inspect process memory quarantine before recreating the provider process"
+    )))
+}
+
 impl CudaSealedAllocation {
     pub(crate) fn launch_ptr(
         &self,
@@ -619,6 +637,7 @@ impl CudaSealedAllocation {
         if let Some(runtime) = self.runtime.upgrade() {
             runtime.invalidate_interleaved_for(cuptr(buffer.as_ptr()), buffer.len());
         }
+        let require_backing_release = buffer.requires_backing_release();
         let ownership = buffer.into_bound_ownership().map_err(|foreign| {
             EpError::KernelFailed(format!(
                 "cuda_ep: sealed allocation at {:#x} lost binding-issued ownership; retaining it \
@@ -634,6 +653,7 @@ impl CudaSealedAllocation {
                 ownership.owner().identity()
             )));
         }
+        let ownership = require_supported_retirement(ownership, require_backing_release)?;
         enqueue_native_release(&queue, ownership, Arc::clone(&self.observer)).map_err(|source| {
             EpError::Backend {
                 operation: "retire sealed CUDA allocation through its provider queue",
@@ -1250,7 +1270,9 @@ impl CudaAllocationDomain {
         if buffer.is_borrowed() {
             return Ok(());
         }
+        let required = buffer.requires_backing_release();
         let ownership = self.take_owned(buffer)?;
+        let ownership = require_supported_retirement(ownership, required)?;
         enqueue_native_release(&self.release_queue, ownership, self.release_accounting())
     }
 
@@ -6570,7 +6592,13 @@ extern "C" __global__ void spin_delay(long long spin) {
     #[derive(Debug)]
     struct WorkspaceTestPin;
 
-    fn managed_host_workspace(bytes: usize) -> WorkspaceAllocation {
+    fn managed_host_workspace_with_funding(
+        bytes: usize,
+    ) -> (
+        WorkspaceAllocation,
+        onnx_runtime_memory_governor::ProcessMemoryManager,
+        Arc<onnx_runtime_memory_governor::LedgerGovernor>,
+    ) {
         use onnx_runtime_memory_api::{DeviceKey, HostAllocator, MemoryRole, Tier};
         use onnx_runtime_memory_governor::{
             AllocationPublication, AllocationRequest, LeaseLedger, LedgerGovernor, MemoryGovernor,
@@ -6592,7 +6620,7 @@ extern "C" __global__ void spin_delay(long long spin) {
                 DeviceKey::HOST,
                 "test authority",
                 Arc::new(WorkspaceTestPin),
-                governor as Arc<dyn MemoryGovernor + Send + Sync>,
+                governor.clone() as Arc<dyn MemoryGovernor + Send + Sync>,
             )
             .unwrap();
         let holder = manager
@@ -6621,10 +6649,51 @@ extern "C" __global__ void spin_delay(long long spin) {
                 AllocationPublication::exclusive(bytes as u64, bytes as u64, bytes as u64),
             )
             .unwrap();
-        WorkspaceAllocation::new(DeviceBuffer::from_managed_allocation(
-            Box::new(owner),
-            DeviceId::cpu(),
-        ))
+        (
+            WorkspaceAllocation::new(DeviceBuffer::from_managed_allocation(
+                Box::new(owner),
+                DeviceId::cpu(),
+            )),
+            manager,
+            governor,
+        )
+    }
+
+    fn managed_host_workspace(bytes: usize) -> WorkspaceAllocation {
+        managed_host_workspace_with_funding(bytes).0
+    }
+
+    #[test]
+    fn unsupported_nonretaining_retirement_preserves_host_fixture_funding_in_quarantine() {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::{ManagedAllocationState, MemoryGovernor};
+        let (workspace, manager, books) = managed_host_workspace_with_funding(64);
+        let buffer = workspace.into_buffer();
+        let owner = buffer.into_bound_ownership().unwrap();
+        let owner = require_supported_retirement(owner, false).unwrap();
+        let BoundBufferOwnership::Managed(owner) = owner else {
+            panic!("fixture lost actual managed owner");
+        };
+        assert!(owner.release_now().unwrap().is_complete());
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+
+        let (mut workspace, manager, books) = managed_host_workspace_with_funding(64);
+        workspace.buffer_mut().require_backing_release();
+        let buffer = workspace.into_buffer();
+        let required = buffer.requires_backing_release();
+        let owner = buffer.into_bound_ownership().unwrap();
+        let error = require_supported_retirement(owner, required).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("CUDA physical pool does not support ordered nonretaining retirement")
+        );
+        assert_eq!(books.used(Tier::Host), 64);
+        assert_eq!(manager.process_used(Tier::Host), 64);
+        let allocations = manager.snapshot().unwrap().allocations;
+        assert_eq!(allocations.len(), 1);
+        assert_eq!(allocations[0].state, ManagedAllocationState::Quarantined);
     }
 
     fn release_managed_workspace(workspace: WorkspaceAllocation) {

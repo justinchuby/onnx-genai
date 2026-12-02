@@ -86,10 +86,10 @@ pub use kernel::{
 };
 pub use onnx_runtime_optimizer::OptimizationPass as OptimizerPass;
 pub use provider::{
-    ArgmaxTieBreak, BoundBufferOwnership, CaptureRegionShapeStatus, DeviceBuffer, DeviceGraphOwner,
-    DeviceGraphSlot, DeviceGraphToken, DeviceValidationCompletion, DeviceValidationOwner,
-    DeviceValidationRegistration, DeviceValidationToken, EpConfig, EpId, ExecutionProvider,
-    ExecutorArtifactGeneration, ExecutorArtifactPending, ExecutorArtifactPolicy,
+    ArgmaxTieBreak, BoundBufferOwnership, BufferRetirement, CaptureRegionShapeStatus, DeviceBuffer,
+    DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken, DeviceValidationCompletion,
+    DeviceValidationOwner, DeviceValidationRegistration, DeviceValidationToken, EpConfig, EpId,
+    ExecutionProvider, ExecutorArtifactGeneration, ExecutorArtifactPending, ExecutorArtifactPolicy,
     ExecutorArtifactProviderId, ExecutorArtifactReadinessEpoch, ExecutorArtifactReport,
     ExecutorArtifactRequirementState, ExecutorArtifactState, ExecutorArtifactUseGuard,
     ExecutorInstanceId, ExecutorKernelScope, ExecutorRouteResidencyConfig, Fence,

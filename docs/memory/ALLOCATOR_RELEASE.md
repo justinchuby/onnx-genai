@@ -37,6 +37,38 @@ released even when ownership remains unresolved, so subsequent growth does not
 wait forever behind the failed operation. Known residual mappings continue to
 use their reported retained byte count.
 
+## Reuse and unpublished rollback
+
+Ordinary retirement may transfer a completed allocation into a funded idle
+pool. Unpublished constructor rollback instead requests backing release for its
+exact original allocation. `DeviceAllocator::release_backing` supplies this
+stronger boundary: its default refuses without mutation, rather than treating a
+possibly pooled `release` as evidence. `HostAllocator` frees the original
+allocation; `LargeAllocCache` bypasses its own retention and forwards the strong
+request to its inner allocator. It does not flush unrelated idle blocks.
+
+`DeviceBuffer` carries an opaque, one-way `BufferRetirement` intent. Marking a
+buffer does not prove completion, change borrowed ownership, or bypass device
+fences. Forwarding execution providers pass the original buffer unchanged. CPU
+reads the intent before extracting managed ownership, bypassing both activation
+and workspace reuse when requested. A workspace adapter that would reconstruct
+a reusable descriptor refuses an already marked owner without taking it.
+Raw ownership escape returns the intent alongside the allocation; restoring it
+cannot clear a stronger requirement.
+
+Host tensor construction and executor initialization retain provisional guards
+until validation and upload/fill succeed. Errors and unwind mark only their own
+unpublished buffers. Existing unsafe-completion paths still quarantine the
+original owner and its charge. Successfully published tensor/array retirement
+remains eligible for reuse: tests first account for funded idle backing and then
+explicitly trim it before asserting physical release. Failure rollback retains
+its physical-zero and exact-quarantine checks.
+
+CUDA currently rejects the stronger request with retained, funded quarantine;
+its physical pool still needs ordered, per-owner nonretaining retirement.
+Ordinary CUDA retirement retains its existing deferred fence ordering. This
+limitation is not proof of CUDA physical rollback support.
+
 ## ONNX Runtime allocator callbacks
 
 Host allocations keep their lease in an aligned Host header. Successful Host
@@ -61,7 +93,8 @@ allocator is still outside it: global memory limits and memory counters do not
 supply allocation ownership or permit a refund. The real MLX correctness test is
 not evidence that its internal GPU payloads have been funded by this interface.
 
-The legacy `LargeAllocCache` is an ordinary system-Host optimization, not a
-governed retained-payload pool. Migrating that retained backing into a funded
-owner pool without losing its measured reuse path remains separate work. This
-change does not prove that every cached physical byte is governed.
+The raw `LargeAllocCache` remains an ordinary system-Host optimization. Managed
+CPU domains instead use `HostPayloadCache` over uncached Host backing, retaining
+the actual original owner and charge, including for small outputs. Standalone
+raw allocations and managed payloads keep distinct policies; this does not
+prove that every cached physical byte in the process is governed.

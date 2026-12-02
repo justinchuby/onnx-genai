@@ -16,6 +16,7 @@ struct Observations {
     fail_sync: AtomicBool,
     fail_release: AtomicBool,
     fail_unregister: AtomicBool,
+    fail_register: AtomicBool,
 }
 struct RegistrationState(Arc<Observations>);
 impl Drop for RegistrationState {
@@ -24,7 +25,7 @@ impl Drop for RegistrationState {
     }
 }
 struct ObservedCpu {
-    cpu: CpuExecutionProvider,
+    cpu: Arc<dyn ExecutionProvider>,
     observed: Arc<Observations>,
 }
 impl ExecutionProvider for ObservedCpu {
@@ -38,10 +39,14 @@ impl ExecutionProvider for ObservedCpu {
         self.cpu.device_id()
     }
     fn initialize(&mut self, config: &EpConfig) -> onnx_runtime_ep_api::Result<()> {
-        self.cpu.initialize(config)
+        Arc::get_mut(&mut self.cpu)
+            .ok_or_else(|| EpError::KernelFailed("fixture CPU initialization requires exclusive provider ownership; initialize before sharing the wrapper".into()))?
+            .initialize(config)
     }
     fn shutdown(&mut self) -> onnx_runtime_ep_api::Result<()> {
-        self.cpu.shutdown()
+        Arc::get_mut(&mut self.cpu)
+            .ok_or_else(|| EpError::KernelFailed("fixture CPU shutdown requires exclusive provider ownership; release wrapper aliases first".into()))?
+            .shutdown()
     }
     fn supports_op(
         &self,
@@ -111,6 +116,11 @@ impl ExecutionProvider for ObservedCpu {
     fn register_device_validation_owner(
         &self,
     ) -> onnx_runtime_ep_api::Result<DeviceValidationRegistration> {
+        if self.observed.fail_register.load(Ordering::SeqCst) {
+            return Err(EpError::KernelFailed(
+                "injected validation registration refusal".into(),
+            ));
+        }
         Ok(DeviceValidationRegistration::new(
             onnx_runtime_ep_api::DeviceValidationOwner::new(),
             RegistrationState(self.observed.clone()),
@@ -136,6 +146,21 @@ struct Fixture {
     books: Arc<LedgerGovernor>,
     observed: Arc<Observations>,
 }
+fn spec() -> DeviceBindingSpec {
+    DeviceBindingSpec {
+        input_name: "state".into(),
+        bind_input: true,
+        output_name: None,
+        dtype: DataType::Uint8,
+        physical_shape: vec![64],
+        logical_shape: vec![64],
+        expose_logical_input_shape: false,
+        decode_freeze_safe_mask: false,
+        fixed_physical_strides: false,
+        allocation_bytes: None,
+        committed_ranges: None,
+    }
+}
 fn fixture() -> Fixture {
     let manager = ProcessMemoryManager::new().unwrap();
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
@@ -154,22 +179,10 @@ fn fixture() -> Fixture {
     let observed = Arc::new(Observations::default());
     let binding = DeviceIoBinding::allocate(
         Arc::new(ObservedCpu {
-            cpu,
+            cpu: Arc::new(cpu),
             observed: observed.clone(),
         }),
-        DeviceBindingSpec {
-            input_name: "state".into(),
-            bind_input: true,
-            output_name: None,
-            dtype: DataType::Uint8,
-            physical_shape: vec![64],
-            logical_shape: vec![64],
-            expose_logical_input_shape: false,
-            decode_freeze_safe_mask: false,
-            fixed_physical_strides: false,
-            allocation_bytes: None,
-            committed_ranges: None,
-        },
+        spec(),
     )
     .unwrap();
     Fixture {
@@ -179,6 +192,106 @@ fn fixture() -> Fixture {
         books,
         observed,
     }
+}
+
+#[test]
+fn validation_registration_failure_releases_only_its_unpublished_original_backing() {
+    let Fixture {
+        binding,
+        memory,
+        manager,
+        books,
+        observed,
+    } = fixture();
+    let identity = binding.buffer().managed_owner().unwrap().identity();
+    let idle = binding.allocator.allocate(16, 64).unwrap();
+    binding.allocator.deallocate(idle).unwrap();
+    assert_eq!(memory.retained_bytes(), 16);
+    assert_eq!(books.used(Tier::Host), 80);
+    let outer = Arc::new(Observations::default());
+    outer.fail_register.store(true, Ordering::SeqCst);
+    // Two transparent provider layers must carry the exact marked owner to
+    // the real allocator; neither layer knows the CPU cache policy.
+    let forwarding = Arc::new(ObservedCpu {
+        cpu: Arc::clone(&binding.allocator),
+        observed: outer.clone(),
+    });
+    let error = DeviceIoBinding::allocate(forwarding, spec()).unwrap_err();
+    assert_eq!(outer.deallocations.load(Ordering::SeqCst), 1);
+    assert_eq!(observed.deallocations.load(Ordering::SeqCst), 2);
+    assert!(
+        error
+            .to_string()
+            .contains("validation registration refusal")
+    );
+    assert_eq!(
+        memory.retained_bytes(),
+        16,
+        "constructor rollback must not trim unrelated idle"
+    );
+    assert_eq!(books.used(Tier::Host), 80);
+    assert_eq!(manager.process_used(Tier::Host), 80);
+    let snapshot = manager.snapshot().unwrap();
+    assert_eq!(snapshot.allocations.len(), 2);
+    assert!(
+        snapshot
+            .allocations
+            .iter()
+            .any(|allocation| allocation.identity == identity)
+    );
+    drop(binding);
+    assert_eq!(
+        books.used(Tier::Host),
+        80,
+        "normal published retirement remains funded idle"
+    );
+    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 80);
+    assert_eq!(books.used(Tier::Host), 0);
+    assert!(manager.snapshot().unwrap().allocations.is_empty());
+}
+
+#[test]
+fn validation_registration_and_release_failure_keep_both_causes_and_exact_quarantine() {
+    let Fixture {
+        binding,
+        memory,
+        manager,
+        books,
+        observed,
+    } = fixture();
+    observed.fail_register.store(true, Ordering::SeqCst);
+    observed.fail_release.store(true, Ordering::SeqCst);
+    let error = DeviceIoBinding::allocate(Arc::clone(&binding.allocator), spec()).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("validation registration refusal"),
+        "{message}"
+    );
+    assert!(message.contains("structured release refusal"), "{message}");
+    assert!(
+        std::error::Error::source(&error)
+            .unwrap()
+            .to_string()
+            .contains("validation registration refusal")
+    );
+    assert_eq!(
+        memory.retained_bytes(),
+        0,
+        "failed release cannot become idle reuse"
+    );
+    assert_eq!(books.used(Tier::Host), 128);
+    assert_eq!(manager.process_used(Tier::Host), 128);
+    observed.fail_release.store(false, Ordering::SeqCst);
+    drop(binding);
+    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 64);
+    assert_eq!(books.used(Tier::Host), 64);
+    let allocations = manager.snapshot().unwrap().allocations;
+    assert_eq!(allocations.len(), 1);
+    assert_eq!(allocations[0].charged_bytes, 64);
+    assert_eq!(
+        allocations[0].state,
+        onnx_runtime_memory_governor::ManagedAllocationState::Quarantined
+    );
 }
 
 #[test]

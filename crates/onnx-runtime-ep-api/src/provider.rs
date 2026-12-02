@@ -571,6 +571,23 @@ pub struct EpConfig {
     pub options: std::collections::HashMap<String, String>,
 }
 
+/// One-way retirement intent. It requests actual backing release, never proves
+/// completion or permits bypassing device fences and structured quarantine.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BufferRetirement {
+    require_backing_release: bool,
+}
+impl BufferRetirement {
+    /// Restore an escaped intent without allowing a stricter owner to become
+    /// reusable. Raw ownership adapters must carry this with their owner.
+    pub fn restore(self, buffer: &mut DeviceBuffer) {
+        buffer.retirement.require_backing_release |= self.require_backing_release;
+    }
+    pub fn requires_backing_release(self) -> bool {
+        self.require_backing_release
+    }
+}
+
 /// An owning handle to a single device allocation.
 ///
 /// # Ownership & lifetime
@@ -629,6 +646,7 @@ pub struct EpConfig {
 /// See the `Send`/`Sync` impls below for the exact invariant.
 #[derive(Debug)]
 pub struct DeviceBuffer {
+    retirement: BufferRetirement,
     device: DeviceId,
     size: usize,
     align: usize,
@@ -724,6 +742,7 @@ impl DeviceBuffer {
             size,
             align,
             ptr: NonNull::new(ptr).expect("DeviceBuffer::from_raw_parts: null pointer"),
+            retirement: BufferRetirement::default(),
             owner: BufferOwner::Owned,
         }
     }
@@ -767,6 +786,7 @@ impl DeviceBuffer {
             size,
             align,
             ptr: NonNull::new(ptr).expect("DeviceBuffer::from_borrowed_parts: null pointer"),
+            retirement: BufferRetirement::default(),
             owner: BufferOwner::Borrowed,
         }
     }
@@ -798,8 +818,19 @@ impl DeviceBuffer {
             size,
             align,
             ptr: NonNull::new(ptr)?,
+            retirement: BufferRetirement::default(),
             owner: BufferOwner::BorrowedMut,
         })
+    }
+
+    /// Forbid retaining this allocation in an idle reuse cache on retirement.
+    /// This is monotonic and does not authorize releasing borrowed memory or
+    /// skipping pending-work barriers. Forward the original buffer to its EP.
+    pub fn require_backing_release(&mut self) {
+        self.retirement.require_backing_release = true;
+    }
+    pub fn requires_backing_release(&self) -> bool {
+        self.retirement.requires_backing_release()
     }
 
     /// Whether this handle merely *borrows* (aliases) foreign memory rather than
@@ -830,6 +861,7 @@ impl DeviceBuffer {
             align,
             ptr: NonNull::new(ptr.as_ptr().cast::<c_void>())
                 .expect("an owning allocation holds a non-null address"),
+            retirement: BufferRetirement::default(),
             owner: BufferOwner::Bound(Box::new(owner)),
         }
     }
@@ -850,6 +882,7 @@ impl DeviceBuffer {
             align,
             ptr: NonNull::new(ptr.as_ptr().cast::<c_void>())
                 .expect("a managed allocation holds a non-null address"),
+            retirement: BufferRetirement::default(),
             owner: BufferOwner::Managed(owner),
         }
     }
@@ -890,6 +923,9 @@ impl DeviceBuffer {
     }
 
     /// Consume the handle and recover its complete binding-issued ownership.
+    /// Providers must read retirement intent before this final-release boundary.
+    /// An adapter reconstructing a buffer must preserve that intent; the raw
+    /// escape below returns it explicitly alongside the owner.
     ///
     /// This is the only way a bound buffer's ownership leaves the handle, and it
     /// is what a provider's `deallocate` calls before preparing or deferring the
@@ -943,7 +979,9 @@ impl DeviceBuffer {
     /// [`DeviceBuffer::from_raw_parts`]. For a **borrowed** buffer (see
     /// [`DeviceBuffer::from_borrowed_parts`]) the pointer must **not** be freed;
     /// check [`is_borrowed`](DeviceBuffer::is_borrowed) first if the caller
-    /// intends to free.
+    /// intends to free. This pointer-only escape is for final raw release;
+    /// reconstruction must use `into_raw_with_bound_ownership` to retain the
+    /// one-way retirement intent too.
     ///
     /// # Panics
     ///
@@ -973,13 +1011,24 @@ impl DeviceBuffer {
     /// be: the caller receives the address and the generation-checked ownership
     /// in the same step, so the release obligation travels with the pointer
     /// instead of being dropped on the floor. `None` means the buffer was raw
-    /// owning or borrowed and the historical raw contract applies.
-    pub fn into_raw_with_bound_ownership(self) -> (*mut c_void, Option<BoundBufferOwnership>) {
+    /// owning or borrowed and the raw contract applies. The returned retirement
+    /// intent must be restored if the caller reconstructs a buffer.
+    pub fn into_raw_with_bound_ownership(
+        self,
+    ) -> (*mut c_void, Option<BoundBufferOwnership>, BufferRetirement) {
         let ptr = self.ptr.as_ptr();
         match self.owner {
-            BufferOwner::Bound(owner) => (ptr, Some(BoundBufferOwnership::Binding(owner))),
-            BufferOwner::Managed(owner) => (ptr, Some(BoundBufferOwnership::Managed(owner))),
-            _ => (ptr, None),
+            BufferOwner::Bound(owner) => (
+                ptr,
+                Some(BoundBufferOwnership::Binding(owner)),
+                self.retirement,
+            ),
+            BufferOwner::Managed(owner) => (
+                ptr,
+                Some(BoundBufferOwnership::Managed(owner)),
+                self.retirement,
+            ),
+            _ => (ptr, None, self.retirement),
         }
     }
 }
@@ -2042,7 +2091,9 @@ pub trait ExecutionProvider: Send + Sync {
         buffer.len()
     }
 
-    /// Free device memory.
+    /// Retire owned device memory. If `requires_backing_release` is set, bypass
+    /// idle reuse while preserving synchronization/deferred release and
+    /// quarantine. Borrowed handles remain non-owning regardless of intent.
     fn deallocate(&self, buffer: DeviceBuffer) -> Result<()>;
 
     /// Wait until releases previously accepted by [`Self::deallocate`] have
@@ -2937,6 +2988,55 @@ mod tests {
 
     fn _assert_send_sync<T: Send + Sync>() {}
 
+    #[test]
+    fn backing_release_intent_survives_raw_escape_and_cannot_be_cleared() {
+        let mut buffer = host_alloc(32, 1);
+        assert!(!buffer.requires_backing_release());
+        buffer.require_backing_release();
+        let buffer = buffer
+            .into_bound_ownership()
+            .expect_err("raw owner remains intact");
+        assert!(buffer.requires_backing_release());
+        let (ptr, owner, retirement) = buffer.into_raw_with_bound_ownership();
+        assert!(owner.is_none());
+        assert!(retirement.requires_backing_release());
+        // SAFETY: reconstruct the exact unique raw allocation just escaped.
+        let mut restored = unsafe { DeviceBuffer::from_raw_parts(ptr, DeviceId::cpu(), 32, 1) };
+        retirement.restore(&mut restored);
+        BufferRetirement::default().restore(&mut restored);
+        assert!(
+            restored.requires_backing_release(),
+            "a weaker intent cannot re-enable reuse"
+        );
+        let ptr = restored.into_raw();
+        // SAFETY: host_alloc leaked this exact Box<[u8]>; release exactly once.
+        unsafe {
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                ptr.cast::<u8>(),
+                32,
+            )));
+        }
+
+        let mut storage = [7u8; 8];
+        // SAFETY: storage remains live and exclusively borrowed through retirement.
+        let mut borrowed = unsafe {
+            DeviceBuffer::from_borrowed_mut_parts(
+                storage.as_mut_ptr().cast(),
+                DeviceId::cpu(),
+                8,
+                1,
+            )
+        }
+        .unwrap();
+        borrowed.require_backing_release();
+        assert!(
+            borrowed.is_borrowed(),
+            "retirement intent never grants ownership"
+        );
+        assert!(borrowed.into_bound_ownership().is_err());
+        assert_eq!(storage, [7; 8]);
+    }
+
     /// Leak a boxed byte slice as a stand-in host allocation.
     fn host_alloc(size: usize, align: usize) -> DeviceBuffer {
         let boxed = vec![0u8; size].into_boxed_slice();
@@ -3392,7 +3492,8 @@ mod tests {
             let ownership = match escape {
                 0 => buffer.into_bound_ownership().expect("managed ownership"),
                 _ => {
-                    let (ptr, ownership) = buffer.into_raw_with_bound_ownership();
+                    let (ptr, ownership, retirement) = buffer.into_raw_with_bound_ownership();
+                    assert!(!retirement.requires_backing_release());
                     assert_eq!(ptr, address.as_ptr().cast());
                     ownership.unwrap()
                 }
@@ -3663,20 +3764,30 @@ mod tests {
         let binding = host_binding();
         let owner = binding.allocate_owning(128, 16).expect("owning allocation");
         let expected = owner.as_ptr().as_ptr() as usize;
-        let buffer = DeviceBuffer::from_owning_allocation(owner, DeviceId::cpu());
-        let (ptr, owner) = buffer.into_raw_with_bound_ownership();
+        let mut buffer = DeviceBuffer::from_owning_allocation(owner, DeviceId::cpu());
+        buffer.require_backing_release();
+        let (ptr, owner, retirement) = buffer.into_raw_with_bound_ownership();
+        assert!(retirement.requires_backing_release());
         assert_eq!(ptr as usize, expected);
         let BoundBufferOwnership::Binding(owner) =
             owner.expect("the release obligation travels with the pointer")
         else {
             panic!("plain binding owner changed representation");
         };
+        let mut restored = DeviceBuffer::from_owning_allocation(*owner, DeviceId::cpu());
+        retirement.restore(&mut restored);
+        BufferRetirement::default().restore(&mut restored);
+        assert!(restored.requires_backing_release());
+        let BoundBufferOwnership::Binding(owner) = restored.into_bound_ownership().unwrap() else {
+            panic!("restored binding owner changed representation");
+        };
         assert!(owner.release_now().expect("release").is_complete());
 
         // A raw-owning buffer keeps the historical contract: no owner, and the
         // caller still owes the free.
         let raw = host_alloc(32, 8);
-        let (ptr, owner) = raw.into_raw_with_bound_ownership();
+        let (ptr, owner, retirement) = raw.into_raw_with_bound_ownership();
+        assert!(!retirement.requires_backing_release());
         assert!(owner.is_none());
         // SAFETY: reconstruct the exact `Box<[u8]>` leaked in `host_alloc`.
         unsafe {

@@ -341,6 +341,16 @@ mod error {
         ExternalBuffer { binding: String, reason: String },
 
         #[error(
+            "device binding '{binding}' validation registration failed: {initialization}; releasing its unpublished backing also failed: {cleanup}; original ownership remains retained or quarantined, so inspect the provider's release diagnostics before recreating its context"
+        )]
+        DeviceBindingRollbackFailed {
+            binding: String,
+            #[source]
+            initialization: Box<onnx_runtime_ep_api::EpError>,
+            cleanup: Box<onnx_runtime_ep_api::EpError>,
+        },
+
+        #[error(
             "op {op} produced {got} data-dependent output shape(s) but has {expected} output(s)"
         )]
         OutputShapeCountMismatch {
