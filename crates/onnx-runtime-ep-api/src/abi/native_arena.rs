@@ -59,7 +59,7 @@ fn failure(operation: &str, status: i32, message: &[c_char]) -> EpError {
     let bytes: Vec<u8> = message
         .iter()
         .take_while(|&&b| b != 0)
-        .map(|&b| b as u8)
+        .map(|&b| b.to_ne_bytes()[0])
         .collect();
     EpError::KernelFailed(format!(
         "native arena {operation} returned status {status}: {}; check backend capability, requested capacity and registered funding source",
@@ -434,5 +434,17 @@ mod tests {
         assert_eq!(manager.process_used(Tier::Host), 0);
         assert!(manager.snapshot().unwrap().external_capacities.is_empty());
         manager.remove_authority(&authority).unwrap();
+    }
+    #[test]
+    fn native_error_preserves_utf8_and_stops_at_nul_on_signed_or_unsigned_c_char() {
+        let bytes = b"caf\xc3\xa9\0ignored";
+        let message: Vec<c_char> = bytes
+            .iter()
+            .map(|&byte| c_char::from_ne_bytes([byte]))
+            .collect();
+        let error = failure("create", 9, &message).to_string();
+        assert!(error.contains("café"));
+        assert!(!error.contains("ignored"));
+        assert!(error.contains("create") && error.contains("registered funding source"));
     }
 }
