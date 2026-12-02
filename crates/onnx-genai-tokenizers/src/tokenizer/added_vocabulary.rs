@@ -8,6 +8,89 @@ use regex::Regex;
 use serde::{ser::SerializeSeq, Deserialize, Serialize, Serializer};
 use std::sync::LazyLock;
 
+/// Whitespace consumed by an explicit added-token rule. ASCII follows C's
+/// six whitespace bytes, including vertical tab; Unicode preserves HF defaults.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AddedTokenWhitespace {
+    #[default]
+    Unicode,
+    Ascii,
+}
+impl AddedTokenWhitespace {
+    fn is_unicode(&self) -> bool {
+        *self == Self::Unicode
+    }
+    fn left(self, text: &str) -> crate::Result<usize> {
+        if self == Self::Unicode {
+            return Ok(space_leftmost_at_end(text));
+        }
+        let bytes = text.as_bytes();
+        let mut end = bytes.len();
+        while end > 0 {
+            let start = end.saturating_sub(64);
+            charge_ascii_scan(end - start)?;
+            for offset in (start..end).rev() {
+                if !Self::ascii_space(bytes[offset]) {
+                    return Ok(offset + 1);
+                }
+            }
+            end = start;
+        }
+        Ok(0)
+    }
+    fn right(self, text: &str) -> crate::Result<usize> {
+        if self == Self::Unicode {
+            return Ok(space_rightmost_at_start(text));
+        }
+        let bytes = text.as_bytes();
+        let mut start = 0;
+        while start < bytes.len() {
+            let end = start.saturating_add(64).min(bytes.len());
+            charge_ascii_scan(end - start)?;
+            for (offset, &byte) in bytes.iter().enumerate().take(end).skip(start) {
+                if !Self::ascii_space(byte) {
+                    return Ok(offset);
+                }
+            }
+            start = end;
+        }
+        Ok(bytes.len())
+    }
+    fn ascii_space(byte: u8) -> bool {
+        matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 11 | 12)
+    }
+}
+
+fn charge_ascii_scan(bytes: usize) -> crate::Result<()> {
+    #[cfg(feature = "fancy-regex")]
+    fancy_regex::budget::charge_external_work(bytes)?;
+    #[cfg(not(feature = "fancy-regex"))]
+    let _ = bytes; // This build has no entered managed matcher work authority.
+    Ok(())
+}
+
+#[derive(Debug)]
+struct StripWorkError {
+    id: u32,
+    side: &'static str,
+    source: crate::Error,
+}
+impl std::fmt::Display for StripWorkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "added token ID {} {} failed: {}; shorten the input/whitespace run or provide matching caller work budget",
+            self.id, self.side, self.source
+        )
+    }
+}
+impl std::error::Error for StripWorkError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
 /// Represent a token added by the user on top of the existing Model vocabulary.
 /// AddedToken can be configured to specify the behavior they should have in various situations
 /// like:
@@ -23,6 +106,8 @@ pub struct AddedToken {
     pub lstrip: bool,
     /// Whether this token should strip whitespaces on its right
     pub rstrip: bool,
+    #[serde(default, skip_serializing_if = "AddedTokenWhitespace::is_unicode")]
+    pub strip_whitespace: AddedTokenWhitespace,
     /// Whether this token should be normalized
     pub normalized: bool,
     /// Whether this token is special
@@ -61,6 +146,12 @@ impl AddedToken {
         self.rstrip = rstrip;
         self
     }
+    /// Select the explicit whitespace domain used by lstrip and rstrip.
+    #[must_use]
+    pub fn strip_whitespace(mut self, domain: AddedTokenWhitespace) -> Self {
+        self.strip_whitespace = domain;
+        self
+    }
     /// Specify whether this token should be normalized and match against its normalized
     /// version in the input text.
     #[must_use]
@@ -82,6 +173,7 @@ impl Default for AddedToken {
             single_word: false,
             lstrip: false,
             rstrip: false,
+            strip_whitespace: AddedTokenWhitespace::Unicode,
             normalized: true,
             special: false,
         }
@@ -427,9 +519,13 @@ impl AddedVocabulary {
     /// This method returns a list "splits", each of them being a pair of Offsets
     /// and an optional ID if it is an AddedToken.
     /// The list of splits cover the entire input string.
-    fn find_matches(&self, sentence: &str, split_re: &MatchingSet) -> Vec<(Option<u32>, Offsets)> {
+    fn find_matches(
+        &self,
+        sentence: &str,
+        split_re: &MatchingSet,
+    ) -> crate::Result<Vec<(Option<u32>, Offsets)>> {
         if sentence.is_empty() {
-            return vec![(None, (0, 0))];
+            return Ok(vec![(None, (0, 0))]);
         }
 
         let mut start_offset = 0;
@@ -438,7 +534,7 @@ impl AddedVocabulary {
         let trie = match split_re {
             Some(t) => t,
             None => {
-                return vec![(None, (0, sentence.len()))];
+                return Ok(vec![(None, (0, sentence.len()))]);
             }
         };
         for mat in trie.leftmost_find_iter(sentence) {
@@ -463,7 +559,14 @@ impl AddedVocabulary {
             }
             if added_token.lstrip {
                 // This will be strictly inferior to start and in correct sentence offset
-                let newstart = space_leftmost_at_end(&sentence[..start]);
+                let newstart = added_token
+                    .strip_whitespace
+                    .left(&sentence[..start])
+                    .map_err(|source| StripWorkError {
+                        id,
+                        side: "ASCII lstrip",
+                        source,
+                    })?;
 
                 // The previous match could have already matched those spaces
                 // Ignore them if it's already matched
@@ -472,7 +575,14 @@ impl AddedVocabulary {
             if added_token.rstrip {
                 // This will starting a the stop+1 character, so we need
                 // to add the previous stop value
-                stop += space_rightmost_at_start(&sentence[stop..])
+                stop += added_token
+                    .strip_whitespace
+                    .right(&sentence[stop..])
+                    .map_err(|source| StripWorkError {
+                        id,
+                        side: "ASCII rstrip",
+                        source,
+                    })?
             }
             if start_offset < start {
                 splits.push((None, (start_offset, start)));
@@ -486,7 +596,7 @@ impl AddedVocabulary {
             splits.push((None, (start_offset, total_byte_len)));
         }
 
-        splits
+        Ok(splits)
     }
 
     /// Split the input sentence to extract anything we found from the `MatchingSet`, as well as
@@ -496,13 +606,14 @@ impl AddedVocabulary {
         &self,
         sentence: NormalizedString,
         split_re: &MatchingSet,
-    ) -> Vec<(NormalizedString, Option<Vec<Token>>)> {
-        self.find_matches(sentence.get(), split_re)
+    ) -> crate::Result<Vec<(NormalizedString, Option<Vec<Token>>)>> {
+        Ok(self
+            .find_matches(sentence.get(), split_re)?
             .into_iter()
             .map(|(id, byte_offsets)| {
                 let slice = sentence
                     .slice(Range::Normalized(byte_offsets.0..byte_offsets.1))
-                    .expect("AddedVocabulary bad split");
+                    .expect("AddedVocabulary offsets are valid normalized byte boundaries");
                 if let Some(id) = id {
                     let value = slice.get().to_owned();
                     let len = value.len();
@@ -511,7 +622,7 @@ impl AddedVocabulary {
                     (slice, None)
                 }
             })
-            .collect()
+            .collect())
     }
 
     /// Extract the additional vocabulary from the given sentence, normalizing it along the way.
@@ -524,13 +635,11 @@ impl AddedVocabulary {
         &self,
         normalizer: Option<&N>,
         sequence: &str,
-    ) -> PreTokenizedString {
+    ) -> crate::Result<PreTokenizedString> {
         let mut pretokenized: PreTokenizedString = sequence.into();
 
         // 1. We extract all the non-normalized tokens from the non-normalized string
-        pretokenized
-            .split(|_, sequence| Ok(self.split_with_indices(sequence, &self.split_trie)))
-            .expect("AddedVocabulary bad split");
+        pretokenized.split(|_, sequence| self.split_with_indices(sequence, &self.split_trie))?;
 
         // <s> normalized = False
         // "I read a book   <s>Hey" -> "I read a book", "   <s>", "Hey"
@@ -545,12 +654,12 @@ impl AddedVocabulary {
         // "I read a [DAY] monday" -> "I read a " "[DAY]", "book monday"
         //                                         320055
         // 2. Then extract the normalized tokens from the normalized pieces of the string
-        pretokenized
-            .split(|_, mut sequence| {
-                normalizer.map(|n| n.normalize(&mut sequence));
-                Ok(self.split_with_indices(sequence, &self.split_normalized_trie))
-            })
-            .expect("AddedVocabulary bad split");
+        pretokenized.split(|_, mut sequence| {
+            if let Some(normalizer) = normalizer {
+                normalizer.normalize(&mut sequence)?;
+            }
+            self.split_with_indices(sequence, &self.split_normalized_trie)
+        })?;
 
         // ["I read a book", "   <s>", "Hey"] -> ["▁I read a book", "▁   <s>", "▁Hey"]
         // ["▁I read a book", "▁   <s>", "▁Hey"] -> [.., "▁   ", "<s>", "▁Hey"]
@@ -560,7 +669,7 @@ impl AddedVocabulary {
 
         // "I read a " "[DAY]", "book monday" -> "i read a " "[day]", "book monday"
 
-        pretokenized
+        Ok(pretokenized)
     }
 }
 
@@ -862,7 +971,9 @@ mod tests {
             )
             .unwrap();
 
-        let result = vocab.extract_and_normalize(normalizer, "[CLS] My name is Anthony [SEP]");
+        let result = vocab
+            .extract_and_normalize(normalizer, "[CLS] My name is Anthony [SEP]")
+            .unwrap();
         assert_eq!(
             result
                 .get_splits(OffsetReferential::Original, OffsetType::Byte)
@@ -914,8 +1025,9 @@ mod tests {
             )
             .unwrap();
 
-        let result =
-            vocab.extract_and_normalize(Some(&normalizer), "[CLS] My name is Anthony [SEP]");
+        let result = vocab
+            .extract_and_normalize(Some(&normalizer), "[CLS] My name is Anthony [SEP]")
+            .unwrap();
 
         assert_eq!(
             simplify_output(&result),
@@ -935,7 +1047,7 @@ mod tests {
     #[test]
     fn empty_matches() {
         let vocab = AddedVocabulary::new();
-        let matches = vocab.find_matches("", &vocab.split_trie);
+        let matches = vocab.find_matches("", &vocab.split_trie).unwrap();
         assert_eq!(matches, vec![(None, (0, 0))]);
     }
 
@@ -955,10 +1067,12 @@ mod tests {
             )
             .unwrap();
         // Left, in the middle, non single world left, non single word right, end of sentence valid
-        let result = vocab.extract_and_normalize(
-            Some(&normalizer),
-            "<mask> My name <mask> A<mask> <mask>ony <mask>",
-        );
+        let result = vocab
+            .extract_and_normalize(
+                Some(&normalizer),
+                "<mask> My name <mask> A<mask> <mask>ony <mask>",
+            )
+            .unwrap();
         assert_eq!(
             simplify_output(&result),
             vec![
@@ -986,7 +1100,9 @@ mod tests {
                 Some(&normalizer),
             )
             .unwrap();
-        let result = vocab.extract_and_normalize(Some(&normalizer), "<mask>, <mask>- ◌̰<mask>");
+        let result = vocab
+            .extract_and_normalize(Some(&normalizer), "<mask>, <mask>- ◌̰<mask>")
+            .unwrap();
         assert_eq!(
             simplify_output(&result),
             vec![
@@ -998,6 +1114,111 @@ mod tests {
                 // This is unicode combining mark character and is word: https://en.wikipedia.org/wiki/Combining_Diacritical_Marks
                 ("- ◌̰<mask>", None),
             ]
+        );
+    }
+
+    #[test]
+    fn explicit_ascii_strip_handles_six_c_spaces_without_eating_unicode() {
+        let model = ModelMock::new(&[]);
+        let mut vocab = AddedVocabulary::new();
+        let normalizer = Lowercase;
+        vocab
+            .add_tokens(
+                [AddedToken::from("<mask>", false)
+                    .lstrip(true)
+                    .rstrip(true)
+                    .strip_whitespace(AddedTokenWhitespace::Ascii)],
+                &model,
+                Some(&normalizer),
+            )
+            .unwrap();
+        let ascii = " \t\n\r\u{000b}\u{000c}";
+        let input = format!("A{ascii}<mask>{ascii}B");
+        let result = vocab
+            .extract_and_normalize(Some(&normalizer), &input)
+            .unwrap();
+        assert_eq!(
+            simplify_output(&result),
+            vec![
+                ("a", None),
+                (format!("{ascii}<mask>{ascii}").as_str(), Some(vec![0])),
+                ("b", None)
+            ]
+        );
+        let result = vocab
+            .extract_and_normalize(Some(&normalizer), "A\u{00a0}<mask>\u{2000}B")
+            .unwrap();
+        assert_eq!(
+            simplify_output(&result),
+            vec![
+                ("a\u{00a0}", None),
+                ("<mask>", Some(vec![0])),
+                ("\u{2000}b", None)
+            ]
+        );
+    }
+
+    #[cfg(feature = "fancy-regex")]
+    #[test]
+    fn explicit_ascii_strip_propagates_entered_work_limit_and_cancellation() {
+        use fancy_regex::budget::ExecutionBudget;
+        use std::sync::{atomic::AtomicBool, Arc};
+        let model = ModelMock::new(&[]);
+        let mut vocab = AddedVocabulary::new();
+        let normalizer = Lowercase;
+        vocab
+            .add_tokens(
+                [AddedToken::from("<mask>", false)
+                    .normalized(false)
+                    .lstrip(true)
+                    .strip_whitespace(AddedTokenWhitespace::Ascii)],
+                &model,
+                Some(&normalizer),
+            )
+            .unwrap();
+        let input = format!("{}<mask>", " ".repeat(129));
+        // Accounting-only authority tests work admission, not physical ownership.
+        let budget = ExecutionBudget::accounting(64, 1024 * 1024, Arc::new(AtomicBool::new(false)));
+        {
+            let _entered = budget.enter();
+            let error = vocab
+                .extract_and_normalize(Some(&normalizer), &input)
+                .unwrap_err();
+            assert!(error.to_string().contains("added token ID 0 ASCII lstrip"));
+            assert!(
+                error.source().is_some(),
+                "preserve the matcher budget cause"
+            );
+        }
+        assert_eq!(budget.snapshot().charged_work, 64);
+        let cancelled =
+            ExecutionBudget::accounting(1024, 1024 * 1024, Arc::new(AtomicBool::new(true)));
+        {
+            let _entered = cancelled.enter();
+            let error = vocab
+                .extract_and_normalize(Some(&normalizer), &input)
+                .unwrap_err();
+            assert!(error.to_string().contains("ASCII lstrip"));
+        }
+        assert_eq!(cancelled.snapshot().charged_work, 0);
+        assert!(vocab
+            .extract_and_normalize(Some(&normalizer), &input)
+            .is_ok());
+    }
+
+    #[test]
+    fn added_token_unicode_default_json_stays_standard_and_ascii_is_explicit() {
+        let token = AddedToken::from("<mask>", false).lstrip(true);
+        let encoded = serde_json::to_value(&token).unwrap();
+        assert!(encoded.get("strip_whitespace").is_none());
+        let decoded: AddedToken = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.strip_whitespace, AddedTokenWhitespace::Unicode);
+        let explicit = token.strip_whitespace(AddedTokenWhitespace::Ascii);
+        let encoded = serde_json::to_value(&explicit).unwrap();
+        assert_eq!(encoded["strip_whitespace"], "ascii");
+        assert_eq!(
+            serde_json::from_value::<AddedToken>(encoded).unwrap(),
+            explicit
         );
     }
 
@@ -1018,7 +1239,8 @@ mod tests {
             )
             .unwrap();
         let result = vocab
-            .extract_and_normalize(Some(&normalizer), "Hi <mask> there\t<mask>\t<mask>\u{2000}");
+            .extract_and_normalize(Some(&normalizer), "Hi <mask> there\t<mask>\t<mask>\u{2000}")
+            .unwrap();
         assert_eq!(
             simplify_output(&result),
             vec![
@@ -1057,10 +1279,12 @@ mod tests {
             .unwrap();
         vocab.set_encode_special_tokens(true);
 
-        let result = vocab.extract_and_normalize(
-            Some(&normalizer),
-            "Hi <mask> there\t<mask>\t<mask>\u{2000} <pad> <mask><pad><pad>",
-        );
+        let result = vocab
+            .extract_and_normalize(
+                Some(&normalizer),
+                "Hi <mask> there\t<mask>\t<mask>\u{2000} <pad> <mask><pad><pad>",
+            )
+            .unwrap();
 
         assert_eq!(
             simplify_output(&result),
@@ -1079,10 +1303,12 @@ mod tests {
 
         vocab.set_encode_special_tokens(false);
 
-        let result = vocab.extract_and_normalize(
-            Some(&normalizer),
-            "Hi <mask> there\t<mask>\t<mask>\u{2000} <pad> <mask><pad><pad>",
-        );
+        let result = vocab
+            .extract_and_normalize(
+                Some(&normalizer),
+                "Hi <mask> there\t<mask>\t<mask>\u{2000} <pad> <mask><pad><pad>",
+            )
+            .unwrap();
         assert_eq!(
             simplify_output(&result),
             vec![
@@ -1159,7 +1385,9 @@ mod tests {
         assert_eq!(vocab.simple_id_to_token(hello_id).unwrap(), "hello");
 
         // And the vocabulary should still match correctly (splits use normalized form)
-        let result = vocab.extract_and_normalize(Some(&normalizer), "Hello world");
+        let result = vocab
+            .extract_and_normalize(Some(&normalizer), "Hello world")
+            .unwrap();
         let splits = simplify_output(&result);
         assert_eq!(splits[0], ("hello", Some(vec![0])));
     }
@@ -1179,7 +1407,7 @@ mod tests {
                 normalizer,
             )
             .unwrap();
-        let result = vocab.extract_and_normalize(normalizer, "my今");
+        let result = vocab.extract_and_normalize(normalizer, "my今").unwrap();
         assert_eq!(
             result
                 .get_splits(OffsetReferential::Original, OffsetType::Byte)
