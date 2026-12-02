@@ -999,7 +999,7 @@ pub struct SpeculativeProposerContext<'a> {
     pub chain: &'a ProcessorChain,
     /// Target decoder's last hidden state, when required by the proposer.
     pub target_hidden: Option<&'a [f32]>,
-    /// Target decoder's selected low/middle/high last-token hidden states.
+    /// Target decoder's configured ordered last-token hidden feature rows.
     ///
     /// EAGLE-3 concatenates these in order to form its `fused_hidden` input.
     pub target_hidden_layers: Option<&'a [Vec<f32>]>,
@@ -1471,14 +1471,14 @@ where
     ) -> anyhow::Result<SpeculativeProposal> {
         let layers = context
             .target_hidden_layers
-            .context("EAGLE-3 proposer requires low/middle/high target hidden states")?;
+            .context("EAGLE proposer requires its configured ordered target hidden feature rows")?;
         let guaranteed_token = context
             .guaranteed_token
             .context("EAGLE-3 proposer requires the target model's greedy next token")?;
         let hidden_size = self.session.signature().hidden_size;
-        if layers.len() != 3 || layers.iter().any(|layer| layer.len() != hidden_size) {
+        if layers.is_empty() || layers.iter().any(|layer| layer.len() != hidden_size) {
             anyhow::bail!(
-                "EAGLE-3 requires exactly three target hidden states of width {hidden_size}"
+                "EAGLE requires nonempty target feature rows, each matching actual head hidden width {hidden_size}"
             );
         }
         let mut fused_hidden = Vec::with_capacity(self.session.signature().fused_hidden_size);
@@ -1492,10 +1492,15 @@ where
                 self.session.signature().fused_hidden_size
             );
         }
-        let mut running_hidden = context
-            .target_hidden
-            .map(<[f32]>::to_vec)
-            .unwrap_or_else(|| layers[2].clone());
+        let mut running_hidden = match context.target_hidden {
+            Some(hidden) => hidden.to_vec(),
+            None => layers
+                .last()
+                .context(
+                    "EAGLE target feature inventory is empty; provide its declared recycled anchor",
+                )?
+                .clone(),
+        };
         if running_hidden.len() != hidden_size {
             anyhow::bail!(
                 "EAGLE-3 recycled target hidden length {} != hidden {hidden_size}",
@@ -1545,7 +1550,7 @@ where
     }
 
     fn accept(&mut self, _context: &SpeculativeAcceptContext<'_>) -> anyhow::Result<()> {
-        // Every verification pass receives a fresh target low/mid/high anchor.
+        // Every verification pass receives a fresh declared target feature anchor.
         // Keeping draft-only KV across passes would make rejected features stale.
         self.session.reset();
         Ok(())

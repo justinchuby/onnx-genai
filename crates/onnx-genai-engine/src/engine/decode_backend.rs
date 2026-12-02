@@ -197,41 +197,16 @@ pub(crate) fn admit_stateful_ngram_backend(
 
 #[cfg(feature = "native-backend")]
 pub(crate) fn reject_native_request_speculation(options: &GenerateOptions) -> anyhow::Result<()> {
-    // Prompt-lookup is now implemented on the native path (WP2); only the
-    // not-yet-ported proposer families are rejected.
-    let unsupported = match options.speculative_mode.as_ref() {
-        None
-        | Some(SpeculativeMode::None)
-        | Some(SpeculativeMode::PromptLookup { .. })
-        | Some(SpeculativeMode::NgramSimple(_))
-        | Some(SpeculativeMode::NgramMap(_))
-        | Some(SpeculativeMode::NgramMod(_))
-        | Some(SpeculativeMode::DraftModel)
-        | Some(SpeculativeMode::Mtp(_)) => None,
-        Some(SpeculativeMode::Eagle3(_)) => Some("EAGLE-3"),
-    };
-    if let Some(mode) = unsupported {
-        anyhow::bail!(
-            "native decoder backend does not support per-request {mode} speculative decoding; select prompt-lookup, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, or an admitted independent Draft/MTP proposer"
-        );
-    }
-    // `num_speculative_tokens` only has meaning alongside an implemented native
-    // speculative mode; reject it when no such mode selects native speculation.
+    // A width override has meaning only with an actual selected proposal
+    // policy. Every public proposal family now has a Native graph/host driver.
     if options.num_speculative_tokens.is_some()
-        && !matches!(
+        && matches!(
             options.speculative_mode.as_ref(),
-            Some(
-                SpeculativeMode::PromptLookup { .. }
-                    | SpeculativeMode::NgramSimple(_)
-                    | SpeculativeMode::NgramMap(_)
-                    | SpeculativeMode::NgramMod(_)
-                    | SpeculativeMode::Mtp(_)
-                    | SpeculativeMode::DraftModel
-            )
+            None | Some(SpeculativeMode::None)
         )
     {
         anyhow::bail!(
-            "native decoder backend requires an implemented speculative_mode for num_speculative_tokens; select prompt-lookup, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod or admitted Draft/MTP, or remove the width override"
+            "native decoder backend requires an implemented speculative_mode for num_speculative_tokens; select prompt-lookup, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod or admitted Draft/MTP/EAGLE, or remove the width override"
         );
     }
     Ok(())
@@ -252,6 +227,7 @@ pub(crate) enum NativeSpeculationKind {
     NgramMap(crate::NgramMapConfig),
     NgramMod(crate::NgramModConfig),
     Draft,
+    Eagle,
     Mtp,
 }
 
@@ -292,6 +268,10 @@ pub(crate) fn native_speculation_plan(
             NativeSpeculationKind::Draft,
             options.num_speculative_tokens.unwrap_or(1),
         ),
+        SpeculativeMode::Eagle3(config) => (
+            NativeSpeculationKind::Eagle,
+            config.num_speculative_tokens.saturating_add(1),
+        ),
         SpeculativeMode::Mtp(config) => (
             NativeSpeculationKind::Mtp,
             config.num_speculative_tokens.saturating_add(1),
@@ -304,7 +284,12 @@ pub(crate) fn native_speculation_plan(
     }
     let width = options
         .num_speculative_tokens
-        .map(|value| value.saturating_add(usize::from(matches!(kind, NativeSpeculationKind::Mtp))))
+        .map(|value| {
+            value.saturating_add(usize::from(matches!(
+                kind,
+                NativeSpeculationKind::Mtp | NativeSpeculationKind::Eagle
+            )))
+        })
         .unwrap_or(default_width)
         .max(1);
     Some(NativeSpeculationPlan { kind, width })

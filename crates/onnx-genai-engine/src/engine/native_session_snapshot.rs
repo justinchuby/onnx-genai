@@ -372,7 +372,7 @@ impl Engine {
             self.draft.is_none() && self.eagle3.is_none(),
             "Native complete portable files require independently owned Native proposer codecs; reload the auxiliary graph through its Native participant instead of an ORT Draft/Eagle session"
         );
-        super::native_proposer_state::NativeProposerState::require_supported(
+        super::native_proposer_state::NativeProposerState::require_portable_supported(
             self.native_proposer.as_ref(),
         )
     }

@@ -287,7 +287,7 @@ impl NativeSessionCommitVersion {
 /// this owner never shares mutable decoder state: restore copies into live state.
 #[cfg(feature = "native-backend")]
 #[derive(Clone)]
-pub(crate) struct NativeRetainedExecution(std::sync::Arc<NativeFundedBoundary>);
+pub(crate) struct NativeRetainedExecution(std::rc::Rc<NativeFundedBoundary>);
 #[cfg(feature = "native-backend")]
 struct NativeFundedBoundary {
     snapshot: crate::native_decode::NativePastSnapshot,
@@ -323,7 +323,7 @@ impl NativeRetainedExecution {
         if let Some((credit, lease)) = lease {
             snapshot.retain_snapshot_lease(credit, lease);
         }
-        Self(std::sync::Arc::new(NativeFundedBoundary {
+        Self(std::rc::Rc::new(NativeFundedBoundary {
             snapshot,
             proposer,
             physical_origin,
@@ -349,19 +349,28 @@ impl NativeRetainedExecution {
 pub(crate) enum NativeProposerModel {
     Mtp(Box<MtpModel>),
     Draft(Arc<super::native_proposer::NativeDraftExecutor>),
+    Eagle(std::rc::Rc<super::native_eagle::NativeEagleExecutor>),
 }
 #[cfg(feature = "native-backend")]
 impl NativeProposerModel {
+    pub(crate) fn as_eagle(
+        &self,
+    ) -> Option<&std::rc::Rc<super::native_eagle::NativeEagleExecutor>> {
+        match self {
+            Self::Eagle(model) => Some(model),
+            Self::Mtp(_) | Self::Draft(_) => None,
+        }
+    }
     pub(crate) fn as_mtp(&self) -> Option<&MtpModel> {
         match self {
             Self::Mtp(model) => Some(model),
-            Self::Draft(_) => None,
+            Self::Draft(_) | Self::Eagle(_) => None,
         }
     }
     pub(crate) fn as_draft(&self) -> Option<&Arc<super::native_proposer::NativeDraftExecutor>> {
         match self {
             Self::Draft(model) => Some(model),
-            Self::Mtp(_) => None,
+            Self::Mtp(_) | Self::Eagle(_) => None,
         }
     }
 }
@@ -369,7 +378,7 @@ impl NativeProposerModel {
 pub(crate) enum MtpHeadModel {
     Ort(Arc<Session>),
     #[cfg(feature = "native-backend")]
-    Native(Arc<crate::pipeline::NativeMtpHead>),
+    Native(Arc<crate::pipeline::NativeProposerGraph>),
 }
 impl MtpHeadModel {
     pub(crate) fn decode(

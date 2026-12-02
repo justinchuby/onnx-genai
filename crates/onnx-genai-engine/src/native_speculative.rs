@@ -133,6 +133,21 @@ pub(crate) struct NativeSpeculativeExecution {
 }
 
 impl NativeSpeculativeExecution {
+    pub(crate) fn eagle(
+        model: std::rc::Rc<crate::engine::native_eagle::NativeEagleExecutor>,
+        draft_width: usize,
+    ) -> Self {
+        Self {
+            proposer: NativeProposer::Eagle(model),
+            draft_width: draft_width.max(1),
+            t_base: 0.0,
+            t_propose: 0.0,
+            t_verify: 0.0,
+            t_commit: 0.0,
+            n_base: 0,
+            n_verify: 0,
+        }
+    }
     pub(crate) fn draft(
         model: std::sync::Arc<crate::engine::native_proposer::NativeDraftExecutor>,
         draft_width: usize,
@@ -362,7 +377,126 @@ fn own_opaque_native_proposal(
     })
 }
 
+enum NativeIndependentModel {
+    Draft(std::sync::Arc<crate::engine::native_proposer::NativeDraftExecutor>),
+    Eagle(std::rc::Rc<crate::engine::native_eagle::NativeEagleExecutor>),
+}
+impl NativeIndependentModel {
+    fn proposal_width(&self, context: usize, width: usize) -> anyhow::Result<usize> {
+        match self {
+            Self::Draft(model) => model.proposal_width(context, width),
+            Self::Eagle(_) => Ok(width),
+        }
+    }
+    fn prepare<'e, 'c>(
+        &'e self,
+        context: &'c [TokenId],
+        width: usize,
+        seed: TokenId,
+        target: &NativeDecodeSession,
+        control: Option<&'c crate::GenerationControl>,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<NativeIndependentProposal<'e, 'c>> {
+        match self {
+            Self::Draft(model) => {
+                let admission = scope.reserve_external(
+                    u64::try_from(std::mem::size_of::<
+                        crate::engine::native_proposer::NativeDraftProposal<'_, '_>,
+                    >())?,
+                    crate::ProcessorAllocationRole::Scratch,
+                )?;
+                let proposal = model.prepare_proposal(context, width, target, control)?;
+                Ok(NativeIndependentProposal::Draft(
+                    FundedNativeDraftProposal {
+                        proposal: Box::new(proposal),
+                        admission,
+                    },
+                ))
+            }
+            Self::Eagle(model) => model
+                .prepare_proposal(context, width, seed, target, control)
+                .map(NativeIndependentProposal::Eagle),
+        }
+    }
+}
+struct FundedNativeDraftProposal<'e, 'c> {
+    proposal: Box<crate::engine::native_proposer::NativeDraftProposal<'e, 'c>>,
+    admission: crate::ProcessorExternalAdmission,
+}
+impl FundedNativeDraftProposal<'_, '_> {
+    fn tokens(&self) -> &crate::TokenIds {
+        self.proposal.tokens()
+    }
+    fn abort(self) -> anyhow::Result<()> {
+        let Self {
+            proposal,
+            admission,
+        } = self;
+        let result = abort_native_draft_box(proposal);
+        drop(admission);
+        result
+    }
+    fn commit_verified(
+        self,
+        history: &[TokenId],
+        target: &NativeDecodeSession,
+    ) -> anyhow::Result<()> {
+        let feedback = crate::engine::native_proposer::NativeVerifiedProposerCommit::from_target(
+            history, target,
+        )?;
+        let Self {
+            proposal,
+            admission,
+        } = self;
+        let result = commit_native_draft_box(proposal, feedback);
+        drop(admission);
+        result
+    }
+}
+// These call frames finish destroying the heap guard before its caller
+// releases the separate descriptor admission, including on error/unwind.
+fn abort_native_draft_box(
+    proposal: Box<crate::engine::native_proposer::NativeDraftProposal<'_, '_>>,
+) -> anyhow::Result<()> {
+    (*proposal).abort()
+}
+fn commit_native_draft_box(
+    proposal: Box<crate::engine::native_proposer::NativeDraftProposal<'_, '_>>,
+    feedback: crate::engine::native_proposer::NativeVerifiedProposerCommit<'_>,
+) -> anyhow::Result<()> {
+    (*proposal).commit_verified(feedback)
+}
+enum NativeIndependentProposal<'e, 'c> {
+    Draft(FundedNativeDraftProposal<'e, 'c>),
+    Eagle(crate::engine::native_eagle::NativeEagleProposal<'e, 'c>),
+}
+impl NativeIndependentProposal<'_, '_> {
+    fn tokens(&self) -> &crate::TokenIds {
+        match self {
+            Self::Draft(proposal) => proposal.tokens(),
+            Self::Eagle(proposal) => proposal.tokens(),
+        }
+    }
+    fn abort(self) -> anyhow::Result<()> {
+        match self {
+            Self::Draft(proposal) => proposal.abort(),
+            Self::Eagle(proposal) => proposal.abort(),
+        }
+    }
+    fn commit_verified(
+        self,
+        history: &[TokenId],
+        target: &NativeDecodeSession,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Draft(proposal) => proposal.commit_verified(history, target),
+            Self::Eagle(proposal) => proposal.commit_verified(history, target),
+        }
+    }
+}
+
 enum NativeProposer {
+    Eagle(std::rc::Rc<crate::engine::native_eagle::NativeEagleExecutor>),
     Draft(std::sync::Arc<crate::engine::native_proposer::NativeDraftExecutor>),
     PromptLookup(NgramProposer),
     NgramSimple(crate::speculative::NgramSimpleProposer),
@@ -795,7 +929,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         draft: NativeProposal,
         mut logits: crate::logits_batch::LogitsRow,
         block: &mut NativeSpeculativeBlock<'_, '_>,
-        independent: Option<crate::engine::native_proposer::NativeDraftProposal<'_, '_>>,
+        independent: Option<NativeIndependentProposal<'_, '_>>,
     ) -> anyhow::Result<Option<GenerateResult>> {
         let NativeSpeculativeBlock {
             prompt_tokens,
@@ -921,14 +1055,8 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 crate::ProcessorAllocationRole::Scratch,
             )?;
             let started = phase_profile.then(std::time::Instant::now);
-            proposal
-                .commit_verified(
-                    crate::engine::native_proposer::NativeVerifiedProposerCommit::from_target(
-                        &committed,
-                        self.session,
-                    )?,
-                )
-                .context("commit the actual Native Draft accepted branch before token delivery")?;
+            proposal.commit_verified(&committed,self.session)
+                .context("commit the actual independent Native proposer accepted-input branch before token delivery")?;
             if let Some(started) = started {
                 self.execution.t_commit += started.elapsed().as_secs_f64() * 1e3;
             }
@@ -1129,7 +1257,8 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // The cloned immutable model handle outlives its physical proposal
         // guard, while verification may mutably borrow the target decoder.
         let independent_model = match &self.execution.proposer {
-            NativeProposer::Draft(model) => Some(model.clone()),
+            NativeProposer::Draft(model) => Some(NativeIndependentModel::Draft(model.clone())),
+            NativeProposer::Eagle(model) => Some(NativeIndependentModel::Eagle(model.clone())),
             _ => None,
         };
         let independent_width = independent_model
@@ -1143,16 +1272,24 @@ impl<'a> NativeSpeculativeDriver<'a> {
             independent_model
                 .as_ref()
                 .map(|model| {
-                    model.prepare_proposal(
+                    model.prepare(
                         &context_tokens,
                         independent_width,
+                        sample_greedy(&base_logits),
                         self.session,
                         control,
+                        chain.allocation_scope(),
                     )
                 })
                 .transpose()?
         };
         let draft = match &mut self.execution.proposer {
+            NativeProposer::Eagle(_) => NativeProposal::owned(
+                independent
+                    .as_ref()
+                    .map_or_else(crate::TokenIds::empty, |proposal| proposal.tokens().clone()),
+                ProposalPrefix::GuaranteedSeed,
+            ),
             NativeProposer::Draft(_) => NativeProposal::owned(
                 independent
                     .as_ref()

@@ -76,7 +76,8 @@ pub use islands::ExecutionIslandDiagnostic;
 pub(crate) use native_component::NativeGraphExecutionState;
 #[cfg(feature = "native-backend")]
 pub(crate) use native_component::{
-    NativeMtpHead, NativeMtpPortableLayout, ValidatedNativeMtpPortableLayout,
+    NativeGraphPortableLayout, NativeProposerGraph, NativeProposerGraphLoad,
+    ValidatedNativeGraphPortableLayout,
 };
 pub use onnx_genai_metadata::WorkflowOutputRole;
 pub use output::{

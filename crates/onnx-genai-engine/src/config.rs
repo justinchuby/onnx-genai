@@ -433,14 +433,14 @@ impl ResolvedMtpConfig {
 
 /// Files and target-model outputs required for EAGLE-3 speculation.
 ///
-/// EAGLE-3 consumes exactly three target hidden-state outputs (low, middle,
-/// high), concatenates their last-token rows, and autoregressively recycles the
-/// draft head's own hidden output.
+/// The head consumes the configured ordered target features, concatenates
+/// their last-token rows to its declared fused input width, and autoregressively
+/// recycles its own hidden output. The graph determines the feature count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Eagle3Config {
     /// ONNX model containing the EAGLE-3 draft head.
     pub head_model: PathBuf,
-    /// Low, middle, and high target hidden-state output names, in that order.
+    /// Ordered distinct target feature outputs concatenated for the head input.
     pub target_hidden_outputs: Vec<String>,
     /// Raw little-endian f32 target embedding weights in `[vocab, hidden]` order.
     pub embedding_weights: PathBuf,
@@ -537,7 +537,7 @@ pub enum SpeculativeMode {
     NgramMod(NgramModConfig),
     /// Propose from a target hidden state with an external MTP head.
     Mtp(MtpConfig),
-    /// Propose autoregressively from fused low/middle/high target hidden states.
+    /// Propose autoregressively from the declared ordered target hidden features.
     Eagle3(Eagle3Config),
 }
 
@@ -2401,14 +2401,14 @@ pub(crate) fn validate_resolved_mtp_config(config: &ResolvedMtpConfig) -> anyhow
 }
 
 pub(crate) fn validate_eagle3_config(config: &Eagle3Config) -> anyhow::Result<()> {
-    if config.target_hidden_outputs.len() != 3
-        || config
-            .target_hidden_outputs
-            .iter()
-            .any(|name| name.is_empty())
-    {
-        anyhow::bail!(
-            "EAGLE-3 target_hidden_outputs must contain exactly three non-empty low/middle/high output names"
+    anyhow::ensure!(
+        !config.target_hidden_outputs.is_empty(),
+        "EAGLE target_hidden_outputs must declare at least one actual feature output; match the head graph's fused input width"
+    );
+    for (index, name) in config.target_hidden_outputs.iter().enumerate() {
+        anyhow::ensure!(
+            !name.is_empty() && !config.target_hidden_outputs[..index].contains(name),
+            "EAGLE target_hidden_outputs[{index}] '{name}' is empty or repeated; declare each actual feature output once in concatenation order"
         );
     }
     if config.vocab_size == 0 || config.hidden_size == 0 {

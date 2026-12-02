@@ -1043,7 +1043,7 @@ fn native_mtp_local_and_retained_kernels_survive_warm_none_then_fork_and_reenabl
         } else {
             assert_eq!(before, initial);
         }
-        let head = || -> anyhow::Result<&crate::pipeline::NativeMtpHead> {
+        let head = || -> anyhow::Result<&crate::pipeline::NativeProposerGraph> {
             mtp_head(
                 engine
                     .native_proposer

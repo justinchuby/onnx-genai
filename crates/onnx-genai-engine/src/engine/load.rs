@@ -1040,11 +1040,6 @@ impl Engine {
         authority_provider: Option<&SharedMemoryAuthorityProvider>,
         authority_domain: &DeviceCompatibilityDomain,
     ) -> anyhow::Result<Self> {
-        if matches!(config.speculative_mode, SpeculativeMode::Eagle3(_)) {
-            anyhow::bail!(
-                "Native EAGLE requires its independently admitted graph bridge; select an admitted Draft/MTP proposer or disable EAGLE until that bridge is available"
-            );
-        }
         anyhow::ensure!(
             !matches!(config.speculative_mode, SpeculativeMode::DraftModel)
                 || config.draft_model.is_some(),
@@ -1052,7 +1047,10 @@ impl Engine {
         );
         anyhow::ensure!(
             config.draft_model.is_none()
-                || !matches!(config.speculative_mode, SpeculativeMode::Mtp(_)),
+                || !matches!(
+                    config.speculative_mode,
+                    SpeculativeMode::Mtp(_) | SpeculativeMode::Eagle3(_)
+                ),
             "Native configuration selects both an independent draft_model and MTP; choose one actual proposer model for this Engine"
         );
         if !matches!(&config.kv_connector.backend, KvConnectorBackend::Null) {
@@ -1817,15 +1815,51 @@ impl Engine {
                 Ok(Arc::new(model))
             })
             .transpose()?;
-        let native_proposer = match (mtp, draft) {
-            (Some(model), None) => Some(NativeProposerModel::Mtp(Box::new(model))),
-            (None, Some(model)) => Some(NativeProposerModel::Draft(model)),
-            (None, None) => None,
+        let eagle = if let SpeculativeMode::Eagle3(eagle) = &config.speculative_mode {
+            let target_output_vocabulary =
+                super::native_proposer::NativeDraftVocabulary::graph_size(
+                    &native_session,
+                    metadata.model.as_ref().and_then(|model| model.vocab_size),
+                    "EAGLE target",
+                )?;
+            Some(std::rc::Rc::new(
+                super::native_eagle::NativeEagleExecutor::load_package(
+                    eagle,
+                    &mut native_session,
+                    &graph_weights,
+                    super::native_eagle::NativeEagleLoadResources {
+                        portable_files: config.native_state_files
+                            != crate::NativeStateFilePolicy::Disabled,
+                        target_output_vocabulary,
+                        cpu: governor.auxiliary_cpu_memory_resources(cache_retention.clone())?,
+                        mapping: Some(crate::engine::fixed_weights::fixed_host_mapping_admission(
+                            governor.process_memory_manager(),
+                            Arc::new(governor.memory().clone()),
+                        )?),
+                        scope: crate::ProcessorAllocationScope::external_host(
+                            Arc::new(governor.memory().clone()),
+                            &governor.process_memory_manager(),
+                        )?,
+                    },
+                )?,
+            ))
+        } else {
+            None
+        };
+        let native_proposer = match (mtp, draft, eagle) {
+            (Some(model), None, None) => Some(NativeProposerModel::Mtp(Box::new(model))),
+            (None, Some(model), None) => Some(NativeProposerModel::Draft(model)),
+            (None, None, Some(model)) => Some(NativeProposerModel::Eagle(model)),
+            (None, None, None) => None,
             _ => anyhow::bail!(
-                "Native package resolved two model proposers; select exactly one independent Draft or MTP owner"
+                "Native configuration resolves multiple independent proposer owners; select exactly one Draft, MTP or EAGLE model"
             ),
         };
+        if config.native_state_files == crate::NativeStateFilePolicy::Required {
+            super::native_proposer_state::NativeProposerState::require_portable_supported(native_proposer.as_ref()).context("native_state_files=Required needs every loaded independent proposer complete portable codec")?;
+        }
         let model_mode = match &native_proposer {
+            Some(NativeProposerModel::Eagle(_)) => config.speculative_mode.clone(),
             Some(NativeProposerModel::Mtp(model)) => SpeculativeMode::Mtp(model.config.clone()),
             Some(NativeProposerModel::Draft(_))
                 if matches!(
@@ -3358,15 +3392,16 @@ fn load_native_mtp_proposer(
     let resources = draft_projection.cpu_resources.clone();
     let weight_allocator = F32WeightAllocator::from_cpu_resources(&draft_projection.cpu_resources);
     let head = MtpHeadModel::Native(
-        crate::pipeline::NativeMtpHead::load(
-            &resolved.public_config.head_model,
-            &model_directory.root,
+        crate::pipeline::NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+            component_name: "mtp_head",
+            path: &resolved.public_config.head_model,
+            package_root: &model_directory.root,
             graph_weights,
             device,
             resources,
             mapping_admission,
             portable_files,
-        )
+        })
         .context("load the metadata-declared Native MTP head")?,
     );
     let model = build_mtp_model_from_resolved(
@@ -3496,7 +3531,7 @@ fn load_eagle3_model(
             )
             .map_err(|error| anyhow::anyhow!("Failed to load EAGLE-3 head: {error}"))?,
         );
-        let head_signature = Eagle3DecodeSession::detect(&head_session)
+        let head_signature = Eagle3DecodeSession::detect(head_session.as_ref())
             .map_err(|error| anyhow::anyhow!("Failed to inspect EAGLE-3 head: {error}"))?
             .context("configured EAGLE-3 head model does not expose EAGLE-3 head I/O")?;
         if head_signature.hidden_size != eagle_config.hidden_size {
@@ -3513,10 +3548,10 @@ fn load_eagle3_model(
                 target_activation_dtype
             );
         }
-        let expected_fused = eagle_config.hidden_size * eagle_config.target_hidden_outputs.len();
+        let expected_fused=eagle_config.hidden_size.checked_mul(eagle_config.target_hidden_outputs.len()).context("EAGLE configured feature count/hidden width overflows; reduce the declared input geometry")?;
         if head_signature.fused_hidden_size != expected_fused {
             anyhow::bail!(
-                "EAGLE-3 head fused hidden size {} does not match three target layers totaling {}",
+                "EAGLE-3 head fused hidden size {} does not match the declared target feature inventory totaling {}",
                 head_signature.fused_hidden_size,
                 expected_fused
             );
