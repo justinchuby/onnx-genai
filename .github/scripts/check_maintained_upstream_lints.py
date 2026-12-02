@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 
@@ -164,6 +165,15 @@ def inherited_options(command):
     return result
 
 
+def evidence_directory(requested: Path | None) -> Path:
+    if requested is not None:
+        return requested.resolve()
+    # Cargo only tags a target directory it creates itself. Evidence must not
+    # pre-create target/ or a later guarded cargo clean will refuse the cohort.
+    scratch = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
+    return (scratch / "nxrt-maintained-lint" / (str(time.time_ns()) + "-" + str(os.getpid()))).resolve()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
@@ -185,9 +195,10 @@ def main():
     for key in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
         require(not original_env.get(key), f"unset {key} before this compiler-provenance gate; unrecorded compiler overrides are unsupported")
     collection_env = raw_environment(original_env)
-    output = (args.output or ROOT / "target" / "maintained-lint" / (str(time.time_ns()) + "-" + str(os.getpid()))).resolve()
+    output = evidence_directory(args.output)
     require(not output.exists(), f"lint evidence directory already exists: {output}; use a fresh directory, never reuse a stale pass")
     output.mkdir(parents=True)
+    print(f"Maintained-source lint evidence: {output}", flush=True)
     receipt_path = output / "receipt.json"
     receipt = {"status": "running", "scope": "exact maintained-source differential plus unchanged non-maintained -D warnings; not unconditional strict pass", "command": command, "steps": []}
     if output.is_relative_to(ROOT):

@@ -448,9 +448,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-${{ github.job }}-bounded-debug-v1-rust-${{ steps.rust-toolchain.outputs.version }}-cargo-tools-${{ env.CARGO_LLVM_COV_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-${{ github.job }}-cargo-owned-debug-v2-rust-${{ steps.rust-toolchain.outputs.version }}-cargo-tools-${{ env.CARGO_LLVM_COV_VERSION }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-${{ github.job }}-bounded-debug-v1-rust-${{ steps.rust-toolchain.outputs.version }}-cargo-tools-${{ env.CARGO_LLVM_COV_VERSION }}-
+            ${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-target.outputs.triple }}-${{ github.job }}-cargo-owned-debug-v2-rust-${{ steps.rust-toolchain.outputs.version }}-cargo-tools-${{ env.CARGO_LLVM_COV_VERSION }}-
 
       # Every cheap gate from here down is guarded with `!cancelled()` rather
       # than the implicit `success()`, for the reason #2170 gave for the CUDA
@@ -852,6 +852,16 @@ jobs:
           df -h "$GITHUB_WORKSPACE"
           du -sh target
           cargo clean --target-dir "$GITHUB_WORKSPACE/target"
+          # Differential evidence lives outside target/ so Cargo can own target/.
+          # Retire only its Cargo-created build leaves, preserving proof/logs/source.
+          shopt -s nullglob
+          for cohort in "$RUNNER_TEMP"/nxrt-maintained-lint/*; do
+            for leaf in host-tools original-target; do
+              if [[ -d "$cohort/$leaf" ]]; then
+                cargo clean --target-dir "$cohort/$leaf"
+              fi
+            done
+          done
           df -h "$GITHUB_WORKSPACE"
       - name: Provision explicit ORT reference runtime
         shell: bash
