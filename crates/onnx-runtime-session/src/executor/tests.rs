@@ -2871,6 +2871,7 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
 #[test]
 fn capture_shapes_seed_unresolved_external_values_without_overwriting_resolved_shapes() {
     let external_value = |shape| ExternalValue {
+        backing_source: None,
         dtype: DataType::Float32,
         shape,
         accepts_subshape: false,
@@ -12472,6 +12473,7 @@ fn warm_decode_seeding_admits_previously_unresolved_capture_safe_node() {
     other.inputs.insert(
         start,
         ExternalValue {
+            backing_source: None,
             dtype: DataType::Int64,
             shape: vec![],
             accepts_subshape: false,
@@ -19604,6 +19606,7 @@ fn run_storage_preparation_excludes_real_external_input_backing() {
     external.inputs.insert(
         first,
         ExternalValue {
+            backing_source: None,
             dtype: DataType::Float32,
             shape: vec![64],
             accepts_subshape: false,
@@ -20476,6 +20479,7 @@ fn child_plan_lookup_borrows_owned_and_scoped_capture_geometry_without_allocatin
     let scoped = HashMap::from([(
         "captured".to_string(),
         ExternalValue {
+            backing_source: None,
             dtype: borrowed.dtype,
             shape: borrowed.shape.clone(),
             ptr: borrowed.as_bytes().as_ptr() as usize,

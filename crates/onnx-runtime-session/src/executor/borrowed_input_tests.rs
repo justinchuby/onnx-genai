@@ -1,0 +1,303 @@
+use super::*;
+use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+use onnx_runtime_ir::DeviceId;
+use onnx_runtime_memory_api::{AllocationIdentity, DeviceKey, Tier};
+use onnx_runtime_memory_governor::{
+    LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+};
+
+struct Fixture {
+    executor: Executor,
+    bindings: Vec<DeviceIoBinding>,
+    memory: CpuBufferMemory,
+    manager: ProcessMemoryManager,
+    books: Arc<LedgerGovernor>,
+    identities: [AllocationIdentity; 2],
+    values: [ValueId; 2],
+}
+fn fixture() -> Fixture {
+    let manager = ProcessMemoryManager::new().unwrap();
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        4096,
+        0,
+    )));
+    let memory = CpuBufferMemory::governed(&manager, books.clone()).unwrap();
+    let provider: Arc<dyn ExecutionProvider> = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(
+            CpuMemoryResources::default()
+                .with_buffer_memory(memory.clone())
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    let mut bindings = Vec::new();
+    for name in ["state", "other"] {
+        let mut binding = DeviceIoBinding::allocate(
+            provider.clone(),
+            crate::tensor::DeviceBindingSpec {
+                input_name: name.into(),
+                bind_input: true,
+                output_name: None,
+                dtype: DataType::Uint8,
+                physical_shape: vec![8, 8],
+                logical_shape: vec![8, 8],
+                expose_logical_input_shape: false,
+                decode_freeze_safe_mask: false,
+                fixed_physical_strides: false,
+                allocation_bytes: None,
+                committed_ranges: None,
+            },
+        )
+        .unwrap();
+        binding
+            .write_bytes(0, &(0..64u8).collect::<Vec<_>>())
+            .unwrap();
+        drop(binding.retain_input_backing().unwrap());
+        bindings.push(binding);
+    }
+    let identities = [
+        bindings[0].borrowed_input_backing().unwrap().identity(),
+        bindings[1].borrowed_input_backing().unwrap().identity(),
+    ];
+    let mut graph = Graph::new();
+    graph.ir_version = Some(11);
+    graph.opset_imports.insert(String::new(), 24);
+    let a = graph.create_named_value(
+        "state",
+        DataType::Uint8,
+        onnx_runtime_ir::static_shape([8, 8]),
+    );
+    let b = graph.create_named_value(
+        "other",
+        DataType::Uint8,
+        onnx_runtime_ir::static_shape([8, 8]),
+    );
+    let output = graph.create_named_value(
+        "out",
+        DataType::Uint8,
+        onnx_runtime_ir::static_shape([8, 8]),
+    );
+    graph.set_inputs(vec![a, b]);
+    graph.set_outputs(vec![output]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(a), Some(b)],
+        vec![output],
+    ));
+    let executor =
+        Executor::build(graph, Arc::new(WeightStore::new()), provider, None, None).unwrap();
+    Fixture {
+        executor,
+        bindings,
+        memory,
+        manager,
+        books,
+        identities,
+        values: [a, b],
+    }
+}
+
+#[test]
+fn rebinding_swapped_slots_resolves_current_owners_and_scratch_does_not_pin_them() {
+    let Fixture {
+        mut executor,
+        mut bindings,
+        memory,
+        manager,
+        books,
+        identities,
+        values,
+    } = fixture();
+    for _ in 0..4 {
+        let external = executor.prepare_external_bindings(&mut bindings).unwrap();
+        assert_eq!(
+            external.input_backing(values[0]).unwrap().identity(),
+            identities[0]
+        );
+        assert_eq!(
+            external.input_backing(values[1]).unwrap().identity(),
+            identities[1]
+        );
+        let scratch = external.into_scratch();
+        assert!(scratch.device_bindings.is_empty());
+        assert!(scratch.host_inputs.is_empty());
+        assert!(scratch.parent_sources.is_none());
+        assert!(
+            scratch
+                .inputs
+                .values()
+                .all(|value| value.backing_source.is_none())
+        );
+        executor.scratch_external_bindings = scratch;
+        bindings.swap(0, 1);
+    }
+    drop(bindings);
+    memory.trim_idle(u64::MAX).unwrap();
+    // The executor and its reused maps are deliberately still alive.
+    let snapshot = manager.snapshot().unwrap();
+    assert!(
+        snapshot
+            .allocations
+            .iter()
+            .all(|allocation| !identities.contains(&allocation.identity))
+    );
+    drop(executor);
+    memory.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+}
+
+struct MetadataKernel;
+impl Kernel for MetadataKernel {
+    fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> onnx_runtime_ep_api::Result<()> {
+        panic!("metadata fixture must not execute");
+    }
+}
+#[test]
+fn materialized_strided_input_does_not_inherit_the_original_backing() {
+    let Fixture {
+        mut executor,
+        mut bindings,
+        values,
+        ..
+    } = fixture();
+    let external = executor.prepare_external_bindings(&mut bindings).unwrap();
+    let metadata = external.inputs.get(&values[0]).unwrap();
+    let info = InInfo {
+        backing_source_value: Some(values[0]),
+        present: true,
+        dtype: DataType::Uint8,
+        shape: vec![8, 8],
+        strides: vec![1, 8],
+        byte_offset: 0,
+        base_ptr: metadata.ptr,
+        device: metadata.device,
+        backing: TensorBacking::Opaque,
+        root_len: metadata.len,
+        lazy_unresolved: false,
+        prepared_unresolved: false,
+    };
+    let node = Node::new(NodeId(0), "Add", vec![Some(values[0])], vec![ValueId(2)]);
+    let infos = [info];
+    let materialized = materialize_strided_inputs(
+        &MetadataKernel,
+        &infos,
+        &node,
+        MaterializedInputs::default(),
+    )
+    .unwrap();
+    assert!(materialized[0].is_some());
+    let views =
+        kernel_input_views(&MetadataKernel, &infos, &materialized, &node, &external).unwrap();
+    assert!(views[0].retained_backing().is_none());
+    // SAFETY: the materialized buffer owns exactly this live 64-byte range.
+    let first_row = unsafe { std::slice::from_raw_parts(views[0].data_ptr::<u8>(), 8) };
+    assert_eq!(first_row, &[0, 8, 16, 24, 32, 40, 48, 56]);
+}
+
+#[test]
+fn nested_borrowed_capture_preserves_parent_source_and_plain_host_copy_has_none() {
+    let Fixture {
+        bindings,
+        identities,
+        values,
+        ..
+    } = fixture();
+    let owner = bindings[0].borrowed_input_backing().unwrap();
+    let host = crate::HostTensorRef::new(
+        DataType::Uint8,
+        &[8, 8],
+        crate::tensor::host_bytes(bindings[0].buffer()),
+    )
+    .unwrap()
+    .with_retained_backing(Some(owner));
+    let inputs = [("state", host)];
+    let metadata = ExternalValue {
+        backing_source: Some(RunBackingSource::HostInput(0)),
+        dtype: DataType::Uint8,
+        shape: vec![8, 8],
+        accepts_subshape: false,
+        strides: None,
+        fixed_stride_shape: None,
+        ptr: host.as_bytes().as_ptr() as usize,
+        len: 64,
+        alignment: 1,
+        device: DeviceId::cpu(),
+    };
+    let parent = ExternalBindings {
+        host_inputs: &inputs,
+        inputs: HashMap::from([(values[0], metadata.clone())]),
+        ..Default::default()
+    };
+    let child_value = ValueId(77);
+    let mut captured = metadata.clone();
+    captured.backing_source = Some(RunBackingSource::ParentValue(values[0]));
+    let child = ExternalBindings {
+        parent_sources: Some(&parent),
+        inputs: HashMap::from([(child_value, captured)]),
+        ..Default::default()
+    };
+    let grandchild_value = ValueId(89);
+    let mut captured_again = metadata.clone();
+    captured_again.backing_source = Some(RunBackingSource::ParentValue(child_value));
+    let grandchild = ExternalBindings {
+        parent_sources: Some(&child),
+        inputs: HashMap::from([(grandchild_value, captured_again)]),
+        ..Default::default()
+    };
+    assert_eq!(
+        grandchild
+            .input_backing(grandchild_value)
+            .unwrap()
+            .identity(),
+        identities[0]
+    );
+    let copied_bytes = host.as_bytes().to_vec();
+    let copied = crate::HostTensorRef::new(DataType::Uint8, &[8, 8], &copied_bytes).unwrap();
+    let copied_inputs = [("state", copied)];
+    let copy_scope = ExternalBindings {
+        host_inputs: &copied_inputs,
+        inputs: HashMap::from([(values[0], metadata)]),
+        ..Default::default()
+    };
+    assert!(copy_scope.input_backing(values[0]).is_none());
+}
+
+#[test]
+fn failed_binding_preparation_does_not_keep_a_source_owner_in_scratch() {
+    let Fixture {
+        mut executor,
+        mut bindings,
+        memory,
+        manager,
+        identities,
+        ..
+    } = fixture();
+    // This shape would need 256 bytes, beyond the original 64-byte allocation.
+    bindings[0].dtype = DataType::Float32;
+    let error = match executor.prepare_external_bindings(&mut bindings) {
+        Ok(_) => panic!("oversized reinterpretation must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("allocation"));
+    drop(bindings);
+    memory.trim_idle(u64::MAX).unwrap();
+    assert!(
+        manager
+            .snapshot()
+            .unwrap()
+            .allocations
+            .iter()
+            .all(|allocation| !identities.contains(&allocation.identity))
+    );
+    assert!(
+        executor
+            .scratch_external_bindings
+            .device_bindings
+            .is_empty()
+    );
+    assert!(executor.scratch_external_bindings.host_inputs.is_empty());
+}

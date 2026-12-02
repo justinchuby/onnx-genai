@@ -27,7 +27,7 @@ impl OverridableInputs {
 impl Executor {
     pub(super) fn omitted_initializer_inputs<'a>(
         &'a self,
-        external: &'a ExternalBindings,
+        external: &'a ExternalBindings<'a>,
     ) -> impl Iterator<Item = ValueId> + 'a {
         self.overridable_inputs
             .iter()
@@ -37,7 +37,7 @@ impl Executor {
 
     pub(super) fn restore_omitted_initializer_inputs(
         &mut self,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         for index in 0..self.overridable_inputs.values.len() {
             let value = self.overridable_inputs.values[index];

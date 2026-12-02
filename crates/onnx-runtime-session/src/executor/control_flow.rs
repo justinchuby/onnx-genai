@@ -470,7 +470,7 @@ impl Executor {
         &self,
         vid: ValueId,
         resolved: &HashMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<Tensor> {
         let dtype = self.value_dtypes[&vid];
         let shape = resolved.get(&vid).cloned().ok_or_else(|| {
@@ -867,7 +867,7 @@ impl Executor {
         vid: ValueId,
         tensor: &Tensor,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         if tensor.dtype == DataType::String {
             return Err(SessionError::Internal(
@@ -891,7 +891,7 @@ impl Executor {
         dims: Vec<usize>,
         bytes: &[u8],
         resolved: &mut HashMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         self.store_raw_tensor_output(vid, dtype, dims, bytes, resolved, external)
     }
@@ -906,7 +906,7 @@ impl Executor {
         attr_key: &str,
         resolved: &HashMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
-        external: &'scope ExternalBindings,
+        external: &'scope ExternalBindings<'scope>,
     ) -> Result<PreparedSubgraph<'scope>> {
         let key = (node_id, attr_key.into());
         self.ensure_subgraph_executor(&key)?;
@@ -1027,7 +1027,7 @@ impl Executor {
         pi: usize,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         let node = self.graph.node(self.plan[pi].node_id).clone();
         if self.plan[pi].managed_strings {
@@ -1053,7 +1053,7 @@ impl Executor {
         node: &Node,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         {
             let then_branch = self
@@ -1316,7 +1316,7 @@ impl Executor {
         node: &Node,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         // Inputs: [M, cond, v_initial...]. M and cond may be omitted (None slot)
         // or an empty-name optional; absence means "unbounded" / "true".
@@ -1658,7 +1658,7 @@ impl Executor {
         node: &Node,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         let raw_num_scan_inputs = node
             .attr("num_scan_inputs")

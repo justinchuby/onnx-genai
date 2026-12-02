@@ -23,9 +23,23 @@ An unsuccessful validation unregister retains its registration and provider/code
 context rather than destroying unproven state. Mapping mutation is disabled after
 export; logical layout changes remain subject to the existing extent checks.
 
-C ABI dispatch propagation and the MLX persistent mutable input consumer are the
-next integration. Ordinary invocation-bounded inputs do not yet carry this lease
-to a native EP. The remaining protocol below specifies that integration.
+Rust dispatch now borrows `RetainedInputBacking` from explicitly registered
+bindings and carries it through genuine tensor views and borrowed control-flow
+captures. `ExternalBindings` ties source tables to the invocation lifetime;
+reusable scratch keeps geometry but clears source references and indices. Input
+metadata stores a graph value, resolved against the current binding table, so
+reordering bindings cannot select a previous invocation's owner. Materialized
+strided inputs and copied host inputs carry no source capability. Persistent
+captures and Loop/Scan formal inputs retain their existing materialization rules.
+
+These queries neither clone an owner nor request quota. Only an explicit cold
+`retain()` clones the original owner. This is a lifetime capability, not proof
+that a publicly mutable view descriptor is valid: a native export boundary must
+still check the current device, range and layout against its source owner.
+
+C ABI export and the MLX persistent mutable input consumer remain the next
+integration. The Rust capability does not yet reach native EP input callbacks.
+The remaining protocol below specifies that integration.
 
 ## Separate lifetime from access
 

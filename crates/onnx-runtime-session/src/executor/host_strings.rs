@@ -85,7 +85,7 @@ impl Executor {
         &mut self,
         pi: usize,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         let plan = &self.plan[pi];
         let node = self.graph.node(plan.node_id);
@@ -250,7 +250,7 @@ impl Executor {
         &self,
         value: ValueId,
         shape: &[usize],
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<Vec<u8>> {
         let Some(binding) = external.inputs.get(&value) else {
             return self.contiguous_bytes(value, shape, DataType::Bool);

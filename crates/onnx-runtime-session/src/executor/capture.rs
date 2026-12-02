@@ -591,7 +591,7 @@ impl Executor {
     pub(super) fn seed_warm_decode_capture_shapes(
         &mut self,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) {
         self.cap_mut().capture_warm_seeded.clear();
         // Trust the warm just-in-time shapes only for the exact signature they
@@ -767,7 +767,7 @@ impl Executor {
     pub(super) fn plan_capture_segments(
         &self,
         resolved: &HashMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> std::result::Result<CaptureSchedule, CaptureDeclineReport> {
         if self
             .graph

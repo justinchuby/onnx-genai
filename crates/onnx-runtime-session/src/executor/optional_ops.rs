@@ -188,7 +188,7 @@ impl Executor {
         vid: ValueId,
         op: &str,
         resolved: &HashMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<OptionalPayload> {
         if self.sequence_values.contains(&vid) {
             return self
@@ -270,7 +270,7 @@ impl Executor {
         &mut self,
         pi: usize,
         resolved: &mut HashMap<ValueId, Vec<usize>>,
-        external: &ExternalBindings,
+        external: &ExternalBindings<'_>,
     ) -> Result<()> {
         let plan = &self.plan[pi];
         let input = plan.inputs.first().copied().flatten();
