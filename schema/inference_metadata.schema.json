@@ -3372,6 +3372,11 @@
           ],
           "description": "Legal tensor, pipeline, and expert sharding facts.\n\nThe caller and runtime choose degree, device mapping, and collective\nbackend. Portable metadata never standardizes a cross-runtime KV or\ncache wire format."
         },
+        "target_verification": {
+          "$ref": "#/$defs/TargetVerification",
+          "default": "sequential",
+          "description": "Complete target prefix-equivalence, never inferred from an absent RNG\npayload or model identity. Absence chooses actual sequential verification."
+        },
         "vocab_size": {
           "description": "Vocabulary size (rows of the token-embedding / logits table).",
           "format": "uint",
@@ -3399,12 +3404,32 @@
         }
       ]
     },
+    "MtpKernelStateLifetime": {
+      "description": "Declared lifetime of opaque MTP kernel state, separate from tensor recurrence.",
+      "oneOf": [
+        {
+          "const": "proposal_local",
+          "description": "Restore the declared initial kernel boundary on every proposal outcome.",
+          "type": "string"
+        },
+        {
+          "const": "accepted_prefix",
+          "description": "Keep only state aligned to the accepted prefix through an explicit participant.",
+          "type": "string"
+        },
+        {
+          "const": "session_retained",
+          "description": "Preserve the successful attempt stream across this logical session.",
+          "type": "string"
+        }
+      ]
+    },
     "MtpProposalState": {
       "description": "Whether MTP private state is reset or retained after a proposal.",
       "oneOf": [
         {
           "additionalProperties": false,
-          "description": "The head has no state that survives a proposal. It is reset on every\noutcome and therefore cannot become a hidden transaction participant.",
+          "description": "Private tensors reset on every outcome. Without an explicit independent\nkernel lifetime, the entire head also resets on every outcome and cannot\nbecome a hidden transaction participant.",
           "properties": {
             "kind": {
               "const": "proposal_local",
@@ -4863,6 +4888,17 @@
               "minimum": 1,
               "type": "integer"
             },
+            "kernel_state_lifetime": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MtpKernelStateLifetime"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional independent lifetime for the head's kernel execution state.\nOmission follows `state`: proposal-local kernels reset on every\noutcome; accepted-prefix kernels require accepted-prefix alignment."
+            },
             "kind": {
               "const": "mtp",
               "type": "string"
@@ -5568,6 +5604,21 @@
             "capacity"
           ],
           "type": "object"
+        }
+      ]
+    },
+    "TargetVerification": {
+      "description": "Proof supplied by a package author for target verification. A graph with\nno portable node state is not thereby prefix-equivalent: a stateless\noperator can still mix future sequence positions into an earlier row.",
+      "oneOf": [
+        {
+          "const": "sequential",
+          "description": "Execute each next input only after selecting its preceding real token.",
+          "type": "string"
+        },
+        {
+          "const": "prefix_equivalent",
+          "description": "Batched rows and their committed prefix state are equivalent to the\nsame successive one-token calls with identical starting state/inputs.\nA runtime may retain the sequential path when a participant cannot\nproject a rejected verification window to the accepted prefix.",
+          "type": "string"
         }
       ]
     },
