@@ -27,6 +27,7 @@ use crate::provider::{DeviceBuffer, EpConfig, EpId, ExecutionProvider, Fence};
 mod code;
 mod ffi_helpers;
 mod host;
+pub mod input_backing;
 pub mod native_arena;
 pub mod resources;
 mod runtime;

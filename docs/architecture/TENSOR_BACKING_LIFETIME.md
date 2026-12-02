@@ -37,9 +37,16 @@ These queries neither clone an owner nor request quota. Only an explicit cold
 that a publicly mutable view descriptor is valid: a native export boundary must
 still check the current device, range and layout against its source owner.
 
-C ABI export and the MLX persistent mutable input consumer remain the next
-integration. The Rust capability does not yet reach native EP input callbacks.
-The remaining protocol below specifies that integration.
+The C ABI `nxrt.input_backing` table exports this allocation-lifetime capability
+independently of resource envelopes and immutable source certification. It checks
+the current device, pointer, offset and signed/packed strided extent before info
+or retain. A native cache compares its retained owner with the current input via
+`same_context_input`, using the complete allocation identity; it must separately
+match exact layout and partition handles by the actual host API table instance.
+The owned handle stores the original owner and geometry snapshot plus an
+independent callback code pin, never a Plan/Runtime pin. Ordinary queries do not
+clone ownership or request quota. The MLX persistent mutable input consumer is
+still pending; this host ABI alone does not prove GPU completion or access safety.
 
 ## Separate lifetime from access
 
