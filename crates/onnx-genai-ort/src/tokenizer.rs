@@ -7,6 +7,97 @@ use serde_json::Value;
 #[path = "tokenizer_string_bound.rs"]
 mod string_bound;
 
+/// Executable tokenizer program with the runtime's explicit model registry.
+type TokenizerPipeline = tokenizers::TokenizerImpl<
+    super::tokenizer_model::RuntimeModel,
+    tokenizers::NormalizerWrapper,
+    tokenizers::PreTokenizerWrapper,
+    tokenizers::PostProcessorWrapper,
+    tokenizers::DecoderWrapper,
+>;
+
+/// Model program plus its declared token-event decode semantics.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct TokenizerProgram(TokenizerPipeline);
+impl AsRef<TokenizerPipeline> for TokenizerProgram {
+    fn as_ref(&self) -> &TokenizerPipeline {
+        &self.0
+    }
+}
+impl std::ops::Deref for TokenizerProgram {
+    type Target = TokenizerPipeline;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for TokenizerProgram {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+impl TokenizerProgram {
+    /// Resolve event-level decoding without rebuilding a tokenizer or vocabulary.
+    pub fn token_event_decode_contract(&self) -> Option<crate::TokenEventDecodeContract<'_>> {
+        match self.0.get_model() {
+            crate::RuntimeModel::SentencePiece(model) => {
+                crate::TokenEventDecodeContract::new(model)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn from_bytes(bytes: impl AsRef<[u8]>) -> tokenizers::Result<Self> {
+        TokenizerPipeline::from_bytes(bytes).map(Self)
+    }
+    pub fn decode(&self, ids: &[u32], skip_special: bool) -> tokenizers::Result<String> {
+        self.decode_with_visibility(
+            ids,
+            if skip_special {
+                crate::SpecialTokenVisibility::Skip
+            } else {
+                crate::SpecialTokenVisibility::Preserve
+            },
+        )
+    }
+    pub fn decode_with_visibility(
+        &self,
+        ids: &[u32],
+        visibility: crate::SpecialTokenVisibility<'_>,
+    ) -> tokenizers::Result<String> {
+        if let crate::RuntimeModel::SentencePiece(model) = self.0.get_model()
+            && model.decoding_policy().is_some()
+        {
+            let bytes = model
+                .decode_bytes(ids, visibility)
+                .map_err(tokenizers::Error::from)?;
+            return Ok(match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+            });
+        }
+        match visibility {
+            crate::SpecialTokenVisibility::Skip => self.0.decode(ids, true),
+            crate::SpecialTokenVisibility::Preserve => self.0.decode(ids, false),
+            crate::SpecialTokenVisibility::Selected(preserved) => {
+                let added = self.0.get_added_vocabulary();
+                let visible: Vec<_> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        preserved.contains(id)
+                            || !added
+                                .get_added_tokens_decoder()
+                                .get(id)
+                                .is_some_and(|token| added.is_special_token(&token.content))
+                    })
+                    .collect();
+                self.0.decode(&visible, false)
+            }
+        }
+    }
+}
+
 /// Independent controls for inserted and recognized special tokens.
 #[derive(Debug, Clone, Copy)]
 pub struct TokenizationOptions {
@@ -30,7 +121,7 @@ impl Default for TokenizationOptions {
 /// avoids repeated model copies, not a fully managed tokenizer-load/RSS claim.
 #[derive(Clone)]
 pub struct Tokenizer {
-    inner: Arc<tokenizers::Tokenizer>,
+    inner: Arc<TokenizerProgram>,
     legacy_eos_token_ids: Vec<u32>,
     maximum_stored_string_bytes: usize,
     canonical_serialized_bytes: u64,
@@ -39,7 +130,7 @@ pub struct Tokenizer {
 
 /// Only invoked at immutable tokenizer construction. A BPE serializer can
 /// materialize merge ordering internally; never call it from request preflight.
-fn canonical_size(inner: &tokenizers::Tokenizer) -> serde_json::Result<u64> {
+fn canonical_size(inner: &TokenizerProgram) -> serde_json::Result<u64> {
     struct Counter(u64);
     impl std::io::Write for Counter {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -55,7 +146,7 @@ fn canonical_size(inner: &tokenizers::Tokenizer) -> serde_json::Result<u64> {
     Ok(counter.0)
 }
 
-fn compute_token_id_prefix(inner: &tokenizers::Tokenizer) -> Result<usize> {
+fn compute_token_id_prefix(inner: &TokenizerProgram) -> Result<usize> {
     let mut prefix = 0usize;
     for id in 0..inner.get_vocab_size(true) {
         let id = u32::try_from(id).map_err(|_| {
@@ -113,8 +204,8 @@ impl Tokenizer {
         Self::from_parsed_json(source, inner, Vec::new(), &origin)
     }
 
-    fn parse_json(source: &[u8], origin: &str) -> Result<tokenizers::Tokenizer> {
-        tokenizers::Tokenizer::from_bytes(source).map_err(|error| {
+    fn parse_json(source: &[u8], origin: &str) -> Result<TokenizerProgram> {
+        TokenizerProgram::from_bytes(source).map_err(|error| {
             OrtError::Tokenizer(format!(
                 "parse tokenizer JSON {origin}: {error}; repair the tokenizer configuration or use a matching tokenizers format"
             ))
@@ -123,7 +214,7 @@ impl Tokenizer {
 
     fn from_parsed_json(
         source: &[u8],
-        inner: tokenizers::Tokenizer,
+        inner: TokenizerProgram,
         legacy_eos_token_ids: Vec<u32>,
         origin: &str,
     ) -> Result<Self> {
@@ -240,6 +331,15 @@ impl Tokenizer {
             .map_err(|err| OrtError::Tokenizer(err.to_string()))
     }
 
+    /// Decode with selected visible special IDs without discarding token events.
+    pub fn decode_with_preserved_tokens(
+        &self,
+        ids: &[u32],
+        preserved: &std::collections::BTreeSet<u32>,
+    ) -> Result<String> {
+        self.inner.decode_with_visibility(ids,crate::SpecialTokenVisibility::Selected(preserved)).map_err(|error|OrtError::Tokenizer(format!("decode token history with selected special IDs: {error}; provide vocabulary-valid IDs and the complete decoder metadata")))
+    }
+
     /// Decode `i64` ORT token ids to text, skipping special tokens.
     pub fn decode_i64(&self, ids: &[i64]) -> Result<String> {
         let ids = ids
@@ -281,12 +381,12 @@ impl Tokenizer {
     }
 
     /// Access the underlying tokenizer for advanced callers.
-    pub fn inner(&self) -> &tokenizers::Tokenizer {
+    pub fn inner(&self) -> &TokenizerProgram {
         self.inner.as_ref()
     }
 }
 
-fn load_legacy_eos_token_ids(path: &Path, tokenizer: &tokenizers::Tokenizer) -> Result<Vec<u32>> {
+fn load_legacy_eos_token_ids(path: &Path, tokenizer: &TokenizerProgram) -> Result<Vec<u32>> {
     let mut ids = Vec::new();
     let model_dir = path.parent().unwrap_or_else(|| Path::new("."));
 
@@ -350,7 +450,7 @@ fn eos_token_string(value: &Value) -> Option<&str> {
     }
 }
 
-fn push_unique_token_id(ids: &mut Vec<u32>, tokenizer: &tokenizers::Tokenizer, token: &str) {
+fn push_unique_token_id(ids: &mut Vec<u32>, tokenizer: &TokenizerProgram, token: &str) {
     if let Some(id) = tokenizer.token_to_id(token) {
         push_unique_id(ids, id);
     }
@@ -436,7 +536,7 @@ mod tokenization_policy_tests {
         )))
         .unwrap();
         json["added_tokens"] = serde_json::json!([{"id":31,"content":"tok31","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]);
-        let inner = tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
+        let inner = TokenizerProgram::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
         let tokenizer = Tokenizer {
             contiguous_token_id_prefix_len: compute_token_id_prefix(&inner).unwrap(),
             maximum_stored_string_bytes: string_bound::maximum(&serde_json::to_vec(&json).unwrap()),

@@ -1,0 +1,758 @@
+[
+  {
+    "prefix": false,
+    "bos_policy": "disabled",
+    "ids": [],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": ""
+  },
+  {
+    "prefix": false,
+    "bos_policy": "disabled",
+    "ids": [],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": ""
+  },
+  {
+    "prefix": false,
+    "bos_policy": "disabled",
+    "ids": [
+      267
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "disabled",
+    "ids": [
+      267
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "disabled",
+    "ids": [
+      268
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "disabled",
+    "ids": [
+      268
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "disabled",
+    "ids": [
+      1,
+      268,
+      2
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "<bos> hello<eos>"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "disabled",
+    "ids": [
+      1,
+      268,
+      2
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "disabled",
+    "ids": [
+      259,
+      259,
+      267
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "  hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "disabled",
+    "ids": [
+      259,
+      259,
+      267
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "  hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "disabled",
+    "ids": [
+      198,
+      172
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "é"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "disabled",
+    "ids": [
+      198,
+      172
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "é"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "enabled",
+    "ids": [],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": ""
+  },
+  {
+    "prefix": false,
+    "bos_policy": "enabled",
+    "ids": [],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": ""
+  },
+  {
+    "prefix": false,
+    "bos_policy": "enabled",
+    "ids": [
+      267
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "enabled",
+    "ids": [
+      267
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "enabled",
+    "ids": [
+      268
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "enabled",
+    "ids": [
+      268
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "enabled",
+    "ids": [
+      1,
+      268,
+      2
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "<bos> hello<eos>"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "enabled",
+    "ids": [
+      1,
+      268,
+      2
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "enabled",
+    "ids": [
+      259,
+      259,
+      267
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "  hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "enabled",
+    "ids": [
+      259,
+      259,
+      267
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "  hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "enabled",
+    "ids": [
+      198,
+      172
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "é"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "enabled",
+    "ids": [
+      198,
+      172
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "é"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "default",
+    "ids": [],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": ""
+  },
+  {
+    "prefix": false,
+    "bos_policy": "default",
+    "ids": [],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": ""
+  },
+  {
+    "prefix": false,
+    "bos_policy": "default",
+    "ids": [
+      267
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "default",
+    "ids": [
+      267
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "default",
+    "ids": [
+      268
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "default",
+    "ids": [
+      268
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "default",
+    "ids": [
+      1,
+      268,
+      2
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "<bos> hello<eos>"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "default",
+    "ids": [
+      1,
+      268,
+      2
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "default",
+    "ids": [
+      259,
+      259,
+      267
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "  hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "default",
+    "ids": [
+      259,
+      259,
+      267
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "  hello"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "default",
+    "ids": [
+      198,
+      172
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "é"
+  },
+  {
+    "prefix": false,
+    "bos_policy": "default",
+    "ids": [
+      198,
+      172
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "é"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "disabled",
+    "ids": [],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": ""
+  },
+  {
+    "prefix": true,
+    "bos_policy": "disabled",
+    "ids": [],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": ""
+  },
+  {
+    "prefix": true,
+    "bos_policy": "disabled",
+    "ids": [
+      267
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "disabled",
+    "ids": [
+      267
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "disabled",
+    "ids": [
+      268
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "disabled",
+    "ids": [
+      268
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "disabled",
+    "ids": [
+      1,
+      268,
+      2
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "<bos> hello<eos>"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "disabled",
+    "ids": [
+      1,
+      268,
+      2
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "disabled",
+    "ids": [
+      259,
+      259,
+      267
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "disabled",
+    "ids": [
+      259,
+      259,
+      267
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "disabled",
+    "ids": [
+      198,
+      172
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "é"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "disabled",
+    "ids": [
+      198,
+      172
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "é"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "enabled",
+    "ids": [],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": ""
+  },
+  {
+    "prefix": true,
+    "bos_policy": "enabled",
+    "ids": [],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": ""
+  },
+  {
+    "prefix": true,
+    "bos_policy": "enabled",
+    "ids": [
+      267
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "enabled",
+    "ids": [
+      267
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "enabled",
+    "ids": [
+      268
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "enabled",
+    "ids": [
+      268
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "enabled",
+    "ids": [
+      1,
+      268,
+      2
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "<bos> hello<eos>"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "enabled",
+    "ids": [
+      1,
+      268,
+      2
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "enabled",
+    "ids": [
+      259,
+      259,
+      267
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "enabled",
+    "ids": [
+      259,
+      259,
+      267
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "enabled",
+    "ids": [
+      198,
+      172
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "é"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "enabled",
+    "ids": [
+      198,
+      172
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "é"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "default",
+    "ids": [],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": ""
+  },
+  {
+    "prefix": true,
+    "bos_policy": "default",
+    "ids": [],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": ""
+  },
+  {
+    "prefix": true,
+    "bos_policy": "default",
+    "ids": [
+      267
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "default",
+    "ids": [
+      267
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "default",
+    "ids": [
+      268
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "default",
+    "ids": [
+      268
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "default",
+    "ids": [
+      1,
+      268,
+      2
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "<bos> hello<eos>"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "default",
+    "ids": [
+      1,
+      268,
+      2
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "default",
+    "ids": [
+      259,
+      259,
+      267
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": " hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "default",
+    "ids": [
+      259,
+      259,
+      267
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": " hello"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "default",
+    "ids": [
+      198,
+      172
+    ],
+    "remove_special": false,
+    "unparse_special": true,
+    "text": "é"
+  },
+  {
+    "prefix": true,
+    "bos_policy": "default",
+    "ids": [
+      198,
+      172
+    ],
+    "remove_special": true,
+    "unparse_special": false,
+    "text": "é"
+  }
+]

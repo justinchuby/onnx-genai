@@ -262,7 +262,8 @@ impl TokenTextDecoder {
         id: u32,
         bound: Option<crate::canonical_decode_bound::CanonicalStreamBound>,
     ) -> anyhow::Result<String> {
-        if self.special_tokens == SpecialTokenHandling::Skip
+        if tokenizer.inner().token_event_decode_contract().is_none()
+            && self.special_tokens == SpecialTokenHandling::Skip
             && !self.preserved_tokens.contains(&id)
             && tokenizer
                 .inner()
@@ -299,6 +300,17 @@ impl TokenTextDecoder {
                         .get_added_tokens_decoder()
                         .keys()
                         .copied()
+                        .chain(
+                            tokenizer
+                                .inner()
+                                .token_event_decode_contract()
+                                .into_iter()
+                                .flat_map(|codec| {
+                                    [codec.bos_token_id(), codec.eos_token_id()]
+                                        .into_iter()
+                                        .flatten()
+                                }),
+                        )
                         .collect()
                 } else {
                     self.preserved_tokens.as_ref().clone()
@@ -476,26 +488,7 @@ pub fn decode_output(
     if preserved.is_empty() {
         return tokenizer.decode(ids).map_err(Into::into);
     }
-    let specials = tokenizer
-        .inner()
-        .get_added_vocabulary()
-        .get_added_tokens_decoder();
-    let visible = ids
-        .iter()
-        .copied()
-        .filter(|id| {
-            preserved.contains(id)
-                || !specials.get(id).is_some_and(|token| {
-                    tokenizer
-                        .inner()
-                        .get_added_vocabulary()
-                        .is_special_token(&token.content)
-                })
-        })
-        .collect::<Vec<_>>();
-    tokenizer
-        .decode_with_special_tokens(&visible)
-        .map_err(Into::into)
+    tokenizer.decode_with_preserved_tokens(ids,preserved).map_err(Into::into)
     })).context("decode generated token text; repair tokenizer.decoder or its vocabulary if decoding failed")
 }
 
@@ -629,10 +622,39 @@ fn context_free_decoder(decoder: &DecoderWrapper) -> Option<DecoderWrapper> {
 /// Reuse the actual tokenizer type and immutable programs in the grammar
 /// adapter; reconstructing JSON here would compile a second matcher authority.
 pub(crate) fn grammar_byte_tokenizer(
-    tokenizer: &tokenizers::Tokenizer,
-) -> anyhow::Result<toktrie_hf_tokenizers::ByteTokenizer> {
-    toktrie_hf_tokenizers::ByteTokenizer::from_tokenizer(tokenizer.clone())
-        .context("prepare grammar byte conversion from the actual loaded tokenizer; check declared decoder/normalizer support and caller resource/cancellation capacity")
+    tokenizer: &onnx_genai_ort::TokenizerProgram,
+) -> anyhow::Result<toktrie_hf_tokenizers::ByteTokenizer<onnx_genai_ort::RuntimeModel>> {
+    if let Some(codec) = tokenizer.token_event_decode_contract() {
+        let count = codec.vocab_size();
+        let mut pieces = Vec::new();
+        pieces.try_reserve_exact(count).context(
+            "allocate declared grammar token rows; release Host memory or reduce the vocabulary",
+        )?;
+        for id in 0..count {
+            let id = u32::try_from(id)?;
+            let onnx_genai_ort::TokenEventPiece::Visible(mut bytes) = codec
+                .piece(id, onnx_genai_ort::SpecialTokenVisibility::Preserve)
+                .map_err(anyhow::Error::msg)?
+            else {
+                bail!(
+                    "preserve-mode token-event contract suppressed grammar token {id}; reload the complete token-kind inventory"
+                )
+            };
+            if codec.is_special(id).map_err(anyhow::Error::msg)? {
+                bytes.insert(0, TokTrie::SPECIAL_TOKEN_MARKER);
+            }
+            pieces.push(bytes);
+        }
+        let mut info = onnx_genai_llguidance::toktrie::TokRxInfo::new(
+            u32::try_from(count)?,
+            codec
+                .eos_token_id()
+                .unwrap_or(onnx_genai_llguidance::toktrie::INVALID_TOKEN),
+        );
+        info.tok_bos = codec.bos_token_id();
+        return toktrie_hf_tokenizers::ByteTokenizer::from_tokenizer_with_vocabulary(tokenizer.as_ref().clone(),toktrie_hf_tokenizers::DecodedVocabulary{token_bytes:pieces,info}).context("prepare grammar from declared token bytes and explicit roles; restore a dense vocabulary and complete tokenizer metadata");
+    }
+    toktrie_hf_tokenizers::ByteTokenizer::from_tokenizer(tokenizer.as_ref().clone()).context("prepare grammar byte conversion from the actual loaded tokenizer; check declared decoder/normalizer support and caller resource/cancellation capacity")
 }
 
 /// Return exact per-token byte pieces, retaining incomplete UTF-8 fragments.
@@ -644,6 +666,9 @@ pub(crate) fn grammar_byte_tokenizer(
 pub fn token_pieces(tokenizer: &Tokenizer, ids: &[u32]) -> anyhow::Result<Vec<Vec<u8>>> {
     if ids.is_empty() {
         return Ok(Vec::new());
+    }
+    if let Some(codec) = tokenizer.inner().token_event_decode_contract() {
+        return ids.iter().map(|id|match codec.piece(*id,onnx_genai_ort::SpecialTokenVisibility::Preserve).map_err(anyhow::Error::msg)?{onnx_genai_ort::TokenEventPiece::Visible(bytes)=>Ok(bytes),onnx_genai_ort::TokenEventPiece::SkippedSpecial=>bail!("preserve-mode decoder suppressed token {id}; reload its declared token attributes")}).collect();
     }
     let spellings =
         ids.iter()
@@ -703,6 +728,83 @@ pub fn token_pieces(tokenizer: &Tokenizer, ids: &[u32]) -> anyhow::Result<Vec<Ve
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sentencepiece_publication_and_candidate_forks_match_144_boundary_references() {
+        let reference: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../onnx-genai-ort/tests/fixtures/sentencepiece-boundary-reference.json"
+        )))
+        .unwrap();
+        let cases = reference["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 144);
+        for case in cases {
+            let name = case["fixture"].as_str().unwrap();
+            let bytes = std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../onnx-genai-ort/tests/fixtures")
+                    .join(name),
+            )
+            .unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("boundary.data");
+            std::fs::write(&path, bytes).unwrap();
+            let tokenizer = onnx_genai_ort::TokenizerAsset {
+                path,
+                format: onnx_genai_metadata::TokenizerArtifactFormat::GgufVocabulary,
+            }
+            .load()
+            .unwrap();
+            drop(root);
+            let ids: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+            let options = crate::GenerateOptions {
+                max_new_tokens: ids.len().max(1),
+                max_constraint_bytes: 4096,
+                preserved_tokens: if case["preserve"] == true {
+                    // Boundary removal is independent of declared kind. Preserve
+                    // includes ordinary BOS/EOS, not only added special tokens.
+                    tokenizer
+                        .inner()
+                        .get_vocab(true)
+                        .values()
+                        .copied()
+                        .collect()
+                } else {
+                    Default::default()
+                },
+                ..Default::default()
+            };
+            let required = crate::byte_stream::workspace_bytes(&tokenizer, &options)
+                .unwrap()
+                .unwrap();
+            // One live prepared state and two simultaneous candidate/EOF forks.
+            let scope =
+                crate::ProcessorAllocationScope::standalone(required.checked_mul(3).unwrap());
+            let mut live = TokenTextDecoder::prepared(&tokenizer, &options, &scope).unwrap();
+            let mut published = String::new();
+            for &id in &ids {
+                let mut fork = live.try_clone().unwrap();
+                let mut fork_output = published.clone();
+                fork_output.push_str(&fork.step(&tokenizer, id).unwrap());
+                fork_output.push_str(&fork.finish(&tokenizer).unwrap());
+                published.push_str(&live.step(&tokenizer, id).unwrap());
+                let mut terminal = live.try_clone().unwrap();
+                let mut actual = published.clone();
+                actual.push_str(&terminal.finish(&tokenizer).unwrap());
+                assert_eq!(actual, fork_output, "{name}, token {id}");
+            }
+            published.push_str(&live.finish(&tokenizer).unwrap());
+            assert_eq!(published, case["text"].as_str().unwrap(), "{name}: {case}");
+            drop(live);
+            assert_eq!(
+                scope
+                    .memory_governor()
+                    .used(onnx_runtime_memory_api::Tier::Host),
+                0,
+                "last prepared state released {name}"
+            );
+        }
+    }
+
     fn decoder_scope() -> crate::ProcessorAllocationScope {
         crate::ProcessorAllocationScope::standalone(
             crate::GenerateOptions::default().max_constraint_bytes as u64,
@@ -711,6 +813,126 @@ mod tests {
 
     use super::*;
     use serde_json::{Value, json};
+    #[test]
+    fn declared_token_kinds_drive_grammar_masks_and_lossless_piece_queries() {
+        use crate::token_candidate::ConstraintMaskTestExt;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("declared.data");
+        std::fs::write(
+            &path,
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../onnx-genai-ort/tests/fixtures/spm-edge-true-first-false.gguf"
+            )),
+        )
+        .unwrap();
+        let base = onnx_genai_ort::TokenizerAsset {
+            path,
+            format: onnx_genai_metadata::TokenizerArtifactFormat::GgufVocabulary,
+        }
+        .load()
+        .unwrap();
+        let mut document = serde_json::to_value(base.inner()).unwrap();
+        let start = document["model"]["tokens"].as_array().unwrap().len();
+        for (offset, (spelling, kind, added)) in [
+            ("<foo>", "user_defined", true),
+            ("<0xGG>", "normal", false),
+            ("<0xabc>", "user_defined", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            document["model"]["tokens"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(spelling));
+            document["model"]["scores"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(0.0));
+            document["model"]["decode_policy"]["token_types"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(kind));
+            if added {
+                document["added_tokens"].as_array_mut().unwrap().push(json!({"id":start+offset,"content":spelling,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false}));
+            }
+        }
+        let tokenizer = Tokenizer::from_json_bytes(
+            &serde_json::to_vec(&document).unwrap(),
+            "declared token-kind grammar fixture",
+        )
+        .unwrap();
+        drop(root);
+        let vocabulary = grammar_byte_tokenizer(tokenizer.inner()).unwrap();
+        let bytes = vocabulary.token_bytes();
+        let literal = tokenizer.token_id("▁label").unwrap();
+        let unused = tokenizer.token_id("[EMPTY_274]").unwrap();
+        assert_eq!(bytes[literal as usize], "▁label".as_bytes());
+        assert!(bytes[unused as usize].is_empty());
+        for (offset, spelling) in ["<foo>", "<0xGG>", "<0xabc>"].into_iter().enumerate() {
+            assert_eq!(bytes[start + offset], spelling.as_bytes());
+        }
+        assert_eq!(bytes[1].first(), Some(&TokTrie::SPECIAL_TOKEN_MARKER));
+        assert_eq!(vocabulary.tokrx_info().tok_eos, 2);
+        let selected = [
+            unused,
+            literal,
+            start as u32,
+            (start + 1) as u32,
+            (start + 2) as u32,
+            1,
+        ];
+        assert_eq!(
+            token_pieces(&tokenizer, &selected).unwrap(),
+            vec![
+                Vec::new(),
+                "▁label".as_bytes().to_vec(),
+                b"<foo>".to_vec(),
+                b"<0xGG>".to_vec(),
+                b"<0xabc>".to_vec(),
+                b"<bos>".to_vec()
+            ]
+        );
+        let count = tokenizer.inner().get_vocab_size(true);
+        let candidates: Vec<_> = (0..count)
+            .map(|id| crate::TokenCandidate {
+                token_id: id as u32,
+                text: "",
+                is_eos: id == 2,
+            })
+            .collect();
+        let scope = crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024);
+        for (pattern, id) in [
+            ("<foo>", start as u32),
+            ("<0xGG>", (start + 1) as u32),
+            ("<0xabc>", (start + 2) as u32),
+            ("▁label", literal),
+        ] {
+            let constraint = crate::logits::LlguidanceConstraint::from_tokenizer_program(
+                crate::logits::GrammarConstraintKind::Regex,
+                pattern,
+                tokenizer.inner(),
+                count,
+                Some(2),
+                &scope,
+                64,
+            )
+            .unwrap();
+            let mask = constraint
+                .mask_owned_for_test(&crate::ProcessorContext::default(), &candidates)
+                .unwrap();
+            assert!(
+                mask[id as usize],
+                "declared literal token {pattern:?} was rejected"
+            );
+            assert!(
+                !mask[unused as usize],
+                "unused token must not consume a grammar event"
+            );
+        }
+    }
+
     fn tokenizer(byte_level: bool) -> Tokenizer {
         let mut value: Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),

@@ -1,0 +1,146 @@
+[
+  {
+    "prefix": false,
+    "text": "hello",
+    "ids": [
+      267
+    ]
+  },
+  {
+    "prefix": false,
+    "text": "abc",
+    "ids": [
+      272,
+      271
+    ]
+  },
+  {
+    "prefix": false,
+    "text": "bcabc",
+    "ids": [
+      273,
+      272,
+      271
+    ]
+  },
+  {
+    "prefix": false,
+    "text": "hello world",
+    "ids": [
+      267,
+      259,
+      122,
+      263,
+      117,
+      262,
+      103
+    ]
+  },
+  {
+    "prefix": false,
+    "text": "hé🙂",
+    "ids": [
+      260,
+      198,
+      172,
+      243,
+      162,
+      156,
+      133
+    ]
+  },
+  {
+    "prefix": false,
+    "text": "  hello\nabc",
+    "ids": [
+      259,
+      268,
+      13,
+      272,
+      271
+    ]
+  },
+  {
+    "prefix": false,
+    "text": "<bos>hello<eos>",
+    "ids": [
+      1,
+      267,
+      2
+    ]
+  },
+  {
+    "prefix": true,
+    "text": "hello",
+    "ids": [
+      268
+    ]
+  },
+  {
+    "prefix": true,
+    "text": "abc",
+    "ids": [
+      259,
+      272,
+      271
+    ]
+  },
+  {
+    "prefix": true,
+    "text": "bcabc",
+    "ids": [
+      259,
+      273,
+      272,
+      271
+    ]
+  },
+  {
+    "prefix": true,
+    "text": "hello world",
+    "ids": [
+      268,
+      259,
+      122,
+      263,
+      117,
+      262,
+      103
+    ]
+  },
+  {
+    "prefix": true,
+    "text": "hé🙂",
+    "ids": [
+      259,
+      260,
+      198,
+      172,
+      243,
+      162,
+      156,
+      133
+    ]
+  },
+  {
+    "prefix": true,
+    "text": "  hello\nabc",
+    "ids": [
+      259,
+      259,
+      268,
+      13,
+      272,
+      271
+    ]
+  },
+  {
+    "prefix": true,
+    "text": "<bos>hello<eos>",
+    "ids": [
+      1,
+      268,
+      2
+    ]
+  }
+]

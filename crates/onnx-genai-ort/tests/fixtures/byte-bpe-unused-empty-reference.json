@@ -1,0 +1,11 @@
+{
+  "llama_cpp": "b12887 e89795bf78b5642f851d208c18e80de01eabbc3a",
+  "library_sha256": "88e527adbcbb37c12409743e55dd64351561e178ca3076686814722120db5b2a",
+  "fixture_sha256": "e129860dbd62c862a5b115f887836376b83e787b77d431c623eb1ca343b4e5ec",
+  "reference_receipt_sha256": "c9ecc41a007de9e9282c9d91b5e2105e5c07b77b83b110ed5775525e02690b91",
+  "token_ids": [
+    262
+  ],
+  "skip_raw_hex": "",
+  "preserve_raw_hex": ""
+}

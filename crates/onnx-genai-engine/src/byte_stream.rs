@@ -73,6 +73,46 @@ pub(crate) enum BytePieceKind {
     Text,
     FallbackBytes,
     Skipped,
+    TokenEvent {
+        skipped: bool,
+        boundary: onnx_genai_ort::TokenEventBoundaryRole,
+    },
+}
+impl BytePieceKind {
+    fn lexical(self) -> Self {
+        match self {
+            Self::TokenEvent { skipped: true, .. } => Self::Skipped,
+            Self::TokenEvent { skipped: false, .. } => Self::Text,
+            kind => kind,
+        }
+    }
+}
+#[derive(Clone)]
+struct BoundaryStream {
+    state: onnx_genai_ort::TokenEventBoundaryState,
+    // Shared immutable bytes are admitted once with the catalogue. A step only
+    // retains a pending bit; it never copies a token into mutable backing.
+    eos: Arc<[u8]>,
+    eos_skipped: bool,
+}
+
+// A search clones states from one immutable contract. Compare its catalogue
+// identity, never scan a potentially long EOS spelling during state hashing.
+// Distinct contracts stay distinct even when their byte contents happen to match.
+impl PartialEq for BoundaryStream {
+    fn eq(&self, other: &Self) -> bool {
+        self.state == other.state
+            && self.eos_skipped == other.eos_skipped
+            && Arc::ptr_eq(&self.eos, &other.eos)
+    }
+}
+impl Eq for BoundaryStream {}
+impl std::hash::Hash for BoundaryStream {
+    fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
+        std::hash::Hash::hash(&self.state, hasher);
+        std::hash::Hash::hash(&self.eos_skipped, hasher);
+        std::hash::Hash::hash(&Arc::as_ptr(&self.eos).cast::<u8>(), hasher);
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -94,6 +134,7 @@ pub(crate) enum TokenEventTextIdentityUnavailable {
 pub(crate) struct ByteStreamContract {
     pub(crate) pieces: Vec<Vec<u8>>,
     pub(crate) kinds: Vec<BytePieceKind>,
+    boundary: Option<BoundaryStream>,
     transforms: Vec<StreamTransformSpec>,
     _contextual_funding: Option<Arc<crate::ProcessorExternalAdmission>>,
     intermediate_limit: Option<usize>,
@@ -101,6 +142,7 @@ pub(crate) struct ByteStreamContract {
 
 #[derive(Clone)]
 enum StreamTransformSpec {
+    TokenPrefix(onnx_genai_ort::TokenEventPrefixState),
     StripDomain(Arc<crate::strip_domain::StripDomainSpec>),
     Fallback,
     Utf8,
@@ -797,6 +839,7 @@ impl LiteralReplacement {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ByteStreamState {
+    boundary: Option<BoundaryStream>,
     transforms: Vec<StreamTransformState>,
     intermediate_limit: Option<usize>,
 }
@@ -813,6 +856,7 @@ enum StripState {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum StreamTransformState {
+    TokenPrefix(onnx_genai_ort::TokenEventPrefixState),
     StripDomain(crate::strip_domain::StripDomainState),
     Fallback {
         held: FallbackRun,
@@ -923,11 +967,10 @@ fn literal_catalog_limit(tokenizer: &Tokenizer) -> anyhow::Result<usize> {
     .context("literal byte catalogue exceeds host address space")
 }
 
-pub(crate) fn reserve_workspace(
+pub(crate) fn workspace_bytes(
     tokenizer: &Tokenizer,
     options: &crate::GenerateOptions,
-    scope: &crate::ProcessorAllocationScope,
-) -> anyhow::Result<Option<crate::ProcessorExternalAdmission>> {
+) -> anyhow::Result<Option<u64>> {
     if !ByteStreamContract::requests_literal_stream(tokenizer)? {
         return Ok(None);
     }
@@ -967,6 +1010,17 @@ pub(crate) fn reserve_workspace(
         .and_then(|n| frontier.checked_mul(4).and_then(|f| n.checked_add(f)))
         .and_then(|n| n.checked_add(24 * 1024 * 1024))
         .context("literal decoder workspace reservation overflow")?;
+    Ok(Some(bytes))
+}
+
+pub(crate) fn reserve_workspace(
+    tokenizer: &Tokenizer,
+    options: &crate::GenerateOptions,
+    scope: &crate::ProcessorAllocationScope,
+) -> anyhow::Result<Option<crate::ProcessorExternalAdmission>> {
+    let Some(bytes) = workspace_bytes(tokenizer, options)? else {
+        return Ok(None);
+    };
     // This is the real request's shared-process capacity admission, retained
     // with the decoder state/catalogue. No unused byte array or authority-only
     // lease stands in for the actual Vec/String workspace.
@@ -999,6 +1053,10 @@ impl ByteStreamContract {
     /// Only an already resolved contract can produce this identity codec.
     pub(crate) fn into_raw(mut self) -> Self {
         self.transforms.clear();
+        self.boundary = None;
+        for kind in &mut self.kinds {
+            *kind = kind.lexical();
+        }
         self
     }
 
@@ -1007,6 +1065,16 @@ impl ByteStreamContract {
         tokenizer: &Tokenizer,
         preserved: &std::collections::BTreeSet<u32>,
     ) -> anyhow::Result<Option<Self>> {
+        if tokenizer.inner().token_event_decode_contract().is_some() {
+            return Self::resolve_plan(
+                tokenizer,
+                SpecialTokenHandling::Preserve,
+                None,
+                false,
+                None,
+                Some(preserved),
+            );
+        }
         let Some(mut contract) = Self::resolve(tokenizer, SpecialTokenHandling::Preserve)? else {
             return Ok(None);
         };
@@ -1027,7 +1095,7 @@ impl ByteStreamContract {
         tokenizer: &Tokenizer,
         policy: SpecialTokenHandling,
     ) -> anyhow::Result<Option<Self>> {
-        Self::resolve_plan(tokenizer, policy, None, false, None)
+        Self::resolve_plan(tokenizer, policy, None, false, None, None)
     }
     pub(crate) fn resolve_contextual(
         tokenizer: &Tokenizer,
@@ -1035,14 +1103,20 @@ impl ByteStreamContract {
         plan: &Arc<crate::contextual_decoder::ContextualDecoderPlan>,
         scope: &crate::ProcessorAllocationScope,
     ) -> anyhow::Result<Option<Self>> {
-        let Some(mut contract) =
-            Self::resolve_plan(tokenizer, policy, Some(plan), false, Some(scope))?
+        let Some(mut contract) = Self::resolve_plan(
+            tokenizer,
+            policy,
+            Some(plan),
+            false,
+            Some(scope),
+            Some(plan.preserved()),
+        )?
         else {
             return Ok(None);
         };
         // The shared plan carries the exact publication policy, including
         // preserved IDs; do not expose EOS bytes to a post-fusion Regex stage.
-        if matches!(policy, SpecialTokenHandling::Preserve) {
+        if matches!(policy, SpecialTokenHandling::Preserve) && !contract.has_token_events() {
             let added = tokenizer.inner().get_added_vocabulary();
             for (&id, token) in added.get_added_tokens_decoder() {
                 if added.is_special_token(&token.content) && !plan.preserved().contains(&id) {
@@ -1071,6 +1145,7 @@ impl ByteStreamContract {
             Some(plan),
             true,
             Some(scope),
+            None,
         )
     }
     fn resolve_plan(
@@ -1079,7 +1154,164 @@ impl ByteStreamContract {
         contextual: Option<&Arc<crate::contextual_decoder::ContextualDecoderPlan>>,
         raw: bool,
         scope: Option<&crate::ProcessorAllocationScope>,
+        selected: Option<&std::collections::BTreeSet<u32>>,
     ) -> anyhow::Result<Option<Self>> {
+        if let Some(codec) = tokenizer.inner().token_event_decode_contract() {
+            let visibility = if let Some(ids) = selected {
+                onnx_genai_ort::SpecialTokenVisibility::Selected(ids)
+            } else {
+                match policy {
+                    SpecialTokenHandling::Skip => onnx_genai_ort::SpecialTokenVisibility::Skip,
+                    SpecialTokenHandling::Preserve => {
+                        onnx_genai_ort::SpecialTokenVisibility::Preserve
+                    }
+                }
+            };
+            let limit = literal_catalog_limit(tokenizer)?;
+            let vocabulary = codec.vocab_size();
+            let stage_count: usize = if raw {
+                0
+            } else {
+                2 + if codec.clean_spaces() { 9 } else { 0 }
+            };
+            let mut catalog_bytes = vocabulary
+                .checked_mul(size_of::<Vec<u8>>() + size_of::<BytePieceKind>())
+                .and_then(|n| {
+                    stage_count
+                        .checked_mul(size_of::<StreamTransformSpec>())
+                        .and_then(|stages| n.checked_add(stages))
+                })
+                .and_then(|n| n.checked_add(size_of::<Self>()))
+                .context("token-event catalogue descriptor sum overflows")?;
+            ensure!(
+                catalog_bytes <= limit,
+                "token-event descriptor inventory exceeds its {limit}-byte catalogue allowance; reduce the vocabulary"
+            );
+            let mut pieces = Vec::new();
+            let mut kinds = Vec::new();
+            pieces
+                .try_reserve_exact(vocabulary)
+                .context("allocate admitted token-event piece slots")?;
+            kinds
+                .try_reserve_exact(vocabulary)
+                .context("allocate admitted token-event kind slots")?;
+            for id in 0..codec.vocab_size() {
+                ensure!(
+                    tokenizer
+                        .maximum_stored_string_bytes()
+                        .checked_mul(2)
+                        .and_then(|scratch| scratch.checked_add(catalog_bytes))
+                        .is_some_and(|peak| peak <= limit),
+                    "token-event piece {id} exceeds its admitted catalogue construction peak; reduce the vocabulary or token lengths"
+                );
+                let event = codec
+                    .piece(u32::try_from(id)?, visibility)
+                    .map_err(anyhow::Error::msg)?;
+                let (piece, kind) = match event {
+                    onnx_genai_ort::TokenEventPiece::SkippedSpecial => {
+                        (Vec::new(), BytePieceKind::Skipped)
+                    }
+                    onnx_genai_ort::TokenEventPiece::Visible(bytes) => (bytes, BytePieceKind::Text),
+                };
+                catalog_bytes = catalog_bytes
+                    .checked_add(piece.capacity())
+                    .context("token-event vocabulary byte count overflows")?;
+                ensure!(
+                    catalog_bytes <= limit,
+                    "token-event vocabulary exceeds its {limit}-byte admitted catalogue; reduce tokenizer size or raise the tokenizer policy"
+                );
+                pieces.push(piece);
+                kinds.push(kind);
+            }
+            let boundary = if raw {
+                None
+            } else {
+                let (eos, eos_skipped) = if let Some(id) = codec.eos_token_id() {
+                    (
+                        pieces[id as usize].as_slice(),
+                        kinds[id as usize] == BytePieceKind::Skipped,
+                    )
+                } else {
+                    (&[][..], true)
+                };
+                catalog_bytes = catalog_bytes
+                    .checked_add(eos.len())
+                    .and_then(|n| {
+                        n.checked_add(size_of::<BoundaryStream>() + 2 * size_of::<usize>())
+                    })
+                    .context("token boundary catalogue inventory overflows")?;
+                ensure!(
+                    catalog_bytes <= limit,
+                    "token boundary catalogue exceeds admitted allowance"
+                );
+                let eos = Arc::from(eos);
+                for (id, kind) in kinds.iter_mut().enumerate() {
+                    *kind = BytePieceKind::TokenEvent {
+                        skipped: *kind == BytePieceKind::Skipped,
+                        boundary: codec.boundary_role(u32::try_from(id)?, visibility),
+                    };
+                }
+                Some(BoundaryStream {
+                    state: Default::default(),
+                    eos,
+                    eos_skipped,
+                })
+            };
+            let mut transforms = Vec::new();
+            transforms
+                .try_reserve_exact(stage_count)
+                .context("allocate admitted token-event transform descriptors")?;
+            if !raw {
+                transforms.push(StreamTransformSpec::TokenPrefix(codec.prefix_state()));
+                transforms.push(StreamTransformSpec::Utf8);
+            }
+            if !raw && codec.clean_spaces() {
+                let mut remaining = 4 * 1024 * 1024;
+                for (i, (pattern, content)) in [
+                    (" ?", "?"),
+                    (" !", "!"),
+                    (" .", "."),
+                    (" ,", ","),
+                    (" ' ", "'"),
+                    (" 's", "'s"),
+                    (" 'm", "'m"),
+                    (" 're", "'re"),
+                    (" 've", "'ve"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let replace: tokenizers::normalizers::replace::Replace =
+                        serde_json::from_value(
+                            serde_json::json!({"type":"Replace","pattern":{"String":pattern},"content":content}),
+                        )?;
+                    let path = format!("token-event cleanup[{i}]");
+                    let info = replacement_info(&replace)?;
+                    let bytes = literal_spec_bytes(&info, path.len())?;
+                    catalog_bytes = catalog_bytes
+                        .checked_add(bytes)
+                        .context("token-event cleanup inventory overflows")?;
+                    ensure!(
+                        catalog_bytes <= limit,
+                        "token-event cleanup exceeds its admitted {limit}-byte catalogue allowance; reduce tokenizer inventory"
+                    );
+                    transforms.push(StreamTransformSpec::Replace(Arc::new(
+                        LiteralReplacement::resolve(&replace, &path, remaining)?,
+                    )));
+                    remaining = remaining
+                        .checked_sub(bytes)
+                        .context("token-event cleanup specification allowance exhausted")?;
+                }
+            }
+            return Ok(Some(Self {
+                pieces,
+                kinds,
+                boundary,
+                transforms,
+                _contextual_funding: contextual.map(|plan| plan.preparation_funding().clone()),
+                intermediate_limit: contextual.map(|plan| plan.limits().stage_bytes),
+            }));
+        }
         let Some(decoder) = tokenizer.inner().get_decoder().filter(|decoder| {
             has_byte_decoder(decoder) || contextual.is_some_and(|plan| plan.streaming_shape())
         }) else {
@@ -1388,16 +1620,28 @@ impl ByteStreamContract {
         Ok(Some(Self {
             pieces,
             kinds,
+            boundary: None,
             transforms,
             _contextual_funding: contextual.map(|plan| plan.preparation_funding().clone()),
             intermediate_limit: contextual.map(|plan| plan.limits().stage_bytes),
         }))
     }
 
+    pub(crate) fn has_token_events(&self) -> bool {
+        self.boundary.is_some()
+    }
+
     pub(crate) fn state_descriptor_bytes(&self) -> anyhow::Result<usize> {
         self.transforms
             .len()
             .checked_mul(size_of::<StreamTransformState>())
+            .and_then(|n| {
+                n.checked_add(
+                    self.boundary
+                        .as_ref()
+                        .map_or(0, |_| size_of::<BoundaryStream>()),
+                )
+            })
             .context("literal decoder state descriptor size overflows; reduce decoder stages")
     }
 
@@ -1414,6 +1658,9 @@ impl ByteStreamContract {
     /// Publication needs delayed literal-prefix handling only for the resolved
     /// fused literal subset; other canonical decoders keep their existing path.
     pub(crate) fn requests_literal_stream(tokenizer: &Tokenizer) -> anyhow::Result<bool> {
+        if tokenizer.inner().token_event_decode_contract().is_some() {
+            return Ok(true);
+        }
         struct Capability {
             byte: bool,
             fused: bool,
@@ -1492,16 +1739,22 @@ impl ByteStreamContract {
                 4 * 1024 * 1024,
             )?);
         }
-        Ok(published.ends_with(&expected) && state.retained_bytes() == 0)
+        Ok(published.ends_with(&expected)
+            && state.retained_bytes() == 0
+            && !state.has_pending_prefix())
     }
 
     pub(crate) fn new_state(&self) -> ByteStreamState {
         ByteStreamState {
+            boundary: self.boundary.clone(),
             intermediate_limit: self.intermediate_limit,
             transforms: self
                 .transforms
                 .iter()
                 .map(|strip| match strip {
+                    StreamTransformSpec::TokenPrefix(state) => {
+                        StreamTransformState::TokenPrefix(*state)
+                    }
                     StreamTransformSpec::StripDomain(spec) => StreamTransformState::StripDomain(
                         crate::strip_domain::StripDomainState::new(spec.clone()),
                     ),
@@ -1545,24 +1798,29 @@ impl ByteStreamContract {
 
 impl ByteStreamState {
     pub(crate) fn has_pending_prefix(&self) -> bool {
-        self.transforms.iter().any(|strip| match strip {
-            StreamTransformState::Fallback { held } => !held.is_empty(),
-            StreamTransformState::Utf8 { held } => !held.is_empty(),
-            StreamTransformState::Replace { matched, .. } => *matched > 0,
-            StreamTransformState::Regex { state, .. } => state.retained_bytes() > 0,
-            StreamTransformState::Initial(StripState::Matching { matched, .. }) => {
-                !matched.is_empty()
-            }
-            StreamTransformState::Trailing {
-                character, held, ..
-            } => held.len() % character.len_utf8() != 0,
-            _ => false,
-        })
+        self.boundary
+            .as_ref()
+            .is_some_and(|b| b.state.has_pending_eos())
+            || self.transforms.iter().any(|strip| match strip {
+                StreamTransformState::Fallback { held } => !held.is_empty(),
+                StreamTransformState::Utf8 { held } => !held.is_empty(),
+                StreamTransformState::Replace { matched, .. } => *matched > 0,
+                StreamTransformState::Regex { state, .. } => state.retained_bytes() > 0,
+                StreamTransformState::Initial(StripState::Matching { matched, .. }) => {
+                    !matched.is_empty()
+                }
+                StreamTransformState::Trailing {
+                    character, held, ..
+                } => held.len() % character.len_utf8() != 0,
+                _ => false,
+            })
     }
     pub(crate) fn is_identity(&self) -> bool {
-        self.transforms
-            .iter()
-            .all(|strip| matches!(strip, StreamTransformState::Initial(StripState::Done)))
+        self.boundary.is_none()
+            && self
+                .transforms
+                .iter()
+                .all(|strip| matches!(strip, StreamTransformState::Initial(StripState::Done)))
     }
     pub(crate) fn has_literal_replace(&self) -> bool {
         self.transforms.iter().any(|stage| {
@@ -1603,6 +1861,10 @@ impl ByteStreamState {
                 })
                 .sum::<usize>()
             + self.transforms.len() * std::mem::size_of::<StreamTransformState>()
+            + self
+                .boundary
+                .as_ref()
+                .map_or(0, |_| size_of::<BoundaryStream>())
     }
     /// Exact uniquely owned retained payload transferred into a search row.
     /// Immutable programs and shared fallback bytes carry their own original
@@ -1756,13 +2018,107 @@ impl ByteStreamState {
         work: &mut StreamWork,
     ) -> anyhow::Result<Cow<'a, [u8]>> {
         work.charge(self.storage_bytes(), "tokenizer.decoder state fork")?;
-        if self.has_literal_replace() {
+        if self.boundary.is_some() || self.has_literal_replace() {
             let mut next = self.clone();
-            let output = next.step_inner(bytes, kind, limit, work)?;
+            let output = next.step_event(bytes, kind, limit, work)?;
             *self = next;
             return Ok(output);
         }
-        self.step_inner(bytes, kind, limit, work)
+        self.step_event(bytes, kind, limit, work)
+    }
+    fn step_event<'a>(
+        &mut self,
+        bytes: &'a [u8],
+        kind: BytePieceKind,
+        limit: usize,
+        work: &mut StreamWork,
+    ) -> anyhow::Result<Cow<'a, [u8]>> {
+        let BytePieceKind::TokenEvent { boundary: role, .. } = kind else {
+            return self.step_inner(bytes, kind, limit, work);
+        };
+        let boundary = self
+            .boundary
+            .as_mut()
+            .context("token event lacks its admitted boundary state")?;
+        let action = boundary.state.step(role);
+        let eos = action
+            .flush_eos
+            .then(|| (boundary.eos.clone(), boundary.eos_skipped));
+        if action.current == onnx_genai_ort::TokenEventBoundaryCurrent::RemovedBos {
+            for stage in &mut self.transforms {
+                if let StreamTransformState::TokenPrefix(prefix) = stage {
+                    let _ = prefix.observe(&onnx_genai_ort::TokenEventPiece::SkippedSpecial);
+                }
+            }
+        }
+        // Ordinary events reuse the existing Cow/output buffer. Only a released
+        // delayed EOS needs two deltas joined; no pending token is heap-copied.
+        let Some((eos, skipped)) = eos else {
+            if action.current == onnx_genai_ort::TokenEventBoundaryCurrent::Observe {
+                return self.step_inner(bytes, kind.lexical(), limit, work);
+            }
+            self.check_buffer(limit)?;
+            return Ok(Cow::Borrowed(&[]));
+        };
+        work.charge(eos.len(), "delayed EOS token bytes")?;
+        let first = self.step_inner(
+            &eos,
+            if skipped {
+                BytePieceKind::Skipped
+            } else {
+                BytePieceKind::Text
+            },
+            limit,
+            work,
+        )?;
+        let mut output = match first {
+            Cow::Owned(bytes) => bytes,
+            Cow::Borrowed(bytes) => {
+                work.copies(bytes.len(), 1, "delayed EOS output copy")?;
+                let mut owned = Vec::new();
+                owned
+                    .try_reserve_exact(bytes.len())
+                    .context("allocate admitted delayed EOS output")?;
+                owned.extend_from_slice(bytes);
+                owned
+            }
+        };
+        if action.current == onnx_genai_ort::TokenEventBoundaryCurrent::Observe {
+            let current = self.step_inner(
+                bytes,
+                kind.lexical(),
+                limit.saturating_sub(output.len()),
+                work,
+            )?;
+            let total = output
+                .len()
+                .checked_add(current.len())
+                .context("boundary delta sum overflows")?;
+            ensure!(
+                total <= limit,
+                "token boundary output exceeds its admitted response limit"
+            );
+            // Existing mutable workspace reserves eight response windows. This
+            // join has at most old output + current delta + replacement output
+            // simultaneously; reserve exactly and charge every copied byte.
+            let peak = output
+                .capacity()
+                .checked_add(current.len())
+                .and_then(|n| n.checked_add(total))
+                .context("boundary join peak overflows")?;
+            crate::contextual_decoder::check_working_capacity(
+                peak,
+                limit.saturating_mul(4),
+                "delayed EOS output join",
+            )?;
+            work.copies(total, 2, "delayed EOS output join/reallocation")?;
+            output
+                .try_reserve_exact(current.len())
+                .context("allocate admitted delayed EOS/current join")?;
+            output.extend_from_slice(&current);
+        }
+        self.check_buffer(limit)?;
+        Ok(Cow::Owned(output))
     }
     fn step_inner<'a>(
         &mut self,
@@ -1772,6 +2128,11 @@ impl ByteStreamState {
         work: &mut StreamWork,
     ) -> anyhow::Result<Cow<'a, [u8]>> {
         if kind == BytePieceKind::Skipped {
+            for stage in &mut self.transforms {
+                if let StreamTransformState::TokenPrefix(state) = stage {
+                    let _ = state.observe(&onnx_genai_ort::TokenEventPiece::SkippedSpecial);
+                }
+            }
             return Ok(Cow::Borrowed(&[]));
         }
         if self.is_identity() {
@@ -1821,7 +2182,12 @@ impl ByteStreamState {
             } else {
                 self.intermediate_limit.unwrap_or(limit)
             };
-            output = if let StreamTransformState::StripDomain(domain) = strip {
+            output = if let StreamTransformState::TokenPrefix(state) = strip {
+                let event = onnx_genai_ort::TokenEventPiece::Visible(output);
+                let next = state.observe(&event);
+                work.copies(next.len(), 1, "token-event prefix projection")?;
+                next.to_vec()
+            } else if let StreamTransformState::StripDomain(domain) = strip {
                 domain.observe(&output, work)?;
                 output
             } else if let StreamTransformState::Fallback { held } = strip {
@@ -1993,6 +2359,9 @@ impl ByteStreamState {
     ) -> anyhow::Result<Vec<u8>> {
         work.charge(self.storage_bytes(), "tokenizer.decoder EOF fork")?;
         let mut next = self.clone();
+        if let Some(boundary) = &mut next.boundary {
+            boundary.state.finish();
+        }
         let output = next.flush(true, limit, work)?;
         *self = next;
         Ok(output)
@@ -2051,6 +2420,10 @@ impl StreamTransformState {
         limit: usize,
         work: &mut StreamWork,
     ) -> anyhow::Result<Vec<u8>> {
+        if let Self::TokenPrefix(_) = self {
+            work.copies(bytes.len(), 1, "token-event prefix EOF passthrough")?;
+            return Ok(bytes.to_vec());
+        }
         if let Self::StripDomain(domain) = self {
             domain.observe(bytes, work)?;
             work.copies(bytes.len(), 1, "tokenizer.decoder Strip domain passthrough")?;
@@ -2250,7 +2623,8 @@ impl StreamTransformState {
     }
     fn apply_strip(&mut self, bytes: &[u8]) -> Vec<u8> {
         match self {
-            Self::StripDomain(_)
+            Self::TokenPrefix(_)
+            | Self::StripDomain(_)
             | Self::Fallback { .. }
             | Self::Utf8 { .. }
             | Self::Replace { .. }
@@ -2292,6 +2666,7 @@ impl StreamTransformState {
     }
     fn finish(&mut self, terminal: bool) -> anyhow::Result<Vec<u8>> {
         Ok(match self {
+            Self::TokenPrefix(_) => Vec::new(),
             Self::StripDomain(domain) => {
                 if terminal {
                     domain.finish()?;
@@ -2384,6 +2759,49 @@ impl StripState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn boundary_state_hash_work_is_independent_of_shared_eos_length() {
+        use std::hash::{Hash, Hasher};
+        #[derive(Default)]
+        struct CountHasher(usize);
+        impl Hasher for CountHasher {
+            fn write(&mut self, bytes: &[u8]) {
+                self.0 += bytes.len();
+            }
+            fn finish(&self) -> u64 {
+                0
+            }
+        }
+        let small = super::BoundaryStream {
+            state: Default::default(),
+            eos: std::sync::Arc::from(&b"x"[..]),
+            eos_skipped: false,
+        };
+        let large = super::BoundaryStream {
+            state: Default::default(),
+            eos: std::sync::Arc::from(vec![b'x'; 1024 * 1024]),
+            eos_skipped: false,
+        };
+        let mut small_work = CountHasher::default();
+        let mut large_work = CountHasher::default();
+        small.hash(&mut small_work);
+        large.hash(&mut large_work);
+        assert_eq!(small_work.0, large_work.0);
+        assert!(small_work.0 > 0);
+        assert!(small == small.clone());
+        let mut pending = small.clone();
+        let _ = pending.state.step(onnx_genai_ort::TokenEventBoundaryRole {
+            remove_first_bos: false,
+            remove_last_eos: true,
+        });
+        assert!(small != pending);
+        let other_catalog = super::BoundaryStream {
+            state: Default::default(),
+            eos: std::sync::Arc::from(&b"x"[..]),
+            eos_skipped: false,
+        };
+        assert!(small != other_catalog);
+    }
     use super::*;
     use serde_json::{Value, json};
 
@@ -2426,6 +2844,7 @@ mod tests {
             funding.clone(),
         );
         let different = ByteStreamState {
+            boundary: None,
             transforms: vec![
                 StreamTransformState::Fallback { held: held.clone() },
                 StreamTransformState::Regex {
@@ -2436,6 +2855,7 @@ mod tests {
             intermediate_limit: Some(4096),
         };
         let original = ByteStreamState {
+            boundary: None,
             transforms: vec![
                 StreamTransformState::Fallback { held },
                 StreamTransformState::Regex {
@@ -2615,6 +3035,100 @@ mod tests {
         }
         output.extend(state.finish(4096).unwrap());
         output
+    }
+
+    #[test]
+    fn gguf_sentencepiece_stream_matches_all_official_decode_histories() {
+        let mut cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../onnx-genai-ort/tests/fixtures/sentencepiece-decode-reference.json"
+        )))
+        .unwrap();
+        assert_eq!(cases.len(), 72);
+        for case in &mut cases {
+            case["fixture"] = format!(
+                "spm-decode-{}-{}.gguf",
+                case["prefix"].as_bool().unwrap(),
+                case["bos_policy"].as_str().unwrap()
+            )
+            .into();
+        }
+        let edges: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../onnx-genai-ort/tests/fixtures/sentencepiece-edge-cases.json"
+        )))
+        .unwrap();
+        let edge_cases = edges["decode"].as_array().unwrap();
+        assert_eq!(edge_cases.len(), 216);
+        for mut case in edge_cases.clone() {
+            case["fixture"] = format!("spm-edge-{}.gguf", case["name"].as_str().unwrap()).into();
+            cases.push(case);
+        }
+        assert_eq!(cases.len(), 288);
+        for case in cases {
+            let name = case["fixture"].as_str().unwrap();
+            let bytes = std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../onnx-genai-ort/tests/fixtures")
+                    .join(name),
+            )
+            .unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("tokenizer.data");
+            std::fs::write(&path, bytes).unwrap();
+            let tokenizer = onnx_genai_ort::TokenizerAsset {
+                path,
+                format: onnx_genai_metadata::TokenizerArtifactFormat::GgufVocabulary,
+            }
+            .load()
+            .unwrap();
+            drop(root);
+            let ids: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+            let policy = if case["unparse_special"] == true {
+                SpecialTokenHandling::Preserve
+            } else {
+                SpecialTokenHandling::Skip
+            };
+            let options = crate::GenerateOptions {
+                max_new_tokens: ids.len().max(1),
+                max_constraint_bytes: 4096,
+                preserved_tokens: if policy == SpecialTokenHandling::Preserve {
+                    tokenizer
+                        .inner()
+                        .get_added_vocabulary()
+                        .get_added_tokens_decoder()
+                        .keys()
+                        .copied()
+                        .collect()
+                } else {
+                    Default::default()
+                },
+                ..Default::default()
+            };
+            let required = workspace_bytes(&tokenizer, &options)
+                .unwrap()
+                .expect("resolved event codec must declare workspace");
+            let scope = crate::ProcessorAllocationScope::standalone(required);
+            let mut publication =
+                crate::tokenization::TokenTextDecoder::prepared(&tokenizer, &options, &scope)
+                    .unwrap();
+            let mut published = String::new();
+            for &id in &ids {
+                published.push_str(&publication.step(&tokenizer, id).unwrap());
+            }
+            published.push_str(&publication.finish(&tokenizer).unwrap());
+            assert_eq!(
+                published,
+                case["text"].as_str().unwrap(),
+                "publication {case:?}"
+            );
+            let output = matches_decoding(&tokenizer, policy, &ids);
+            assert_eq!(
+                String::from_utf8(output).unwrap(),
+                case["text"].as_str().unwrap(),
+                "{case:?}"
+            );
+        }
     }
 
     #[test]
@@ -3099,6 +3613,7 @@ mod tests {
             }],
         ] {
             let mut state = ByteStreamState {
+                boundary: None,
                 transforms,
                 intermediate_limit: None,
             };
