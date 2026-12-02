@@ -4091,9 +4091,52 @@ mod tests {
 
     #[test]
     fn mtp_dense_catalog_preserves_all_float_storage_and_source_lifetime() -> anyhow::Result<()> {
-        use onnx_runtime_ir::{DataType, TensorData, ValueId, WeightRef};
+        use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray};
+        use onnx_runtime_ir::{
+            DataType, TensorByteStorage, TensorBytes, TensorData, ValueId, WeightRef,
+        };
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{
+            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+        };
+        #[derive(Debug)]
+        struct SharedBytes(Arc<ProcessorArray<u8>>);
+        impl TensorByteStorage for SharedBytes {
+            fn as_bytes(&self) -> &[u8] {
+                self.0.as_slice()
+            }
+        }
+        fn managed_tensor(
+            scope: &ProcessorAllocationScope,
+            dtype: DataType,
+            shape: Vec<usize>,
+            bytes: &[u8],
+        ) -> anyhow::Result<(Arc<TensorData>, std::sync::Weak<ProcessorArray<u8>>)> {
+            let mut owned = scope.allocate(bytes.len(), ProcessorAllocationRole::SemanticState)?;
+            owned.as_mut_slice().copy_from_slice(bytes);
+            let owned = Arc::new(owned);
+            let weak = Arc::downgrade(&owned);
+            Ok((
+                Arc::new(TensorData {
+                    name: None,
+                    dtype,
+                    dims: shape,
+                    data: TensorBytes::from_storage(SharedBytes(owned)),
+                    strings: Arc::default(),
+                }),
+                weak,
+            ))
+        }
         for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
-            let bytes = [1.0_f32, 2.0, 3.0, 4.0]
+            let memory = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                DeviceKey::HOST,
+                0,
+                64,
+                0,
+            )));
+            let manager = ProcessMemoryManager::new()?;
+            let scope = ProcessorAllocationScope::external_host(memory.clone(), &manager)?;
+            let bytes: Vec<u8> = [1.0_f32, 2.0, 3.0, 4.0]
                 .into_iter()
                 .flat_map(|value| match dtype {
                     DataType::Float32 => value.to_le_bytes().to_vec(),
@@ -4102,8 +4145,11 @@ mod tests {
                     _ => unreachable!(),
                 })
                 .collect();
-            let payload = Arc::new(TensorData::from_raw(dtype, vec![2, 2], bytes));
+            let (payload, weak_bytes) = managed_tensor(&scope, dtype, vec![2, 2], &bytes)?;
+            let weak_payload = Arc::downgrade(&payload);
             let pointer = payload.data.as_ptr();
+            let (unrelated, weak_unrelated) =
+                managed_tensor(&scope, DataType::Float32, vec![1], &9_f32.to_le_bytes())?;
             let mut store = WeightStore::new();
             store.insert_named_initializer(
                 "embedding".into(),
@@ -4115,8 +4161,13 @@ mod tests {
                 ValueId(1),
                 WeightRef::Inline(payload),
             )?;
+            store.insert_named_initializer(
+                "unused".into(),
+                ValueId(2),
+                WeightRef::Inline(unrelated),
+            )?;
             let store = Arc::new(store);
-            let weak_source = Arc::downgrade(&store);
+            let weak_catalog = Arc::downgrade(&store);
             let error =
                 load_target_initializer_adapters(Arc::clone(&store), "missing", "head", 2, None)
                     .err()
@@ -4126,6 +4177,18 @@ mod tests {
                 load_target_initializer_adapters(Arc::clone(&store), "embedding", "head", 2, None)?;
             assert_eq!(vocab, 2);
             drop(store);
+            assert!(
+                weak_catalog.upgrade().is_none(),
+                "an initializer handle must not retain the entire catalog"
+            );
+            assert!(
+                weak_unrelated.upgrade().is_none(),
+                "unrelated physical initializer bytes must be released with their catalog"
+            );
+            assert!(weak_payload.upgrade().is_some());
+            assert!(weak_bytes.upgrade().is_some());
+            assert_eq!(memory.used(Tier::Host), bytes.len() as u64);
+            assert_eq!(manager.process_used(Tier::Host), bytes.len() as u64);
             let MtpEmbedder::TargetInitializer(ref source) = embedder else {
                 panic!("catalog embedder")
             };
@@ -4137,9 +4200,35 @@ mod tests {
             head.logits(&[1.0, 2.0], &mut logits)?;
             assert_eq!(logits, [7.0, 10.0], "{dtype:?}");
             drop(embedder);
-            assert!(weak_source.upgrade().is_some());
+            assert!(
+                weak_payload.upgrade().is_some(),
+                "the final head alias retains the original TensorData"
+            );
+            assert!(
+                weak_bytes.upgrade().is_some(),
+                "the final head alias retains actual admitted bytes"
+            );
+            assert_eq!(memory.used(Tier::Host), bytes.len() as u64);
+            assert_eq!(manager.process_used(Tier::Host), bytes.len() as u64);
+            head.logits(&[1.0, 2.0], &mut logits)?;
+            assert_eq!(
+                logits,
+                [7.0, 10.0],
+                "head survives embedder teardown: {dtype:?}"
+            );
             drop(head);
-            assert!(weak_source.upgrade().is_none());
+            assert!(weak_payload.upgrade().is_none());
+            assert!(weak_bytes.upgrade().is_none());
+            assert_eq!(
+                memory.used(Tier::Host),
+                0,
+                "last alias releases the original payload grant"
+            );
+            assert_eq!(
+                manager.process_used(Tier::Host),
+                0,
+                "last alias releases actual process capacity"
+            );
         }
         Ok(())
     }
