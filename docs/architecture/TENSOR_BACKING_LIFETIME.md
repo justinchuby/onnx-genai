@@ -1,0 +1,99 @@
+# Tensor backing lifetime
+
+The existing `TensorBackingOwner` holds one actual `DeviceBuffer`, its original
+execution provider and any foreign import guard. Its final drop hands that same
+buffer back to the provider. This preserves the original managed allocation and
+charge; a provider may return it to funded idle storage or quarantine an uncertain
+release. A retained owner never issues a new reservation. A raw buffer transfer refuses
+an attached foreign import guard and returns the complete owner to the caller.
+
+This is the lifetime foundation for persistent native input wraps. The current
+implementation uses it for Sequence and Optional values. Persistent mutable input
+export is the next integration; the contract below does not enable it yet.
+
+## Separate lifetime from access
+
+A backing owner prevents deallocation. It grants neither a safe mutable slice nor
+permission to access the allocation outside an invocation. Kernel input/output
+access and completion rules still apply.
+
+Sequence elements are immutable values. Their existing restoration path replaces
+a backing when another value still owns it. A persistent KV lifetime pin has a
+different purpose: its caller intentionally updates the same backing across
+invocations. It must not enter Sequence's copy-on-write restoration path. Doing so
+would allocate and copy on subsequent tokens.
+
+Keep the owner generic, keep aliases explicitly read-only, and express mutable
+access in the binding/invocation that holds the exclusive access authority.
+
+## Cold export boundary
+
+Register a persistent input by transferring its real owning tensor/buffer at a
+cold binding boundary. Reuse `TensorBackingOwner`, including its import guard.
+Ordinary borrowed `&Tensor` inputs remain invocation-bounded. Do not move storage
+out of a shared tensor reference, copy an owning `DeviceBuffer` token, or install
+an empty `Arc<()>` as a lifetime proof.
+
+An opaque EP-facing lease should expose stable backing identity, device and
+extent. Retain clones the existing owner; release consumes one handle. It should
+pin just that allocation and its necessary provider/code context. The host must
+validate a view's byte range, offset, strides and device against the actual
+owner before exporting it. Buffer identity includes allocation generation; raw
+addresses and Mach VM object pins do not prove original quota ownership.
+
+Retained inputs need a dispatch path that preserves the borrowed lease reference
+without cloning an Arc for every tensor on every token. Clone only when a native
+cache first retains a backing or installs a replacement. Prepare bindings once
+and reuse them across calls; no per-token or per-expert quota admission belongs
+in the export path.
+
+## Admission and protocol negotiation
+
+Resolve persistent-export capability at cold binding/compile time. An incompatible
+consumer must fail clearly before a persistent entry is installed; an API-version
+error must not be mistaken for the absence of a resource envelope. Export only
+backings whose actual owner, device and extent are known. Foreign ownership also
+requires its real import guard to travel with the backing.
+
+## Native consumer contract
+
+A native cache keys its wrap by backing identity and the exact range/layout it
+uses. Both MLX Data and its native buffer must keep the same real owner alive
+through escaped arrays and actual device completion. Replacing a caller binding
+must not let an old wrap identify a new allocation at a reused address.
+
+For mutable host inputs, retain the existing completion barrier before Compute
+returns. Lifetime retention alone does not permit overlapping later host writes
+with outstanding GPU reads. Work that escapes Compute additionally needs an
+explicit access/completion guard.
+
+Keep immutable source certification separate: a mutable KV owner is not an
+immutable mapped-weight source. An invocation-only input cannot silently become
+a persistent wrap. Its caller can explicitly register an owning persistent
+binding when that lifetime is required.
+
+## Why an OwnedView is insufficient
+
+`OwningAllocation::view()` blocks release while the view exists and hands a
+refused owner back to its caller. Dropping that owner without arranging a later
+release can quarantine it. `OwnedView::drop()` only lowers a view count; it does
+not own the final structured deallocation. Retain the original backing owner
+instead of using an outstanding-view count or a quota-scope pin as its substitute.
+
+## Required validation for persistent mutable export
+
+- Drop the caller first and the native wrap last, and test the reverse order.
+- Keep multiple aliases and replace a binding while an old wrap stays live.
+- Verify repeated token use leaves issuer activity unchanged.
+- Verify old and new backing identities and layouts cannot be confused.
+- Release the final owner on another thread.
+- Keep original charges through pending GPU work and structured release failure.
+- When the provider caches released allocations, trim funded idle storage before
+  requiring ledger/process usage to reach zero.
+- Preserve Sequence copy-on-write and foreign import-guard release ordering.
+
+The shared immutable initializer test in `executor/resources_tests.rs` already
+proves same-scope reuse and distinct-domain retirement with actual Metal runs and
+negative controls. Mutable export needs the additional access/lifetime coverage
+above. Throughput and metadata overhead require separate measurements on the
+actual execution path.

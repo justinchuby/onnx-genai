@@ -247,7 +247,7 @@ impl Executor {
                 return Err(cause.into());
             }
             return SeqTensor::from_shared(
-                SharedTensorBuffer::new(Arc::clone(&self.ep), buffer),
+                TensorBackingOwner::new(Arc::clone(&self.ep), buffer),
                 value.dtype,
                 shape.clone(),
                 TensorLayout::contiguous(),

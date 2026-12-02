@@ -3,7 +3,7 @@ use std::sync::Arc;
 use onnx_runtime_ir::{DataType, TensorLayout, compute_contiguous_strides};
 
 use crate::Tensor;
-use crate::tensor::{SharedTensorBuffer, host_bytes};
+use crate::tensor::{TensorBackingOwner, host_bytes};
 
 use super::{ConcatCopyStats, SequenceError, SequenceResult};
 
@@ -14,7 +14,7 @@ use super::{ConcatCopyStats, SequenceError, SequenceResult};
 /// allocation even when it is not contiguous.
 #[derive(Clone, Debug)]
 pub struct SeqTensor {
-    pub(super) storage: Arc<SharedTensorBuffer>,
+    pub(super) storage: Arc<TensorBackingOwner>,
     pub dtype: DataType,
     pub shape: Vec<usize>,
     pub layout: TensorLayout,
@@ -68,7 +68,7 @@ impl SeqTensor {
     }
 
     pub(crate) fn from_shared(
-        storage: Arc<SharedTensorBuffer>,
+        storage: Arc<TensorBackingOwner>,
         dtype: DataType,
         shape: Vec<usize>,
         layout: TensorLayout,
@@ -108,7 +108,7 @@ impl SeqTensor {
         Arc::strong_count(&self.storage)
     }
 
-    pub(crate) fn storage(&self) -> &Arc<SharedTensorBuffer> {
+    pub(crate) fn storage(&self) -> &Arc<TensorBackingOwner> {
         &self.storage
     }
 

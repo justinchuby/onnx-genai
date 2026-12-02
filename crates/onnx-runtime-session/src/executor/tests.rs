@@ -15901,7 +15901,7 @@ fn prepare_workspace_resolves_reshape_flatten_chain_exactly() {
 
 /// A borrowed input buffer must never escape into cross-run sequence storage.
 ///
-/// `read_seq_element` promotes a value's buffer into a `SharedTensorBuffer` that
+/// `read_seq_element` promotes a value's buffer into a `TensorBackingOwner` that
 /// `restore_shared_buffers` reinstates on the *next* run. A zero-copy input
 /// alias is only valid for the run that created it, so promoting the alias
 /// would leave `buffers[input]` pointing at a caller tensor that has already

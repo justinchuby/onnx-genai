@@ -108,19 +108,22 @@ pub fn cpu_allocator() -> Arc<dyn ExecutionProvider> {
     shared_cpu_ep()
 }
 
-/// Ref-counted owner for one device allocation shared by immutable runtime
-/// tensor values such as ONNX Sequence elements.
+/// Lifetime owner of one actual device allocation and its original allocator.
 ///
-/// The executor may keep a non-owning [`DeviceBuffer`] alias for ordinary
-/// kernel dispatch while sequence handles retain this owner. The allocation is
-/// released exactly once when the last owner drops.
-pub(crate) struct SharedTensorBuffer {
+/// Sharing this owner keeps the original DeviceBuffer, managed charge and any
+/// foreign import guard alive. The final owner returns that exact buffer to
+/// its EP; the EP may retain funded idle storage or quarantine a failed release.
+/// A lifetime reference grants no read/write access and issues no new quota.
+///
+/// Sequence values currently use read-only aliases. Their copy-on-write policy
+/// belongs to sequence restoration, independently of this backing lifetime.
+pub(crate) struct TensorBackingOwner {
     buffer: Option<DeviceBuffer>,
     allocator: Arc<dyn ExecutionProvider>,
     import_guard: Option<Box<dyn core::any::Any + Send + Sync>>,
 }
 
-impl SharedTensorBuffer {
+impl TensorBackingOwner {
     pub(crate) fn new(allocator: Arc<dyn ExecutionProvider>, buffer: DeviceBuffer) -> Arc<Self> {
         Arc::new(Self {
             buffer: Some(buffer),
@@ -144,7 +147,7 @@ impl SharedTensorBuffer {
     pub(crate) fn buffer(&self) -> &DeviceBuffer {
         self.buffer
             .as_ref()
-            .expect("SharedTensorBuffer buffer taken only in Drop")
+            .expect("TensorBackingOwner buffer taken only during ownership transfer or final Drop")
     }
 
     pub(crate) fn allocator(&self) -> &Arc<dyn ExecutionProvider> {
@@ -153,7 +156,7 @@ impl SharedTensorBuffer {
 
     /// Create a non-owning alias suitable for the executor's existing
     /// `DeviceBuffer` dispatch path. The returned handle must not outlive `self`.
-    pub(crate) fn alias(&self) -> DeviceBuffer {
+    pub(crate) fn read_only_alias(&self) -> DeviceBuffer {
         let buffer = self.buffer();
         // SAFETY: `self` owns the allocation and the executor keeps an Arc<Self>
         // alive for at least as long as this alias. The alias is never freed by
@@ -168,20 +171,22 @@ impl SharedTensorBuffer {
         }
     }
 
-    pub(crate) fn into_buffer(mut self) -> DeviceBuffer {
-        debug_assert!(
-            self.import_guard.is_none(),
-            "executor-promoted buffers never carry a foreign import guard"
-        );
-        self.buffer
+    /// Transfer an unguarded allocation back to executor ownership.
+    /// A foreign import guard must travel with its backing for its whole lifetime.
+    pub(crate) fn try_into_buffer(mut self) -> std::result::Result<DeviceBuffer, Self> {
+        if self.import_guard.is_some() {
+            return Err(self);
+        }
+        Ok(self
+            .buffer
             .take()
-            .expect("SharedTensorBuffer buffer taken only by into_buffer or Drop")
+            .expect("TensorBackingOwner buffer taken only by ownership transfer or final Drop"))
     }
 }
 
-impl std::fmt::Debug for SharedTensorBuffer {
+impl std::fmt::Debug for TensorBackingOwner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SharedTensorBuffer")
+        f.debug_struct("TensorBackingOwner")
             .field("device", &self.buffer().device())
             .field("len", &self.buffer().len())
             .field("ptr", &self.buffer().as_ptr())
@@ -189,7 +194,7 @@ impl std::fmt::Debug for SharedTensorBuffer {
     }
 }
 
-impl Drop for SharedTensorBuffer {
+impl Drop for TensorBackingOwner {
     fn drop(&mut self) {
         if let Some(buffer) = self.buffer.take() {
             let _ = self.allocator.deallocate(buffer);
@@ -1690,12 +1695,12 @@ impl Tensor {
 
     pub(crate) fn into_shared_parts(
         mut self,
-    ) -> (Arc<SharedTensorBuffer>, DataType, Vec<usize>, TensorLayout) {
+    ) -> (Arc<TensorBackingOwner>, DataType, Vec<usize>, TensorLayout) {
         let buffer = self
             .storage
             .take_raw()
             .expect("Tensor buffer taken only by into_shared_parts or Drop");
-        let storage = SharedTensorBuffer::with_guard(
+        let storage = TensorBackingOwner::with_guard(
             Arc::clone(&self.allocator),
             buffer,
             self.import_guard.take(),
@@ -1969,6 +1974,53 @@ mod tests {
     use super::*;
     use std::os::raw::c_void;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn backing_owner_keeps_foreign_guard_when_raw_transfer_is_refused() {
+        struct ForeignBytes {
+            bytes: Box<[u8; 16]>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for ForeignBytes {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut foreign = ForeignBytes {
+            bytes: Box::new([7; 16]),
+            drops: drops.clone(),
+        };
+        let pointer = foreign.bytes.as_mut_ptr();
+        // SAFETY: the guard owns the exact allocation until the backing owner drops.
+        let buffer =
+            unsafe { DeviceBuffer::from_borrowed_parts(pointer.cast(), DeviceId::cpu(), 16, 1) };
+        let shared =
+            TensorBackingOwner::with_guard(cpu_allocator(), buffer, Some(Box::new(foreign)));
+        let owner = Arc::try_unwrap(shared).unwrap();
+        let owner = owner
+            .try_into_buffer()
+            .expect_err("foreign guard must not be detached");
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(owner.buffer().as_ptr() as usize, pointer as usize);
+        assert_eq!(host_bytes(owner.buffer()), &[7; 16]);
+        drop(owner);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn backing_owner_transfers_an_unguarded_allocation_once() {
+        let allocator = cpu_allocator();
+        let buffer = allocator.allocate(16, 16).unwrap();
+        let pointer = buffer.as_ptr();
+        let shared = TensorBackingOwner::new(allocator.clone(), buffer);
+        let owner = Arc::try_unwrap(shared).unwrap();
+        let buffer = owner
+            .try_into_buffer()
+            .expect("ordinary owned buffer can transfer");
+        assert_eq!(buffer.as_ptr(), pointer);
+        allocator.deallocate(buffer).unwrap();
+    }
 
     /// A guard whose `Drop` bumps a shared counter — stands in for the DLPack
     /// deleter the Python binding boxes into an imported tensor.

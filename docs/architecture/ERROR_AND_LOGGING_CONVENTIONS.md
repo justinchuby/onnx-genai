@@ -78,8 +78,8 @@ Do not use `unwrap()` or `expect()` for recoverable, input-dependent, or
 runtime/device-dependent failures in library paths. The codebase retains
 `expect()` for ownership/lifetime invariants that cannot fail in the operation's
 contract, and its messages say why. For example,
-`SharedTensorBuffer::buffer()` documents that its buffer is taken only during
-`Drop`, and `Tensor::clone()` explicitly delegates to the fallible clone before
+`TensorBackingOwner::buffer()` documents that its buffer is taken only during
+ownership transfer or final `Drop`, and `Tensor::clone()` explicitly delegates to the fallible clone before
 asserting re-allocation of identical bytes in
 [`crates/onnx-runtime-session/src/tensor.rs`](../../crates/onnx-runtime-session/src/tensor.rs).
 

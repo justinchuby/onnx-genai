@@ -1899,7 +1899,7 @@ struct KernelDispatchContext<'a> {
     expert_region_candidates: &'a HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
     buffers: &'a mut HashMap<ValueId, DeviceBuffer>,
     buffer_shapes: &'a mut HashMap<ValueId, Vec<usize>>,
-    shared_buffers: &'a mut HashMap<ValueId, Arc<SharedTensorBuffer>>,
+    shared_buffers: &'a mut HashMap<ValueId, Arc<TensorBackingOwner>>,
     views_meta: &'a mut HashMap<ValueId, ValueView>,
     pinned: &'a mut HashSet<ValueId>,
     /// Stale view-owner buffers parked here instead of freed while a captured

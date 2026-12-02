@@ -85,7 +85,7 @@ use crate::error::{Result, SessionError};
 use crate::sequence::{
     ConcatPlan, SeqTensor, SequenceError, SequenceValue, SplitSpec, split_tensor, stack_new_axis,
 };
-use crate::tensor::{DeviceBindingSpec, DeviceIoBinding, SharedTensorBuffer, Tensor};
+use crate::tensor::{DeviceBindingSpec, DeviceIoBinding, Tensor, TensorBackingOwner};
 use crate::{SessionOutput, WorkspaceBounds, WorkspacePreparationReport};
 
 static NEXT_EXECUTOR_INSTANCE: AtomicU64 = AtomicU64::new(1);

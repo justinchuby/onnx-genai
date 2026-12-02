@@ -342,8 +342,8 @@ impl Executor {
                         reason: format!("tensor value#{} has no live backing buffer", vid.0),
                     })?
             };
-            let storage = SharedTensorBuffer::new(Arc::clone(&self.ep), buffer);
-            self.buffers.insert(root, storage.alias());
+            let storage = TensorBackingOwner::new(Arc::clone(&self.ep), buffer);
+            self.buffers.insert(root, storage.read_only_alias());
             self.shared_buffers.insert(root, storage);
         }
         self.pinned.insert(root);
@@ -372,8 +372,12 @@ impl Executor {
                     vid.0
                 ))
             })?;
-            let (replacement, _retained_owner) = match Arc::try_unwrap(storage) {
-                Ok(storage) => (storage.into_buffer(), None),
+            // A foreign guard stays attached to its backing even with one owner.
+            // Its executor replacement follows the same fallible publication path.
+            let (replacement, _retained_owner) = match Arc::try_unwrap(storage)
+                .and_then(|owner| owner.try_into_buffer().map_err(Arc::new))
+            {
+                Ok(buffer) => (buffer, None),
                 Err(storage) => {
                     let len = storage.buffer().len();
                     let alignment = storage.buffer().alignment();

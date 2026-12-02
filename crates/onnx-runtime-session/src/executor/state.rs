@@ -622,7 +622,7 @@ pub(crate) struct Executor {
     /// sequence elements clone the owner Arc. At the next run boundary, after
     /// all sequence handles are cleared, the unique owner is restored to
     /// `buffers` before any input/output can be mutated.
-    pub(super) shared_buffers: HashMap<ValueId, Arc<SharedTensorBuffer>>,
+    pub(super) shared_buffers: HashMap<ValueId, Arc<TensorBackingOwner>>,
     /// Run-scoped storage for sequence values: `value id → SequenceValue`. A
     /// [`SequenceValue`] holds its elements as `Arc`-shared immutable tensors,
     /// so a sequence op that inserts/erases/etc. shares element `Arc`s with the
