@@ -1,8 +1,29 @@
 use super::*;
 
+/// Proof supplied by a package author for target verification. A graph with
+/// no portable node state is not thereby prefix-equivalent: a stateless
+/// operator can still mix future sequence positions into an earlier row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetVerification {
+    /// Execute each next input only after selecting its preceding real token.
+    #[default]
+    Sequential,
+    /// Batched rows and their committed prefix state are equivalent to the
+    /// same successive one-token calls with identical starting state/inputs.
+    /// A runtime may retain the sequential path when a participant cannot
+    /// project a rejected verification window to the accepted prefix.
+    PrefixEquivalent,
+}
+
 /// Model properties that are baked into the graph or advertised as configurable.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ModelCapabilities {
+    /// Complete target prefix-equivalence, never inferred from an absent RNG
+    /// payload or model identity. Absence chooses actual sequential verification.
+    #[serde(default)]
+    pub target_verification: TargetVerification,
+
     /// Attention architecture and dimensions.
     pub attention: Option<AttentionConfig>,
 

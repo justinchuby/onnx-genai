@@ -40,6 +40,8 @@ pub enum ProcessorAllocationRole {
     Program,
     /// Actual Rust serving-pool vector payload capacities, not allocator/RSS metadata.
     ServingMetadata,
+    /// Native execution-state payloads and owned descriptors retained by live state or snapshots.
+    SemanticState,
 }
 impl ProcessorAllocationRole {
     fn holder(self) -> crate::engine::memory_plan::Holder {
@@ -51,6 +53,7 @@ impl ProcessorAllocationRole {
             Self::Output => Holder::GenerationOutput,
             Self::Program => Holder::ConstraintProgram,
             Self::ServingMetadata => Holder::ServingMetadata,
+            Self::SemanticState => Holder::NativeSessionSnapshot,
         }
     }
 }
@@ -130,8 +133,29 @@ enum ScopeStorage {
     },
 }
 impl ProcessorAllocationScope {
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn ensure_matching_host_allocator(
+        &self,
+        allocator: &onnx_runtime_session::HostTensorAllocator,
+    ) -> anyhow::Result<()> {
+        let manager = self.inner.manager.as_ref().context(
+            "Native proposer retained state requires the owning Engine process memory manager; use its admitted processor scope",
+        )?;
+        let funding = allocator.host_payload_funding().context(
+            "Native proposer tensors require a governed Host provider; configure this proposer's CPU resources with the Engine Host governor and process manager",
+        )?;
+        anyhow::ensure!(
+            funding.matches(self.inner.memory.authority_id(Tier::Host), manager),
+            "Native proposer Host tensors and processor scope have different allocation authorities; bind the same Engine governor and process manager before loading the proposer"
+        );
+        Ok(())
+    }
     pub(crate) fn same_scope(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn host_authority_id(&self) -> onnx_runtime_memory_governor::MemoryAuthorityId {
+        self.inner.memory.authority_id(Tier::Host)
     }
     #[cfg(test)]
     pub(crate) fn memory_governor(&self) -> &(dyn MemoryGovernor + Send + Sync) {
@@ -347,6 +371,36 @@ impl ProcessorExternalAdmission {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
+    /// Hand a preflighted share to its independent backing owner without a
+    /// second capacity claim. An oversized split leaves this owner unchanged.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn split_off(&mut self, bytes: u64) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            bytes <= self.bytes,
+            "cannot split {bytes} bytes from a processor descriptor admission of {} bytes; use the checked remaining inventory",
+            self.bytes
+        );
+        let grant = match self._grant.as_mut() {
+            Some(ProcessorPayloadGrant::Standalone { _lease }) => {
+                Some(ProcessorPayloadGrant::Standalone {
+                    _lease: _lease.split_off(bytes)?,
+                })
+            }
+            Some(ProcessorPayloadGrant::Process { _reservation }) => {
+                Some(ProcessorPayloadGrant::Process {
+                    _reservation: _reservation.split_off(bytes)?,
+                })
+            }
+            None => None,
+        };
+        self.bytes -= bytes;
+        Ok(Self {
+            bytes,
+            _grant: grant,
+            _scope: self._scope.clone(),
+        })
+    }
+
     /// Release only the part of a unique opaque grant no longer needed by its
     /// actual backing. This never acquires capacity or creates a new failure.
     pub(crate) fn shrink_to(&mut self, retained_bytes: u64) {

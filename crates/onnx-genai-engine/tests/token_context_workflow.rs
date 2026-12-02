@@ -1935,6 +1935,20 @@ fn failed_selected_turn_restores_both_histories_output_and_sibling_rows() -> any
     Ok(())
 }
 
+// Raw workflow rows retain real state/publications but do not commit typed
+// generation history. Their fork boundary is zero regardless of row count.
+fn assert_raw_workflow_has_no_generated_token_boundary(
+    engine: &mut Engine,
+    parent: onnx_genai_engine::SessionId,
+) -> anyhow::Result<()> {
+    let error = engine
+        .prepare_session_fork(parent, SessionPosition::new(1))
+        .expect_err("raw tensor workflow execution must not fabricate a generated-token cursor");
+    let error = format!("{error:#}");
+    assert!(error.contains("current committed length is 0"), "{error}");
+    Ok(())
+}
+
 #[test]
 fn semantic_session_fork_clones_token_and_convolution_histories_for_both_geometries()
 -> anyhow::Result<()> {
@@ -1944,9 +1958,22 @@ fn semantic_session_fork_clones_token_and_convolution_histories_for_both_geometr
         let parent = engine.create_session()?;
         let parent_name = parent.to_string();
         let prefix = [5, 7];
-        engine.run_pipeline_retained(request(geometry, &parent_name, &prefix, 0)?)?;
-
-        let plan = engine.prepare_session_fork(parent, SessionPosition::new(1))?;
+        let retained =
+            engine.run_pipeline_retained(request(geometry, &parent_name, &prefix, 0)?)?;
+        let tokens = retained["token_history"].to_vec_i64()?;
+        assert!(
+            prefix.iter().all(|token| tokens.contains(token)),
+            "fork fixture must retain actual nonempty token history"
+        );
+        assert!(
+            retained["conv_history"]
+                .to_vec_f32()?
+                .iter()
+                .any(|value| *value != 0.0),
+            "fork fixture must retain actual convolution state"
+        );
+        assert_raw_workflow_has_no_generated_token_boundary(&mut engine, parent)?;
+        let plan = engine.prepare_session_fork(parent, SessionPosition::new(0))?;
         for state in ["token_history", "conv_history"] {
             assert!(
                 plan.participants().iter().any(|participant| {
@@ -2038,9 +2065,25 @@ fn forked_token_context_sessions_abort_retry_and_commit_independently() -> anyho
     let parent = engine.create_session()?;
     let parent_name = parent.to_string();
     let prefix = [&[3, 5][..], &[17, 19][..], &[29, 31][..]];
-    engine.run_pipeline_retained(request_rows(geometry, &parent_name, &prefix, 0, None)?)?;
-    let child =
-        engine.fork_session(engine.prepare_session_fork(parent, SessionPosition::new(1))?)?;
+    let retained =
+        engine.run_pipeline_retained(request_rows(geometry, &parent_name, &prefix, 0, None)?)?;
+    let history = retained["token_history"].to_vec_i64()?;
+    assert!(
+        prefix
+            .iter()
+            .flat_map(|row| row.iter())
+            .all(|token| history.contains(token)),
+        "fork fixture must preserve every actual row's token history"
+    );
+    assert!(
+        retained["conv_history"]
+            .to_vec_f32()?
+            .iter()
+            .any(|value| *value != 0.0)
+    );
+    assert_raw_workflow_has_no_generated_token_boundary(&mut engine, parent)?;
+    let plan = engine.prepare_session_fork(parent, SessionPosition::new(0))?;
+    let child = engine.fork_session(plan)?;
     let child_name = child.to_string();
     let source_tokens = [&[23][..], &[37][..], &[41][..]];
 
@@ -2118,8 +2161,14 @@ fn semantic_fork_clones_alternate_generic_feature_state() -> anyhow::Result<()> 
             Value::from_slice_i64(&[0], &[1])?,
         ))
     };
-    engine.run_pipeline_retained(generic_request(&parent_name, &[3, 5], 0)?)?;
-    let plan = engine.prepare_session_fork(parent, SessionPosition::new(1))?;
+    let retained = engine.run_pipeline_retained(generic_request(&parent_name, &[3, 5], 0)?)?;
+    assert_eq!(
+        retained["generic_feature"].to_vec_i64()?,
+        [2],
+        "fork source must hold an actual committed feature state"
+    );
+    assert_raw_workflow_has_no_generated_token_boundary(&mut engine, parent)?;
+    let plan = engine.prepare_session_fork(parent, SessionPosition::new(0))?;
     assert!(plan.participants().iter().any(|participant| {
         participant.kind == SessionForkParticipantKind::GenericFeatureState
             && participant.name == "generic_feature"

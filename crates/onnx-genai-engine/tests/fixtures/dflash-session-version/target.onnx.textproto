@@ -1,0 +1,55 @@
+
+ir_version: 8
+graph {
+  node { input: "tokens" output: "shape" op_type: "Shape" }
+  node {
+    output: "hidden_width"
+    op_type: "Constant"
+    attribute { name: "value_ints" ints: 2 type: INTS }
+  }
+  node { input: "shape" input: "hidden_width" output: "hidden_shape" op_type: "Concat" attribute { name: "axis" i: 0 type: INT } }
+  node { input: "token_embedding" input: "tokens" output: "token_hidden" op_type: "Gather" attribute { name: "axis" i: 0 type: INT } }
+  node { input: "token_history" output: "history_f32" op_type: "Cast" attribute { name: "to" i: 1 type: INT } }
+  node { output: "history_reduce_axis" op_type: "Constant" attribute { name: "value_ints" ints: 1 type: INTS } }
+  node { input: "history_f32" input: "history_reduce_axis" output: "history_sum" op_type: "ReduceSum" attribute { name: "keepdims" i: 1 type: INT } }
+  node { output: "hidden_axes" op_type: "Constant" attribute { name: "value_ints" ints: 2 type: INTS } }
+  node { input: "history_sum" input: "hidden_axes" output: "history_hidden" op_type: "Unsqueeze" }
+  node { output: "history_scale" op_type: "Constant" attribute { name: "value" t { data_type: 1 float_data: 0.01 } type: TENSOR } }
+  node { input: "history_hidden" input: "history_scale" output: "scaled_history" op_type: "Mul" }
+  node { input: "token_hidden" input: "scaled_history" output: "hidden" op_type: "Add" }
+  node { output: "scale_5" op_type: "Constant" attribute { name: "value" t { data_type: 1 float_data: 1 } type: TENSOR } }
+  node { output: "scale_19" op_type: "Constant" attribute { name: "value" t { data_type: 1 float_data: 2 } type: TENSOR } }
+  node { output: "scale_33" op_type: "Constant" attribute { name: "value" t { data_type: 1 float_data: 3 } type: TENSOR } }
+  node { output: "scale_47" op_type: "Constant" attribute { name: "value" t { data_type: 1 float_data: 4 } type: TENSOR } }
+  node { output: "scale_61" op_type: "Constant" attribute { name: "value" t { data_type: 1 float_data: 4 } type: TENSOR } }
+  node { input: "hidden" input: "scale_5" output: "tap_5" op_type: "Mul" }
+  node { input: "hidden" input: "scale_19" output: "tap_19" op_type: "Mul" }
+  node { input: "hidden" input: "scale_33" output: "tap_33" op_type: "Mul" }
+  node { input: "hidden" input: "scale_47" output: "tap_47" op_type: "Mul" }
+  node { input: "hidden" input: "scale_61" output: "tap_61" op_type: "Mul" }
+  node { input: "tap_5" input: "tap_19" input: "tap_33" input: "tap_47" input: "tap_61" output: "combined_features" op_type: "Concat" attribute { name: "axis" i: 2 type: INT } }
+  node { input: "tap_5" input: "tap_19" input: "tap_33" output: "alternate_features" op_type: "Concat" attribute { name: "axis" i: 2 type: INT } }
+  node { input: "hidden" output: "recurrent_prefixes" op_type: "Identity" }
+  node { input: "token_history" input: "tokens" output: "token_history_out" op_type: "Concat" attribute { name: "axis" i: 1 type: INT } }
+  node { input: "hidden" input: "lm_head" output: "logits" op_type: "MatMul" }
+  name: "dflash_contextual_target"
+  input { name: "tokens" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "sequence" } } } } }
+  input { name: "recurrent" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 2 } } } } }
+  input { name: "token_history" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "state_sequence" } } } } }
+  output { name: "hidden" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "sequence" } dim { dim_value: 2 } } } } }
+  output { name: "tap_5" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "sequence" } dim { dim_value: 2 } } } } }
+  output { name: "tap_19" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "sequence" } dim { dim_value: 2 } } } } }
+  output { name: "tap_33" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "sequence" } dim { dim_value: 2 } } } } }
+  output { name: "tap_47" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "sequence" } dim { dim_value: 2 } } } } }
+  output { name: "tap_61" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "sequence" } dim { dim_value: 2 } } } } }
+  output { name: "combined_features" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "sequence" } dim { dim_value: 10 } } } } }
+  output { name: "alternate_features" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "sequence" } dim { dim_value: 6 } } } } }
+  output { name: "logits" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "sequence" } dim { dim_value: 4 } } } } }
+  output { name: "recurrent_prefixes" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "sequence" } dim { dim_value: 2 } } } } }
+  output { name: "token_history_out" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "total_sequence" } } } } }
+  initializer { name: "token_embedding" data_type: 1 dims: 4 dims: 2 float_data: 2 float_data: 0 float_data: 0 float_data: 2 float_data: -2 float_data: 1 float_data: 1 float_data: -2 }
+  initializer { name: "token_embedding_decoy" data_type: 1 dims: 4 dims: 2 float_data: 3 float_data: 1 float_data: 1 float_data: 3 float_data: -3 float_data: 2 float_data: 2 float_data: -3 }
+  initializer { name: "lm_head" data_type: 1 dims: 2 dims: 4 float_data: 1 float_data: 0 float_data: -1 float_data: 0 float_data: 0 float_data: 1 float_data: 0 float_data: -1 }
+  initializer { name: "lm_head_decoy" data_type: 1 dims: 2 dims: 4 float_data: 2 float_data: 1 float_data: -1 float_data: 1 float_data: 1 float_data: 2 float_data: 1 float_data: -1 }
+}
+opset_import { domain: "" version: 18 }

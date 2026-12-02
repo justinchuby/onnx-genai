@@ -5540,6 +5540,7 @@ fn validate_speculative_rollback(metadata: &InferenceMetadata, errors: &mut Vec<
                 state_output,
                 weights,
                 state,
+                kernel_state_lifetime: _,
             } => {
                 validate_speculative_value_ref(
                     workflow,

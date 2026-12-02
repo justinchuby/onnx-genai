@@ -361,17 +361,6 @@ pub struct DFlashGenerationCancelled {
     pub outcome: super::TurnTransactionOutcome,
 }
 
-/// Output delivery failed after the candidate-tree transaction committed.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "candidate-tree output delivery failed after semantic commit for {committed_tokens} token(s); \
-     committed state remains durable and this partial delivery will not be replayed \
-     automatically: {message}"
-)]
-pub struct CandidateTreeOutputDeliveryError {
-    pub committed_tokens: usize,
-    pub message: String,
-}
 /// S3 transaction participant for target, draft-private, recurrent, and
 /// token-context state advanced by one DFlash block.
 pub struct DFlashStateTransaction {
@@ -1846,16 +1835,20 @@ impl WorkflowRuntime {
 
         match control.observe_after_commit(super::GenerationBoundary::BeforeOutputPublication) {
             Ok(true) if callback.is_some() => {
-                return Err(anyhow::Error::new(CandidateTreeOutputDeliveryError {
-                    committed_tokens: host.generated.len(),
-                    message: "delivery was cancelled before the first callback".to_string(),
-                }));
+                return Err(anyhow::Error::new(
+                    super::generation::CommittedOutputDeliveryError {
+                        committed_tokens: host.generated.len(),
+                        source: anyhow::anyhow!("delivery was cancelled before the first callback"),
+                    },
+                ));
             }
             Err(error) => {
-                return Err(anyhow::Error::new(CandidateTreeOutputDeliveryError {
-                    committed_tokens: host.generated.len(),
-                    message: format!("post-commit output checkpoint failed: {error:#}"),
-                }));
+                return Err(anyhow::Error::new(
+                    super::generation::CommittedOutputDeliveryError {
+                        committed_tokens: host.generated.len(),
+                        source: error.context("post-commit output checkpoint failed"),
+                    },
+                ));
             }
             Ok(_) => {}
         }
@@ -1869,9 +1862,9 @@ impl WorkflowRuntime {
                     finish_reason: (index + 1 == published_tokens.len())
                         .then(|| host.finish_reason.clone()),
                 }) {
-                    return Err(anyhow::Error::new(CandidateTreeOutputDeliveryError {
+                    return Err(anyhow::Error::new(super::generation::CommittedOutputDeliveryError {
                         committed_tokens: host.generated.len(),
-                        message: format!("callback failed at token {index}: {error:#}"),
+                        source: error.context(format!("callback failed at token {index}")),
                     }));
                 }
             }
@@ -2591,8 +2584,21 @@ impl WorkflowRuntime {
         // its generic execute method is what keeps the DFlash component passes
         // inside this driver's transaction rather than committing an unrelated
         // workflow pass first.
-        let (mut values, session_id) =
+        let (mut values, session_id, bound_version) =
             super::WorkflowExecutionPlan::new_dflash_driver(self, request)?.into_bound_values();
+        // The specialized drive bypasses generic execute, so retain the same
+        // named lease and checked version token before reading state or running
+        // the first target/proposer forward.
+        let _session_lease = session_id
+            .as_deref()
+            .map(|session| {
+                super::workflow::SessionLeaseGuard::acquire(&self.worker.session_leases, session)
+            })
+            .transpose()?;
+        let mut version_advance = session_id
+            .as_deref()
+            .map(|session| self.prepare_session_version_advance(session, bound_version.as_ref().context("named DFlash binding lost its pre-admitted incarnation; rebuild the request before forwarding")?))
+            .transpose()?;
         let mut state = plan.initial_state(&self.plan.workflow, &values)?;
         self.restore_dflash_session_state(&plan, session_id.as_deref(), &mut state)?;
         plan.install_state_inputs(&self.plan.workflow, &state, &mut values)?;
@@ -3069,6 +3075,9 @@ impl WorkflowRuntime {
         }
         *self.worker.last_dflash_block_traces.borrow_mut() = staged_block_traces;
         turn.commit_runtime_participant()?;
+        if let Some(version) = version_advance.take() {
+            version.commit();
+        }
         if let Some(observer) = staged_output_observer.as_deref_mut() {
             observer.commit_turn();
         }
@@ -3218,9 +3227,6 @@ impl WorkflowRuntime {
                 ))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        if writes.is_empty() {
-            return Ok(());
-        }
         let mut committed = self.worker.session_state.borrow_mut();
         committed
             .try_reserve(writes.len())
@@ -3228,10 +3234,6 @@ impl WorkflowRuntime {
         for (identity, value) in writes {
             committed.insert(identity, value);
         }
-        drop(committed);
-        let mut versions = self.worker.session_turn_versions.borrow_mut();
-        let version = versions.entry(session_id.to_string()).or_default();
-        *version = version.saturating_add(1);
         Ok(())
     }
 
@@ -6147,5 +6149,159 @@ mod rollback_residency_tests {
         let kept = last_position_of_carry(&HostTensorOps, &flat).expect("carry passes through");
         assert_eq!(kept.shape(), &[1, 2]);
         assert_eq!(kept.to_vec_f32().expect("host read"), vec![7.0, 8.0]);
+    }
+}
+
+#[cfg(test)]
+mod named_version_driver_tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn dflash_named_versions_are_admitted_before_forward_and_publish_only_on_commit()
+    -> anyhow::Result<()> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/dflash-session-version");
+        let mut engine = crate::Engine::from_dir(
+            &root,
+            crate::EngineConfig {
+                decode_backend: crate::EngineDecodeBackend::Ort,
+                ..Default::default()
+            },
+        )?;
+        let owner = engine.create_session()?;
+        let name = owner.to_string();
+        {
+            let runtime = &engine.workflow;
+            let scope = engine.processor_allocation_scope()?;
+            let run = |control: super::super::GenerationControl| {
+                let request = crate::PipelineGenerateRequest::new(crate::GenerateRequest {
+                    prompt: crate::GeneratePrompt::TokenIds(vec![1, 2]),
+                    options: crate::GenerateOptions {
+                        max_new_tokens: 4,
+                        greedy: true,
+                        stop_on_eos: false,
+                        ..Default::default()
+                    },
+                })
+                .with_session_id(name.clone())
+                .with_generation_control(control);
+                runtime.run_dflash_generation(
+                    request,
+                    runtime.package_tokenizer(),
+                    None,
+                    None,
+                    scope.clone(),
+                    None,
+                )
+            };
+            let lease = super::super::workflow::SessionLeaseGuard::acquire(
+                &runtime.worker.session_leases,
+                &name,
+            )?;
+            let error = run(super::super::GenerationControl::new())
+                .err()
+                .context("a leased DFlash owner unexpectedly forwarded")?;
+            assert!(
+                format!("{error:#}").contains("already has a turn in flight"),
+                "{error:#}"
+            );
+            assert_eq!(runtime.session_turn_version(&name), 0);
+            drop(lease);
+            let first = run(super::super::GenerationControl::new())?;
+            assert_eq!(
+                &*first.token_ids,
+                &[2, 2, 2, 2],
+                "the published real target/proposer fixture must execute its actual token stream"
+            );
+            assert_eq!(runtime.session_turn_version(&name), 1);
+            for cancellation in [false, true] {
+                let before = runtime.session_turn_version(&name);
+                let forwarded = Arc::new(AtomicBool::new(false));
+                let witness = Arc::clone(&forwarded);
+                let control = super::super::GenerationControl::new();
+                let cancel = control.clone();
+                let control = control.with_checkpoint(move |boundary| {
+                    if boundary == super::super::GenerationBoundary::AfterVerifier {
+                        witness.store(true, Ordering::SeqCst);
+                    }
+                    if boundary == super::super::GenerationBoundary::BeforeSemanticCommit {
+                        if cancellation {
+                            assert!(cancel.cancel());
+                        } else {
+                            anyhow::bail!("injected named DFlash precommit failure");
+                        }
+                    }
+                    Ok(())
+                });
+                let error = run(control)
+                    .err()
+                    .context("DFlash fault/cancel unexpectedly committed")?;
+                assert!(
+                    forwarded.load(Ordering::SeqCst),
+                    "the real verifier must forward before the injected failure"
+                );
+                if cancellation {
+                    assert!(
+                        error.downcast_ref::<DFlashGenerationCancelled>().is_some(),
+                        "{error:#}"
+                    );
+                } else {
+                    assert!(
+                        format!("{error:#}").contains("injected named DFlash precommit failure"),
+                        "{error:#}"
+                    );
+                }
+                assert_eq!(
+                    runtime.session_turn_version(&name),
+                    before,
+                    "failed/cancelled specialized turns cannot advance the committed version"
+                );
+                assert_eq!(
+                    run(super::super::GenerationControl::new())?.token_ids.len(),
+                    4
+                );
+                assert_eq!(runtime.session_turn_version(&name), before + 1);
+            }
+            runtime
+                .worker
+                .session_turn_versions
+                .borrow_mut()
+                .get_mut(&name)
+                .unwrap()
+                .value = u64::MAX;
+            let forwarded = Arc::new(AtomicBool::new(false));
+            let witness = Arc::clone(&forwarded);
+            let control = super::super::GenerationControl::new().with_checkpoint(move |boundary| {
+                if boundary == super::super::GenerationBoundary::AfterVerifier {
+                    witness.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            });
+            let error = run(control)
+                .err()
+                .context("exhausted DFlash version unexpectedly forwarded")?;
+            assert!(
+                format!("{error:#}").contains("cannot advance committed version"),
+                "{error:#}"
+            );
+            assert!(!forwarded.load(Ordering::SeqCst));
+            assert_eq!(runtime.session_turn_version(&name), u64::MAX);
+        }
+        engine.close_session(owner)?;
+        assert!(
+            !engine
+                .workflow
+                .worker
+                .session_turn_versions
+                .borrow()
+                .contains_key(&name),
+            "closing an exhausted specialized owner releases its version slot"
+        );
+        assert!(engine.session_token_count(owner).is_err());
+        Ok(())
     }
 }

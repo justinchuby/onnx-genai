@@ -1044,3 +1044,1202 @@ fn a_graph_carried_lease_does_not_prepend_a_conversation() -> anyhow::Result<()>
     );
     Ok(())
 }
+
+#[cfg(feature = "native-backend")]
+fn native_random_component_package() -> anyhow::Result<tempfile::TempDir> {
+    let package = tempfile::tempdir()?;
+    copy_package(package.path())?;
+    // This graph has its own kernel stream, so it must not retain the original
+    // sampler's seed/counter ABI declaration or claim that specialization.
+    let metadata_path = package.path().join("inference_metadata.yaml");
+    let mut metadata: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&metadata_path)?)?;
+    let component = metadata["pipeline"]["workflow"]["components"]["token_sampler"]
+        .as_mapping_mut()
+        .expect("fixture sampler component");
+    component.remove(serde_yaml::Value::String("contract".into()));
+    component.remove(serde_yaml::Value::String("application_overridable".into()));
+    std::fs::write(metadata_path, serde_yaml::to_string(&metadata)?)?;
+    let mut model = String::from(
+        "ir_version: 8\nopset_import { domain: \"\" version: 18 }\ngraph {\nname: \"workflow_component_random_owner\"\n\
+         node { input: \"temperature\" output: \"random\" name: \"semantic_random\" op_type: \"RandomUniformLike\"\n\
+         attribute { name: \"seed\" type: FLOAT f: 7 }\n\
+         attribute { name: \"low\" type: FLOAT f: 0 }\n\
+         attribute { name: \"high\" type: FLOAT f: 2 } }\n\
+         node { input: \"random\" output: \"token\" op_type: \"Cast\" attribute { name: \"to\" type: INT i: 7 } }\n\
+         node { input: \"counter\" output: \"next_counter\" op_type: \"Identity\" }\n",
+    );
+    for (name, dtype) in [
+        ("temperature", 1),
+        ("top_k", 7),
+        ("top_p", 1),
+        ("min_p", 1),
+        ("seed", 7),
+        ("counter", 7),
+        ("active", 9),
+        ("done", 9),
+    ] {
+        model.push_str(&format!("input {{ name: \"{name}\" type {{ tensor_type {{ elem_type: {dtype} shape {{ dim {{ dim_param: \"batch\" }} }} }} }} }}\n"));
+    }
+    model.push_str("input { name: \"logits\" type { tensor_type { elem_type: 1 shape { dim { dim_param: \"batch\" } dim { dim_param: \"vocabulary\" } } } } }\n");
+    for name in ["token", "next_counter"] {
+        model.push_str(&format!("output {{ name: \"{name}\" type {{ tensor_type {{ elem_type: 7 shape {{ dim {{ dim_param: \"batch\" }} }} }} }} }}\n"));
+    }
+    model.push_str("}\n");
+    std::fs::write(
+        package.path().join("policies/token_sampler.onnx.textproto"),
+        model,
+    )?;
+    Ok(package)
+}
+
+#[cfg(feature = "native-backend")]
+fn native_random_component_engine(package: &Path) -> anyhow::Result<Engine> {
+    Engine::from_dir(
+        package,
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+            ..EngineConfig::default()
+        },
+    )
+}
+
+#[cfg(feature = "native-backend")]
+fn native_component_stream_reference(package: &Path) -> anyhow::Result<Vec<u32>> {
+    let mut engine = native_random_component_engine(package)?;
+    let owner = engine.create_session()?;
+    let expected = (0..8)
+        .map(|_| {
+            let result = engine.generate_in_session(owner, tokens(&[2, 4, 3], 1))?;
+            anyhow::ensure!(
+                result.token_ids.len() == 1,
+                "reference must forward and emit one token"
+            );
+            Ok(result.token_ids[0])
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        expected.windows(2).any(|x| x[0] != x[1]),
+        "reference must expose real kernel progression"
+    );
+    Ok(expected)
+}
+
+/// Component-local semantic state is part of the conversation even when it is
+/// not an authored workflow cell. This sampler deliberately ignores its input
+/// RNG counter and uses an actual seeded ONNX kernel stream instead.
+#[cfg(feature = "native-backend")]
+#[test]
+fn native_workflow_component_random_stream_is_owned_by_each_conversation() -> anyhow::Result<()> {
+    let package = native_random_component_package()?;
+    let load = || native_random_component_engine(package.path());
+    let mut reference = load()?;
+    let owner = reference.create_session()?;
+    let mut expected = Vec::new();
+    for _ in 0..8 {
+        let result = reference.generate_in_session(owner, tokens(&[2, 4, 3], 1))?;
+        assert_eq!(result.token_ids.len(), 1);
+        expected.push(result.token_ids[0]);
+    }
+    assert!(
+        expected.windows(2).any(|pair| pair[0] != pair[1]),
+        "fixture must expose actual semantic kernel progression"
+    );
+    let mut engine = load()?;
+    let a = engine.create_session()?;
+    let b = engine.create_session()?;
+    for (step, &token) in expected.iter().take(6).enumerate() {
+        for (name, session) in [("A", a), ("B", b)] {
+            let result = engine.generate_in_session(session, tokens(&[2, 4, 3], 1))?;
+            assert_eq!(
+                &*result.token_ids,
+                &[token],
+                "logical workflow owner {name} at step {step}"
+            );
+        }
+    }
+    engine.reset_session(a)?;
+    assert_eq!(
+        &*engine
+            .generate_in_session(a, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[0]],
+        "reset A must restore its declared initial kernel state"
+    );
+    assert_eq!(
+        &*engine
+            .generate_in_session(b, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[6]],
+        "reset A must leave B's component stream untouched"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn native_component_postforward_failure_and_cancel_restore_both_logical_owners()
+-> anyhow::Result<()> {
+    use onnx_genai_engine::{GenerationBoundary, GenerationCancelled, GenerationControl};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let package = native_random_component_package()?;
+    let expected = native_component_stream_reference(package.path())?;
+    let warm_cursor = expected
+        .windows(2)
+        .enumerate()
+        .skip(1)
+        .find(|(_, pair)| pair[0] != pair[1])
+        .expect("warm continuation distinguishes one consumed draw")
+        .0;
+    assert_ne!(
+        expected[0], expected[1],
+        "cold fixture must detect one lost draw"
+    );
+    for cursor in [0, warm_cursor] {
+        let displaced_cursor = (1..expected.len())
+            .find(|&index| expected[index] != expected[cursor + 1])
+            .expect("displaced owner must distinguish missing physical rollback");
+        for cancellation in [false, true] {
+            for a_was_active in [false, true] {
+                if cursor == 0 && a_was_active {
+                    continue;
+                }
+                let mut engine = native_random_component_engine(package.path())?;
+                let a = engine.create_session()?;
+                let b = engine.create_session()?;
+                let priming = if a_was_active {
+                    [(b, displaced_cursor), (a, cursor)]
+                } else {
+                    [(a, cursor), (b, displaced_cursor)]
+                };
+                for (session, count) in priming {
+                    for &token in expected.iter().take(count) {
+                        assert_eq!(
+                            &*engine
+                                .generate_in_session(session, tokens(&[2, 4, 3], 1))?
+                                .token_ids,
+                            &[token]
+                        );
+                    }
+                }
+                let before_a = engine.session_token_count(a)?;
+                let before_b = engine.session_token_count(b)?;
+                let reached = Arc::new(AtomicBool::new(false));
+                let witness = Arc::clone(&reached);
+                let authority = GenerationControl::new();
+                let cancel = authority.clone();
+                let control = authority.with_checkpoint(move |boundary| {
+                    if boundary == GenerationBoundary::BeforeSemanticCommit {
+                        witness.store(true, Ordering::SeqCst);
+                        if cancellation {
+                            assert!(cancel.cancel());
+                        } else {
+                            anyhow::bail!("injected workflow postforward failure");
+                        }
+                    }
+                    Ok(())
+                });
+                let error = engine
+                    .generate_in_session_with_control_callbacks(
+                        a,
+                        tokens(&[2, 4, 3], 1),
+                        control,
+                        None,
+                        None,
+                    )
+                    .expect_err("a completed forward must abort before semantic commit");
+                assert!(
+                    reached.load(Ordering::SeqCst),
+                    "the real sampler must reach its postforward commit boundary"
+                );
+                if cancellation {
+                    assert!(
+                        error.downcast_ref::<GenerationCancelled>().is_some(),
+                        "{error:#}"
+                    );
+                } else {
+                    assert!(
+                        format!("{error:#}").contains("injected workflow postforward failure"),
+                        "{error:#}"
+                    );
+                }
+                assert_eq!(engine.session_token_count(a)?, before_a);
+                assert_eq!(engine.session_token_count(b)?, before_b);
+                assert_eq!(
+                    &*engine
+                        .generate_in_session(b, tokens(&[2, 4, 3], 1))?
+                        .token_ids,
+                    &[expected[displaced_cursor]],
+                    "aborting A must restore the physically displaced B"
+                );
+                for &token in &expected[cursor..cursor + 2] {
+                    assert_eq!(
+                        &*engine
+                            .generate_in_session(a, tokens(&[2, 4, 3], 1))?
+                            .token_ids,
+                        &[token],
+                        "aborted A must retry the same actual random continuation"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn native_component_active_and_inactive_reset_and_close_preserve_other_owners() -> anyhow::Result<()>
+{
+    let package = native_random_component_package()?;
+    let expected = native_component_stream_reference(package.path())?;
+    let mut engine = native_random_component_engine(package.path())?;
+    let a = engine.create_session()?;
+    let b = engine.create_session()?;
+    for session in [a, b] {
+        for &token in expected.iter().take(2) {
+            assert_eq!(
+                &*engine
+                    .generate_in_session(session, tokens(&[2, 4, 3], 1))?
+                    .token_ids,
+                &[token]
+            );
+        }
+    }
+    engine.reset_session(a)?; // A is dormant; B remains the physical owner.
+    assert_eq!(engine.session_token_count(a)?, 0);
+    assert_eq!(
+        &*engine
+            .generate_in_session(b, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[2]]
+    );
+    assert_eq!(
+        &*engine
+            .generate_in_session(a, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[0]]
+    );
+    engine.reset_session(a)?; // A is now active; B's dormant capsule must survive.
+    assert_eq!(engine.session_token_count(a)?, 0);
+    assert_eq!(
+        &*engine
+            .generate_in_session(a, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[0]]
+    );
+    assert_eq!(
+        &*engine
+            .generate_in_session(b, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[3]]
+    );
+    engine.close_session(a)?; // Dormant close must release A without touching B.
+    assert!(engine.session_token_count(a).is_err());
+    assert_eq!(
+        &*engine
+            .generate_in_session(b, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[4]]
+    );
+    engine.close_session(b)?; // Active close resets physical kernel ownership.
+    let fresh = engine.create_session()?;
+    assert_eq!(
+        &*engine
+            .generate_in_session(fresh, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[0]]
+    );
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn native_component_close_allocation_failure_keeps_the_session_handle_and_continuation()
+-> anyhow::Result<()> {
+    use onnx_genai_engine::{
+        DeviceCompatibilityDomain, DeviceMemoryAuthority, HostMemoryAuthority,
+        MemoryAuthorityProvider, ResourceLimit,
+    };
+    use onnx_runtime_memory_api::Tier;
+    use onnx_runtime_memory_governor::ProcessMemoryManager;
+    use std::sync::{Arc, Mutex};
+    // This uses the public serving-policy seam: both workflow components and
+    // outer Engine must retain the same actual Host books and process manager.
+    struct SharedComponentHostPolicy {
+        manager: ProcessMemoryManager,
+        host: Mutex<Option<HostMemoryAuthority>>,
+    }
+    impl MemoryAuthorityProvider for SharedComponentHostPolicy {
+        fn process_memory_manager(&self) -> ProcessMemoryManager {
+            self.manager.clone()
+        }
+        fn host_authority(
+            &self,
+            host_bytes: u64,
+            disk_bytes: u64,
+        ) -> anyhow::Result<HostMemoryAuthority> {
+            let mut owner = self.host.lock().unwrap();
+            let host =
+                owner.get_or_insert_with(|| HostMemoryAuthority::new(host_bytes, disk_bytes));
+            anyhow::ensure!(
+                host.host_limit() == host_bytes && host.disk_limit() == disk_bytes,
+                "the test serving policy must retain one canonical requested Host/Disk authority"
+            );
+            Ok(host.clone())
+        }
+        fn validate_limit(
+            &self,
+            _: &DeviceCompatibilityDomain,
+            _: ResourceLimit,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn authority(
+            &self,
+            domain: &DeviceCompatibilityDomain,
+            bytes: u64,
+        ) -> anyhow::Result<DeviceMemoryAuthority> {
+            Ok(DeviceMemoryAuthority::new(domain.clone(), bytes))
+        }
+    }
+    let package = native_random_component_package()?;
+    let expected = native_component_stream_reference(package.path())?;
+    let policy = Arc::new(SharedComponentHostPolicy {
+        manager: ProcessMemoryManager::new()?,
+        host: Mutex::new(None),
+    });
+    let mut engine = Engine::from_dir_with_memory_authority_provider(
+        package.path(),
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+            ..EngineConfig::default()
+        },
+        policy.clone(),
+    )?;
+    assert!(
+        engine
+            .governor()
+            .process_memory_manager()
+            .is_same_instance(&policy.manager)
+    );
+    let owner = engine.create_session()?;
+    assert_eq!(
+        &*engine
+            .generate_in_session(owner, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[0]]
+    );
+    let before = engine.session_token_count(owner)?;
+    let manager = engine.governor().process_memory_manager();
+    let old_limit = manager.process_limit(Tier::Host);
+    let before_bytes = manager.process_used(Tier::Host);
+    manager.set_process_limit(Tier::Host, before_bytes)?;
+    // No fake failure hook: closing the active owner must actually allocate its
+    // governed undo capsule, and this real process allowance has no headroom.
+    let close = engine.close_session(owner);
+    let retained_count = engine.session_token_count(owner);
+    let after_bytes = manager.process_used(Tier::Host);
+    manager.set_process_limit(Tier::Host, old_limit)?;
+    assert_eq!(
+        after_bytes, before_bytes,
+        "failed undo admission must release every partially captured Host payload"
+    );
+    let error = close.expect_err("admission of the real Host undo payload must fail");
+    assert!(format!("{error:#}").contains("capture"), "{error:#}");
+    assert_eq!(
+        retained_count?, before,
+        "a failed close must keep its public session handle"
+    );
+    assert_eq!(
+        &*engine
+            .generate_in_session(owner, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[1]],
+        "failed close must not consume kernel progression"
+    );
+    engine.close_session(owner)?;
+    assert!(engine.session_token_count(owner).is_err());
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn native_component_postcommit_delivery_failure_keeps_the_advanced_stream() -> anyhow::Result<()> {
+    let package = native_random_component_package()?;
+    let expected = native_component_stream_reference(package.path())?;
+    assert_ne!(
+        expected[0], expected[1],
+        "delivery test must distinguish an accidental rollback"
+    );
+    let mut engine = native_random_component_engine(package.path())?;
+    let owner = engine.create_session()?;
+    let mut delivered = Vec::new();
+    let mut callback = |token: onnx_genai_engine::GenerateToken| -> anyhow::Result<()> {
+        delivered.push(token.token_id);
+        anyhow::bail!("injected component postcommit delivery failure")
+    };
+    let error = engine
+        .generate_in_session_with_callbacks(owner, tokens(&[2, 4, 3], 1), None, Some(&mut callback))
+        .expect_err("postcommit delivery failure must remain visible to the caller");
+    assert_eq!(delivered, vec![expected[0]]);
+    assert!(
+        format!("{error:#}").contains("injected component postcommit delivery failure"),
+        "{error:#}"
+    );
+    let committed_count = engine.session_token_count(owner)?;
+    assert_eq!(
+        &*engine
+            .generate_in_session(owner, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[1]],
+        "postcommit failure must not undo the actual component stream"
+    );
+    assert_eq!(
+        committed_count, 4,
+        "postcommit delivery must retain the actual three prompt tokens plus one committed output token"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn native_component_fork_continues_the_parents_actual_kernel_stream() -> anyhow::Result<()> {
+    let package = native_random_component_package()?;
+    let expected = native_component_stream_reference(package.path())?;
+    assert_eq!(
+        &expected[..2],
+        &[1, 0],
+        "the real seeded control must distinguish initial and continued draws"
+    );
+    let mut engine = native_random_component_engine(package.path())?;
+    let parent = engine.create_session()?;
+    assert_eq!(
+        &*engine
+            .generate_in_session(parent, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[0]]
+    );
+    let position = SessionPosition::new(engine.session_token_count(parent)?);
+    let plan = engine.prepare_session_fork(parent, position)?;
+    let child = engine.fork_session(plan)?;
+    assert_eq!(
+        &*engine
+            .generate_in_session(parent, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[1]],
+        "fork must leave the parent actual kernel continuation unchanged"
+    );
+    assert_eq!(
+        &*engine
+            .generate_in_session(child, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[1]],
+        "forked child must continue the captured parent kernel, not restart at its first draw"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn native_component_only_workflow_fork_rejects_a_stale_turn_at_the_same_token_position()
+-> anyhow::Result<()> {
+    use onnx_genai_engine::{PipelineGenerateRequest, SessionForkError};
+    fn values(output: &onnx_genai_engine::pipeline::PipelineOutputs) -> anyhow::Result<Vec<i64>> {
+        if let Some(value) = output.aggregate("tokens") {
+            return Ok(value.to_vec_i64()?);
+        }
+        let rows = output.rows("tokens");
+        anyhow::ensure!(
+            rows.len() == 1,
+            "fixture must publish exactly one declared tensor row"
+        );
+        Ok(rows[0].1.to_vec_i64()?)
+    }
+    let package = native_random_component_package()?;
+    package_without_conversation(package.path())?;
+    // This is an ordinary tensor workflow. It has no authored session cell and
+    // publishes no logical tokens, but its ONNX component has real kernel state
+    // and every committed turn still advances effect/output facts.
+    let metadata_path = package.path().join("inference_metadata.yaml");
+    let mut metadata: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&metadata_path)?)?;
+    metadata["pipeline"]["workflow"]["outputs"]["tokens"]["role"] =
+        serde_yaml::Value::String("tensor".into());
+    std::fs::write(metadata_path, serde_yaml::to_string(&metadata)?)?;
+    let mut engine = native_random_component_engine(package.path())?;
+    let owner = engine.create_session()?;
+    let request =
+        || PipelineGenerateRequest::new(tokens(&[2, 4, 3], 1)).with_session_id(owner.to_string());
+    let first = engine.run_pipeline_outputs(request())?;
+    assert_eq!(values(&first)?, vec![1]);
+    assert_eq!(
+        engine.session_token_count(owner)?,
+        0,
+        "a tensor emission is not a committed logical token position"
+    );
+    let stale = engine.prepare_session_fork(owner, SessionPosition::new(0))?;
+    let second = engine.run_pipeline_outputs(request())?;
+    assert_eq!(values(&second)?, vec![0]);
+    assert!(
+        matches!(
+            engine.fork_session(stale),
+            Err(SessionForkError::StalePlan { .. })
+        ),
+        "a later committed tensor/kernel turn must invalidate the old fork even when token position stays zero"
+    );
+    // A current fork at zero remains valid; a turn counter cannot stand in for
+    // the logical token cursor of this non-token package.
+    let current = engine.prepare_session_fork(owner, SessionPosition::new(0))?;
+    let child = engine.fork_session(current)?;
+    let child_output = engine.run_pipeline_outputs(
+        PipelineGenerateRequest::new(tokens(&[2, 4, 3], 1)).with_session_id(child.to_string()),
+    )?;
+    assert_eq!(values(&child_output)?, vec![0]);
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn native_component_fork_rejects_a_plan_from_before_reset_at_the_same_position()
+-> anyhow::Result<()> {
+    use onnx_genai_engine::SessionForkError;
+    let package = native_random_component_package()?;
+    let mut engine = native_random_component_engine(package.path())?;
+    let owner = engine.create_session()?;
+    engine.generate_in_session(owner, tokens(&[2, 4, 3], 1))?;
+    let before = engine
+        .session_conversation(owner)?
+        .expect("authored continuation");
+    let position = engine.session_token_count(owner)?;
+    let stale = engine.prepare_session_fork(owner, SessionPosition::new(position))?;
+    engine.reset_session(owner)?;
+    engine.generate_in_session(owner, tokens(&[5, 7, 3], 1))?;
+    let after = engine
+        .session_conversation(owner)?
+        .expect("new authored continuation");
+    assert_eq!(engine.session_token_count(owner)?, position);
+    assert_ne!(
+        before, after,
+        "reset must replace the actual conversation, not merely its count"
+    );
+    assert!(
+        matches!(
+            engine.fork_session(stale),
+            Err(SessionForkError::StalePlan { .. })
+        ),
+        "a plan from the prior session incarnation must remain stale after reset and equal-length regeneration"
+    );
+    let current = engine.prepare_session_fork(owner, SessionPosition::new(position))?;
+    let child = engine.fork_session(current)?;
+    assert_eq!(engine.session_conversation(child)?, Some(after));
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+fn portable_component_engine(package: &Path) -> anyhow::Result<Engine> {
+    Engine::from_dir(
+        package,
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+            native_state_files: onnx_genai_engine::NativeStateFilePolicy::Required,
+            ..EngineConfig::default()
+        },
+    )
+}
+
+#[cfg(feature = "native-backend")]
+fn workflow_file(engine: &Engine, owner: onnx_genai_engine::SessionId) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let summary = engine.write_workflow_session_state(owner, &mut bytes, Default::default())?;
+    assert_eq!(summary.bytes, bytes.len() as u64);
+    assert_eq!(summary.logical_tokens, engine.session_token_count(owner)?);
+    assert_eq!(
+        summary.materialized_tokens, None,
+        "turns/tokens must not invent a physical cursor"
+    );
+    Ok(bytes)
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn workflow_file_restores_real_component_stream_cells_effects_and_outputs_across_engines()
+-> anyhow::Result<()> {
+    let package = native_random_component_package()?;
+    let expected = native_component_stream_reference(package.path())?;
+    let mut source = portable_component_engine(package.path())?;
+    let a = source.create_session()?;
+    for &token in expected.iter().take(2) {
+        assert_eq!(
+            &*source
+                .generate_in_session(a, tokens(&[2, 4, 3], 1))?
+                .token_ids,
+            &[token]
+        );
+    }
+    let saved = workflow_file(&source, a)?;
+    for destination_mode in ["fresh", "active", "inactive"] {
+        let mut destination = portable_component_engine(package.path())?;
+        let target = destination.create_session()?;
+        let other = destination.create_session()?;
+        if destination_mode != "fresh" {
+            destination.generate_in_session(target, tokens(&[2, 4, 3], 1))?;
+        }
+        destination.generate_in_session(other, tokens(&[2, 4, 3], 1))?;
+        if destination_mode == "active" {
+            destination.generate_in_session(target, tokens(&[2, 4, 3], 1))?;
+        }
+        let other_count = destination.session_token_count(other)?;
+        destination.restore_workflow_session_state(target, &mut &saved[..], Default::default())?;
+        assert_eq!(
+            workflow_file(&destination, target)?,
+            saved,
+            "complete tensor/effect/stream/capsule re-encoding for {destination_mode}"
+        );
+        assert_eq!(destination.session_token_count(other)?, other_count);
+        for &token in expected.iter().skip(2).take(4) {
+            assert_eq!(
+                &*destination
+                    .generate_in_session(target, tokens(&[2, 4, 3], 1))?
+                    .token_ids,
+                &[token],
+                "continued actual kernel stream for {destination_mode}"
+            );
+        }
+        assert_eq!(
+            &*destination
+                .generate_in_session(other, tokens(&[2, 4, 3], 1))?
+                .token_ids,
+            &[expected[1]],
+            "unrelated owner retains actual kernel progression"
+        );
+    }
+    assert_eq!(
+        &*source
+            .generate_in_session(a, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[2]],
+        "writing a file is nonmutating"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+fn rewrite_workflow_manifest(
+    bytes: &[u8],
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> anyhow::Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let length = usize::try_from(u64::from_le_bytes(bytes[40..48].try_into()?))?;
+    let mut json: serde_json::Value = serde_json::from_slice(&bytes[56..56 + length])?;
+    edit(&mut json);
+    let json = serde_json::to_vec(&json)?;
+    let mut result = bytes[..56].to_vec();
+    result[40..48].copy_from_slice(&(json.len() as u64).to_le_bytes());
+    result.extend_from_slice(&json);
+    result.extend_from_slice(&bytes[56 + length..bytes.len() - 32]);
+    let digest = Sha256::digest(&result);
+    result.extend_from_slice(&digest);
+    Ok(result)
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn workflow_file_corrupt_inventory_checksum_eof_and_quota_refuse_without_mutation()
+-> anyhow::Result<()> {
+    use onnx_runtime_memory_api::Tier;
+    let package = native_random_component_package()?;
+    let mut engine = portable_component_engine(package.path())?;
+    let owner = engine.create_session()?;
+    engine.generate_in_session(owner, tokens(&[2, 4, 3], 1))?;
+    let original = workflow_file(&engine, owner)?;
+    let mut bad_checksum = original.clone();
+    let last = bad_checksum.len() - 1;
+    bad_checksum[last] ^= 1;
+    let mut trailing = original.clone();
+    trailing.push(7);
+    let duplicate = rewrite_workflow_manifest(&original, |m| {
+        let entry = m["cells"][0].clone();
+        m["cells"].as_array_mut().unwrap().push(entry);
+    })?;
+    let unknown = rewrite_workflow_manifest(&original, |m| {
+        m["components"][0]["name"] = serde_json::json!("unknown component")
+    })?;
+    let overflow = rewrite_workflow_manifest(&original, |m| {
+        m["cells"][0]["tensor"]["shape"] = serde_json::json!([-1])
+    })?;
+    for invalid in [
+        bad_checksum,
+        trailing,
+        duplicate,
+        unknown,
+        overflow,
+        original[..original.len() - 1].to_vec(),
+    ] {
+        let manager = engine.governor().process_memory_manager();
+        let before = manager.process_used(Tier::Host);
+        let error = engine
+            .restore_workflow_session_state(owner, &mut &invalid[..], Default::default())
+            .expect_err("invalid file must not publish");
+        assert!(!format!("{error:#}").is_empty());
+        assert_eq!(
+            manager.process_used(Tier::Host),
+            before,
+            "failed decode must refund actual Host/process admission"
+        );
+        assert_eq!(
+            workflow_file(&engine, owner)?,
+            original,
+            "invalid file leaves every committed participant unchanged"
+        );
+    }
+    let manager = engine.governor().process_memory_manager();
+    let old = manager.process_limit(Tier::Host);
+    let before = manager.process_used(Tier::Host);
+    manager.set_process_limit(Tier::Host, before)?;
+    let mut input = std::io::Cursor::new(&original);
+    let denied = engine.restore_workflow_session_state(owner, &mut input, Default::default());
+    let after = manager.process_used(Tier::Host);
+    manager.set_process_limit(Tier::Host, old)?;
+    assert!(
+        denied.is_err(),
+        "real zero-headroom Host/process admission must refuse"
+    );
+    assert_eq!(
+        input.position(),
+        56,
+        "admission refuses before manifest/payload read"
+    );
+    assert_eq!(after, before);
+    assert_eq!(workflow_file(&engine, owner)?, original);
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn workflow_file_fixed_loaded_identity_and_local_restore_version_are_not_imported_authority()
+-> anyhow::Result<()> {
+    let package = native_random_component_package()?;
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm/tokenizer.json"),
+        package.path().join("tokenizer.json"),
+    )?;
+    let mut engine = portable_component_engine(package.path())?;
+    let owner = engine.create_session()?;
+    engine.generate_in_session(owner, tokens(&[2, 4, 3], 1))?;
+    let original = workflow_file(&engine, owner)?;
+    let plan = engine.prepare_session_fork(
+        owner,
+        SessionPosition::new(engine.session_token_count(owner)?),
+    )?;
+    engine.restore_workflow_session_state(owner, &mut &original[..], Default::default())?;
+    assert!(
+        engine.fork_session(plan).is_err(),
+        "same-length restore invalidates the preexisting prepared fork"
+    );
+    let path = package.path().join("tokenizer.json");
+    let mut tokenizer: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    // A harmless unused vocabulary spelling still changes actual loaded tokenizer identity.
+    let vocabulary = tokenizer["model"]["vocab"]
+        .as_object_mut()
+        .expect("fixture vocabulary");
+    let id = vocabulary
+        .remove("tok31")
+        .unwrap_or_else(|| vocabulary.remove("world").expect("fixture token"));
+    vocabulary.insert("changed_portable_identity".into(), id);
+    std::fs::write(&path, serde_json::to_vec(&tokenizer)?)?;
+    assert_eq!(
+        workflow_file(&engine, owner)?,
+        original,
+        "saving never reopens edited tokenizer/metadata files"
+    );
+    let mut changed = portable_component_engine(package.path())?;
+    let target = changed.create_session()?;
+    let mut input = std::io::Cursor::new(&original);
+    let error = changed
+        .restore_workflow_session_state(target, &mut input, Default::default())
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("identity"));
+    assert_eq!(
+        input.position(),
+        56,
+        "wrong loaded identity refuses before payload admission"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn workflow_file_preserves_nested_lexical_kernel_capsules_including_unexecuted_branches()
+-> anyhow::Result<()> {
+    let package = native_random_component_package()?;
+    let model_path = package.path().join("policies/token_sampler.onnx.textproto");
+    let mut model = std::fs::read_to_string(&model_path)?;
+    let start = model
+        .find("node { input: \"temperature\"")
+        .expect("fixture random node");
+    let end = model[start..]
+        .find("node { input: \"random\"")
+        .expect("fixture cast node")
+        + start;
+    let mut branch = String::from(
+        "initializer { name: \"portable_axes\" data_type: 7 dims: 1 int64_data: 0 }\nnode { input: \"active\" input: \"portable_axes\" output: \"portable_condition\" op_type: \"Squeeze\" }\nnode { input: \"portable_condition\" output: \"random\" name: \"portable_branch\" op_type: \"If\"\n",
+    );
+    for (attribute, seed) in [("then_branch", 7), ("else_branch", 13)] {
+        branch.push_str(&format!("attribute {{ name: \"{attribute}\" type: GRAPH g {{ name: \"{attribute}\" node {{ input: \"temperature\" output: \"draw\" name: \"same_local_random_identity\" op_type: \"RandomUniformLike\" attribute {{ name: \"seed\" type: FLOAT f: {seed} }} attribute {{ name: \"low\" type: FLOAT f: 0 }} attribute {{ name: \"high\" type: FLOAT f: 2 }} }} output {{ name: \"draw\" type {{ tensor_type {{ elem_type: 1 shape {{ dim {{ dim_param: \"batch\" }} }} }} }} }} }}}} \n"));
+    }
+    branch.push_str("}\n");
+    model.replace_range(start..end, &branch);
+    assert!(
+        !model.contains("value_info"),
+        "the original legal graph must infer its Bool scalar Squeeze output and lexical captures without intermediate annotations"
+    );
+    std::fs::write(&model_path, model)?;
+    let expected = native_component_stream_reference(package.path())?;
+    let mut source = portable_component_engine(package.path())?;
+    let a = source.create_session()?;
+    for &token in expected.iter().take(2) {
+        assert_eq!(
+            &*source
+                .generate_in_session(a, tokens(&[2, 4, 3], 1))?
+                .token_ids,
+            &[token]
+        );
+    }
+    let saved = workflow_file(&source, a)?;
+    let manifest_length = usize::try_from(u64::from_le_bytes(saved[40..48].try_into()?))?;
+    let manifest: serde_json::Value = serde_json::from_slice(&saved[56..56 + manifest_length])?;
+    let attributes = manifest["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|component| component["nodes"].as_array().unwrap())
+        .flat_map(|node| node["graphs"].as_array().unwrap())
+        .map(|step| step["attribute"].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(
+        attributes.contains("then_branch") && attributes.contains("else_branch"),
+        "complete lexical inventory includes both branches, even without executing the other specialization"
+    );
+    let mut destination = portable_component_engine(package.path())?;
+    let b = destination.create_session()?;
+    destination.restore_workflow_session_state(b, &mut &saved[..], Default::default())?;
+    assert_eq!(workflow_file(&destination, b)?, saved);
+    for &token in expected.iter().skip(2).take(4) {
+        assert_eq!(
+            &*destination
+                .generate_in_session(b, tokens(&[2, 4, 3], 1))?
+                .token_ids,
+            &[token]
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn workflow_file_identity_is_fixed_for_actual_artifacts_and_semantic_metadata() -> anyhow::Result<()>
+{
+    for artifact in [true, false] {
+        let package = native_random_component_package()?;
+        let mut source = portable_component_engine(package.path())?;
+        let owner = source.create_session()?;
+        source.generate_in_session(owner, tokens(&[2, 4, 3], 1))?;
+        let saved = workflow_file(&source, owner)?;
+        if artifact {
+            let path = package.path().join("policies/token_sampler.onnx.textproto");
+            let original = std::fs::read_to_string(&path)?;
+            let changed = original.replace("f: 7", "f: 13");
+            assert_ne!(
+                original, changed,
+                "change the actual seeded kernel artifact"
+            );
+            std::fs::write(path, changed)?;
+        } else {
+            let path = package.path().join("inference_metadata.yaml");
+            let mut metadata: serde_yaml::Value =
+                serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+            metadata["pipeline"]["workflow"]["inputs"]["package.max_context"]["default"] =
+                serde_yaml::Value::from(4096);
+            std::fs::write(path, serde_yaml::to_string(&metadata)?)?;
+        }
+        assert_eq!(
+            workflow_file(&source, owner)?,
+            saved,
+            "saving binds the already loaded package, never edited disk contents"
+        );
+        let mut destination = portable_component_engine(package.path())?;
+        let target = destination.create_session()?;
+        let before = workflow_file(&destination, target)?;
+        let mut reader = std::io::Cursor::new(&saved);
+        let error = destination
+            .restore_workflow_session_state(target, &mut reader, Default::default())
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("package identity"));
+        assert_eq!(
+            reader.position(),
+            56,
+            "identity refusal precedes manifest and payload reads"
+        );
+        assert_eq!(workflow_file(&destination, target)?, before);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn workflow_file_explicit_limits_and_io_errors_refund_without_publication() -> anyhow::Result<()> {
+    use onnx_genai_engine::WorkflowStateFileLimits;
+    use onnx_runtime_memory_api::Tier;
+    let package = native_random_component_package()?;
+    let mut engine = portable_component_engine(package.path())?;
+    let owner = engine.create_session()?;
+    engine.generate_in_session(owner, tokens(&[2, 4, 3], 1))?;
+    let saved = workflow_file(&engine, owner)?;
+    let manifest_len = u64::from_le_bytes(saved[40..48].try_into()?);
+    for limits in [
+        WorkflowStateFileLimits {
+            max_bytes: 88,
+            ..Default::default()
+        },
+        WorkflowStateFileLimits {
+            max_manifest_bytes: 1,
+            ..Default::default()
+        },
+        WorkflowStateFileLimits {
+            max_entries: 1,
+            ..Default::default()
+        },
+        WorkflowStateFileLimits {
+            max_logical_tokens: 0,
+            ..Default::default()
+        },
+    ] {
+        let used = engine
+            .governor()
+            .process_memory_manager()
+            .process_used(Tier::Host);
+        let mut input = std::io::Cursor::new(&saved);
+        assert!(
+            engine
+                .restore_workflow_session_state(owner, &mut input, limits)
+                .is_err()
+        );
+        assert!(
+            input.position() <= 56 + manifest_len,
+            "explicit limits refuse before payload reads"
+        );
+        assert_eq!(
+            engine
+                .governor()
+                .process_memory_manager()
+                .process_used(Tier::Host),
+            used
+        );
+        assert_eq!(workflow_file(&engine, owner)?, saved);
+    }
+    struct FailingReader<'a> {
+        data: &'a [u8],
+        left: usize,
+    }
+    impl std::io::Read for FailingReader<'_> {
+        fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+            if self.left == 0 {
+                return Err(std::io::Error::other("injected reader failure"));
+            }
+            let count = dst.len().min(self.left).min(self.data.len());
+            dst[..count].copy_from_slice(&self.data[..count]);
+            self.data = &self.data[count..];
+            self.left -= count;
+            Ok(count)
+        }
+    }
+    let used = engine
+        .governor()
+        .process_memory_manager()
+        .process_used(Tier::Host);
+    let mut input = FailingReader {
+        data: &saved,
+        left: usize::try_from(56 + manifest_len + 1)?,
+    };
+    let error = engine
+        .restore_workflow_session_state(owner, &mut input, Default::default())
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("injected reader failure"));
+    assert_eq!(
+        engine
+            .governor()
+            .process_memory_manager()
+            .process_used(Tier::Host),
+        used
+    );
+    assert_eq!(workflow_file(&engine, owner)?, saved);
+    struct FailingWriter;
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("injected writer failure"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let error = engine
+        .write_workflow_session_state(owner, &mut FailingWriter, Default::default())
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("discard partial output"));
+    assert_eq!(
+        engine
+            .governor()
+            .process_memory_manager()
+            .process_used(Tier::Host),
+        used
+    );
+    assert_eq!(workflow_file(&engine, owner)?, saved);
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn workflow_file_policy_refuses_disabled_and_ort_without_reading_or_changing_streams()
+-> anyhow::Result<()> {
+    let package = native_random_component_package()?;
+    let expected = native_component_stream_reference(package.path())?;
+    let mut source = portable_component_engine(package.path())?;
+    let owner = source.create_session()?;
+    source.generate_in_session(owner, tokens(&[2, 4, 3], 1))?;
+    let file = workflow_file(&source, owner)?;
+    let mut disabled = native_random_component_engine(package.path())?;
+    let target = disabled.create_session()?;
+    assert_eq!(
+        &*disabled
+            .generate_in_session(target, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[0]]
+    );
+    let before = disabled.session_token_count(target)?;
+    let mut writer = Vec::new();
+    let error = disabled
+        .write_workflow_session_state(target, &mut writer, Default::default())
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("disabled or unsupported"));
+    assert!(writer.is_empty());
+    let mut reader = std::io::Cursor::new(&file);
+    assert!(
+        disabled
+            .restore_workflow_session_state(target, &mut reader, Default::default())
+            .is_err()
+    );
+    assert_eq!(
+        reader.position(),
+        0,
+        "disabled profile refuses before reading a header"
+    );
+    assert_eq!(disabled.session_token_count(target)?, before);
+    assert_eq!(
+        &*disabled
+            .generate_in_session(target, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[1]]
+    );
+    let result = Engine::from_dir(
+        package.path(),
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Ort,
+            native_state_files: onnx_genai_engine::NativeStateFilePolicy::Required,
+            ..EngineConfig::default()
+        },
+    );
+    let error = match result {
+        Ok(_) => {
+            anyhow::bail!("ORT reference must refuse required Native workflow file participants")
+        }
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("backend=native"));
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn workflow_file_schema_refuses_absent_unsupported_carriers_and_ort_when_supported_infers()
+-> anyhow::Result<()> {
+    use onnx_genai_engine::NativeStateFilePolicy;
+    let package = native_random_component_package()?;
+    let path = package.path().join("inference_metadata.yaml");
+    let original = std::fs::read_to_string(&path)?;
+    let mut metadata: serde_yaml::Value = serde_yaml::from_str(&original)?;
+    metadata["pipeline"]["workflow"]["outputs"]
+        .as_mapping_mut()
+        .unwrap()
+        .insert(
+            serde_yaml::Value::String("unrepresented_text".into()),
+            serde_yaml::from_str(
+                "contract: {dtype: string, shape: []}\nrole: text\nstage: pre_adapter\n",
+            )?,
+        );
+    std::fs::write(&path, serde_yaml::to_string(&metadata)?)?;
+    // This is intentionally invalid tensor metadata. Absence of a published
+    // value never exempts its declared carrier from authoritative validation.
+    for policy in [
+        NativeStateFilePolicy::Required,
+        NativeStateFilePolicy::WhenSupported,
+        NativeStateFilePolicy::Disabled,
+    ] {
+        let error = match Engine::from_dir(
+            package.path(),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                native_state_files: policy,
+                ..EngineConfig::default()
+            },
+        ) {
+            Ok(_) => anyhow::bail!("state file policy must not bypass tensor metadata validation"),
+            Err(error) => error,
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("unrepresented_text") && message.contains("dtype 'string'"),
+            "{message}"
+        );
+    }
+    std::fs::write(&path, original)?;
+    // A valid ORT reference profile really can infer under WhenSupported,
+    // while it has no admitted Native workflow-file participant.
+    let mut reference = Engine::from_dir(
+        package.path(),
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Ort,
+            native_state_files: NativeStateFilePolicy::WhenSupported,
+            ..EngineConfig::default()
+        },
+    )?;
+    let owner = reference.create_session()?;
+    assert_eq!(
+        reference
+            .generate_in_session(owner, tokens(&[2, 4, 3], 1))?
+            .token_ids
+            .len(),
+        1
+    );
+    let mut output = Vec::new();
+    let error = reference
+        .write_workflow_session_state(owner, &mut output, Default::default())
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("Native CPU"));
+    assert!(output.is_empty());
+    let mut input = std::io::Cursor::new([0u8; 56]);
+    assert!(
+        reference
+            .restore_workflow_session_state(owner, &mut input, Default::default())
+            .is_err()
+    );
+    assert_eq!(input.position(), 0);
+    Ok(())
+}
