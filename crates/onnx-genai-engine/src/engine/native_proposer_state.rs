@@ -7,9 +7,10 @@ pub(crate) enum NativeProposerState {
     None,
     Mtp(crate::pipeline::NativeGraphExecutionState),
     Draft(super::native_proposer::NativeDraftState),
+    Eagle(super::native_eagle::NativeEagleState),
 }
 
-pub(super) fn mtp_head(model: &MtpModel) -> anyhow::Result<&crate::pipeline::NativeMtpHead> {
+pub(super) fn mtp_head(model: &MtpModel) -> anyhow::Result<&crate::pipeline::NativeProposerGraph> {
     match &model.session {
         MtpHeadModel::Native(head) => Ok(head),
         MtpHeadModel::Ort(_) => anyhow::bail!(
@@ -23,6 +24,7 @@ impl NativeProposerState {
         match model {
             None => Ok(Self::None),
             Some(NativeProposerModel::Mtp(model)) => Ok(Self::Mtp(mtp_head(model)?.capture_execution_state().context("capture the actual Native MTP semantic owner before the first state write")?)),
+            Some(NativeProposerModel::Eagle(model)) => Ok(Self::Eagle(model.capture_state()?)),
             Some(NativeProposerModel::Draft(model)) => Ok(Self::Draft(model.capture_state().context("capture complete Native draft KV, conditioning, cached logits and kernel state before the first state write")?)),
         }
     }
@@ -30,6 +32,7 @@ impl NativeProposerState {
         match model {
             None => Ok(Self::None),
             Some(NativeProposerModel::Mtp(model)) => Ok(Self::Mtp(mtp_head(model)?.initial_execution_state().context("resolve the declared initial Native MTP state without rewinding another logical owner")?)),
+            Some(NativeProposerModel::Eagle(model)) => Ok(Self::Eagle(model.initial_state()?)),
             Some(NativeProposerModel::Draft(model)) => Ok(Self::Draft(model.initial_state().context("resolve the complete declared initial Native draft state without changing its current owner")?)),
         }
     }
@@ -40,6 +43,9 @@ impl NativeProposerState {
             None => Ok(false),
             Some(NativeProposerModel::Mtp(model)) => {
                 mtp_head(model)?.has_semantic_execution_state()
+            }
+            Some(NativeProposerModel::Eagle(model)) => {
+                model.has_semantic_execution_state().map(|_| true)
             }
             Some(NativeProposerModel::Draft(model)) => {
                 // Real inventory/health is checked, but absent node state is
@@ -53,6 +59,7 @@ impl NativeProposerState {
             None => Ok(()),
             Some(NativeProposerModel::Mtp(model)) => model.require_native_execution_state(),
             Some(NativeProposerModel::Draft(model)) => model.require_execution_state(),
+            Some(NativeProposerModel::Eagle(model)) => model.require_execution_state(),
         }
     }
     pub(crate) fn validate(&self, model: Option<&NativeProposerModel>) -> anyhow::Result<()> {
@@ -60,6 +67,9 @@ impl NativeProposerState {
             (Self::None, None) => Ok(()),
             (Self::Mtp(state), Some(NativeProposerModel::Mtp(model))) => {
                 mtp_head(model)?.validate_execution_state(state)
+            }
+            (Self::Eagle(state), Some(NativeProposerModel::Eagle(model))) => {
+                model.validate_state(state)
             }
             (Self::Draft(state), Some(NativeProposerModel::Draft(model))) => {
                 model.validate_state(state)
@@ -75,6 +85,9 @@ impl NativeProposerState {
             (Self::None, None) => Ok(()),
             (Self::Mtp(state), Some(NativeProposerModel::Mtp(model))) => {
                 mtp_head(model)?.restore_execution_state(state)
+            }
+            (Self::Eagle(state), Some(NativeProposerModel::Eagle(model))) => {
+                model.restore_state(state)
             }
             (Self::Draft(state), Some(NativeProposerModel::Draft(model))) => {
                 model.restore_state(state)
@@ -107,6 +120,7 @@ impl NativeProposerState {
                 mtp_head(model)?.poison_execution_state(reason)
             }
             Some(NativeProposerModel::Draft(model)) => model.poison_execution_state(reason),
+            Some(NativeProposerModel::Eagle(model)) => model.poison_execution_state(reason),
         }
     }
     pub(crate) fn bytes(&self) -> anyhow::Result<u64> {
@@ -114,6 +128,7 @@ impl NativeProposerState {
             Self::None => Ok(0),
             Self::Mtp(state) => state.bytes(),
             Self::Draft(state) => state.bytes(),
+            Self::Eagle(state) => state.bytes(),
         }
     }
     pub(crate) fn participant_name(&self) -> Option<&'static str> {
@@ -121,6 +136,7 @@ impl NativeProposerState {
             Self::None => None,
             Self::Mtp(_) => Some("native.mtp_head"),
             Self::Draft(_) => Some("native.draft"),
+            Self::Eagle(_) => Some("native.eagle_head"),
         }
     }
 }

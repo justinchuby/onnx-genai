@@ -6,14 +6,14 @@ use super::*;
 /// the actual saved kernel capsule.
 pub(crate) struct NativeScopedMtpProposer {
     inner: MtpProposer<'static, MtpEmbedder, MtpLmHead>,
-    head: std::sync::Arc<crate::pipeline::NativeMtpHead>,
+    head: std::sync::Arc<crate::pipeline::NativeProposerGraph>,
     initial: crate::pipeline::NativeGraphExecutionState,
     lifetime: onnx_genai_metadata::MtpKernelStateLifetime,
 }
 impl NativeScopedMtpProposer {
     pub(crate) fn new(
         inner: MtpProposer<'static, MtpEmbedder, MtpLmHead>,
-        head: std::sync::Arc<crate::pipeline::NativeMtpHead>,
+        head: std::sync::Arc<crate::pipeline::NativeProposerGraph>,
         config: &crate::config::ResolvedMtpConfig,
     ) -> anyhow::Result<Self> {
         config.require_native_closed_state()?;

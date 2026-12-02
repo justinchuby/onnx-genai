@@ -78,7 +78,7 @@ pub use decode::{
 };
 pub use eagle3::{
     Eagle3DecodeOptions, Eagle3DecodeSession, Eagle3DraftKvMode, Eagle3HeadSignature,
-    Eagle3StepOutput,
+    Eagle3PastSnapshot, Eagle3PastTensor, Eagle3StepOutput,
 };
 pub use env::Environment;
 pub use error::{OrtError, Result};
@@ -92,8 +92,7 @@ pub use loader::{
 #[cfg(feature = "cuda")]
 pub use managed_cuda_allocator::{ManagedCudaAllocatorConfig, ManagedCudaAllocatorStats};
 pub use mtp::{
-    MtpDecodeOptions, MtpDecodeSession, MtpDraftKvMode, MtpHeadExecution, MtpHeadSignature,
-    MtpStepOutput,
+    MtpDecodeOptions, MtpDecodeSession, MtpDraftKvMode, MtpHeadSignature, MtpStepOutput,
 };
 pub use onnx_genai_runtime_config::EpSelection;
 pub use onnx_model_package::{
@@ -142,3 +141,6 @@ pub fn onnxruntime_library_report() -> String {
         }
     }
 }
+
+mod proposer_graph;
+pub use proposer_graph::ProposerGraphExecution;

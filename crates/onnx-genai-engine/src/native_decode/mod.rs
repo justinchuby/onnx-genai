@@ -1779,7 +1779,6 @@ impl NativeDecodeSession {
 
     /// Bind exactly the requested graph outputs before the first forward.
     /// Neither model family nor layer count determines this inventory.
-    #[cfg(test)]
     pub(crate) fn declare_conditioning_outputs(&mut self, names: &[String]) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.current_len == 0 && self.last_conditioning.is_none(),
@@ -1816,7 +1815,6 @@ impl NativeDecodeSession {
         self.conditioning_outputs = bindings.into();
         Ok(())
     }
-    #[cfg(test)]
     pub(crate) fn conditioning_output(&self, name: &str) -> Option<&[f32]> {
         self.last_conditioning.as_ref()?.get(name)
     }

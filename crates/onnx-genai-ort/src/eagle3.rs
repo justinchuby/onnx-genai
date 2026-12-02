@@ -1,6 +1,6 @@
-//! Low-level EAGLE-3 draft-head execution built on ORT.
+//! Backend-independent low-level EAGLE-3 draft-head execution.
 //!
-//! The head consumes a target token embedding, concatenated low/mid/high target
+//! The head consumes a target token embedding, concatenated declared target
 //! hidden states, and the previously recycled draft hidden state. It produces
 //! draft logits plus the hidden state to recycle into the next autoregressive
 //! draft step.
@@ -11,7 +11,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::session_owner::OrtSessionOwner;
-use crate::{DataType, IoBinding, MemoryInfo, OrtError, Result, Session, TensorInfo, Value};
+use crate::{
+    DataType, GraphIo, OrtError, ProposerGraphExecution, Result, Session, TensorInfo, Value,
+};
 
 /// Introspected EAGLE-3 draft-head graph signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,14 +26,6 @@ pub struct Eagle3HeadSignature {
     pub fused_hidden_size: usize,
     /// Number of logits emitted by the draft head.
     pub draft_vocab_size: usize,
-    /// Number of key/value heads in the draft head's cache.
-    pub kv_heads: usize,
-    /// Per-head dimension in the draft head's cache.
-    pub head_dim: usize,
-    /// Number of key/value cache layers.
-    pub layers: usize,
-    /// Cache tensor element type.
-    pub dtype: DataType,
 }
 
 /// Strategy for EAGLE-3's internal draft key/value cache.
@@ -48,7 +42,9 @@ pub enum Eagle3DraftKvMode {
 pub struct Eagle3DecodeOptions {
     /// Internal draft-cache strategy.
     pub kv_mode: Eagle3DraftKvMode,
-    /// Batch size. The speculative proposer currently uses one sequence.
+    /// Leading batch axis for activation and cache tensors in this proposal ABI.
+    /// The speculative proposer currently admits one sequence; all remaining
+    /// cache geometry is resolved independently from each declared tensor.
     pub batch_size: i64,
 }
 
@@ -78,15 +74,71 @@ struct Eagle3KvPair {
     seq_axis: usize,
 }
 
+/// Immutable, provider-bound draft-cache ownership. This includes every retained
+/// KV Value; kernel state remains owned by the graph execution adapter.
+#[derive(Clone)]
+pub struct Eagle3PastSnapshot {
+    origin: Arc<()>,
+    kv: Arc<HashMap<String, Arc<Value>>>,
+    len: usize,
+}
+/// Read-only view of retained KV. It cannot expose Value's mutable methods.
+pub struct Eagle3PastTensor<'a> {
+    value: &'a Value,
+}
+impl Eagle3PastTensor<'_> {
+    pub fn shape(&self) -> &[i64] {
+        self.value.shape()
+    }
+    pub fn dtype(&self) -> DataType {
+        self.value.dtype()
+    }
+    pub fn as_raw_bytes(&self) -> Result<&[u8]> {
+        self.value.as_raw_bytes()
+    }
+}
+impl Eagle3PastSnapshot {
+    pub fn shares_cache_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.origin, &other.origin) && Arc::ptr_eq(&self.kv, &other.kv)
+    }
+
+    pub fn tensors(&self) -> impl Iterator<Item = (&str, Eagle3PastTensor<'_>)> {
+        self.kv.iter().map(|(name, value)| {
+            (
+                name.as_str(),
+                Eagle3PastTensor {
+                    value: value.as_ref(),
+                },
+            )
+        })
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn payload_bytes(&self) -> Result<u64> {
+        self.kv.values().try_fold(0u64, |total, value| {
+            total
+                .checked_add(value.as_raw_bytes()?.len() as u64)
+                .ok_or_else(|| {
+                    OrtError::InvalidArgument(
+                        "EAGLE-3 retained KV byte count overflows; restore a smaller prefix".into(),
+                    )
+                })
+        })
+    }
+}
 /// Stateful runner for one EAGLE-3 draft-head forward at a time.
 pub struct Eagle3DecodeSession<'a> {
-    session: OrtSessionOwner<'a>,
-    binding: IoBinding<'a>,
+    session: Box<dyn ProposerGraphExecution + 'a>,
     signature: Eagle3HeadSignature,
     mode: Eagle3DraftKvMode,
     batch_size: i64,
     kv_pairs: Vec<Eagle3KvPair>,
-    current_kv: HashMap<String, Arc<Value>>,
+    current_kv: Arc<HashMap<String, Arc<Value>>>,
+    origin: Arc<()>,
     kv_len: usize,
     embeds_input: String,
     fused_hidden_input: String,
@@ -99,7 +151,7 @@ pub struct Eagle3DecodeSession<'a> {
 
 impl<'a> Eagle3DecodeSession<'a> {
     /// Detect an EAGLE-3 draft-head signature from graph I/O.
-    pub fn detect(session: &Session) -> Result<Option<Eagle3HeadSignature>> {
+    pub fn detect(session: &(impl GraphIo + ?Sized)) -> Result<Option<Eagle3HeadSignature>> {
         Ok(detect_eagle3_head(session)?.map(|(signature, _, _)| signature))
     }
 
@@ -120,23 +172,35 @@ impl<'a> Eagle3DecodeSession<'a> {
         session_owner: OrtSessionOwner<'a>,
         options: Eagle3DecodeOptions,
     ) -> Result<Self> {
-        let session = &*session_owner;
-        let (signature, kv_pairs, io) = detect_eagle3_head(session)?.ok_or_else(|| {
-            OrtError::InvalidArgument(
-                "model is not an EAGLE-3 head (needs inputs_embeds, fused_hidden, \
-                 recycled_hidden, draft_logits, and next_hidden)"
-                    .into(),
-            )
-        })?;
-        let binding = session_owner.binding()?;
+        Self::from_executor(
+            Box::new(crate::proposer_graph::OrtProposerGraphExecution::new(
+                session_owner,
+            )?),
+            options,
+        )
+    }
+
+    /// Admit an actual graph backend under the same declared EAGLE port contract.
+    pub fn from_executor(
+        session: Box<dyn ProposerGraphExecution + 'a>,
+        options: Eagle3DecodeOptions,
+    ) -> Result<Self> {
+        if options.batch_size != 1 {
+            return Err(OrtError::InvalidArgument(format!(
+                "EAGLE-3 proposal execution requires batch_size=1, got {}; select a single-sequence proposal",
+                options.batch_size
+            )));
+        }
+        let (signature, kv_pairs, io) = detect_eagle3_head(session.as_ref())?.ok_or_else(|| OrtError::InvalidArgument(
+            "EAGLE-3 head requires declared inputs_embeds, fused_hidden, recycled_hidden, draft_logits and next_hidden ports; repair the exported graph contract".into()))?;
         Ok(Self {
-            session: session_owner,
-            binding,
+            session,
             signature,
             mode: options.kv_mode,
             batch_size: options.batch_size,
             kv_pairs,
-            current_kv: HashMap::new(),
+            current_kv: Arc::new(HashMap::new()),
+            origin: Arc::new(()),
             kv_len: 0,
             embeds_input: io.embeds_input,
             fused_hidden_input: io.fused_hidden_input,
@@ -158,6 +222,150 @@ impl<'a> Eagle3DecodeSession<'a> {
         self.mode
     }
 
+    /// Host descriptor storage retained by one cache map/boundary. Tensor
+    /// storage itself remains owned by its actual graph allocator.
+    pub fn cache_descriptor_bytes(&self) -> Result<u64> {
+        let slots = self
+            .kv_pairs
+            .len()
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_next_power_of_two())
+            .ok_or_else(|| {
+                OrtError::InvalidArgument(
+                    "EAGLE-3 cache map capacity overflows; reduce its declared ports".into(),
+                )
+            })?;
+        let strings = self.kv_pairs.iter().try_fold(0usize, |n, pair| {
+            n.checked_add(pair.past.len()).ok_or_else(|| {
+                OrtError::InvalidArgument(
+                    "EAGLE-3 cache names overflow; shorten graph port names".into(),
+                )
+            })
+        })?;
+        let bytes = slots
+            .checked_mul(std::mem::size_of::<(String, Arc<Value>)>() + std::mem::size_of::<usize>())
+            .and_then(|n| n.checked_add(strings))
+            .and_then(|n| n.checked_add(std::mem::size_of::<HashMap<String, Arc<Value>>>()))
+            .ok_or_else(|| {
+                OrtError::InvalidArgument(
+                    "EAGLE-3 cache descriptors overflow; reduce its declared ports".into(),
+                )
+            })?;
+        u64::try_from(bytes).map_err(|_| {
+            OrtError::InvalidArgument(
+                "EAGLE-3 cache descriptors exceed portable byte counts".into(),
+            )
+        })
+    }
+    /// Explicit upper bound for the one-token runner's temporary host inputs
+    /// and copied logits/hidden rows, based solely on admitted port geometry.
+    pub fn host_workspace_bytes(&self) -> Result<u64> {
+        let fail = || {
+            OrtError::InvalidArgument("EAGLE-3 one-token host workspace overflows its declared port geometry; reduce its hidden/vocabulary dimensions or cache".into())
+        };
+        let signature = &self.signature;
+        // Three input-value buffers coexist with returned logits/hidden rows.
+        // Materializing the last row transiently holds one additional full row.
+        let floats = signature
+            .hidden_size
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(signature.fused_hidden_size))
+            .and_then(|n| n.checked_add(signature.draft_vocab_size))
+            .and_then(|n| n.checked_add(signature.hidden_size))
+            .and_then(|n| n.checked_add(signature.hidden_size.max(signature.draft_vocab_size)))
+            .ok_or_else(fail)?;
+        let float_bytes = floats
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(fail)?;
+        let mask = if self.mask_input.is_some() {
+            self.kv_len.checked_add(1).ok_or_else(fail)?
+        } else {
+            0
+        };
+        let positions = usize::from(self.position_input.is_some());
+        // from_slice_i64 copies each freshly authored mask/position vector.
+        let integer_peak = mask.checked_mul(2).ok_or_else(fail)?.max(
+            mask.checked_add(positions.checked_mul(2).ok_or_else(fail)?)
+                .ok_or_else(fail)?,
+        );
+        let integers = integer_peak
+            .checked_mul(std::mem::size_of::<i64>())
+            .ok_or_else(fail)?;
+        let ports = self
+            .kv_pairs
+            .len()
+            .checked_add(3 + usize::from(self.mask_input.is_some()) + positions)
+            .ok_or_else(fail)?;
+        let input_descriptors = ports
+            .checked_mul(2)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<(&str, &Value)>()))
+            .ok_or_else(fail)?;
+        let mut value_descriptors = 3usize
+            .checked_mul(3 * std::mem::size_of::<i64>())
+            .ok_or_else(fail)?;
+        for pair in &self.kv_pairs {
+            value_descriptors = value_descriptors
+                .checked_add(std::mem::size_of::<(String, Arc<Value>)>())
+                .and_then(|n| n.checked_add(pair.past.len()))
+                .and_then(|n| {
+                    n.checked_add(std::mem::size_of::<Value>() + 2 * std::mem::size_of::<usize>())
+                })
+                .and_then(|n| n.checked_add(pair.input.shape.len() * std::mem::size_of::<i64>()))
+                .ok_or_else(fail)?;
+        }
+        let bytes = float_bytes
+            .checked_add(integers)
+            .and_then(|n| n.checked_add(input_descriptors))
+            .and_then(|n| n.checked_add(value_descriptors))
+            .ok_or_else(fail)?;
+        u64::try_from(bytes)
+            .ok()
+            .and_then(|n| n.checked_add(self.cache_descriptor_bytes().ok()?))
+            .ok_or_else(fail)
+    }
+    /// Capture values without copying or detaching their actual storage owners.
+    pub fn snapshot_past(&self) -> Eagle3PastSnapshot {
+        Eagle3PastSnapshot {
+            origin: self.origin.clone(),
+            kv: self.current_kv.clone(),
+            len: self.kv_len,
+        }
+    }
+    pub fn validate_past(&self, snapshot: &Eagle3PastSnapshot) -> Result<()> {
+        if !Arc::ptr_eq(&self.origin, &snapshot.origin) {
+            return Err(OrtError::InvalidArgument("EAGLE-3 cache belongs to another actual head runner; restore through its original provider or a validated portable import".into()));
+        }
+        if snapshot.kv.len()
+            != if snapshot.len == 0 || self.mode == Eagle3DraftKvMode::HiddenThreaded {
+                0
+            } else {
+                self.kv_pairs.len()
+            }
+        {
+            return Err(OrtError::InvalidArgument("EAGLE-3 cache inventory differs from its materialized cursor; restore a complete boundary".into()));
+        }
+        for pair in &self.kv_pairs {
+            if let Some(value) = snapshot.kv.get(&pair.past)
+                && (value.dtype() != pair.input.dtype
+                    || value.shape().len() != pair.input.shape.len()
+                    || value.shape()[pair.seq_axis] != i64::try_from(snapshot.len).map_err(|_|OrtError::InvalidArgument("EAGLE-3 cache cursor exceeds signed tensor dimensions; restore a smaller prefix".into()))?
+                    || pair.input.shape.iter().enumerate().any(|(axis,&dim)|axis!=pair.seq_axis&&dim>0&&value.shape()[axis]!=dim))
+                {
+                    return Err(OrtError::InvalidArgument(format!(
+                        "EAGLE-3 cache '{}' shape/dtype differs from its declared head contract; restore an intact boundary",
+                        pair.past
+                    )));
+            }
+        }
+        Ok(())
+    }
+    pub fn restore_past(&mut self, snapshot: &Eagle3PastSnapshot) -> Result<()> {
+        self.validate_past(snapshot)?;
+        self.current_kv = snapshot.kv.clone();
+        self.kv_len = snapshot.len;
+        Ok(())
+    }
     /// Current internal draft-cache length.
     pub fn past_len(&self) -> usize {
         self.kv_len
@@ -165,7 +373,7 @@ impl<'a> Eagle3DecodeSession<'a> {
 
     /// Drop all internal draft state.
     pub fn reset(&mut self) {
-        self.current_kv.clear();
+        self.current_kv = Arc::new(HashMap::new());
         self.kv_len = 0;
     }
 
@@ -204,7 +412,7 @@ impl<'a> Eagle3DecodeSession<'a> {
                 Arc::new(Value::alias_with_shape(Arc::clone(value), &shape)?),
             );
         }
-        self.current_kv = rewound;
+        self.current_kv = Arc::new(rewound);
         self.kv_len = target_len;
         Ok(())
     }
@@ -233,7 +441,14 @@ impl<'a> Eagle3DecodeSession<'a> {
                 "recycled_hidden length must match inputs_embeds length".into(),
             ));
         }
-        let expected_fused = seq_len * self.signature.fused_hidden_size;
+        let expected_fused = seq_len
+            .checked_mul(self.signature.fused_hidden_size)
+            .ok_or_else(|| {
+                OrtError::InvalidArgument(
+                    "EAGLE-3 sequence/fused-hidden geometry overflows; reduce the proposal width"
+                        .into(),
+                )
+            })?;
         if fused_hidden.len() != expected_fused {
             return Err(OrtError::InvalidArgument(format!(
                 "fused_hidden length {} != sequence {seq_len} * fused hidden {}",
@@ -269,7 +484,11 @@ impl<'a> Eagle3DecodeSession<'a> {
         } else {
             0
         };
-        let total = past + seq_len;
+        let total = past.checked_add(seq_len).ok_or_else(|| {
+            OrtError::InvalidArgument(
+                "EAGLE-3 cache/sequence length overflows; reduce the retained prefix".into(),
+            )
+        })?;
         let mask = if self.mask_input.is_some() {
             let data = vec![1i64; self.batch_size as usize * total];
             Some(Value::from_slice_i64(
@@ -291,25 +510,30 @@ impl<'a> Eagle3DecodeSession<'a> {
             None
         };
 
-        self.binding.clear()?;
-        self.binding.bind_input(&self.embeds_input, &embeds)?;
-        self.binding.bind_input(&self.fused_hidden_input, &fused)?;
-        self.binding
-            .bind_input(&self.recycled_hidden_input, &recycled)?;
+        let mut inputs = vec![
+            (self.embeds_input.as_str(), &embeds),
+            (self.fused_hidden_input.as_str(), &fused),
+            (self.recycled_hidden_input.as_str(), &recycled),
+        ];
         if let (Some(name), Some(value)) = (self.mask_input.as_ref(), mask.as_ref()) {
-            self.binding.bind_input(name, value)?;
+            inputs.push((name.as_str(), value));
         }
         if let (Some(name), Some(value)) = (self.position_input.as_ref(), positions.as_ref()) {
-            self.binding.bind_input(name, value)?;
+            inputs.push((name.as_str(), value));
         }
-        self.bind_kv_inputs()?;
-        for output in self.session.output_names() {
-            self.binding
-                .bind_output_to_device(output, &MemoryInfo::cpu()?)?;
+        let kv = self.kv_inputs()?;
+        inputs.extend(
+            kv.iter()
+                .map(|(name, value)| (name.as_str(), value.as_ref())),
+        );
+        let outputs = self.session.run(&inputs)?;
+        if outputs.len() != self.session.output_names().len() {
+            return Err(OrtError::InvalidArgument(format!(
+                "EAGLE-3 graph returned {} outputs for {} declared ports; repair the executor output mapping",
+                outputs.len(),
+                self.session.output_names().len()
+            )));
         }
-        self.session.run_with_binding(&self.binding)?;
-
-        let outputs = self.binding.output_values()?;
         let present_to_past = self
             .kv_pairs
             .iter()
@@ -320,15 +544,31 @@ impl<'a> Eagle3DecodeSession<'a> {
         let mut next_hidden = None;
         for (name, value) in self.session.output_names().iter().zip(outputs) {
             if *name == self.logits_output {
-                logits = Some(last_row_f32(&value, self.signature.draft_vocab_size)?);
+                logits = Some(last_row_f32(
+                    self.session.materialize_f32_on_host(&value)?,
+                    self.signature.draft_vocab_size,
+                    seq_len,
+                    &self.logits_output,
+                )?);
             } else if *name == self.hidden_output {
-                next_hidden = Some(last_row_f32(&value, self.signature.hidden_size)?);
+                next_hidden = Some(last_row_f32(
+                    self.session.materialize_f32_on_host(&value)?,
+                    self.signature.hidden_size,
+                    seq_len,
+                    &self.hidden_output,
+                )?);
             } else if let Some(past_name) = present_to_past.get(name.as_str()) {
                 next_kv.insert((*past_name).to_string(), Arc::new(value));
             }
         }
         if self.mode == Eagle3DraftKvMode::GrowCache {
-            self.current_kv = next_kv;
+            let candidate = Eagle3PastSnapshot {
+                origin: self.origin.clone(),
+                kv: Arc::new(next_kv),
+                len: total,
+            };
+            self.validate_past(&candidate)?;
+            self.current_kv = candidate.kv;
             self.kv_len = total;
         }
         Ok(Eagle3StepOutput {
@@ -341,18 +581,23 @@ impl<'a> Eagle3DecodeSession<'a> {
         })
     }
 
-    fn bind_kv_inputs(&mut self) -> Result<()> {
+    fn kv_inputs(&self) -> Result<Vec<(String, Arc<Value>)>> {
+        let mut inputs = Vec::with_capacity(self.kv_pairs.len());
         for pair in &self.kv_pairs {
             let value = if self.mode == Eagle3DraftKvMode::GrowCache
                 && let Some(value) = self.current_kv.get(&pair.past)
             {
                 Arc::clone(value)
             } else {
-                Arc::new(empty_past_value(&pair.input)?)
+                Arc::new(empty_past_value(
+                    &pair.input,
+                    pair.seq_axis,
+                    self.batch_size,
+                )?)
             };
-            self.binding.bind_input(&pair.past, &value)?;
+            inputs.push((pair.past.clone(), value));
         }
-        Ok(())
+        Ok(inputs)
     }
 }
 
@@ -367,7 +612,7 @@ struct Eagle3Io {
 }
 
 fn detect_eagle3_head(
-    session: &Session,
+    session: &(impl GraphIo + ?Sized),
 ) -> Result<Option<(Eagle3HeadSignature, Vec<Eagle3KvPair>, Eagle3Io)>> {
     let input = |target: &str| {
         session
@@ -425,28 +670,11 @@ fn detect_eagle3_head(
         OrtError::InvalidArgument("draft_logits must have a static vocabulary dimension".into())
     })?;
     let kv_pairs = infer_eagle3_kv_pairs(session)?;
-    let (kv_heads, head_dim, dtype) = if let Some(pair) = kv_pairs.first() {
-        let shape = &pair.input.shape;
-        (
-            usize::try_from(shape[1].max(1)).unwrap_or(1),
-            usize::try_from(shape[shape.len() - 1].max(1)).unwrap_or(1),
-            pair.input.dtype,
-        )
-    } else {
-        (0, 0, DataType::Float32)
-    };
     let signature = Eagle3HeadSignature {
         activation_dtype,
         hidden_size,
         fused_hidden_size,
         draft_vocab_size,
-        kv_heads,
-        head_dim,
-        layers: kv_pairs
-            .iter()
-            .filter(|pair| kv_suffix(&pair.present).is_some_and(|suffix| suffix.ends_with("key")))
-            .count(),
-        dtype,
     };
     let io = Eagle3Io {
         embeds_input: embeds.name.clone(),
@@ -460,7 +688,7 @@ fn detect_eagle3_head(
     Ok(Some((signature, kv_pairs, io)))
 }
 
-fn infer_eagle3_kv_pairs(session: &Session) -> Result<Vec<Eagle3KvPair>> {
+fn infer_eagle3_kv_pairs(session: &(impl GraphIo + ?Sized)) -> Result<Vec<Eagle3KvPair>> {
     let mut pairs = Vec::new();
     for output in session.outputs() {
         if !is_present_output(&output.name) {
@@ -476,9 +704,12 @@ fn infer_eagle3_kv_pairs(session: &Session) -> Result<Vec<Eagle3KvPair>> {
         else {
             continue;
         };
-        if input.dtype != DataType::Float32 && input.dtype != DataType::Float16 {
+        if !matches!(
+            input.dtype,
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+        ) {
             return Err(OrtError::InvalidArgument(format!(
-                "EAGLE-3 KV input '{}' must be Float32 or Float16, got {:?}",
+                "EAGLE-3 KV input '{}' must be Float32, Float16, or BFloat16, got {:?}",
                 input.name, input.dtype
             )));
         }
@@ -491,19 +722,68 @@ fn infer_eagle3_kv_pairs(session: &Session) -> Result<Vec<Eagle3KvPair>> {
         pairs.push(Eagle3KvPair {
             past: input.name.clone(),
             present: output.name.clone(),
-            seq_axis: input.shape.len() - 2,
+            seq_axis: declared_cache_sequence_axis(input, output)?,
             input: input.clone(),
         });
     }
     Ok(pairs)
 }
 
-fn empty_past_value(info: &TensorInfo) -> Result<Value> {
-    let seq_axis = info.shape.len() - 2;
+/// This proposal ABI explicitly uses the leading cache axis for its single
+/// batch. Resolve the sequence axis from the declared variable/initially-empty
+/// dimension, independently for each cache; every other cache dimension must
+/// be fixed. Missing or ambiguous metadata cannot prove a growable prefix.
+fn declared_cache_sequence_axis(input: &TensorInfo, output: &TensorInfo) -> Result<usize> {
+    if input.shape.len() != output.shape.len() || input.dtype != output.dtype {
+        return Err(OrtError::InvalidArgument(format!(
+            "EAGLE cache '{}' {:?}/{:?} and present '{}' {:?}/{:?} do not declare the same tensor rank/type; export matching cache input/output metadata",
+            input.name, input.shape, input.dtype, output.name, output.shape, output.dtype
+        )));
+    }
+    for info in [input, output] {
+        if info.shape[0] == 0 || info.shape[0] > 1 {
+            return Err(OrtError::InvalidArgument(format!(
+                "EAGLE cache '{}' shape {:?} does not declare the selected single-sequence leading-batch ABI; export batch-first cache metadata for batch_size=1",
+                info.name, info.shape
+            )));
+        }
+    }
+    let mut axes = input
+        .shape
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, dim)| **dim <= 0);
+    let first = axes.next();
+    let second = axes.next();
+    let Some((axis, _)) = first else {
+        return Err(OrtError::InvalidArgument(format!(
+            "EAGLE cache '{}' shape {:?} has no declared variable or initially-empty sequence dimension; export explicit cache sequence metadata and fixed remaining dimensions",
+            input.name, input.shape
+        )));
+    };
+    if second.is_some() {
+        return Err(OrtError::InvalidArgument(format!(
+            "EAGLE cache '{}' shape {:?} has ambiguous variable/empty sequence dimensions; export one explicit sequence dimension and fixed remaining cache geometry instead of relying on tensor rank",
+            input.name, input.shape
+        )));
+    }
+    for (index, (&past, &present)) in input.shape.iter().zip(&output.shape).enumerate().skip(1) {
+        if index != axis && (past <= 0 || (present >= 0 && present != past)) {
+            return Err(OrtError::InvalidArgument(format!(
+                "EAGLE cache '{}' dimension {index} ({past}) differs from present '{}' ({present}); export matching fixed non-sequence cache geometry",
+                input.name, output.name
+            )));
+        }
+    }
+    Ok(axis)
+}
+
+fn empty_past_value(info: &TensorInfo, seq_axis: usize, batch_size: i64) -> Result<Value> {
     let mut shape = Vec::with_capacity(info.shape.len());
     for (axis, &dim) in info.shape.iter().enumerate() {
         let value = if axis == 0 {
-            1
+            batch_size
         } else if axis == seq_axis {
             0
         } else if dim > 0 {
@@ -519,11 +799,11 @@ fn empty_past_value(info: &TensorInfo) -> Result<Value> {
     Value::empty(&shape, info.dtype)
 }
 
-fn last_row_f32(value: &Value, width: usize) -> Result<Vec<f32>> {
-    let data = value.to_vec_f32_lossy()?;
-    if data.len() < width || !data.len().is_multiple_of(width) {
+fn last_row_f32(data: Vec<f32>, width: usize, rows: usize, output: &str) -> Result<Vec<f32>> {
+    let expected=rows.checked_mul(width).ok_or_else(||OrtError::InvalidArgument(format!("EAGLE-3 output '{output}' sequence/width element count overflows; reduce its proposal width")))?;
+    if width == 0 || rows == 0 || data.len() != expected {
         return Err(OrtError::InvalidArgument(format!(
-            "EAGLE-3 output length {} is not a positive multiple of width {width}",
+            "EAGLE-3 output '{output}' has {} elements, expected sequence {rows} * width {width}; export the declared one-output-row-per-input head contract",
             data.len()
         )));
     }
@@ -560,4 +840,160 @@ fn kv_suffix(name: &str) -> Option<String> {
         }
     }
     None
+}
+
+impl Eagle3PastSnapshot {
+    pub fn tensor(&self, name: &str) -> Option<Eagle3PastTensor<'_>> {
+        self.kv.get(name).map(|value| Eagle3PastTensor {
+            value: value.as_ref(),
+        })
+    }
+}
+impl Eagle3DecodeSession<'_> {
+    pub fn batch_size(&self) -> i64 {
+        self.batch_size
+    }
+    pub fn cache_inputs(&self) -> impl Iterator<Item = (&str, DataType, &[i64], usize)> {
+        self.kv_pairs.iter().map(|pair| {
+            (
+                pair.past.as_str(),
+                pair.input.dtype,
+                pair.input.shape.as_slice(),
+                pair.seq_axis,
+            )
+        })
+    }
+    /// Construct a separate provider-bound capsule without mutating the live head.
+    /// The caller admits all tensor and map storage before entering this method.
+    pub fn import_past_snapshot(
+        &self,
+        len: usize,
+        tensors: Vec<(String, Value)>,
+    ) -> Result<Eagle3PastSnapshot> {
+        let mut kv = HashMap::new();
+        kv.try_reserve(tensors.len()).map_err(|error| OrtError::InvalidArgument(format!("EAGLE-3 imported cache map allocation failed after admission: {error}; release Host headroom or restore a smaller frame")))?;
+        for (name, value) in tensors {
+            if !self.kv_pairs.iter().any(|pair| pair.past == name) || kv.contains_key(&name) {
+                return Err(OrtError::InvalidArgument(format!(
+                    "EAGLE-3 imported cache '{name}' is undeclared or duplicated; restore the original complete cache inventory"
+                )));
+            }
+            kv.insert(name, Arc::new(value));
+        }
+        let snapshot = Eagle3PastSnapshot {
+            origin: self.origin.clone(),
+            kv: Arc::new(kv),
+            len,
+        };
+        self.validate_past(&snapshot)?;
+        Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod backend_execution_tests {
+    use super::*;
+    use crate::GraphIoMetadata;
+    struct Head {
+        io: GraphIoMetadata,
+        runs: usize,
+    }
+    impl GraphIo for Head {
+        fn inputs(&self) -> &[TensorInfo] {
+            self.io.inputs()
+        }
+        fn outputs(&self) -> &[TensorInfo] {
+            self.io.outputs()
+        }
+        fn input_names(&self) -> &[String] {
+            self.io.input_names()
+        }
+        fn output_names(&self) -> &[String] {
+            self.io.output_names()
+        }
+    }
+    impl ProposerGraphExecution for Head {
+        fn run(&mut self, inputs: &[(&str, &Value)]) -> Result<Vec<Value>> {
+            self.runs += 1;
+            let named = |name| inputs.iter().find(|(n, _)| *n == name).unwrap().1;
+            assert_eq!(named("inputs_embeds").to_vec_f32_lossy()?, &[1.0, 2.0]);
+            assert_eq!(
+                named("fused_hidden").to_vec_f32_lossy()?,
+                &[3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+            );
+            assert_eq!(named("recycled_hidden").to_vec_f32_lossy()?, &[9.0, 10.0]);
+            let past = named("past_key_values.0.key").shape()[2];
+            let width = if self.runs == 2 { 1 } else { 3 };
+            Ok(vec![
+                Value::from_slice_f32(&vec![1.0; width], &[1, 1, width as i64])?,
+                Value::from_slice_f32(&[4.0, 5.0], &[1, 1, 2])?,
+                Value::from_slice_f32(&vec![1.0; (past as usize + 1) * 2], &[1, 1, past + 1, 2])?,
+            ])
+        }
+    }
+    fn head() -> Head {
+        let tensor = |name: &str, shape: &[i64]| TensorInfo {
+            name: name.into(),
+            dtype: DataType::Float32,
+            shape: shape.to_vec(),
+        };
+        Head {
+            runs: 0,
+            io: GraphIoMetadata::new(
+                vec![
+                    tensor("inputs_embeds", &[1, 1, 2]),
+                    tensor("fused_hidden", &[1, 1, 6]),
+                    tensor("recycled_hidden", &[1, 1, 2]),
+                    tensor("past_key_values.0.key", &[1, 1, -1, 2]),
+                ],
+                vec![
+                    tensor("draft_logits", &[1, 1, 3]),
+                    tensor("next_hidden", &[1, 1, 2]),
+                    tensor("present.0.key", &[1, 1, -1, 2]),
+                ],
+            ),
+        }
+    }
+    #[test]
+    fn backend_executor_receives_complete_hidden_ports_and_failed_output_keeps_cache() -> Result<()>
+    {
+        let mut decode = Eagle3DecodeSession::from_executor(
+            Box::new(head()),
+            Eagle3DecodeOptions {
+                kv_mode: Eagle3DraftKvMode::GrowCache,
+                ..Default::default()
+            },
+        )?;
+        let step = |decode: &mut Eagle3DecodeSession<'_>| {
+            decode.step(
+                &[1.0, 2.0],
+                &[3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+                &[9.0, 10.0],
+                0,
+            )
+        };
+        assert_eq!(step(&mut decode)?.hidden, vec![4.0, 5.0]);
+        assert_eq!(decode.past_len(), 1);
+        assert!(
+            step(&mut decode)
+                .unwrap_err()
+                .to_string()
+                .contains("expected sequence 1 * width 3")
+        );
+        assert_eq!(decode.past_len(), 1);
+        step(&mut decode)?;
+        assert_eq!(decode.past_len(), 2);
+        Ok(())
+    }
+    #[test]
+    fn backend_executor_admission_rejects_unsupported_batch_before_execution() {
+        let result = Eagle3DecodeSession::from_executor(
+            Box::new(head()),
+            Eagle3DecodeOptions {
+                batch_size: 2,
+                ..Default::default()
+            },
+        );
+        assert!(result.err().unwrap().to_string().contains("batch_size=1"));
+    }
 }

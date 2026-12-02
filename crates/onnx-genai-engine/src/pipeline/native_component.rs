@@ -41,7 +41,7 @@ mod identity;
 pub(super) mod portable;
 mod state;
 pub(crate) use execution_state::{
-    NativeGraphExecutionState, NativeMtpPortableLayout, ValidatedNativeMtpPortableLayout,
+    NativeGraphExecutionState, NativeGraphPortableLayout, ValidatedNativeGraphPortableLayout,
 };
 pub(crate) use fork::NativeComponentSnapshot;
 pub(crate) use state::ComponentTurn;
@@ -944,45 +944,68 @@ fn load_native_component(
     Ok((session, host_allocator))
 }
 
-/// One admitted native MTP graph. Decode/KV state belongs to each proposer;
-/// the shared executor serializes access to the session's workspace caches.
-pub(crate) struct NativeMtpHead {
-    components: std::sync::Mutex<NativeMtpPhysical>,
+/// Explicit source, placement and allocation domains for one admitted graph.
+pub(crate) struct NativeProposerGraphLoad<'a> {
+    pub(crate) component_name: &'a str,
+    pub(crate) path: &'a Path,
+    pub(crate) package_root: &'a Path,
+    pub(crate) graph_weights: &'a crate::keyed_weights::GraphWeightFiles,
+    pub(crate) device: &'a NativeDecodeDevice,
+    pub(crate) resources: onnx_runtime_ep_cpu::CpuMemoryResources,
+    pub(crate) mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+    pub(crate) portable_files: bool,
+}
+
+/// One admitted native proposer graph. Decode/KV state belongs to each proposer;
+/// the shared executor serializes access to its workspace caches.
+pub(crate) struct NativeProposerGraph {
+    components: std::sync::Mutex<NativeProposerPhysical>,
     initial_state: std::sync::OnceLock<NativeGraphExecutionState>,
     io: onnx_genai_ort::GraphIoMetadata,
+    component_name: String,
     cuda_ordinal: Option<u32>,
     portable_identity: Option<[u8; 32]>,
 }
-struct NativeMtpPhysical {
+struct NativeProposerPhysical {
     components: NativeComponentSet,
     at_declared_initial: bool,
     completed_executions: u64,
     // Last: live kernels and component owners drop before imported metadata grants.
-    portable_funding: Option<Arc<execution_state::MtpPortableFunding>>,
+    portable_funding: Option<Arc<execution_state::GraphPortableFunding>>,
 }
-impl std::ops::Deref for NativeMtpPhysical {
+impl std::ops::Deref for NativeProposerPhysical {
     type Target = NativeComponentSet;
     fn deref(&self) -> &Self::Target {
         &self.components
     }
 }
-impl std::ops::DerefMut for NativeMtpPhysical {
+impl std::ops::DerefMut for NativeProposerPhysical {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.components
     }
 }
-impl NativeMtpHead {
-    pub(crate) fn load(
-        path: &Path,
-        package_root: &Path,
-        graph_weights: &crate::keyed_weights::GraphWeightFiles,
-        device: &NativeDecodeDevice,
-        resources: onnx_runtime_ep_cpu::CpuMemoryResources,
-        mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
-        portable_files: bool,
-    ) -> anyhow::Result<Arc<Self>> {
+impl NativeProposerGraph {
+    pub(crate) fn require_cpu_snapshot_outputs(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.cuda_ordinal.is_none(),
+            "Native EAGLE complete cache ownership requires the CPU graph's copying input bridge and detached Host outputs; select the explicit CPU profile until an equally owned device cache participant is admitted"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn load(load: NativeProposerGraphLoad<'_>) -> anyhow::Result<Arc<Self>> {
+        let NativeProposerGraphLoad {
+            component_name,
+            path,
+            package_root,
+            graph_weights,
+            device,
+            resources,
+            mapping_admission,
+            portable_files,
+        } = load;
         let mut components = NativeComponentSet::load(
-            &BTreeMap::from([("mtp_head".into(), path.to_owned())]),
+            &BTreeMap::from([(component_name.into(), path.to_owned())]),
             graph_weights,
             device,
             resources,
@@ -990,15 +1013,15 @@ impl NativeMtpHead {
         )?;
         let compiled = &components
             .components
-            .get("mtp_head")
-            .context("native MTP head session was not admitted; reload the head graph")?
+            .get(component_name)
+            .context("Native proposer graph head session was not admitted; reload the head graph")?
             .session;
         let convert = |ports: &[onnx_runtime_session::IoMeta]| -> anyhow::Result<Vec<onnx_genai_ort::TensorInfo>> {
             ports.iter().map(|port| Ok(onnx_genai_ort::TensorInfo {
                 name: port.name.clone(),
-                dtype: ort_dtype_from_ir("mtp_head", &port.name, port.dtype)?,
+                dtype: ort_dtype_from_ir(component_name, &port.name, port.dtype)?,
                 shape: port.shape.iter().map(|dim| match dim {
-                    onnx_runtime_ir::Dim::Static(n) => i64::try_from(*n).with_context(|| format!("native MTP port '{}' has a dimension beyond i64; reduce the graph dimension", port.name)),
+                    onnx_runtime_ir::Dim::Static(n) => i64::try_from(*n).with_context(|| format!("Native proposer graph port '{}' has a dimension beyond i64; reduce the graph dimension", port.name)),
                     onnx_runtime_ir::Dim::Symbolic(_) => Ok(-1),
                 }).collect::<anyhow::Result<_>>()?,
             })).collect()
@@ -1012,7 +1035,10 @@ impl NativeMtpHead {
         let portable_identity = if portable_files {
             use sha2::{Digest, Sha256};
             let mut hash = Sha256::new();
-            crate::state_identity::part(&mut hash, b"nxrt.native-mtp-state.v1/model-precision");
+            crate::state_identity::part(
+                &mut hash,
+                b"nxrt.native-proposer-graph-state.v1/model-precision",
+            );
             crate::state_identity::hash_model_artifacts(
                 &mut hash,
                 path,
@@ -1021,7 +1047,7 @@ impl NativeMtpHead {
                 graph_weights,
             )
             .context(
-                "fix Native MTP portable identity from its loaded graph and weight artifacts",
+                "fix Native proposer graph portable identity from its loaded graph and weight artifacts",
             )?;
             Some(hash.finalize().into())
         } else {
@@ -1030,8 +1056,9 @@ impl NativeMtpHead {
         components.portable_identity = portable_identity;
         Ok(Arc::new(Self {
             portable_identity,
+            component_name: component_name.into(),
             cuda_ordinal: components.cuda_ordinal(),
-            components: std::sync::Mutex::new(NativeMtpPhysical {
+            components: std::sync::Mutex::new(NativeProposerPhysical {
                 components,
                 at_declared_initial: true,
                 completed_executions: 0,
@@ -1041,9 +1068,11 @@ impl NativeMtpHead {
             io,
         }))
     }
-    fn locked_components(&self) -> anyhow::Result<std::sync::MutexGuard<'_, NativeMtpPhysical>> {
+    fn locked_components(
+        &self,
+    ) -> anyhow::Result<std::sync::MutexGuard<'_, NativeProposerPhysical>> {
         self.components.lock().map_err(|_| anyhow::anyhow!(
-            "Native MTP component lock was poisoned; reload the owning model before snapshot or generation"
+            "Native proposer graph component lock was poisoned; reload the owning model before snapshot or generation"
         ))
     }
 
@@ -1059,7 +1088,7 @@ impl NativeMtpHead {
         if components.semantic_owners.enabled {
             let initial = components.initial_execution_state()?;
             self.initial_state.set(initial).map_err(|_| anyhow::anyhow!(
-                "Native MTP initial boundary is already bound; retain the original provider and Host authority instead of rebinding this head"
+                "Native proposer graph initial boundary is already bound; retain the original provider and Host authority instead of rebinding this head"
             ))?;
         }
         Ok(())
@@ -1100,7 +1129,7 @@ impl NativeMtpHead {
 
     pub(crate) fn initial_execution_state(&self) -> anyhow::Result<NativeGraphExecutionState> {
         self.initial_state.get().cloned().context(
-            "Native MTP has no admitted complete Host initial boundary; select a supported provider and bind the owning Engine allocation scope before restoring a logical proposer"
+            "Native proposer graph has no admitted complete Host initial boundary; select a supported provider and bind the owning Engine allocation scope before restoring a logical proposer"
         )
     }
 
@@ -1146,16 +1175,16 @@ impl NativeMtpHead {
         Ok(self.locked_components()?.completed_executions)
     }
 
-    pub(crate) fn executor(self: &Arc<Self>) -> Box<dyn onnx_genai_ort::MtpHeadExecution> {
-        Box::new(NativeMtpExecution {
+    pub(crate) fn executor(self: &Arc<Self>) -> Box<dyn onnx_genai_ort::ProposerGraphExecution> {
+        Box::new(NativeProposerExecution {
             head: Arc::clone(self),
         })
     }
 }
-struct NativeMtpExecution {
-    head: Arc<NativeMtpHead>,
+struct NativeProposerExecution {
+    head: Arc<NativeProposerGraph>,
 }
-impl onnx_genai_ort::GraphIo for NativeMtpExecution {
+impl onnx_genai_ort::GraphIo for NativeProposerExecution {
     fn inputs(&self) -> &[onnx_genai_ort::TensorInfo] {
         onnx_genai_ort::GraphIo::inputs(&self.head.io)
     }
@@ -1169,53 +1198,110 @@ impl onnx_genai_ort::GraphIo for NativeMtpExecution {
         onnx_genai_ort::GraphIo::output_names(&self.head.io)
     }
 }
-fn mtp_backend_error(operation: &str, error: anyhow::Error) -> onnx_genai_ort::OrtError {
+fn proposer_backend_error(
+    component: &str,
+    operation: &str,
+    error: anyhow::Error,
+) -> onnx_genai_ort::OrtError {
     onnx_genai_ort::OrtError::BackendExecution {
         backend: "Native",
-        operation: operation.into(),
+        operation: format!("proposer component '{component}' {operation}"),
         source: error.into_boxed_dyn_error(),
     }
 }
-impl onnx_genai_ort::MtpHeadExecution for NativeMtpExecution {
+impl onnx_genai_ort::ProposerGraphExecution for NativeProposerExecution {
     fn run(&mut self, inputs: &[(&str, &Value)]) -> onnx_genai_ort::Result<Vec<Value>> {
         use onnx_genai_ort::GraphIo;
+        let component = &self.head.component_name;
         let mut components = self.head.components.lock().map_err(|_| {
-            onnx_genai_ort::OrtError::InvalidArgument(
-                "native MTP workspace lock was poisoned; rebuild the head session".into(),
-            )
+            onnx_genai_ort::OrtError::InvalidArgument(format!(
+                "Native proposer component '{component}' workspace lock was poisoned; rebuild its head session"
+            ))
         })?;
         if let Some(reason) = &components.semantic_owners.poisoned {
             return Err(onnx_genai_ort::OrtError::InvalidArgument(format!(
-                "Native MTP physical state is poisoned after rollback failure: {reason}; reload the model before executing another proposal"
+                "Native proposer component '{component}' physical state is poisoned after rollback failure: {reason}; reload the model before executing another proposal"
             )));
         }
         components.at_declared_initial = false;
         let next_execution = components.completed_executions.checked_add(1)
-            .ok_or_else(|| mtp_backend_error("MTP head execution", anyhow::anyhow!("Native MTP execution counter exhausted; reload the head before another proposal")))?;
+            .ok_or_else(|| proposer_backend_error(component, "execute graph", anyhow::anyhow!("Native proposer graph execution counter exhausted; reload the head before another proposal")))?;
         let produced = components
-            .run_component("mtp_head", inputs, &BTreeMap::new(), &BTreeMap::new(), None)
-            .map_err(|error| mtp_backend_error("MTP head execution", error))?;
+            .run_component(component, inputs, &BTreeMap::new(), &BTreeMap::new(), None)
+            .map_err(|error| proposer_backend_error(component, "execute graph", error))?;
         components.completed_executions = next_execution;
         let mut by_name: HashMap<_, _> = produced.into_iter().collect();
-        self.output_names().iter().map(|name| by_name.remove(name).ok_or_else(|| onnx_genai_ort::OrtError::InvalidArgument(format!("native MTP head did not produce declared output '{name}'; repair the graph output mapping")))).collect()
+        self.output_names().iter().map(|name| by_name.remove(name).ok_or_else(|| onnx_genai_ort::OrtError::InvalidArgument(format!("Native proposer component '{component}' did not produce declared output '{name}'; repair the graph output mapping")))).collect()
     }
     fn materialize_f32_on_host(&self, value: &Value) -> onnx_genai_ort::Result<Vec<f32>> {
-        if value.is_host_resident()? {
-            return value.to_vec_f32_lossy();
+        let component = &self.head.component_name;
+        if value.is_host_resident().map_err(|error| {
+            proposer_backend_error(
+                component,
+                "inspect hidden/state tensor residency",
+                error.into(),
+            )
+        })? {
+            return value.to_vec_f32_lossy().map_err(|error| {
+                proposer_backend_error(
+                    component,
+                    "materialize Host hidden/state vector",
+                    error.into(),
+                )
+            });
         }
         #[cfg(feature = "native-cuda")]
         if let Some(ordinal) = self.head.cuda_ordinal {
             let device = i32::try_from(ordinal).map_err(|_| {
                 onnx_genai_ort::OrtError::InvalidArgument(format!(
-                    "MTP CUDA ordinal {ordinal} exceeds i32; select a valid device"
+                    "Native proposer component '{component}' CUDA ordinal {ordinal} exceeds i32; select a valid device"
                 ))
             })?;
-            return value.to_host_from_cuda(device)?.to_vec_f32_lossy();
+            return value
+                .to_host_from_cuda(device)
+                .and_then(|host| host.to_vec_f32_lossy())
+                .map_err(|error| {
+                    proposer_backend_error(
+                        component,
+                        "transfer CUDA hidden/state vector to Host",
+                        error.into(),
+                    )
+                });
         }
         Err(onnx_genai_ort::OrtError::InvalidArgument(format!(
-            "MTP requested a host hidden/state vector from a device tensor on {:?}, but no matching host-transfer adapter is available; use the declared native device",
+            "Native proposer component '{component}' requested a Host hidden/state vector from a device tensor on {:?}, but no matching host-transfer adapter is available; use its declared native device",
             self.head.cuda_ordinal
         )))
+    }
+}
+
+impl NativeProposerGraph {
+    pub(crate) fn require_portable_execution_state(&self) -> anyhow::Result<()> {
+        self.locked_components()?.require_portable_provider()
+    }
+    pub(crate) fn portable_artifact_identity(&self) -> Option<[u8; 32]> {
+        self.portable_identity
+    }
+    pub(crate) fn read_owned_host_tensor(
+        &self,
+        dtype: onnx_genai_ort::DataType,
+        shape: Vec<usize>,
+        reader: &mut impl std::io::Read,
+    ) -> anyhow::Result<Value> {
+        anyhow::ensure!(
+            self.cuda_ordinal.is_none(),
+            "Native complete Eagle cache import requires its admitted CPU Host allocator; load a supported provider before restoring this frame"
+        );
+        let allocator = {
+            let physical = self.locked_components()?;
+            physical.components.components.values().next()
+                .context("Native proposer graph has no actual component allocator; reload the complete graph")?
+                .host_allocator.clone()
+        };
+        let tensor = allocator.fill(ir_dtype_from_ort(dtype), shape, |bytes| {
+            reader.read_exact(bytes).map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+        }).context("read the exact Native Eagle cache tensor through its original governed Host allocator; restore an intact frame or release Host headroom")?;
+        native_tensor_to_value("eagle_head", "portable_cache", tensor)
     }
 }
 
@@ -1225,6 +1311,40 @@ mod mtp_execution_tests {
     use onnx_genai_ort::{
         Environment, MtpDecodeOptions, MtpDecodeSession, Session, SessionOptions,
     };
+
+    #[test]
+    fn native_mtp_graph_failure_names_actual_component_and_preserves_cause() -> anyhow::Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-qwen35-mtp/model.onnx.textproto");
+        let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+            component_name: "mtp_head",
+            path: &path,
+            package_root: path
+                .parent()
+                .context("MTP diagnostic fixture package root")?,
+            graph_weights: &crate::keyed_weights::GraphWeightFiles::default(),
+            device: &NativeDecodeDevice::Cpu,
+            resources: onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+            mapping_admission: None,
+            portable_files: false,
+        })?;
+        let mut execution = head.executor();
+        let error = execution
+            .run(&[])
+            .err()
+            .expect("actual MTP graph requires its declared inputs");
+        let error = anyhow::Error::new(error);
+        let message = format!("{error:#}");
+        assert!(error.to_string().contains("mtp_head"), "{message}");
+        assert!(!message.contains("eagle_head"), "{message}");
+        assert!(
+            error.chain().any(|cause| cause
+                .downcast_ref::<onnx_runtime_session::SessionError>()
+                .is_some()),
+            "original Session cause must survive: {message}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn native_mtp_head_mapping_admits_before_load_and_survives_head_handle_drop()
@@ -1286,15 +1406,16 @@ mod mtp_execution_tests {
             Arc::new(books.clone()),
         )?;
         manager.set_process_limit(Tier::Host, mapped - 1)?;
-        let failure = match NativeMtpHead::load(
-            &path,
-            path.parent().context("fixture graph package root")?,
-            &crate::keyed_weights::GraphWeightFiles::default(),
-            &NativeDecodeDevice::Cpu,
-            resources.clone(),
-            Some(Arc::clone(&admission)),
-            false,
-        ) {
+        let failure = match NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+            component_name: "mtp_head",
+            path: &path,
+            package_root: path.parent().context("fixture graph package root")?,
+            graph_weights: &crate::keyed_weights::GraphWeightFiles::default(),
+            device: &NativeDecodeDevice::Cpu,
+            resources: resources.clone(),
+            mapping_admission: Some(Arc::clone(&admission)),
+            portable_files: false,
+        }) {
             Ok(_) => {
                 anyhow::bail!("MTP head mapping must pay its full backing capacity before load")
             }
@@ -1313,29 +1434,24 @@ mod mtp_execution_tests {
         assert_eq!(manager.process_used(Tier::Host), 0);
         assert!(manager.snapshot()?.external_capacities.is_empty());
         manager.set_process_limit(Tier::Host, 16 * 1024 * 1024)?;
-        let head = NativeMtpHead::load(
-            &path,
-            path.parent().context("fixture graph package root")?,
-            &crate::keyed_weights::GraphWeightFiles::default(),
-            &NativeDecodeDevice::Cpu,
+        let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+            component_name: "mtp_head",
+            path: &path,
+            package_root: path.parent().context("fixture graph package root")?,
+            graph_weights: &crate::keyed_weights::GraphWeightFiles::default(),
+            device: &NativeDecodeDevice::Cpu,
             resources,
-            Some(admission),
-            false,
-        )?;
+            mapping_admission: Some(admission),
+            portable_files: false,
+        })?;
         let weak = Arc::downgrade(&head);
         let mut native =
             MtpDecodeSession::from_executor(head.executor(), MtpDecodeOptions::default())?;
-        let reference_head = NativeMtpHead::load(
-            &source,
-            source.parent().context("fixture graph package root")?,
-            &crate::keyed_weights::GraphWeightFiles::default(),
-            &NativeDecodeDevice::Cpu,
-            // Compare storage policies under the same numerical execution
+        let reference_head = NativeProposerGraph::load(
+            crate::pipeline::NativeProposerGraphLoad {component_name:"mtp_head",path:&source,package_root:source.parent().context("fixture graph package root")?,graph_weights:&crate::keyed_weights::GraphWeightFiles::default(),device:&NativeDecodeDevice::Cpu,resources:// Compare storage policies under the same numerical execution
             // policy: retained prepacking may select a different GEMM route.
             onnx_runtime_ep_cpu::CpuMemoryResources::default()
-                .with_cache_retention(onnx_runtime_ep_cpu::CpuCacheRetention::new(false)),
-            None,
-            false,
+                .with_cache_retention(onnx_runtime_ep_cpu::CpuCacheRetention::new(false)),mapping_admission:None,portable_files:false},
         )?;
         let mut reference = MtpDecodeSession::from_executor(
             reference_head.executor(),
@@ -1418,15 +1534,16 @@ mod mtp_execution_tests {
                 (&source, crate::keyed_weights::GraphWeightFiles::default()),
                 (&path, weights),
             ] {
-                let head = NativeMtpHead::load(
+                let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+                    component_name: "mtp_head",
                     path,
-                    path.parent().context("fixture graph package root")?,
-                    &bindings,
-                    &NativeDecodeDevice::Cpu,
-                    onnx_runtime_ep_cpu::CpuMemoryResources::default(),
-                    None,
-                    false,
-                )?;
+                    package_root: path.parent().context("fixture graph package root")?,
+                    graph_weights: &bindings,
+                    device: &NativeDecodeDevice::Cpu,
+                    resources: onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+                    mapping_admission: None,
+                    portable_files: false,
+                })?;
                 sessions.push(MtpDecodeSession::from_executor(
                     head.executor(),
                     MtpDecodeOptions::default(),
@@ -1493,15 +1610,16 @@ mod mtp_execution_tests {
                 },
             ),
         ] {
-            let head = NativeMtpHead::load(
-                &path,
-                path.parent().context("fixture graph package root")?,
-                &crate::keyed_weights::GraphWeightFiles::default(),
-                &NativeDecodeDevice::Cpu,
-                onnx_runtime_ep_cpu::CpuMemoryResources::default(),
-                None,
-                false,
-            )?;
+            let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+                component_name: "mtp_head",
+                path: &path,
+                package_root: path.parent().context("fixture graph package root")?,
+                graph_weights: &crate::keyed_weights::GraphWeightFiles::default(),
+                device: &NativeDecodeDevice::Cpu,
+                resources: onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+                mapping_admission: None,
+                portable_files: false,
+            })?;
             let mut native = MtpDecodeSession::from_executor(head.executor(), options.clone())?;
             let h = native.signature().hidden_size;
             let mut state = vec![0.1; h * options.hc_mult];

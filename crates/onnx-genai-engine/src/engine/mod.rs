@@ -78,6 +78,8 @@ mod memory_strategy;
 mod metadata;
 mod model;
 #[cfg(feature = "native-backend")]
+pub(crate) mod native_eagle;
+#[cfg(feature = "native-backend")]
 mod native_portable;
 #[cfg(feature = "native-backend")]
 pub(crate) mod native_proposer;

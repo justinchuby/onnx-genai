@@ -15,23 +15,32 @@ use std::sync::Arc;
 )]
 pub(crate) enum NativeProposerPortableLayout {
     None,
-    Mtp(crate::pipeline::NativeMtpPortableLayout),
+    Eagle(crate::engine::native_eagle::NativeEaglePortableLayout),
+    Mtp(crate::pipeline::NativeGraphPortableLayout),
     Draft(crate::engine::native_proposer::NativeDraftPortableLayout),
 }
 pub(crate) enum ValidatedNativeProposerPortableLayout<'a> {
     None,
-    Mtp(crate::pipeline::ValidatedNativeMtpPortableLayout<'a>),
+    Eagle(crate::engine::native_eagle::ValidatedNativeEaglePortableLayout),
+    Mtp(crate::pipeline::ValidatedNativeGraphPortableLayout<'a>),
     Draft(crate::engine::native_proposer::ValidatedNativeDraftPortableLayout),
 }
 impl NativeProposerPortableLayout {
     pub(crate) fn payload_bytes(&self) -> anyhow::Result<u64> {
         match self {
             Self::None => Ok(0),
+            Self::Eagle(layout) => layout.payload_bytes(),
             Self::Mtp(layout) => layout.payload_bytes(),
             Self::Draft(layout) => layout.payload_bytes(),
         }
     }
     pub(crate) fn validate_history(&self, history: &[crate::TokenId]) -> anyhow::Result<()> {
+        if let Self::Eagle(layout) = self {
+            anyhow::ensure!(
+                layout.materialized_tokens() <= history.len(),
+                "Native EAGLE private cursor exceeds complete logical history; restore the intact target/proposer frame"
+            );
+        }
         if let Self::Draft(layout) = self {
             anyhow::ensure!(
                 layout.materialized_tokens() <= history.len(),
@@ -44,7 +53,23 @@ impl NativeProposerPortableLayout {
     }
 }
 impl NativeProposerState {
+    pub(crate) fn require_portable_supported(
+        model: Option<&NativeProposerModel>,
+    ) -> anyhow::Result<()> {
+        if let Some(NativeProposerModel::Eagle(model)) = model {
+            model.require_portable_state()
+        } else {
+            Self::require_supported(model)
+        }
+    }
+
     pub(crate) fn validate_history(&self, history: &[crate::TokenId]) -> anyhow::Result<()> {
+        if let Self::Eagle(state) = self {
+            anyhow::ensure!(
+                history.starts_with(state.materialized_tokens()),
+                "Native EAGLE private prefix differs from complete logical history; restore the original target/proposer pair"
+            );
+        }
         if let Self::Draft(state) = self {
             anyhow::ensure!(
                 history.starts_with(state.materialized_tokens()),
@@ -62,6 +87,9 @@ impl NativeProposerState {
         self.validate(model)?;
         match (self, model) {
             (Self::None, None) => Ok(NativeProposerPortableLayout::None),
+            (Self::Eagle(state), Some(NativeProposerModel::Eagle(model))) => Ok(
+                NativeProposerPortableLayout::Eagle(state.portable_layout(model, limits, memory)?),
+            ),
             (Self::Mtp(state), Some(NativeProposerModel::Mtp(model))) => {
                 Ok(NativeProposerPortableLayout::Mtp(state.portable_layout(
                     mtp_head(model)?,
@@ -84,6 +112,9 @@ impl NativeProposerState {
     ) -> anyhow::Result<u64> {
         match (self, layout) {
             (Self::None, NativeProposerPortableLayout::None) => Ok(0),
+            (Self::Eagle(state), NativeProposerPortableLayout::Eagle(layout)) => {
+                state.write_portable_payload(layout, writer)
+            }
             (Self::Mtp(state), NativeProposerPortableLayout::Mtp(layout)) => {
                 state.write_portable_payload(layout, writer)
             }
@@ -102,6 +133,12 @@ impl NativeProposerState {
         memory: &dyn MemoryGovernor,
     ) -> anyhow::Result<ValidatedNativeProposerPortableLayout<'a>> {
         match (model, layout) {
+            (
+                Some(NativeProposerModel::Eagle(model)),
+                NativeProposerPortableLayout::Eagle(layout),
+            ) => Ok(ValidatedNativeProposerPortableLayout::Eagle(
+                model.validate_portable_layout(layout, limits, memory)?,
+            )),
             (None, NativeProposerPortableLayout::None) => {
                 Ok(ValidatedNativeProposerPortableLayout::None)
             }
@@ -129,6 +166,15 @@ impl NativeProposerState {
         raw_metadata: Arc<MemoryLease>,
     ) -> anyhow::Result<Self> {
         match (model, proof) {
+            (
+                Some(NativeProposerModel::Eagle(model)),
+                ValidatedNativeProposerPortableLayout::Eagle(proof),
+            ) => Ok(Self::Eagle(model.read_portable_payload(
+                proof,
+                reader,
+                memory,
+                raw_metadata,
+            )?)),
             (None, ValidatedNativeProposerPortableLayout::None) => Ok(Self::None),
             (
                 Some(NativeProposerModel::Mtp(model)),

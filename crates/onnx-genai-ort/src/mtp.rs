@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use crate::session_owner::OrtSessionOwner;
 use crate::{
-    DataType, GraphIo, IoBinding, MemoryInfo, OrtError, Result, Session, TensorInfo, Value,
+    DataType, GraphIo, OrtError, ProposerGraphExecution, Result, Session, TensorInfo, Value,
 };
 
 /// Introspected MTP-head graph signature.
@@ -122,73 +122,12 @@ struct MtpKvPair {
     seq_axis: usize,
 }
 
-/// Execute the declared head graph. KV and recurrent state remain owned by
-/// the decode session, independently of the selected graph backend.
-pub trait MtpHeadExecution: GraphIo {
-    fn run(&mut self, inputs: &[(&str, &Value)]) -> Result<Vec<Value>>;
-    /// Explicit host boundary required by the public proposal/projection API.
-    /// Device executors materialize only requested hidden/state outputs here;
-    /// KV values remain opaque and can stay on their original device.
-    fn materialize_f32_on_host(&self, value: &Value) -> Result<Vec<f32>> {
-        value.to_vec_f32_lossy()
-    }
-}
-
-struct OrtMtpExecution<'a> {
-    // The binding releases before its session owner.
-    binding: IoBinding<'a>,
-    session: OrtSessionOwner<'a>,
-}
-impl GraphIo for OrtMtpExecution<'_> {
-    fn inputs(&self) -> &[TensorInfo] {
-        self.session.inputs()
-    }
-    fn outputs(&self) -> &[TensorInfo] {
-        self.session.outputs()
-    }
-    fn input_names(&self) -> &[String] {
-        self.session.input_names()
-    }
-    fn output_names(&self) -> &[String] {
-        self.session.output_names()
-    }
-}
-impl MtpHeadExecution for OrtMtpExecution<'_> {
-    fn run(&mut self, inputs: &[(&str, &Value)]) -> Result<Vec<Value>> {
-        self.binding.clear()?;
-        let result = (|| {
-            for (name, value) in inputs {
-                self.binding.bind_input(name, value)?;
-            }
-            for name in self.session.output_names() {
-                self.binding
-                    .bind_output_to_device(name, &MemoryInfo::cpu()?)?;
-            }
-            self.session.run_with_binding(&self.binding)?;
-            self.binding.output_values()
-        })();
-        // Release references before the caller's temporary input storage drops,
-        // including on errors. Returned output owners survive binding clear.
-        let cleanup = self.binding.clear();
-        match (result, cleanup) {
-            (Ok(outputs), Ok(())) => Ok(outputs),
-            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-            (Err(source), Err(cleanup)) => Err(OrtError::Context {
-                operation: format!(
-                    "MTP execution failed and clearing its reference binding also failed: {cleanup}; rebuild the head runner"
-                ),
-                source: Box::new(source),
-            }),
-        }
-    }
-}
-
 /// Stateful runner for an MTP-head ONNX graph.
 ///
 /// Holds the head's own single-layer KV state (when growing) and runs one
 /// forward step at a time. It does not select tokens or drive a proposal loop.
 pub struct MtpDecodeSession<'a> {
-    session: Box<dyn MtpHeadExecution + 'a>,
+    session: Box<dyn ProposerGraphExecution + 'a>,
     signature: MtpHeadSignature,
     mode: MtpDraftKvMode,
     batch_size: i64,
@@ -235,19 +174,17 @@ impl<'a> MtpDecodeSession<'a> {
         session_owner: OrtSessionOwner<'a>,
         options: MtpDecodeOptions,
     ) -> Result<Self> {
-        let binding = session_owner.binding()?;
         Self::from_executor(
-            Box::new(OrtMtpExecution {
-                binding,
-                session: session_owner,
-            }),
+            Box::new(crate::proposer_graph::OrtProposerGraphExecution::new(
+                session_owner,
+            )?),
             options,
         )
     }
 
     /// Admit a backend executor against the same metadata/KV/state contract.
     pub fn from_executor(
-        session: Box<dyn MtpHeadExecution + 'a>,
+        session: Box<dyn ProposerGraphExecution + 'a>,
         options: MtpDecodeOptions,
     ) -> Result<Self> {
         if options.hc_mult == 0 {
@@ -787,7 +724,7 @@ mod executor_contract_tests {
             self.io.output_names()
         }
     }
-    impl MtpHeadExecution for Head {
+    impl ProposerGraphExecution for Head {
         fn run(&mut self, inputs: &[(&str, &Value)]) -> Result<Vec<Value>> {
             self.runs += 1;
             let past = inputs
