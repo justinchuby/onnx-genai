@@ -55,6 +55,21 @@ error must not be mistaken for the absence of a resource envelope. Export only
 backings whose actual owner, device and extent are known. Foreign ownership also
 requires its real import guard to travel with the backing.
 
+## Backing stability
+
+Allocation lifetime does not by itself keep a virtual-memory mapping unchanged.
+A retained reservation may still permit decommit, remap or a change in its
+committed ranges. An old native wrap can then retain different pages from the
+current tensor, even though the reservation identity and virtual address match.
+
+Persistent export must carry a provider guarantee of stable backing for the
+retained range, or an actual mapping lease/generation that pins its original
+physical ownership and charges. A plain allocation identity or a VA extent is
+insufficient. Stable Host allocations are the first integration; virtual-backed
+providers must supply the additional mapping contract before persistent export.
+The consumer should receive one opaque validated lease instead of implementing
+provider-specific VMM rules or reissuing page quota itself.
+
 ## Native consumer contract
 
 A native cache keys its wrap by backing identity and the exact range/layout it
