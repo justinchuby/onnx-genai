@@ -121,6 +121,10 @@ explicit nxrt settings.
 - `max_tokens: -1` uses the configured server output cap; context limits still apply.
 - `seed: -1` selects an unseeded request; unsigned 64-bit seeds remain accepted.
 - `repeat_penalty` and `typ_p` map to the existing repetition/typical controls.
+  `repetition_penalty` is an alternate spelling of `repeat_penalty`. A non-null
+  `repeat_penalty` takes precedence when both are supplied; otherwise the alias
+  is used. If both are absent or null, the penalty defaults to `1.0`. The selected
+  value must be a positive finite number.
 - `logit_bias` accepts OpenAI token-ID objects and native `[token ID or text, bias]`
   pairs. `false` bans a token; finite numbers add a bias before penalties and
   constraints, including under greedy decoding. Unknown IDs and duplicate token

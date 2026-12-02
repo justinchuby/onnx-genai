@@ -298,6 +298,9 @@ pub(crate) async fn apply_template(
 /// unknown field is rejected, rather than reporting success with ignored settings.
 pub(super) fn validate_extensions(request: &ChatCompletionRequest) -> Result<(), ApiError> {
     request
+        .repetition_penalty()
+        .map_err(|error| ApiError::invalid_request(error.to_string()))?;
+    request
         .validate_grammar()
         .map_err(|error| ApiError::invalid_request(format!("{error:#}")))?;
     if request.repeat_last_n != -1 && usize::try_from(request.repeat_last_n).is_err() {
@@ -315,6 +318,9 @@ pub(super) fn validate_extensions(request: &ChatCompletionRequest) -> Result<(),
             continue;
         }
         let accepted = match key.as_str() {
+            // The shared resolver validates the selected spelling. A non-null
+            // canonical repeat_penalty deliberately shadows even a malformed alias.
+            "repetition_penalty" => true,
             "reasoning_format" => value == "auto" || value == "deepseek",
             // These opt into optional progress/control facilities, not a different decoding algorithm.
             "return_progress" | "timings_per_token" => value.is_boolean(),
@@ -567,5 +573,41 @@ pub(super) fn selected_slot(
                     "id_slot must be -1 or a nonnegative physical slot ID; list GET /slots",
                 )
             }),
+    }
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+
+    #[test]
+    fn repetition_alias_passes_wire_extension_validation_without_weakening_unknown_fields() {
+        for mut fields in [
+            json!({"repetition_penalty":1.25}),
+            json!({"repetition_penalty":null}),
+            json!({"repeat_penalty":null,"repetition_penalty":1.25}),
+            json!({"repeat_penalty":1.25,"repetition_penalty":{"ignored":true}}),
+        ] {
+            fields["messages"] = json!([]);
+            let request: ChatCompletionRequest = serde_json::from_value(fields).unwrap();
+            validate_extensions(&request).unwrap();
+        }
+        for (mut fields, rejected) in [
+            (json!({"repetition_penalty":-1}), "repetition_penalty"),
+            (
+                json!({"repeat_penalty":0,"repetition_penalty":1.25}),
+                "repeat_penalty",
+            ),
+            (
+                json!({"repetition_penalty":1.25,"unknown_sampler":true}),
+                "unknown_sampler",
+            ),
+        ] {
+            fields["messages"] = json!([]);
+            let request: ChatCompletionRequest = serde_json::from_value(fields).unwrap();
+            let error = validate_extensions(&request).unwrap_err();
+            assert_eq!(error.kind, "invalid_request_error");
+            assert!(error.message.contains(rejected), "{}", error.message);
+        }
     }
 }

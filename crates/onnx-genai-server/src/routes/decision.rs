@@ -19,6 +19,8 @@ pub(crate) struct DecisionRequest {
     #[serde(default)]
     images: Option<Vec<Value>>,
     #[serde(default)]
+    audio: Option<Vec<Value>>,
+    #[serde(default)]
     videos: Option<Vec<Value>>,
 }
 fn present_value<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
@@ -86,7 +88,7 @@ fn spoken_url(question: &Value, id: &str) -> Result<Option<MediaUrl>, ApiError> 
     })?;
     audio_url(value, &format!("questions.{id}.instructions.input_audio")).map(Some)
 }
-/// Upstream order: files, images alias, then typed chat-state media parts.
+/// Upstream order: files, images alias, audio alias, then chat-state media parts.
 fn state_media(request: &mut DecisionRequest) -> Result<Vec<MediaUrl>, ApiError> {
     if request.videos.as_ref().is_some_and(|v| !v.is_empty()) {
         return Err(ApiError::invalid_request(
@@ -94,7 +96,11 @@ fn state_media(request: &mut DecisionRequest) -> Result<Vec<MediaUrl>, ApiError>
         ));
     }
     let mut media = Vec::new();
-    for (field, values) in [("files", &request.files), ("images", &request.images)] {
+    for (field, values) in [
+        ("files", &request.files),
+        ("images", &request.images),
+        ("audio", &request.audio),
+    ] {
         for (index, value) in values.iter().flatten().enumerate() {
             media.push(media_uri(value, &format!("{field}[{index}]"))?);
         }
