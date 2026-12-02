@@ -229,6 +229,7 @@ pub(crate) async fn tokenize(
 pub(crate) struct DetokenizeRequest {
     #[serde(default)]
     model: String,
+    #[serde(default)]
     tokens: Vec<u32>,
 }
 pub(crate) async fn detokenize(
@@ -244,10 +245,31 @@ pub(crate) async fn detokenize(
             )));
         }
     }
-    let content = handle
-        .tokenizer
-        .decode_with_special_tokens(&request.tokens)
-        .map_err(|err| ApiError::invalid_request(format!("tokens could not be decoded: {err}")))?;
+    // Match tokens_to_str by joining lexical bytes before UTF-8 projection.
+    let pieces = onnx_genai_engine::tokenization::token_pieces(&handle.tokenizer, &request.tokens)
+        .map_err(|error| {
+            ApiError::invalid_request(format!(
+                "tokens could not be converted to raw pieces for model '{}': {error:#}",
+                handle.id
+            ))
+        })?;
+    let byte_count = pieces
+        .iter()
+        .try_fold(0usize, |total, piece| total.checked_add(piece.len()))
+        .ok_or_else(|| {
+            ApiError::invalid_request(
+                "tokens expand beyond the host address space; shorten the token list",
+            )
+        })?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(byte_count).map_err(|error| ApiError::unavailable(format!("reserve {byte_count} output bytes for /detokenize model '{}': {error}; shorten tokens or release Host memory before retrying", handle.id)))?;
+    for piece in pieces {
+        bytes.extend(piece);
+    }
+    let content = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    };
     Ok(Json(json!({"content": content})))
 }
 
