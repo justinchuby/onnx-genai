@@ -23,6 +23,7 @@
 //! owning execution provider's host-copy API, so the rest of the crate — the
 //! executor and the public API — is safe Rust over the EP contract.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use onnx_runtime_ep_api::{
@@ -121,6 +122,41 @@ pub(crate) struct TensorBackingOwner {
     buffer: Option<DeviceBuffer>,
     allocator: Arc<dyn ExecutionProvider>,
     import_guard: Option<Box<dyn core::any::Any + Send + Sync>>,
+    binding_retirement: Option<BindingRetirement>,
+}
+
+struct BindingRetirement {
+    registration: DeviceValidationRegistration,
+    release_allowed: AtomicBool,
+}
+
+/// Original managed backing retained for a persistent native input wrap.
+/// This grants lifetime only, never permission to read or mutate the bytes.
+/// Clone only when installing/replacing a native cache entry; invocation paths
+/// borrow the existing lease. The caller must preserve completion barriers.
+#[derive(Clone, Debug)]
+pub struct PersistentInputBacking(Arc<TensorBackingOwner>);
+
+impl PersistentInputBacking {
+    pub fn identity(&self) -> onnx_runtime_memory_api::AllocationIdentity {
+        self.0
+            .buffer()
+            .managed_owner()
+            .expect("persistent backing retains its managed owner")
+            .identity()
+    }
+
+    pub fn device(&self) -> DeviceId {
+        self.0.buffer().device()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.buffer().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 impl TensorBackingOwner {
@@ -129,6 +165,7 @@ impl TensorBackingOwner {
             buffer: Some(buffer),
             allocator,
             import_guard: None,
+            binding_retirement: None,
         })
     }
 
@@ -141,6 +178,7 @@ impl TensorBackingOwner {
             buffer: Some(buffer),
             allocator,
             import_guard,
+            binding_retirement: None,
         })
     }
 
@@ -174,7 +212,7 @@ impl TensorBackingOwner {
     /// Transfer an unguarded allocation back to executor ownership.
     /// A foreign import guard must travel with its backing for its whole lifetime.
     pub(crate) fn try_into_buffer(mut self) -> std::result::Result<DeviceBuffer, Self> {
-        if self.import_guard.is_some() {
+        if self.import_guard.is_some() || self.binding_retirement.is_some() {
             return Err(self);
         }
         Ok(self
@@ -197,9 +235,31 @@ impl std::fmt::Debug for TensorBackingOwner {
 impl Drop for TensorBackingOwner {
     fn drop(&mut self) {
         if let Some(buffer) = self.buffer.take() {
-            let _ = self.allocator.deallocate(buffer);
+            if self
+                .binding_retirement
+                .as_ref()
+                .is_none_or(|retirement| retirement.release_allowed.load(Ordering::Acquire))
+            {
+                let _ = self.allocator.deallocate(buffer);
+            } else {
+                // Preserve the original manager's quarantine and charges.
+                drop(buffer);
+            }
         }
         let _ = self.import_guard.take();
+        if let Some(mut retirement) = self.binding_retirement.take()
+            && let Err(error) = self
+                .allocator
+                .unregister_device_validation_owner(&mut retirement.registration)
+        {
+            eprintln!(
+                "[onnx-runtime-session] persistent backing final release could not unregister validation owner {}: {error}; retaining its registration and provider context because completion is unproven; recreate the provider process to clear this quarantine",
+                retirement.registration.owner().get()
+            );
+            // An unsuccessful unregister cannot authorize destruction of slot
+            // state or its provider/code context. Preserve both together.
+            std::mem::forget((retirement.registration, Arc::clone(&self.allocator)));
+        }
     }
 }
 
@@ -408,6 +468,7 @@ pub struct DeviceIoBinding {
     /// at a fixed, capture-stable address as the record cursor grows.
     fixed_physical_strides: bool,
     buffer: Option<DeviceBuffer>,
+    retained_owner: Option<Arc<TensorBackingOwner>>,
     allocator: Arc<dyn ExecutionProvider>,
     transfer_stats: DeviceBindingTransferStats,
     /// Most recent graph generation that captured this address. A stale token
@@ -491,6 +552,7 @@ impl DeviceIoBinding {
             decode_freeze_safe_mask,
             fixed_physical_strides,
             buffer: Some(buffer),
+            retained_owner: None,
             allocator,
             transfer_stats: DeviceBindingTransferStats::default(),
             device_graph_token: None,
@@ -599,12 +661,81 @@ impl DeviceIoBinding {
             decode_freeze_safe_mask,
             fixed_physical_strides,
             buffer: Some(buffer),
+            retained_owner: None,
             allocator,
             transfer_stats: DeviceBindingTransferStats::default(),
             device_graph_token: None,
             validation_registration: Some(validation_registration),
             device_validation: None,
         })
+    }
+
+    /// Cold registration of the actual managed owner for persistent native use.
+    /// Mapping changes remain disabled after export. Later invocation access
+    /// still requires the binding's normal exclusive/synchronous protocol.
+    pub fn retain_input_backing(&mut self) -> Result<PersistentInputBacking> {
+        if let Some(owner) = &self.retained_owner {
+            return Ok(PersistentInputBacking(Arc::clone(owner)));
+        }
+        let reason = if self.buffer().managed_owner().is_none() {
+            Some(
+                "allocation has no managed owner; allocate this binding through its governed provider",
+            )
+        } else {
+            match self.allocator.stable_input_backing(self.buffer()) {
+                Some(proof) if std::ptr::eq(proof.buffer(), self.buffer()) => None,
+                _ => Some(
+                    "provider has no stable physical backing guarantee for this allocation; use governed stable Host backing or a provider with an explicit mapping lease",
+                ),
+            }
+        };
+        if let Some(reason) = reason {
+            return Err(SessionError::ExternalBuffer {
+                binding: self.input_name.clone(),
+                reason: reason.into(),
+            });
+        }
+        let buffer = self
+            .buffer
+            .take()
+            .expect("binding owns its buffer until Drop");
+        // SAFETY: the original managed buffer is moved into the owner below.
+        // This descriptor grants invocation access only through &mut binding;
+        // retaining the owner never grants access to its bytes.
+        let alias = unsafe {
+            DeviceBuffer::from_borrowed_mut_parts(
+                buffer.as_ptr().cast_mut(),
+                buffer.device(),
+                buffer.len(),
+                buffer.alignment(),
+            )
+        }
+        .expect("an owning buffer has a non-null base pointer");
+        let owner = Arc::new(TensorBackingOwner {
+            buffer: Some(buffer),
+            allocator: Arc::clone(&self.allocator),
+            import_guard: None,
+            binding_retirement: Some(BindingRetirement {
+                registration: self
+                    .validation_registration
+                    .take()
+                    .expect("live binding has a validation registration"),
+                release_allowed: AtomicBool::new(true),
+            }),
+        });
+        self.buffer = Some(alias);
+        self.retained_owner = Some(Arc::clone(&owner));
+        Ok(PersistentInputBacking(owner))
+    }
+
+    fn require_mutable_mapping(&self) -> Result<()> {
+        if self.retained_owner.is_some() {
+            return Err(SessionError::ExternalBuffer {
+                binding: self.input_name.clone(),
+                reason: "persistent native backing has been exported; commit/decommit cannot change its mapping. Allocate a replacement binding before changing physical backing".into(),
+            });
+        }
+        Ok(())
     }
 
     pub fn input_name(&self) -> &str {
@@ -680,7 +811,15 @@ impl DeviceIoBinding {
     pub(crate) fn validation_registration(&self) -> &DeviceValidationRegistration {
         self.validation_registration
             .as_ref()
-            .expect("device binding validation registration exists until Drop")
+            .or_else(|| {
+                self.retained_owner.as_ref().and_then(|owner| {
+                    owner
+                        .binding_retirement
+                        .as_ref()
+                        .map(|retirement| &retirement.registration)
+                })
+            })
+            .expect("device binding validation registration exists until final owner release")
     }
 
     pub(crate) fn set_device_validation(&mut self, token: DeviceValidationToken) {
@@ -767,28 +906,20 @@ impl DeviceIoBinding {
     }
 
     pub fn commit_range(&mut self, byte_offset: usize, bytes: usize) -> Result<()> {
-        let buffer = self
-            .buffer
-            .as_ref()
-            .expect("DeviceIoBinding buffer taken only in Drop");
+        self.require_mutable_mapping()?;
+        let buffer = self.buffer();
         self.allocator
             .commit_allocation_range(buffer, byte_offset, bytes)?;
         Ok(())
     }
 
     pub fn commit_binding_ranges(&self, ranges: &[(&DeviceIoBinding, usize, usize)]) -> Result<()> {
+        for &(binding, _, _) in ranges {
+            binding.require_mutable_mapping()?;
+        }
         let buffers = ranges
             .iter()
-            .map(|&(binding, offset, bytes)| {
-                (
-                    binding
-                        .buffer
-                        .as_ref()
-                        .expect("DeviceIoBinding buffer taken only in Drop"),
-                    offset,
-                    bytes,
-                )
-            })
+            .map(|&(binding, offset, bytes)| (binding.buffer(), offset, bytes))
             .collect::<Vec<_>>();
         self.allocator.commit_allocation_ranges(&buffers)?;
         Ok(())
@@ -799,18 +930,12 @@ impl DeviceIoBinding {
         ranges: &[(&DeviceIoBinding, usize, usize)],
         grant: &mut onnx_runtime_memory_governor::MappedGrowthGrant,
     ) -> Result<u64> {
+        for &(binding, _, _) in ranges {
+            binding.require_mutable_mapping()?;
+        }
         let buffers = ranges
             .iter()
-            .map(|&(binding, offset, bytes)| {
-                (
-                    binding
-                        .buffer
-                        .as_ref()
-                        .expect("DeviceIoBinding buffer taken only in Drop"),
-                    offset,
-                    bytes,
-                )
-            })
+            .map(|&(binding, offset, bytes)| (binding.buffer(), offset, bytes))
             .collect::<Vec<_>>();
         Ok(self
             .allocator
@@ -823,16 +948,7 @@ impl DeviceIoBinding {
     ) -> Result<u64> {
         let buffers = ranges
             .iter()
-            .map(|&(binding, offset, bytes)| {
-                (
-                    binding
-                        .buffer
-                        .as_ref()
-                        .expect("DeviceIoBinding buffer taken only in Drop"),
-                    offset,
-                    bytes,
-                )
-            })
+            .map(|&(binding, offset, bytes)| (binding.buffer(), offset, bytes))
             .collect::<Vec<_>>();
         Ok(self
             .allocator
@@ -840,20 +956,15 @@ impl DeviceIoBinding {
     }
 
     pub fn decommit_range(&mut self, byte_offset: usize, bytes: usize) -> Result<()> {
-        let buffer = self
-            .buffer
-            .as_ref()
-            .expect("DeviceIoBinding buffer taken only in Drop");
+        self.require_mutable_mapping()?;
+        let buffer = self.buffer();
         self.allocator
             .decommit_allocation_range(buffer, byte_offset, bytes)?;
         Ok(())
     }
 
     pub fn committed_bytes(&self) -> usize {
-        let buffer = self
-            .buffer
-            .as_ref()
-            .expect("DeviceIoBinding buffer taken only in Drop");
+        let buffer = self.buffer();
         self.allocator.allocation_committed_bytes(buffer)
     }
 
@@ -1133,9 +1244,13 @@ impl DeviceIoBinding {
     }
 
     pub(crate) fn buffer(&self) -> &DeviceBuffer {
-        self.buffer
-            .as_ref()
-            .expect("DeviceIoBinding buffer taken only in Drop")
+        if let Some(owner) = &self.retained_owner {
+            owner.buffer()
+        } else {
+            self.buffer
+                .as_ref()
+                .expect("DeviceIoBinding buffer taken only in Drop")
+        }
     }
 
     pub(crate) fn buffer_mut(&mut self) -> &mut DeviceBuffer {
@@ -1218,6 +1333,19 @@ impl Drop for DeviceIoBinding {
                     "[onnx-runtime-session] device binding drop could not retire its captured \
                      graph generation: {error}"
                 );
+            }
+            if let Some(owner) = self.retained_owner.take() {
+                if !safe_to_release {
+                    owner
+                        .binding_retirement
+                        .as_ref()
+                        .expect("retained binding has retirement state")
+                        .release_allowed
+                        .store(false, Ordering::Release);
+                }
+                drop(buffer); // non-owning invocation descriptor
+                drop(owner); // final lease releases or quarantines original backing
+                return;
             }
             if safe_to_release {
                 let _ = self.allocator.deallocate(buffer);
@@ -2247,3 +2375,7 @@ mod tests {
         assert!(empty.to_vec_f32().is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "tensor/persistent_backing_tests.rs"]
+mod persistent_backing_tests;
