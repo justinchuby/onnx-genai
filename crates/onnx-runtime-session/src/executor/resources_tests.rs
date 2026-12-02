@@ -1158,3 +1158,215 @@ fn mlx_eager_f64_certified_source_keeps_cpu_dtype_and_original_funding() {
             .any(|e| e["cat"] == "ep.path" && e["args"]["path"] == "eager")
     );
 }
+
+#[test]
+#[ignore = "requires resource-enabled NXRT_MLX_PLUGIN_PATH and actual Metal device"]
+fn mlx_shared_initializer_reuses_scope_without_crossing_funding_domains() {
+    use onnx_runtime_ep_api::{
+        GraphKernelScope, TensorBodyOutputStorage, TensorBodyRequest,
+        abi::native_arena::NativeArenaFactory,
+    };
+    let manager = ProcessMemoryManager::new().unwrap();
+    let provider = || {
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            64 << 20,
+            0,
+        )));
+        let memory =
+            onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone()).unwrap();
+        let cpu = Arc::new(
+            onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
+                onnx_runtime_ep_cpu::CpuMemoryResources::default()
+                    .with_buffer_memory(memory)
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        (cpu, books)
+    };
+    let (cpu_a, books_a) = provider();
+    let (cpu_b, books_b) = provider();
+    let domain_a = cpu_a.resource_domain().unwrap().clone();
+    let domain_b = cpu_b.resource_domain().unwrap().clone();
+    assert!(!domain_a.is_same_domain(&domain_b));
+    let funding_a = domain_a.funding(DeviceKey::HOST).unwrap();
+    let funding_b = domain_b.funding(DeviceKey::HOST).unwrap();
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
+    let factory = NativeArenaFactory::load(&path).unwrap();
+    // A full, aligned fixture matrix: one Weights arena can hold one copy but not two.
+    // Thus two simultaneously live plans must reuse their same-scope cached array.
+    let width = 128;
+    let payload_bytes = (width * width * size_of::<f32>()) as u64;
+    let weights_a = factory
+        .prepare_scope(&funding_a, ResourceClass::Weights, payload_bytes)
+        .unwrap();
+    let weights_b = factory
+        .prepare_scope(&funding_b, ResourceClass::Weights, payload_bytes)
+        .unwrap();
+    assert!(weights_a.capacity() >= payload_bytes && weights_a.capacity() < 2 * payload_bytes);
+    assert!(weights_b.capacity() >= payload_bytes && weights_b.capacity() < 2 * payload_bytes);
+    let envelope = |domain: ResourceDomain, funding: &ResourceFunding, weights: ResourceScope| {
+        ExecutionResources::new(
+            domain,
+            vec![
+                weights,
+                factory
+                    .prepare_scope(funding, ResourceClass::SessionWorkspace, 8 << 20)
+                    .unwrap(),
+                factory
+                    .prepare_scope(funding, ResourceClass::StepWorkspace, 8 << 20)
+                    .unwrap(),
+            ],
+        )
+        .unwrap()
+    };
+    let resources_a1 = envelope(domain_a.clone(), &funding_a, weights_a.clone());
+    let resources_a2 = envelope(domain_a.clone(), &funding_a, weights_a.clone());
+    let resources_b = envelope(domain_b.clone(), &funding_b, weights_b.clone());
+    let admitted_a = books_a.used(Tier::Host);
+    let admitted_b = books_b.used(Tier::Host);
+    let registrations = manager.snapshot().unwrap().external_capacities.len();
+    let plugin_a = crate::PluginExecutionProvider::new(
+        path.clone().into(),
+        None,
+        "mlx_shared_a",
+        "mlx",
+        cpu_a.clone(),
+    )
+    .unwrap();
+    let plugin_b = crate::PluginExecutionProvider::new(
+        path.into(),
+        None,
+        "mlx_shared_b",
+        "mlx",
+        cpu_b.clone(),
+    )
+    .unwrap();
+    let mut graph = Graph::new();
+    graph.opset_imports.insert(String::new(), 17);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, width]));
+    let w = graph.create_named_value("w", DataType::Float32, static_shape([width, width]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, width]));
+    let weights: Vec<u8> = (0..width * width)
+        .flat_map(|index| {
+            if index / width == index % width {
+                2_f32
+            } else {
+                0_f32
+            }
+            .to_le_bytes()
+        })
+        .collect();
+    graph.set_initializer(
+        w,
+        onnx_runtime_ir::WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+            DataType::Float32,
+            vec![width, width],
+            weights,
+        ))),
+    );
+    graph.add_input(x);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(x), Some(w)],
+        vec![y],
+    ));
+    graph.add_output(y);
+    let ids = graph.topological_order().unwrap();
+    let compile = |plugin: &crate::PluginExecutionProvider| {
+        plugin
+            .get_tensor_body_kernel(TensorBodyRequest {
+                initializer_resolver: None,
+                execution_resources: None,
+                output_storage: TensorBodyOutputStorage::CallerProvided,
+                scope: GraphKernelScope::Unscoped,
+                graph: &graph,
+                nodes: &ids,
+                inputs: &graph.inputs,
+                outputs: &graph.outputs,
+            })
+            .unwrap()
+    };
+    let first = compile(&plugin_a);
+    let second = compile(&plugin_a);
+    let foreign = compile(&plugin_b);
+    let run = |kernel: &dyn Kernel, resources: &ExecutionResources, value: f32| {
+        let input = vec![value; width];
+        let mut output = vec![f32::NAN; width];
+        let shape = [1, width];
+        let strides = [width as i64, 1];
+        let inputs = [TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(input.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        )];
+        let mut outputs = [TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(output.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        )];
+        kernel
+            .execute_in_context(
+                &inputs,
+                &mut outputs,
+                KernelExecutionContext::new(None, Some(resources)),
+            )
+            .unwrap();
+        assert!(
+            output.iter().all(|&actual| actual == 2. * value),
+            "{output:?}"
+        );
+    };
+    run(first.as_ref(), &resources_a1, 1.);
+    run(second.as_ref(), &resources_a2, 2.);
+    run(foreign.as_ref(), &resources_b, 3.);
+    assert_eq!(books_a.used(Tier::Host), admitted_a);
+    assert_eq!(books_b.used(Tier::Host), admitted_b);
+    assert_eq!(
+        manager.snapshot().unwrap().external_capacities.len(),
+        registrations
+    );
+    drop(first);
+    drop(resources_a1);
+    run(second.as_ref(), &resources_a2, 4.);
+    drop(second);
+    drop(resources_a2);
+    drop(weights_a);
+    drop(plugin_a);
+    drop(funding_a);
+    drop(domain_a);
+    drop(cpu_a);
+    // The foreign live plan must not keep the first domain's backing/grant alive.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while books_a.used(Tier::Host) != 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        books_a.used(Tier::Host),
+        0,
+        "foreign cache entry retained the first domain's Weights grant"
+    );
+    assert_eq!(manager.process_used(Tier::Host), admitted_b);
+    run(foreign.as_ref(), &resources_b, 5.);
+    drop(foreign);
+    drop(resources_b);
+    drop(weights_b);
+    drop(plugin_b);
+    drop(funding_b);
+    drop(domain_b);
+    drop(cpu_b);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while manager.process_used(Tier::Host) != 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(books_b.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert!(manager.snapshot().unwrap().external_capacities.is_empty());
+}
