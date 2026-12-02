@@ -134,7 +134,8 @@
         "jinja_python_modulo_case_10",
         "jinja_python_modulo_case_11",
         "tokenizer_unicode_lu_ll",
-        "tokenizer_unicode_case_properties"
+        "tokenizer_unicode_case_properties",
+        "native_raw_detokenize"
       ],
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
@@ -8860,6 +8861,27 @@
       "execution_contract": "Actual maintained tokenizer Split and WordLevel encoding with default fancy-regex backend; requires revision-bound runtime receipt. Stable-character fixtures do not establish full Unicode17, all GGML profiles or arbitrary-model parity.",
       "assertions": "Titlecase U+01C5 and Other_Lowercase combining U+0345 remain outside Lu/Ll general categories; actual token IDs, text and offsets match independent expectations rather than generic casing predicates.",
       "source_markers": []
+    },
+    "native_raw_detokenize": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests/tokenizer_source.rs",
+      "target": "lib",
+      "test": "tests::tokenizer_source::native_detokenize_preserves_raw_spaces_and_joins_bytes_before_utf8_projection",
+      "required_features": [
+        "native-backend",
+        "cuda-13000",
+        "metrics"
+      ],
+      "execution_contract": "Native CPU package through the in-process HTTP router; source removed after loading.",
+      "assertions": "Raw spaces and control spellings are preserved; join byte fragments before UTF-8 projection, replace incomplete UTF-8, and default missing tokens to empty content.",
+      "source_markers": [
+        "<0x20>",
+        " é .",
+        "std::fs::remove_file",
+        "json!({})"
+      ],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
     }
   },
   "routes": [
@@ -9271,9 +9293,10 @@
       "path": "/detokenize",
       "scope": "server",
       "evidence": [
-        "tokenizer"
+        "tokenizer",
+        "native_raw_detokenize"
       ],
-      "assertions": "Actual tokenizer round trip/pieces and unknown-ID errors.",
+      "assertions": "Raw lexical pieces concatenate before UTF-8 projection; spaces/control spellings and absent-token defaults match the native contract, with actionable unknown-ID errors.",
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity."
       ]

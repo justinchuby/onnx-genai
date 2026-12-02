@@ -78,3 +78,50 @@ async fn embedded_source_tokenization_and_completion_match_standalone_after_sour
         assert_eq!(actual[field], reference[field], "field {field}");
     }
 }
+
+#[tokio::test]
+async fn native_detokenize_preserves_raw_spaces_and_joins_bytes_before_utf8_projection() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+    let package = fixture::package(&source, false).unwrap();
+    let path = package.path().join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut vocab = tokenizer["model"]["vocab"].as_object().unwrap().clone();
+    vocab.retain(|_, value| ![4, 5, 6, 7].contains(&value.as_u64().unwrap()));
+    for (spelling, id) in [("<0xC3>", 4), ("<0xA9>", 5), ("<0x20>", 6), ("<0x2E>", 7)] {
+        vocab.insert(spelling.into(), json!(id));
+    }
+    tokenizer["model"] =
+        json!({"type":"BPE","unk_token":"<unk>","byte_fallback":true,"vocab":vocab,"merges":[]});
+    tokenizer["decoder"] = json!({"type":"Sequence","decoders":[
+        {"type":"ByteFallback"},
+        {"type":"Strip","content":" ","start":1,"stop":0},
+        {"type":"Replace","pattern":{"String":" ."},"content":"."}
+    ]});
+    std::fs::write(&path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+    let canonical = onnx_genai_ort::Tokenizer::from_file(&path).unwrap();
+    assert_eq!(
+        canonical
+            .decode_with_special_tokens(&[6, 4, 5, 6, 7])
+            .unwrap(),
+        "é."
+    );
+    let router =
+        app(
+            AppState::load_with_config(package.path(), Some("raw-pieces".into()), config())
+                .unwrap(),
+        );
+    std::fs::remove_file(&path).unwrap();
+    for (tokens, expected) in [
+        (vec![6, 4, 5, 6, 7], " é ."),
+        (vec![2, 6, 4, 5, 6, 7, 3], "<bos> é .<eos>"),
+        (vec![4, 5], "é"),
+        (vec![4], "�"),
+        (vec![6], " "),
+        (vec![7], "."),
+        (vec![], ""),
+    ] {
+        let response = post(router.clone(), "/detokenize", json!({"tokens":tokens})).await;
+        assert_eq!(response["content"], expected, "raw IDs {tokens:?}");
+    }
+    assert_eq!(post(router, "/detokenize", json!({})).await["content"], "");
+}
