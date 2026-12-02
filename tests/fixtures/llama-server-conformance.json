@@ -135,7 +135,8 @@
         "jinja_python_modulo_case_11",
         "tokenizer_unicode_lu_ll",
         "tokenizer_unicode_case_properties",
-        "native_raw_detokenize"
+        "native_raw_detokenize",
+        "native_tokenize_missing_content"
       ],
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
@@ -8882,6 +8883,27 @@
       ],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "native_tokenize_missing_content": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/src/tests/tokenizer_source.rs",
+      "target": "lib",
+      "test": "tests::tokenizer_source::native_tokenize_missing_content_returns_empty_without_inserting_special_tokens",
+      "required_features": [
+        "native-backend",
+        "cuda-13000",
+        "metrics"
+      ],
+      "execution_contract": "Actual Native CPU package through the in-process HTTP router; no inference or browser claim.",
+      "assertions": "Missing content returns an empty token list with add_special and with_pieces enabled; explicit null remains an actionable bad request.",
+      "source_markers": [
+        "json!({})",
+        "\"add_special\": true",
+        "\"content\": null",
+        "StatusCode::BAD_REQUEST"
+      ],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
     }
   },
   "routes": [
@@ -9548,9 +9570,10 @@
       "path": "/tokenize",
       "scope": "server",
       "evidence": [
-        "tokenizer"
+        "tokenizer",
+        "native_tokenize_missing_content"
       ],
-      "assertions": "Actual tokenizer round trip/pieces and unknown-ID errors.",
+      "assertions": "Actual tokenizer round trip/pieces and unknown-ID errors. Missing content returns an empty list without adding special tokens; explicit null is rejected.",
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity."
       ]
