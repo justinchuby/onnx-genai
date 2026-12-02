@@ -51,26 +51,6 @@ pub fn numel(shape: &[usize]) -> usize {
     shape.iter().product()
 }
 
-/// The inclusive element-offset range `[min, max]` addressed by a view of
-/// `shape` with `strides`, relative to the element origin. Accounts for
-/// negative strides (which reach *below* the origin).
-pub fn addressed_elem_range(shape: &[usize], strides: &[i64]) -> (i64, i64) {
-    let mut min = 0i64;
-    let mut max = 0i64;
-    for (&dim, &stride) in shape.iter().zip(strides) {
-        if dim == 0 {
-            continue;
-        }
-        let extent = (dim as i64 - 1) * stride;
-        if extent < 0 {
-            min += extent;
-        } else {
-            max += extent;
-        }
-    }
-    (min, max)
-}
-
 /// Verify that every byte a view of `shape`/`strides`/`byte_offset` can address
 /// falls within `[0, buffer_len)` for an element size of `esize` bytes.
 ///
@@ -86,20 +66,15 @@ pub fn view_in_bounds(
     esize: usize,
     buffer_len: usize,
 ) -> Result<()> {
-    if shape.len() != strides.len() {
-        return Err(EpError::InvalidTensorView {
-            reason: format!(
-                "rank mismatch: shape {} dims, strides {}",
-                shape.len(),
-                strides.len()
-            ),
-        });
-    }
-    // An empty tensor addresses no bytes; the origin itself need not be valid.
-    if shape.contains(&0) {
+    let Some(range) = onnx_runtime_ir::ViewElementRange::new(shape, strides).map_err(|error| {
+        EpError::InvalidTensorView {
+            reason: error.to_string(),
+        }
+    })?
+    else {
         return Ok(());
-    }
-    let (min_elem, max_elem) = addressed_elem_range(shape, strides);
+    };
+    let (min_elem, max_elem) = (range.minimum(), range.maximum());
     // Compute the addressed byte range in i128 so the element→byte multiply and
     // the origin offset can never wrap: a huge static shape whose
     // `max_elem * esize` overflows i64 would otherwise wrap *below* buffer_len
@@ -107,10 +82,10 @@ pub fn view_in_bounds(
     // of even the i128 math is turned into a rejection, never a silent pass.
     let esize = esize as i128;
     let origin = byte_offset as i128;
-    let lo = (min_elem as i128)
+    let lo = min_elem
         .checked_mul(esize)
         .and_then(|m| origin.checked_add(m));
-    let hi = (max_elem as i128)
+    let hi = max_elem
         .checked_mul(esize)
         .and_then(|m| origin.checked_add(m))
         .and_then(|h| h.checked_add(esize)); // exclusive upper bound
@@ -198,17 +173,10 @@ pub(crate) fn validate_host_storage<T: crate::dtype::NumericElem>(
             byte_span: None,
         });
     }
-    let (mut low, mut high) = (0i128, 0i128);
-    for (&dim, &stride) in view.shape.iter().zip(view.strides) {
-        let extent = ((dim - 1) as i128)
-            .checked_mul(i128::from(stride))
-            .ok_or_else(invalid)?;
-        if extent < 0 {
-            low = low.checked_add(extent).ok_or_else(invalid)?;
-        } else {
-            high = high.checked_add(extent).ok_or_else(invalid)?;
-        }
-    }
+    let range = onnx_runtime_ir::ViewElementRange::new(view.shape, view.strides)
+        .map_err(|_| invalid())?
+        .expect("validated nonempty view has an element range");
+    let (low, high) = (range.minimum(), range.maximum());
     let span = high
         .checked_sub(low)
         .and_then(|n| n.checked_add(1))
@@ -268,13 +236,6 @@ mod tests {
     }
 
     #[test]
-    fn addressed_range_handles_negative_strides() {
-        // reversed axis of length 4: stride -1 reaches -3 below origin
-        assert_eq!(addressed_elem_range(&[4], &[-1]), (-3, 0));
-        assert_eq!(addressed_elem_range(&[2, 3], &[3, 1]), (0, 5));
-    }
-
-    #[test]
     fn bounds_accept_contiguous_and_reject_overrun() {
         // [2,3] f32 contiguous needs 24 bytes
         assert!(view_in_bounds(&[2, 3], &[3, 1], 0, 4, 24).is_ok());
@@ -304,6 +265,21 @@ mod tests {
     /// must be REJECTED. The old i64 gate wrapped this product below
     /// `buffer_len` and silently passed, enabling an out-of-bounds access on an
     /// under-sized buffer. The i128 computation makes the wrap impossible.
+    #[test]
+    fn bounds_reject_i64_element_product_and_sum_wraparound() {
+        for (shape, strides) in [(vec![3], vec![i64::MAX]), (vec![2, 2], vec![i64::MAX; 2])] {
+            let result = std::panic::catch_unwind(|| view_in_bounds(&shape, &strides, 8, 4, 12));
+            assert!(
+                result.is_ok(),
+                "invalid view geometry must return an error, not panic"
+            );
+            assert!(
+                result.unwrap().is_err(),
+                "wrapped negative extents must not pass the backing gate"
+            );
+        }
+    }
+
     #[test]
     fn bounds_reject_overflowing_address_math() {
         // max_elem = (2-1) * i64::MAX = i64::MAX; * esize (8) overflows i64.

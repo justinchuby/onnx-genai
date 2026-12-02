@@ -6,6 +6,77 @@
 
 use crate::error::IrError;
 
+/// Rejected geometry before an element-offset range can be represented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ViewElementRangeError {
+    #[error(
+        "view rank mismatch: shape has {shape_rank} dimensions but strides has {stride_rank}; supply one element stride per dimension"
+    )]
+    RankMismatch {
+        shape_rank: usize,
+        stride_rank: usize,
+    },
+    #[error(
+        "view element range overflows signed 128-bit arithmetic at axis {axis} (dimension {dimension}, stride {stride}); reduce the shape or stride extent"
+    )]
+    Overflow {
+        axis: usize,
+        dimension: usize,
+        stride: i64,
+    },
+}
+
+/// Inclusive element offsets relative to a view's origin. This proves geometry
+/// only, not allocation bounds, element width, initialization or lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewElementRange {
+    minimum: i128,
+    maximum: i128,
+}
+impl ViewElementRange {
+    /// Empty shapes address no elements, even with otherwise huge extents.
+    /// Rank is checked first. All products and sums are checked before narrowing.
+    #[inline]
+    pub fn new(shape: &[usize], strides: &[i64]) -> Result<Option<Self>, ViewElementRangeError> {
+        if shape.len() != strides.len() {
+            return Err(ViewElementRangeError::RankMismatch {
+                shape_rank: shape.len(),
+                stride_rank: strides.len(),
+            });
+        }
+        if shape.contains(&0) {
+            return Ok(None);
+        }
+        let mut result = Self {
+            minimum: 0,
+            maximum: 0,
+        };
+        for (axis, (&dimension, &stride)) in shape.iter().zip(strides).enumerate() {
+            let error = || ViewElementRangeError::Overflow {
+                axis,
+                dimension,
+                stride,
+            };
+            let extent = ((dimension - 1) as i128)
+                .checked_mul(i128::from(stride))
+                .ok_or_else(error)?;
+            let bound = if extent < 0 {
+                &mut result.minimum
+            } else {
+                &mut result.maximum
+            };
+            *bound = bound.checked_add(extent).ok_or_else(error)?;
+        }
+        Ok(Some(result))
+    }
+    pub const fn minimum(self) -> i128 {
+        self.minimum
+    }
+    pub const fn maximum(self) -> i128 {
+        self.maximum
+    }
+}
+
 /// A checked contiguous suffix-stride plan borrowing immutable geometry.
 /// This owns no buffer. Construction validates before callers resize/publish
 /// their reused storage; writing cannot rediscover arithmetic failure.
@@ -765,5 +836,60 @@ mod fallible_stride_tests {
             .transpose(&[2, 3], &[1, 0])
             .unwrap();
         assert_eq!(value.resolved_strides(&[3, 2]).unwrap(), [1, 3]);
+    }
+}
+
+#[cfg(test)]
+mod element_range_tests {
+    use super::*;
+
+    #[test]
+    fn negative_broadcast_and_scalar_geometry_preserve_exact_offsets() {
+        let reversed = ViewElementRange::new(&[4], &[-1]).unwrap().unwrap();
+        assert_eq!((reversed.minimum(), reversed.maximum()), (-3, 0));
+        let broadcast = ViewElementRange::new(&[2, 3], &[0, 1]).unwrap().unwrap();
+        assert_eq!((broadcast.minimum(), broadcast.maximum()), (0, 2));
+        let scalar = ViewElementRange::new(&[], &[]).unwrap().unwrap();
+        assert_eq!((scalar.minimum(), scalar.maximum()), (0, 0));
+    }
+    #[test]
+    fn empty_geometry_precedes_extent_arithmetic_but_not_rank_validation() {
+        assert_eq!(
+            ViewElementRange::new(&[usize::MAX, usize::MAX, 0], &[i64::MIN; 3]),
+            Ok(None)
+        );
+        assert!(matches!(
+            ViewElementRange::new(&[0, 3], &[1]),
+            Err(ViewElementRangeError::RankMismatch {
+                shape_rank: 2,
+                stride_rank: 1
+            })
+        ));
+    }
+    #[test]
+    fn products_and_sums_above_i64_are_preserved_without_wrapping() {
+        let product = ViewElementRange::new(&[3], &[i64::MAX]).unwrap().unwrap();
+        let sum = ViewElementRange::new(&[2, 2], &[i64::MAX; 2])
+            .unwrap()
+            .unwrap();
+        assert_eq!(product.maximum(), 2 * i128::from(i64::MAX));
+        assert_eq!(sum.maximum(), product.maximum());
+        assert_eq!(product.minimum(), 0);
+    }
+    #[test]
+    fn dimensions_above_i64_and_i128_accumulation_overflow_are_explicit() {
+        if usize::BITS > 32 {
+            let range = ViewElementRange::new(&[usize::MAX], &[1]).unwrap().unwrap();
+            assert_eq!(range.maximum(), (usize::MAX - 1) as i128);
+            for stride in [i64::MIN, i64::MAX] {
+                let error = ViewElementRange::new(&[usize::MAX; 3], &[stride; 3]).unwrap_err();
+                assert!(matches!(error, ViewElementRangeError::Overflow { .. }));
+                assert!(
+                    error
+                        .to_string()
+                        .contains("reduce the shape or stride extent")
+                );
+            }
+        }
     }
 }

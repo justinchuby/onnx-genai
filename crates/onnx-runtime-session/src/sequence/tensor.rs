@@ -596,39 +596,24 @@ pub(crate) fn validate_view_bounds(
     dtype: DataType,
     root_len: usize,
 ) -> SequenceResult<()> {
-    if shape.len() != strides.len() {
-        return Err(SequenceError::InvalidSplit {
-            op,
-            reason: format!(
-                "view rank mismatch: shape has {} dims but strides has {}",
-                shape.len(),
-                strides.len()
-            ),
-        });
-    }
+    let range =
+        onnx_runtime_ir::ViewElementRange::new(shape, strides).map_err(|error| match error {
+            onnx_runtime_ir::ViewElementRangeError::Overflow { .. } => {
+                overflow(op, "view element range", shape)
+            }
+            _ => SequenceError::InvalidSplit {
+                op,
+                reason: error.to_string(),
+            },
+        })?;
     let esize = dtype.byte_size();
     if esize == 0 {
         return Err(SequenceError::UnsupportedDtype { op, dtype });
     }
-    if shape.contains(&0) {
+    let Some(range) = range else {
         return Ok(());
-    }
-    let mut min_element = 0i128;
-    let mut max_element = 0i128;
-    for (&dim, &stride) in shape.iter().zip(strides) {
-        let span = (dim.saturating_sub(1) as i128)
-            .checked_mul(stride as i128)
-            .ok_or_else(|| overflow(op, "view stride span", shape))?;
-        if span < 0 {
-            min_element = min_element
-                .checked_add(span)
-                .ok_or_else(|| overflow(op, "view minimum offset", shape))?;
-        } else {
-            max_element = max_element
-                .checked_add(span)
-                .ok_or_else(|| overflow(op, "view maximum offset", shape))?;
-        }
-    }
+    };
+    let (min_element, max_element) = (range.minimum(), range.maximum());
     let origin = byte_offset as i128;
     let min_byte = origin
         .checked_add(

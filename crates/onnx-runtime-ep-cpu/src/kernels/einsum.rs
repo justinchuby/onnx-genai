@@ -3249,14 +3249,15 @@ fn views_may_overlap(input: &TensorView, output: &TensorMut) -> bool {
         if checked_numel("alias-check", shape).ok()? == 0 {
             return Some((0, 0));
         }
-        let (minimum, maximum) = crate::strided::addressed_elem_range(shape, strides);
+        let range = onnx_runtime_ir::ViewElementRange::new(shape, strides).ok()??;
+        let (minimum, maximum) = (range.minimum(), range.maximum());
         let origin = i128::try_from(base)
             .ok()?
             .checked_add(i128::try_from(byte_offset).ok()?)?;
         let element_size = i128::try_from(element_size).ok()?;
-        let start = origin.checked_add(i128::from(minimum).checked_mul(element_size)?)?;
+        let start = origin.checked_add(minimum.checked_mul(element_size)?)?;
         let end = origin
-            .checked_add(i128::from(maximum).checked_mul(element_size)?)?
+            .checked_add(maximum.checked_mul(element_size)?)?
             .checked_add(element_size)?;
         Some((start, end))
     }
