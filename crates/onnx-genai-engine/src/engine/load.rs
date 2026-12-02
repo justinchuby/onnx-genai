@@ -53,6 +53,7 @@ pub enum OrtSessionWorkerLoadError {
 /// state: each engine is constructed, used, and dropped on its owner thread.
 /// All allocations use the same server-supplied accounting authority.
 pub struct NativeCpuEngineWorkerFactory {
+    startup_sources: Option<[u8; 32]>,
     path: std::path::PathBuf,
     config: EngineConfig,
     authorities: SharedMemoryAuthorityProvider,
@@ -67,11 +68,27 @@ impl NativeCpuEngineWorkerFactory {
         )
         .context("load an independently owned Native CPU worker")?;
         engine.validate_native_cpu_worker()?;
+        let actual = engine.startup_source_fingerprint()?;
+        anyhow::ensure!(
+            actual == self.startup_sources,
+            "Native CPU worker startup LoRA source identity changed after the primary owner loaded {:?}; restore the same immutable adapter files or reload the model before serving requests (expected {:?}, loaded {:?})",
+            self.config.startup_lora,
+            self.startup_sources,
+            actual
+        );
         Ok(engine)
     }
 }
 
 impl Engine {
+    fn startup_source_fingerprint(&self) -> anyhow::Result<Option<[u8; 32]>> {
+        #[cfg(feature = "native-backend")]
+        if let Some(adapters) = &self.native_adapters {
+            return adapters.startup_fingerprint();
+        }
+        Ok(None)
+    }
+
     fn validate_native_cpu_worker(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.decode_backend == EngineDecodeBackend::Native && self.holds_decode_core(),
@@ -108,6 +125,7 @@ impl Engine {
         config.decode_backend = EngineDecodeBackend::Native;
         config.native_device = Some(crate::NativeDecodeDevice::Cpu);
         Ok(NativeCpuEngineWorkerFactory {
+            startup_sources: self.startup_source_fingerprint()?,
             path,
             config,
             authorities,
@@ -566,6 +584,7 @@ impl Engine {
     /// executor for the package's declared decode step, which is a question
     /// about the contract that step names.
     pub fn from_dir(model_dir: &Path, config: EngineConfig) -> anyhow::Result<Self> {
+        let config = admit_startup_lora_backend(config)?;
         if !Self::decode_core_covers_declared_workflow(
             model_dir,
             config.decode_backend,
@@ -585,6 +604,7 @@ impl Engine {
         config: EngineConfig,
         provider: Arc<dyn MemoryAuthorityProvider>,
     ) -> anyhow::Result<Self> {
+        let config = admit_startup_lora_backend(config)?;
         if !Self::decode_core_covers_declared_workflow(
             model_dir,
             config.decode_backend,
@@ -615,6 +635,7 @@ impl Engine {
         config: EngineConfig,
         session_options: SessionOptions,
     ) -> anyhow::Result<Self> {
+        let config = admit_startup_lora_backend(config)?;
         if !Self::decode_core_covers_declared_workflow(
             model_dir,
             config.decode_backend,
@@ -716,6 +737,10 @@ impl Engine {
                 !metadata.graph_weights.is_empty(),
             )?
         };
+        anyhow::ensure!(
+            config.startup_lora.is_empty() || decode_backend == EngineDecodeBackend::Native,
+            "--lora/--lora-scaled startup registration requires the Native CPU low-rank target capability; explicitly select backend=native and device=cpu rather than silently using ORT"
+        );
         admit_stateful_ngram_backend(
             &config.speculative_mode,
             decode_backend == EngineDecodeBackend::Native,
@@ -736,18 +761,21 @@ impl Engine {
                     &domain,
                     config.limits.vram_limit,
                 )?;
-                return augment_backend_error(
-                    Self::from_native_model_directory(
-                        model_directory,
-                        config,
-                        metadata_hints,
-                        metadata,
-                        native_device,
-                        authority_provider.as_ref(),
-                        &domain,
-                    ),
-                    EngineDecodeBackend::Native,
+                let startup_lora = !config.startup_lora.is_empty();
+                let result = Self::from_native_model_directory(
+                    model_directory,
+                    config,
+                    metadata_hints,
+                    metadata,
+                    native_device,
+                    authority_provider.as_ref(),
+                    &domain,
                 );
+                return if startup_lora {
+                    result.context("load explicit startup LoRA files on the proved Native CPU decoder; repair the named source/target or memory policy before retrying")
+                } else {
+                    augment_backend_error(result, EngineDecodeBackend::Native)
+                };
             }
             #[cfg(not(feature = "native-backend"))]
             {
@@ -1076,7 +1104,22 @@ impl Engine {
         // decoders (no recurrent state pairs) yield no derived spec and keep their
         // existing load path unchanged. See #384 and the qwen3.5-27B enablement.
         maybe_fill_hybrid_io_from_graph(&mut metadata, &model_directory.model_path)?;
+        anyhow::ensure!(
+            config.startup_lora.is_empty()
+                || native_device == crate::native_decode::NativeDecodeDevice::Cpu,
+            "--lora/--lora-scaled startup registration requires Native CPU, received device {native_device:?}; explicitly select --device cpu instead of an implicit device fallback"
+        );
         let native_adapter_service = admit_native_adapter_discovery(&metadata, &native_device)?;
+        let native_adapter_service = if config.startup_lora.is_empty() {
+            native_adapter_service
+        } else {
+            // Unregistered files are intent, not authored/executable metadata.
+            // Keep the package valid while its independent source catalogue is staged.
+            Some(Arc::new(crate::pipeline::startup_lora_declaration(
+                &metadata,
+                config.startup_lora.len(),
+            )?))
+        };
         // Native MTP self-speculation seeds its draft head from a target hidden
         // output. The native decode session only records that hidden state when
         // the decode ABI names it, but the seed is declared by the MTP sidecar
@@ -1375,14 +1418,30 @@ impl Engine {
                 Some(authority_domain),
                 host_planning,
             )
-            .map_err(|error| anyhow::anyhow!("Failed to initialize Resource Governor: {error}"))?
+            .context("initialize Native Resource Governor/process admission; release Host owners or increase the configured memory budget")?
         });
+        let startup_sources = if config.startup_lora.is_empty() {
+            None
+        } else {
+            let service = native_adapter_service
+                .as_deref()
+                .context("startup LoRA target service was not admitted")?
+                .clone();
+            let sources = crate::pipeline::register_startup_lora(
+                service,
+                &config.startup_lora,
+                governor.memory(),
+                config.startup_lora_init_without_apply,
+            )?;
+            Some(sources)
+        };
         let native_adapter_plan = native_adapter_service
             .map(|service| {
                 crate::pipeline::NativeAdapterPlan::inspect(
                     &model_directory.root,
                     service,
                     governor.memory(),
+                    startup_sources,
                 )
             })
             .transpose()?;
@@ -1440,10 +1499,12 @@ impl Engine {
         let native_adapters = native_adapter_plan
             .map(|plan| {
                 let catalogue = plan.resolve(&native_session, governor.memory())?;
-                Ok::<_, anyhow::Error>(crate::pipeline::NativeAdapterRuntime::new(
+                let mut runtime = crate::pipeline::NativeAdapterRuntime::new(
                     catalogue,
                     std::rc::Rc::new(governor.memory().clone()),
-                ))
+                );
+                runtime.preload_startup()?;
+                Ok::<_, anyhow::Error>(runtime)
             })
             .transpose()?;
         let mut native_session = native_session;

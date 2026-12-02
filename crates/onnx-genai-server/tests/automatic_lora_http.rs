@@ -934,10 +934,28 @@ async fn native_automatic_lora_slot_file_restores_conditioning_across_source_own
     assert_eq!(status, 200, "{saved}");
     assert!(saved["n_saved"].as_u64().unwrap() > 0, "{saved}");
     let bytes = std::fs::read(storage.path().join("lora.bin")).unwrap();
-    assert_eq!(&bytes[..8], b"NXRTST02");
+    assert_eq!(&bytes[..8], b"NXRTNC01");
     let length = usize::try_from(u64::from_le_bytes(bytes[40..48].try_into().unwrap())).unwrap();
     let manifest: Value = serde_json::from_slice(&bytes[56..56 + length]).unwrap();
-    assert!(manifest["conditioning_identity"].is_array(), "{manifest}");
+    assert_eq!(
+        manifest["tokens"],
+        json!([2, 4, tokens.positive, tokens.positive])
+    );
+    assert_eq!(manifest["proposer"]["kind"], "none", "{manifest}");
+    assert_eq!(
+        manifest["target"]["conditioning_identity"]
+            .as_array()
+            .unwrap()
+            .len(),
+        32,
+        "the complete target frame must retain actual LoRA conditioning: {manifest}"
+    );
+    let logical = manifest["tokens"].as_array().unwrap().len();
+    let materialized = usize::try_from(manifest["target"]["len"].as_u64().unwrap()).unwrap();
+    assert!(
+        materialized <= logical && logical - materialized <= 1,
+        "the saved target and pending-token boundary must be complete: {manifest}"
+    );
     server.stop().await;
     let server = start(root.path(), storage.path()).await;
     let fresh = Running::start(root.path(), 1).await;
@@ -1935,4 +1953,138 @@ async fn native_automatic_lora_contextual_regex_json_masks_and_restores_same_own
         })
     );
     server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_startup_lora_external_file_signed_defaults_deferred_apply_reset_and_two_owners() {
+    for without_apply in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let tokens = fixture::build(root.path(), &source()).unwrap();
+        source_fixture::convert_to_gguf(root.path(), false).unwrap();
+        let path = external.path().join("operator,registered.gguf");
+        std::fs::copy(root.path().join("adapters/red/adapter.gguf"), &path).unwrap();
+        if without_apply {
+            let metadata_path = root.path().join("inference_metadata.yaml");
+            let mut metadata: serde_yaml::Value =
+                serde_yaml::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
+            metadata["adapters"]["selection"]["max_adapters"] = serde_yaml::to_value(1).unwrap();
+            std::fs::write(metadata_path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
+        }
+        let mut startup_lora = vec![onnx_genai_engine::StartupLoraAdapter {
+            path: path.clone(),
+            scale: -0.5,
+        }];
+        if without_apply {
+            startup_lora.push(onnx_genai_engine::StartupLoraAdapter {
+                path: path.clone(),
+                scale: 0.5,
+            });
+        }
+        let base_weights = std::fs::read(root.path().join("model.onnx")).unwrap();
+        let state = AppState::load_with_config(
+            root.path(),
+            Some("automatic-lora".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::new(2).unwrap(),
+                lora_init_without_apply: without_apply,
+                engine_config: EngineConfig {
+                    decode_backend: EngineDecodeBackend::Native,
+                    native_device: Some(NativeDecodeDevice::Cpu),
+                    startup_lora,
+                    // Deliberately only set ServerConfig's flag: validation must
+                    // propagate it before the Engine checks max_active=1.
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let server = Running::serve(state).await;
+        let (status, catalog) = server
+            .call(reqwest::Method::GET, "/lora-adapters", Value::Null)
+            .await;
+        assert_eq!(status, 200, "{catalog}");
+        assert_eq!(
+            catalog.as_array().unwrap().len(),
+            if without_apply { 4 } else { 3 }
+        );
+        let startup = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["path"].as_str() == path.canonicalize().unwrap().to_str())
+            .unwrap();
+        let startup_id = startup["id"].as_u64().unwrap();
+        assert_eq!(startup_id, 2);
+        assert_eq!(
+            startup["path"],
+            path.canonicalize().unwrap().to_str().unwrap()
+        );
+        assert_eq!(startup["scale"], if without_apply { 0.0 } else { -0.5 });
+        let (status, base) = server
+            .call(
+                reqwest::Method::POST,
+                "/completion",
+                request(0, Some(json!([]))),
+            )
+            .await;
+        assert_eq!(status, 200, "{base}");
+        for slot in [0, 1] {
+            let (status, result) = server
+                .call(reqwest::Method::POST, "/completion", request(slot, None))
+                .await;
+            assert_eq!(status, 200, "{result}");
+            assert_eq!(
+                result["tokens"],
+                if without_apply {
+                    base["tokens"].clone()
+                } else {
+                    json!([tokens.negative, tokens.negative])
+                }
+            );
+        }
+        for (scales, expected) in [
+            (
+                json!([{"id":startup_id,"scale":1.0}]),
+                json!([tokens.positive, tokens.positive]),
+            ),
+            (json!([]), base["tokens"].clone()),
+        ] {
+            let (status, result) = server
+                .call(reqwest::Method::POST, "/lora-adapters", scales)
+                .await;
+            assert_eq!(status, 200, "{result}");
+            for slot in [0, 1] {
+                let (status, result) = server
+                    .call(reqwest::Method::POST, "/completion", request(slot, None))
+                    .await;
+                assert_eq!(status, 200, "{result}");
+                assert_eq!(result["tokens"], expected);
+            }
+        }
+        let (status, invalid) = server
+            .call(
+                reqwest::Method::POST,
+                "/lora-adapters",
+                json!([{"id":99,"scale":1}]),
+            )
+            .await;
+        assert_eq!(status, 400, "{invalid}");
+        let (_, catalog) = server
+            .call(reqwest::Method::GET, "/lora-adapters", Value::Null)
+            .await;
+        assert!(
+            catalog
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["scale"] == 0.0)
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("model.onnx")).unwrap(),
+            base_weights
+        );
+        server.stop().await;
+    }
 }

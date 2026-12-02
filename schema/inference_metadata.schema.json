@@ -335,6 +335,20 @@
       "oneOf": [
         {
           "additionalProperties": false,
+          "description": "Every actual linear consumer must prove the same coefficient orientation.\nNeither matrix dimensions nor initializer spelling chooses these axes.",
+          "properties": {
+            "kind": {
+              "const": "graph_uses",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Coefficient delta is B@A in [output_features,input_features] axes.\nFor packed sources these are decoded coefficient axes, not blob dimensions.",
           "properties": {
             "kind": {

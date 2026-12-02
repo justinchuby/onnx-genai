@@ -10,6 +10,8 @@ mod peft;
 #[cfg(any(feature = "native-backend", test))]
 mod source_inventory;
 #[cfg(feature = "native-backend")]
+pub(crate) mod startup;
+#[cfg(feature = "native-backend")]
 pub(crate) use discovery::{NativeAdapterPlan, NativeAdapterRuntime};
 mod binding_view;
 use super::row_state::{RowScopedState, gather_rows};
@@ -583,6 +585,12 @@ impl AdapterCache {
         name: &str,
         artifact: &AdapterArtifact,
     ) -> anyhow::Result<()> {
+        #[cfg(feature = "native-backend")]
+        let catalogue_owner = self.catalogue.clone();
+        #[cfg(feature = "native-backend")]
+        let root = catalogue_owner
+            .as_ref()
+            .map_or(root, |catalogue| catalogue.source_root(name));
         if let Some(loaded) = self.entries.get(name) {
             #[cfg(feature = "native-backend")]
             if let Some(catalogue) = &self.catalogue {

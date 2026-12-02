@@ -6326,7 +6326,7 @@ fn automatic_parameter_catalogue_resolves_saved_peft_provenance_and_refuses_chan
         1024 * 1024,
         0,
     )));
-    let plan = NativeAdapterPlan::inspect(root.path(), service, authority.as_ref())?;
+    let plan = NativeAdapterPlan::inspect(root.path(), service, authority.as_ref(), None)?;
     assert_eq!(plan.sources().len(), 1);
     assert!(
         matches!(&plan.sources()[0], onnx_runtime_ir::parameter_overlay::ParameterSource::OriginalName { name, .. } if name == "模块.投影.weight")
@@ -6340,7 +6340,7 @@ fn automatic_parameter_catalogue_resolves_saved_peft_provenance_and_refuses_chan
     let mut changed = header.clone();
     changed.push(b' ');
     std::fs::write(root.path().join("adapter.safetensors"), container(&changed))?;
-    let error = match runtime.bind(&selection, &native) {
+    let error = match runtime.bind(Some(&selection), &native) {
         Ok(_) => panic!("changed discovery header was accepted"),
         Err(error) => error,
     };
@@ -6353,7 +6353,7 @@ fn automatic_parameter_catalogue_resolves_saved_peft_provenance_and_refuses_chan
     let media = native.bind_request_inputs(&static_scalar(1.))?;
     let mut media = native.enter_request_bindings(media)?;
     let frame = runtime
-        .bind(&selection, &media)?
+        .bind(Some(&selection), &media)?
         .expect("nonzero saved factors");
     let checkpoint = media.push_parameter_bindings(frame)?;
     media.prepare_request_conditioning()?;
@@ -6362,7 +6362,7 @@ fn automatic_parameter_catalogue_resolves_saved_peft_provenance_and_refuses_chan
     media.prepare_request_conditioning()?;
     assert_eq!(media.decode(&[3], 0)?.last().unwrap(), &[112., 164.]);
     let error = match runtime.bind(
-        &AdapterSelection::default().with_row([]).with_row([]),
+        Some(&AdapterSelection::default().with_row([]).with_row([])),
         &media,
     ) {
         Ok(_) => panic!("unproved row-batched factors were accepted"),
@@ -6376,7 +6376,7 @@ fn automatic_parameter_catalogue_resolves_saved_peft_provenance_and_refuses_chan
     // The consumer owns its admitted packed factors independently of the
     // source catalogue/cache. Releasing that cache cannot dangle a live frame.
     let frame = runtime
-        .bind(&selection, &media)?
+        .bind(Some(&selection), &media)?
         .expect("selected source factors");
     let checkpoint = media.push_parameter_bindings(frame)?;
     media.prepare_request_conditioning()?;
@@ -6894,7 +6894,7 @@ fn automatic_sparse_adapter_references_use_actual_factor_count_and_retry_exact_h
         1024 * 1024,
         0,
     )));
-    let plan = NativeAdapterPlan::inspect(root.path(), service, authority.as_ref())?;
+    let plan = NativeAdapterPlan::inspect(root.path(), service, authority.as_ref(), None)?;
     let mut native = automatic_two_parameter_decoder(
         "second.source.weight",
         "in_out",
@@ -6914,7 +6914,7 @@ fn automatic_sparse_adapter_references_use_actual_factor_count_and_retry_exact_h
     // targets, so this composition needs two references, not 2 targets × 2 IDs.
     drop(
         runtime
-            .bind(&selection, &native)?
+            .bind(Some(&selection), &native)?
             .expect("real sparse source factors"),
     );
     let references = 2 * std::mem::size_of::<NativeLowRankFactors<'_>>()
@@ -6931,7 +6931,7 @@ fn automatic_sparse_adapter_references_use_actual_factor_count_and_retry_exact_h
     let one_byte = authority.reserve(Tier::Host, 1, MemoryRole::Activation, HolderId::new(992))?;
     let before = authority.used(Tier::Host);
     let error = runtime
-        .bind(&selection, &native)
+        .bind(Some(&selection), &native)
         .err()
         .expect("one byte short must refuse before packing");
     assert!(
@@ -6943,7 +6943,7 @@ fn automatic_sparse_adapter_references_use_actual_factor_count_and_retry_exact_h
     assert_eq!(native.current_len(), 0);
     drop(one_byte);
     let frame = runtime
-        .bind(&selection, &native)?
+        .bind(Some(&selection), &native)?
         .expect("exact reference credit retries");
     let media = native.bind_request_inputs(&static_scalar(1.))?;
     let mut scope = native.enter_request_bindings(media)?;

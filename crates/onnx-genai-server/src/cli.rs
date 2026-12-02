@@ -24,7 +24,7 @@ pub struct ServeInvocation {
     pub(crate) options: crate::model_preset::PresetOptions,
 }
 impl ServeInvocation {
-    pub fn from_matches(args: ServeArgs, matches: &clap::ArgMatches) -> anyhow::Result<Self> {
+    pub fn from_matches(mut args: ServeArgs, matches: &clap::ArgMatches) -> anyhow::Result<Self> {
         use crate::model_preset::{OptionOrigin, PresetValue};
         let mut options = crate::model_preset::PresetOptions::new();
         for (id, key) in [
@@ -80,6 +80,22 @@ impl ServeInvocation {
                 },
             );
         }
+        let mut ordered = Vec::new();
+        for (id, scaled, values) in [
+            ("lora", false, &args.lora),
+            ("lora_scaled", true, &args.lora_scaled),
+        ] {
+            if let Some(indices) = matches.indices_of(id) {
+                for (index, value) in indices.zip(values) {
+                    ordered.push((
+                        index,
+                        onnx_genai_engine::StartupLoraAdapter::parse_list(value, scaled)?,
+                    ));
+                }
+            }
+        }
+        ordered.sort_by_key(|entry| entry.0);
+        args.ordered_lora = Some(ordered.into_iter().flat_map(|entry| entry.1).collect());
         Ok(Self { args, options })
     }
 }
@@ -338,6 +354,15 @@ pub struct ServeArgs {
     #[arg(long, env = "ONNX_GENAI_ADMIN_ENDPOINTS")]
     pub enable_admin_endpoints: bool,
 
+    /// Load GGUF LoRA files, with scale 1 (CSV; repeat to append).
+    #[arg(long, action = clap::ArgAction::Append)]
+    pub lora: Vec<String>,
+    /// Load GGUF LoRA files with finite signed scales (FNAME:SCALE CSV).
+    #[arg(long, action = clap::ArgAction::Append)]
+    pub lora_scaled: Vec<String>,
+    #[arg(skip)]
+    ordered_lora: Option<Vec<onnx_genai_engine::StartupLoraAdapter>>,
+
     /// Load declared adapters without applying them until selected by API.
     #[arg(long, env = "NXRT_LORA_INIT_WITHOUT_APPLY")]
     pub lora_init_without_apply: bool,
@@ -397,6 +422,21 @@ fn startup_output_mode(args: &ServeArgs) -> crate::startup_source::StartupOutput
 
 fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
     let mut engine_config = args.engine.to_config()?;
+    engine_config.startup_lora_init_without_apply = args.lora_init_without_apply;
+    engine_config.startup_lora = match &args.ordered_lora {
+        Some(ordered) => ordered.clone(),
+        None => {
+            let mut adapters = Vec::new();
+            for (scaled, values) in [(false, &args.lora), (true, &args.lora_scaled)] {
+                for value in values {
+                    adapters.extend(onnx_genai_engine::StartupLoraAdapter::parse_list(
+                        value, scaled,
+                    )?);
+                }
+            }
+            adapters
+        }
+    };
     if let onnx_genai_engine::SpeculativeMode::NgramSimple(config) = engine_config.speculative_mode
     {
         eprintln!("{}", config.compatibility_diagnostic());
@@ -2154,6 +2194,60 @@ mod tests {
                 TestCli::try_parse_from(["test", "--model-cache-dir", "cache", flag, "0"]).is_err(),
                 "{flag}"
             );
+        }
+    }
+
+    #[test]
+    fn lora_startup_flags_preserve_csv_signed_scale_and_cross_flag_registration_order() {
+        use clap::{CommandFactory, FromArgMatches};
+        let matches = TestCli::command()
+            .try_get_matches_from([
+                "test",
+                "model-dir",
+                "--lora-scaled",
+                "negative.gguf:-0.5",
+                "--lora",
+                "\"comma,path.gguf\",unity.gguf",
+                "--lora-scaled",
+                "zero.gguf:0",
+                "--lora-scaled",
+                r#""C:\models\a:b,c.gguf:0.5","\\server\share\adapter,name.gguf:-0.25",a:1:2"#,
+                "--lora-init-without-apply",
+            ])
+            .unwrap();
+        let invocation = ServeInvocation::from_matches(
+            TestCli::from_arg_matches(&matches).unwrap().serve,
+            &matches,
+        )
+        .unwrap();
+        let config = server_config_from_args(&invocation.args).unwrap();
+        let files = &config.engine_config.startup_lora;
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.path.to_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "negative.gguf",
+                "comma,path.gguf",
+                "unity.gguf",
+                "zero.gguf",
+                r"C:\models\a:b,c.gguf",
+                r"\\server\share\adapter,name.gguf",
+                "a:1"
+            ]
+        );
+        assert_eq!(
+            files.iter().map(|file| file.scale).collect::<Vec<_>>(),
+            [-0.5, 1.0, 1.0, 0.0, 0.5, -0.25, 2.0]
+        );
+        assert!(config.engine_config.startup_lora_init_without_apply);
+        for value in ["missing-scale", "bad.gguf:NaN", "bad.gguf:1:bad"] {
+            let parsed =
+                TestCli::try_parse_from(["test", "model-dir", "--lora-scaled", value]).unwrap();
+            let error = server_config_from_args(&parsed.serve)
+                .expect_err("invalid startup value must reject before model loading");
+            assert!(format!("{error:#}").contains("--lora-scaled"));
         }
     }
 

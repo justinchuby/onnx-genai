@@ -156,6 +156,27 @@ impl MatrixParameter {
         }
         Ok(found)
     }
+    /// Resolve source coefficient axes from every proved linear consumer.
+    pub fn coefficient_axes(&self) -> Result<MatrixAxes, ParameterOverlayError> {
+        let mut resolved = self.required_axes;
+        for usage in &self.uses {
+            let axes = if (usage.operand == MatrixOperand::Right) ^ usage.stored_transposed {
+                MatrixAxes::InOut
+            } else {
+                MatrixAxes::OutIn
+            };
+            if resolved.is_some_and(|prior| prior != axes) {
+                return Err(refusal(
+                    &self.name,
+                    "coefficient axes",
+                    "linear consumers require conflicting coefficient orientations; provide an explicit exporter source-storage contract instead of inferring from matrix dimensions",
+                ));
+            }
+            resolved = Some(axes);
+        }
+        resolved.ok_or_else(|| refusal(&self.name, "coefficient axes", "no linear consumer proves coefficient orientation; supply the explicit source-storage contract"))
+    }
+
     pub fn uses(&self) -> &[LinearParameterUse] {
         &self.uses
     }

@@ -3834,6 +3834,15 @@ impl Engine {
             .transpose()
     }
 
+    /// Initial explicit file registrations and their configured signed scales.
+    pub fn startup_adapter_selection(&self) -> Option<&crate::pipeline::AdapterSelection> {
+        #[cfg(feature = "native-backend")]
+        if let Some(adapters) = &self.native_adapters {
+            return adapters.startup_selection();
+        }
+        None
+    }
+
     /// Adapter service actually admitted by the workflow executor.
     pub fn adapter_service(&self) -> Option<&onnx_genai_metadata::AdapterServiceContract> {
         #[cfg(feature = "native-backend")]

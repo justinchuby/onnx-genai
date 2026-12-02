@@ -30,6 +30,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 mod adapters;
 #[cfg(feature = "native-backend")]
+pub(crate) use adapters::startup::{
+    declaration as startup_lora_declaration, register as register_startup_lora,
+};
+#[cfg(feature = "native-backend")]
 pub(crate) use adapters::{NativeAdapterPlan, NativeAdapterRuntime};
 mod arg_reduce;
 mod audio;
@@ -1048,6 +1052,10 @@ impl WorkflowRuntime {
         session_options: SessionOptions,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
+        anyhow::ensure!(
+            config.startup_lora.is_empty(),
+            "--lora/--lora-scaled startup files require an ordinary Native CPU contracted decoder and its proved low-rank targets; this composite workflow has no startup file-registration capability"
+        );
         let mut decode_backend = validate_pipeline_backend_request(config.decode_backend)?;
         let mut capability_error = None;
         let mut admitted_execution = None;

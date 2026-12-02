@@ -47,6 +47,7 @@ struct Entry {
     id: usize,
     alias: String,
     path: String,
+    default_scale: f32,
 }
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AdapterCapabilities {
@@ -65,6 +66,7 @@ impl LoraState {
     pub(crate) fn new(
         contract: &AdapterServiceContract,
         capabilities: AdapterCapabilities,
+        startup: Option<&AdapterSelection>,
     ) -> anyhow::Result<Arc<Self>> {
         let mut entries = Vec::new();
         for (alias, artifact) in &contract.artifacts {
@@ -74,6 +76,12 @@ impl LoraState {
                 id: artifact.index,
                 alias: alias.clone(),
                 path: weight.location.clone(),
+                default_scale: startup
+                    .and_then(|selection| selection.rows.first())
+                    .and_then(|row| row.iter().find(|activation| activation.adapter == *alias))
+                    .map_or(if startup.is_some() { 0.0 } else { 1.0 }, |activation| {
+                        activation.scale
+                    }),
             });
         }
         entries.sort_by_key(|e| e.id);
@@ -93,7 +101,7 @@ impl LoraState {
             .iter()
             .map(|e| Activation {
                 id: e.id,
-                scale: if without_apply { 0.0 } else { 1.0 },
+                scale: if without_apply { 0.0 } else { e.default_scale },
             })
             .collect::<Vec<_>>();
         self.set(&activations).context("initialize LoRA defaults; use --lora-init-without-apply when all declared adapters cannot be active together")
@@ -263,6 +271,7 @@ mod tests {
                 sessions: true,
                 embeddings: false,
             },
+            None,
         )
         .unwrap();
         assert!(

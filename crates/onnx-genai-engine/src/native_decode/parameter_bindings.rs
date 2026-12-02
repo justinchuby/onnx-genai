@@ -197,6 +197,7 @@ impl NativeDecodeSession {
             ports.parameter().output_dtype()
         );
         let axes = match storage {
+            AdapterSourceParameterStorage::GraphUses => ports.parameter().coefficient_axes()?,
             AdapterSourceParameterStorage::OutIn => MatrixAxes::OutIn,
             AdapterSourceParameterStorage::InOut => MatrixAxes::InOut,
             AdapterSourceParameterStorage::MetadataProperty { metadata_property } => {
