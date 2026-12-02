@@ -1,0 +1,26 @@
+{
+  "scope": "Explicit execution origin for final executable custody labels. The final archive uses r8b as a batch/member label; it is not evidence that R8b overall succeeded or executed all twelve cohorts. The original preservation manifest and archive bytes are not rewritten.",
+  "original_preservation_manifest": "/private/tmp/nxrt-workflow-squeeze-matmul-r8b-executable-preservation/manifest.json",
+  "original_preservation_manifest_sha256": "b4d1b127f83efcf05d29bc55edc842d572217bfdb47924c051b6ce232e5c0cba",
+  "actual_cohort_execution_origin": {
+    "cpu-library": "r8b",
+    "cpu-gemm-allocation": "r8b",
+    "session-library": "r8b",
+    "native-squeeze": "r8b",
+    "session-control-flow": "r8b",
+    "session-packed-shape": "r8b",
+    "tokenizer-library": "r8b",
+    "tokenizer-files": "r8b",
+    "workflow-all": "r8b",
+    "native-library": "r8b",
+    "native-portable": "r8c",
+    "sse-wire": "r8c"
+  },
+  "actual_overall_status": {
+    "r8b": "failed",
+    "r8c": "passed"
+  },
+  "ten_origin_cohorts": "R8b actual completed runtime commands passed; its overall process later stopped at the pre-spawn disk guard.",
+  "two_continuation_cohorts": "R8c naturally passed portable and SSE on the exact same source.",
+  "archive_is_byte_custody_only": true
+}
