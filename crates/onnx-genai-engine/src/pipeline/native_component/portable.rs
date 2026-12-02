@@ -45,51 +45,7 @@ impl NativeComponentSnapshot {
 
 impl NativeComponentSet {
     pub(crate) fn portable_metadata_bound(&self) -> anyhow::Result<u64> {
-        let mut bytes = 0u64;
-        for (name, component) in &self.components {
-            bytes = bytes
-                .checked_add(512)
-                .and_then(|n| n.checked_add((name.len() as u64).checked_mul(16)?))
-                .context("component metadata size overflows")?;
-            component
-                .session
-                .visit_initial_node_execution_states(|path, codec| {
-                    let mut node = 512u64
-                        .checked_add(
-                            (codec.portable_schema().len() as u64)
-                                .checked_mul(16)
-                                .ok_or_else(|| {
-                                    onnx_runtime_session::SessionError::Internal(
-                                        "codec identity size overflows".into(),
-                                    )
-                                })?,
-                        )
-                        .ok_or_else(|| {
-                            onnx_runtime_session::SessionError::Internal(
-                                "node metadata size overflows".into(),
-                            )
-                        })?;
-                    for step in path.graphs.iter() {
-                        node = node
-                            .checked_add(256)
-                            .and_then(|n| {
-                                n.checked_add((step.attribute.name.len() as u64).checked_mul(16)?)
-                            })
-                            .ok_or_else(|| {
-                                onnx_runtime_session::SessionError::Internal(
-                                    "lexical metadata size overflows".into(),
-                                )
-                            })?;
-                    }
-                    bytes = bytes.checked_add(node).ok_or_else(|| {
-                        onnx_runtime_session::SessionError::Internal(
-                            "component metadata size overflows".into(),
-                        )
-                    })?;
-                    Ok(())
-                })?;
-        }
-        Ok(bytes)
+        super::state::component_metadata_bound(&self.components)
     }
 
     pub(crate) fn require_portable_provider(&self) -> anyhow::Result<()> {
@@ -202,7 +158,10 @@ impl NativeComponentSet {
             }
             entries.push((component.name, nodes));
         }
-        let snapshot = NativeComponentSnapshot(ComponentExecutionState { entries });
+        let snapshot = NativeComponentSnapshot(ComponentExecutionState {
+            entries,
+            _metadata: None,
+        });
         snapshot.0.validate(&mut self.components).context(
             "validate complete decoded workflow component capsule without writing live kernels",
         )?;

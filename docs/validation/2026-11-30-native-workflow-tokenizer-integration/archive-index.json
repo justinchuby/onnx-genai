@@ -1,0 +1,262 @@
+{
+  "receipt": "nxrt-workflow-squeeze-tokenizer-r7-receipt.json",
+  "receipt_sha256": "7d931c680950a4e41197de66a3d5f3ec49104bc938528649f2e153b0f9505d18",
+  "snapshot": "nxrt-workflow-squeeze-tokenizer-r7-source.json",
+  "snapshot_sha256": "4eb6c1308abb50105ecc05664b7f6ded2d189a58f863e0dd76ffcdc7cb599720",
+  "historical": {
+    "index": "docs/validation/2026-11-30-native-workflow-squeeze/archive-index.json",
+    "sha256": "348ea16bff2b1fca1306d51ad7fd3b3b8894cdab79588b8bbe8275ad97357a69",
+    "parts": [
+      {
+        "path": "materials-01.tar.gz",
+        "bytes": 1371582,
+        "sha256": "70f990bd5a27342de9807f1ab7b2105208fd3fc165c7758334ef0f20d7dbe2fa"
+      },
+      {
+        "path": "materials-02.tar.gz",
+        "bytes": 1165568,
+        "sha256": "ac48ea7045b774dbfc9e1a68a45c50b81647a5e0c827dff1edf53c34780127d2"
+      },
+      {
+        "path": "materials-03.tar.gz",
+        "bytes": 1224669,
+        "sha256": "7558e4d335cf0b767fc5d6cfb55f2ec1f393268a7b4224c4b2dce2b50eef385b"
+      },
+      {
+        "path": "materials-04.tar.gz",
+        "bytes": 1249852,
+        "sha256": "b5c27985405ef7ee301d445b75d5e661deea0dbe870ae74d5ea05c7a38a6d52d"
+      }
+    ],
+    "scope": "R6 is historical b177/source237 acceptance; current tokenizer integration does not relabel2483 as freshly rerun."
+  },
+  "parts": [
+    {
+      "path": "materials-01.tar.gz",
+      "bytes": 993142,
+      "sha256": "9f10ac9a33f07a75f415e4ad0afd95f44c5400d304ff8329fde554d70076be3c",
+      "members": [
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-build-evidence.py",
+          "bytes": 2691,
+          "sha256": "8c4bbee6162df36dc62fcfe1ab790664b82f17bf6c69209efb1373824d0d4d86"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-git-merge-main.json",
+          "bytes": 1310,
+          "sha256": "ef152bb9fcea406cc8d53d9994859f6c2fde94752d377b5db563cde422b3532e"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-git-merge-main.log",
+          "bytes": 126,
+          "sha256": "761c53ecd718868974a455f6df8416812b36fdf43a4f09cd7a471acdd64818c0"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-git-merge-stage.json",
+          "bytes": 1316,
+          "sha256": "c8de7befe613f82bff85f511f0a3038d5fadadbf3ae5e14ea7c9ebed93f5c0bc"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-git-merge-stage.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-helper-37c1fdafbe435e006c412d9305c7778bda79573c122ea03d219bbbdc49cf11eb.py",
+          "bytes": 8842,
+          "sha256": "37c1fdafbe435e006c412d9305c7778bda79573c122ea03d219bbbdc49cf11eb"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-helper-38d96193116e105c24c2869b88329f9f841d05e68f47f0f8b5604df6a37405cb.py",
+          "bytes": 2481,
+          "sha256": "38d96193116e105c24c2869b88329f9f841d05e68f47f0f8b5604df6a37405cb"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-helper-4b517a1099c058d746911edb568b78b2b02fc7af9618ae351a5068c0695efa3a.py",
+          "bytes": 3677,
+          "sha256": "4b517a1099c058d746911edb568b78b2b02fc7af9618ae351a5068c0695efa3a"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-helper-54ef2a06ec465bfcaf3cfdc2a1d10206531c1e369b72196ad1aeef49082a4cdd.py",
+          "bytes": 33622,
+          "sha256": "54ef2a06ec465bfcaf3cfdc2a1d10206531c1e369b72196ad1aeef49082a4cdd"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-helper-6bc06c29aba08ef76f6d98ef337bb2bac79dd25f00e04a10fcd2635f791addf4.py",
+          "bytes": 2056,
+          "sha256": "6bc06c29aba08ef76f6d98ef337bb2bac79dd25f00e04a10fcd2635f791addf4"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-helper-eeef7a30b0c2605b7864248ca5642337d43f5adf1d6ea48ce39abccacdda79b5",
+          "bytes": 1374,
+          "sha256": "eeef7a30b0c2605b7864248ca5642337d43f5adf1d6ea48ce39abccacdda79b5"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-helper-fa51e641eaece2550eee2d07baf51c0275f5b802cdb165ad8abdfa050ca0a440.toml",
+          "bytes": 117,
+          "sha256": "fa51e641eaece2550eee2d07baf51c0275f5b802cdb165ad8abdfa050ca0a440"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-helper-fac67ba7e0d2efe1b11d0c7f79f8204021d5e46df0ece8ddd028686cf240766b.py",
+          "bytes": 2986,
+          "sha256": "fac67ba7e0d2efe1b11d0c7f79f8204021d5e46df0ece8ddd028686cf240766b"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-input-projection.json",
+          "bytes": 615091,
+          "sha256": "a7c803d5c02cbaf32f267b6502a77b8a6919a7197a8b8d4f349e89b399811417"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-input-projection.py",
+          "bytes": 4732,
+          "sha256": "60ec97d03cadde64a40811541c3c77f034351676d68386a468a4d46a670204bc"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-locked-git.py",
+          "bytes": 3300,
+          "sha256": "f14bffb1695d5463efc5ab93f7d4571847c1d18e8792ed68aba6c2c179c665ae"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-pr-body-draft.md",
+          "bytes": 4699,
+          "sha256": "ea6037bb27e9e41c3ad73a5228d36d64ec1382a33d83b3cc4f032ef2ebcf0491"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-0-onnx-genai-ort-strict.log",
+          "bytes": 240955,
+          "sha256": "add43fb09758eefcb260d6bc04309aa0a5b7fdf46b88a6434afdbc7dba8c51a8"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-1-onnx-genai-engine-strict.log",
+          "bytes": 362932,
+          "sha256": "286fe2445df256219a638bfd6fce1529f2344bf2e7dd5ae7fb920e0e0ca6b432"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-2-onnx-genai-engine-strict.log",
+          "bytes": 346581,
+          "sha256": "410985ee9326f9ca490a5d674dbe6e30c151faa0f3f47f8518e84a5b2ab6c6f6"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-3-onnx-genai-server-strict.log",
+          "bytes": 385264,
+          "sha256": "e0503b8bae60d6af28591437dc0bdfe1e45ea71bab4cb128e976288ec8a6aa4d"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-actual-rust-version.log",
+          "bytes": 192,
+          "sha256": "bd38eb565e393486255b35ff1f74e9dc7ca87425f1febb798b9dd042159a833a"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-canonical-static.log",
+          "bytes": 97,
+          "sha256": "ecf51b0efffc19758edb2597940af64404a2878469e06b58c0e849376b29c36b"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-final-format.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-format.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-native-library-discovery.log",
+          "bytes": 408496,
+          "sha256": "e254f54b0ed8f3a0695709e08fbbfa5cc37f2ab6b0bda5d1c1197b179f8ef2d0"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-native-library-execution.log",
+          "bytes": 152810,
+          "sha256": "9db7b1ce34fdc11b6a05e2b9c6a47a822fc38110ac4251bfe25868fe055fbd3d"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-native-portable-discovery.log",
+          "bytes": 269277,
+          "sha256": "e87d9c8a6ffb8a874a3d47d65613a7306df2e1ccb6aba1226329d790ea6c161c"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-native-portable-execution.log",
+          "bytes": 950,
+          "sha256": "44077000d5faac02dc8c1b7310b52e9d916b5905bec3e1dd1abb2980fa4c1c7c"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-receipt.json",
+          "bytes": 973432,
+          "sha256": "7d931c680950a4e41197de66a3d5f3ec49104bc938528649f2e153b0f9505d18"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-source.json",
+          "bytes": 2007760,
+          "sha256": "4eb6c1308abb50105ecc05664b7f6ded2d189a58f863e0dd76ffcdc7cb599720"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-sse-wire-discovery.log",
+          "bytes": 377443,
+          "sha256": "54bdc540b39e34ec177c51cf538e6b6add947ab60ac94eab5e7840518c3a5a0d"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-sse-wire-execution.log",
+          "bytes": 802,
+          "sha256": "b123b76f39bbbf89b1f1e6874b04fff200ba3c6b402f50747467655ca471e6e3"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-tokenizer-files-discovery.log",
+          "bytes": 226436,
+          "sha256": "6ffa80c4bf3e461b7cc1dd595937c92d2adce80c469e04c4ed5dcc0dd361cbe8"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-tokenizer-files-execution.log",
+          "bytes": 221,
+          "sha256": "f9a2946696efd8751931957f01405e110395f492275a43d3e2f716163d61abd9"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-tokenizer-library-discovery.log",
+          "bytes": 229759,
+          "sha256": "24889952496cc608be5930198394314897d6558c6bc4698bdf74b9f6ff38c9c6"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-tokenizer-library-execution.log",
+          "bytes": 1158,
+          "sha256": "bf7aff1165eb72aabfa72d60eadd0237eeb491f7ee3f67fe5daedb96186582cf"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-workflow-all-discovery.log",
+          "bytes": 274052,
+          "sha256": "726376fa413c84ede61d4300ec68d1edbc23554afcbeacd6083776b1f729f623"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7-workflow-all-execution.log",
+          "bytes": 3077,
+          "sha256": "243d606acfe84ce8e36db83ddd61b36d753b7c66c9a3f3023163d1488e3abac0"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-r7.py",
+          "bytes": 8842,
+          "sha256": "37c1fdafbe435e006c412d9305c7778bda79573c122ea03d219bbbdc49cf11eb"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-regex-error-path-audit.json",
+          "bytes": 1187,
+          "sha256": "5796a8ef5de3e3182816aa974fff40179fff5effb08025e20ab8d6eef7bd51f9"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-target-transition.json",
+          "bytes": 243277,
+          "sha256": "2a3f4a4ffd2f6dd0c67c5b34360f417119b462250927a0924a2fbfc04b5ef75f"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-target-transition.py",
+          "bytes": 3488,
+          "sha256": "3c0fed36cfe3b2695c7b3c6fa162e91e8b8261b92b22eb89b2cb888cddf83971"
+        },
+        {
+          "name": "nxrt-workflow-squeeze-tokenizer-verify-materials.py",
+          "bytes": 4067,
+          "sha256": "31066891080a0a3211d59988f667fedf10dda8868157037d8c130937eac89727"
+        }
+      ]
+    }
+  ]
+}

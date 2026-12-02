@@ -1,0 +1,502 @@
+{
+  "scope": "Correction to physical historical-executable preservation, not to naturally completed runtime/source/log results. Earlier762-file transition facts proved equality only across the transition itself; they did not prevent later normal Cargo replacement.",
+  "deviation": {
+    "scope": "R6 original mutable Cargo paths checked after R7; historical execution-time receipt/log/source evidence remains intact. Transition facts only proved pre-reuse equality and did not preserve four subsequently overwritten executable bytes. No reconstructed binary is treated as an original.",
+    "original_receipt_sha256": "c5a7fa594b98268d37d2af78f587f45f2052c4343a653d7d2b0edeaff8eddc8b",
+    "paths": [
+      {
+        "cohort": "session-library",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_runtime_session-19b07eab1d7929f1",
+        "execution_time_sha256": "b7095f11d31c8aec03a3858c4db41fe5a3ab6b9e87cced1d9eca4b73196e5905",
+        "current_sha256": "b7095f11d31c8aec03a3858c4db41fe5a3ab6b9e87cced1d9eca4b73196e5905",
+        "current_matches": true
+      },
+      {
+        "cohort": "native-squeeze",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/squeeze_symbolic-fcc7595604db0829",
+        "execution_time_sha256": "5ec79d7bf967e3ab2e6b11da4f3771168ea10ed918490660f445b904cff05c35",
+        "current_sha256": "5ec79d7bf967e3ab2e6b11da4f3771168ea10ed918490660f445b904cff05c35",
+        "current_matches": true
+      },
+      {
+        "cohort": "workflow-all",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/workflow_session_continuation-e12c349153d7796f",
+        "execution_time_sha256": "2af124be5f8759ab641accf7413a6b9a7c32950c0521522a3b816b7a58b0f395",
+        "current_sha256": "7357773e3ded0e0e89d1d30384821f5ac76d6f26c4b96155b0704a736ad09717",
+        "current_matches": false
+      },
+      {
+        "cohort": "session-control-flow",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/control_flow-c8aa57ea3bd5dded",
+        "execution_time_sha256": "3106f7843395a6ed3053e16b3c39a0534dd80d5bc558dd419fba008116eda4a7",
+        "current_sha256": "3106f7843395a6ed3053e16b3c39a0534dd80d5bc558dd419fba008116eda4a7",
+        "current_matches": true
+      },
+      {
+        "cohort": "session-packed-shape",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/packed_shape_only-fc8022aaabbc61f1",
+        "execution_time_sha256": "5c7e2335a2a273250dd41422cca988ebd332ce8d0ad9eb3c989601b7a96c98ff",
+        "current_sha256": "5c7e2335a2a273250dd41422cca988ebd332ce8d0ad9eb3c989601b7a96c98ff",
+        "current_matches": true
+      },
+      {
+        "cohort": "native-library",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_genai_engine-e56a57b5ffc14471",
+        "execution_time_sha256": "f885c365cc248bb60d54e27d7d56b71a62768e51dea31152734d7ce5cd5366b3",
+        "current_sha256": "a5b73392a443bcdc704997415ddfa9963835cfe5decf37dc68d1bcba1c1e2544",
+        "current_matches": false
+      },
+      {
+        "cohort": "shape-op-rules",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/op_rules-13711a6e04cf91e5",
+        "execution_time_sha256": "9a2cbcaa5549ddd833b8837965a1fd2406202a37631be947554446a43ab99f8c",
+        "current_sha256": "9a2cbcaa5549ddd833b8837965a1fd2406202a37631be947554446a43ab99f8c",
+        "current_matches": true
+      },
+      {
+        "cohort": "shape-graphs",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/graph_inference-97f4defe38881bae",
+        "execution_time_sha256": "c0ed4aa55946009ee5f5c75f8096513721c106b6736e88a3433dda9b7d189d58",
+        "current_sha256": "c0ed4aa55946009ee5f5c75f8096513721c106b6736e88a3433dda9b7d189d58",
+        "current_matches": true
+      },
+      {
+        "cohort": "shape-scan-inline",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/scan_inline_inference-3e9a32bf468fa2a0",
+        "execution_time_sha256": "d26f286011984d84b76b58dceff7db52ea6fcfba6f71507ffb38b138ce6e58b9",
+        "current_sha256": "d26f286011984d84b76b58dceff7db52ea6fcfba6f71507ffb38b138ce6e58b9",
+        "current_matches": true
+      },
+      {
+        "cohort": "cpu-movement",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_runtime_ep_cpu-5d9b8e820673247f",
+        "execution_time_sha256": "227d8aaaa6af0486963b3b84842d8c6aaa6c4683fb755fb23b9d66fb3516a00a",
+        "current_sha256": "227d8aaaa6af0486963b3b84842d8c6aaa6c4683fb755fb23b9d66fb3516a00a",
+        "current_matches": true
+      },
+      {
+        "cohort": "native-portable",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/portable_execution_state-844b2cbaca4b93fa",
+        "execution_time_sha256": "02e850eb35c3c8516afafb31ee721e0baff448b29ce02c4c6b823c144eac71aa",
+        "current_sha256": "07da51ef4d02ae83ac8291071be1913d3f48c2ae00cdd9ceedb770d027f7963d",
+        "current_matches": false
+      },
+      {
+        "cohort": "sse-wire",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_genai_server-14a4848a16d03040",
+        "execution_time_sha256": "177d8b57033f2ab03d0fa471b3277eae82c9705d8fe0372ac3a24a3b11197daf",
+        "current_sha256": "a1d14349f074379f79f0d39799d9c4a7a8b9dd90b362a85b096963ea291be026",
+        "current_matches": false
+      }
+    ],
+    "known_missing_original_executable_bytes": [
+      {
+        "cohort": "workflow-all",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/workflow_session_continuation-e12c349153d7796f",
+        "execution_time_sha256": "2af124be5f8759ab641accf7413a6b9a7c32950c0521522a3b816b7a58b0f395",
+        "current_sha256": "7357773e3ded0e0e89d1d30384821f5ac76d6f26c4b96155b0704a736ad09717",
+        "current_matches": false
+      },
+      {
+        "cohort": "native-library",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_genai_engine-e56a57b5ffc14471",
+        "execution_time_sha256": "f885c365cc248bb60d54e27d7d56b71a62768e51dea31152734d7ce5cd5366b3",
+        "current_sha256": "a5b73392a443bcdc704997415ddfa9963835cfe5decf37dc68d1bcba1c1e2544",
+        "current_matches": false
+      },
+      {
+        "cohort": "native-portable",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/portable_execution_state-844b2cbaca4b93fa",
+        "execution_time_sha256": "02e850eb35c3c8516afafb31ee721e0baff448b29ce02c4c6b823c144eac71aa",
+        "current_sha256": "07da51ef4d02ae83ac8291071be1913d3f48c2ae00cdd9ceedb770d027f7963d",
+        "current_matches": false
+      },
+      {
+        "cohort": "sse-wire",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_genai_server-14a4848a16d03040",
+        "execution_time_sha256": "177d8b57033f2ab03d0fa471b3277eae82c9705d8fe0372ac3a24a3b11197daf",
+        "current_sha256": "a1d14349f074379f79f0d39799d9c4a7a8b9dd90b362a85b096963ea291be026",
+        "current_matches": false
+      }
+    ],
+    "next_action": "Preserve actual R7 EXEs and eight surviving exact R6 EXEs before any further target reuse; inspect existing archives separately."
+  },
+  "known_archive_audit": {
+    "scope": "Inspect exact known own historical source/evidence archives and prior6755 materials; no claim of exhaustive recovery scan of arbitrary filesystem bytes. These archives contain no member with any of the four original executable basenames. No authoritative preserved executable-copy manifest known for the lostR6bytes.",
+    "archives": [
+      {
+        "path": "/private/tmp/nxrt-squeeze-symbolic-final-r4-original-wip.tar.gz",
+        "archive_sha256": "962a3d55933b2d33608fb1f3a562662567268de7a6120616585d3507d4c7b682",
+        "member_count": 4,
+        "original_executable_name_members": []
+      },
+      {
+        "path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-original-wip.tar.gz",
+        "archive_sha256": "3cbfa8bea3be5bf3396b7c7e12685ae7b69337d377e99ce2acd79bd59a3073e3",
+        "member_count": 9,
+        "original_executable_name_members": []
+      },
+      {
+        "path": "/private/tmp/nxrt-squeeze-symbolic-r1-original-source-slice.tar.gz",
+        "archive_sha256": "1abc606199a880760a2cce39009affcd8ae5daa22bdfe12c9da5c2759af4dab4",
+        "member_count": 12,
+        "original_executable_name_members": []
+      },
+      {
+        "path": "/private/tmp/nxrt-squeeze-symbolic-r2b-original-source-slice.tar.gz",
+        "archive_sha256": "195ddd1310f6d7ceee46b3e1812de651effb55d337cfcad5b8ba175ac3238052",
+        "member_count": 14,
+        "original_executable_name_members": []
+      },
+      {
+        "path": "/private/tmp/nxrt-workflow-squeeze-tokenizer-main-20261130/docs/validation/2026-11-30-native-workflow-squeeze/materials-01.tar.gz",
+        "archive_sha256": "70f990bd5a27342de9807f1ab7b2105208fd3fc165c7758334ef0f20d7dbe2fa",
+        "member_count": 45,
+        "original_executable_name_members": []
+      },
+      {
+        "path": "/private/tmp/nxrt-workflow-squeeze-tokenizer-main-20261130/docs/validation/2026-11-30-native-workflow-squeeze/materials-02.tar.gz",
+        "archive_sha256": "ac48ea7045b774dbfc9e1a68a45c50b81647a5e0c827dff1edf53c34780127d2",
+        "member_count": 84,
+        "original_executable_name_members": []
+      },
+      {
+        "path": "/private/tmp/nxrt-workflow-squeeze-tokenizer-main-20261130/docs/validation/2026-11-30-native-workflow-squeeze/materials-03.tar.gz",
+        "archive_sha256": "7558e4d335cf0b767fc5d6cfb55f2ec1f393268a7b4224c4b2dce2b50eef385b",
+        "member_count": 47,
+        "original_executable_name_members": []
+      },
+      {
+        "path": "/private/tmp/nxrt-workflow-squeeze-tokenizer-main-20261130/docs/validation/2026-11-30-native-workflow-squeeze/materials-04.tar.gz",
+        "archive_sha256": "b5c27985405ef7ee301d445b75d5e661deea0dbe870ae74d5ea05c7a38a6d52d",
+        "member_count": 32,
+        "original_executable_name_members": []
+      },
+      {
+        "path": "/private/tmp/nxrt-workflow-squeeze-tokenizer-main-20261130/docs/validation/2026-11-30-native-workflow-tokenizer-integration/materials-01.tar.gz",
+        "archive_sha256": "9f10ac9a33f07a75f415e4ad0afd95f44c5400d304ff8329fde554d70076be3c",
+        "member_count": 44,
+        "original_executable_name_members": []
+      },
+      {
+        "path": "/private/tmp/nxrt-workflow-squeeze-tokenizer-main-20261130/docs/validation/2026-11-30-workflow-portable-files/materials-01.tar.gz",
+        "archive_sha256": "51dee40f4e9489be7ba7d2e19c5ca0b0bd78293d50fca85c36d61a3343f4366c",
+        "member_count": 56,
+        "original_executable_name_members": []
+      },
+      {
+        "path": "/private/tmp/nxrt-workflow-squeeze-tokenizer-main-20261130/docs/validation/2026-11-30-workflow-portable-files/materials-02.tar.gz",
+        "archive_sha256": "569d2277bd30bc883996491ec5260b1425fd96fa700c21dc3eeca178ed5659e7",
+        "member_count": 53,
+        "original_executable_name_members": []
+      },
+      {
+        "path": "/private/tmp/nxrt-workflow-squeeze-tokenizer-main-20261130/docs/validation/2026-11-30-workflow-portable-files/materials-03.tar.gz",
+        "archive_sha256": "f47efa98cbbb94aeac4e2cd70dfcadd3e6b38f3f053b6b1bcf1caa4f5054bb50",
+        "member_count": 43,
+        "original_executable_name_members": []
+      },
+      {
+        "path": "/private/tmp/nxrt-workflow-squeeze-tokenizer-main-20261130/docs/validation/2026-11-30-workflow-portable-files/materials-04.tar.gz",
+        "archive_sha256": "92e0ddb96746e58dde7aac1b757f97020d728a4e7d199f052ded89f443c5d719",
+        "member_count": 15,
+        "original_executable_name_members": []
+      },
+      {
+        "path": "/private/tmp/nxrt-workflow-squeeze-tokenizer-main-20261130/docs/validation/2026-11-30-workflow-portable-files/materials-05.tar.gz",
+        "archive_sha256": "af2b086f85db9aa5e186f61c0be24ed927ecd55b8368a60208d8f856aee5ffca",
+        "member_count": 19,
+        "original_executable_name_members": []
+      },
+      {
+        "path": "/private/tmp/nxrt-workflow-squeeze-tokenizer-main-20261130/docs/validation/2026-11-30-workflow-portable-files/materials-06.tar.gz",
+        "archive_sha256": "1f1aa1dc3ffaf2af68bee9d88bae76c11d86f49ca696507239f9f4d8dbd13a49",
+        "member_count": 31,
+        "original_executable_name_members": []
+      },
+      {
+        "path": "/private/tmp/nxrt-workflow-squeeze-tokenizer-main-20261130/docs/validation/2026-11-30-workflow-portable-files/materials-07.tar.gz",
+        "archive_sha256": "5c12e057e2b1c92f2d8645b3f0e881a313b3110cd13d969bb6bf802c1fabb16b",
+        "member_count": 4,
+        "original_executable_name_members": []
+      }
+    ],
+    "four_original_names": [
+      "onnx_genai_engine-e56a57b5ffc14471",
+      "onnx_genai_server-14a4848a16d03040",
+      "portable_execution_state-844b2cbaca4b93fa",
+      "workflow_session_continuation-e12c349153d7796f"
+    ],
+    "conclusion": "No original R6 executable bytes recovered from known archives; preserve explicit gap and original execution-time admission/log/source facts separately."
+  },
+  "current_preservation": {
+    "status": "naturally-completed-14-exact-members",
+    "probes": [
+      {
+        "ps": [],
+        "lsof": [],
+        "at": 1796101559.595514
+      },
+      {
+        "ps": [],
+        "lsof": [],
+        "at": 1796101560.322711
+      }
+    ],
+    "archive": "/private/tmp/nxrt-workflow-squeeze-tokenizer-r7-executable-preservation/actual-executables.tar.gz",
+    "archive_bytes": 353974731,
+    "archive_sha256": "a55af9950cfe60fb8aa1d77b2f3239fcb7d5fcc8c194036366077adf2dcb5ad6",
+    "files": [
+      {
+        "run": "r7",
+        "cohort": "tokenizer-library",
+        "original_path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_genai_ort-b53c2f8a617a2c86",
+        "member": "r7-tokenizer-library",
+        "facts": {
+          "device": 16777234,
+          "inode": 353253599,
+          "mode": 33261,
+          "nlink": 1,
+          "bytes": 75457984,
+          "sha256": "5fb7d7db728293daf9e87650d56f18e90e23ff79345e811f4a04fe864377dcb7"
+        }
+      },
+      {
+        "run": "r7",
+        "cohort": "tokenizer-files",
+        "original_path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/tokenizer-26de1af77ebfed82",
+        "member": "r7-tokenizer-files",
+        "facts": {
+          "device": 16777234,
+          "inode": 353253805,
+          "mode": 33261,
+          "nlink": 1,
+          "bytes": 19323168,
+          "sha256": "603ca310e2fbbc6e5f4944215284c94fd9819e30346b70404eec302b84ba7adb"
+        }
+      },
+      {
+        "run": "r7",
+        "cohort": "workflow-all",
+        "original_path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/workflow_session_continuation-e12c349153d7796f",
+        "member": "r7-workflow-all",
+        "facts": {
+          "device": 16777234,
+          "inode": 353255100,
+          "mode": 33261,
+          "nlink": 1,
+          "bytes": 207809680,
+          "sha256": "7357773e3ded0e0e89d1d30384821f5ac76d6f26c4b96155b0704a736ad09717"
+        }
+      },
+      {
+        "run": "r7",
+        "cohort": "native-library",
+        "original_path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_genai_engine-e56a57b5ffc14471",
+        "member": "r7-native-library",
+        "facts": {
+          "device": 16777234,
+          "inode": 353255940,
+          "mode": 33261,
+          "nlink": 1,
+          "bytes": 255917152,
+          "sha256": "a5b73392a443bcdc704997415ddfa9963835cfe5decf37dc68d1bcba1c1e2544"
+        }
+      },
+      {
+        "run": "r7",
+        "cohort": "native-portable",
+        "original_path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/portable_execution_state-844b2cbaca4b93fa",
+        "member": "r7-native-portable",
+        "facts": {
+          "device": 16777234,
+          "inode": 353259106,
+          "mode": 33261,
+          "nlink": 1,
+          "bytes": 206181104,
+          "sha256": "07da51ef4d02ae83ac8291071be1913d3f48c2ae00cdd9ceedb770d027f7963d"
+        }
+      },
+      {
+        "run": "r7",
+        "cohort": "sse-wire",
+        "original_path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_genai_server-14a4848a16d03040",
+        "member": "r7-sse-wire",
+        "facts": {
+          "device": 16777234,
+          "inode": 353265336,
+          "mode": 33261,
+          "nlink": 1,
+          "bytes": 298091632,
+          "sha256": "a1d14349f074379f79f0d39799d9c4a7a8b9dd90b362a85b096963ea291be026"
+        }
+      },
+      {
+        "run": "r6",
+        "cohort": "session-library",
+        "original_path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_runtime_session-19b07eab1d7929f1",
+        "member": "r6-session-library",
+        "facts": {
+          "device": 16777234,
+          "inode": 353210200,
+          "mode": 33261,
+          "nlink": 1,
+          "bytes": 86083152,
+          "sha256": "b7095f11d31c8aec03a3858c4db41fe5a3ab6b9e87cced1d9eca4b73196e5905"
+        }
+      },
+      {
+        "run": "r6",
+        "cohort": "native-squeeze",
+        "original_path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/squeeze_symbolic-fcc7595604db0829",
+        "member": "r6-native-squeeze",
+        "facts": {
+          "device": 16777234,
+          "inode": 353210768,
+          "mode": 33261,
+          "nlink": 1,
+          "bytes": 72467536,
+          "sha256": "5ec79d7bf967e3ab2e6b11da4f3771168ea10ed918490660f445b904cff05c35"
+        }
+      },
+      {
+        "run": "r6",
+        "cohort": "session-control-flow",
+        "original_path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/control_flow-c8aa57ea3bd5dded",
+        "member": "r6-session-control-flow",
+        "facts": {
+          "device": 16777234,
+          "inode": 353212329,
+          "mode": 33261,
+          "nlink": 1,
+          "bytes": 68024096,
+          "sha256": "3106f7843395a6ed3053e16b3c39a0534dd80d5bc558dd419fba008116eda4a7"
+        }
+      },
+      {
+        "run": "r6",
+        "cohort": "session-packed-shape",
+        "original_path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/packed_shape_only-fc8022aaabbc61f1",
+        "member": "r6-session-packed-shape",
+        "facts": {
+          "device": 16777234,
+          "inode": 353212391,
+          "mode": 33261,
+          "nlink": 1,
+          "bytes": 75077200,
+          "sha256": "5c7e2335a2a273250dd41422cca988ebd332ce8d0ad9eb3c989601b7a96c98ff"
+        }
+      },
+      {
+        "run": "r6",
+        "cohort": "shape-op-rules",
+        "original_path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/op_rules-13711a6e04cf91e5",
+        "member": "r6-shape-op-rules",
+        "facts": {
+          "device": 16777234,
+          "inode": 353206575,
+          "mode": 33261,
+          "nlink": 1,
+          "bytes": 9765808,
+          "sha256": "9a2cbcaa5549ddd833b8837965a1fd2406202a37631be947554446a43ab99f8c"
+        }
+      },
+      {
+        "run": "r6",
+        "cohort": "shape-graphs",
+        "original_path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/graph_inference-97f4defe38881bae",
+        "member": "r6-shape-graphs",
+        "facts": {
+          "device": 16777234,
+          "inode": 353215181,
+          "mode": 33261,
+          "nlink": 1,
+          "bytes": 11610016,
+          "sha256": "c0ed4aa55946009ee5f5c75f8096513721c106b6736e88a3433dda9b7d189d58"
+        }
+      },
+      {
+        "run": "r6",
+        "cohort": "shape-scan-inline",
+        "original_path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/scan_inline_inference-3e9a32bf468fa2a0",
+        "member": "r6-shape-scan-inline",
+        "facts": {
+          "device": 16777234,
+          "inode": 353215230,
+          "mode": 33261,
+          "nlink": 1,
+          "bytes": 8369392,
+          "sha256": "d26f286011984d84b76b58dceff7db52ea6fcfba6f71507ffb38b138ce6e58b9"
+        }
+      },
+      {
+        "run": "r6",
+        "cohort": "cpu-movement",
+        "original_path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_runtime_ep_cpu-5d9b8e820673247f",
+        "member": "r6-cpu-movement",
+        "facts": {
+          "device": 16777234,
+          "inode": 353215496,
+          "mode": 33261,
+          "nlink": 1,
+          "bytes": 104921792,
+          "sha256": "227d8aaaa6af0486963b3b84842d8c6aaa6c4683fb755fb23b9d66fb3516a00a"
+        }
+      }
+    ],
+    "verified_members": [
+      "r7-tokenizer-library",
+      "r7-tokenizer-files",
+      "r7-workflow-all",
+      "r7-native-library",
+      "r7-native-portable",
+      "r7-sse-wire",
+      "r6-session-library",
+      "r6-native-squeeze",
+      "r6-session-control-flow",
+      "r6-session-packed-shape",
+      "r6-shape-op-rules",
+      "r6-shape-graphs",
+      "r6-shape-scan-inline",
+      "r6-cpu-movement"
+    ],
+    "four_missing_r6_original_bytes": [
+      {
+        "run": "r6",
+        "cohort": "workflow-all",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/workflow_session_continuation-e12c349153d7796f",
+        "execution_time_sha256": "2af124be5f8759ab641accf7413a6b9a7c32950c0521522a3b816b7a58b0f395",
+        "current_sha256": "7357773e3ded0e0e89d1d30384821f5ac76d6f26c4b96155b0704a736ad09717"
+      },
+      {
+        "run": "r6",
+        "cohort": "native-library",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_genai_engine-e56a57b5ffc14471",
+        "execution_time_sha256": "f885c365cc248bb60d54e27d7d56b71a62768e51dea31152734d7ce5cd5366b3",
+        "current_sha256": "a5b73392a443bcdc704997415ddfa9963835cfe5decf37dc68d1bcba1c1e2544"
+      },
+      {
+        "run": "r6",
+        "cohort": "native-portable",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/portable_execution_state-844b2cbaca4b93fa",
+        "execution_time_sha256": "02e850eb35c3c8516afafb31ee721e0baff448b29ce02c4c6b823c144eac71aa",
+        "current_sha256": "07da51ef4d02ae83ac8291071be1913d3f48c2ae00cdd9ceedb770d027f7963d"
+      },
+      {
+        "run": "r6",
+        "cohort": "sse-wire",
+        "path": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_genai_server-14a4848a16d03040",
+        "execution_time_sha256": "177d8b57033f2ab03d0fa471b3277eae82c9705d8fe0372ac3a24a3b11197daf",
+        "current_sha256": "a1d14349f074379f79f0d39799d9c4a7a8b9dd90b362a85b096963ea291be026"
+      }
+    ],
+    "scope": "Actual new R7 and surviving R6 bytes preserved. Four overwritten old R6 binaries are not reconstructed or inferred from current binaries. No target copy/new target/retirement.",
+    "closed": 1796101577.7031438
+  },
+  "current_preservation_manifest_sha256": "68a7d63741a1f9d481103126c6a16f59dae15a78347037274f56ca129c9132fe",
+  "preservation_script_sha256": "9e19f3135f954f4a45177109024fd875746a334838c5eaceeb47de0157f24518",
+  "actual_preservation_session": 43498,
+  "actual_natural_exit": 0,
+  "original_receipts_unchanged": true,
+  "source_binary_rebuild_not_used_to_fill_gap": true
+}

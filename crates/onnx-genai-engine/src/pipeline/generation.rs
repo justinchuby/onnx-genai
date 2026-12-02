@@ -1978,6 +1978,7 @@ fn test_decoder_runtime_inner(shape: TestSessionShape) -> anyhow::Result<Workflo
             )?),
         ),
         None,
+        crate::ProcessorAllocationScope::standalone(16 * 1024 * 1024),
     )
 }
 

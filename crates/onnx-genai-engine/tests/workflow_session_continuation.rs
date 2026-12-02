@@ -1451,7 +1451,10 @@ fn native_component_close_allocation_failure_keeps_the_session_handle_and_contin
         "failed undo admission must release every partially captured Host payload"
     );
     let error = close.expect_err("admission of the real Host undo payload must fail");
-    assert!(format!("{error:#}").contains("capture"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("snapshot metadata"),
+        "{error:#}"
+    );
     assert_eq!(
         retained_count?, before,
         "a failed close must keep its public session handle"
@@ -2241,5 +2244,114 @@ fn workflow_file_schema_refuses_absent_unsupported_carriers_and_ort_when_support
             .is_err()
     );
     assert_eq!(input.position(), 0);
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn workflow_import_fork_metadata_is_funded_and_survives_source_close_and_worker_drop()
+-> anyhow::Result<()> {
+    use onnx_runtime_memory_api::Tier;
+    let package = native_random_component_package()?;
+    let expected = native_component_stream_reference(package.path())?;
+    let mut source = portable_component_engine(package.path())?;
+    let owner = source.create_session()?;
+    source.generate_in_session(owner, tokens(&[2, 4, 3], 1))?;
+    let saved = workflow_file(&source, owner)?;
+    let mut destination = portable_component_engine(package.path())?;
+    let imported = destination.create_session()?;
+    destination.restore_workflow_session_state(imported, &mut &saved[..], Default::default())?;
+    drop(source);
+    let manager = destination.governor().process_memory_manager();
+    let position =
+        onnx_genai_engine::SessionPosition::new(destination.session_token_count(imported)?);
+    let baseline = manager.process_used(Tier::Host);
+    for _ in 0..3 {
+        let plan = destination.prepare_session_fork(imported, position)?;
+        assert!(
+            manager.process_used(Tier::Host) > baseline,
+            "new fork descriptor copies must acquire new funding, not only clone the imported grant"
+        );
+        drop(plan);
+        assert_eq!(
+            manager.process_used(Tier::Host),
+            baseline,
+            "abandoned fork metadata and payload copies must refund without accumulating ancestry"
+        );
+    }
+    let old_limit = manager.process_limit(Tier::Host);
+    manager.set_process_limit(Tier::Host, baseline)?;
+    let rejected = destination.prepare_session_fork(imported, position);
+    manager.set_process_limit(Tier::Host, old_limit)?;
+    assert!(
+        rejected.is_err(),
+        "a real metadata copy cannot bypass Host pressure by sharing its source grant"
+    );
+    assert_eq!(manager.process_used(Tier::Host), baseline);
+    assert_eq!(workflow_file(&destination, imported)?, saved);
+    let prepared = destination.prepare_session_fork(imported, position)?;
+    let child = destination.fork_session(prepared)?;
+    destination.close_session(imported)?;
+    assert_eq!(workflow_file(&destination, child)?, saved);
+    for &token in expected.iter().skip(1).take(4) {
+        assert_eq!(
+            &*destination
+                .generate_in_session(child, tokens(&[2, 4, 3], 1))?
+                .token_ids,
+            &[token]
+        );
+    }
+    destination.close_session(child)?;
+    drop(destination);
+    assert_eq!(
+        manager.process_used(Tier::Host),
+        0,
+        "last worker/snapshot close releases retained metadata and payload owners"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "native-backend")]
+#[test]
+fn workflow_portable_declared_tokenizer_asset_uses_loaded_embedded_json_across_restart()
+-> anyhow::Result<()> {
+    mod fixture {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/build_tokenizer_source_package.rs"
+        ));
+    }
+    let original = native_random_component_package()?;
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm/tokenizer.json"),
+        original.path().join("tokenizer.json"),
+    )?;
+    let package = fixture::package(original.path(), true)?;
+    assert!(!package.path().join("tokenizer.json").exists());
+    let expected = native_component_stream_reference(package.path())?;
+    let mut source = portable_component_engine(package.path())?;
+    let owner = source.create_session()?;
+    assert_eq!(
+        &*source
+            .generate_in_session(owner, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[0]]
+    );
+    let saved = workflow_file(&source, owner)?;
+    let mut destination = portable_component_engine(package.path())?;
+    let target = destination.create_session()?;
+    // Both workers own the selected loaded tokenizer; saves must not fall back
+    // to tokenizer.json or re-open an edited/deleted container at export time.
+    std::fs::remove_file(package.path().join("assets/vocabulary.container"))?;
+    assert_eq!(workflow_file(&source, owner)?, saved);
+    destination.restore_workflow_session_state(target, &mut &saved[..], Default::default())?;
+    drop(source);
+    assert_eq!(workflow_file(&destination, target)?, saved);
+    assert_eq!(
+        &*destination
+            .generate_in_session(target, tokens(&[2, 4, 3], 1))?
+            .token_ids,
+        &[expected[1]]
+    );
     Ok(())
 }

@@ -280,14 +280,19 @@ pub(crate) struct WorkerRuntimeState {
     /// Per-session state living on the owning worker: §3.2 storage under §3.3
     /// access discipline, which is exactly what §3.3 says a conversation cell
     /// is.
-    pub(crate) session_state: RefCell<HashMap<(String, String), onnx_genai_ort::Value>>,
+    pub(crate) session_state:
+        RefCell<super::session_tables::SessionTable<(String, String), super::WorkflowStateValue>>,
     /// Durable effect cursors. Their payloads remain in the workflow's SSA
     /// working set; only this transaction-addressable progression is committed.
-    pub(crate) session_effects: RefCell<HashMap<(String, String), u64>>,
+    pub(crate) session_effects: RefCell<super::session_tables::SessionTable<(String, String), u64>>,
     /// Durable output heads, cursors, lineage and closure facts. Output values
     /// stay pass-local until the enclosing transaction commits.
-    pub(crate) session_outputs:
-        RefCell<HashMap<(String, String, super::OutputStreamId), CommittedOutputState>>,
+    pub(crate) session_outputs: RefCell<
+        super::session_tables::SessionTable<
+            (String, String, super::OutputStreamId),
+            CommittedOutputState,
+        >,
+    >,
     /// Keeps deferred publication owners bound to this exact worker, including
     /// across runtime moves and after its allocation would otherwise be reused.
     #[cfg(feature = "native-backend")]
@@ -319,11 +324,8 @@ pub(crate) struct WorkerRuntimeState {
     /// this before binding a continuation and must be rebuilt if another turn
     /// commits first.
     pub(crate) session_turn_versions: RefCell<HashMap<String, super::SessionTurnVersion>>,
-    /// Imported manifest/map capacity stays charged with its committed owner.
-    /// Payload Values and semantic capsules retain their own exact grants.
-    #[cfg(feature = "native-backend")]
-    pub(crate) portable_file_admissions:
-        RefCell<HashMap<String, crate::ProcessorExternalAdmission>>,
+    /// Actual owning Engine Host authority, shared with hosted worker clones.
+    pub(crate) session_allocation_scope: crate::ProcessorAllocationScope,
     /// Sibling interpreters over this package's loop re-authored for another
     /// iteration policy, built on first use and keyed by the policy.
     ///
@@ -357,17 +359,17 @@ pub(crate) struct WorkerRuntimeState {
 assert_not_impl_all!(WorkerRuntimeState: Send);
 assert_not_impl_all!(WorkerRuntimeState: Sync);
 
-impl Default for WorkerRuntimeState {
-    fn default() -> Self {
+impl WorkerRuntimeState {
+    pub(crate) fn new(session_allocation_scope: crate::ProcessorAllocationScope) -> Self {
         Self {
             component_bindings: RefCell::new(HashMap::new()),
             component_allocators: RefCell::new(HashMap::new()),
             component_outputs: RefCell::new(HashMap::new()),
             embedding_tables: RefCell::new(HashMap::new()),
             shared_initializers: RefCell::new(HashMap::new()),
-            session_state: RefCell::new(HashMap::new()),
-            session_effects: RefCell::new(HashMap::new()),
-            session_outputs: RefCell::new(HashMap::new()),
+            session_state: RefCell::new(super::session_tables::SessionTable::default()),
+            session_effects: RefCell::new(super::session_tables::SessionTable::default()),
+            session_outputs: RefCell::new(super::session_tables::SessionTable::default()),
             #[cfg(feature = "native-backend")]
             publication_origin: Rc::new(()),
             last_output_publications: Rc::new(RefCell::new(Vec::new())),
@@ -375,8 +377,7 @@ impl Default for WorkerRuntimeState {
             last_dflash_block_traces: RefCell::new(Vec::new()),
             session_leases: RefCell::new(HashSet::new()),
             session_turn_versions: RefCell::new(HashMap::new()),
-            #[cfg(feature = "native-backend")]
-            portable_file_admissions: RefCell::new(HashMap::new()),
+            session_allocation_scope,
             iteration_runtimes: RefCell::new(BTreeMap::new()),
             adapter_cache: RefCell::new(adapters::AdapterCache::default()),
             active_adapter_context: RefCell::new(None),

@@ -5,9 +5,12 @@ use super::NativeComponent;
 use crate::native_decode::node_state::{self, NativeNodeState};
 use anyhow::Context;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub(super) struct ComponentExecutionState {
     pub(super) entries: Vec<(String, Vec<NativeNodeState>)>,
+    // Descriptor backing drops before its funding.
+    pub(super) _metadata: Option<Arc<crate::ProcessorExternalAdmission>>,
 }
 
 pub(super) fn component_names(
@@ -29,11 +32,151 @@ pub(super) fn component_names(
     Ok(names)
 }
 
+pub(super) fn component_metadata_bound(
+    components: &HashMap<String, NativeComponent>,
+) -> anyhow::Result<u64> {
+    let mut bytes = 1024u64;
+    for (name, component) in components {
+        bytes = bytes
+            .checked_add(512)
+            .and_then(|n| n.checked_add((name.len() as u64).checked_mul(16)?))
+            .context("component metadata size overflows")?;
+        component
+            .session
+            .visit_initial_node_execution_states(|path, codec| {
+                let mut node = 512u64
+                    .checked_add(
+                        (codec.portable_schema().len() as u64)
+                            .checked_mul(16)
+                            .ok_or_else(|| {
+                                onnx_runtime_session::SessionError::Internal(
+                                    "codec identity size overflows".into(),
+                                )
+                            })?,
+                    )
+                    .ok_or_else(|| {
+                        onnx_runtime_session::SessionError::Internal(
+                            "node metadata size overflows".into(),
+                        )
+                    })?;
+                for step in path.graphs.iter() {
+                    node = node
+                        .checked_add(256)
+                        .and_then(|n| {
+                            n.checked_add((step.attribute.name.len() as u64).checked_mul(16)?)
+                        })
+                        .ok_or_else(|| {
+                            onnx_runtime_session::SessionError::Internal(
+                                "lexical metadata size overflows".into(),
+                            )
+                        })?;
+                }
+                bytes = bytes.checked_add(node).ok_or_else(|| {
+                    onnx_runtime_session::SessionError::Internal(
+                        "component metadata size overflows".into(),
+                    )
+                })?;
+                Ok(())
+            })?;
+    }
+    Ok(bytes)
+}
+
+/// Descriptor-only bound. Payloads have separate exact scope owners; lexical
+/// paths share the loaded registry. Node vectors reserve their exact inventory.
+pub(super) fn snapshot_metadata_bound(
+    components: &HashMap<String, NativeComponent>,
+) -> anyhow::Result<u64> {
+    let entry = std::mem::size_of::<(String, Vec<NativeNodeState>)>();
+    let mut bytes = components
+        .len()
+        .checked_mul(entry)
+        .and_then(|n| n.checked_add(std::mem::size_of::<ComponentExecutionState>()))
+        .and_then(|n| {
+            n.checked_add(
+                std::mem::size_of::<crate::ProcessorExternalAdmission>()
+                    + 2 * std::mem::size_of::<usize>(),
+            )
+        })
+        .context("Native component snapshot descriptor count overflows")?;
+    for (name, component) in components {
+        bytes = bytes
+            .checked_add(name.len())
+            .context("Native component name descriptor count overflows")?;
+        bytes = bytes
+            .checked_add(usize::try_from(
+                node_state::initial_capture_inventory(&component.session)?.descriptor_bytes()?,
+            )?)
+            .context("Native snapshot node descriptor bound overflows")?;
+    }
+    Ok(u64::try_from(bytes)?)
+}
+
 impl ComponentExecutionState {
+    pub(super) fn funded(
+        mut metadata: crate::ProcessorExternalAdmission,
+        // Parameters drop in reverse declaration order on an audit error:
+        // descriptor backing must go before its funding parameter.
+        entries: Vec<(String, Vec<NativeNodeState>)>,
+    ) -> anyhow::Result<Self> {
+        let mut bytes = entries
+            .capacity()
+            .checked_mul(std::mem::size_of::<(String, Vec<NativeNodeState>)>())
+            .and_then(|n| n.checked_add(std::mem::size_of::<Self>()))
+            .and_then(|n| {
+                n.checked_add(
+                    std::mem::size_of::<crate::ProcessorExternalAdmission>()
+                        + 2 * std::mem::size_of::<usize>(),
+                )
+            })
+            .context("Native retained component descriptor size overflows")?;
+        for (name, nodes) in &entries {
+            bytes = bytes
+                .checked_add(name.capacity())
+                .and_then(|n| {
+                    nodes
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<NativeNodeState>())
+                        .and_then(|v| n.checked_add(v))
+                })
+                .context("Native retained component entry capacity overflows")?;
+            for node in nodes {
+                bytes = bytes
+                    .checked_add(usize::try_from(node.descriptor_bytes()?)?)
+                    .context("Native retained codec schema capacity overflows")?;
+            }
+        }
+        let bytes = u64::try_from(bytes)?;
+        anyhow::ensure!(
+            bytes <= metadata.bytes(),
+            "Native component descriptor capacity {bytes} exceeds admitted {} bytes; capture with exact-capacity metadata backing",
+            metadata.bytes()
+        );
+        metadata.shrink_to(bytes);
+        Ok(Self {
+            entries,
+            _metadata: Some(Arc::new(metadata)),
+        })
+    }
+
     pub(super) fn capture(
         components: &mut HashMap<String, NativeComponent>,
         scope: &crate::ProcessorAllocationScope,
     ) -> anyhow::Result<Self> {
+        let metadata = scope.reserve_external(
+            snapshot_metadata_bound(components)?, crate::ProcessorAllocationRole::SemanticState,
+        ).context("admit complete Native component snapshot metadata before copying; release Host/process headroom")?;
+        let _temporary = scope
+            .reserve_external(
+                u64::try_from(
+                    components
+                        .len()
+                        .checked_mul(std::mem::size_of::<String>())
+                        .context("Native temporary name slots overflow")?,
+                )?,
+                crate::ProcessorAllocationRole::Scratch,
+            )
+            .context("admit temporary Native component name-index backing before capture")?;
         let names = component_names(components)?;
         let mut entries = Vec::new();
         entries
@@ -49,13 +192,27 @@ impl ComponentExecutionState {
             })?;
             entries.push((name, state));
         }
-        Ok(Self { entries })
+        Self::funded(metadata, entries)
     }
 
     pub(super) fn initial(
         components: &HashMap<String, NativeComponent>,
         scope: &crate::ProcessorAllocationScope,
     ) -> anyhow::Result<Self> {
+        let metadata = scope.reserve_external(
+            snapshot_metadata_bound(components)?, crate::ProcessorAllocationRole::SemanticState,
+        ).context("admit complete Native component snapshot metadata before copying; release Host/process headroom")?;
+        let _temporary = scope
+            .reserve_external(
+                u64::try_from(
+                    components
+                        .len()
+                        .checked_mul(std::mem::size_of::<String>())
+                        .context("Native temporary name slots overflow")?,
+                )?,
+                crate::ProcessorAllocationRole::Scratch,
+            )
+            .context("admit temporary Native component name-index backing before capture")?;
         let names = component_names(components)?;
         let mut entries = Vec::new();
         entries
@@ -68,7 +225,7 @@ impl ComponentExecutionState {
                 .with_context(|| format!("capture declared initial semantic state of Native workflow component '{name}' without rewinding live kernels"))?;
             entries.push((name, state));
         }
-        Ok(Self { entries })
+        Self::funded(metadata, entries)
     }
 
     pub(super) fn has_semantic_state(&self) -> bool {

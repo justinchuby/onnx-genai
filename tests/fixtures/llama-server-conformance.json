@@ -762,7 +762,9 @@
         "native_symbolic_squeeze_if",
         "native_symbolic_squeeze_loop",
         "native_symbolic_squeeze_empty_rejection",
-        "native_unresolved_dtype_error"
+        "native_unresolved_dtype_error",
+        "workflow_file_declared_tokenizer_asset",
+        "workflow_file_funding_fork"
       ],
       "remaining": [
         "Bounded independent Native CPU owner pools are now source-linked; device/multi-sequence persistence, shared KV/weights and undeclared composite/plugin multi-owner execution remain open. These definitions are not fresh final-revision runtime results. Explicitly mapped PEFT/GGUF scalar F32/F16/BF16 and GGUF Q8_0, Q4_0/Q4_1/Q5_0/Q5_1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K factors, including mixed A/B encodings and finite signed nonzero source alpha under schema1.21, have source-linked synthetic Native CPU/F32 computation definitions and HTTP generation/raw embedding cases. These definitions do not establish fresh full-matrix execution, general model import, all GGUF encodings or device fusion. Ordinary Native CPU automatic target discovery and request-owned application now have source-linked numerical/HTTP definitions. Broader models/devices, other packed-base formats, unproved fused/composite or nonordinary adapters and storage/computation/state permutations remain required work.",
@@ -10112,6 +10114,28 @@
       "required_features": [
         "native-backend"
       ]
+    },
+    "workflow_file_funding_fork": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "workflow_import_fork_metadata_is_funded_and_survives_source_close_and_worker_drop",
+      "execution_contract": "Source definition requiring positive discovery and exact revision-bound execution receipts. Synthetic ordinary Native CPU fixtures with explicit ORT reference only where stated; not all-model/device/RSS acceptance.",
+      "assertions": "New fork map/component descriptor copies require fresh Host/process admission; abandoned plans refund without ancestry accumulation, pressure failure leaves imported state unchanged, and child seeded continuation survives source-session/worker closure.",
+      "source_markers": []
+    },
+    "workflow_file_declared_tokenizer_asset": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/tests/workflow_session_continuation.rs",
+      "target": "test:workflow_session_continuation",
+      "test": "workflow_portable_declared_tokenizer_asset_uses_loaded_embedded_json_across_restart",
+      "execution_contract": "Source definition requiring positive discovery and exact revision-bound execution receipts. Synthetic ordinary Native CPU fixtures with explicit ORT reference only where stated; not all-model/device/RSS acceptance.",
+      "assertions": "Formal declared GGUF embedded Hugging Face tokenizer assets support complete workflow checkpoint identity and continuation without a standalone tokenizer.json; exports use loaded identity after the selected container is removed.",
+      "source_markers": []
     },
     "native_raw_detokenize": {
       "kind": "rust",

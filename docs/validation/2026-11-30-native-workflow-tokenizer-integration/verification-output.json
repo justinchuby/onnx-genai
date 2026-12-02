@@ -1,0 +1,26 @@
+{
+  "status": "verified",
+  "fresh_steps": 20,
+  "fresh_cohorts": 6,
+  "fresh_runtime": {
+    "passed": 1550,
+    "ignored": 1
+  },
+  "fresh_primary_strict": 4,
+  "projected_prior_cohorts": [
+    "session-library",
+    "native-squeeze",
+    "session-control-flow",
+    "session-packed-shape",
+    "shape-op-rules",
+    "shape-graphs",
+    "shape-scan-inline",
+    "cpu-movement"
+  ],
+  "typed_source_inputs": 9203,
+  "source_checked": true,
+  "new_parts": 1,
+  "new_members": 44,
+  "prior_new_members": 208,
+  "prior_older_members": 221
+}

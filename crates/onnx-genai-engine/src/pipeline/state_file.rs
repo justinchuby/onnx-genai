@@ -1,7 +1,7 @@
 //! Finite, package-bound workflow files. Decoding never publishes live state.
 use super::native_component::portable::ComponentStateLayout;
 use super::*;
-use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorExternalAdmission};
+use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -116,14 +116,14 @@ impl TensorLayout {
         &self,
         reader: &mut impl Read,
         scope: &ProcessorAllocationScope,
-    ) -> anyhow::Result<Value> {
+    ) -> anyhow::Result<super::WorkflowStateValue> {
         super::session_state_tensor::SessionStateTensor::read_from(
             reader,
             &self.shape,
             self.dtype()?,
             scope,
         )?
-        .into_value()
+        .into_state_value()
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -232,7 +232,6 @@ impl<R: Read> Read for PayloadReader<'_, R> {
 struct DecodedFile {
     maps: CommittedWorkflowSessionState,
     components: native_component::NativeComponentSnapshot,
-    metadata: ProcessorExternalAdmission,
     summary: WorkflowStateFileSummary,
 }
 
@@ -451,7 +450,11 @@ impl WorkflowRuntime {
                             legacy_event_sequence: state
                                 .legacy_event_sequence
                                 .map(|sequence| sequence.0),
-                            tensor: state.payload.as_ref().map(TensorLayout::of).transpose()?,
+                            tensor: state
+                                .payload
+                                .as_ref()
+                                .map(|value| TensorLayout::of(value))
+                                .transpose()?,
                         })
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?;
@@ -489,12 +492,7 @@ impl WorkflowRuntime {
             .filter(|(_, c)| c.transaction.required)
         {
             bytes = add(bytes, add(512, text(name)?)?)?;
-            if let Some(value) = self
-                .worker
-                .session_state
-                .borrow()
-                .get(&(session.to_string(), name.to_string()))
-            {
+            if let Some(value) = self.worker.session_state.borrow().get_cell(session, name) {
                 bytes = add(
                     bytes,
                     (value.shape().len() as u64)
@@ -676,8 +674,8 @@ impl WorkflowRuntime {
                 && total <= limits.max_bytes,
             "workflow file declares {manifest_len} manifest/{payload_len} payload bytes ({total} total), exceeding explicit limits; restore a bounded file or increase limits"
         );
-        let metadata = scope.reserve_external(manifest_len.checked_mul(32).context("workflow manifest metadata charge overflows")?, ProcessorAllocationRole::History)
-            .context("admit imported workflow metadata before reading; release retained state or increase Host/process headroom")?;
+        let metadata = std::sync::Arc::new(scope.reserve_external(manifest_len.checked_mul(32).context("workflow manifest metadata charge overflows")?, ProcessorAllocationRole::History)
+            .context("admit imported workflow metadata before reading; release retained state or increase Host/process headroom")?);
         let mut json = scope.allocate::<u8>(
             usize::try_from(manifest_len)?,
             ProcessorAllocationRole::Scratch,
@@ -693,6 +691,36 @@ impl WorkflowRuntime {
             "workflow payload length differs from complete manifest inventory; restore an intact file"
         );
         self.validate_file_manifest(&manifest)?;
+        let cell_slots = manifest
+            .cells
+            .iter()
+            .filter(|cell| cell.tensor.is_some())
+            .count();
+        let (output_slots, copied_names) =
+            manifest
+                .outputs
+                .iter()
+                .try_fold((0usize, 0u64), |(slots, names), output| {
+                    let count = output.streams.len();
+                    let slots = slots
+                        .checked_add(count)
+                        .context("expanded workflow output inventory overflows")?;
+                    let copied = u64::try_from(output.name.len())?
+                        .checked_mul(u64::try_from(count)?)
+                        .context("expanded workflow output-name copies overflow")?;
+                    Ok::<_, anyhow::Error>((
+                        slots,
+                        names
+                            .checked_add(copied)
+                            .context("expanded workflow name inventory overflows")?,
+                    ))
+                })?;
+        // Raw JSON size does not bound streams * output-name length. Admit
+        // these actual new vectors/copies before any tensor or kernel payload.
+        let fresh = scope.reserve_external(
+            CommittedWorkflowSessionState::metadata_bytes(cell_slots, 0, output_slots, copied_names)?,
+            ProcessorAllocationRole::History,
+        ).context("admit expanded workflow import descriptors before payload reads; reduce stream/name inventory or release Host headroom")?;
         let mut hash = Sha256::new();
         hash.update(header);
         hash.update(json.as_slice());
@@ -703,7 +731,9 @@ impl WorkflowRuntime {
             hash,
         };
         let mut semantic_state = Vec::new();
-        semantic_state.try_reserve_exact(manifest.cells.len()).context("reserve imported workflow cells before payload reads; release Host memory and retry")?;
+        semantic_state.try_reserve_exact(cell_slots).context(
+            "reserve imported workflow cells before payload reads; release Host memory and retry",
+        )?;
         for cell in manifest.cells {
             if let Some(tensor) = cell.tensor {
                 semantic_state.push((cell.name, tensor.read(&mut payload, scope)?));
@@ -723,11 +753,13 @@ impl WorkflowRuntime {
             }
         }
         let mut outputs = Vec::new();
+        outputs
+            .try_reserve_exact(output_slots)
+            .context("reserve pre-admitted complete imported output inventory")?;
         for output in manifest.outputs {
             for stream in output.streams {
-                outputs.try_reserve(1).context("reserve imported workflow output stream before reading payload; release Host memory and retry")?;
                 outputs.push((
-                    output.name.clone(),
+                    super::session_tables::owned_string(&output.name)?,
                     OutputStreamId(stream.stream),
                     turn_transaction::CommittedOutputState {
                         head: stream.head,
@@ -743,13 +775,14 @@ impl WorkflowRuntime {
                 ));
             }
         }
-        let components = self
+        let mut components = self
             .backend
             .native_components
             .as_ref()
             .context("Native workflow components disappeared")?
             .borrow_mut()
             .read_portable_snapshot(manifest.components, &mut payload)?;
+        components.retain_imported_metadata(std::sync::Arc::clone(&metadata));
         anyhow::ensure!(
             payload.remaining == 0,
             "workflow codec did not consume the complete declared payload; restore the original format"
@@ -774,14 +807,15 @@ impl WorkflowRuntime {
             "workflow state file contains trailing bytes; provide exactly one complete file"
         );
         Ok(DecodedFile {
-            maps: CommittedWorkflowSessionState {
+            maps: CommittedWorkflowSessionState::fund_imported(
+                fresh,
+                metadata,
                 semantic_state,
-                effects: manifest.effects,
+                manifest.effects,
                 outputs,
-                turn_version: 0,
-            },
+                0,
+            )?,
             components,
-            metadata,
             summary: WorkflowStateFileSummary {
                 logical_tokens: manifest.logical_tokens,
                 materialized_tokens: None,
@@ -813,21 +847,10 @@ impl WorkflowRuntime {
         // Sole integration seam for the pre-admitted incarnation token supplied
         // by the workflow version authority. No file epoch enters this call.
         let version = self.prepare_session_replacement_version(target)?;
-        let mut metadata_key = String::new();
-        metadata_key.try_reserve_exact(target.len()).context("reserve workflow file destination identity before publication; release Host memory and retry")?;
-        metadata_key.push_str(target);
-        self.worker
-            .portable_file_admissions
-            .borrow_mut()
-            .try_reserve(1).context("reserve workflow file admission owner before publication; release Host memory and retry")?;
         decoded.maps.install(&self.worker, target, version)?;
         components
             .borrow_mut()
             .publish_portable_replacement(prepared);
-        self.worker
-            .portable_file_admissions
-            .borrow_mut()
-            .insert(metadata_key, decoded.metadata);
         Ok(decoded.summary)
     }
 }

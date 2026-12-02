@@ -8,7 +8,23 @@ pub(crate) struct PreparedComponentFork {
     snapshot: NativeComponentSnapshot,
 }
 
-fn copy_state(saved: &ComponentExecutionState) -> anyhow::Result<ComponentExecutionState> {
+impl NativeComponentSnapshot {
+    pub(crate) fn retain_imported_metadata(
+        &mut self,
+        metadata: std::sync::Arc<crate::ProcessorExternalAdmission>,
+    ) {
+        self.0._metadata = Some(metadata);
+    }
+}
+
+fn copy_state(
+    saved: &ComponentExecutionState,
+    components: &std::collections::HashMap<String, super::NativeComponent>,
+    scope: &crate::ProcessorAllocationScope,
+) -> anyhow::Result<ComponentExecutionState> {
+    let metadata = scope.reserve_external(
+        super::state::snapshot_metadata_bound(components)?, crate::ProcessorAllocationRole::SemanticState,
+    ).context("admit new Native component fork descriptor copies before allocating; release Host/process headroom")?;
     let mut entries = Vec::new();
     entries
         .try_reserve_exact(saved.entries.len())
@@ -30,7 +46,7 @@ fn copy_state(saved: &ComponentExecutionState) -> anyhow::Result<ComponentExecut
         }
         entries.push((owned_name, copied));
     }
-    Ok(ComponentExecutionState { entries })
+    ComponentExecutionState::funded(metadata, entries)
 }
 
 impl NativeComponentSet {
@@ -64,7 +80,7 @@ impl NativeComponentSet {
             ComponentExecutionState::capture(components, &scope)?
         } else if let Some(saved) = semantic_owners.dormant.get(owner) {
             saved.validate(components)?;
-            copy_state(saved)?
+            copy_state(saved, components, &scope)?
         } else {
             ComponentExecutionState::initial(components, &scope)?
         };

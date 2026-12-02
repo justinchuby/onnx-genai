@@ -4033,7 +4033,18 @@ mod tests {
         // NegativeLogLikelihoodLoss adds opset 12, 13, and 22 entries.
         // Det and ReverseSequence add one registration each, while MaxUnpool
         // adds three schema-version registrations.
-        // The private Softmax-first routed MoE adds one registration.
+        // The typed softmax-first routed-MoE fusion adds one runtime-domain
+        // registration beyond the previously counted private routed-MoE entry.
+        assert_eq!(
+            reg.keys()
+                .filter(|key| {
+                    key.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+                        && key.op_type == onnx_runtime_ir::routed_moe::softmax_first::OP
+                })
+                .map(|key| key.since_version)
+                .collect::<Vec<_>>(),
+            [1],
+        );
         assert_eq!(
             reg.len(),
             PHASE1_OPS.len()

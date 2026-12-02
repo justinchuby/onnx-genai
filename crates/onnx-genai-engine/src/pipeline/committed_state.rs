@@ -3,22 +3,153 @@
 use super::{
     OutputStreamId, runtime_state::WorkerRuntimeState, turn_transaction::CommittedOutputState,
 };
-use anyhow::Context;
-use onnx_genai_ort::Value;
+use std::sync::Arc;
+
+pub(super) struct WorkflowSnapshotFunding {
+    _raw: Option<Arc<crate::ProcessorExternalAdmission>>,
+    _fresh: crate::ProcessorExternalAdmission,
+}
+
+impl WorkflowSnapshotFunding {
+    pub(super) fn captured(fresh: crate::ProcessorExternalAdmission) -> Arc<Self> {
+        Arc::new(Self {
+            _raw: None,
+            _fresh: fresh,
+        })
+    }
+}
 
 pub(crate) struct CommittedWorkflowSessionState {
-    pub(super) semantic_state: Vec<(String, Value)>,
+    pub(super) semantic_state: Vec<(String, super::WorkflowStateValue)>,
     pub(super) effects: Vec<(String, u64)>,
     pub(super) outputs: Vec<(String, OutputStreamId, CommittedOutputState)>,
     pub(super) turn_version: u64,
-}
-fn key(session: &str) -> anyhow::Result<String> {
-    let mut key = String::new();
-    key.try_reserve_exact(session.len()).context("reserve workflow destination identity before state publication; release Host memory and retry")?;
-    key.push_str(session);
-    Ok(key)
+    pub(super) metadata: Arc<WorkflowSnapshotFunding>,
 }
 impl CommittedWorkflowSessionState {
+    pub(super) fn metadata_bytes(
+        cells: usize,
+        effects: usize,
+        outputs: usize,
+        names: u64,
+    ) -> anyhow::Result<u64> {
+        Self::metadata_bytes_for(std::mem::size_of::<Self>(), cells, effects, outputs, names)
+    }
+    pub(super) fn metadata_bytes_for(
+        wrapper: usize,
+        cells: usize,
+        effects: usize,
+        outputs: usize,
+        names: u64,
+    ) -> anyhow::Result<u64> {
+        use anyhow::Context;
+        let header = (2 * std::mem::size_of::<usize>())
+            .checked_next_multiple_of(std::mem::align_of::<WorkflowSnapshotFunding>())
+            .context("workflow snapshot funding Arc header alignment overflows")?;
+        let fixed = wrapper
+            .checked_add(std::mem::size_of::<WorkflowSnapshotFunding>())
+            .and_then(|n| n.checked_add(header))
+            .and_then(|n| {
+                n.checked_add(
+                    cells.checked_mul(std::mem::size_of::<(String, super::WorkflowStateValue)>())?,
+                )
+            })
+            .and_then(|n| n.checked_add(effects.checked_mul(std::mem::size_of::<(String, u64)>())?))
+            .and_then(|n| {
+                n.checked_add(outputs.checked_mul(std::mem::size_of::<(
+                    String,
+                    OutputStreamId,
+                    CommittedOutputState,
+                )>())?)
+            })
+            .context(
+                "workflow snapshot descriptor capacity overflows; reduce the session inventory",
+            )?;
+        u64::try_from(fixed)?
+            .checked_add(names)
+            .context("workflow snapshot name capacity overflows")
+    }
+    pub(super) fn fund_captured(
+        mut funding: crate::ProcessorExternalAdmission,
+        semantic_state: Vec<(String, super::WorkflowStateValue)>,
+        effects: Vec<(String, u64)>,
+        outputs: Vec<(String, OutputStreamId, CommittedOutputState)>,
+        turn_version: u64,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let mut names = 0u64;
+        for name in semantic_state
+            .iter()
+            .map(|(name, _)| name)
+            .chain(effects.iter().map(|(name, _)| name))
+            .chain(
+                outputs
+                    .iter()
+                    .flat_map(|(name, stream, _)| [name, &stream.0]),
+            )
+        {
+            names = names
+                .checked_add(u64::try_from(name.capacity())?)
+                .context("workflow captured name capacity overflows")?;
+        }
+        let actual = Self::metadata_bytes(
+            semantic_state.capacity(),
+            effects.capacity(),
+            outputs.capacity(),
+            names,
+        )?;
+        anyhow::ensure!(
+            actual <= funding.bytes(),
+            "workflow captured descriptor capacity {actual} exceeds its admitted {} bytes; use exact-capacity state vectors and names",
+            funding.bytes()
+        );
+        funding.shrink_to(actual);
+        Ok(Self {
+            semantic_state,
+            effects,
+            outputs,
+            turn_version,
+            metadata: Arc::new(WorkflowSnapshotFunding {
+                _raw: None,
+                _fresh: funding,
+            }),
+        })
+    }
+    #[cfg(feature = "native-backend")]
+    pub(super) fn fund_imported(
+        mut fresh: crate::ProcessorExternalAdmission,
+        raw: Arc<crate::ProcessorExternalAdmission>,
+        semantic_state: Vec<(String, super::WorkflowStateValue)>,
+        effects: Vec<(String, u64)>,
+        outputs: Vec<(String, OutputStreamId, CommittedOutputState)>,
+        turn_version: u64,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        // Cell/effect/stream names and the effects Vec are moved from the
+        // parsed manifest. Only per-stream output names are fresh copies.
+        let names = outputs.iter().try_fold(0u64, |bytes, (name, _, _)| {
+            bytes
+                .checked_add(u64::try_from(name.capacity())?)
+                .context("expanded workflow output-name capacity overflows")
+        })?;
+        let actual = Self::metadata_bytes(semantic_state.capacity(), 0, outputs.capacity(), names)?;
+        anyhow::ensure!(
+            actual <= fresh.bytes(),
+            "expanded workflow import metadata capacity {actual} exceeds admitted {} bytes; use exact-capacity import vectors and output names",
+            fresh.bytes()
+        );
+        fresh.shrink_to(actual);
+        Ok(Self {
+            semantic_state,
+            effects,
+            outputs,
+            turn_version,
+            metadata: Arc::new(WorkflowSnapshotFunding {
+                _raw: Some(raw),
+                _fresh: fresh,
+            }),
+        })
+    }
     /// The caller validates package contracts and chooses the destination
     /// version/incarnation. All keys, vectors and table capacity are staged
     /// before any old target entry is removed; other sessions are untouched.
@@ -29,45 +160,53 @@ impl CommittedWorkflowSessionState {
         version: super::PreparedSessionVersionReplacement<'_>,
     ) -> anyhow::Result<()> {
         version.ensure_target(worker, target)?;
-        let mut states = Vec::new();
-        states
-            .try_reserve_exact(self.semantic_state.len())
-            .context("reserve staged workflow state entries before publication")?;
+        let scope = &worker.session_allocation_scope;
+        let mut states = super::session_tables::StagedSessionWrites::new(scope);
         for (name, value) in self.semantic_state {
-            states.push(((key(target)?, name), value));
+            states.push(
+                super::session_tables::PreparedSessionKey::rekey_cell(
+                    Arc::clone(&self.metadata),
+                    scope,
+                    target,
+                    name,
+                )?,
+                value,
+            )?;
         }
-        let mut effects = Vec::new();
-        effects
-            .try_reserve_exact(self.effects.len())
-            .context("reserve staged workflow effect entries before publication")?;
+        let mut effects = super::session_tables::StagedSessionWrites::new(scope);
         for (name, cursor) in self.effects {
-            effects.push(((key(target)?, name), cursor));
+            effects.push(
+                super::session_tables::PreparedSessionKey::rekey_cell(
+                    Arc::clone(&self.metadata),
+                    scope,
+                    target,
+                    name,
+                )?,
+                cursor,
+            )?;
         }
-        let mut outputs = Vec::new();
-        outputs
-            .try_reserve_exact(self.outputs.len())
-            .context("reserve staged workflow output entries before publication")?;
-        for (name, stream, state) in self.outputs {
-            outputs.push(((key(target)?, name, stream), state));
+        let mut outputs = super::session_tables::StagedSessionWrites::new(scope);
+        for (name, stream, value) in self.outputs {
+            outputs.push(
+                super::session_tables::PreparedSessionKey::rekey_output(
+                    Arc::clone(&self.metadata),
+                    scope,
+                    target,
+                    name,
+                    stream,
+                )?,
+                value,
+            )?;
         }
         let mut state_map = worker.session_state.borrow_mut();
         let mut effect_map = worker.session_effects.borrow_mut();
         let mut output_map = worker.session_outputs.borrow_mut();
-        state_map
-            .try_reserve(states.len())
-            .context("reserve workflow state table before replacing the committed boundary")?;
-        effect_map
-            .try_reserve(effects.len())
-            .context("reserve workflow effect table before replacing the committed boundary")?;
-        output_map
-            .try_reserve(outputs.len())
-            .context("reserve workflow output table before replacing the committed boundary")?;
-        state_map.retain(|(session, _), _| session != target);
-        effect_map.retain(|(session, _), _| session != target);
-        output_map.retain(|(session, _, _), _| session != target);
-        state_map.extend(states);
-        effect_map.extend(effects);
-        output_map.extend(outputs);
+        let states = state_map.prepare(states)?;
+        let effects = effect_map.prepare(effects)?;
+        let outputs = output_map.prepare(outputs)?;
+        states.publish_replacing(|(session, _), _| session != target);
+        effects.publish_replacing(|(session, _), _| session != target);
+        outputs.publish_replacing(|(session, _, _), _| session != target);
         version.publish();
         Ok(())
     }
@@ -75,13 +214,36 @@ impl CommittedWorkflowSessionState {
 
 #[cfg(test)]
 mod tests {
+    use super::super::session_tables::{PreparedSessionKey, StagedSessionWrites};
     use super::*;
-    fn scalar(value: i64) -> Value {
-        Value::from_vec_i64(vec![value], &[]).unwrap()
+    use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
+    use onnx_genai_ort::Value;
+    fn scalar(scope: &ProcessorAllocationScope, value: i64) -> super::super::WorkflowStateValue {
+        super::super::WorkflowStateValue::capture(
+            &Value::from_vec_i64(vec![value], &[]).unwrap(),
+            scope,
+        )
+        .unwrap()
     }
-    fn snapshot() -> CommittedWorkflowSessionState {
+    fn snapshot(scope: &ProcessorAllocationScope) -> CommittedWorkflowSessionState {
+        let bytes = std::mem::size_of::<CommittedWorkflowSessionState>()
+            + std::mem::size_of::<(String, super::super::WorkflowStateValue)>()
+            + std::mem::size_of::<(String, u64)>()
+            + std::mem::size_of::<(String, OutputStreamId, CommittedOutputState)>()
+            + ["state", "effect", "output", "stream"]
+                .iter()
+                .map(|name| name.len())
+                .sum::<usize>()
+            + std::mem::size_of::<WorkflowSnapshotFunding>()
+            + 2 * std::mem::size_of::<usize>();
+        let metadata = Arc::new(WorkflowSnapshotFunding {
+            _raw: None,
+            _fresh: scope
+                .reserve_external(bytes as u64, ProcessorAllocationRole::History)
+                .unwrap(),
+        });
         CommittedWorkflowSessionState {
-            semantic_state: vec![("state".into(), scalar(41))],
+            semantic_state: vec![("state".into(), scalar(scope, 41))],
             effects: vec![("effect".into(), 17)],
             outputs: vec![(
                 "output".into(),
@@ -92,40 +254,73 @@ mod tests {
                     lineage: 3,
                     closed: true,
                     legacy_event_sequence: None,
-                    payload: Some(scalar(53)),
+                    payload: Some(scalar(scope, 53)),
                 },
             )],
             turn_version: 19,
+            metadata,
         }
+    }
+    fn put_state(worker: &WorkerRuntimeState, session: &str, cell: &str, value: i64) {
+        let scope = &worker.session_allocation_scope;
+        let mut writes = StagedSessionWrites::new(scope);
+        writes
+            .push(
+                PreparedSessionKey::cell(scope, session, cell).unwrap(),
+                scalar(scope, value),
+            )
+            .unwrap();
+        worker
+            .session_state
+            .borrow_mut()
+            .prepare(writes)
+            .unwrap()
+            .publish();
+    }
+    fn put_effect(worker: &WorkerRuntimeState, session: &str, effect: &str, value: u64) {
+        let scope = &worker.session_allocation_scope;
+        let mut writes = StagedSessionWrites::new(scope);
+        writes
+            .push(
+                PreparedSessionKey::cell(scope, session, effect).unwrap(),
+                value,
+            )
+            .unwrap();
+        worker
+            .session_effects
+            .borrow_mut()
+            .prepare(writes)
+            .unwrap()
+            .publish();
     }
     #[test]
     fn replacement_preserves_effect_output_facts_and_other_session_owners() {
-        let worker = WorkerRuntimeState::default();
+        let scope = ProcessorAllocationScope::standalone(1024 * 1024);
+        let worker = WorkerRuntimeState::new(scope.clone());
+        put_state(&worker, "target", "stale", 1);
+        put_state(&worker, "other", "kept", 2);
+        put_effect(&worker, "target", "stale", 1);
+        put_effect(&worker, "other", "kept", 2);
+        let mut outputs = StagedSessionWrites::new(&scope);
+        outputs
+            .push(
+                PreparedSessionKey::output(
+                    &scope,
+                    "target",
+                    "stale",
+                    &OutputStreamId("old".into()),
+                )
+                .unwrap(),
+                CommittedOutputState::default(),
+            )
+            .unwrap();
         worker
-            .session_state
+            .session_outputs
             .borrow_mut()
-            .insert(("target".into(), "stale".into()), scalar(1));
-        worker
-            .session_state
-            .borrow_mut()
-            .insert(("other".into(), "kept".into()), scalar(2));
-        worker
-            .session_effects
-            .borrow_mut()
-            .insert(("target".into(), "stale".into()), 1);
-        worker
-            .session_effects
-            .borrow_mut()
-            .insert(("other".into(), "kept".into()), 2);
-        worker.session_outputs.borrow_mut().insert(
-            (
-                "target".into(),
-                "stale".into(),
-                OutputStreamId("old".into()),
-            ),
-            CommittedOutputState::default(),
-        );
-        let state = snapshot();
+            .prepare(outputs)
+            .unwrap()
+            .publish();
+        let state = snapshot(&scope);
         let version = super::super::PreparedSessionVersionReplacement::prepare(
             &worker,
             "target",
@@ -167,15 +362,13 @@ mod tests {
     }
     #[test]
     fn active_target_refuses_before_any_committed_map_changes() {
-        let worker = WorkerRuntimeState::default();
+        let scope = ProcessorAllocationScope::standalone(1024 * 1024);
+        let worker = WorkerRuntimeState::new(scope);
         worker.session_leases.borrow_mut().insert("busy".into());
-        worker
-            .session_state
-            .borrow_mut()
-            .insert(("busy".into(), "before".into()), scalar(23));
+        put_state(&worker, "busy", "before", 23);
         let error =
             match super::super::PreparedSessionVersionReplacement::prepare(&worker, "busy", 20) {
-                Ok(_) => panic!("an active destination must refuse before replacement admission"),
+                Ok(_) => panic!("active destination must refuse before replacement admission"),
                 Err(error) => error,
             };
         assert!(format!("{error:#}").contains("active turn"));

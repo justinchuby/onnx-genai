@@ -30,43 +30,18 @@ struct ExecutionBoundary {
     portable_identity: Option<[u8; 32]>,
 }
 
-struct CaptureInventory {
-    descriptors: u64,
-    name_slots: u64,
-}
-impl CaptureInventory {
-    fn new(components: usize) -> anyhow::Result<Self> {
-        let slots = components
-            .checked_mul(std::mem::size_of::<(
-                String,
-                Vec<node_state::NativeNodeState>,
-            )>())
-            .context("Native graph snapshot component inventory size overflow")?;
-        let descriptors = slots
-            .checked_add(std::mem::size_of::<ExecutionBoundary>())
-            .context("Native graph snapshot descriptor size overflow")?;
-        let name_slots = components
-            .checked_mul(std::mem::size_of::<String>())
-            .context("Native graph snapshot temporary name inventory size overflow")?;
-        Ok(Self {
-            descriptors: u64::try_from(descriptors)?,
-            name_slots: u64::try_from(name_slots)?,
-        })
-    }
-    fn add(&mut self, name: &str, nodes: node_state::NodeCaptureInventory) -> anyhow::Result<()> {
-        let node_bytes = nodes.descriptor_bytes()?;
-        self.descriptors = self
-            .descriptors
-            .checked_add(u64::try_from(name.len())?)
-            .and_then(|bytes| bytes.checked_add(node_bytes))
-            .context(
-                "Native graph snapshot node/name descriptor size overflow; reduce graph state",
-            )?;
-        Ok(())
-    }
+fn boundary_wrapper_bytes() -> anyhow::Result<u64> {
+    // ComponentExecutionState's own admission covers its inline value and all
+    // descriptor backing. This admission covers only the surrounding boundary.
+    Ok(u64::try_from(
+        std::mem::size_of::<ExecutionBoundary>() - std::mem::size_of::<ComponentExecutionState>(),
+    )?)
 }
 
 fn retained_descriptor_bytes(state: &ComponentExecutionState) -> anyhow::Result<u64> {
+    if state._metadata.is_some() {
+        return boundary_wrapper_bytes();
+    }
     let mut bytes = state
         .entries
         .capacity()
@@ -121,17 +96,26 @@ impl NativeGraphExecutionState {
     }
 
     pub(crate) fn bytes(&self) -> anyhow::Result<u64> {
-        self.0
-            .state
-            .entries
-            .iter()
-            .try_fold(self.0.descriptors.bytes(), |bytes, (_, nodes)| {
+        self.0.state.entries.iter().try_fold(
+            self.0
+                .descriptors
+                .bytes()
+                .checked_add(
+                    self.0
+                        .state
+                        ._metadata
+                        .as_ref()
+                        .map_or(0, |funding| funding.bytes()),
+                )
+                .context("Native graph descriptor funding size overflow")?,
+            |bytes, (_, nodes)| {
                 nodes.iter().try_fold(bytes, |bytes, node| {
                     bytes
                         .checked_add(u64::try_from(node.payload_len())?)
                         .context("Native graph snapshot semantic payload size overflow")
                 })
-            })
+            },
+        )
     }
 }
 
@@ -189,15 +173,14 @@ impl NativeComponentSet {
     pub(crate) fn capture_execution_state(&mut self) -> anyhow::Result<NativeGraphExecutionState> {
         self.require_execution_boundary()?;
         let scope = self.semantic_payload_scope()?.clone();
-        let mut inventory = CaptureInventory::new(self.components.len())?;
-        for (name, component) in &mut self.components {
-            inventory.add(name, node_state::capture_inventory(&mut component.session)?)?;
-        }
-        let descriptors = scope.reserve_external(inventory.descriptors, ProcessorAllocationRole::SemanticState)
-            .context("admit complete Native graph snapshot descriptor backing before capture; release Host headroom")?;
-        let _temporary = scope
-            .reserve_external(inventory.name_slots, ProcessorAllocationRole::Scratch)
-            .context("admit temporary Native graph snapshot name inventory before capture")?;
+        let descriptors = scope
+            .reserve_external(
+                boundary_wrapper_bytes()?,
+                ProcessorAllocationRole::SemanticState,
+            )
+            .context(
+                "admit Native graph snapshot boundary before capture; release Host headroom",
+            )?;
         let state = ComponentExecutionState::capture(&mut self.components, &scope)?;
         self.own_execution_boundary(descriptors, state)
     }
@@ -206,22 +189,12 @@ impl NativeComponentSet {
     pub(crate) fn initial_execution_state(&self) -> anyhow::Result<NativeGraphExecutionState> {
         self.require_execution_boundary()?;
         let scope = self.semantic_payload_scope()?;
-        let mut inventory = CaptureInventory::new(self.components.len())?;
-        for (name, component) in &self.components {
-            inventory.add(
-                name,
-                node_state::initial_capture_inventory(&component.session)?,
-            )?;
-        }
         let descriptors = scope
             .reserve_external(
-                inventory.descriptors,
+                boundary_wrapper_bytes()?,
                 ProcessorAllocationRole::SemanticState,
             )
-            .context("admit initial Native graph snapshot descriptors; release Host headroom")?;
-        let _temporary = scope
-            .reserve_external(inventory.name_slots, ProcessorAllocationRole::Scratch)
-            .context("admit temporary initial Native graph snapshot name inventory")?;
+            .context("admit initial Native graph snapshot boundary; release Host headroom")?;
         let state = ComponentExecutionState::initial(&self.components, scope)?;
         self.own_execution_boundary(descriptors, state)
     }
@@ -460,9 +433,10 @@ impl NativeProposerGraph {
             std::ptr::eq(self, validated.owner),
             "Native proposer graph payload proof belongs to another loaded head; validate its complete layout against this proposer before reading"
         );
-        let ValidatedNativeGraphPortableLayout {
-            layout, metadata, ..
-        } = validated;
+        // Bind funding first so later layout/proof backing drops before it on
+        // every early error path, as well as after successful state handoff.
+        let metadata = validated.metadata;
+        let layout = validated.layout;
         let mut physical = self.locked_components()?;
         physical.require_execution_boundary()?;
         // A sealed proof is consumed, and current complete inventory is checked
@@ -494,7 +468,10 @@ impl NativeProposerGraph {
             }
             entries.push((component.name, states));
         }
-        let state = ComponentExecutionState { entries };
+        let state = ComponentExecutionState {
+            entries,
+            _metadata: None,
+        };
         state
             .validate(&mut physical.components.components)
             .context(
@@ -680,10 +657,9 @@ graph {
         set.restore_execution_state(&state)?;
         manager.set_process_limit(Tier::Host, used)?;
         let error = set.capture_execution_state().unwrap_err();
-        assert!(
-            format!("{error:#}")
-                .contains("admit complete Native graph snapshot descriptor backing")
-        );
+        assert!(format!("{error:#}").contains(
+            "admit Native graph snapshot boundary before capture; release Host headroom"
+        ));
         assert_eq!(manager.process_used(Tier::Host), used);
         manager.set_process_limit(Tier::Host, 1024 * 1024)?;
         assert_eq!(

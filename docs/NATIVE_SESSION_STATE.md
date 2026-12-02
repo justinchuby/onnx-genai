@@ -52,9 +52,17 @@ allocator/process owners; the ordinary target still uses its configured payload
 policy and conservative legacy snapshot quota. Imported read-container,
 canonical/generated and parsed-manifest grants remain distinct and live until
 their last backing owner; the read quota is not a claim of exact allocator/RSS
-reconciliation. Worker-wide publication tables/keys and complete ordinary Host
-payload governance remain separate unfinished work.
+reconciliation. Complete ordinary Host payload governance remains separate
+unfinished work.
 
+Workflow shared committed maps retain one admission for each actual table allocation,
+including empty capacity retained after reset or a later preparation failure.
+New session/name key copies and local durable tensor descriptors receive separate
+admissions; occupied updates retain the original key backing and its owner.
+This admission covers the three committed cell/effect/output tables across all
+writers. It does not establish complete Host accounting for other worker binding
+and allocator caches, version/lease registries, protocol collections, trace queues
+or provider-private metadata; those collection owners remain separate open work.
 
 The content identity covers the ONNX model, referenced external weight regions
 (including nested graphs, sparse tensors and local functions), external compiled
@@ -257,12 +265,15 @@ the next turn materializes the imported capsule through the existing component
 transaction. A different active conversation remains unchanged. The destination
 receives the local checked next version and a fresh incarnation through the
 single pre-admitted replacement token; no file epoch can authorize an old plan.
-Reset and close release imported metadata and payload admissions.
+Reset and close release the removed session's imported metadata and payload
+admissions. Shared table buckets remain admitted while the worker still owns
+their allocation, including empty capacity after reset; replacing that allocation
+or dropping the final worker releases its bucket admission.
 
 Both APIs take streams rather than paths. Callers must stage writes, finish any
 required synchronization, then atomically publish their file. Failed I/O can
-leave partial writer output but does not change the live conversation. Decoder
-`NXRTST03` files and workflow `NXRTWF01` files have distinct participant contracts
+leave partial writer output but does not change the live conversation. Target/proposer
+`NXRTNC01` files and workflow `NXRTWF01` files have distinct participant contracts
 and are not interchangeable with each other or llama.cpp binary prompt caches.
 
 This profile requires complete ordinary Native CPU participants on a

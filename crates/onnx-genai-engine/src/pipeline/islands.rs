@@ -2593,6 +2593,7 @@ pipeline:
             crate::MemoryStrategyPlan::unknown(0, None, "inferred island admission test"),
             models,
             None,
+            crate::ProcessorAllocationScope::standalone(16 * 1024 * 1024),
         )
         .unwrap();
         let request = crate::pipeline::PipelineGenerateRequest::new(crate::GenerateRequest::new(

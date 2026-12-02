@@ -980,7 +980,7 @@ impl WorkflowRuntime {
             .worker
             .session_state
             .borrow()
-            .get(&(session_id.to_string(), cell.to_string()))
+            .get_cell(session_id, cell)
         {
             Some(value) => continuation_tokens(value)
                 .with_context(|| format!("session state '{cell}' is not a conversation"))?,
@@ -1866,6 +1866,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 &session_effects,
                 &session_outputs,
                 publication_mode,
+                &engine.worker.session_allocation_scope,
             )
         };
         let mut transaction = transaction?;
@@ -1881,6 +1882,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             workflow,
             output_baselines,
             transaction.publication_mode(),
+            &engine.worker.session_allocation_scope,
         )?);
         let begin_error = host
             .as_deref_mut()
@@ -1918,8 +1920,8 @@ impl<'a> WorkflowExecutionPlan<'a> {
                         .worker
                         .session_state
                         .borrow()
-                        .get(&(session_id.to_string(), cell.to_string()))
-                        .map(clone_value)
+                        .get_cell(session_id, cell)
+                        .map(|value| clone_value(value))
                         .transpose()?
                     else {
                         continue;
@@ -2127,9 +2129,11 @@ impl<'a> WorkflowExecutionPlan<'a> {
                         })?)?
                     }
                 };
-                transaction.stage_state(resolved.identity.clone(), value)?;
+                transaction.stage_state(resolved.identity.clone(), &value)?;
             }
-            let mut advisory_updates = Vec::new();
+            let mut advisory_updates = super::session_tables::StagedSessionWrites::new(
+                &engine.worker.session_allocation_scope,
+            );
             if let Some(session_id) = self.session_id.as_ref() {
                 for (cell, resolved) in state_plan
                     .session_cells()
@@ -2157,14 +2161,14 @@ impl<'a> WorkflowExecutionPlan<'a> {
                                 )
                             })?
                     };
-                    advisory_updates.push((
-                        (session_id.clone(), cell.to_string()),
-                        clone_value(values.get(value_ref).with_context(|| {
-                            format!(
-                                "advisory session state '{cell}' has no final value '{value_ref}'"
-                            )
-                        })?)?,
-                    ));
+                    let source = values.get(value_ref).with_context(|| {
+                        format!("advisory session state '{cell}' has no final value '{value_ref}'")
+                    })?;
+                    let scope = &engine.worker.session_allocation_scope;
+                    advisory_updates.push(
+                        super::session_tables::PreparedSessionKey::cell(scope, session_id, cell)?,
+                        super::WorkflowStateValue::capture(source, scope)?,
+                    )?;
                 }
             }
             transaction.stage_effects()?;
@@ -2186,6 +2190,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 &mut session_state,
                 &mut session_effects,
                 &mut session_outputs,
+                advisory_updates,
             )?;
             #[cfg(feature = "native-backend")]
             if let Some(turn) = component_turn.as_mut() {
@@ -2194,7 +2199,6 @@ impl<'a> WorkflowExecutionPlan<'a> {
             if let Some(version) = version_advance.take() {
                 version.commit();
             }
-            session_state.extend(advisory_updates);
             Ok(outcome)
         })();
         let commit_outcome = match staged_commit {
@@ -7969,6 +7973,7 @@ steps:
                 None,
             ),
             None,
+            crate::ProcessorAllocationScope::standalone(16 * 1024 * 1024),
         )
         .expect("test runtime")
     }
@@ -10120,6 +10125,9 @@ impl PreparedNativePublications {
             &mut runtime.worker.session_state.borrow_mut(),
             &mut runtime.worker.session_effects.borrow_mut(),
             &mut runtime.worker.session_outputs.borrow_mut(),
+            super::session_tables::StagedSessionWrites::new(
+                &runtime.worker.session_allocation_scope,
+            ),
         )?;
         self.turn.resolved = true;
         self.journal.record_commit(&outcome)?;
@@ -10294,12 +10302,14 @@ impl WorkflowGenerationCursor {
             &runtime.worker.session_effects.borrow(),
             &runtime.worker.session_outputs.borrow(),
             TurnPublicationMode::CommitOnly,
+            &runtime.worker.session_allocation_scope,
         )?;
         let journal = OutputPublicationJournal::new_with_publication_mode(
             transaction.id(),
             &runtime.plan.workflow,
             transaction.output_baselines()?,
             transaction.publication_mode(),
+            &runtime.worker.session_allocation_scope,
         )?;
         let turn = NativeResponsePublicationTurn {
             transaction,

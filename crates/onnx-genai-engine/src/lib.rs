@@ -249,8 +249,8 @@ pub use pipeline::{
     EncodedAudio, GenerationBoundary, GenerationCancelled, GenerationControl, GenerationStopReason,
     PipelineGenerateRequest, PipelineTensors, RowPlan, RowScopedState, RowTable,
     StagedOutputCheckpoint, StagedOutputObservation, StagedOutputObservationError,
-    ToolCallStagedOutputObserver, WorkflowSessionCheckpoint, is_missing_required_input,
-    select_portable_adapter_source, validate_pipeline_backend_request,
+    ToolCallStagedOutputObserver, WorkflowSessionCheckpoint, WorkflowStateValue,
+    is_missing_required_input, select_portable_adapter_source, validate_pipeline_backend_request,
 };
 pub use sampling::{CategoricalSampler, GreedySampler, Sampler};
 pub use speculative::{

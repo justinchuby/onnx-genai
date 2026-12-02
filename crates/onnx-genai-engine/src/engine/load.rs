@@ -511,6 +511,7 @@ impl Engine {
         metadata: &InferenceMetadata,
         decode_backend: EngineDecodeBackend,
         memory_strategy_plan: &MemoryStrategyPlan,
+        governor: &EngineResourceGovernor,
     ) -> anyhow::Result<Box<crate::pipeline::WorkflowRuntime>> {
         let workflow = metadata
             .pipeline
@@ -550,6 +551,10 @@ impl Engine {
             memory_strategy_plan.clone(),
             models,
             metadata.speculative.clone(),
+            crate::ProcessorAllocationScope::external_host(
+                std::sync::Arc::new(governor.memory().clone()),
+                &governor.process_memory_manager(),
+            )?,
         )?))
     }
 
@@ -971,6 +976,7 @@ impl Engine {
             &metadata,
             decode_backend,
             &memory_strategy_plan,
+            &governor,
         )?;
         Ok(Self {
             session_fork_origin: SessionForkOrigin::new(),
@@ -1890,6 +1896,7 @@ impl Engine {
             &metadata,
             EngineDecodeBackend::Native,
             &memory_strategy_plan,
+            &governor,
         )?;
         Ok(Self {
             session_fork_origin: SessionForkOrigin::new(),

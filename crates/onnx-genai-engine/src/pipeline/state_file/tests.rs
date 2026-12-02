@@ -112,11 +112,13 @@ fn boundary(
         &runtime.worker.session_effects.borrow(),
         &runtime.worker.session_outputs.borrow(),
         TurnPublicationMode::CommitOnly,
+        &runtime.worker.session_allocation_scope,
     )?;
     let mut journal = OutputPublicationJournal::new(
         transaction.id(),
         runtime.workflow_spec(),
         transaction.output_baselines()?,
+        &runtime.worker.session_allocation_scope,
     )?;
     action(&mut journal)?;
     transaction.stage_effects()?;
@@ -126,6 +128,9 @@ fn boundary(
         &mut runtime.worker.session_state.borrow_mut(),
         &mut runtime.worker.session_effects.borrow_mut(),
         &mut runtime.worker.session_outputs.borrow_mut(),
+        super::super::session_tables::StagedSessionWrites::new(
+            &runtime.worker.session_allocation_scope,
+        ),
     )?;
     advance.commit();
     journal.record_commit(&outcome)?;
@@ -389,11 +394,13 @@ fn abort_legacy(engine: &Engine, owner: SessionId) -> anyhow::Result<()> {
         &runtime.worker.session_effects.borrow(),
         &runtime.worker.session_outputs.borrow(),
         TurnPublicationMode::CommitOnly,
+        &runtime.worker.session_allocation_scope,
     )?;
     let mut journal = OutputPublicationJournal::new(
         transaction.id(),
         runtime.workflow_spec(),
         transaction.output_baselines()?,
+        &runtime.worker.session_allocation_scope,
     )?;
     journal.publish(
         "legacy",
@@ -529,6 +536,204 @@ fn workflow_file_and_fork_preserve_mixed_legacy_allocators_payload_and_abort_bas
         file(&source, child)?,
         saved,
         "the fork child's allocator remains independent"
+    );
+    Ok(())
+}
+
+#[test]
+fn expanded_output_names_are_admitted_before_any_payload_read() -> anyhow::Result<()> {
+    let package = package(false)?;
+    let name = format!("wide_{}", "x".repeat(16 * 1024));
+    let path = package.path().join("inference_metadata.yaml");
+    let mut metadata: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+    metadata["pipeline"]["workflow"]["outputs"].as_mapping_mut().unwrap().insert(
+        serde_yaml::Value::String(name.clone()),
+        serde_yaml::from_str("contract: {dtype: int64, shape: [items]}\nrole: tensor\nstage: pre_adapter\nfamily: {kind: revisions, version: '1'}\n")?,
+    );
+    std::fs::write(path, serde_yaml::to_string(&metadata)?)?;
+    let mut source = engine(package.path())?;
+    let owner = source.create_session()?;
+    boundary(&source, owner, |journal| {
+        for index in 0..64 {
+            journal.publish(
+                &name,
+                Some(&format!("stream-{index:03}")),
+                &WorkflowEmitMode::Append,
+                Some(value(&[])?),
+            )?;
+        }
+        Ok(())
+    })?;
+    let saved = file(&source, owner)?;
+    let manifest_len = u64::from_le_bytes(saved[40..48].try_into()?);
+    let manifest: Manifest =
+        serde_json::from_slice(&saved[56..56 + usize::try_from(manifest_len)?])?;
+    let cells = manifest
+        .cells
+        .iter()
+        .filter(|cell| cell.tensor.is_some())
+        .count();
+    let streams = manifest
+        .outputs
+        .iter()
+        .map(|output| output.streams.len())
+        .sum();
+    let copied_names = manifest.outputs.iter().try_fold(0u64, |total, output| {
+        total
+            .checked_add(
+                u64::try_from(output.name.len())?
+                    .checked_mul(u64::try_from(output.streams.len())?)
+                    .context("test name product overflow")?,
+            )
+            .context("test name sum overflow")
+    })?;
+    assert!(
+        copied_names > manifest_len,
+        "one encoded name expands into many distinct owned names"
+    );
+    let expanded = CommittedWorkflowSessionState::metadata_bytes(cells, 0, streams, copied_names)?;
+    let budget = manifest_len
+        .checked_mul(33)
+        .and_then(|raw| raw.checked_add(expanded - 1))
+        .context("test metadata budget overflow")?;
+    let scope = ProcessorAllocationScope::standalone(budget);
+    let before = file(&source, owner)?;
+    let mut reader = std::io::Cursor::new(&saved);
+    let error = match source
+        .workflow
+        .decode_session_file(&mut reader, Default::default(), &scope)
+    {
+        Err(error) => error,
+        Ok(_) => anyhow::bail!(
+            "expanded import descriptor pressure unexpectedly decoded the complete file"
+        ),
+    };
+    assert!(
+        format!("{error:#}").contains("expanded workflow import descriptors"),
+        "{error:#}"
+    );
+    assert_eq!(
+        reader.position(),
+        56 + manifest_len,
+        "no tensor or component payload is consumed before the expanded descriptor admission"
+    );
+    assert_eq!(
+        scope
+            .memory_governor()
+            .used(onnx_runtime_memory_api::Tier::Host),
+        0
+    );
+    assert_eq!(
+        file(&source, owner)?,
+        before,
+        "failed decoding leaves actual live workflow state unchanged"
+    );
+    let scope = ProcessorAllocationScope::standalone(64 * 1024 * 1024);
+    let decoded = source.workflow.decode_session_file(
+        &mut std::io::Cursor::new(&saved),
+        Default::default(),
+        &scope,
+    )?;
+    assert!(
+        scope
+            .memory_governor()
+            .used(onnx_runtime_memory_api::Tier::Host)
+            >= expanded
+    );
+    drop(decoded);
+    assert_eq!(
+        scope
+            .memory_governor()
+            .used(onnx_runtime_memory_api::Tier::Host),
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn real_worker_reset_keeps_actual_table_capacity_admitted_until_worker_drop() -> anyhow::Result<()>
+{
+    use onnx_runtime_memory_api::Tier;
+    let package = package(false)?;
+    let mut engine = engine(package.path())?;
+    let owner = engine.create_session()?;
+    let scope = engine.workflow.worker.session_allocation_scope.clone();
+    let manager = engine.governor().process_memory_manager();
+    let model_baseline = manager.process_used(Tier::Host);
+    engine
+        .workflow
+        .seed_session_conversation(&owner.to_string(), &[2, 4, 3])?;
+    boundary(&engine, owner, |journal| {
+        journal.publish(
+            "materialized",
+            None,
+            &WorkflowEmitMode::Replace,
+            Some(value(&[7])?),
+        )
+    })?;
+    let worker = &engine.workflow.worker;
+    let capacities = (
+        worker.session_state.borrow().capacity(),
+        worker.session_effects.borrow().capacity(),
+        worker.session_outputs.borrow().capacity(),
+    );
+    assert!(capacities.0 > 0 && capacities.1 > 0 && capacities.2 > 0);
+    let buckets = worker.session_state.borrow().retained_capacity_bytes()
+        + worker.session_effects.borrow().retained_capacity_bytes()
+        + worker.session_outputs.borrow().retained_capacity_bytes();
+    assert!(buckets > 0);
+    engine.reset_session(owner)?;
+    let worker = &engine.workflow.worker;
+    assert!(worker.session_state.borrow().is_empty());
+    assert!(worker.session_effects.borrow().is_empty());
+    assert!(worker.session_outputs.borrow().is_empty());
+    let retained = (
+        worker.session_state.borrow().capacity(),
+        worker.session_effects.borrow().capacity(),
+        worker.session_outputs.borrow().capacity(),
+    );
+    assert_eq!(
+        retained, capacities,
+        "reset clears tombstones while keeping the original paid-for allocation reusable"
+    );
+    assert_eq!(
+        worker.session_state.borrow().retained_capacity_bytes()
+            + worker.session_effects.borrow().retained_capacity_bytes()
+            + worker.session_outputs.borrow().retained_capacity_bytes(),
+        buckets
+    );
+    assert!(
+        manager.process_used(Tier::Host) >= buckets,
+        "retained empty table allocations cannot receive an early quota refund"
+    );
+    assert_eq!(
+        manager.process_used(Tier::Host),
+        model_baseline
+            .checked_add(buckets)
+            .context("test worker ledger overflows")?,
+        "reset retains exactly the actual table bucket grants above the unchanged loaded-model baseline"
+    );
+    let blocker = scope.reserve_external(
+        scope.memory_governor().available(Tier::Host),
+        ProcessorAllocationRole::Scratch,
+    )?;
+    assert!(
+        super::super::session_tables::PreparedSessionKey::cell(
+            &scope,
+            &owner.to_string(),
+            "fresh-key"
+        )
+        .is_err(),
+        "a fresh key copy cannot reuse a retained bucket's existing grant"
+    );
+    drop(blocker);
+    engine.close_session(owner)?;
+    assert!(manager.process_used(Tier::Host) >= buckets);
+    drop(engine);
+    assert_eq!(
+        manager.process_used(Tier::Host),
+        0,
+        "the final actual worker drop releases its retained bucket owners"
     );
     Ok(())
 }
