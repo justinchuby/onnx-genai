@@ -134,6 +134,7 @@ struct BindingRetirement {
 /// This grants lifetime only, never permission to read or mutate the bytes.
 /// Clone only when installing/replacing a native cache entry; invocation paths
 /// borrow the existing lease. The caller must preserve completion barriers.
+#[repr(transparent)]
 #[derive(Clone, Debug)]
 pub struct PersistentInputBacking(Arc<TensorBackingOwner>);
 
@@ -156,6 +157,27 @@ impl PersistentInputBacking {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+// SAFETY: only retain_input_backing constructs this private-field wrapper,
+// after verifying the exact managed owner and provider's lifetime stability
+// proof. Every retained clone keeps that same owner/allocator/retirement state.
+unsafe impl onnx_runtime_ep_api::RetainedInputBacking for PersistentInputBacking {
+    fn identity(&self) -> onnx_runtime_memory_api::AllocationIdentity {
+        self.identity()
+    }
+    fn device(&self) -> DeviceId {
+        self.device()
+    }
+    fn base(&self) -> onnx_runtime_ep_api::DevicePtr {
+        onnx_runtime_ep_api::DevicePtr(self.0.buffer().as_ptr())
+    }
+    fn len(&self) -> usize {
+        self.len()
+    }
+    fn retain(&self) -> Box<dyn onnx_runtime_ep_api::RetainedInputBacking> {
+        Box::new(self.clone())
     }
 }
 
@@ -468,7 +490,7 @@ pub struct DeviceIoBinding {
     /// at a fixed, capture-stable address as the record cursor grows.
     fixed_physical_strides: bool,
     buffer: Option<DeviceBuffer>,
-    retained_owner: Option<Arc<TensorBackingOwner>>,
+    retained_owner: Option<PersistentInputBacking>,
     allocator: Arc<dyn ExecutionProvider>,
     transfer_stats: DeviceBindingTransferStats,
     /// Most recent graph generation that captured this address. A stale token
@@ -675,7 +697,7 @@ impl DeviceIoBinding {
     /// still requires the binding's normal exclusive/synchronous protocol.
     pub fn retain_input_backing(&mut self) -> Result<PersistentInputBacking> {
         if let Some(owner) = &self.retained_owner {
-            return Ok(PersistentInputBacking(Arc::clone(owner)));
+            return Ok(owner.clone());
         }
         let reason = if self.buffer().managed_owner().is_none() {
             Some(
@@ -724,8 +746,17 @@ impl DeviceIoBinding {
             }),
         });
         self.buffer = Some(alias);
-        self.retained_owner = Some(Arc::clone(&owner));
+        self.retained_owner = Some(PersistentInputBacking(Arc::clone(&owner)));
         Ok(PersistentInputBacking(owner))
+    }
+
+    /// Borrow the already-promoted owner; never promote or clone in dispatch.
+    pub(crate) fn borrowed_input_backing(
+        &self,
+    ) -> Option<&dyn onnx_runtime_ep_api::RetainedInputBacking> {
+        self.retained_owner
+            .as_ref()
+            .map(|owner| owner as &dyn onnx_runtime_ep_api::RetainedInputBacking)
     }
 
     fn require_mutable_mapping(&self) -> Result<()> {
@@ -814,6 +845,7 @@ impl DeviceIoBinding {
             .or_else(|| {
                 self.retained_owner.as_ref().and_then(|owner| {
                     owner
+                        .0
                         .binding_retirement
                         .as_ref()
                         .map(|retirement| &retirement.registration)
@@ -1245,7 +1277,7 @@ impl DeviceIoBinding {
 
     pub(crate) fn buffer(&self) -> &DeviceBuffer {
         if let Some(owner) = &self.retained_owner {
-            owner.buffer()
+            owner.0.buffer()
         } else {
             self.buffer
                 .as_ref()
@@ -1337,6 +1369,7 @@ impl Drop for DeviceIoBinding {
             if let Some(owner) = self.retained_owner.take() {
                 if !safe_to_release {
                     owner
+                        .0
                         .binding_retirement
                         .as_ref()
                         .expect("retained binding has retirement state")

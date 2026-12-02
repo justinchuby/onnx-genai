@@ -101,7 +101,8 @@ pub use provider::{
 };
 pub use registry::{EpRegistry, ExpertProgramBuilder, KernelFactory, OpKey, OpRegistry};
 pub use tensor::{
-    DevicePtr, DevicePtrMut, ExternalMmapRegion, TensorBacking, TensorMut, TensorView,
+    DevicePtr, DevicePtrMut, ExternalMmapRegion, RetainedInputBacking, TensorBacking, TensorMut,
+    TensorView,
 };
 pub use weight::{
     AdmissionPolicyInput, EvictionClass, ExecutionProviderCapabilities, ExpertWeightGroup,
