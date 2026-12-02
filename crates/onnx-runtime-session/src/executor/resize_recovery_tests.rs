@@ -334,9 +334,9 @@ fn shared_old_owner_survives_denied_resize_and_external_view_survives_replacemen
     run(&mut executor, &[2.0, 5.0]);
     let original = executor.buffers.remove(&middle).unwrap();
     let provider: Arc<dyn ExecutionProvider> = ep.clone();
-    let shared = SharedTensorBuffer::new(provider, original);
+    let shared = TensorBackingOwner::new(provider, original);
     let external = Arc::clone(&shared);
-    executor.buffers.insert(middle, shared.alias());
+    executor.buffers.insert(middle, shared.read_only_alias());
     executor.shared_buffers.insert(middle, shared);
     let blocker = ep.allocate(96, 64).unwrap();
     assert_eq!(ep.used(), 112);
@@ -375,17 +375,17 @@ fn promote(
     executor: &mut Executor,
     ep: &Arc<ManagedCpu>,
     value: ValueId,
-) -> Arc<SharedTensorBuffer> {
+) -> Arc<TensorBackingOwner> {
     let original = executor.buffers.remove(&value).unwrap();
     let provider: Arc<dyn ExecutionProvider> = ep.clone();
-    let shared = SharedTensorBuffer::new(provider, original);
+    let shared = TensorBackingOwner::new(provider, original);
     let external = Arc::clone(&shared);
-    executor.buffers.insert(value, shared.alias());
+    executor.buffers.insert(value, shared.read_only_alias());
     executor.shared_buffers.insert(value, shared);
     external
 }
 
-fn read_pair(ep: &ManagedCpu, storage: &SharedTensorBuffer) -> [f32; 2] {
+fn read_pair(ep: &ManagedCpu, storage: &TensorBackingOwner) -> [f32; 2] {
     let mut bytes = [0_u8; 8];
     ep.copy_to_host(storage.buffer(), &mut bytes).unwrap();
     [
