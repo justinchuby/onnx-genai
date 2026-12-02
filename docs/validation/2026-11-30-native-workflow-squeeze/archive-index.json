@@ -1,0 +1,1327 @@
+{
+  "scope": "Closed raw local execution and correction witnesses, not universal model/device/release/RSS acceptance. No missing historical execution-time binary SHA is invented.",
+  "receipt": "nxrt-squeeze-symbolic-final-r6-receipt.json",
+  "receipt_sha256": "c5a7fa594b98268d37d2af78f587f45f2052c4343a653d7d2b0edeaff8eddc8b",
+  "snapshot": "nxrt-squeeze-symbolic-final-r6-source.json",
+  "snapshot_sha256": "81c3bb31312d4fb062d72d6b9e9e5a17e462035fc9d6ca7ccff830f6a9058ba6",
+  "historical_materials": {
+    "scope": "Existing unchanged6755 archives are historical; no current-source execution is inferred. Original maintained compiler binaries remain external SHA-indexed copies.",
+    "index": "docs/validation/2026-11-30-workflow-portable-files/archive-index.json",
+    "index_sha256": "1b400e52155f85eda14829dc4f79d498fe7641894a4baa5aeb95291666c19b2b",
+    "parts": [
+      {
+        "path": "docs/validation/2026-11-30-workflow-portable-files/materials-01.tar.gz",
+        "sha256": "51dee40f4e9489be7ba7d2e19c5ca0b0bd78293d50fca85c36d61a3343f4366c",
+        "bytes": 1196326
+      },
+      {
+        "path": "docs/validation/2026-11-30-workflow-portable-files/materials-02.tar.gz",
+        "sha256": "569d2277bd30bc883996491ec5260b1425fd96fa700c21dc3eeca178ed5659e7",
+        "bytes": 1499062
+      },
+      {
+        "path": "docs/validation/2026-11-30-workflow-portable-files/materials-03.tar.gz",
+        "sha256": "f47efa98cbbb94aeac4e2cd70dfcadd3e6b38f3f053b6b1bcf1caa4f5054bb50",
+        "bytes": 1477101
+      },
+      {
+        "path": "docs/validation/2026-11-30-workflow-portable-files/materials-04.tar.gz",
+        "sha256": "92e0ddb96746e58dde7aac1b757f97020d728a4e7d199f052ded89f443c5d719",
+        "bytes": 1085252
+      },
+      {
+        "path": "docs/validation/2026-11-30-workflow-portable-files/materials-05.tar.gz",
+        "sha256": "af2b086f85db9aa5e186f61c0be24ed927ecd55b8368a60208d8f856aee5ffca",
+        "bytes": 1272347
+      },
+      {
+        "path": "docs/validation/2026-11-30-workflow-portable-files/materials-06.tar.gz",
+        "sha256": "1f1aa1dc3ffaf2af68bee9d88bae76c11d86f49ca696507239f9f4d8dbd13a49",
+        "bytes": 1286512
+      },
+      {
+        "path": "docs/validation/2026-11-30-workflow-portable-files/materials-07.tar.gz",
+        "sha256": "5c12e057e2b1c92f2d8645b3f0e881a313b3110cd13d969bb6bf802c1fabb16b",
+        "bytes": 224153
+      }
+    ]
+  },
+  "parts": [
+    {
+      "path": "materials-01.tar.gz",
+      "bytes": 1371582,
+      "sha256": "70f990bd5a27342de9807f1ab7b2105208fd3fc165c7758334ef0f20d7dbe2fa",
+      "members": [
+        {
+          "name": "nxrt-hostlock-authority-20261130.json",
+          "original_path": "/private/tmp/nxrt-hostlock-authority-20261130.json",
+          "bytes": 1367,
+          "sha256": "a1740c12d3e3fcfb02226d45c1c462d85e409ff43ec558f18900907262d9e3c2"
+        },
+        {
+          "name": "nxrt-lora-nested-sequential-outcomes.py",
+          "original_path": "/private/tmp/nxrt-lora-nested-sequential-outcomes.py",
+          "bytes": 3677,
+          "sha256": "4b517a1099c058d746911edb568b78b2b02fc7af9618ae351a5068c0695efa3a"
+        },
+        {
+          "name": "nxrt-model-preset-output-profile.toml",
+          "original_path": "/private/tmp/nxrt-model-preset-output-profile.toml",
+          "bytes": 117,
+          "sha256": "fa51e641eaece2550eee2d07baf51c0275f5b802cdb165ad8abdfa050ca0a440"
+        },
+        {
+          "name": "nxrt-regex-hostlock-20261130.py",
+          "original_path": "/private/tmp/nxrt-regex-hostlock-20261130.py",
+          "bytes": 2481,
+          "sha256": "38d96193116e105c24c2869b88329f9f841d05e68f47f0f8b5604df6a37405cb"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-build-evidence.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-build-evidence.py",
+          "bytes": 4638,
+          "sha256": "48c62314f26be7e4e69eae417b6d5014d5992c56d6afb99a03cb1136c2ec0ebf"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-canonical-addition-projection.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-canonical-addition-projection.json",
+          "bytes": 638,
+          "sha256": "c6c7adafc0944e32b375b5544714fff540e4346373f9817df3e918d6db3b4b9e"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-canonical-main-8c9-projection.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-canonical-main-8c9-projection.json",
+          "bytes": 562,
+          "sha256": "62f351da71fccced35b7f0d42eb60045bf84cd15899bba23f8a36f7e4ef9cb5f"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-canonical-main-b260-6755-projection.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-canonical-main-b260-6755-projection.json",
+          "bytes": 1682,
+          "sha256": "d21143e380ebe55043cd4e7bfed58ba908580110ed9c8bc0200bf3f87b33413d"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-existing-material-projection.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-existing-material-projection.json",
+          "bytes": 1822,
+          "sha256": "6b0e83119e768f69d6a65db5ea597db70c66678e2f14878c1ba193018fda6115"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-portable-source-parity.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-portable-source-parity.json",
+          "bytes": 1203,
+          "sha256": "c85c0e266ce5b4792105bba81fa20be6b2acf197c48b3222455aa2b7ce3bbcda"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-pr-body-draft.md",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-pr-body-draft.md",
+          "bytes": 4626,
+          "sha256": "4bf07c0bb1d8a510970c3d8d323ab5815638ceabd19884f9ecda7b5c94f0f952"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r4-actual-rust-version.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r4-actual-rust-version.log",
+          "bytes": 192,
+          "sha256": "bd38eb565e393486255b35ff1f74e9dc7ca87425f1febb798b9dd042159a833a"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r4-format.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r4-format.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r4-native-squeeze-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r4-native-squeeze-discovery.log",
+          "bytes": 869,
+          "sha256": "0fe1e5baf8ec8203e4c78383abec7757c9d87ead4ed4de33e38622cc32ab85a0"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r4-native-squeeze-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r4-native-squeeze-execution.log",
+          "bytes": 422,
+          "sha256": "019e9d742c9b7dd327b35257d2de989b139f9b4f44c3cd73c6d868e35f015199"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r4-official-onnx-oracle.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r4-official-onnx-oracle.log",
+          "bytes": 3471,
+          "sha256": "35267f53e50dd82214bd7f67c90fb71804f3230b3d764219d68e2fa3f066cf5c"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r4-original-wip.tar.gz",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r4-original-wip.tar.gz",
+          "bytes": 218858,
+          "sha256": "962a3d55933b2d33608fb1f3a562662567268de7a6120616585d3507d4c7b682"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r4-receipt.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r4-receipt.json",
+          "bytes": 66652,
+          "sha256": "e6738113f0e853283ae9465d2677822282c456d562f4c1fb8c5d8454d29e69d4"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r4-restored-original-portable-source.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r4-restored-original-portable-source.log",
+          "bytes": 1203,
+          "sha256": "c85c0e266ce5b4792105bba81fa20be6b2acf197c48b3222455aa2b7ce3bbcda"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r4-session-library-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r4-session-library-discovery.log",
+          "bytes": 47723,
+          "sha256": "18e9a7e52c11fcec4f0a60b45b877758eb069d0c3a1cee3d91246676897f6c8e"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r4-session-library-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r4-session-library-execution.log",
+          "bytes": 56482,
+          "sha256": "e4eacce1094d733cde1c90a5f91a935c19d9dfc42e95e39bcb5b1c76bbc767ab"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r4-source-preservation.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r4-source-preservation.json",
+          "bytes": 1348,
+          "sha256": "dc98495ed6431bc22d854d76398d32f06b4c60fd4231e857f18a9d46d2467dd2"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r4-source.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r4-source.json",
+          "bytes": 2005160,
+          "sha256": "0bb9ac19916eceac86cd8d00d91bba12db35eca16a8de13f371616ca07b9b55f"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r4-workflow-all-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r4-workflow-all-discovery.log",
+          "bytes": 6947,
+          "sha256": "74e7ef5c651e7f60c61755d9aaac0b95c82ee26c019290b1d52a5ace929cc8bf"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r4-workflow-all-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r4-workflow-all-execution.log",
+          "bytes": 3077,
+          "sha256": "544bbb559fe94928202c1d5c6a675bb53420e550addb35741267548f0d7f7400"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r4.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r4.py",
+          "bytes": 9326,
+          "sha256": "f426e5f6745cbacb8ff87f89001e180df5da3c2b90f2005144dfe50788db6d29"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-actual-rust-version.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-actual-rust-version.log",
+          "bytes": 192,
+          "sha256": "bd38eb565e393486255b35ff1f74e9dc7ca87425f1febb798b9dd042159a833a"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-format.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-format.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-native-library-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-native-library-discovery.log",
+          "bytes": 142156,
+          "sha256": "8d9de002f5cd8bfd1e658bf53ae61720f9616b5d7f34d9ab1cf82cdd4b11f992"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-native-library-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-native-library-execution.log",
+          "bytes": 152810,
+          "sha256": "be678944e376bdff39676eb24b5c249bc2e9054c656f1f96eb1e82fa0e6d7ee2"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-native-squeeze-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-native-squeeze-discovery.log",
+          "bytes": 620,
+          "sha256": "4806d6b19e4ebb77b96d5a50add7efb267006186ba7925945c34b89d7a2c0d4d"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-native-squeeze-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-native-squeeze-execution.log",
+          "bytes": 422,
+          "sha256": "019e9d742c9b7dd327b35257d2de989b139f9b4f44c3cd73c6d868e35f015199"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-official-onnx-oracle.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-official-onnx-oracle.log",
+          "bytes": 3471,
+          "sha256": "35267f53e50dd82214bd7f67c90fb71804f3230b3d764219d68e2fa3f066cf5c"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-original-wip.tar.gz",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-original-wip.tar.gz",
+          "bytes": 440904,
+          "sha256": "3cbfa8bea3be5bf3396b7c7e12685ae7b69337d377e99ce2acd79bd59a3073e3"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-receipt.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-receipt.json",
+          "bytes": 442609,
+          "sha256": "96eda43db1685d50ee38d399ca1c48aee8ae4f5f8c6401abb326ecf0f24add29"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-restored-original-portable-source.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-restored-original-portable-source.log",
+          "bytes": 1203,
+          "sha256": "c85c0e266ce5b4792105bba81fa20be6b2acf197c48b3222455aa2b7ce3bbcda"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-session-control-flow-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-session-control-flow-discovery.log",
+          "bytes": 2071,
+          "sha256": "c7bfd6e2a4699a88d2f5b3cf86f871e2708deeffdbb213de0806f8f5570b2307"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-session-control-flow-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-session-control-flow-execution.log",
+          "bytes": 2032,
+          "sha256": "0c46328d5063bd193b91d76bfce1a4b06ae5e8ab099871bc70de9d62c12e08bf"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-session-library-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-session-library-discovery.log",
+          "bytes": 47723,
+          "sha256": "7467cfde52f5d70746f09826ee1aac4ea66b43540efc4a95f44f723ffbf3a54f"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-session-library-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-session-library-execution.log",
+          "bytes": 50614,
+          "sha256": "c9385e037dde0d228567a86a96932f4aa4dc80efc635ad00bde3239da65c35aa"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-session-packed-shape-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-session-packed-shape-discovery.log",
+          "bytes": 689,
+          "sha256": "e11b44505f9a53f9de1e67156b45f72acbb508848a17d3d3ed6a2218eb3f114d"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-session-packed-shape-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-session-packed-shape-execution.log",
+          "bytes": 507,
+          "sha256": "bd485e0ea738168e6896e2ba9ab4295f708745605704fd81a1244d2676951fc5"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-shape-op-rules-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-shape-op-rules-discovery.log",
+          "bytes": 17164,
+          "sha256": "0d1f0e7dffdb2c50b9c86a995ad43de73b724d0e4e3e0d60fd5c39575daa3e61"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-shape-op-rules-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-shape-op-rules-execution.log",
+          "bytes": 20685,
+          "sha256": "d4c6e7119b21dc62a03331ea4654b5e56f70afa64866f2fb301a5f4c815e887e"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-source-preservation.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-source-preservation.json",
+          "bytes": 2178,
+          "sha256": "2f6347e7761b2e778d3085600bb3b1695d92cb28979f2eacba3b40162b998159"
+        }
+      ]
+    },
+    {
+      "path": "materials-02.tar.gz",
+      "bytes": 1165568,
+      "sha256": "ac48ea7045b774dbfc9e1a68a45c50b81647a5e0c827dff1edf53c34780127d2",
+      "members": [
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-source.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-source.json",
+          "bytes": 2005160,
+          "sha256": "39be023f350fb423c9384dd87f38e6968d184b6a090d65b48ba4932e8046f408"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-workflow-all-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-workflow-all-discovery.log",
+          "bytes": 3216,
+          "sha256": "ff5313e535d376d1f8c11b7d732bee3a5fd193ea14a54d2653719db8af91cf8b"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5-workflow-all-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5-workflow-all-execution.log",
+          "bytes": 3077,
+          "sha256": "ab696fba668b19d04ec5af953b59cfc3ea4811db7902b5c56c9b7f440e00d530"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r5.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r5.py",
+          "bytes": 9454,
+          "sha256": "76f2da648af08b60a65782d1c49ff638ec70ae4b55edfe6aad7310e9ad9ab1ef"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-0-onnx-runtime-ir-strict.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-0-onnx-runtime-ir-strict.log",
+          "bytes": 492,
+          "sha256": "0723c81d70b908731250c24be2e2e9031bac3013f01d0c53d591c7c41b7fbcf0"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-1-onnx-runtime-shape-inference-strict.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-1-onnx-runtime-shape-inference-strict.log",
+          "bytes": 202,
+          "sha256": "eae62a2d83a218de36be91b57a6e2c2309dc5704965ac6a4ce2c1ff70cc231f6"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-2-onnx-runtime-ep-cpu-strict.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-2-onnx-runtime-ep-cpu-strict.log",
+          "bytes": 1938,
+          "sha256": "153f385b2b0bbabe69a4c8a4497bbfc12ad77b44956cdcd42df5ced48afc02e5"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-3-onnx-runtime-session-strict.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-3-onnx-runtime-session-strict.log",
+          "bytes": 559,
+          "sha256": "356f3b208a18716b898abec8b013d40a2723613e447aa204c11e0bfc1cb2b59c"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-4-onnx-genai-engine-strict.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-4-onnx-genai-engine-strict.log",
+          "bytes": 7068,
+          "sha256": "4b939c26f7d4ec409a17e690967ab53945a4332b0233632ec05cd8cc0e26bdf8"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-5-onnx-genai-engine-strict.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-5-onnx-genai-engine-strict.log",
+          "bytes": 181,
+          "sha256": "9312c382e56d13f432d18c1b5a2ed454290674736eb83d8711495f10872f6f62"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-6-onnx-genai-server-strict.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-6-onnx-genai-server-strict.log",
+          "bytes": 9557,
+          "sha256": "50e0559d589e831e182401fc81e2ab5a6d772ed3d5632ad0cbbfb3a9f48cc9ae"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-actual-rust-version.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-actual-rust-version.log",
+          "bytes": 192,
+          "sha256": "bd38eb565e393486255b35ff1f74e9dc7ca87425f1febb798b9dd042159a833a"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-canonical-static.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-canonical-static.log",
+          "bytes": 97,
+          "sha256": "ecf51b0efffc19758edb2597940af64404a2878469e06b58c0e849376b29c36b"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-cpu-movement-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-cpu-movement-discovery.log",
+          "bytes": 1775,
+          "sha256": "d1a8fbf04fa309740b6a2a0c4b8bd11c48425049f4437030ee6b3f85ae1650a9"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-cpu-movement-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-cpu-movement-execution.log",
+          "bytes": 1402,
+          "sha256": "5c510a70bfaddb1c0be27407527284fc3d1a60cff200156753ffa53b7c0c858b"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-final-format.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-final-format.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-format.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-format.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-native-library-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-native-library-discovery.log",
+          "bytes": 142156,
+          "sha256": "50d4316395a487907a72b00ee52e186f6608519da21c4ca1dd946c89d12a6aa1"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-native-library-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-native-library-execution.log",
+          "bytes": 152810,
+          "sha256": "e74f2253eaf412050ff2242fb5a30fbd83ccd240bab94681504f36507b1809e7"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-native-portable-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-native-portable-discovery.log",
+          "bytes": 1121,
+          "sha256": "57e297ebe8ad6d38cf6acb807f08d657ac03c9bd96663bb62462addc014295fb"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-native-portable-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-native-portable-execution.log",
+          "bytes": 950,
+          "sha256": "f457bf6f83ab16e4e46e0c4aeb3d9e5f1e797b29347b8b7be593e8b804852880"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-native-squeeze-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-native-squeeze-discovery.log",
+          "bytes": 620,
+          "sha256": "5e6e69ee63248577556ac6c4d4dd3b9992b3d964464718a4ad766a8c1db14775"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-native-squeeze-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-native-squeeze-execution.log",
+          "bytes": 422,
+          "sha256": "019e9d742c9b7dd327b35257d2de989b139f9b4f44c3cd73c6d868e35f015199"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-official-onnx-oracle.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-official-onnx-oracle.log",
+          "bytes": 3471,
+          "sha256": "35267f53e50dd82214bd7f67c90fb71804f3230b3d764219d68e2fa3f066cf5c"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-receipt.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-receipt.json",
+          "bytes": 489670,
+          "sha256": "c5a7fa594b98268d37d2af78f587f45f2052c4343a653d7d2b0edeaff8eddc8b"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-restored-original-portable-source.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-restored-original-portable-source.log",
+          "bytes": 1203,
+          "sha256": "c85c0e266ce5b4792105bba81fa20be6b2acf197c48b3222455aa2b7ce3bbcda"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-session-control-flow-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-session-control-flow-discovery.log",
+          "bytes": 2071,
+          "sha256": "c642a981143bfb43cfb762acf2590e073029e79c05ed2d1cbe328b50cb472dd2"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-session-control-flow-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-session-control-flow-execution.log",
+          "bytes": 2032,
+          "sha256": "d2fc02c92da7605bb8d948516edb2768de5dd1ea274318cf1a81eeaae1ab2f0a"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-session-library-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-session-library-discovery.log",
+          "bytes": 48095,
+          "sha256": "54d2dec9dadcff72fde858579239b7adcfa114d032f67ff75f739e8cf9ef6dc2"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-session-library-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-session-library-execution.log",
+          "bytes": 50614,
+          "sha256": "f839a83dc66301d41a0874a750854866000ef00de849d84a24151cb80d2d34e6"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-session-packed-shape-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-session-packed-shape-discovery.log",
+          "bytes": 689,
+          "sha256": "736b3bdc5193a7be6f291e8ed335566178105de404b51393101c66f2d0026de1"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-session-packed-shape-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-session-packed-shape-execution.log",
+          "bytes": 507,
+          "sha256": "09d8f34b3f04915cea7197579ba31b1a63da7e1c1f08dd4a390dbb1360948162"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-shape-graphs-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-shape-graphs-discovery.log",
+          "bytes": 3275,
+          "sha256": "5e2e282faaa8c12c8fd8584b73a9870fafa34f93d4a21786d91bcd7e4b901980"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-shape-graphs-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-shape-graphs-execution.log",
+          "bytes": 3334,
+          "sha256": "7e606692e6c050f2ee2057311cb512f2a67619689bb5273c7968de1730704862"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-shape-op-rules-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-shape-op-rules-discovery.log",
+          "bytes": 17164,
+          "sha256": "de76a54155be4894931c11c8f91e8ce2274cd5a5c45bcdcab85c959773afb0d5"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-shape-op-rules-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-shape-op-rules-execution.log",
+          "bytes": 19024,
+          "sha256": "7a4a534bf8bf4bc2c3ce81488991456888c286c65a9cbcec5a33d02b85646800"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-shape-scan-inline-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-shape-scan-inline-discovery.log",
+          "bytes": 422,
+          "sha256": "d2b899588cad85acea12cbfb0d8f1580c194763b18ad146581fccef0d5221c19"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-shape-scan-inline-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-shape-scan-inline-execution.log",
+          "bytes": 180,
+          "sha256": "c3ea4369785ba83c405accda802e5d050653b8cee75610854f8366b8b9d79195"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-source.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-source.json",
+          "bytes": 2005990,
+          "sha256": "81c3bb31312d4fb062d72d6b9e9e5a17e462035fc9d6ca7ccff830f6a9058ba6"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-sse-wire-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-sse-wire-discovery.log",
+          "bytes": 5602,
+          "sha256": "3ba3e6949a7287a928be84e3a9feac02081a665084ffc9eb79ef06ea2e0b8726"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-sse-wire-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-sse-wire-execution.log",
+          "bytes": 802,
+          "sha256": "47020b50deafa150aaf8e780285cbce6e06527723ffabd55f226cf437fa4be58"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-workflow-all-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-workflow-all-discovery.log",
+          "bytes": 3804,
+          "sha256": "cb25c59ffe12707e2aca25a60a9aead621ef6989c657457fdb4741dafab3f782"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6-workflow-all-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6-workflow-all-execution.log",
+          "bytes": 3077,
+          "sha256": "1a828dc303285040a4689a228deb52d8310239c40388e12c87fbc44e8679bdf5"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-r6.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-r6.py",
+          "bytes": 9595,
+          "sha256": "02bf7b27105c123550f13f66035006c46ba06d0e4499ed818fc18e32ee2b4bd9"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-final-readme-draft.md",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-final-readme-draft.md",
+          "bytes": 4524,
+          "sha256": "0cdfff48e414406b487e6d9a806c4beda0f641f636567d3c291dcf648a5946fa"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-generate-fixtures.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-generate-fixtures.py",
+          "bytes": 3672,
+          "sha256": "9700ca4a7b73f55dbe83a5a25da594a66f13275864c5474cc9df72aa30fbfa8c"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-generate-live-catalog.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-generate-live-catalog.py",
+          "bytes": 2635,
+          "sha256": "40ebe7aacd6f05073d27e6d9f6afa5cf09e1e600d22dad79c42ab8235b0ad075"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-git-commit-constant-owners.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-git-commit-constant-owners.json",
+          "bytes": 1551,
+          "sha256": "56b6ff80d34f07bf65085f3e3b23312dfdae89d8a1d4a333a6949ecb7e75c487"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-git-commit-constant-owners.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-git-commit-constant-owners.log",
+          "bytes": 161,
+          "sha256": "0a264f3fee02905a8533ea9adc961bd0719653fd97b05d2078ed96fc7c149380"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-git-commit-latest-8c9.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-git-commit-latest-8c9.json",
+          "bytes": 2371,
+          "sha256": "ad66d207a5e514720fb66d50376806cc4c6f4398fd156b7e4856bd6dcac1bba4"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-git-commit-latest-8c9.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-git-commit-latest-8c9.log",
+          "bytes": 147,
+          "sha256": "f8e7ceac5e163ee933ddaca8dae2bb0f6556095d83b99f4a949ace7c63a35806"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-git-commit-unannotated-catalog.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-git-commit-unannotated-catalog.json",
+          "bytes": 1472,
+          "sha256": "3e25f62db1df4e9347afb3051599641fab3cd812ab1ab9527a20d8e7ca4bf0c2"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-git-commit-unannotated-catalog.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-git-commit-unannotated-catalog.log",
+          "bytes": 261,
+          "sha256": "2f6e0965d134937e658c930587ed310a63b4bed73b5d25dd427446bdad276ee2"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-git-hook-serialization-correction.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-git-hook-serialization-correction.json",
+          "bytes": 1627,
+          "sha256": "191a6319c373025175ad0c6357d3661bc14a88a0375dd92b5674dd545086d470"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-git-merge-latest-8c9.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-git-merge-latest-8c9.json",
+          "bytes": 1275,
+          "sha256": "0b32929f08191434cc6c22771c2d29ea3fbc42413d43de01682030b50cc66681"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-git-merge-latest-8c9.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-git-merge-latest-8c9.log",
+          "bytes": 389,
+          "sha256": "bad0e2e5e9868952d377c5ea5139c34304cefcb0d716ed397736c7801d8df63b"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-git-stage-constant-owners.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-git-stage-constant-owners.json",
+          "bytes": 1468,
+          "sha256": "bb1bdfc252bebaa950d38a3ca12a94982aabf5221c86a9cf16bdcdc177f0f7df"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-git-stage-constant-owners.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-git-stage-constant-owners.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-git-stage-latest-8c9.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-git-stage-latest-8c9.json",
+          "bytes": 2442,
+          "sha256": "19b54b342bd31161f199c35d241d9732692d9b13fabfb66eb6994699a2a2552b"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-git-stage-latest-8c9.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-git-stage-latest-8c9.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-git-stage-unannotated-catalog.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-git-stage-unannotated-catalog.json",
+          "bytes": 1503,
+          "sha256": "c87426c4d2182371519730c0141ff389cf79b1bdb54a7806e4aa26bec6a41c0d"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-git-stage-unannotated-catalog.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-git-stage-unannotated-catalog.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-historical-byte-audit.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-historical-byte-audit.json",
+          "bytes": 42660,
+          "sha256": "97f5534cd79c9888b7592f4a6c64d4fdacc8147e3c1325fe9462674595464015"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-live-catalog-fmt.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-live-catalog-fmt.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-live-catalog-fmt.stdout",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-live-catalog-fmt.stdout",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-live-catalog-generate.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-live-catalog-generate.log",
+          "bytes": 288,
+          "sha256": "ded906905bee11246a207a2b82bd68243ddbc01bd9085ce3591af66c46ddfa96"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-live-catalog-generate.stdout",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-live-catalog-generate.stdout",
+          "bytes": 9212,
+          "sha256": "50578fa78afe97858a71947732422cf08768d7cb4a33237911a770d614e48a6a"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-live-catalog-receipt.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-live-catalog-receipt.json",
+          "bytes": 1624,
+          "sha256": "0855aedd2230375fc5902279b62a97b258330b55cfc0736de44b1a91b79c8cef"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-live-catalog-repin-proof.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-live-catalog-repin-proof.json",
+          "bytes": 653,
+          "sha256": "7611c0f0885d730a231079270ab045f0ba311e0484a89f16f40c027c48add3b8"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-locked-git.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-locked-git.py",
+          "bytes": 3280,
+          "sha256": "9b73df023b45da5f3a0b5bc5c377214d4c5946b290531747fd7d45e236a4d4e4"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-maintained-input-projection-final.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-maintained-input-projection-final.json",
+          "bytes": 10093,
+          "sha256": "352b9e74d05557efa23ddd0c34b87409b2872cfd20d4193b47cdefe93b7bdff8"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-maintained-input-projection-final.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-maintained-input-projection-final.py",
+          "bytes": 3896,
+          "sha256": "bfc3a0e31ee01d5583ef193412ba68203581afacea063a00de4329fb787ae3de"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-merge-canonical.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-merge-canonical.py",
+          "bytes": 1740,
+          "sha256": "cbda60fe5a3093aedf44b2affed2123e65893f00b460e067dc672099352ed334"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-onnx-oracle.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-onnx-oracle.json",
+          "bytes": 3471,
+          "sha256": "35267f53e50dd82214bd7f67c90fb71804f3230b3d764219d68e2fa3f066cf5c"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-onnx-oracle.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-onnx-oracle.py",
+          "bytes": 2986,
+          "sha256": "fac67ba7e0d2efe1b11d0c7f79f8204021d5e46df0ece8ddd028686cf240766b"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-oracle-if.onnx",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-oracle-if.onnx",
+          "bytes": 419,
+          "sha256": "949b480332f935cf286d1e222c7fb0bc4eba29297d456323017e620cd0bbd7d9"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-oracle-loop.onnx",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-oracle-loop.onnx",
+          "bytes": 437,
+          "sha256": "66d9a81c642d9c52d13d60eed99b318aa680faba68d75fad892eba4ed3ba86e6"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-oracle-random-if.onnx",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-oracle-random-if.onnx",
+          "bytes": 908,
+          "sha256": "277ae43ae00887ee165aaffa0d60e9f48f967a0ffa9868c2fe6f6c6d413e1b35"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-oracle-zero.onnx",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-oracle-zero.onnx",
+          "bytes": 159,
+          "sha256": "3889b1ebeb43058f90bba987f889706214e8e7c8d059ed68e64c267887dffe07"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-pin-checkpoint-format.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-pin-checkpoint-format.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-pin-checkpoint-receipt.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-pin-checkpoint-receipt.json",
+          "bytes": 39948,
+          "sha256": "d27db7c23c3b2d7ede8968e02cf41793d69298f815dda660810e1150b9c02f1f"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-pin-checkpoint-session-strict.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-pin-checkpoint-session-strict.log",
+          "bytes": 3275,
+          "sha256": "e05e777fc4967258a147888c6136fbca8d17ecae0bf44d059af9363b838f3903"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-pin-checkpoint-shape-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-pin-checkpoint-shape-discovery.log",
+          "bytes": 17306,
+          "sha256": "f576464088754e13b3ab86b5a9a7c35a6b88511aeab6e15afeff5721199c748d"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-pin-checkpoint-shape-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-pin-checkpoint-shape-execution.log",
+          "bytes": 19024,
+          "sha256": "2a23e2eea3b909ca52322b2daec8d340290b84d77c211b0b43aefda6528c4286"
+        }
+      ]
+    },
+    {
+      "path": "materials-03.tar.gz",
+      "bytes": 1224669,
+      "sha256": "7558e4d335cf0b767fc5d6cfb55f2ec1f393268a7b4224c4b2dce2b50eef385b",
+      "members": [
+        {
+          "name": "nxrt-squeeze-symbolic-pin-checkpoint-source.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-pin-checkpoint-source.json",
+          "bytes": 2004163,
+          "sha256": "85260b8f51051f0f4547e38c690eded8dd1c730c9d57a4f8e55ec6edf3617496"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-pin-checkpoint.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-pin-checkpoint.py",
+          "bytes": 5450,
+          "sha256": "b81ee7754222c52a2efbee4bcb5518ce8fabbeafce483f4a3c1682b6db236db5"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-portable-source-parity.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-portable-source-parity.py",
+          "bytes": 2056,
+          "sha256": "6bc06c29aba08ef76f6d98ef337bb2bac79dd25f00e04a10fcd2635f791addf4"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-preserved-helper-02bf7b27105c123550f13f66035006c46ba06d0e4499ed818fc18e32ee2b4bd9.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-preserved-helper-02bf7b27105c123550f13f66035006c46ba06d0e4499ed818fc18e32ee2b4bd9.py",
+          "bytes": 9595,
+          "sha256": "02bf7b27105c123550f13f66035006c46ba06d0e4499ed818fc18e32ee2b4bd9"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-preserved-helper-1b9b88f0eb1c242954e53eef6a6db6dd2739fdf50921e091a2a8574a9c02e046.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-preserved-helper-1b9b88f0eb1c242954e53eef6a6db6dd2739fdf50921e091a2a8574a9c02e046.py",
+          "bytes": 6038,
+          "sha256": "1b9b88f0eb1c242954e53eef6a6db6dd2739fdf50921e091a2a8574a9c02e046"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-preserved-helper-38d96193116e105c24c2869b88329f9f841d05e68f47f0f8b5604df6a37405cb.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-preserved-helper-38d96193116e105c24c2869b88329f9f841d05e68f47f0f8b5604df6a37405cb.py",
+          "bytes": 2481,
+          "sha256": "38d96193116e105c24c2869b88329f9f841d05e68f47f0f8b5604df6a37405cb"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-preserved-helper-4b517a1099c058d746911edb568b78b2b02fc7af9618ae351a5068c0695efa3a.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-preserved-helper-4b517a1099c058d746911edb568b78b2b02fc7af9618ae351a5068c0695efa3a.py",
+          "bytes": 3677,
+          "sha256": "4b517a1099c058d746911edb568b78b2b02fc7af9618ae351a5068c0695efa3a"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-preserved-helper-54ef2a06ec465bfcaf3cfdc2a1d10206531c1e369b72196ad1aeef49082a4cdd.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-preserved-helper-54ef2a06ec465bfcaf3cfdc2a1d10206531c1e369b72196ad1aeef49082a4cdd.py",
+          "bytes": 33622,
+          "sha256": "54ef2a06ec465bfcaf3cfdc2a1d10206531c1e369b72196ad1aeef49082a4cdd"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-preserved-helper-5a59d6edf24637fec9fb0772cd4b74be13a3ca950384ce0a9be382b999e5cfa7.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-preserved-helper-5a59d6edf24637fec9fb0772cd4b74be13a3ca950384ce0a9be382b999e5cfa7.py",
+          "bytes": 6039,
+          "sha256": "5a59d6edf24637fec9fb0772cd4b74be13a3ca950384ce0a9be382b999e5cfa7"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-preserved-helper-6bc06c29aba08ef76f6d98ef337bb2bac79dd25f00e04a10fcd2635f791addf4.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-preserved-helper-6bc06c29aba08ef76f6d98ef337bb2bac79dd25f00e04a10fcd2635f791addf4.py",
+          "bytes": 2056,
+          "sha256": "6bc06c29aba08ef76f6d98ef337bb2bac79dd25f00e04a10fcd2635f791addf4"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-preserved-helper-76f2da648af08b60a65782d1c49ff638ec70ae4b55edfe6aad7310e9ad9ab1ef.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-preserved-helper-76f2da648af08b60a65782d1c49ff638ec70ae4b55edfe6aad7310e9ad9ab1ef.py",
+          "bytes": 9454,
+          "sha256": "76f2da648af08b60a65782d1c49ff638ec70ae4b55edfe6aad7310e9ad9ab1ef"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-preserved-helper-a3c660dc9eb253e268d04179aefceca56b27056f11f4231f648fdeaecb931cc4.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-preserved-helper-a3c660dc9eb253e268d04179aefceca56b27056f11f4231f648fdeaecb931cc4.py",
+          "bytes": 5308,
+          "sha256": "a3c660dc9eb253e268d04179aefceca56b27056f11f4231f648fdeaecb931cc4"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-preserved-helper-b81ee7754222c52a2efbee4bcb5518ce8fabbeafce483f4a3c1682b6db236db5.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-preserved-helper-b81ee7754222c52a2efbee4bcb5518ce8fabbeafce483f4a3c1682b6db236db5.py",
+          "bytes": 5450,
+          "sha256": "b81ee7754222c52a2efbee4bcb5518ce8fabbeafce483f4a3c1682b6db236db5"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-preserved-helper-eeef7a30b0c2605b7864248ca5642337d43f5adf1d6ea48ce39abccacdda79b5",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-preserved-helper-eeef7a30b0c2605b7864248ca5642337d43f5adf1d6ea48ce39abccacdda79b5",
+          "bytes": 1374,
+          "sha256": "eeef7a30b0c2605b7864248ca5642337d43f5adf1d6ea48ce39abccacdda79b5"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-preserved-helper-f426e5f6745cbacb8ff87f89001e180df5da3c2b90f2005144dfe50788db6d29.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-preserved-helper-f426e5f6745cbacb8ff87f89001e180df5da3c2b90f2005144dfe50788db6d29.py",
+          "bytes": 9326,
+          "sha256": "f426e5f6745cbacb8ff87f89001e180df5da3c2b90f2005144dfe50788db6d29"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-preserved-helper-fa51e641eaece2550eee2d07baf51c0275f5b802cdb165ad8abdfa050ca0a440.toml",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-preserved-helper-fa51e641eaece2550eee2d07baf51c0275f5b802cdb165ad8abdfa050ca0a440.toml",
+          "bytes": 117,
+          "sha256": "fa51e641eaece2550eee2d07baf51c0275f5b802cdb165ad8abdfa050ca0a440"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-preserved-helper-fac67ba7e0d2efe1b11d0c7f79f8204021d5e46df0ece8ddd028686cf240766b.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-preserved-helper-fac67ba7e0d2efe1b11d0c7f79f8204021d5e46df0ece8ddd028686cf240766b.py",
+          "bytes": 2986,
+          "sha256": "fac67ba7e0d2efe1b11d0c7f79f8204021d5e46df0ece8ddd028686cf240766b"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r1-diagnostic-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r1-diagnostic-discovery.log",
+          "bytes": 430,
+          "sha256": "8d97f57bdb2342a538b58c7ede0412d40d7dcc66531fb113ae8364cedf0acdd8"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r1-diagnostic-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r1-diagnostic-execution.log",
+          "bytes": 784,
+          "sha256": "fb034f6ea368c95b8156d92be6ba5122fa54b7e637ea623cf6b38306dc063947"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r1-format.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r1-format.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r1-native-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r1-native-discovery.log",
+          "bytes": 2919,
+          "sha256": "7fef8b2a03f2c0d570a3fe3025527a9085e100469567f9b14d67f97883454ce5"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r1-native-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r1-native-execution.log",
+          "bytes": 1726,
+          "sha256": "89577c59078cb6f3dd351be0d1bf61cc77abefec525f2ed58cd352e9aafac734"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r1-official-onnx-oracle.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r1-official-onnx-oracle.log",
+          "bytes": 3471,
+          "sha256": "35267f53e50dd82214bd7f67c90fb71804f3230b3d764219d68e2fa3f066cf5c"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r1-original-source-preservation.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r1-original-source-preservation.json",
+          "bytes": 3198,
+          "sha256": "801d89cbf60045c9ba917f5947337d3a4c5431d8b40da3f60e4c3fadeaeef34d"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r1-original-source-slice.tar.gz",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r1-original-source-slice.tar.gz",
+          "bytes": 286967,
+          "sha256": "1abc606199a880760a2cce39009affcd8ae5daa22bdfe12c9da5c2759af4dab4"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r1-receipt.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r1-receipt.json",
+          "bytes": 8554,
+          "sha256": "1a2c2dece0f88e90018aef1b6cea87efe2448dfc96c5396514b6eb447bd1c6ef"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r1-shape-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r1-shape-discovery.log",
+          "bytes": 1832,
+          "sha256": "fb206b0791f5cf6024298826743248f1b96f15919361188da171d3c695425cef"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r1-shape-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r1-shape-execution.log",
+          "bytes": 1455,
+          "sha256": "23ead5a91e504bc6e6f2a3e978d374a2a3f28702ac8e5d046eeb177d01d54a9d"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r1-source.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r1-source.json",
+          "bytes": 1991210,
+          "sha256": "ec883c19044d3bdb31828c0f953d9e17961e2e539bb9e7f87c360d9fbd8a5f5e"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r1.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r1.py",
+          "bytes": 5308,
+          "sha256": "a3c660dc9eb253e268d04179aefceca56b27056f11f4231f648fdeaecb931cc4"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2-receipt.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2-receipt.json",
+          "bytes": 465,
+          "sha256": "093368bc713eb50164016ad76ed6005068e42335c13f7c0c2c9ce8590bb610ee"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2.py",
+          "bytes": 6038,
+          "sha256": "008173fcf6d183d831f6341e59058133608d3616e986954ffc83b6ff81a5100a"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-buffer-diagnostic-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-buffer-diagnostic-discovery.log",
+          "bytes": 299,
+          "sha256": "44a6bd74b687cba4b22be0c66a9c5066223519e91022a23ddb8b4a0a232cad34"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-buffer-diagnostic-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-buffer-diagnostic-execution.log",
+          "bytes": 212,
+          "sha256": "de8b8d7d5d1b89c89e533e9517f7ab8862d089be573b76c071dbd44bf7c43450"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-cpu-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-cpu-discovery.log",
+          "bytes": 1722,
+          "sha256": "705945fef5520c604d2b1cb5fde50abd6e4fe5315addbd3a2033fc374f028eae"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-cpu-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-cpu-execution.log",
+          "bytes": 602,
+          "sha256": "b1097643202e66f9b8350b045a3aa652bcdc6e2f316534791af0ea2cd49f22e3"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-diagnostic-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-diagnostic-discovery.log",
+          "bytes": 497,
+          "sha256": "0663877045cf0e23477ff1e6e642f225c680e37a989aa9cd4099fcdffc3df00d"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-diagnostic-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-diagnostic-execution.log",
+          "bytes": 290,
+          "sha256": "69ab2c3bfdeec9fd901ad31f952da3fb5a573cb1ee3ba6157609ac1b8b5c20e8"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-format.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-format.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-native-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-native-discovery.log",
+          "bytes": 1775,
+          "sha256": "8e371fc795fc4d5a13574898b9ce555af370fafcfcae2530b6fed24fe20e49a0"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-native-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-native-execution.log",
+          "bytes": 422,
+          "sha256": "019e9d742c9b7dd327b35257d2de989b139f9b4f44c3cd73c6d868e35f015199"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-official-onnx-oracle.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-official-onnx-oracle.log",
+          "bytes": 3471,
+          "sha256": "35267f53e50dd82214bd7f67c90fb71804f3230b3d764219d68e2fa3f066cf5c"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-onnx-runtime-ep-cpu-strict.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-onnx-runtime-ep-cpu-strict.log",
+          "bytes": 2051,
+          "sha256": "21c2f529400ebbece163b9940444518816492ed837aa0e62c123b745bfa68ac7"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-onnx-runtime-ir-strict.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-onnx-runtime-ir-strict.log",
+          "bytes": 1112,
+          "sha256": "93b2e440e109b10d2b331316db9a77b2510df5dbc69bcf199094d4069c5a4955"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-onnx-runtime-session-strict.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-onnx-runtime-session-strict.log",
+          "bytes": 2203,
+          "sha256": "ceed128c462a13404a58d2a70c5f4b88acf6a38f25d42232cf3003bb53f7e3ff"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-onnx-runtime-shape-inference-strict.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-onnx-runtime-shape-inference-strict.log",
+          "bytes": 214,
+          "sha256": "fd04e11a15378992726b5914daddbe846977c49ac0b3ab95c9a39d974c3d4ab9"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-original-source-preservation.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-original-source-preservation.json",
+          "bytes": 2727,
+          "sha256": "6ae03d78b4b1fac68661fce04982f2b46c14db73f74cedb0a70465794a27a024"
+        }
+      ]
+    },
+    {
+      "path": "materials-04.tar.gz",
+      "bytes": 1249852,
+      "sha256": "b5c27985405ef7ee301d445b75d5e661deea0dbe870ae74d5ea05c7a38a6d52d",
+      "members": [
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-original-source-slice.tar.gz",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-original-source-slice.tar.gz",
+          "bytes": 291824,
+          "sha256": "195ddd1310f6d7ceee46b3e1812de651effb55d337cfcad5b8ba175ac3238052"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-receipt.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-receipt.json",
+          "bytes": 16606,
+          "sha256": "2fd3b5c269a8f8f906a02d8e43fb74c9c68bb88a97bef7ae0eaa0e522e05ac05"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-shape-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-shape-discovery.log",
+          "bytes": 908,
+          "sha256": "8478a81b5f1c7d919ebfbdd316aff393c02420da4e4da4be57735f41bad9abce"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-shape-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-shape-execution.log",
+          "bytes": 626,
+          "sha256": "d8fb6c770bf6858a90f5c20a5e8747a9f3f4b16bc2268137f3d4ae12e81e160f"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b-source.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b-source.json",
+          "bytes": 1991397,
+          "sha256": "e780bd78d49ee73f7c3ffe17a61f92db001c75e95477a8044a730f290eb91635"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r2b.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r2b.py",
+          "bytes": 6039,
+          "sha256": "5a59d6edf24637fec9fb0772cd4b74be13a3ca950384ce0a9be382b999e5cfa7"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-buffer-diagnostic-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-buffer-diagnostic-discovery.log",
+          "bytes": 299,
+          "sha256": "3b75e560e28df6adb94fc1ce9d0d0beb9acd0ad6189782c1a7d2cb4c3591caf5"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-buffer-diagnostic-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-buffer-diagnostic-execution.log",
+          "bytes": 212,
+          "sha256": "de8b8d7d5d1b89c89e533e9517f7ab8862d089be573b76c071dbd44bf7c43450"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-cpu-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-cpu-discovery.log",
+          "bytes": 1302,
+          "sha256": "ced5b73c8e2e6fa5e54720b299b371404101a967a74769fd0b8d9904cda1ac7a"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-cpu-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-cpu-execution.log",
+          "bytes": 602,
+          "sha256": "b1097643202e66f9b8350b045a3aa652bcdc6e2f316534791af0ea2cd49f22e3"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-diagnostic-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-diagnostic-discovery.log",
+          "bytes": 497,
+          "sha256": "b2d747c445fce0044183955cf1494b3493f242b588a081726fa91b153d7b5ba9"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-diagnostic-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-diagnostic-execution.log",
+          "bytes": 290,
+          "sha256": "69ab2c3bfdeec9fd901ad31f952da3fb5a573cb1ee3ba6157609ac1b8b5c20e8"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-final-format.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-final-format.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-format.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-format.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-native-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-native-discovery.log",
+          "bytes": 1775,
+          "sha256": "31c141afcd1466cb26b234610550a38811998d8fa9d6689b11f913ca477f2354"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-native-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-native-execution.log",
+          "bytes": 422,
+          "sha256": "019e9d742c9b7dd327b35257d2de989b139f9b4f44c3cd73c6d868e35f015199"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-official-onnx-oracle.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-official-onnx-oracle.log",
+          "bytes": 3471,
+          "sha256": "35267f53e50dd82214bd7f67c90fb71804f3230b3d764219d68e2fa3f066cf5c"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-onnx-runtime-ep-cpu-strict.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-onnx-runtime-ep-cpu-strict.log",
+          "bytes": 969,
+          "sha256": "0437e29e7417c60e922d9173687b50f564ee70bdcbc716b4ab563391b699f7dd"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-onnx-runtime-ir-strict.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-onnx-runtime-ir-strict.log",
+          "bytes": 188,
+          "sha256": "9780b3973a05e133d2fb18480b336dea079e26f1fbe2bae02704a83c83778155"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-onnx-runtime-session-strict.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-onnx-runtime-session-strict.log",
+          "bytes": 1095,
+          "sha256": "c0ab25673ab960db7cc248e0602f840b3695dd75ec0f8fc1969d1ea654655e0b"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-onnx-runtime-shape-inference-strict.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-onnx-runtime-shape-inference-strict.log",
+          "bytes": 214,
+          "sha256": "8ba0984e36c8268457ed37d3c51fa74b471da064af5122ce27da9f6edeb0d4ac"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-receipt.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-receipt.json",
+          "bytes": 16971,
+          "sha256": "1e39a6f53a2281cc587a1fe03070afb250b860d3518f034e9d695863216b3615"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-shape-discovery.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-shape-discovery.log",
+          "bytes": 908,
+          "sha256": "520cf65e47ef3c6f287b49139679e4457fa0f01eca18def34d5ba3cdffb9d44e"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-shape-execution.log",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-shape-execution.log",
+          "bytes": 626,
+          "sha256": "d8fb6c770bf6858a90f5c20a5e8747a9f3f4b16bc2268137f3d4ae12e81e160f"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3-source.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3-source.json",
+          "bytes": 1991396,
+          "sha256": "5ea50397fa667b63f1773c5be9e7d9abfccac893b24154ed4b968f2dc8622dfe"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-r3.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-r3.py",
+          "bytes": 6038,
+          "sha256": "1b9b88f0eb1c242954e53eef6a6db6dd2739fdf50921e091a2a8574a9c02e046"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-restored-portable-source-parity.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-restored-portable-source-parity.json",
+          "bytes": 1101,
+          "sha256": "ec78ea849189510a44b3e6299d55611d395f9db4a7528c2c5816f90aba62b1e6"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-session-integration-red-green.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-session-integration-red-green.json",
+          "bytes": 1932,
+          "sha256": "0d81e79069d3d9d857cc8e4f1922a9b42a9f765fa94ddd384ffeb1af7f252c70"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-stale-libraries-readonly.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-stale-libraries-readonly.json",
+          "bytes": 81176,
+          "sha256": "48d5c268a370b516148b4e7a4cd46b0e66f123eeb1825219fef17f30b51dde0f"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-target-transition.json",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-target-transition.json",
+          "bytes": 217629,
+          "sha256": "1013b99de4be1adf168187e1dd5a659d2d1de8f639cd7e35c60c76c168113097"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-target-transition.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-target-transition.py",
+          "bytes": 3398,
+          "sha256": "ca0707d63bf3a4f238ee85e4558b639ca798ceb8f37f592f83d7050a3b0d4db7"
+        },
+        {
+          "name": "nxrt-squeeze-symbolic-verify-materials.py",
+          "original_path": "/private/tmp/nxrt-squeeze-symbolic-verify-materials.py",
+          "bytes": 4624,
+          "sha256": "88949bad7830837752ae62b3b174d2e2756db107c9c4dd47d52e149e6687c29d"
+        }
+      ]
+    }
+  ]
+}

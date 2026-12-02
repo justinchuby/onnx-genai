@@ -114,6 +114,22 @@ alive. Dropping a bare DeviceBuffer is not equivalent: unresolved ownership is
 quarantined, not refunded. Failed or incomplete releases retain authoritative
 accounting and diagnostics instead of pretending physical backing was freed.
 
+Session initializer construction keeps allocated buffers in an armed owner from
+allocation through upload and all fallible executor preparation. Failure drains
+artifacts and synchronizes before structured release, then waits for deferred
+releases. Cleanup errors preserve the original error and authoritative retained
+charges. The owned-CPU failure matrix covers allocation, upload, pre-executor and
+post-executor failures, unwind, abort/sync rejection and a partial release error.
+This does not establish complete borrowed graph/weight, cache or shared-owner
+backing retention when an asynchronous provider cannot drain or synchronize.
+
+Native Host past maps and immutable tensors share their physical owners; new
+copies admit their own descriptors before allocation. Snapshot-only CPU/node
+metadata is distinct from live past ownership. CPU binding names/shapes retain
+actual admissions across partial growth, and logical-axis updates reuse shape
+storage. Snapshot funding and retained-boundary wrappers consume prepared typed
+credits before publication rather than reserving after a live install.
+
 ## Remaining boundaries and evidence
 
 This work does not close all ordinary activation allocations, opaque third-party

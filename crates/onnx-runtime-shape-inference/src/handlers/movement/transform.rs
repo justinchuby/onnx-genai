@@ -204,33 +204,17 @@ fn squeeze_common(
     let rank = t.rank();
     let out: Vec<DimExpr> = match axes {
         Some(axes) => {
-            let mut norm = Vec::with_capacity(axes.len());
-            for axis in axes {
-                let axis = checked_axis(axis, rank).ok_or_else(|| ShapeInferError::Invalid {
-                    op: ctx.op().into(),
-                    detail: format!("axis {axis} is out of range for rank {rank}"),
-                })?;
-                if norm.contains(&axis) {
-                    return Err(ShapeInferError::Invalid {
-                        op: ctx.op().into(),
-                        detail: format!("axis {axis} is specified more than once"),
-                    });
-                }
-                norm.push(axis);
-            }
+            let invalid = |detail| ShapeInferError::Invalid {
+                op: ctx.op().into(),
+                detail,
+            };
+            let norm = onnx_runtime_ir::squeeze::normalize_axes(&axes, rank).map_err(invalid)?;
             for &axis in &norm {
-                match t.shape[axis].as_const() {
-                    Some(1) => {}
-                    Some(extent) => {
-                        return Err(ShapeInferError::Invalid {
-                            op: ctx.op().into(),
-                            detail: format!(
-                                "cannot squeeze axis {axis} with non-singleton extent {extent}"
-                            ),
-                        });
-                    }
-                    None => return Ok(()),
-                }
+                onnx_runtime_ir::squeeze::validate_extent(
+                    axis,
+                    t.shape[axis].as_const().map(i128::from),
+                )
+                .map_err(invalid)?;
             }
             t.shape
                 .iter()
