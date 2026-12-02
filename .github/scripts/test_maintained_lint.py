@@ -9,6 +9,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 import check_maintained_upstream_lints as entry
 from maintained_lint import (
@@ -23,6 +24,26 @@ def warning(file="crates/onnx-genai-fancy-regex/src/lib.rs", line=2):
                        "column_start": 1, "column_end": 4, "byte_start": 4, "byte_end": 7,
                        "is_primary": True, "label": "Err variant is 128 bytes", "text": [],
                        "suggested_replacement": None, "suggestion_applicability": None}], "children": []}
+
+
+class EvidenceLocationContract(unittest.TestCase):
+    def test_default_evidence_does_not_precreate_cargo_target(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "workspace"
+            root.mkdir()
+            runner = Path(folder) / "runner"
+            with mock.patch.object(entry, "ROOT", root), mock.patch.dict(os.environ, {"RUNNER_TEMP": str(runner)}):
+                output = entry.evidence_directory(None)
+                output.mkdir(parents=True)
+                self.assertTrue(output.is_relative_to(runner.resolve()))
+                self.assertFalse((root / "target").exists())
+                self.assertFalse(entry.evidence_directory(None).exists())
+
+    def test_explicit_evidence_path_is_preserved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            requested = Path(folder) / "selected-proof"
+            self.assertEqual(entry.evidence_directory(requested), requested.resolve())
+            self.assertFalse(requested.exists())
 
 
 class DiagnosticContract(unittest.TestCase):
