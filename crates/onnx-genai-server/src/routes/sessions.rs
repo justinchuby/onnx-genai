@@ -74,7 +74,7 @@ pub(crate) async fn fork_session(
     let child_id = state.sessions.next_client_id().map_err(|error| {
         ApiError::internal(format!("forked session id generation failed: {error}"))
     })?;
-    let placement = handle
+    let publication = handle
         .engine
         .fork_session(
             lease,
@@ -82,20 +82,27 @@ pub(crate) async fn fork_session(
         )
         .await
         .map_err(session_fork_failure)?;
-    let child_binding = handle.engine.binding(placement);
-    let evicted = match state
+    let child_binding = handle.engine.binding(publication.placement());
+    if let Err(error) = state
         .sessions
-        .insert(child_id.clone(), child_binding.clone())
+        .insert_fork(child_id.clone(), child_binding.clone())
     {
-        Ok(evicted) => evicted,
-        Err(error) => {
-            if let Ok(lease) = state.sessions.acquire(child_binding, &child_id) {
-                close_leased_session(&state.registry, lease).await?;
-            }
-            return Err(session_registry_failure(error));
+        // Cancellation closes the acknowledgement before waiting. Even if
+        // this await is cancelled, the worker closes the child under the actual
+        // source lease; no caller-owned cleanup future can orphan it.
+        publication.cancel().await.map_err(|error| {
+            ApiError::unavailable(format!("session fork cleanup failed: {error:#}"))
+        })?;
+        return Err(session_registry_failure(error));
+    }
+    if let Err(error) = publication.commit().await {
+        if let Ok(lease) = state.sessions.take_for_close(&child_id) {
+            drop(lease);
         }
-    };
-    close_evicted_session(&state.registry, evicted).await?;
+        return Err(ApiError::unavailable(format!(
+            "session fork publication failed: {error:#}"
+        )));
+    }
     Ok(Json(SessionResponse {
         id: child_id,
         object: "session",

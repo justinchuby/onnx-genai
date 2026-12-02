@@ -618,6 +618,9 @@ pub(crate) fn session_fork_failure(error: anyhow::Error) -> ApiError {
         | onnx_genai_engine::SessionForkError::StaleOrigin { .. } => {
             ApiError::conflict(fork.to_string())
         }
+        onnx_genai_engine::SessionForkError::SessionLimit { .. } => {
+            ApiError::too_many_requests(fork.to_string())
+        }
         onnx_genai_engine::SessionForkError::Publication(_) => ApiError::internal(fork.to_string()),
     }
 }
@@ -902,7 +905,9 @@ async fn close_evicted_session(
 /// capacity" one answer rather than two.
 pub(crate) fn session_registry_failure(error: SessionRegistryError) -> ApiError {
     match error {
-        SessionRegistryError::AtCapacity { .. } => ApiError::too_many_requests(error.to_string()),
+        SessionRegistryError::AtCapacity { .. } | SessionRegistryError::ForkAtCapacity { .. } => {
+            ApiError::too_many_requests(error.to_string())
+        }
         SessionRegistryError::Poisoned | SessionRegistryError::AlreadyBound => {
             ApiError::internal(format!("session registry failed: {error}"))
         }

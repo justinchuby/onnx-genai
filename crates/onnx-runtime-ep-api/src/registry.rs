@@ -103,6 +103,16 @@ pub trait KernelFactory: Send + Sync {
         Ok(None)
     }
 
+    /// Construct the complete mutable semantic node owner before shape
+    /// specialization. `None` certifies that this factory owns no semantic
+    /// execution state: immutable derived caches and disposable workspace do
+    /// not affect numerical continuation. A stateful factory must override
+    /// this and bind the same type through `Kernel::bind_node_run_state`.
+    /// The caller owns admission and must retain this owner across variants.
+    fn create_node_run_state(&self, _node: &Node) -> Result<Option<Box<dyn crate::NodeRunState>>> {
+        Ok(None)
+    }
+
     fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>>;
 }
 

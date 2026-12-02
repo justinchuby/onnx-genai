@@ -522,80 +522,123 @@ async fn queue_gauge_tracks_actual_waiters_and_dropped_callers_release_on_worker
 }
 #[tokio::test]
 async fn real_speculative_http_observations_reconcile_proposals_acceptance_and_positions() {
-    for seeded in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let [a, b, c] = cycle_decoder::build_cycle(
-            root.path(),
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
-        )
-        .unwrap();
-        let mut speculative = config(EngineDecodeBackend::Native);
-        speculative.engine_config.speculative_mode = if seeded {
-            SpeculativeMode::NgramSimple(
-                onnx_genai_engine::NgramSimpleConfig::new(1, 2, 1).unwrap(),
+    for prefix_equivalent in [false, true] {
+        for seeded in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let [a, b, c] = cycle_decoder::build_cycle(
+                root.path(),
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+                ["tok22", "tok23", "tok24"],
             )
-        } else {
-            SpeculativeMode::PromptLookup {
-                ngram: 1,
-                max_tokens: 2,
-            }
-        };
-        speculative.engine_config.num_speculative_tokens = if seeded { 3 } else { 2 };
-        let (router, metrics) = router(root.path(), speculative);
-        let count = if seeded { 4 } else { 3 };
-        let result = value(
-            call(
-                &router,
-                "POST",
-                "/completion",
-                json!({"prompt":[a,b,c,a,b,c],"n_predict":count,
-            "temperature":0,"ignore_eos":true,"return_tokens":true,"cache_prompt":false}),
-                &[],
-            )
-            .await,
-        )
-        .await;
-        assert_eq!(
-            result["tokens"],
-            if seeded {
-                json!([a, b, c, a])
+            .unwrap();
+            let metadata_path = root.path().join("inference_metadata.yaml");
+            let mut metadata: serde_yaml::Value =
+                serde_yaml::from_slice(&std::fs::read(&metadata_path).unwrap()).unwrap();
+            metadata["model"]["target_verification"] = serde_yaml::Value::String(
+                if prefix_equivalent {
+                    "prefix_equivalent"
+                } else {
+                    "sequential"
+                }
+                .into(),
+            );
+            std::fs::write(metadata_path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
+            let mut speculative = config(EngineDecodeBackend::Native);
+            speculative.engine_config.speculative_mode = if seeded {
+                SpeculativeMode::NgramSimple(
+                    onnx_genai_engine::NgramSimpleConfig::new(1, 2, 1).unwrap(),
+                )
             } else {
-                json!([a, b, c])
-            }
-        );
-        idle(&metrics).await;
-        let snapshot = metrics.snapshot();
-        assert_eq!(
-            snapshot.draft_tokens, 2,
-            "guaranteed seed is physical input, not a draft"
-        );
-        assert_eq!(snapshot.accepted_tokens, 2);
-        assert_eq!(snapshot.verification_steps, 1);
-        assert_eq!(snapshot.accepted_positions, vec![1, 1]);
-        assert_eq!(
-            snapshot.verification_input_tokens,
-            if seeded { 3 } else { 2 },
-            "the seed remains in physical verification width"
-        );
-        let (_, _, values) = scrape(&router).await;
-        assert_complete(&values);
-        assert_eq!(metric(&values, "spec_decode_num_draft_tokens_total"), 2.0);
-        assert_eq!(
-            metric(&values, "spec_decode_num_accepted_tokens_total"),
-            2.0
-        );
-        assert_eq!(metric(&values, "spec_decode_num_drafts_total"), 1.0);
-        let positions = values
-            .iter()
-            .filter(|(key, _)| {
-                key.starts_with("llamacpp:spec_decode_num_accepted_tokens_per_pos_total{")
-            })
-            .map(|(key, value)| (key.clone(), *value))
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(positions.len(), 2);
-        assert_eq!(positions.values().sum::<f64>(), 2.0);
-        assert!(!positions.keys().any(|key| key.contains("position=\"2\"")));
-        assert_eq!(metric(&values, "tokens_predicted_total"), count as f64);
+                SpeculativeMode::PromptLookup {
+                    ngram: 1,
+                    max_tokens: 2,
+                }
+            };
+            speculative.engine_config.num_speculative_tokens = if seeded { 3 } else { 2 };
+            let (ordinary, ordinary_metrics) =
+                router(root.path(), config(EngineDecodeBackend::Native));
+            let (router, metrics) = router(root.path(), speculative);
+            // One actual proposal quantum. Sequential verification keeps its last
+            // selected token pending; only an explicitly prefix-equivalent target
+            // can use the block's additional next-token row.
+            let count = match (prefix_equivalent, seeded) {
+                (false, false) => 2,
+                (false, true) => 3,
+                (true, false) => 3,
+                (true, true) => 4,
+            };
+            let result = value(
+                call(
+                    &router,
+                    "POST",
+                    "/completion",
+                    json!({"prompt":[a,b,c,a,b,c],"n_predict":count,
+            "temperature":0,"ignore_eos":true,"return_tokens":true,"cache_prompt":false}),
+                    &[],
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(
+                result["tokens"],
+                match (prefix_equivalent, seeded) {
+                    (false, false) => json!([a, b]),
+                    (false, true) | (true, false) => json!([a, b, c]),
+                    (true, true) => json!([a, b, c, a]),
+                }
+            );
+            let reference = value(call(&ordinary, "POST", "/completion", json!({"prompt":[a,b,c,a,b,c],"n_predict":count,"temperature":0,"ignore_eos":true,"return_tokens":true,"cache_prompt":false}), &[]).await).await;
+            assert_eq!(
+                result["tokens"], reference["tokens"],
+                "declared verification must match an independent ordinary Native target"
+            );
+            idle(&ordinary_metrics).await;
+            assert_eq!(ordinary_metrics.snapshot().draft_tokens, 0);
+            assert_eq!(ordinary_metrics.snapshot().verification_steps, 0);
+            idle(&metrics).await;
+            let snapshot = metrics.snapshot();
+            assert_eq!(
+                snapshot.draft_tokens, 2,
+                "guaranteed seed is physical input, not a draft"
+            );
+            assert_eq!(snapshot.accepted_tokens, 2);
+            let provider_calls = if prefix_equivalent || !seeded { 1 } else { 2 };
+            assert_eq!(snapshot.verification_steps, provider_calls);
+            assert_eq!(snapshot.accepted_positions, vec![1, 1]);
+            assert_eq!(
+                snapshot.verification_input_tokens,
+                if prefix_equivalent {
+                    if seeded { 3 } else { 2 }
+                } else if seeded {
+                    2
+                } else {
+                    1
+                },
+                "count actual provider inputs, including a materialized seed and excluding the final pending token"
+            );
+            let (_, _, values) = scrape(&router).await;
+            assert_complete(&values);
+            assert_eq!(metric(&values, "spec_decode_num_draft_tokens_total"), 2.0);
+            assert_eq!(
+                metric(&values, "spec_decode_num_accepted_tokens_total"),
+                2.0
+            );
+            assert_eq!(
+                metric(&values, "spec_decode_num_drafts_total"),
+                provider_calls as f64
+            );
+            let positions = values
+                .iter()
+                .filter(|(key, _)| {
+                    key.starts_with("llamacpp:spec_decode_num_accepted_tokens_per_pos_total{")
+                })
+                .map(|(key, value)| (key.clone(), *value))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(positions.len(), 2);
+            assert_eq!(positions.values().sum::<f64>(), 2.0);
+            assert!(!positions.keys().any(|key| key.contains("position=\"2\"")));
+            assert_eq!(metric(&values, "tokens_predicted_total"), count as f64);
+        }
     }
 }
 #[tokio::test]

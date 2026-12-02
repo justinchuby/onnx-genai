@@ -2722,3 +2722,281 @@ mod infill_extra_context {
         assert_eq!(valid["tokens"], json!([4]));
     }
 }
+
+#[cfg(feature = "native-backend")]
+async fn native_core_fork_http_app(max_sessions: usize) -> axum::Router {
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/tiny-native-random-state");
+    app(AppState::load_with_config(
+        &directory,
+        Some("native-fork-rng".into()),
+        ServerConfig {
+            max_sessions,
+            parallel: ParallelWorkerCount::ONE,
+            engine_config: onnx_genai_engine::EngineConfig {
+                decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+                native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                native_max_sessions: 8,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap())
+}
+
+#[cfg(feature = "native-backend")]
+async fn native_core_fork_http_live(app: axum::Router) -> Vec<u64> {
+    let (status, body) = response_json(
+        app.oneshot(
+            Request::builder()
+                .uri("/v1/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["live_sessions"].as_u64().unwrap())
+        .collect()
+}
+
+#[cfg(feature = "native-backend")]
+#[tokio::test]
+async fn native_core_fork_http_preserves_actual_seeded_state_after_committed_tokens() {
+    let app = native_core_fork_http_app(8).await;
+    let source = create_http_session(app.clone()).await;
+    async fn generate(app: axum::Router, source: &str, prompt: &[u32], count: usize) -> Value {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("X-Session-Id", source)
+                    .body(Body::from(
+                        json!({"model":"native-fork-rng", "prompt":prompt,
+                "max_tokens":count, "temperature":0, "ignore_eos":true, "logprobs":2})
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["usage"]["completion_tokens"], count);
+        body
+    }
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/tiny-native-random-state");
+    let oracle: Value =
+        serde_json::from_slice(&std::fs::read(directory.join("oracle.json")).unwrap()).unwrap();
+    let pairs: Vec<u32> = oracle["uniform_f32_values"]
+        .as_array()
+        .unwrap()
+        .chunks_exact(2)
+        .map(|p| u32::from(p[1].as_f64().unwrap() > p[0].as_f64().unwrap()))
+        .collect();
+    let tokenizer = onnx_genai_ort::Tokenizer::from_file(directory.join("tokenizer.json")).unwrap();
+    let first = generate(app.clone(), &source, &[0], 3).await;
+    assert_eq!(
+        first["choices"][0]["text"],
+        tokenizer.decode(&pairs[..3]).unwrap()
+    );
+    let history = [&[0][..], &pairs[..3]].concat();
+    let (status, child) = response_json(
+        post_json(
+            app.clone(),
+            &format!("/v1/sessions/{source}/fork"),
+            json!({"position": history.len()}),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{child}");
+    let child = child["id"].as_str().unwrap().to_owned();
+    assert_eq!(native_core_fork_http_live(app.clone()).await, vec![2]);
+    let expected = generate(app.clone(), &source, &history, 4).await;
+    let actual = generate(app.clone(), &child, &history, 4).await;
+    assert_eq!(
+        expected["choices"][0]["text"],
+        tokenizer.decode(&pairs[3..7]).unwrap(),
+        "the independent authored counter oracle distinguishes an actual fork from restarting the stream"
+    );
+    assert_eq!(actual["choices"], expected["choices"]);
+    for id in [source, child] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/sessions/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+    assert_eq!(native_core_fork_http_live(app).await, vec![0]);
+}
+
+#[cfg(feature = "native-backend")]
+#[tokio::test]
+async fn native_core_fork_http_capacity_never_evicts_source_or_existing_sessions_and_retries() {
+    for bound in [1, 2] {
+        let app = native_core_fork_http_app(bound).await;
+        let source = create_http_session(app.clone()).await;
+        let other = if bound == 2 {
+            Some(create_http_session(app.clone()).await)
+        } else {
+            None
+        };
+        assert_eq!(
+            native_core_fork_http_live(app.clone()).await,
+            vec![bound as u64]
+        );
+        for _ in 0..4 {
+            for id in std::iter::once(&source).chain(other.iter()) {
+                let (status, body) = response_json(
+                    post_json(
+                        app.clone(),
+                        &format!("/v1/sessions/{id}/fork"),
+                        json!({"position":0}),
+                    )
+                    .await,
+                )
+                .await;
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+                assert!(
+                    body["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("forks never evict existing conversations"),
+                    "{body}"
+                );
+                assert!(body.get("id").is_none());
+                assert_eq!(
+                    native_core_fork_http_live(app.clone()).await,
+                    vec![bound as u64],
+                    "a registry refusal must close the unpublished Engine child and refund its worker reservation"
+                );
+            }
+        }
+        if let Some(other) = other {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri(format!("/v1/sessions/{other}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            let (status, child) = response_json(
+                post_json(
+                    app.clone(),
+                    &format!("/v1/sessions/{source}/fork"),
+                    json!({"position":0}),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{child}");
+            assert_eq!(native_core_fork_http_live(app.clone()).await, vec![2]);
+            let child = child["id"].as_str().unwrap();
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri(format!("/v1/sessions/{child}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/sessions/{source}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(native_core_fork_http_live(app).await, vec![0]);
+    }
+}
+
+#[cfg(feature = "native-backend")]
+#[tokio::test]
+async fn native_core_fork_http_engine_session_limit_is_retryable_without_source_eviction() {
+    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/tiny-native-random-state");
+    let app = app(AppState::load_with_config(
+        &directory,
+        Some("native-fork-rng".into()),
+        ServerConfig {
+            max_sessions: 4,
+            parallel: ParallelWorkerCount::ONE,
+            engine_config: onnx_genai_engine::EngineConfig {
+                decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+                native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                native_max_sessions: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap());
+    let source = create_http_session(app.clone()).await;
+    for _ in 0..3 {
+        let (status, body) = response_json(
+            post_json(
+                app.clone(),
+                &format!("/v1/sessions/{source}/fork"),
+                json!({"position":0}),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("engine session limit 1"),
+            "{body}"
+        );
+        assert_eq!(native_core_fork_http_live(app.clone()).await, vec![1]);
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v1/sessions/{source}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(native_core_fork_http_live(app).await, vec![0]);
+}

@@ -70,6 +70,73 @@ fn word(key: u64, counter: u64) -> u64 {
 #[derive(Default)]
 struct Stream(Mutex<Option<(u64, u64)>>);
 
+// Fixed-size v1 encoding: presence byte, key, next word counter. The empty
+// representation is canonical all-zero, so malformed unused fields cannot hide.
+impl crate::NodeRunState for Stream {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn portable_schema(&self) -> &'static str {
+        "onnx.random.counter-stream.le.v1"
+    }
+
+    fn portable_len(&self) -> usize {
+        17
+    }
+
+    fn write_portable(&self, destination: &mut [u8]) -> Result<()> {
+        if destination.len() != 17 {
+            return Err(invalid(
+                "random state",
+                "expected a pre-admitted17-byte destination",
+            ));
+        }
+        let state = self
+            .0
+            .lock()
+            .map_err(|_| invalid("random state", "stream lock poisoned; reload the owner"))?;
+        destination.fill(0);
+        if let Some((key, counter)) = *state {
+            destination[0] = 1;
+            destination[1..9].copy_from_slice(&key.to_le_bytes());
+            destination[9..17].copy_from_slice(&counter.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn validate_portable(&self, source: &[u8]) -> Result<()> {
+        if source.len() != 17
+            || source[0] > 1
+            || (source[0] == 0 && source[1..].iter().any(|&byte| byte != 0))
+        {
+            return Err(invalid(
+                "random state",
+                "invalid counter-stream v1 payload; restore an intact file from the same model",
+            ));
+        }
+        Ok(())
+    }
+
+    fn restore_portable(&self, source: &[u8]) -> Result<()> {
+        self.validate_portable(source)?;
+        let state = if source[0] == 0 {
+            None
+        } else {
+            Some((
+                u64::from_le_bytes(source[1..9].try_into().expect("validated length")),
+                u64::from_le_bytes(source[9..17].try_into().expect("validated length")),
+            ))
+        };
+        let mut destination = self
+            .0
+            .lock()
+            .map_err(|_| invalid("random state", "stream lock poisoned; reload the owner"))?;
+        *destination = state;
+        Ok(())
+    }
+}
+
 pub struct Generator {
     op: String,
     version: u64,
@@ -79,7 +146,7 @@ pub struct Generator {
     dtype: Option<DataType>,
     seed: Option<u64>,
     pub distribution: Distribution,
-    stream: Arc<Stream>,
+    stream: Arc<dyn crate::NodeRunState>,
 }
 
 fn invalid(op: &str, detail: impl std::fmt::Display) -> EpError {
@@ -87,6 +154,11 @@ fn invalid(op: &str, detail: impl std::fmt::Display) -> EpError {
 }
 
 impl Generator {
+    /// Initial owner for the executor's pre-specialization state inventory.
+    pub fn initial_node_run_state() -> Box<dyn crate::NodeRunState> {
+        Box::<Stream>::default()
+    }
+
     pub fn from_node(node: &Node, version: u64) -> Result<Self> {
         let op = node.op_type.as_str();
         let (normal, like) = match op {
@@ -190,7 +262,7 @@ impl Generator {
             dtype,
             seed,
             distribution,
-            stream: Arc::default(),
+            stream: Arc::new(Stream::default()),
         };
         generator.resolve_dtype(None)?;
         Ok(generator)
@@ -297,14 +369,16 @@ impl Generator {
 
     pub fn bind_node_run_state(
         &mut self,
-        bind: &mut dyn FnMut(Arc<dyn Any + Send + Sync>) -> Arc<dyn Any + Send + Sync>,
+        bind: &mut dyn FnMut(Arc<dyn crate::NodeRunState>) -> Arc<dyn crate::NodeRunState>,
     ) -> Result<()> {
-        self.stream = bind(self.stream.clone()).downcast().map_err(|_| {
-            invalid(
+        let owner = bind(self.stream.clone());
+        if !owner.as_any().is::<Stream>() {
+            return Err(invalid(
                 &self.op,
                 "executor supplied incompatible RNG state; recreate the session",
-            )
-        })?;
+            ));
+        }
+        self.stream = owner;
         Ok(())
     }
 
@@ -315,7 +389,17 @@ impl Generator {
             .ok()
             .and_then(|n| n.checked_mul(self.distribution.words_per_sample()))
             .ok_or_else(exhausted)?;
-        let mut state = self.stream.0.lock().map_err(|_| {
+        let stream = self
+            .stream
+            .as_any()
+            .downcast_ref::<Stream>()
+            .ok_or_else(|| {
+                invalid(
+                    &self.op,
+                    "bound random state has an incompatible concrete type; recreate the session",
+                )
+            })?;
+        let mut state = stream.0.lock().map_err(|_| {
             invalid(
                 &self.op,
                 "RNG state lock was poisoned; recreate the session",
@@ -350,4 +434,121 @@ pub fn unsupported_reason(node: &Node, opset: u64, input_dtypes: &[DataType]) ->
         .and_then(|spec| spec.resolve_dtype(input_dtypes.first().copied()))
         .err()
         .map(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+    use crate::NodeRunState;
+
+    fn generator() -> Generator {
+        Generator {
+            op: "RandomUniform".into(),
+            version: 1,
+            shape: Some(vec![4]),
+            dtype: Some(DataType::Float64),
+            seed: Some(123),
+            distribution: Distribution::Uniform {
+                low: -2.0,
+                high: 3.0,
+            },
+            stream: Arc::new(Stream::default()),
+        }
+    }
+
+    #[test]
+    fn portable_random_stream_resumes_a_fresh_owner_at_the_exact_word_counter() {
+        let source = generator();
+        source.reserve(7).unwrap();
+        let mut saved = [0; 17];
+        source.stream.write_portable(&mut saved).unwrap();
+        let fresh = generator();
+        assert_ne!(source.reserve(3).unwrap(), fresh.reserve(3).unwrap());
+        fresh.stream.restore_portable(&saved).unwrap();
+        let (key, start) = fresh.reserve(3).unwrap();
+        assert_eq!(start, 7);
+        assert_eq!(u64::from_le_bytes(saved[1..9].try_into().unwrap()), key);
+        let actual: Vec<_> = (start..start + 3)
+            .map(|counter| fresh.distribution.sample(key, counter))
+            .collect();
+        let expected: Vec<_> = (7..10)
+            .map(|counter| source.distribution.sample(key, counter))
+            .collect();
+        assert_eq!(actual, expected);
+        assert_eq!(source.reserve(4).unwrap(), fresh.reserve(4).unwrap());
+    }
+
+    #[test]
+    fn portable_random_binding_retains_the_outer_allocation_owner() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Owner(Arc<AtomicBool>);
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        struct Retained {
+            state: Box<dyn NodeRunState>,
+            _owner: Owner,
+        }
+        impl NodeRunState for Retained {
+            fn as_any(&self) -> &dyn Any {
+                self.state.as_any()
+            }
+            fn portable_schema(&self) -> &'static str {
+                self.state.portable_schema()
+            }
+            fn portable_len(&self) -> usize {
+                self.state.portable_len()
+            }
+            fn write_portable(&self, bytes: &mut [u8]) -> Result<()> {
+                self.state.write_portable(bytes)
+            }
+            fn validate_portable(&self, bytes: &[u8]) -> Result<()> {
+                self.state.validate_portable(bytes)
+            }
+            fn restore_portable(&self, bytes: &[u8]) -> Result<()> {
+                self.state.restore_portable(bytes)
+            }
+        }
+        let released = Arc::new(AtomicBool::new(false));
+        let owner: Arc<dyn NodeRunState> = Arc::new(Retained {
+            state: Generator::initial_node_run_state(),
+            _owner: Owner(released.clone()),
+        });
+        let mut generator = generator();
+        generator
+            .bind_node_run_state(&mut |_| owner.clone())
+            .unwrap();
+        drop(owner);
+        assert!(!released.load(Ordering::SeqCst));
+        assert_eq!(generator.reserve(3).unwrap().1, 0);
+        let mut snapshot = [0; 17];
+        generator.stream.write_portable(&mut snapshot).unwrap();
+        assert_eq!(u64::from_le_bytes(snapshot[9..].try_into().unwrap()), 3);
+        drop(generator);
+        assert!(released.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn portable_random_stream_rejects_invalid_bytes_without_advancing_the_owner() {
+        let owner = generator();
+        owner.reserve(5).unwrap();
+        let mut baseline = [0; 17];
+        owner.stream.write_portable(&mut baseline).unwrap();
+        for invalid in [vec![], vec![0; 16], vec![0; 18], vec![2; 17], {
+            let mut invalid = vec![0; 17];
+            invalid[9] = 1;
+            invalid
+        }] {
+            assert!(owner.stream.restore_portable(&invalid).is_err());
+            let mut after = [0; 17];
+            owner.stream.write_portable(&mut after).unwrap();
+            assert_eq!(after, baseline);
+        }
+        let mut empty = [0; 17];
+        Stream::default().write_portable(&mut empty).unwrap();
+        owner.stream.restore_portable(&empty).unwrap();
+        assert_eq!(owner.reserve(1).unwrap().1, 0);
+    }
 }

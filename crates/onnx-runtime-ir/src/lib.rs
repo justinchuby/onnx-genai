@@ -99,6 +99,7 @@ pub const ONNX_FILE_DESCRIPTOR_SET: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/onnx_descriptor.bin"));
 mod scan_inline;
 mod shape;
+pub mod squeeze;
 mod tensor;
 pub mod transpose;
 mod value;

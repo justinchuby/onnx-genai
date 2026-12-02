@@ -4,8 +4,9 @@
 //! `Flatten` and `Squeeze` only change a tensor's *shape*, never its row-major
 //! element order, and the runtime pre-allocates the output with the target
 //! shape (computed by shape inference). Each kernel therefore moves raw storage
-//! bytes, including packed elements. `Squeeze`'s optional `axes` input is consumed
-//! upstream when the output shape is built, so the kernel ignores it.
+//! bytes, including packed elements. `Squeeze` also validates its actual axes
+//! and unit extents before copying: equal element counts alone are insufficient
+//! when a retained dimension is zero.
 //!
 //! `Size` reports the input's total element count as a rank-0 `int64` scalar; it
 //! reads only shape metadata and is dtype-agnostic on its input.
@@ -93,23 +94,72 @@ impl Kernel for FlattenKernel {
     }
 }
 
-/// Stateless `Squeeze` kernel (row-major byte copy into the pre-shaped output).
-pub struct SqueezeKernel;
+/// Shape-only Squeeze with immutable attribute axes and concrete validation.
+#[derive(Default)]
+pub struct SqueezeKernel {
+    axes: Option<Vec<i64>>,
+}
 
-/// Factory for [`SqueezeKernel`] (`axes` from attribute or input 1 only affects
-/// the output shape, which is resolved upstream).
+/// Preserve immutable attribute axes and validate concrete tensor geometry.
 pub struct SqueezeFactory;
 
 impl KernelFactory for SqueezeFactory {
-    fn create(&self, _node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        Ok(Box::new(SqueezeKernel))
+    fn create(&self, node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let axes = match node.attr("axes") {
+            None => None,
+            Some(Attribute::Ints(axes)) => Some(axes.clone()),
+            Some(_) => return Err(EpError::KernelFailed("Squeeze axes attribute must be INTS; use the attribute for opset <13 or the int64 axes input for opset >=13".into())),
+        };
+        Ok(Box::new(SqueezeKernel { axes }))
     }
 }
 
 impl Kernel for SqueezeKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
-        // data (+ optional axes input, which is metadata only here).
         check_arity("Squeeze", inputs, outputs, 1, 2, 1)?;
+        let runtime_axes;
+        let axes = if let Some(input) = inputs.get(1) {
+            if self.axes.is_some() {
+                return Err(EpError::KernelFailed("Squeeze cannot use both an axes attribute and axes input; select the syntax declared by the model opset".into()));
+            }
+            if input.dtype != DataType::Int64 || input.shape.len() != 1 {
+                return Err(EpError::KernelFailed(format!(
+                    "Squeeze axes input must be a rank-1 Int64 tensor, got {:?} {:?}; supply a vector of input dimension indices",
+                    input.dtype, input.shape
+                )));
+            }
+            runtime_axes = to_dense_i64(input)?;
+            Some(runtime_axes.as_slice())
+        } else {
+            self.axes.as_deref()
+        };
+        let shape = inputs[0].shape;
+        let removed = if let Some(axes) = axes {
+            let axes = onnx_runtime_ir::squeeze::normalize_axes(axes, shape.len())
+                .map_err(|reason| EpError::KernelFailed(format!("Squeeze: {reason}")))?;
+            for &axis in &axes {
+                onnx_runtime_ir::squeeze::validate_extent(axis, Some(shape[axis] as i128))
+                    .map_err(|reason| EpError::KernelFailed(format!("Squeeze: {reason}")))?;
+            }
+            axes
+        } else {
+            shape
+                .iter()
+                .enumerate()
+                .filter_map(|(axis, &extent)| (extent == 1).then_some(axis))
+                .collect()
+        };
+        let expected: Vec<_> = shape
+            .iter()
+            .enumerate()
+            .filter_map(|(axis, &extent)| (!removed.contains(&axis)).then_some(extent))
+            .collect();
+        if outputs[0].shape != expected {
+            return Err(EpError::KernelFailed(format!(
+                "Squeeze output shape {:?} differs from actual axes result {expected:?} for input {shape:?}; correct the declared output geometry or rerun shape inference",
+                outputs[0].shape
+            )));
+        }
         copy_shape_only("Squeeze", &inputs[0], &mut outputs[0])
     }
 
@@ -323,21 +373,112 @@ mod tests {
     fn squeeze_copies_bytes_int64() {
         let a = Owned::i64(&[1, 3, 1], &[7, 8, 9]);
         let mut out = Owned::zeros(DataType::Int64, &[3]);
-        SqueezeKernel
+        SqueezeKernel::default()
             .execute(&[a.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_i64(), vec![7, 8, 9]);
     }
 
     #[test]
-    fn squeeze_with_axes_input_ignores_axes_data() {
+    fn squeeze_with_axes_input_validates_actual_axes() {
         let a = Owned::f32(&[1, 2], &[3., 4.]);
         let axes = Owned::i64(&[1], &[0]);
         let mut out = Owned::zeros_f32(&[2]);
-        SqueezeKernel
+        SqueezeKernel::default()
             .execute(&[a.view(), axes.view()], &mut [out.view_mut()])
             .unwrap();
         assert_eq!(out.to_f32(), vec![3., 4.]);
+    }
+
+    #[test]
+    fn squeeze_axes_reject_nonunit_extent_before_empty_payload_copy() {
+        for attribute in [false, true] {
+            let input = Owned::f32(&[2, 0], &[]);
+            let axes = Owned::i64(&[1], &[0]);
+            let mut output = Owned::zeros_f32(&[0]);
+            let mut node = Node::new(onnx_runtime_ir::NodeId(0), "Squeeze", vec![], vec![]);
+            if attribute {
+                node.attributes
+                    .insert("axes".into(), Attribute::Ints(vec![0]));
+            }
+            let kernel = SqueezeFactory.create(&node, &[vec![2, 0]]).unwrap();
+            let inputs = if attribute {
+                vec![input.view()]
+            } else {
+                vec![input.view(), axes.view()]
+            };
+            let error = kernel
+                .execute(&inputs, &mut [output.view_mut()])
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("axis 0 with non-singleton extent 2"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn squeeze_axes_validate_structure_dtype_rank_and_actual_output_geometry() {
+        let input = Owned::f32(&[1, 2, 1], &[3., 4.]);
+        for (values, fragment) in [
+            (vec![0, 0], "more than once"),
+            (vec![0, 1, 2, 0], "more than once"),
+            (vec![3], "out of range"),
+            (vec![i64::MIN], "out of range"),
+        ] {
+            let axes = Owned::i64(&[values.len()], &values);
+            let mut output = Owned::zeros_f32(&[2]);
+            let error = SqueezeKernel::default()
+                .execute(&[input.view(), axes.view()], &mut [output.view_mut()])
+                .unwrap_err();
+            assert!(error.to_string().contains(fragment), "{error}");
+        }
+        for axes in [Owned::f32(&[1], &[0.]), Owned::i64(&[], &[0])] {
+            let mut output = Owned::zeros_f32(&[2]);
+            let error = SqueezeKernel::default()
+                .execute(&[input.view(), axes.view()], &mut [output.view_mut()])
+                .unwrap_err();
+            assert!(error.to_string().contains("rank-1 Int64"), "{error}");
+        }
+        let axes = Owned::i64(&[1], &[0]);
+        let mut output = Owned::zeros_f32(&[2]);
+        let error = SqueezeKernel::default()
+            .execute(&[input.view(), axes.view()], &mut [output.view_mut()])
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("actual axes result [2, 1]"),
+            "same element count cannot substitute for the actual geometry: {error}"
+        );
+    }
+
+    #[test]
+    fn squeeze_negative_axes_and_explicit_empty_input_preserve_actual_geometry() {
+        let input = Owned::f32(&[1, 2, 1], &[3., 4.]);
+        for attribute in [false, true] {
+            let axes = Owned::i64(&[2], &[-1, 0]);
+            let mut output = Owned::zeros_f32(&[2]);
+            let mut node = Node::new(onnx_runtime_ir::NodeId(0), "Squeeze", vec![], vec![]);
+            if attribute {
+                node.attributes
+                    .insert("axes".into(), Attribute::Ints(vec![-1, 0]));
+            }
+            let kernel = SqueezeFactory.create(&node, &[vec![1, 2, 1]]).unwrap();
+            let inputs = if attribute {
+                vec![input.view()]
+            } else {
+                vec![input.view(), axes.view()]
+            };
+            kernel.execute(&inputs, &mut [output.view_mut()]).unwrap();
+            assert_eq!(output.to_f32(), [3., 4.]);
+        }
+        let axes = Owned::i64(&[0], &[]);
+        let mut output = Owned::zeros_f32(&[1, 2, 1]);
+        SqueezeKernel::default()
+            .execute(&[input.view(), axes.view()], &mut [output.view_mut()])
+            .unwrap();
+        assert_eq!(output.to_f32(), [3., 4.]);
     }
 
     #[test]

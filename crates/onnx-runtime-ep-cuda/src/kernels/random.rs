@@ -1,4 +1,3 @@
-use std::any::Any;
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -140,7 +139,9 @@ impl Kernel for RandomKernel {
 
     fn bind_node_run_state(
         &mut self,
-        bind: &mut dyn FnMut(Arc<dyn Any + Send + Sync>) -> Arc<dyn Any + Send + Sync>,
+        bind: &mut dyn FnMut(
+            Arc<dyn onnx_runtime_ep_api::NodeRunState>,
+        ) -> Arc<dyn onnx_runtime_ep_api::NodeRunState>,
     ) -> Result<()> {
         self.generator.bind_node_run_state(bind)
     }

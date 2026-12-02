@@ -16384,6 +16384,7 @@ async fn native_parallel_session_slot_conflict_and_failed_selection_roll_back_on
     decoder::build_cycle(
         root.path(),
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+        ["tok22", "tok23", "tok24"],
     )
     .unwrap();
     // This test's temporary package explicitly declares a lossless decoder;
@@ -16950,6 +16951,7 @@ async fn native_shutdown_withdraws_the_entire_pool_before_draining_and_joining_r
     decoder::build_cycle(
         package.path(),
         &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+        ["tok22", "tok23", "tok24"],
     )
     .unwrap();
     #[derive(Default)]

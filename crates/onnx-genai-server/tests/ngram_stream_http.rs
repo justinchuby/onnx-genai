@@ -257,6 +257,7 @@ async fn native_ngram_map_parallel_owners_preserve_distinct_token_histories_and_
     let cycle = decoder::build_cycle(
         root.path(),
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+        ["tok22", "tok23", "tok24"],
     )
     .unwrap();
     for strategy in ["ngram-map-k", "ngram-map-k4v", "ngram-mod"] {
@@ -379,11 +380,15 @@ async fn native_ngram_map_tcp_disconnect_preserves_real_committed_prefix_and_ret
 }
 async fn assert_tcp_stream_disconnect(strategy: &str) {
     let root = tempfile::tempdir().unwrap();
+    let pieces = ["tok22", "tok23", "tok24", "tok25"];
     let cycle = decoder::build_cycle(
         root.path(),
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+        pieces,
     )
     .unwrap();
+    assert_eq!(cycle, [22, 23, 24, 25]);
+    let prompt = pieces.repeat(3).join(" ");
     // Three periods keep a nonzero earlier key inside the pinned map search
     // window; the two-period case may correctly publish an ordinary first token.
     let prompt_len = cycle.len() * 3;
@@ -403,7 +408,18 @@ async fn assert_tcp_stream_disconnect(strategy: &str) {
         std::sync::Condvar::new(),
     ));
     let callback = gate.clone();
-    let arguments = strategy_arguments(strategy);
+    let mut arguments = strategy_arguments(strategy);
+    let width_argument = if strategy == "ngram-mod" {
+        "--spec-ngram-mod-n-max".to_owned()
+    } else {
+        format!("--spec-{strategy}-size-m")
+    };
+    let width = arguments
+        .iter()
+        .position(|value| value == &width_argument)
+        .unwrap()
+        + 1;
+    arguments[width] = "3".to_owned();
     let mut config = Flags::try_parse_from(arguments)
         .unwrap()
         .engine
@@ -443,7 +459,7 @@ async fn assert_tcp_stream_disconnect(strategy: &str) {
     let server = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
-    let mut source = connect(address, "/v1/chat/completions", Some(json!({"model":"ngram","messages":[{"role":"user","content":"tok22 tok23 tok24 tok22 tok23 tok24 tok22 tok23 tok24"}],"max_tokens":output_budget,"temperature":0,"stream":true,"timings_per_token":true}))).await;
+    let mut source = connect(address, "/v1/chat/completions", Some(json!({"model":"ngram","messages":[{"role":"user","content":prompt}],"max_tokens":output_budget,"temperature":0,"stream":true,"timings_per_token":true}))).await;
     let waiting = gate.clone();
     let (batch_size, cancellation) = tokio::task::spawn_blocking(move || {
         let (lock, wake) = &*waiting;
@@ -510,7 +526,7 @@ async fn assert_tcp_stream_disconnect(strategy: &str) {
     let mut refused = connect(
         address,
         "/completion",
-        Some(json!({"prompt":[22,23,24,22,23,24],"n_predict":4,"temperature":0})),
+        Some(json!({"prompt":cycle.repeat(2),"n_predict":4,"temperature":0})),
     )
     .await;
     let mut refusal = String::new();
@@ -563,7 +579,7 @@ async fn assert_tcp_stream_disconnect(strategy: &str) {
         (prompt_len + batch_size - 1) as u64,
         "only the complete first batch, including its pending bonus token, may become durable; no later quantum ran: {snapshot}"
     );
-    let mut retry = connect(address, "/completion", Some(json!({"prompt":[22,22,22,22,22,22],"n_predict":1,"temperature":0,"return_tokens":true}))).await;
+    let mut retry = connect(address, "/completion", Some(json!({"prompt":vec![cycle[0]; cycle.len() * 2],"n_predict":1,"temperature":0,"return_tokens":true}))).await;
     let mut wire = String::new();
     tokio::time::timeout(Duration::from_secs(10), retry.read_to_string(&mut wire))
         .await
@@ -574,7 +590,12 @@ async fn assert_tcp_stream_disconnect(strategy: &str) {
         "cache must remain dispatchable: {wire}"
     );
     assert!(wire.contains("tok22"), "{wire}");
-    let mut resumed = connect(address, "/completion", Some(json!({"prompt":[22,23,24,22,23,24],"n_predict":4,"temperature":0,"return_tokens":true}))).await;
+    let mut resumed = connect(
+        address,
+        "/completion",
+        Some(json!({"prompt":cycle.repeat(2),"n_predict":4,"temperature":0,"return_tokens":true})),
+    )
+    .await;
     let mut retry_wire = String::new();
     tokio::time::timeout(
         Duration::from_secs(10),
@@ -590,7 +611,7 @@ async fn assert_tcp_stream_disconnect(strategy: &str) {
     let body = retry_wire.split_once("\r\n\r\n").unwrap().1;
     let value: Value =
         serde_json::from_str(&body[body.find('{').unwrap()..=body.rfind('}').unwrap()]).unwrap();
-    assert_eq!(value["tokens"], json!([22, 23, 24, 22]));
+    assert_eq!(value["tokens"], json!([22, 23, 24, 25]));
     assert!(
         value["timings"]["draft_n_accepted"].as_u64().unwrap() > 0,
         "healthy retry must execute the configured verifier: {value}"
@@ -600,8 +621,8 @@ async fn assert_tcp_stream_disconnect(strategy: &str) {
 }
 
 #[tokio::test]
-async fn default_metadata_mtp_http_stream_stays_plain_and_explicit_none_disables_real_verification()
-{
+async fn metadata_mtp_http_inherits_for_buffered_and_streaming_while_explicit_none_disables_real_verification()
+ {
     let root = tempfile::tempdir().unwrap();
     decoder::copy_tree(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full"),
@@ -647,15 +668,20 @@ async fn default_metadata_mtp_http_stream_stays_plain_and_explicit_none_disables
                 .iter()
                 .filter_map(|value| value["timings"]["draft_n"].as_u64())
                 .max();
-            if !explicit_none && !stream {
+            assert_eq!(
+                final_value["generation_settings"]["speculative.types"],
+                if explicit_none { "none" } else { "draft-mtp" },
+                "resolved JSON must distinguish explicit disable from inherited metadata: {wire}"
+            );
+            if !explicit_none {
                 assert!(
                     draft.is_some_and(|count| count > 0),
-                    "positive control must actually execute the automatically loaded MTP head: {wire}"
+                    "inherited metadata must execute the automatically loaded MTP head in buffered and streaming routes: {wire}"
                 );
             } else {
                 assert!(
                     draft.is_none(),
-                    "explicit none/default ordinary streaming must not run MTP verification: {wire}"
+                    "explicit --spec-type none must disable actual MTP verification in buffered and streaming routes: {wire}"
                 );
             }
             let text = values

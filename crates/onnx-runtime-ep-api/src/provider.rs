@@ -1746,6 +1746,23 @@ pub trait ExecutionProvider: Send + Sync {
         self.supports_op(view.node(node), opset, &shapes, &input_dtypes, &layouts)
     }
 
+    /// Resolve complete semantic node state without requiring concrete tensor
+    /// shapes. Unknown providers fail closed rather than certifying an opaque
+    /// compiled kernel as stateless. CPU registry factories provide the
+    /// participant; device residency requires a separate explicit capability.
+    fn create_node_run_state(
+        &self,
+        op: &Node,
+        _opset: u64,
+    ) -> Result<Option<Box<dyn crate::NodeRunState>>> {
+        Err(crate::EpError::KernelFailed(format!(
+            "provider '{}' has no portable semantic-state inventory for node '{}' ({}); select an admitted CPU provider or implement its state participant",
+            self.name(),
+            op.name,
+            op.op_type
+        )))
+    }
+
     /// Get or create a kernel for `op` specialized to concrete `shapes`.
     ///
     /// `opset` is the effective operator-set version for `op`'s domain in the
