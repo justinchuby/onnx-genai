@@ -311,13 +311,21 @@ pub(super) fn checked_numel(dims: &[usize], value: impl FnOnce() -> String) -> R
 /// the element *count* fits in `usize` (guarded by [`checked_numel`]), the
 /// element-count → bytes multiply can still wrap for a fixed-width dtype and
 /// under-size the backing buffer. Returns [`SessionError::ShapeOverflow`] so the
-/// caller allocates nothing rather than a wrapped, undersized buffer.
+/// caller allocates nothing rather than a wrapped, undersized buffer. An
+/// Undefined dtype is a distinct [`SessionError::UnresolvedTensorType`] and
+/// cannot be classified as an arithmetic overflow.
 pub(super) fn checked_storage_bytes(
     dtype: DataType,
     numel: usize,
     value: impl FnOnce() -> String,
     dims: &[usize],
 ) -> Result<usize> {
+    if dtype == DataType::Undefined {
+        return Err(SessionError::UnresolvedTensorType {
+            value: value(),
+            dims: dims.to_vec(),
+        });
+    }
     dtype
         .checked_storage_bytes(numel)
         .ok_or_else(|| SessionError::ShapeOverflow {

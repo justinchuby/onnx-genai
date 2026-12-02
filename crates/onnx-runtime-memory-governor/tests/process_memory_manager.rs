@@ -3210,3 +3210,141 @@ fn optional_upgrade_keeps_new_owner_when_old_release_is_quarantined() {
     assert_eq!(fixture.governor.used(Tier::Host), 48);
     fixture.allocator.cleanup();
 }
+
+#[test]
+fn external_capacity_split_transfers_full_budget_and_each_owner_refunds_only_its_share() {
+    let fixture = Fixture::new(
+        DeviceKey::HOST,
+        8,
+        ProcessMemoryLimits {
+            host_bytes: 8,
+            ..ProcessMemoryLimits::UNLIMITED
+        },
+    );
+    let mut original = fixture
+        .manager
+        .reserve_external_capacity(
+            &fixture.authority,
+            &fixture.holder,
+            Tier::Host,
+            MemoryRole::Weights,
+            8,
+        )
+        .unwrap();
+    assert!(
+        fixture
+            .manager
+            .reserve_external_capacity(
+                &fixture.authority,
+                &fixture.holder,
+                Tier::Host,
+                MemoryRole::Weights,
+                1,
+            )
+            .is_err(),
+        "the split must succeed without temporary admission headroom"
+    );
+    let mut share = original.split_off(3).unwrap();
+    assert_eq!(original.bytes(), 5);
+    assert_eq!(share.bytes(), 3);
+    assert_eq!(fixture.governor.used(Tier::Host), 8);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 8);
+    let records = fixture.manager.snapshot().unwrap().external_capacities;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records.iter().map(|r| r.bytes).sum::<u64>(), 8);
+    assert_eq!(
+        records
+            .iter()
+            .map(|r| r.process_reserved_bytes)
+            .sum::<u64>(),
+        8
+    );
+    assert!(original.split_off(6).is_err());
+    assert_eq!(original.bytes(), 5);
+    assert_eq!(fixture.governor.used(Tier::Host), 8);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 8);
+    assert_eq!(
+        fixture
+            .manager
+            .snapshot()
+            .unwrap()
+            .external_capacities
+            .len(),
+        2
+    );
+    assert_eq!(share.shrink(1), 1);
+    assert_eq!(fixture.governor.used(Tier::Host), 7);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 7);
+    drop(original);
+    assert_eq!(fixture.governor.used(Tier::Host), 2);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 2);
+    assert!(matches!(
+        fixture.manager.unregister_holder(&fixture.holder),
+        Err(AllocationTransactionError::HolderInUse(_))
+    ));
+    drop(share);
+    assert_eq!(fixture.governor.used(Tier::Host), 0);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 0);
+    assert!(
+        fixture
+            .manager
+            .snapshot()
+            .unwrap()
+            .external_capacities
+            .is_empty()
+    );
+    fixture.manager.unregister_holder(&fixture.holder).unwrap();
+}
+
+#[test]
+fn external_capacity_split_preserves_delegated_process_coverage() {
+    let fixture = Fixture::new(
+        DeviceKey::HOST,
+        16,
+        ProcessMemoryLimits {
+            host_bytes: 16,
+            ..ProcessMemoryLimits::UNLIMITED
+        },
+    );
+    fixture
+        .manager
+        .delegate_authority_capacity(&fixture.authority, Tier::Host, 16)
+        .unwrap();
+    let mut original = fixture
+        .manager
+        .reserve_external_capacity(
+            &fixture.authority,
+            &fixture.holder,
+            Tier::Host,
+            MemoryRole::Weights,
+            16,
+        )
+        .unwrap();
+    let mut share = original.split_off(7).unwrap();
+    assert_eq!(fixture.governor.used(Tier::Host), 16);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 16);
+    let records = fixture.manager.snapshot().unwrap().external_capacities;
+    assert_eq!(records.len(), 2);
+    assert!(records.iter().all(|r| r.process_reserved_bytes == 0));
+    drop(original);
+    assert_eq!(fixture.governor.used(Tier::Host), 7);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 16);
+    assert_eq!(share.shrink(4), 4);
+    assert_eq!(fixture.governor.used(Tier::Host), 3);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 16);
+    drop(share);
+    assert_eq!(fixture.governor.used(Tier::Host), 0);
+    assert_eq!(
+        fixture.manager.process_used(Tier::Host),
+        16,
+        "the delegation remains independently owned, not refunded twice"
+    );
+    assert!(
+        fixture
+            .manager
+            .snapshot()
+            .unwrap()
+            .external_capacities
+            .is_empty()
+    );
+}

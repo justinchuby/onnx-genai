@@ -1,0 +1,29 @@
+ir_version: 8
+opset_import { domain: "" version: 18 }
+graph { name: "workflow_component_random_owner"
+input { name: "temperature" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } } } } }
+input { name: "top_k" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } } } } }
+input { name: "top_p" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } } } } }
+input { name: "min_p" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } } } } }
+input { name: "seed" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } } } } }
+input { name: "counter" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } } } } }
+input { name: "active" type { tensor_type { elem_type: 9 shape { dim { dim_param: "batch" } } } } }
+input { name: "done" type { tensor_type { elem_type: 9 shape { dim { dim_param: "batch" } } } } }
+input { name: "logits" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "vocabulary" } } } } }
+output { name: "token" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } } } } }
+output { name: "next_counter" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } } } } }
+initializer { name: "portable_axes" data_type: 7 dims: 1 int64_data: 0 }
+node { input: "active" input: "portable_axes" output: "portable_condition" op_type: "Squeeze" }
+node { input: "portable_condition" output: "random" name: "portable_branch" op_type: "If"
+attribute { name: "then_branch" type: GRAPH g { name: "then_branch"
+output { name: "draw" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } } } } }
+node { op_type: "RandomUniformLike" name: "same_local_random_identity" input: "temperature" output: "draw" attribute { name: "seed" type: FLOAT f: 7 } attribute { name: "low" type: FLOAT f: 0 } attribute { name: "high" type: FLOAT f: 2 } }
+} }
+attribute { name: "else_branch" type: GRAPH g { name: "else_branch"
+output { name: "draw" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } } } } }
+node { op_type: "RandomUniformLike" name: "same_local_random_identity" input: "temperature" output: "draw" attribute { name: "seed" type: FLOAT f: 13 } attribute { name: "low" type: FLOAT f: 0 } attribute { name: "high" type: FLOAT f: 2 } }
+} }
+}
+node { op_type: "Cast" input: "random" output: "token" attribute { name: "to" type: INT i: 7 } }
+node { op_type: "Identity" input: "counter" output: "next_counter" }
+}

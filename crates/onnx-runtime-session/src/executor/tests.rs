@@ -9419,6 +9419,8 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
         adopted: AtomicUsize,
         prepared: AtomicUsize,
         owners: std::sync::Mutex<Vec<std::sync::Weak<dyn std::any::Any + Send + Sync>>>,
+        kernel_owners: std::sync::Mutex<Vec<std::sync::Weak<dyn std::any::Any + Send + Sync>>>,
+        share_kernel: bool,
     }
     struct Ready {
         node: NodeId,
@@ -9438,6 +9440,14 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
         probe: Arc<Probe>,
     }
     impl Kernel for PreparedKernel {
+        fn shareable_constant_state(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+            if !self.probe.share_kernel {
+                return None;
+            }
+            self.ready
+                .as_ref()
+                .map(|ready| Arc::clone(ready) as Arc<dyn std::any::Any + Send + Sync>)
+        }
         fn set_constant_inputs(&mut self, flags: &[bool]) {
             self.flags = flags.to_vec();
             self.inner.set_constant_inputs(flags);
@@ -9470,6 +9480,15 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
                 flags: self.flags.clone(),
                 value: f32::from_le_bytes(constant.bytes[..4].try_into().unwrap()),
             }));
+            if self.probe.share_kernel {
+                let owner: Arc<dyn std::any::Any + Send + Sync> =
+                    self.ready.as_ref().unwrap().clone();
+                self.probe
+                    .kernel_owners
+                    .lock()
+                    .unwrap()
+                    .push(Arc::downgrade(&owner));
+            }
             Ok(())
         }
         fn execute(
@@ -9598,7 +9617,7 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
         }
     }
     for symbolic in [false, true] {
-        for mode in 0..3 {
+        for mode in 0..4 {
             if !symbolic && mode == 2 {
                 continue;
             }
@@ -9639,19 +9658,22 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
                     vec![y],
                 ));
             }
-            let probe = Arc::new(Probe::default());
+            let probe = Arc::new(Probe {
+                share_kernel: mode == 3,
+                ..Probe::default()
+            });
             let ep = Arc::new(PreparedEp {
                 cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
                 probe: probe.clone(),
-                recognized: mode != 1,
+                recognized: matches!(mode, 0 | 2),
             });
             let mut executor =
                 Executor::build(graph, Arc::new(WeightStore::new()), ep, None).unwrap();
             assert_eq!(probe.owners.lock().unwrap().len(), 2);
-            assert_eq!(executor.cache.static_constant_states.len(), 2);
+            assert_eq!(executor.cache.constant_states.len(), 2);
             if mode == 2 {
-                for prepared in executor.cache.static_constant_states.values_mut() {
-                    prepared.constant_inputs[0] = true;
+                for owners in executor.cache.constant_states.values_mut() {
+                    owners.load_time.as_mut().unwrap().constant_inputs[0] = true;
                 }
             }
             if !symbolic && mode == 0 {
@@ -9674,6 +9696,40 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
                     0,
                     "compatible load-time work must not be prepared again"
                 );
+            } else if mode == 3 {
+                assert_eq!(
+                    probe.prepared.load(Ordering::Relaxed),
+                    2,
+                    "each node prepares its derived constant once despite an unrecognized load-time owner"
+                );
+                // Retiring every compiled kernel must retain both distinct
+                // owner roles, not overwrite the provider's opaque preparation.
+                executor.cache.entries.clear();
+                executor.cache.last_used.clear();
+                executor.kernel_bindings.fill(None);
+                assert!(
+                    probe
+                        .owners
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|owner| owner.upgrade().is_some())
+                );
+                assert_eq!(probe.kernel_owners.lock().unwrap().len(), 2);
+                assert!(
+                    probe
+                        .kernel_owners
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .all(|owner| owner.upgrade().is_some())
+                );
+                let input = Tensor::from_f32(&[1, 2], &[1., 1.]).unwrap();
+                let outputs = executor.run(&[("x", &input)]).unwrap();
+                assert_eq!(outputs[0].to_vec_f32(), [3., 3.]);
+                assert_eq!(outputs[1].to_vec_f32(), [4., 4.]);
+                assert_eq!(probe.prepared.load(Ordering::Relaxed), 2);
+                assert!(probe.adopted.load(Ordering::Relaxed) >= 2);
             } else {
                 assert_eq!(probe.adopted.load(Ordering::Relaxed), 0);
                 assert!(
@@ -9691,6 +9747,15 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
                 "even unrecognized provider owners must survive until teardown"
             );
             drop(executor);
+            assert!(
+                probe
+                    .kernel_owners
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|owner| owner.upgrade().is_none()),
+                "kernel-derived constant owners end with their session"
+            );
             assert!(
                 probe
                     .owners
@@ -9829,7 +9894,7 @@ fn symbolic_cpu_session_prepares_constants_at_load_with_own_retention_policy() {
             "activation specialization must still wait for the request"
         );
         assert_eq!(
-            executor.cache.static_constant_states.len(),
+            executor.cache.constant_states.len(),
             usize::from(admitted),
             "constant warming must already obey this provider's verdict at load"
         );
@@ -9837,10 +9902,7 @@ fn symbolic_cpu_session_prepares_constants_at_load_with_own_retention_policy() {
             let input = Tensor::from_f32(&[rows, 5], &vec![1.; rows * 5]).unwrap();
             let output = executor.run(&[("x", &input)]).unwrap();
             assert_eq!(output[0].to_vec_f32(), vec![5.; rows * 7]);
-            assert_eq!(
-                executor.cache.static_constant_states.len(),
-                usize::from(admitted)
-            );
+            assert_eq!(executor.cache.constant_states.len(), usize::from(admitted));
         }
     }
 }
@@ -9888,7 +9950,7 @@ fn static_constant_preparation_never_caches_producer_backed_initializer_defaults
         None,
     )
     .unwrap();
-    assert!(executor.cache.static_constant_states.is_empty());
+    assert!(executor.cache.constant_states.is_empty());
     let input = Tensor::from_f32(&[1, 5], &[1.; 5]).unwrap();
     let actual = executor.run(&[("x", &input)]).unwrap();
     assert_eq!(
@@ -9948,6 +10010,7 @@ fn configured_cpu_fallback_is_used_and_non_cpu_fallback_is_rejected() {
         Arc::new(WeightStore::new()),
         Arc::clone(&cuda),
         Some(Arc::clone(&cpu)),
+        None,
     )
     .unwrap();
     let child_output = child.run(&[&input], &HashMap::new()).unwrap();
@@ -11201,7 +11264,12 @@ fn checked_storage_bytes_detects_byte_overflow() {
     // `* 8` bytes for Float64 wraps — this is the exploited under-alloc.
     let numel = usize::MAX / 4;
     let err = checked_storage_bytes(DataType::Float64, numel, || "value#9".into(), &[numel]);
-    assert!(matches!(err, Err(SessionError::ShapeOverflow { .. })));
+    assert!(matches!(&err, Err(SessionError::ShapeOverflow { .. })));
+    let message = err.unwrap_err().to_string();
+    assert!(
+        message.contains("storage geometry") && message.contains("reduce"),
+        "{message}"
+    );
 
     // A well-formed size passes through unchanged.
     assert_eq!(
@@ -11702,6 +11770,7 @@ fn child_executor_binds_formals_captures_and_inline_initializers_in_output_order
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
         None,
+        None,
     )
     .unwrap();
     let mut outer_scope = HashMap::new();
@@ -11749,6 +11818,7 @@ fn unary_child(name: &str) -> ChildExecutor {
         opsets,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
+        None,
         None,
     )
     .unwrap()
@@ -11829,6 +11899,7 @@ fn captured_add_child(name: &str) -> ChildExecutor {
         opsets,
         Arc::new(WeightStore::new()),
         auto_detect_cpu_ep().unwrap(),
+        None,
         None,
     )
     .unwrap()
@@ -16191,7 +16262,7 @@ fn prepare_workspace_resolves_deepseek_additive_mask_query_axis_exactly() {
 fn weight_derived_cache_owners_are_released_before_their_buffers_are_freed() {
     let source = include_str!("mod.rs");
     let drop_body = source
-        .split_once("impl Drop for Executor {")
+        .split_once("fn release_owned_resources(&mut self)")
         .expect("Executor has a Drop impl")
         .1;
     assert!(
@@ -16203,7 +16274,7 @@ fn weight_derived_cache_owners_are_released_before_their_buffers_are_freed() {
         .expect("the drop body frees the executor's buffers");
     for clear in [
         "self.cache.entries.clear()",
-        "self.cache.static_constant_states.clear()",
+        "self.cache.constant_states.clear()",
     ] {
         let at = drop_body
             .find(clear)
@@ -20295,3 +20366,51 @@ mod optional_workspace_tests;
 
 #[path = "block_constant_state_tests.rs"]
 mod block_constant_state_tests;
+
+#[test]
+fn checked_storage_bytes_undefined_is_an_actionable_type_error_not_overflow() {
+    let error = checked_storage_bytes(DataType::Undefined, 1, || "portable_condition".into(), &[])
+        .unwrap_err();
+    assert!(
+        !matches!(error, SessionError::ShapeOverflow { .. }),
+        "{error}"
+    );
+    let message = error.to_string();
+    for expected in [
+        "portable_condition",
+        "Undefined",
+        "dims []",
+        "type inference",
+    ] {
+        assert!(
+            message.contains(expected),
+            "missing {expected:?}: {message}"
+        );
+    }
+}
+
+#[test]
+fn ensure_buffer_names_unresolved_dtype_without_claiming_shape_overflow() {
+    let mut graph = Graph::new();
+    let value = graph.create_named_value(
+        "unresolved_condition",
+        DataType::Float32,
+        onnx_runtime_ir::static_shape([]),
+    );
+    graph.add_input(value);
+    graph.add_output(value);
+    let mut session = crate::InferenceSession::from_graph(graph).unwrap();
+    let error = session
+        .exec
+        .ensure_buffer(value, DataType::Undefined, &[])
+        .unwrap_err();
+    assert!(
+        matches!(&error, SessionError::UnresolvedTensorType { value, dims } if value == "unresolved_condition" && dims.is_empty()),
+        "{error}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("Undefined") && message.contains("type inference"),
+        "{message}"
+    );
+}

@@ -169,6 +169,31 @@ fn drain_executor_artifacts_panic_safe(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExecutorArtifactOwnership {
+    BuildTransaction,
+    Executor,
+    QuarantinedBuild,
+    Released,
+}
+
+fn cleanup_provider_call<T>(
+    ep: &dyn ExecutionProvider,
+    operation: &'static str,
+    call: impl FnOnce() -> onnx_runtime_ep_api::Result<T>,
+) -> onnx_runtime_ep_api::Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).unwrap_or_else(|_| {
+        Err(EpError::KernelFailed(format!("{} panicked while {operation}; keep unresolved ownership quarantined and reload this provider", ep.name())))
+    })
+}
+fn record_cleanup_error(first: &mut Option<EpError>, error: EpError) {
+    if first.is_some() {
+        eprintln!("[onnx-runtime-session] additional executor cleanup failure: {error}");
+    } else {
+        *first = Some(error);
+    }
+}
+
 /// Owns provider artifacts published before a runnable [`Executor`] exists.
 ///
 /// Build/finalization is a transaction: every error explicitly aborts this
@@ -179,6 +204,7 @@ struct ExecutorArtifactBuildTransaction {
     ep: Arc<dyn ExecutionProvider>,
     config: ExecutorArtifactConfig,
     active: bool,
+    deferred_buffer_cleanup_error: Option<EpError>,
 }
 
 impl ExecutorArtifactBuildTransaction {
@@ -187,6 +213,7 @@ impl ExecutorArtifactBuildTransaction {
             ep,
             config,
             active: true,
+            deferred_buffer_cleanup_error: None,
         }
     }
 
@@ -207,10 +234,26 @@ impl ExecutorArtifactBuildTransaction {
     }
 
     fn abort(&mut self) -> onnx_runtime_ep_api::Result<()> {
+        if let Some(error) = self.deferred_buffer_cleanup_error.take() {
+            return Err(error);
+        }
         if !std::mem::replace(&mut self.active, false) {
             return Ok(());
         }
         drain_executor_artifacts_panic_safe(self.ep.as_ref(), self.config)
+    }
+
+    fn record_buffer_cleanup_error(&mut self, error: EpError) {
+        record_cleanup_error(&mut self.deferred_buffer_cleanup_error, error);
+    }
+    fn abort_for_buffer_cleanup(&mut self) -> bool {
+        match self.abort() {
+            Ok(()) => true,
+            Err(error) => {
+                self.record_buffer_cleanup_error(error);
+                false
+            }
+        }
     }
 
     fn commit(&mut self) {
@@ -220,7 +263,7 @@ impl ExecutorArtifactBuildTransaction {
 
 impl Drop for ExecutorArtifactBuildTransaction {
     fn drop(&mut self) {
-        if self.active
+        if (self.active || self.deferred_buffer_cleanup_error.is_some())
             && let Err(error) = self.abort()
         {
             eprintln!(
@@ -937,8 +980,17 @@ fn missing_capture_error(attr_key: &str, name: &str) -> SessionError {
     ))
 }
 
-impl Drop for Executor {
-    fn drop(&mut self) {
+impl Executor {
+    /// One terminal cleanup path shared by successful executors and failed
+    /// post-construction builds. Quarantine remains charged on unsafe release.
+    fn release_owned_resources(&mut self) -> onnx_runtime_ep_api::Result<()> {
+        let ownership = std::mem::replace(
+            &mut self.artifact_ownership,
+            ExecutorArtifactOwnership::Released,
+        );
+        if ownership == ExecutorArtifactOwnership::Released {
+            return Ok(());
+        }
         // Observability (F5): a one-line memo activity summary when
         // `ONNX_GENAI_DECODE_MEMO_STATS=1`, so an on-model A/B can confirm the
         // memo actually fired (`replayed>0`) rather than being silently gated out.
@@ -955,123 +1007,134 @@ impl Drop for Executor {
                  dispatch_elided={dispatch_elided}"
             );
         }
-        let mut safe_to_release = match self.ep.sync() {
-            Ok(()) => true,
-            Err(error) => {
-                eprintln!(
-                    "[onnx-runtime-session] executor drop could not synchronize deferred work: \
-                     {error}"
-                );
-                false
-            }
-        };
+        let mut first = None;
+        let mut safe_to_release = ownership != ExecutorArtifactOwnership::QuarantinedBuild;
+        if let Err(error) =
+            cleanup_provider_call(self.ep.as_ref(), "synchronizing executor cleanup", || {
+                self.ep.sync()
+            })
+        {
+            safe_to_release = false;
+            record_cleanup_error(&mut first, error);
+        }
         if safe_to_release && let Some(token) = self.pending_device_validation {
             match self.validation_registration.as_ref() {
-                Some(registration) => {
-                    match self.ep.consume_device_validation_error(registration, token) {
-                        Ok(0) => {}
-                        Ok(flags) => eprintln!(
-                            "[onnx-runtime-session] executor drop consumed its deferred validation \
-                             failure (flags=0x{flags:x})"
-                        ),
-                        Err(error) => {
-                            safe_to_release = false;
-                            eprintln!(
-                                "[onnx-runtime-session] executor drop could not consume its \
-                                 deferred validation: {error}"
-                            );
-                        }
+                Some(registration) => match cleanup_provider_call(
+                    self.ep.as_ref(),
+                    "consuming deferred executor validation",
+                    || self.ep.consume_device_validation_error(registration, token),
+                ) {
+                    Ok(0) => {}
+                    Ok(flags) => eprintln!(
+                        "[onnx-runtime-session] executor cleanup consumed deferred validation flags 0x{flags:x}"
+                    ),
+                    Err(error) => {
+                        safe_to_release = false;
+                        record_cleanup_error(&mut first, error);
                     }
-                }
+                },
                 None => {
                     safe_to_release = false;
-                    eprintln!(
-                        "[onnx-runtime-session] executor drop is missing its validation \
-                         registration"
-                    );
+                    record_cleanup_error(&mut first, EpError::KernelFailed("executor cleanup is missing its deferred validation registration; reload the executor and retain its unresolved backing".into()));
                 }
             }
         }
         let mut graphs_reset = true;
         for cap in &mut self.slot_capture {
             if let Some(token) = cap.device_graph_token {
-                match self.ep.reset_owned_device_graph(token) {
+                match cleanup_provider_call(
+                    self.ep.as_ref(),
+                    "resetting an owned device graph",
+                    || self.ep.reset_owned_device_graph(token),
+                ) {
                     Ok(_) => cap.device_graph_token = None,
                     Err(error) => {
                         graphs_reset = false;
                         safe_to_release = false;
-                        eprintln!(
-                            "[onnx-runtime-session] executor drop could not reset graph \
-                             {token:?}: {error}"
-                        );
+                        record_cleanup_error(&mut first, error);
                     }
                 }
             }
             cap.device_graph_signature = None;
             cap.provider_artifact_requirement = CapturedProviderArtifactRequirement::Uncaptured;
         }
-        if graphs_reset && let Err(error) = self.ep.retire_owned_device_graphs(self.graph_owner) {
+        if graphs_reset
+            && let Err(error) = cleanup_provider_call(
+                self.ep.as_ref(),
+                "retiring executor graph ownership",
+                || self.ep.retire_owned_device_graphs(self.graph_owner),
+            )
+        {
             safe_to_release = false;
-            eprintln!(
-                "[onnx-runtime-session] executor drop could not retire graph owner {}: {error}",
-                self.graph_owner.get()
-            );
+            record_cleanup_error(&mut first, error);
         }
-        // All executor work is synchronized and every baked graph is retired
-        // before reservation teardown begins. The provider's retirement
-        // authority excludes concurrent external drain/use races and transfers
-        // externally held leases to deferred reclamation; Drop never waits for
-        // another owner to release one.
-        if self.artifact_teardown_armed {
-            self.artifact_teardown_armed = false;
-            if let Err(error) =
+        if ownership == ExecutorArtifactOwnership::Executor
+            && let Err(error) =
                 drain_executor_artifacts_panic_safe(self.ep.as_ref(), self.artifact_config)
-            {
-                eprintln!(
-                    "[onnx-runtime-session] executor {} generation {} provider-artifact teardown \
-                     failed: {error}",
-                    self.artifact_config.executor().get(),
-                    self.artifact_config.generation().get(),
-                );
-            }
+        {
+            safe_to_release = false;
+            record_cleanup_error(&mut first, error);
         }
-        // Each kernel/preparation owns its installed transpose entries. Drop
-        // only this executor's owners before freeing their source buffers;
-        // clearing the shared store would discard another session's prewarm.
         self.cache.entries.clear();
-        self.cache.static_constant_states.clear();
-        // Free every buffer via the owning EP (DeviceBuffer has no Drop).
-        for (_, buf) in self.buffers.drain() {
+        self.cache.constant_states.clear();
+        let ep = Arc::clone(&self.ep);
+        for (_, buffer) in self.buffers.drain() {
             if safe_to_release {
-                let _ = self.ep.deallocate(buf);
+                if let Err(error) =
+                    cleanup_provider_call(ep.as_ref(), "releasing an executor buffer", || {
+                        ep.deallocate(buffer)
+                    })
+                {
+                    record_cleanup_error(&mut first, error);
+                }
             } else {
-                drop(buf);
+                drop(buffer);
             }
         }
-        // An input buffer parked while its slot held a zero-copy borrow of the
-        // caller's tensor is owned by this executor too. `unbind_borrowed_inputs`
-        // returns them on every normal and error path, but a panic unwinding out
-        // of a run drops the executor with them still parked.
-        for (_, buf) in self.parked_input_buffers.drain(..) {
+        for (_, buffer) in self.parked_input_buffers.drain(..) {
             if safe_to_release {
-                let _ = self.ep.deallocate(buf);
+                if let Err(error) =
+                    cleanup_provider_call(ep.as_ref(), "releasing a parked input buffer", || {
+                        ep.deallocate(buffer)
+                    })
+                {
+                    record_cleanup_error(&mut first, error);
+                }
             } else {
-                drop(buf);
+                drop(buffer);
             }
         }
-        self.workspaces.retire(self.ep.as_ref(), safe_to_release);
+        self.workspaces.retire(ep.as_ref(), safe_to_release);
         self.shared_buffers.clear();
+        if let Err(error) = cleanup_provider_call(
+            ep.as_ref(),
+            "settling deferred executor buffer releases",
+            || ep.wait_for_deferred_releases(),
+        ) {
+            record_cleanup_error(&mut first, error);
+        }
         if let Some(registration) = self.validation_registration.as_mut() {
-            let owner = registration.owner();
-            if let Err(error) = self.ep.unregister_device_validation_owner(registration) {
-                eprintln!(
-                    "[onnx-runtime-session] executor drop could not unregister validation owner \
-                     {}: {error}",
-                    owner.get()
-                );
-            } else {
-                self.validation_registration = None;
+            match cleanup_provider_call(
+                ep.as_ref(),
+                "unregistering executor validation ownership",
+                || ep.unregister_device_validation_owner(registration),
+            ) {
+                Ok(()) => self.validation_registration = None,
+                Err(error) => record_cleanup_error(&mut first, error),
             }
+        }
+        match first {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+impl Drop for Executor {
+    fn drop(&mut self) {
+        if let Err(error) = self.release_owned_resources() {
+            eprintln!(
+                "[onnx-runtime-session] executor cleanup retained unresolved ownership: {error}; inspect the provider release/quarantine state before reusing it"
+            );
         }
     }
 }
@@ -1143,3 +1206,37 @@ mod native_graph_tests;
 mod routed_program_tests;
 
 mod scoped_bindings;
+
+mod node_state;
+use node_state::{NodeRunStateRegistry, NodeStateScope};
+
+impl Executor {
+    /// All lexical scopes are inventoried before the first codec is lent.
+    pub(crate) fn visit_node_execution_states(
+        &mut self,
+        visitor: &mut node_state::StateVisitor<'_>,
+    ) -> Result<()> {
+        if self.heterogeneous.is_some() {
+            return Err(SessionError::UnsupportedExecutionState {
+                reason: "heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
+            });
+        }
+        self.node_state_scope.ensure_inventory()?;
+        self.node_state_scope.visit_live(visitor)
+    }
+    pub(crate) fn visit_initial_node_execution_states(
+        &self,
+        visitor: &mut node_state::StateVisitor<'_>,
+    ) -> Result<()> {
+        if self.heterogeneous.is_some() {
+            return Err(SessionError::UnsupportedExecutionState {
+                reason: "initial heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
+            });
+        }
+        self.node_state_scope.ensure_inventory()?;
+        self.node_state_scope.visit_initial(&self.graph, visitor)
+    }
+}
+
+#[cfg(test)]
+mod initializer_build_tests;
