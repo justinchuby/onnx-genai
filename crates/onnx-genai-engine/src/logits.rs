@@ -810,26 +810,34 @@ impl LlguidanceConstraint {
         self
     }
 
-    pub fn from_hf_tokenizer(
+    pub fn from_tokenizer_program(
         kind: GrammarConstraintKind,
         grammar: &str,
-        tokenizer: &tokenizers::Tokenizer,
+        tokenizer: &onnx_genai_ort::TokenizerProgram,
         vocab_size: usize,
         eos_token_id: Option<TokenId>,
         scope: &ProcessorAllocationScope,
         max_history_tokens: usize,
     ) -> anyhow::Result<Self> {
-        let mut byte_tokenizer = crate::tokenization::grammar_byte_tokenizer(tokenizer)?;
-        if let Some(eos_token_id) = eos_token_id {
-            byte_tokenizer.set_eos_token(eos_token_id);
-        }
-        let tok_env = byte_tokenizer.into_tok_env(Some(vocab_size))?;
-        Self::from_tok_env(
+        let byte_tokenizer = crate::tokenization::grammar_byte_tokenizer(tokenizer)?;
+        let info = byte_tokenizer.tokrx_info();
+        let eos = eos_token_id.or(
+            (info.tok_eos != onnx_genai_llguidance::toktrie::INVALID_TOKEN).then_some(info.tok_eos),
+        );
+        let token_bytes = byte_tokenizer.token_bytes();
+        drop(byte_tokenizer);
+        anyhow::ensure!(
+            vocab_size == token_bytes.len(),
+            "grammar sample vocabulary {vocab_size} differs from the declared tokenizer byte rows; use the resolved model vocabulary size"
+        );
+        // Constraints admit every model token whose decoded bytes are legal.
+        // Canonical prompt encoding is not a proof that other output IDs are invalid.
+        Self::from_token_bytes(
             kind,
-            GrammarInit::Serialized(top_level_grammar(kind, grammar)?),
-            &tok_env,
-            &[],
-            vocab_size,
+            grammar,
+            token_bytes,
+            &eos.into_iter().collect::<Vec<_>>(),
+            "",
             scope,
             max_history_tokens,
         )

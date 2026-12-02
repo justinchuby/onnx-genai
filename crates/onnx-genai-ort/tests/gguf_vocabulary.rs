@@ -279,3 +279,352 @@ fn gguf_combining_marks_and_prefix_spaces_follow_official_merge_boundaries() {
         assert_eq!(tokenizer.decode_with_special_tokens(&ids).unwrap(), text);
     }
 }
+
+#[test]
+fn gguf_sentencepiece_score_core_matches_twelve_actual_llama_references() {
+    let reference: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/sentencepiece-score-reference.json")).unwrap();
+    let tokens: Vec<String> = serde_json::from_value(reference["tokens"].clone()).unwrap();
+    let scores: Vec<f32> = serde_json::from_value(reference["scores"].clone()).unwrap();
+    let model = onnx_genai_ort::ScoredSentencePiece::new(tokens, scores).unwrap();
+    let cases = reference["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 12);
+    for case in cases {
+        let mut normalized = case["text"].as_str().unwrap().replace(' ', "▁");
+        if case["prefix"] == true && !normalized.is_empty() {
+            normalized.insert(0, '▁');
+        }
+        let expected: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+        assert_eq!(
+            model.encode_normalized(&normalized),
+            expected,
+            "{:?}",
+            case["text"]
+        );
+    }
+    assert!(model.encode_normalized("").is_empty());
+}
+
+#[test]
+fn scored_sentencepiece_model_uses_the_standard_tokenizer_pipeline_and_identity() {
+    use tokenizers::{Model, Trainer};
+    type Program = tokenizers::TokenizerImpl<
+        onnx_genai_ort::RuntimeModel,
+        tokenizers::NormalizerWrapper,
+        tokenizers::PreTokenizerWrapper,
+        tokenizers::PostProcessorWrapper,
+        tokenizers::DecoderWrapper,
+    >;
+    let reference: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/sentencepiece-score-reference.json")).unwrap();
+    let model:onnx_genai_ort::RuntimeModel=serde_json::from_value(serde_json::json!({"type":"SentencePieceBPE","tokens":reference["tokens"],"scores":reference["scores"]})).unwrap();
+    assert_eq!(
+        model.get_vocab_size(),
+        reference["tokens"].as_array().unwrap().len()
+    );
+    assert_eq!(model.token_to_id("<bos>"), Some(1));
+    assert!(
+        !onnx_genai_ort::ScoredSentencePiece::new(
+            serde_json::from_value(reference["tokens"].clone()).unwrap(),
+            serde_json::from_value(reference["scores"].clone()).unwrap()
+        )
+        .unwrap()
+        .is_empty()
+    );
+    let program = Program::new(model.clone());
+    let bytes = serde_json::to_vec(&program).unwrap();
+    let restored = Program::from_bytes(&bytes).unwrap();
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), bytes);
+    for case in reference["cases"].as_array().unwrap() {
+        let mut normalized = case["text"].as_str().unwrap().replace(' ', "▁");
+        if case["prefix"] == true && !normalized.is_empty() {
+            normalized.insert(0, '▁');
+        }
+        let expected: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+        assert_eq!(
+            restored.encode(normalized, false).unwrap().get_ids(),
+            expected
+        );
+    }
+    assert!(
+        model
+            .get_trainer()
+            .feed(std::iter::empty::<String>(), |s| Ok(vec![s.to_owned()]))
+            .unwrap_err()
+            .to_string()
+            .contains("inference-only")
+    );
+    let hf: onnx_genai_ort::RuntimeModel = serde_json::from_value(
+        serde_json::json!({"type":"WordLevel","vocab":{"a":0,"<unk>":1},"unk_token":"<unk>"}),
+    )
+    .unwrap();
+    let hf_program = Program::new(hf);
+    let hf_bytes = serde_json::to_vec(&hf_program).unwrap();
+    let original_hf = tokenizers::Tokenizer::from_bytes(&hf_bytes).unwrap();
+    assert_eq!(original_hf.encode("a", false).unwrap().get_ids(), [0]);
+    assert_eq!(hf_program.encode("a", false).unwrap().get_ids(), [0]);
+}
+
+#[test]
+fn sentencepiece_token_event_decode_matches_72_actual_official_c_api_results() {
+    use onnx_genai_ort::{
+        SentencePieceDecodePolicy, SentencePiecePrependScheme, SentencePieceTokenKind,
+        SpecialTokenVisibility,
+    };
+    let reference: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/sentencepiece-score-reference.json")).unwrap();
+    let tokens: Vec<String> = serde_json::from_value(reference["tokens"].clone()).unwrap();
+    let scores: Vec<f32> = serde_json::from_value(reference["scores"].clone()).unwrap();
+    let base = onnx_genai_ort::ScoredSentencePiece::new(tokens, scores).unwrap();
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/sentencepiece-decode-reference.json")).unwrap();
+    assert_eq!(cases.len(), 72);
+    let types: Vec<_> = (0..base.len())
+        .map(|i| {
+            SentencePieceTokenKind::from_gguf(if i == 0 {
+                2
+            } else if i < 3 {
+                3
+            } else if i < 259 {
+                6
+            } else {
+                1
+            })
+            .unwrap()
+        })
+        .collect();
+    for case in cases {
+        let model = base
+            .clone()
+            .with_decoding_policy(SentencePieceDecodePolicy {
+                token_types: types.clone(),
+                add_space_prefix: case["prefix"] == true,
+                prepend_scheme: SentencePiecePrependScheme::Always,
+                add_bos: case["bos_policy"] != "disabled",
+                add_eos: false,
+                bos_token_id: Some(1),
+                eos_token_id: Some(2),
+                clean_spaces: false,
+            })
+            .unwrap();
+        let model = onnx_genai_ort::RuntimeModel::SentencePiece(model);
+        let serialized = serde_json::to_vec(&model).unwrap();
+        let model: onnx_genai_ort::RuntimeModel = serde_json::from_slice(&serialized).unwrap();
+        let onnx_genai_ort::RuntimeModel::SentencePiece(model) = model else {
+            panic!("model kind changed")
+        };
+        assert_eq!(
+            serde_json::to_vec(&onnx_genai_ort::RuntimeModel::SentencePiece(model.clone()))
+                .unwrap(),
+            serialized
+        );
+        let ids: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+        let visibility = if case["unparse_special"] == true {
+            SpecialTokenVisibility::Preserve
+        } else {
+            SpecialTokenVisibility::Skip
+        };
+        let bytes = model.decode_bytes(&ids, visibility).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            case["text"].as_str().unwrap(),
+            "{case:?}"
+        );
+        let selected = if case["unparse_special"] == true {
+            [0, 1, 2].into_iter().collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        assert_eq!(
+            model
+                .decode_bytes(&ids, SpecialTokenVisibility::Selected(&selected))
+                .unwrap(),
+            model.decode_bytes(&ids, visibility).unwrap()
+        );
+    }
+}
+
+#[test]
+fn declared_sentencepiece_gguf_assets_match_actual_reference_encoding_and_decoding() {
+    let enc: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/sentencepiece-encoding-cases.json")).unwrap();
+    assert_eq!(enc.len(), 14);
+    for case in enc {
+        let prefix = case["prefix"].as_bool().unwrap();
+        let (_root, source) = asset(&profile_fixture(
+            "spm-encode",
+            if prefix { "true" } else { "false" },
+        ));
+        let tokenizer = source.load().unwrap();
+        let expected: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+        assert_eq!(
+            tokenizer
+                .encode_with_options(
+                    case["text"].as_str().unwrap(),
+                    TokenizationOptions {
+                        add_special: false,
+                        parse_special: true
+                    }
+                )
+                .unwrap(),
+            expected,
+            "{case:?}"
+        );
+    }
+    let dec: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/sentencepiece-decode-reference.json")).unwrap();
+    assert_eq!(dec.len(), 72);
+    for case in dec {
+        let name = format!(
+            "{}-{}",
+            case["prefix"].as_bool().unwrap(),
+            case["bos_policy"].as_str().unwrap()
+        );
+        let (root, source) = asset(&profile_fixture("spm-decode", &name));
+        let tokenizer = source.load().unwrap();
+        drop(root);
+        let ids: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+        let skip = case["unparse_special"] != true;
+        let actual = if skip {
+            tokenizer.decode(&ids)
+        } else {
+            tokenizer.decode_with_special_tokens(&ids)
+        }
+        .unwrap();
+        assert_eq!(actual, case["text"].as_str().unwrap(), "{case:?}");
+        assert_eq!(tokenizer.inner().decode(&ids, skip).unwrap(), actual);
+    }
+}
+
+#[test]
+fn sentencepiece_assets_match_168_encoding_and_216_edge_decode_references() {
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/sentencepiece-edge-cases.json")).unwrap();
+    let enc = cases["encode"].as_array().unwrap();
+    let dec = cases["decode"].as_array().unwrap();
+    assert_eq!(enc.len(), 168);
+    assert_eq!(dec.len(), 216);
+    let names: std::collections::BTreeSet<_> =
+        dec.iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 12);
+    for name in names {
+        let (root, source) = asset(&profile_fixture("spm-edge", name));
+        let tokenizer = source.load().unwrap();
+        drop(root);
+        assert_eq!(
+            tokenizer.inner().id_to_token(274).as_deref(),
+            Some("[EMPTY_274]")
+        );
+        for c in enc.iter().filter(|c| c["name"] == name) {
+            let expected: Vec<u32> = serde_json::from_value(c["ids"].clone()).unwrap();
+            let options = TokenizationOptions {
+                add_special: c["add_special"].as_bool().unwrap(),
+                parse_special: c["parse_special"].as_bool().unwrap(),
+            };
+            assert_eq!(
+                tokenizer
+                    .encode_with_options(c["text"].as_str().unwrap(), options)
+                    .unwrap(),
+                expected,
+                "{c:?}"
+            );
+        }
+        let onnx_genai_ort::RuntimeModel::SentencePiece(model) = tokenizer.inner().get_model()
+        else {
+            panic!("wrong model kind")
+        };
+        for c in dec.iter().filter(|c| c["name"] == name) {
+            let ids: Vec<u32> = serde_json::from_value(c["ids"].clone()).unwrap();
+            let visibility = if c["unparse_special"] == true {
+                onnx_genai_ort::SpecialTokenVisibility::Preserve
+            } else {
+                onnx_genai_ort::SpecialTokenVisibility::Skip
+            };
+            let raw = model.decode_bytes(&ids, visibility).unwrap();
+            let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, c["bytes_hex"].as_str().unwrap(), "raw {c:?}");
+            let text = if c["unparse_special"] == true {
+                tokenizer.decode_with_special_tokens(&ids)
+            } else {
+                tokenizer.decode(&ids)
+            }
+            .unwrap();
+            assert_eq!(text, c["text"].as_str().unwrap(), "UTF8 {c:?}");
+        }
+    }
+}
+
+/// Exact synthetic GGUF bytes and expectations come from the pinned b12887
+/// official C API. See the JSON provenance for library/header/receipt hashes.
+#[test]
+fn sentencepiece_metadata_matches_20_encodings_30_decodes_and_1644_scores() {
+    let reference: serde_json::Value = serde_json::from_str(include_str!(
+        "fixtures/sentencepiece-metadata-reference.json"
+    ))
+    .unwrap();
+    let models = reference["models"].as_array().unwrap();
+    assert_eq!(models.len(), 10);
+    let (mut encodings, mut decodes, mut score_reads) = (0, 0, 0);
+    for expected in models {
+        let name = expected["name"].as_str().unwrap();
+        let (root, source) = asset(&profile_fixture("spm-metadata", name));
+        let tokenizer = source.load().unwrap();
+        drop(root);
+        let onnx_genai_ort::RuntimeModel::SentencePiece(model) = tokenizer.inner().get_model()
+        else {
+            panic!("{name}: expected declared SentencePiece model")
+        };
+        if let Some(scores) = expected["scores"].as_array() {
+            let (_, actual) = model.facts();
+            assert_eq!(actual.len(), scores.len(), "{name}");
+            for (id, (actual, score)) in actual.iter().zip(scores).enumerate() {
+                assert_eq!(*actual, score.as_f64().unwrap() as f32, "{name} score {id}");
+                score_reads += 1;
+            }
+        }
+        if expected["variant"] == "empty_normal" {
+            assert_eq!(
+                tokenizer.inner().id_to_token(274).as_deref(),
+                Some("[EMPTY_274]"),
+                "{name}"
+            );
+        }
+        for case in expected["cases"].as_array().unwrap() {
+            let ids: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+            if let Some(text) = case["text"].as_str() {
+                assert_eq!(
+                    tokenizer
+                        .encode_with_options(
+                            text,
+                            TokenizationOptions {
+                                add_special: false,
+                                parse_special: false,
+                            },
+                        )
+                        .unwrap(),
+                    ids,
+                    "{name}: {case:?}"
+                );
+                encodings += 1;
+            }
+            let raw = model
+                .decode_bytes(&ids, onnx_genai_ort::SpecialTokenVisibility::Skip)
+                .unwrap();
+            let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(
+                hex,
+                case["bytes_hex"].as_str().unwrap(),
+                "raw {name}: {case:?}"
+            );
+            let text = tokenizer.decode(&ids).unwrap();
+            assert_eq!(
+                text,
+                case["text_projection"].as_str().unwrap(),
+                "UTF8 {name}: {case:?}"
+            );
+            assert_eq!(tokenizer.inner().decode(&ids, true).unwrap(), text);
+            decodes += 1;
+        }
+    }
+    assert_eq!((encodings, decodes, score_reads), (20, 30, 1644));
+}

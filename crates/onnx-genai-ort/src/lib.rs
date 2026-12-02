@@ -44,6 +44,7 @@ pub mod device_sampler;
 pub mod eagle3;
 pub mod env;
 pub mod error;
+mod gguf_sentencepiece;
 pub mod governed_allocator;
 pub mod io_roles;
 pub mod loader;
@@ -53,11 +54,13 @@ pub mod mtp;
 mod pipeline_admission;
 pub mod profile;
 pub mod runtime_capability;
+mod sentencepiece_decode;
 pub mod session;
 mod session_owner;
 pub mod thread_affinity;
 pub mod tokenizer;
 mod tokenizer_asset;
+mod tokenizer_model;
 pub mod value;
 
 pub use allocator::{Allocator, AllocatorType, MemoryInfo, MemoryType};
@@ -78,6 +81,7 @@ pub use eagle3::{
 };
 pub use env::Environment;
 pub use error::{OrtError, Result};
+pub use gguf_sentencepiece::ScoredSentencePiece;
 pub use loader::{
     ModelDirectory, ModelPackageMetadata, PipelineModelDirectory, PipelineModels,
     PipelineTokenizerAssets, graph_io_from_model_path, graph_io_from_model_path_for_kv_pairs,
@@ -93,6 +97,12 @@ pub use onnx_genai_runtime_config::EpSelection;
 pub use onnx_model_package::{
     SelectionRequest as ModelPackageSelection, is_model_package_directory,
 };
+pub use sentencepiece_decode::{
+    SentencePieceDecodePolicy, SentencePiecePrependScheme, SentencePieceTokenKind,
+    SpecialTokenVisibility, TokenEventBoundaryAction, TokenEventBoundaryCurrent,
+    TokenEventBoundaryRole, TokenEventBoundaryState, TokenEventDecodeContract, TokenEventPiece,
+    TokenEventPrefixState,
+};
 pub use session::{
     ConcurrentRunSupport, CudaAttentionMode, EpCapabilities, ExecutionProviderStatus, GraphIo,
     GraphIoMetadata, HardwareKind, ResolvedEp, RunPhaseError, Session, SessionOptions,
@@ -100,8 +110,9 @@ pub use session::{
     capability, ep_selection, resolve_execution_provider, selectable_execution_providers,
 };
 pub use thread_affinity::{OwnerThread, ThreadAccess, ThreadAffinity, ThreadAffinityError};
-pub use tokenizer::{TokenizationOptions, Tokenizer};
+pub use tokenizer::{TokenizationOptions, Tokenizer, TokenizerProgram};
 pub use tokenizer_asset::TokenizerAsset;
+pub use tokenizer_model::{RuntimeModel, RuntimeTrainer};
 pub use value::{DataType, Value};
 
 /// Human-readable report of the ONNX Runtime shared library selected for this process.

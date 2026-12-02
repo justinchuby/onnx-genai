@@ -936,7 +936,7 @@ impl ContentConstraint {
                     .pieces
                     .get(id as usize)
                     .context("literal continuation token is absent from byte vocabulary")?;
-                if piece.is_empty() && !self.endings.contains(&id) {
+                if piece.is_empty() && !self.endings.contains(&id) && !contract.has_token_events() {
                     continue;
                 }
                 byte_work = byte_work
@@ -2128,6 +2128,120 @@ mod tests {
     }
 
     #[test]
+    fn declared_boundary_ids_and_empty_control_candidates_share_terminal_grammar_state() {
+        // These normal/user-defined spellings are outside upstream's automatic
+        // CONTROL spelling overrides. Their ordinary bytes remain real events.
+        for kind in [1, 4] {
+            for scheme in ["always", "first"] {
+                let name = format!("{kind}-true-{scheme}");
+                let root = tempfile::tempdir().unwrap();
+                let path = root.path().join("boundary.data");
+                std::fs::write(
+                    &path,
+                    std::fs::read(
+                        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .join("../onnx-genai-ort/tests/fixtures")
+                            .join(format!("spm-boundary-{name}.gguf")),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                let tokenizer = onnx_genai_ort::TokenizerAsset {
+                    path,
+                    format: onnx_genai_metadata::TokenizerArtifactFormat::GgufVocabulary,
+                }
+                .load()
+                .unwrap();
+                drop(root);
+                let candidates = [1, 2, 260, 274].map(|token_id| TokenCandidate {
+                    token_id,
+                    text: "",
+                    is_eos: false,
+                });
+                let scope = crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024);
+                for (target, endings, history, expected, eof_before, eof_after) in [
+                    (
+                        "h[boundary_end]",
+                        vec![],
+                        vec![260, 2],
+                        [false, true, false, true],
+                        false,
+                        true,
+                    ),
+                    (
+                        "h",
+                        vec![2],
+                        vec![260],
+                        [false, true, false, true],
+                        true,
+                        true,
+                    ),
+                    (
+                        "h[boundary_end]",
+                        vec![2],
+                        vec![260],
+                        [false, false, false, true],
+                        false,
+                        false,
+                    ),
+                ] {
+                    let constraint = ContentConstraint::text(
+                        &tokenizer,
+                        &crate::config::TextGrammar::Regex(regex_syntax::escape(target)),
+                        ProjectionKind::Plain,
+                        "",
+                        256,
+                        ConstraintTokens::decoded(endings, &Default::default(), None, 8),
+                    )
+                    .unwrap();
+                    let context = ProcessorContext {
+                        generated_tokens: &history,
+                        ..Default::default()
+                    };
+                    let mut prepared = constraint.prepare(&context, &scope).unwrap();
+                    let mut actual = [false; 4];
+                    constraint
+                        .allowed_next_tokens(
+                            &context,
+                            TokenCandidateSource::from_slice(&candidates),
+                            &mut actual,
+                            &mut prepared,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "{name}, target={target}, history={history:?}"
+                    );
+                    assert_eq!(constraint.can_finish(&context, &scope).unwrap(), eof_before);
+                    let mut after = history.clone();
+                    after.push(274);
+                    let after_context = ProcessorContext {
+                        generated_tokens: &after,
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        constraint.can_finish(&after_context, &scope).unwrap(),
+                        eof_after
+                    );
+                    // Candidate checks and EOF forks never consume the saved
+                    // pending EOS. Repeating the exact mask must stay equal.
+                    let mut repeated = constraint.prepare(&context, &scope).unwrap();
+                    let mut again = [false; 4];
+                    constraint
+                        .allowed_next_tokens(
+                            &context,
+                            TokenCandidateSource::from_slice(&candidates),
+                            &mut again,
+                            &mut repeated,
+                        )
+                        .unwrap();
+                    assert_eq!(again, actual);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn canonical_descriptor_is_lazy_fallible_admitted_and_refunded_with_payload_owners()
     -> anyhow::Result<()> {
         use onnx_runtime_memory_api::{MemoryError, Tier};
@@ -3086,7 +3200,7 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         let tokenizer = Tokenizer::from_file(path).unwrap();
         let schema = json!({"const":"é"});
-        let legacy = crate::logits::LlguidanceConstraint::from_hf_tokenizer(
+        let legacy = crate::logits::LlguidanceConstraint::from_tokenizer_program(
             crate::logits::GrammarConstraintKind::JsonSchema,
             &schema.to_string(),
             tokenizer.inner(),

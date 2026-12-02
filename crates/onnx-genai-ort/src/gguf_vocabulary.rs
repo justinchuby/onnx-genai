@@ -6,6 +6,9 @@ use onnx_runtime_loader::{GgufMetadataValue as Fact, GgufScalarType, LoaderError
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "gguf_sentencepiece_asset.rs"]
+mod sentencepiece;
+
 type Facts<'a> = BTreeMap<&'a str, Fact<'a>>;
 const GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)";
 const LLAMA3: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -134,6 +137,19 @@ fn strings<'a>(facts: &Facts<'a>, key: &str) -> Result<Vec<&'a str>> {
     }
     Ok(values)
 }
+fn vocabulary<'a>(facts: &Facts<'a>) -> Result<Vec<std::borrow::Cow<'a, str>>> {
+    Ok(strings(facts, "tokenizer.ggml.tokens")?
+        .into_iter()
+        .enumerate()
+        .map(|(id, token)| {
+            if token.is_empty() {
+                std::borrow::Cow::Owned(format!("[EMPTY_{id}]"))
+            } else {
+                std::borrow::Cow::Borrowed(token)
+            }
+        })
+        .collect())
+}
 fn flag(facts: &Facts<'_>, key: &str, default: bool) -> Result<bool> {
     match facts.get(key) {
         None => Ok(default),
@@ -154,6 +170,9 @@ fn token_id(facts: &Facts<'_>, key: &str, count: usize) -> Result<usize> {
 
 pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
     let model = text(facts, "tokenizer.ggml.model")?;
+    if model == "llama" {
+        return sentencepiece::load(facts, origin);
+    }
     if model != "gpt2" {
         return Err(error(format!(
             "GGUF tokenizer.ggml.model={model:?} is not an implemented byte-BPE algorithm; use a supported vocabulary algorithm or embedded Hugging Face JSON"
@@ -170,7 +189,12 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
         }
     };
     let profile = profile(name)?;
-    let tokens = strings(facts, "tokenizer.ggml.tokens")?;
+    // The HF byte-level decoder consumes spellings directly, including literal
+    // empties. Canonical placeholders require the typed token-event projection.
+    let tokens: Vec<std::borrow::Cow<'_, str>> = strings(facts, "tokenizer.ggml.tokens")?
+        .into_iter()
+        .map(std::borrow::Cow::Borrowed)
+        .collect();
     if tokens.is_empty() || u32::try_from(tokens.len()).is_err() {
         return Err(error(format!(
             "GGUF tokenizer.ggml.tokens has invalid cardinality {}; provide a nonempty vocabulary addressable by u32 IDs",
@@ -179,7 +203,7 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
     }
     let mut vocab = Map::new();
     for (id, token) in tokens.iter().enumerate() {
-        if vocab.insert((*token).to_owned(), json!(id)).is_some() {
+        if vocab.insert(token.to_string(), json!(id)).is_some() {
             return Err(error(format!(
                 "GGUF tokenizer.ggml.tokens repeats {token:?} at ID {id}; restore unique token spellings so IDs remain unambiguous"
             )));
@@ -275,7 +299,7 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
         if before {
             if enabled {
                 let id = token_id(facts, key, tokens.len())?;
-                let token = tokens[id];
+                let token = tokens[id].as_ref();
                 special.insert(
                     token.to_owned(),
                     json!({"id":token,"ids":[id],"tokens":[token]}),
@@ -285,7 +309,7 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
             template.push(json!({"Sequence":{"id":"A","type_id":0}}));
         } else if enabled {
             let id = token_id(facts, key, tokens.len())?;
-            let token = tokens[id];
+            let token = tokens[id].as_ref();
             special.insert(
                 token.to_owned(),
                 json!({"id":token,"ids":[id],"tokens":[token]}),

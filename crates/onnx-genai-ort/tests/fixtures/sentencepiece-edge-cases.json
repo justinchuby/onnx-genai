@@ -1,0 +1,4360 @@
+{
+  "decode": [
+    {
+      "name": "false-always-false",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": false,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": true,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": false,
+      "bytes_hex": "206c6162656c",
+      "text": " label"
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": true,
+      "bytes_hex": "3c626f733e206c6162656c3c656f733e",
+      "text": "<bos> label<eos>"
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f203f",
+      "text": "hello ?"
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f203f",
+      "text": "hello ?"
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2027202773",
+      "text": " ' 's"
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2027202773",
+      "text": " ' 's"
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "false-always-false",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": false,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": true,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": false,
+      "bytes_hex": "206c6162656c",
+      "text": " label"
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": true,
+      "bytes_hex": "3c626f733e206c6162656c3c656f733e",
+      "text": "<bos> label<eos>"
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f3f",
+      "text": "hello?"
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f3f",
+      "text": "hello?"
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": false,
+      "bytes_hex": "272773",
+      "text": "''s"
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": true,
+      "bytes_hex": "272773",
+      "text": "''s"
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "false-always-true",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": false,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": true,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f",
+      "text": "hello"
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f",
+      "text": "hello"
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": false,
+      "bytes_hex": "6c6162656c",
+      "text": "label"
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": true,
+      "bytes_hex": "3c626f733e206c6162656c3c656f733e",
+      "text": "<bos> label<eos>"
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f203f",
+      "text": "hello ?"
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f203f",
+      "text": "hello ?"
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": false,
+      "bytes_hex": "27202773",
+      "text": "' 's"
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": true,
+      "bytes_hex": "27202773",
+      "text": "' 's"
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "false-first-false",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": false,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": true,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f",
+      "text": "hello"
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f",
+      "text": "hello"
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": false,
+      "bytes_hex": "6c6162656c",
+      "text": "label"
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": true,
+      "bytes_hex": "3c626f733e206c6162656c3c656f733e",
+      "text": "<bos> label<eos>"
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f3f",
+      "text": "hello?"
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f3f",
+      "text": "hello?"
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": false,
+      "bytes_hex": "272773",
+      "text": "''s"
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": true,
+      "bytes_hex": "272773",
+      "text": "''s"
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "false-first-true",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": false,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": true,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": false,
+      "bytes_hex": "206c6162656c",
+      "text": " label"
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": true,
+      "bytes_hex": "3c626f733e206c6162656c3c656f733e",
+      "text": "<bos> label<eos>"
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f203f",
+      "text": "hello ?"
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f203f",
+      "text": "hello ?"
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2027202773",
+      "text": " ' 's"
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2027202773",
+      "text": " ' 's"
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "false-never-false",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": false,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": true,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": false,
+      "bytes_hex": "206c6162656c",
+      "text": " label"
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": true,
+      "bytes_hex": "3c626f733e206c6162656c3c656f733e",
+      "text": "<bos> label<eos>"
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f3f",
+      "text": "hello?"
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f3f",
+      "text": "hello?"
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": false,
+      "bytes_hex": "272773",
+      "text": "''s"
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": true,
+      "bytes_hex": "272773",
+      "text": "''s"
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "false-never-true",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": false,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": true,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f",
+      "text": "hello"
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f",
+      "text": "hello"
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": false,
+      "bytes_hex": "206c6162656c",
+      "text": " label"
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": true,
+      "bytes_hex": "3c626f733e206c6162656c3c656f733e",
+      "text": "<bos> label<eos>"
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f203f",
+      "text": "hello ?"
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f203f",
+      "text": "hello ?"
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": false,
+      "bytes_hex": "27202773",
+      "text": "' 's"
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": true,
+      "bytes_hex": "27202773",
+      "text": "' 's"
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "true-always-false",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": false,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": true,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f",
+      "text": "hello"
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f",
+      "text": "hello"
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": false,
+      "bytes_hex": "206c6162656c",
+      "text": " label"
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": true,
+      "bytes_hex": "3c626f733e206c6162656c3c656f733e",
+      "text": "<bos> label<eos>"
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f3f",
+      "text": "hello?"
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f3f",
+      "text": "hello?"
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": false,
+      "bytes_hex": "272773",
+      "text": "''s"
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": true,
+      "bytes_hex": "272773",
+      "text": "''s"
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "true-always-true",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": false,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": true,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f",
+      "text": "hello"
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f",
+      "text": "hello"
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": false,
+      "bytes_hex": "6c6162656c",
+      "text": "label"
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": true,
+      "bytes_hex": "3c626f733e206c6162656c3c656f733e",
+      "text": "<bos> label<eos>"
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f203f",
+      "text": "hello ?"
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f203f",
+      "text": "hello ?"
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": false,
+      "bytes_hex": "27202773",
+      "text": "' 's"
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": true,
+      "bytes_hex": "27202773",
+      "text": "' 's"
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "true-first-false",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": false,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": true,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f",
+      "text": "hello"
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f",
+      "text": "hello"
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": false,
+      "bytes_hex": "6c6162656c",
+      "text": "label"
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": true,
+      "bytes_hex": "3c626f733e206c6162656c3c656f733e",
+      "text": "<bos> label<eos>"
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f3f",
+      "text": "hello?"
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f3f",
+      "text": "hello?"
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": false,
+      "bytes_hex": "272773",
+      "text": "''s"
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": true,
+      "bytes_hex": "272773",
+      "text": "''s"
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "true-first-true",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": false,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": true,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f",
+      "text": "hello"
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f",
+      "text": "hello"
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": false,
+      "bytes_hex": "206c6162656c",
+      "text": " label"
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": true,
+      "bytes_hex": "3c626f733e206c6162656c3c656f733e",
+      "text": "<bos> label<eos>"
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f203f",
+      "text": "hello ?"
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f203f",
+      "text": "hello ?"
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": false,
+      "bytes_hex": "27202773",
+      "text": "' 's"
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": true,
+      "bytes_hex": "27202773",
+      "text": "' 's"
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "true-never-false",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        229,
+        153,
+        132,
+        259
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e2968120",
+      "text": "▁ "
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": false,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        198,
+        274,
+        172
+      ],
+      "unparse_special": true,
+      "bytes_hex": "c3a9",
+      "text": "é"
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        274,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "2068656c6c6f",
+      "text": " hello"
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": false,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        275,
+        268
+      ],
+      "unparse_special": true,
+      "bytes_hex": "e296816c6162656c2068656c6c6f",
+      "text": "▁label hello"
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f",
+      "text": "hello"
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        35,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f",
+      "text": "hello"
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": false,
+      "bytes_hex": "206c6162656c",
+      "text": " label"
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        1,
+        276,
+        2
+      ],
+      "unparse_special": true,
+      "bytes_hex": "3c626f733e206c6162656c3c656f733e",
+      "text": "<bos> label<eos>"
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": false,
+      "bytes_hex": "68656c6c6f3f",
+      "text": "hello?"
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        267,
+        35,
+        66
+      ],
+      "unparse_special": true,
+      "bytes_hex": "68656c6c6f3f",
+      "text": "hello?"
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": false,
+      "bytes_hex": "272773",
+      "text": "''s"
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        35,
+        42,
+        35,
+        42,
+        118
+      ],
+      "unparse_special": true,
+      "bytes_hex": "272773",
+      "text": "''s"
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": false,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    },
+    {
+      "name": "true-never-true",
+      "ids": [
+        258,
+        267
+      ],
+      "unparse_special": true,
+      "bytes_hex": "ff68656c6c6f",
+      "text": "�hello"
+    }
+  ],
+  "encode": [
+    {
+      "name": "false-always-false",
+      "text": "",
+      "parse_special": false,
+      "add_special": false,
+      "ids": []
+    },
+    {
+      "name": "false-always-false",
+      "text": "",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        2
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "",
+      "parse_special": true,
+      "add_special": false,
+      "ids": []
+    },
+    {
+      "name": "false-always-false",
+      "text": "",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        2
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        267
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        267,
+        2
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        267
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        267,
+        2
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "  hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        259,
+        268
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "  hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "  hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        259,
+        268
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "  hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        63,
+        270,
+        263,
+        118,
+        65,
+        267,
+        63,
+        261,
+        263,
+        118,
+        65
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        63,
+        270,
+        263,
+        118,
+        65,
+        267,
+        63,
+        261,
+        263,
+        118,
+        65,
+        2
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        1,
+        267,
+        2
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        1,
+        267,
+        2,
+        2
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "á b",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        269,
+        207,
+        132,
+        259,
+        270
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "á b",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        269,
+        207,
+        132,
+        259,
+        270,
+        2
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "á b",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        269,
+        207,
+        132,
+        259,
+        270
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "á b",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        269,
+        207,
+        132,
+        259,
+        270,
+        2
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "abc",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        272,
+        271
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "abc",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        272,
+        271,
+        2
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "abc",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        272,
+        271
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "abc",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        272,
+        271,
+        2
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "▁label hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        275,
+        268
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "▁label hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        275,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "▁label hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        275,
+        268
+      ]
+    },
+    {
+      "name": "false-always-false",
+      "text": "▁label hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        275,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "",
+      "parse_special": false,
+      "add_special": false,
+      "ids": []
+    },
+    {
+      "name": "false-first-false",
+      "text": "",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        2
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "",
+      "parse_special": true,
+      "add_special": false,
+      "ids": []
+    },
+    {
+      "name": "false-first-false",
+      "text": "",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        2
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        267
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        267,
+        2
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        267
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        267,
+        2
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "  hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        259,
+        268
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "  hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "  hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        259,
+        268
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "  hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        63,
+        270,
+        263,
+        118,
+        65,
+        267,
+        63,
+        261,
+        263,
+        118,
+        65
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        63,
+        270,
+        263,
+        118,
+        65,
+        267,
+        63,
+        261,
+        263,
+        118,
+        65,
+        2
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        1,
+        267,
+        2
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        1,
+        267,
+        2,
+        2
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "á b",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        269,
+        207,
+        132,
+        259,
+        270
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "á b",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        269,
+        207,
+        132,
+        259,
+        270,
+        2
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "á b",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        269,
+        207,
+        132,
+        259,
+        270
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "á b",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        269,
+        207,
+        132,
+        259,
+        270,
+        2
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "abc",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        272,
+        271
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "abc",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        272,
+        271,
+        2
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "abc",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        272,
+        271
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "abc",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        272,
+        271,
+        2
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "▁label hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        275,
+        268
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "▁label hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        275,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "▁label hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        275,
+        268
+      ]
+    },
+    {
+      "name": "false-first-false",
+      "text": "▁label hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        275,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "",
+      "parse_special": false,
+      "add_special": false,
+      "ids": []
+    },
+    {
+      "name": "false-never-false",
+      "text": "",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        2
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "",
+      "parse_special": true,
+      "add_special": false,
+      "ids": []
+    },
+    {
+      "name": "false-never-false",
+      "text": "",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        2
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        267
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        267,
+        2
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        267
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        267,
+        2
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "  hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        259,
+        268
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "  hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "  hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        259,
+        268
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "  hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        63,
+        270,
+        263,
+        118,
+        65,
+        267,
+        63,
+        261,
+        263,
+        118,
+        65
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        63,
+        270,
+        263,
+        118,
+        65,
+        267,
+        63,
+        261,
+        263,
+        118,
+        65,
+        2
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        1,
+        267,
+        2
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        1,
+        267,
+        2,
+        2
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "á b",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        269,
+        207,
+        132,
+        259,
+        270
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "á b",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        269,
+        207,
+        132,
+        259,
+        270,
+        2
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "á b",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        269,
+        207,
+        132,
+        259,
+        270
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "á b",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        269,
+        207,
+        132,
+        259,
+        270,
+        2
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "abc",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        272,
+        271
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "abc",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        272,
+        271,
+        2
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "abc",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        272,
+        271
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "abc",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        272,
+        271,
+        2
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "▁label hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        275,
+        268
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "▁label hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        275,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "▁label hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        275,
+        268
+      ]
+    },
+    {
+      "name": "false-never-false",
+      "text": "▁label hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        275,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "",
+      "parse_special": false,
+      "add_special": false,
+      "ids": []
+    },
+    {
+      "name": "true-always-false",
+      "text": "",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        2
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "",
+      "parse_special": true,
+      "add_special": false,
+      "ids": []
+    },
+    {
+      "name": "true-always-false",
+      "text": "",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        2
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        268
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        268
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "  hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        259,
+        259,
+        268
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "  hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        259,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "  hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        259,
+        259,
+        268
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "  hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        259,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        259,
+        63,
+        270,
+        263,
+        118,
+        65,
+        267,
+        63,
+        261,
+        263,
+        118,
+        65
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        63,
+        270,
+        263,
+        118,
+        65,
+        267,
+        63,
+        261,
+        263,
+        118,
+        65,
+        2
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        1,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        1,
+        268,
+        2,
+        2
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "á b",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        259,
+        269,
+        207,
+        132,
+        259,
+        270
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "á b",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        269,
+        207,
+        132,
+        259,
+        270,
+        2
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "á b",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        259,
+        269,
+        207,
+        132,
+        259,
+        270
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "á b",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        269,
+        207,
+        132,
+        259,
+        270,
+        2
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "abc",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        259,
+        272,
+        271
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "abc",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        272,
+        271,
+        2
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "abc",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        259,
+        272,
+        271
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "abc",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        272,
+        271,
+        2
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "▁label hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        275,
+        259,
+        268
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "▁label hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        275,
+        259,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "▁label hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        275,
+        259,
+        268
+      ]
+    },
+    {
+      "name": "true-always-false",
+      "text": "▁label hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        275,
+        259,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "",
+      "parse_special": false,
+      "add_special": false,
+      "ids": []
+    },
+    {
+      "name": "true-first-false",
+      "text": "",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        2
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "",
+      "parse_special": true,
+      "add_special": false,
+      "ids": []
+    },
+    {
+      "name": "true-first-false",
+      "text": "",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        2
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        268
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        268
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "  hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        259,
+        268
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "  hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "  hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        259,
+        268
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "  hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        259,
+        63,
+        270,
+        263,
+        118,
+        65,
+        267,
+        63,
+        261,
+        263,
+        118,
+        65
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        63,
+        270,
+        263,
+        118,
+        65,
+        267,
+        63,
+        261,
+        263,
+        118,
+        65,
+        2
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        1,
+        267,
+        2
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        1,
+        267,
+        2,
+        2
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "á b",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        259,
+        269,
+        207,
+        132,
+        259,
+        270
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "á b",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        269,
+        207,
+        132,
+        259,
+        270,
+        2
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "á b",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        259,
+        269,
+        207,
+        132,
+        259,
+        270
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "á b",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        269,
+        207,
+        132,
+        259,
+        270,
+        2
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "abc",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        259,
+        272,
+        271
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "abc",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        272,
+        271,
+        2
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "abc",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        259,
+        272,
+        271
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "abc",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        272,
+        271,
+        2
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "▁label hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        275,
+        268
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "▁label hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        275,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "▁label hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        275,
+        268
+      ]
+    },
+    {
+      "name": "true-first-false",
+      "text": "▁label hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        275,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "",
+      "parse_special": false,
+      "add_special": false,
+      "ids": []
+    },
+    {
+      "name": "true-never-false",
+      "text": "",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        2
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "",
+      "parse_special": true,
+      "add_special": false,
+      "ids": []
+    },
+    {
+      "name": "true-never-false",
+      "text": "",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        2
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        268
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        268
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "  hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        259,
+        259,
+        268
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "  hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        259,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "  hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        259,
+        259,
+        268
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "  hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        259,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        259,
+        63,
+        270,
+        263,
+        118,
+        65,
+        267,
+        63,
+        261,
+        263,
+        118,
+        65
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        63,
+        270,
+        263,
+        118,
+        65,
+        267,
+        63,
+        261,
+        263,
+        118,
+        65,
+        2
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        1,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "<bos>hello<eos>",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        1,
+        268,
+        2,
+        2
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "á b",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        259,
+        269,
+        207,
+        132,
+        259,
+        270
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "á b",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        269,
+        207,
+        132,
+        259,
+        270,
+        2
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "á b",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        259,
+        269,
+        207,
+        132,
+        259,
+        270
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "á b",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        269,
+        207,
+        132,
+        259,
+        270,
+        2
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "abc",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        259,
+        272,
+        271
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "abc",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        272,
+        271,
+        2
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "abc",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        259,
+        272,
+        271
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "abc",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        259,
+        272,
+        271,
+        2
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "▁label hello",
+      "parse_special": false,
+      "add_special": false,
+      "ids": [
+        275,
+        259,
+        268
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "▁label hello",
+      "parse_special": false,
+      "add_special": true,
+      "ids": [
+        1,
+        275,
+        259,
+        268,
+        2
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "▁label hello",
+      "parse_special": true,
+      "add_special": false,
+      "ids": [
+        275,
+        259,
+        268
+      ]
+    },
+    {
+      "name": "true-never-false",
+      "text": "▁label hello",
+      "parse_special": true,
+      "add_special": true,
+      "ids": [
+        1,
+        275,
+        259,
+        268,
+        2
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1532 @@
+{
+  "provenance": {
+    "llama_cpp": "b12887 e89795bf78b5642f851d208c18e80de01eabbc3a",
+    "library_sha256": "88e527adbcbb37c12409743e55dd64351561e178ca3076686814722120db5b2a",
+    "reference_receipt_sha256": "f19f9aca82e966b3219f12f92940e2d86700c4a39f929a96fd93ea5ce4a2e468",
+    "mapping": "Skip = remove_special true / unparse_special false; Preserve = remove_special false / unparse_special true"
+  },
+  "fixtures": [
+    {
+      "name": "spm-boundary-1-false-always.gguf",
+      "sha256": "21fe49b416a68b0636e93e401e7330c5d20177cda7c7fb0aff0a6c04af4ec798"
+    },
+    {
+      "name": "spm-boundary-1-false-first.gguf",
+      "sha256": "0d2c68ce76e970df409c65a1668ef0ee0edbded4ae809d294566c5fcc350af1e"
+    },
+    {
+      "name": "spm-boundary-4-false-always.gguf",
+      "sha256": "3f77a38cf89236018e84da2e61cdde178fa759dbddaeb287e5946547e3259003"
+    },
+    {
+      "name": "spm-boundary-4-false-first.gguf",
+      "sha256": "08cfddca3aaaf2bb9e095efd60747599767ed870d51eba92d9fb4dc120220e77"
+    },
+    {
+      "name": "spm-boundary-1-true-always.gguf",
+      "sha256": "b034a2924887075d2b0e8e6f51d1d65bc16816d4e4870522342037133555b372"
+    },
+    {
+      "name": "spm-boundary-1-true-first.gguf",
+      "sha256": "2c5236c537831a5f722d5fd827e2a23497f2e72bbd0388cf18913ca4fa7fb301"
+    },
+    {
+      "name": "spm-boundary-4-true-always.gguf",
+      "sha256": "9c121973f2fa3e249e4396df58563747a1c32f58186e7c15a719e01b7d190638"
+    },
+    {
+      "name": "spm-boundary-4-true-first.gguf",
+      "sha256": "ef663ef6ed2441068ff1be12f9cd1f97c5f9d5d6f2e1d982cdc9c57b8ed261f3"
+    }
+  ],
+  "cases": [
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [],
+      "preserve": true,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [
+        1,
+        259,
+        260,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "2068",
+      "text": " h"
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [
+        1,
+        259,
+        260,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d20685b626f756e646172795f656e645d",
+      "text": "[boundary_begin] h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [
+        260,
+        1,
+        2,
+        260
+      ],
+      "preserve": false,
+      "bytes_hex": "685b626f756e646172795f626567696e5d5b626f756e646172795f656e645d68",
+      "text": "h[boundary_begin][boundary_end]h"
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [
+        260,
+        1,
+        2,
+        260
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f626567696e5d5b626f756e646172795f656e645d68",
+      "text": "h[boundary_begin][boundary_end]h"
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [
+        260,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "68",
+      "text": "h"
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [
+        260,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f656e645d",
+      "text": "h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [
+        260,
+        2,
+        274
+      ],
+      "preserve": false,
+      "bytes_hex": "685b626f756e646172795f656e645d",
+      "text": "h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [
+        260,
+        2,
+        274
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f656e645d3c6374726c3e",
+      "text": "h[boundary_end]<ctrl>"
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [
+        2,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "5b626f756e646172795f656e645d",
+      "text": "[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [
+        2,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f656e645d5b626f756e646172795f656e645d",
+      "text": "[boundary_end][boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [
+        1
+      ],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [
+        1
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d",
+      "text": "[boundary_begin]"
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [
+        1,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [
+        1,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d5b626f756e646172795f656e645d",
+      "text": "[boundary_begin][boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [
+        1,
+        274,
+        259,
+        260
+      ],
+      "preserve": false,
+      "bytes_hex": "2068",
+      "text": " h"
+    },
+    {
+      "fixture": "spm-boundary-1-false-always.gguf",
+      "ids": [
+        1,
+        274,
+        259,
+        260
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d3c6374726c3e2068",
+      "text": "[boundary_begin]<ctrl> h"
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [],
+      "preserve": true,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [
+        1,
+        259,
+        260,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "68",
+      "text": "h"
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [
+        1,
+        259,
+        260,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d20685b626f756e646172795f656e645d",
+      "text": "[boundary_begin] h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [
+        260,
+        1,
+        2,
+        260
+      ],
+      "preserve": false,
+      "bytes_hex": "685b626f756e646172795f626567696e5d5b626f756e646172795f656e645d68",
+      "text": "h[boundary_begin][boundary_end]h"
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [
+        260,
+        1,
+        2,
+        260
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f626567696e5d5b626f756e646172795f656e645d68",
+      "text": "h[boundary_begin][boundary_end]h"
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [
+        260,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "68",
+      "text": "h"
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [
+        260,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f656e645d",
+      "text": "h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [
+        260,
+        2,
+        274
+      ],
+      "preserve": false,
+      "bytes_hex": "685b626f756e646172795f656e645d",
+      "text": "h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [
+        260,
+        2,
+        274
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f656e645d3c6374726c3e",
+      "text": "h[boundary_end]<ctrl>"
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [
+        2,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "5b626f756e646172795f656e645d",
+      "text": "[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [
+        2,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f656e645d5b626f756e646172795f656e645d",
+      "text": "[boundary_end][boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [
+        1
+      ],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [
+        1
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d",
+      "text": "[boundary_begin]"
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [
+        1,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [
+        1,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d5b626f756e646172795f656e645d",
+      "text": "[boundary_begin][boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [
+        1,
+        274,
+        259,
+        260
+      ],
+      "preserve": false,
+      "bytes_hex": "68",
+      "text": "h"
+    },
+    {
+      "fixture": "spm-boundary-1-false-first.gguf",
+      "ids": [
+        1,
+        274,
+        259,
+        260
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d3c6374726c3e2068",
+      "text": "[boundary_begin]<ctrl> h"
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [],
+      "preserve": true,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [
+        1,
+        259,
+        260,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "2068",
+      "text": " h"
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [
+        1,
+        259,
+        260,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d20685b626f756e646172795f656e645d",
+      "text": "[boundary_begin] h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [
+        260,
+        1,
+        2,
+        260
+      ],
+      "preserve": false,
+      "bytes_hex": "685b626f756e646172795f626567696e5d5b626f756e646172795f656e645d68",
+      "text": "h[boundary_begin][boundary_end]h"
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [
+        260,
+        1,
+        2,
+        260
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f626567696e5d5b626f756e646172795f656e645d68",
+      "text": "h[boundary_begin][boundary_end]h"
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [
+        260,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "68",
+      "text": "h"
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [
+        260,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f656e645d",
+      "text": "h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [
+        260,
+        2,
+        274
+      ],
+      "preserve": false,
+      "bytes_hex": "685b626f756e646172795f656e645d",
+      "text": "h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [
+        260,
+        2,
+        274
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f656e645d3c6374726c3e",
+      "text": "h[boundary_end]<ctrl>"
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [
+        2,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "5b626f756e646172795f656e645d",
+      "text": "[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [
+        2,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f656e645d5b626f756e646172795f656e645d",
+      "text": "[boundary_end][boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [
+        1
+      ],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [
+        1
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d",
+      "text": "[boundary_begin]"
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [
+        1,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [
+        1,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d5b626f756e646172795f656e645d",
+      "text": "[boundary_begin][boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [
+        1,
+        274,
+        259,
+        260
+      ],
+      "preserve": false,
+      "bytes_hex": "2068",
+      "text": " h"
+    },
+    {
+      "fixture": "spm-boundary-4-false-always.gguf",
+      "ids": [
+        1,
+        274,
+        259,
+        260
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d3c6374726c3e2068",
+      "text": "[boundary_begin]<ctrl> h"
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [],
+      "preserve": true,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [
+        1,
+        259,
+        260,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "68",
+      "text": "h"
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [
+        1,
+        259,
+        260,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d20685b626f756e646172795f656e645d",
+      "text": "[boundary_begin] h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [
+        260,
+        1,
+        2,
+        260
+      ],
+      "preserve": false,
+      "bytes_hex": "685b626f756e646172795f626567696e5d5b626f756e646172795f656e645d68",
+      "text": "h[boundary_begin][boundary_end]h"
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [
+        260,
+        1,
+        2,
+        260
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f626567696e5d5b626f756e646172795f656e645d68",
+      "text": "h[boundary_begin][boundary_end]h"
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [
+        260,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "68",
+      "text": "h"
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [
+        260,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f656e645d",
+      "text": "h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [
+        260,
+        2,
+        274
+      ],
+      "preserve": false,
+      "bytes_hex": "685b626f756e646172795f656e645d",
+      "text": "h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [
+        260,
+        2,
+        274
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f656e645d3c6374726c3e",
+      "text": "h[boundary_end]<ctrl>"
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [
+        2,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "5b626f756e646172795f656e645d",
+      "text": "[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [
+        2,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f656e645d5b626f756e646172795f656e645d",
+      "text": "[boundary_end][boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [
+        1
+      ],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [
+        1
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d",
+      "text": "[boundary_begin]"
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [
+        1,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [
+        1,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d5b626f756e646172795f656e645d",
+      "text": "[boundary_begin][boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [
+        1,
+        274,
+        259,
+        260
+      ],
+      "preserve": false,
+      "bytes_hex": "68",
+      "text": "h"
+    },
+    {
+      "fixture": "spm-boundary-4-false-first.gguf",
+      "ids": [
+        1,
+        274,
+        259,
+        260
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d3c6374726c3e2068",
+      "text": "[boundary_begin]<ctrl> h"
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [],
+      "preserve": true,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [
+        1,
+        259,
+        260,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "2068",
+      "text": " h"
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [
+        1,
+        259,
+        260,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d20685b626f756e646172795f656e645d",
+      "text": "[boundary_begin] h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [
+        260,
+        1,
+        2,
+        260
+      ],
+      "preserve": false,
+      "bytes_hex": "685b626f756e646172795f626567696e5d5b626f756e646172795f656e645d68",
+      "text": "h[boundary_begin][boundary_end]h"
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [
+        260,
+        1,
+        2,
+        260
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f626567696e5d5b626f756e646172795f656e645d68",
+      "text": "h[boundary_begin][boundary_end]h"
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [
+        260,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "68",
+      "text": "h"
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [
+        260,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f656e645d",
+      "text": "h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [
+        260,
+        2,
+        274
+      ],
+      "preserve": false,
+      "bytes_hex": "685b626f756e646172795f656e645d",
+      "text": "h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [
+        260,
+        2,
+        274
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f656e645d3c6374726c3e",
+      "text": "h[boundary_end]<ctrl>"
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [
+        2,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "5b626f756e646172795f656e645d",
+      "text": "[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [
+        2,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f656e645d5b626f756e646172795f656e645d",
+      "text": "[boundary_end][boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [
+        1
+      ],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [
+        1
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d",
+      "text": "[boundary_begin]"
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [
+        1,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [
+        1,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d5b626f756e646172795f656e645d",
+      "text": "[boundary_begin][boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [
+        1,
+        274,
+        259,
+        260
+      ],
+      "preserve": false,
+      "bytes_hex": "2068",
+      "text": " h"
+    },
+    {
+      "fixture": "spm-boundary-1-true-always.gguf",
+      "ids": [
+        1,
+        274,
+        259,
+        260
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d3c6374726c3e2068",
+      "text": "[boundary_begin]<ctrl> h"
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [],
+      "preserve": true,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [
+        1,
+        259,
+        260,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "68",
+      "text": "h"
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [
+        1,
+        259,
+        260,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d20685b626f756e646172795f656e645d",
+      "text": "[boundary_begin] h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [
+        260,
+        1,
+        2,
+        260
+      ],
+      "preserve": false,
+      "bytes_hex": "685b626f756e646172795f626567696e5d5b626f756e646172795f656e645d68",
+      "text": "h[boundary_begin][boundary_end]h"
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [
+        260,
+        1,
+        2,
+        260
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f626567696e5d5b626f756e646172795f656e645d68",
+      "text": "h[boundary_begin][boundary_end]h"
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [
+        260,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "68",
+      "text": "h"
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [
+        260,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f656e645d",
+      "text": "h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [
+        260,
+        2,
+        274
+      ],
+      "preserve": false,
+      "bytes_hex": "685b626f756e646172795f656e645d",
+      "text": "h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [
+        260,
+        2,
+        274
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f656e645d3c6374726c3e",
+      "text": "h[boundary_end]<ctrl>"
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [
+        2,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "5b626f756e646172795f656e645d",
+      "text": "[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [
+        2,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f656e645d5b626f756e646172795f656e645d",
+      "text": "[boundary_end][boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [
+        1
+      ],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [
+        1
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d",
+      "text": "[boundary_begin]"
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [
+        1,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [
+        1,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d5b626f756e646172795f656e645d",
+      "text": "[boundary_begin][boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [
+        1,
+        274,
+        259,
+        260
+      ],
+      "preserve": false,
+      "bytes_hex": "68",
+      "text": "h"
+    },
+    {
+      "fixture": "spm-boundary-1-true-first.gguf",
+      "ids": [
+        1,
+        274,
+        259,
+        260
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d3c6374726c3e2068",
+      "text": "[boundary_begin]<ctrl> h"
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [],
+      "preserve": true,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [
+        1,
+        259,
+        260,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "2068",
+      "text": " h"
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [
+        1,
+        259,
+        260,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d20685b626f756e646172795f656e645d",
+      "text": "[boundary_begin] h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [
+        260,
+        1,
+        2,
+        260
+      ],
+      "preserve": false,
+      "bytes_hex": "685b626f756e646172795f626567696e5d5b626f756e646172795f656e645d68",
+      "text": "h[boundary_begin][boundary_end]h"
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [
+        260,
+        1,
+        2,
+        260
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f626567696e5d5b626f756e646172795f656e645d68",
+      "text": "h[boundary_begin][boundary_end]h"
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [
+        260,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "68",
+      "text": "h"
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [
+        260,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f656e645d",
+      "text": "h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [
+        260,
+        2,
+        274
+      ],
+      "preserve": false,
+      "bytes_hex": "685b626f756e646172795f656e645d",
+      "text": "h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [
+        260,
+        2,
+        274
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f656e645d3c6374726c3e",
+      "text": "h[boundary_end]<ctrl>"
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [
+        2,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "5b626f756e646172795f656e645d",
+      "text": "[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [
+        2,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f656e645d5b626f756e646172795f656e645d",
+      "text": "[boundary_end][boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [
+        1
+      ],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [
+        1
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d",
+      "text": "[boundary_begin]"
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [
+        1,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [
+        1,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d5b626f756e646172795f656e645d",
+      "text": "[boundary_begin][boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [
+        1,
+        274,
+        259,
+        260
+      ],
+      "preserve": false,
+      "bytes_hex": "2068",
+      "text": " h"
+    },
+    {
+      "fixture": "spm-boundary-4-true-always.gguf",
+      "ids": [
+        1,
+        274,
+        259,
+        260
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d3c6374726c3e2068",
+      "text": "[boundary_begin]<ctrl> h"
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [],
+      "preserve": true,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [
+        1,
+        259,
+        260,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "68",
+      "text": "h"
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [
+        1,
+        259,
+        260,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d20685b626f756e646172795f656e645d",
+      "text": "[boundary_begin] h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [
+        260,
+        1,
+        2,
+        260
+      ],
+      "preserve": false,
+      "bytes_hex": "685b626f756e646172795f626567696e5d5b626f756e646172795f656e645d68",
+      "text": "h[boundary_begin][boundary_end]h"
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [
+        260,
+        1,
+        2,
+        260
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f626567696e5d5b626f756e646172795f656e645d68",
+      "text": "h[boundary_begin][boundary_end]h"
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [
+        260,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "68",
+      "text": "h"
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [
+        260,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f656e645d",
+      "text": "h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [
+        260,
+        2,
+        274
+      ],
+      "preserve": false,
+      "bytes_hex": "685b626f756e646172795f656e645d",
+      "text": "h[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [
+        260,
+        2,
+        274
+      ],
+      "preserve": true,
+      "bytes_hex": "685b626f756e646172795f656e645d3c6374726c3e",
+      "text": "h[boundary_end]<ctrl>"
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [
+        2,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "5b626f756e646172795f656e645d",
+      "text": "[boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [
+        2,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f656e645d5b626f756e646172795f656e645d",
+      "text": "[boundary_end][boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [
+        1
+      ],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [
+        1
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d",
+      "text": "[boundary_begin]"
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [
+        1,
+        2
+      ],
+      "preserve": false,
+      "bytes_hex": "",
+      "text": ""
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [
+        1,
+        2
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d5b626f756e646172795f656e645d",
+      "text": "[boundary_begin][boundary_end]"
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [
+        1,
+        274,
+        259,
+        260
+      ],
+      "preserve": false,
+      "bytes_hex": "68",
+      "text": "h"
+    },
+    {
+      "fixture": "spm-boundary-4-true-first.gguf",
+      "ids": [
+        1,
+        274,
+        259,
+        260
+      ],
+      "preserve": true,
+      "bytes_hex": "5b626f756e646172795f626567696e5d3c6374726c3e2068",
+      "text": "[boundary_begin]<ctrl> h"
+    }
+  ]
+}
