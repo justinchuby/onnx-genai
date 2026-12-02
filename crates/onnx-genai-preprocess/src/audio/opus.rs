@@ -476,6 +476,49 @@ mod tests {
             }
         }
     }
+    fn render_mp4_channels(bytes: Vec<u8>, channels: usize) -> Vec<f32> {
+        let format = super::super::audio_probe()
+            .probe(
+                &Hint::new(),
+                MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default()),
+                FormatOptions::default(),
+                MetadataOptions::default(),
+            )
+            .unwrap();
+        let mut format = super::super::audio_format::AudioFormat::new(
+            format,
+            super::super::Mp4PacketStagingLimit::APPLICATION_POLICY,
+        )
+        .unwrap();
+        let timeline = format.opus_timeline().unwrap();
+        let track = format.default_track(TrackType::Audio).unwrap();
+        let id = track.id;
+        let params = track.codec_params.as_ref().unwrap().audio().unwrap();
+        let mut presentation =
+            Presentation::new(params, track, "isomp4", Some(timeline.media_frames())).unwrap();
+        let mut options = AudioDecoderOptions::default();
+        options.gapless = false;
+        let mut decoder = symphonia_opus::OpusDecoder::try_new(params, &options).unwrap();
+        let mut raw = Vec::new();
+        while let Some(packet) = format.next_packet().unwrap() {
+            if packet.track_id != id {
+                continue;
+            }
+            let plan = presentation.plan(&packet).unwrap();
+            let decoded = decoder.decode(&packet).unwrap();
+            assert_eq!(decoded.frames(), plan.raw_frames);
+            let mut samples = vec![0.0; decoded.samples_interleaved()];
+            decoded.copy_to_slice_interleaved(&mut samples);
+            presentation.canonicalize(&mut samples);
+            let range = presentation.present(plan.raw_frames, plan.range);
+            raw.extend_from_slice(&samples[range.start * channels..range.end * channels]);
+        }
+        presentation.finish().unwrap();
+        drop(decoder);
+        timeline
+            .render_interleaved(raw, channels, 1024 * 1024)
+            .unwrap()
+    }
     #[test]
     fn finite_mp4_edits_preserve_every_canonical_channel_against_libopus() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -486,51 +529,7 @@ mod tests {
                 &source,
                 &[(-1, 480), (2520, 1920), (120, 960), (-1, 240), (2520, 1920)],
             );
-            let format = super::super::audio_probe()
-                .probe(
-                    &Hint::new(),
-                    MediaSourceStream::new(
-                        Box::new(std::io::Cursor::new(bytes)),
-                        Default::default(),
-                    ),
-                    FormatOptions::default(),
-                    MetadataOptions::default(),
-                )
-                .unwrap();
-            let mut format = super::super::audio_format::AudioFormat::new(
-                format,
-                super::super::Mp4PacketStagingLimit::APPLICATION_POLICY,
-            )
-            .unwrap();
-            let timeline = format.opus_timeline().unwrap();
-            assert_eq!(timeline.output_frames(), 5520);
-            let track = format.default_track(TrackType::Audio).unwrap();
-            let id = track.id;
-            let params = track.codec_params.as_ref().unwrap().audio().unwrap();
-            let mut presentation =
-                Presentation::new(params, track, "isomp4", Some(timeline.media_frames())).unwrap();
-            let mut options = AudioDecoderOptions::default();
-            options.gapless = false;
-            let mut decoder = symphonia_opus::OpusDecoder::try_new(params, &options).unwrap();
-            let mut raw = Vec::new();
-            while let Some(packet) = format.next_packet().unwrap() {
-                if packet.track_id != id {
-                    continue;
-                }
-                let plan = presentation.plan(&packet).unwrap();
-                let decoded = decoder.decode(&packet).unwrap();
-                assert_eq!(decoded.frames(), plan.raw_frames);
-                let mut samples = vec![0.0; decoded.samples_interleaved()];
-                decoded.copy_to_slice_interleaved(&mut samples);
-                presentation.canonicalize(&mut samples);
-                let range = presentation.present(plan.raw_frames, plan.range);
-                raw.extend_from_slice(&samples[range.start * channels..range.end * channels]);
-            }
-            presentation.finish().unwrap();
-            drop(decoder);
-            let actual = timeline
-                .render_interleaved(raw, channels, 1024 * 1024)
-                .unwrap();
+            let actual = render_mp4_channels(bytes, channels);
             let reference = std::fs::read(root.join(format!("{name}.reference.f32")))
                 .unwrap()
                 .chunks_exact(4)
@@ -550,6 +549,52 @@ mod tests {
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0_f32, f32::max);
                 assert!(error <= 1.0 / 32768.0, "{name} channel {channel}: {error}");
+            }
+        }
+    }
+    #[test]
+    fn affine_mp4_edits_preserve_every_canonical_channel_against_libopus() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/audio/opus");
+        for (name, channels) in [("celt-2", 2), ("mapping1-3", 3), ("mapping1-6", 6)] {
+            let source = std::fs::read(root.join(format!("{name}.mp4"))).unwrap();
+            let reference = std::fs::read(root.join(format!("{name}.reference.f32")))
+                .unwrap()
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect::<Vec<_>>();
+            for (rate, count, start) in [
+                (98304, 640, 0),
+                (32768, 1000, 0),
+                (0, 241, 123),
+                (-65536, 240, 479),
+                (-32768, 240, 479),
+            ] {
+                let bytes = super::mp4_test_support::affine_edits(
+                    &source,
+                    &[(120 + start, count, rate)],
+                    48000,
+                    count,
+                );
+                let actual = render_mp4_channels(bytes, channels);
+                assert_eq!(actual.len(), count as usize * channels);
+                for frame in 0..count as usize {
+                    for channel in 0..channels {
+                        let position = i64::from(start) * 65536 + frame as i64 * i64::from(rate);
+                        let index = (position / 65536) as usize;
+                        let fraction = (position % 65536) as f32 / 65536.0;
+                        let a = reference[index * channels + channel];
+                        let expected = if fraction == 0.0 {
+                            a
+                        } else {
+                            a + (reference[(index + 1) * channels + channel] - a) * fraction
+                        };
+                        assert!(
+                            (actual[frame * channels + channel] - expected).abs() <= 1.0 / 32768.0,
+                            "{name} rate{rate} frame{frame} channel{channel}"
+                        );
+                    }
+                }
             }
         }
     }

@@ -2,7 +2,8 @@
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
-//! Complete-file sample-exact unit-rate presentation; no decoder seeks.
+//! Complete-file Opus presentation over explicit rational movie/media clocks.
+mod timeline;
 use crate::atoms::TrakAtom;
 use onnx_genai_symphonia_mkv::opus::{HeaderInfo, packet_info};
 use std::{num::NonZero, ops::Range};
@@ -13,6 +14,7 @@ use symphonia_core::{
     packet::Packet,
     units::{Duration, TimeBase, Timestamp},
 };
+pub use timeline::OpusTimeline;
 
 pub(crate) fn invalid(message: impl Into<String>) -> Error {
     Error::IoError(std::io::Error::new(
@@ -50,6 +52,7 @@ impl Presentation {
         track: &mut Track,
         trak: &TrakAtom,
         movie_scale: u32,
+        movie_duration: u64,
         fragmented: bool,
     ) -> Result<Option<Self>> {
         let Some(CodecParameters::Audio(params)) = track.codec_params.as_mut() else {
@@ -60,7 +63,7 @@ impl Presentation {
         }
         let fail = |reason: &str| {
             invalid(format!(
-                "MP4 Opus track {} {reason}; use a complete nonfragmented recording with finite sample-exact unit-rate edits, or convert to WAV",
+                "MP4 Opus track {} {reason}; use a complete nonfragmented recording with finite rational-clock edits, or convert to WAV",
                 track.id
             ))
         };
@@ -89,8 +92,15 @@ impl Presentation {
                 "sample-entry channelcount disagrees with dOps stream/coupled counts",
             ));
         }
-        if table.has_composition_offsets {
-            return Err(fail("uses unsupported composition offsets"));
+        if let Some(ctts) = &table.composition_offsets {
+            if ctts.has_nonzero_offsets {
+                return Err(fail("uses unsupported nonzero composition offsets"));
+            }
+            if ctts.sample_count != u64::from(table.stsz.sample_count) {
+                return Err(fail(
+                    "composition sample count disagrees with complete media sample count",
+                ));
+            }
         }
         if table
             .stsc
@@ -100,28 +110,34 @@ impl Presentation {
         {
             return Err(fail("changes its sample description"));
         }
-        let edits = trak
-            .edts
-            .as_ref()
-            .and_then(|edit| edit.elst.as_ref())
-            .ok_or_else(|| fail("has no edit list"))?;
-        if edits.exceeds_presentation_limit {
+        let edits = trak.edts.as_ref().and_then(|edit| edit.elst.as_ref());
+        if edits.is_some_and(|edits| edits.exceeds_presentation_limit) {
             return Err(fail("exceeds the 4096-entry presentation metadata limit"));
         }
-        if edits.entry_count == 0 {
+        if edits.is_some_and(|edits| edits.flags > 1) {
             return Err(fail(
-                "has no explicit edit entries; an empty edit is media_time=-1 with a positive duration",
+                "uses reserved edit-list flags; set flags to 0 or finite-repeat bit 1",
             ));
         }
         let scale = trak.mdia.mdhd.timescale.get();
-        let media = frames(table.stts.total_duration, scale, "stts.total_duration")?;
-        let timeline = OpusTimeline::compile(&edits.entries, scale, movie_scale, media)?;
+        let timeline = OpusTimeline::compile(
+            edits.map(|edits| edits.entries.as_slice()),
+            scale,
+            movie_scale,
+            table.stts.total_duration,
+            Some(movie_duration),
+            edits.is_some_and(|edits| edits.flags & 1 != 0),
+        )?;
         let length = timeline.output_frames();
-        // The existing single media edit stays packet-trimmed. General edits
-        // decode media once in physical order, then present from owned PCM.
-        let (clip, timeline) = match timeline.segments.as_slice() {
-            [TimelineSegment::Media { source }] => (source.0.clone(), None),
-            _ => (0..media, Some(std::sync::Arc::new(timeline))),
+        // Integer unit-rate cuts keep their original packet-trim fast path.
+        // Other affine/empty edits decode complete media once, then render.
+        let (clip, timeline) = if let Some(source) = timeline.unit_range() {
+            (source, None)
+        } else {
+            (
+                0..timeline.media_frames(),
+                Some(std::sync::Arc::new(timeline)),
+            )
         };
         let count = table
             .stts
@@ -170,11 +186,15 @@ impl Presentation {
         let ts = u64::try_from(packet.pts.get())
             .map_err(|_| invalid("MP4 Opus negative coded timestamp; repair stts"))?;
         let ts = frames(ts, self.scale, "packet timestamp")?;
-        let declared = frames(packet.dur.get(), self.scale, "packet duration")?;
         let next = self
             .packets
             .checked_add(1)
             .ok_or_else(|| invalid("MP4 Opus packet counter overflow"))?;
+        let declared = if next == self.expected_packets {
+            timeline::Position::ticks(packet.dur.get(), self.scale)?.ceil()?
+        } else {
+            frames(packet.dur.get(), self.scale, "packet duration")?
+        };
         // Only the final sample may signal fewer valid frames than its raw TOC.
         if ts != self.cursor
             || declared == 0
@@ -225,145 +245,5 @@ impl Presentation {
             )));
         }
         Ok(())
-    }
-}
-
-/// Sample-exact media and movie axes are deliberately distinct.
-#[derive(Clone, Debug)]
-struct MediaFrames(Range<u64>);
-#[derive(Clone, Copy, Debug)]
-struct MovieFrames(u64);
-#[derive(Clone, Debug)]
-enum TimelineSegment {
-    Media { source: MediaFrames },
-    Empty { duration: MovieFrames },
-}
-/// Finite unit-rate movie presentation over one completely decoded Opus track.
-///
-/// Decode once from the beginning, validate EOF, then render. Repeated/backward
-/// edits reuse that PCM; they never seek or reset the stateful Opus decoder.
-/// This metadata owner contains at most 4096 segments and does not own PCM.
-#[derive(Debug)]
-pub struct OpusTimeline {
-    segments: Vec<TimelineSegment>,
-    media_frames: u64,
-    output_frames: MovieFrames,
-}
-impl OpusTimeline {
-    fn compile(
-        edits: &[crate::atoms::elst::ElstEntry],
-        media_scale: u32,
-        movie_scale: u32,
-        media_frames: u64,
-    ) -> Result<Self> {
-        let mut segments = Vec::new();
-        segments.try_reserve_exact(edits.len()).map_err(|_| {
-            invalid("MP4 Opus timeline allocation failed; reduce edit count or free host memory")
-        })?;
-        let mut output = 0_u64;
-        for (index, edit) in edits.iter().enumerate() {
-            if edit.segment_duration == 0
-                || edit.media_rate_int != 1
-                || edit.media_rate_frac != 0
-                || edit.media_time < -1
-            {
-                return Err(invalid(format!(
-                    "MP4 Opus edit {index} has unsupported implicit-duration, dwell/non-unit-rate or media_time={}; use positive duration, rate=1 and media_time>=0 or -1 for silence",
-                    edit.media_time
-                )));
-            }
-            let length = frames(edit.segment_duration, movie_scale, "elst.segment_duration")?;
-            output = output
-                .checked_add(length)
-                .filter(|n| *n <= i64::MAX as u64)
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "MP4 Opus edit {index} movie duration overflows; shorten the timeline"
-                    ))
-                })?;
-            let segment = if edit.media_time == -1 {
-                TimelineSegment::Empty {
-                    duration: MovieFrames(length),
-                }
-            } else {
-                let start = frames(edit.media_time as u64, media_scale, "elst.media_time")?;
-                let end = start.checked_add(length).filter(|end| *end <= media_frames)
-                    .ok_or_else(|| invalid(format!("MP4 Opus edit {index} exceeds complete media range {media_frames}; repair the edit source range")))?;
-                TimelineSegment::Media {
-                    source: MediaFrames(start..end),
-                }
-            };
-            segments.push(segment);
-        }
-        Ok(Self {
-            segments,
-            media_frames,
-            output_frames: MovieFrames(output),
-        })
-    }
-    /// Required complete decoded media frames, before applying movie edits.
-    pub fn media_frames(&self) -> u64 {
-        self.media_frames
-    }
-    /// Presented frames, including empty edits rendered as digital silence.
-    pub fn output_frames(&self) -> u64 {
-        self.output_frames.0
-    }
-    /// Render all channels without changing their order. `maximum_pcm_bytes`
-    /// covers the caller-owned input backing plus this output allocation.
-    /// The caller must release other PCM buffers or account for them separately.
-    pub fn render_interleaved(
-        &self,
-        media: Vec<f32>,
-        channels: usize,
-        maximum_pcm_bytes: usize,
-    ) -> Result<Vec<f32>> {
-        let input_frames = usize::try_from(self.media_frames)
-            .ok()
-            .and_then(|n| n.checked_mul(channels));
-        if channels == 0 || input_frames != Some(media.len()) {
-            return Err(invalid(
-                "MP4 Opus timeline input is not complete media PCM or has invalid channel/capacity metadata; validate EOF and provide the complete owned PCM backing",
-            ));
-        }
-        let count = usize::try_from(self.output_frames.0)
-            .ok()
-            .and_then(|n| n.checked_mul(channels))
-            .ok_or_else(|| {
-                invalid("MP4 Opus timeline output exceeds host PCM range; shorten the edits")
-            })?;
-        let required = media
-            .capacity()
-            .checked_add(count)
-            .and_then(|n| n.checked_mul(size_of::<f32>()))
-            .ok_or_else(|| invalid("MP4 Opus timeline PCM peak overflows; shorten the edits"))?;
-        if required > maximum_pcm_bytes {
-            return Err(invalid(format!(
-                "MP4 Opus timeline PCM peak requires {required} bytes, exceeding max_decoded_bytes={maximum_pcm_bytes}; shorten the edits or raise the decoded PCM policy"
-            )));
-        }
-        let mut output = Vec::new();
-        output.try_reserve_exact(count).map_err(|_| {
-            invalid(
-                "MP4 Opus timeline output allocation failed; shorten the edits or free host memory",
-            )
-        })?;
-        for segment in &self.segments {
-            match segment {
-                TimelineSegment::Media { source } => {
-                    // compile and the complete-media validation prove these
-                    // conversions/multiplications fit the input slice.
-                    output.extend_from_slice(
-                        &media
-                            [source.0.start as usize * channels..source.0.end as usize * channels],
-                    );
-                }
-                TimelineSegment::Empty { duration } => {
-                    let next = output.len() + duration.0 as usize * channels;
-                    output.resize(next, 0.0);
-                }
-            }
-        }
-        Ok(output)
     }
 }

@@ -974,12 +974,27 @@
         "tokenizer_gguf_native_generation",
         "tokenizer_gguf_native_missing",
         "tokenizer_gguf_native_http",
-        "gguf_identifier_nul"
+        "gguf_identifier_nul",
+        "mp4_affine_pcm",
+        "mp4_fractional_movie_grid",
+        "mp4_implicit_edits",
+        "mp4_backward_chunks",
+        "mp4_missing_edits",
+        "mp4_zero_composition",
+        "mp4_fractional_tail",
+        "mp4_repeat_flags",
+        "mp4_affine_channels",
+        "mp4_backward_chunk_retry",
+        "mp4_rational_clock",
+        "mp4_sampled_endpoints",
+        "mp4_repeated_phase_bounds",
+        "mp4_exact_point_bounds",
+        "mp4_repeat_policy_bound"
       ],
       "remaining": [
-        "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 nonunit-rate/composition/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
+        "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 nonzero-composition/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
         "Component-backed and primitive-only Native scopes, auxiliary scale bytes and original initializer handles have focused lifetime/quota evidence only. Broader load/worker/metadata/cache/device/RSS ownership and final-source transport/media combinations remain open; instrumented mapping-policy lifetime is not itself a process-quota test.",
-        "MP4 Opus source definitions cover complete nonfragmented sample-exact finite unit-rate edit preprocessing with independent packet-copy quota, not full ISO BMFF/A/V playback or process-wide memory accounting; fresh revision-bound execution remains required.",
+        "MP4 Opus source definitions cover complete nonfragmented finite rational-clock affine/dwell/implicit/repeated-edit preprocessing with independent packet-copy quota, not full ISO BMFF/A/V playback or process-wide memory accounting; fresh revision-bound execution remains required.",
         "Broader multi-attachment/video/device and combined audio/LoRA execution; generic/candidate/DFlash selection controls require real hosted policy support rather than silently ignoring constraints.",
         "Multiple images, multiple recordings, media history, video and broader model/device/format/control combinations remain open; the one-image/one-audio Native CPU fixture does not establish general multimodal parity."
       ]
@@ -3590,7 +3605,7 @@
       "target": "test:audio_waveform",
       "test": "native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_head",
       "execution_contract": "Actual synthetic Native CPU authored waveform workflow, not production model/HTTP/browser proof",
-      "assertions": "Unsupported timeline preserves corrected retry; an exact crop and media-clock conversion produce independent PCM, authored scaling and actual ONNX head values.",
+      "assertions": "Invalid media time preserves corrected retry; crops, media-clock conversion, rate2/dwell/reverse and backward physical chunks produce independent PCM, authored scaling and actual ONNX head values. The same actual ProcessMemoryManager and retained Host authority enforce zero-headroom refusal, exact failure/cancellation ledger rollback and final Engine-owner release to zero; this is not a claim that all temporary PCM is process-charged.",
       "source_markers": []
     },
     "gguf_files_quant": {
@@ -6462,7 +6477,7 @@
         "native-backend"
       ],
       "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
-      "assertions": "Real WAV\u2192features\u2192Neg\u2192Neg\u2192decoder forces computed-media interpretation in Native CPU and ORT reference; normal/transcription templates and buffered/SSE produce raw hello versus actual grammar-selected world with exact usage. Computed-media /props retains samplers and custom_sampler_order=true; public temperature sampler request executes on both Native and ORT.",
+      "assertions": "Real WAV→features→Neg→Neg→decoder forces computed-media interpretation in Native CPU and ORT reference; normal/transcription templates and buffered/SSE produce raw hello versus actual grammar-selected world with exact usage. Computed-media /props retains samplers and custom_sampler_order=true; public temperature sampler request executes on both Native and ORT.",
       "source_markers": [
         "computed_audio_native_and_ort_real_graphs_apply_grammar_before_buffered_or_sse_selection"
       ]
@@ -7096,7 +7111,7 @@
         "native-backend"
       ],
       "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
-      "assertions": "Real Native CPU/explicit ORT stateless providers distinguish full prefix recomputation3\u21924 (hello/world, complete context4) from forgotten history3\u21921 (hello/mismatch, unclassified/incomplete); actual provider invocation counts and physical token widths remain asserted.",
+      "assertions": "Real Native CPU/explicit ORT stateless providers distinguish full prefix recomputation3→4 (hello/world, complete context4) from forgotten history3→1 (hello/mismatch, unclassified/incomplete); actual provider invocation counts and physical token widths remain asserted.",
       "source_markers": [
         "stateless_full_prefix_and_single_token_forgetting_have_distinct_actual_coverage"
       ]
@@ -7112,7 +7127,7 @@
         "native-backend"
       ],
       "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
-      "assertions": "Actual Native CPU/explicit ORT full-prefix decoder\u2192HiddenStates or declared Aux row\u2192Hosted selection still emits hello/world and retains two real decoder forwards/cost/context4; actual Native5/7 component runs prove the paths execute. Incomplete coverage and zero logical-rate output steps prevent transparent-target claims; the separate prep\u2192decoder Logits\u2192selection case remains complete.",
+      "assertions": "Actual Native CPU/explicit ORT full-prefix decoder→HiddenStates or declared Aux row→Hosted selection still emits hello/world and retains two real decoder forwards/cost/context4; actual Native5/7 component runs prove the paths execute. Incomplete coverage and zero logical-rate output steps prevent transparent-target claims; the separate prep→decoder Logits→selection case remains complete.",
       "source_markers": [
         "real_hidden_or_auxiliary_target_rows_keep_work_without_forging_logical_rate"
       ]
@@ -7642,7 +7657,7 @@
       "target": "test:audio_mp4_presentation",
       "test": "actual_mp4_finite_edit_metadata_boundary_and_late_entry_errors_are_exact",
       "execution_contract": "Real finite edit tables over original encoded MP4; source definition until fresh execution",
-      "assertions": "4096 explicit empty edits render exact silence; invalid later media/rate/implicit duration and v1 overflow refuse with indexed errors, then valid same-input retry remains exact.",
+      "assertions": "4096 explicit empty edits render exact silence; invalid later media positions, ambiguous implicit durations and version1 overflow refuse with corrective context, then valid same-input retry remains exact.",
       "source_markers": []
     },
     "jinja_replace_count": {
@@ -8423,7 +8438,7 @@
       "target": "test:audio_feature_normalization",
       "test": "composed_preemphasis_log_mel_sample_statistics_match_independent_references",
       "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU DSP/Native workflow, not full frontend/stream/device/transport/memory-governance acceptance.",
-      "assertions": "Complete preemphasis\u2192symmetric Hann/zero-centered FFT\u2192natural log/additive floor\u2192sample-variance normalization across three odd/even FFT/window/hop geometries and two clip lengths, independent NumPy preemphasis bits plus f64 direct DFT/Slaney/Welford references; unchanged raw branches, masks and counts.",
+      "assertions": "Complete preemphasis→symmetric Hann/zero-centered FFT→natural log/additive floor→sample-variance normalization across three odd/even FFT/window/hop geometries and two clip lengths, independent NumPy preemphasis bits plus f64 direct DFT/Slaney/Welford references; unchanged raw branches, masks and counts.",
       "source_markers": []
     },
     "gguf_metadata_scalars": {
@@ -9285,7 +9300,7 @@
       "target": "lib",
       "test": "pipeline::state_file::tests::workflow_file_preserves_real_effect_and_output_protocol_continuations_across_workers",
       "execution_contract": "Canonical boundary harness over actual loaded ordinary Native CPU component packages; no external tool implementation, device, all-model or global RSS claim.",
-      "assertions": "Actual canonical transaction/publication boundary over loaded Native CPU workers preserves effect3\u21924, nontrivial revision head/cursor/lineage/retract/closure/payload, new-stream allocator and event sequence2\u21923. Checksummed malformed facts refuse before payloads and refund without publication. The harness implements no external service/tool effects.",
+      "assertions": "Actual canonical transaction/publication boundary over loaded Native CPU workers preserves effect3→4, nontrivial revision head/cursor/lineage/retract/closure/payload, new-stream allocator and event sequence2→3. Checksummed malformed facts refuse before payloads and refund without publication. The harness implements no external service/tool effects.",
       "source_markers": []
     },
     "workflow_file_legacy_allocators": {
@@ -10151,7 +10166,7 @@
       "assertions": "Raw spaces and control spellings are preserved; join byte fragments before UTF-8 projection, replace incomplete UTF-8, and default missing tokens to empty content.",
       "source_markers": [
         "<0x20>",
-        " \u00e9 .",
+        " é .",
         "std::fs::remove_file",
         "json!({})"
       ],
@@ -10178,6 +10193,171 @@
       ],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "mp4_affine_pcm": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_affine_rates_dwell_reverse_and_fractional_media_have_independent_pcm",
+      "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
+      "assertions": "Signed 16.16 fast/slow/fractional/negative rates and dwell address independent libopus PCM; fractional media starts preserve explicit phase.",
+      "source_markers": []
+    },
+    "mp4_fractional_movie_grid": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_fractional_movie_grid_keeps_global_phase_across_many_edits",
+      "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
+      "assertions": "Thirty edits on a 1001Hz movie clock agree with archived independent Python Fraction sample positions without per-edit rounding drift.",
+      "source_markers": []
+    },
+    "mp4_implicit_edits": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_implicit_duration_dwell_and_trailing_empty_are_rendered_and_retryable",
+      "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
+      "assertions": "Zero-duration media/dwell edits and trailing empty movie time produce independent PCM/silence; expanded dwell refuses before output allocation then retries correctly.",
+      "source_markers": []
+    },
+    "mp4_backward_chunks": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_backward_physical_chunks_preserve_logical_decoder_history_and_retry",
+      "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
+      "assertions": "Reversed physical chunk locations preserve original logical compressed packet order and real mono/stereo/surround PCM; encoded quota refusal remains retryable.",
+      "source_markers": []
+    },
+    "mp4_missing_edits": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_missing_and_empty_edit_lists_imply_complete_media_including_priming",
+      "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
+      "assertions": "Missing/empty edit lists imply full valid media including priming, checked against independently decoded complete raw libopus PCM.",
+      "source_markers": []
+    },
+    "mp4_zero_composition": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_zero_composition_offsets_are_equivalent_and_nonzero_tables_fail_then_retry",
+      "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
+      "assertions": "Validated version0/1 zero composition offsets preserve decode time; nonzero offsets and wrong sample inventory refuse, then original valid input recovers.",
+      "source_markers": []
+    },
+    "mp4_fractional_tail": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_fractional_final_valid_clock_keeps_exact_global_sample_grid",
+      "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
+      "assertions": "A final half-sample valid duration includes its final global-grid sample, checked against independent full raw libopus PCM; all preceding packet clocks remain exact.",
+      "source_markers": []
+    },
+    "mp4_repeat_flags": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_finite_repeated_edit_list_preserves_fractional_phase_without_rounding",
+      "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
+      "assertions": "Finite edit repetition uses exact period phase against archived Python Fraction positions; fractional boundaries do not drift and reserved flags refuse before corrected retry.",
+      "source_markers": []
+    },
+    "mp4_affine_channels": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/src/audio/opus.rs",
+      "target": "lib",
+      "test": "audio::opus::tests::affine_mp4_edits_preserve_every_canonical_channel_against_libopus",
+      "execution_contract": "Focused exact arithmetic/ownership or actual complete-packet PCM oracle as specified below; source definition until fresh revision-bound execution receipt",
+      "assertions": "Independent full-channel stereo/three/six-channel PCM pins affine interpolation, dwell, reverse and negative fractional rates without mono cancellation hiding routing errors.",
+      "source_markers": []
+    },
+    "mp4_backward_chunk_retry": {
+      "kind": "rust",
+      "package": "onnx-genai-symphonia-isomp4",
+      "package_manifest": "crates/onnx-genai-symphonia-isomp4/Cargo.toml",
+      "source": "crates/onnx-genai-symphonia-isomp4/tests/presentation.rs",
+      "target": "test:presentation",
+      "test": "backward_physical_chunks_keep_packet_bytes_and_same_reader_quota_retry_cursor",
+      "execution_contract": "Focused exact arithmetic/ownership or actual complete-packet PCM oracle as specified below; source definition until fresh revision-bound execution receipt",
+      "assertions": "Every packet keeps original bytes/timestamp/trim despite backward physical offsets; held packet quota refusal leaves the same next packet available after release and final quota returns to zero.",
+      "source_markers": []
+    },
+    "mp4_rational_clock": {
+      "kind": "rust",
+      "package": "onnx-genai-symphonia-isomp4",
+      "package_manifest": "crates/onnx-genai-symphonia-isomp4/Cargo.toml",
+      "source": "crates/onnx-genai-symphonia-isomp4/src/opus/timeline.rs",
+      "target": "lib",
+      "test": "opus::timeline::tests::rational_clock_cancels_identity_rates_and_shared_divisors_before_multiplication",
+      "execution_contract": "Focused exact arithmetic/ownership or actual complete-packet PCM oracle as specified below; source definition until fresh revision-bound execution receipt",
+      "assertions": "Exact high-denominator identity rates, shared-divisor addition, negative rate and repeated-phase modular overflow fallback retain representable rational results; not independent decode evidence.",
+      "source_markers": []
+    },
+    "mp4_sampled_endpoints": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_sampling_endpoints_touch_zero_and_exclude_only_real_out_of_range_points",
+      "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
+      "assertions": "Complete reverse reaches source zero; implicit negative/half-rate endpoints and positive-rate unsampled endpoints follow actual global-grid samples. The first truly invalid source point refuses then valid input retries.",
+      "source_markers": []
+    },
+    "mp4_repeated_phase_bounds": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_repeated_fractional_phases_validate_later_cycles_and_retry",
+      "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
+      "assertions": "A fractional period has valid first-cycle points but a later actual phase underflows; private PCM fails without publication and a valid bounded prefix retries against independent Fraction/raw-libopus oracles.",
+      "source_markers": []
+    },
+    "mp4_exact_point_bounds": {
+      "kind": "rust",
+      "package": "onnx-genai-symphonia-isomp4",
+      "package_manifest": "crates/onnx-genai-symphonia-isomp4/Cargo.toml",
+      "source": "crates/onnx-genai-symphonia-isomp4/src/opus/timeline.rs",
+      "target": "lib",
+      "test": "opus::timeline::tests::actual_sample_bounds_include_reverse_zero_without_sampling_exclusive_endpoints",
+      "execution_contract": "Focused exact arithmetic/ownership or actual complete-packet PCM oracle as specified below; source definition until fresh revision-bound execution receipt",
+      "assertions": "Unique synthetic PCM pins reverse source zero, symmetric forward endpoints and exact fractional valid media end, without interpreting the exclusive endpoint as a sample.",
+      "source_markers": []
+    },
+    "mp4_repeat_policy_bound": {
+      "kind": "rust",
+      "package": "onnx-genai-symphonia-isomp4",
+      "package_manifest": "crates/onnx-genai-symphonia-isomp4/Cargo.toml",
+      "source": "crates/onnx-genai-symphonia-isomp4/src/opus/timeline.rs",
+      "target": "lib",
+      "test": "opus::timeline::tests::repeated_grid_validates_later_phases_only_after_output_policy_and_keeps_result_private",
+      "execution_contract": "Focused exact arithmetic/ownership or actual complete-packet PCM oracle as specified below; source definition until fresh revision-bound execution receipt",
+      "assertions": "Actual later-cycle phases validate after PCM peak policy; an enormous finite movie refuses by policy before grid work, and failed private rendering remains retryable.",
+      "source_markers": []
     }
   },
   "routes": [

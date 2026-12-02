@@ -6,8 +6,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use crate::atoms::{
-    Atom, AtomHeader, AtomIterator, AtomType, Co64Atom, ReadAtom, Result, StcoAtom, StscAtom,
-    StsdAtom, StszAtom, SttsAtom, decode_error,
+    Atom, AtomHeader, AtomIterator, AtomType, Co64Atom, CttsAtom, ReadAtom, Result, StcoAtom,
+    StscAtom, StsdAtom, StszAtom, SttsAtom, decode_error,
 };
 
 use log::{debug, warn};
@@ -17,7 +17,7 @@ use log::{debug, warn};
 #[derive(Debug)]
 pub struct StblAtom {
     pub stsd: StsdAtom,
-    pub has_composition_offsets: bool,
+    pub composition_offsets: Option<CttsAtom>,
     pub stts: SttsAtom,
     pub stsc: StscAtom,
     pub stsz: StszAtom,
@@ -28,7 +28,7 @@ pub struct StblAtom {
 impl Atom for StblAtom {
     fn read<R: ReadAtom>(it: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
         let mut stsd = None;
-        let mut has_composition_offsets = false;
+        let mut composition_offsets = None;
         let mut stts = None;
         let mut stsc = None;
         let mut stsz = None;
@@ -44,9 +44,7 @@ impl Atom for StblAtom {
                     stts = Some(it.read_atom::<SttsAtom>()?);
                 }
                 AtomType::CompositionTimeToSample => {
-                    has_composition_offsets = true;
-                    // Composition time to sample atom is only required for video.
-                    debug!("ignoring ctts atom.");
+                    composition_offsets = Some(it.read_atom::<CttsAtom>()?);
                 }
                 AtomType::SyncSample => {
                     // Sync sample atom is only required for video.
@@ -93,7 +91,7 @@ impl Atom for StblAtom {
             stsz,
             stco,
             co64,
-            has_composition_offsets,
+            composition_offsets,
         })
     }
 }

@@ -277,28 +277,49 @@ same content probe, followed by explicit construction of its typed packet-budget
 reader. It converts bounded big-endian `dOps` fields into
 canonical little-endian `OpusHead`, with canonical channel routing and 48 kHz
 raw decoding. The selected default Opus track requires a complete nonfragmented
-file with an explicit finite edit list (at most 4096 entries), positive durations and unit rate. Movie/media
-clock conversions must be sample-exact at 48 kHz; no timestamp rounding is used.
-Movie and media clocks resolve to distinct sample-exact axes. A media edit
-selects its source range; `media_time=-1` contributes digital silence. Repeated
-and backward edits preserve their listed order. The decoder always runs once
-from the beginning, so these edits do not require decoder seeks or resets.
-One nonempty media edit retains the existing packet-trim path. Multiple edits
-or any empty edit expose a typed `OpusTimeline`: packets carry complete media,
-EOF validates the full media inventory, then owned PCM is rendered into movie
-order. Raw-media backing plus the new output allocation must fit the caller's
-`max_decoded_bytes` before the output is allocated; decoder/staging PCM is dropped
-first. All discarded raw work is still charged. The edit metadata hard bound is
-independent of PCM and encoded-packet quotas; this is not process-wide accounting.
+file with finite rational-clock edits (at most 4096 entries). Signed 16.16 rates
+support fast/slow and reverse playback; rate zero holds the value at media time
+(dwell). Fractional source positions use linear interpolation. Integer unit-rate
+cuts remain sample-exact. This is affine sample-position conversion, without a
+pitch-preserving time-stretch claim. All edits share one global 48 kHz output
+grid; exact rational media/movie clocks prevent drift across fractional edits
+and finite repeats. Empty edits produce digital silence. Missing/empty lists
+imply full valid media, a zero-duration nonzero-rate media edit extends to its
+media endpoint, and one implicit empty/dwell duration uses the finite movie
+endpoint. Ambiguous implicit boundaries reject with corrective context. A
+shorter track leaves implicit trailing silence. Edit flag bit 0 repeats the
+exact period to the finite movie endpoint, retaining only the original bounded
+descriptor list. Reserved flags reject. Backward physical chunks use canonical
+sample-table offsets without changing logical packet order or decoder history.
+The decoder runs once from the beginning. One integer unit-rate media edit
+retains the packet-trim path. Other edits expose a typed `OpusTimeline`: packets
+carry complete media, EOF validates its inventory, then owned PCM is rendered
+into movie order. Raw-media backing plus output allocation must fit
+`max_decoded_bytes` before output allocation; decoder/staging PCM is dropped
+first. Discarded raw work remains charged. Metadata, PCM and packet quotas are
+independent; this is not process-wide accounting.
 The timeline determines the presented range. `dOps.PreSkip` is informative for whole
 playback and is not applied again as an Ogg-style skip. One normalized packet
 trim owner clips start and tail, validates raw TOC geometry and checks the
 complete declared frame count at EOF. All raw frames, including discarded
 priming/padding, consume the existing finite PCM budget.
 
-Implicit-duration/dwell/non-unit-rate edits, composition offsets,
+The affine PCM profile evaluates only global output-grid timestamps inside each
+movie edit. Source validity is checked at actual sampled positions, including
+media time zero; an unsampled exclusive endpoint is not a source read. For
+nonrepeated affine segments, monotone first/last sample bounds prove the grid.
+Repeated fractional periods validate each actual phase only after the output
+PCM peak policy admits its finite size; an invalid later phase drops the private
+result before publication. Implicit reverse edits stop at the first global-grid
+timestamp past media time zero. An unresolved empty/dwell duration before such
+an implicit reverse boundary is underdetermined and requires explicit durations.
+This point-sampling/interpolation policy is not a claim of complete ISO BMFF or
+QuickTime reverse-playback certification.
+
+Canonical ctts run counts are validated without metadata allocation; zero
+offsets preserve decode-time semantics. Nonzero composition offsets,
 fragmented/live MP4 and random-access pre-roll remain unsupported and reject
-explicitly. Unselected Opus timeline restrictions do not poison a legacy default
+explicitly. Their presentation/reorder/pre-roll semantics remain open. Unselected Opus timeline restrictions do not poison a legacy default
 AAC/ALAC track; their existing packet/seek behavior remains unchanged. Actual
 FFmpeg stream-copy fixtures cover SILK/hybrid/CELT, mono/stereo and family-1
 surround with independent full-channel libopus PCM references at a fixed

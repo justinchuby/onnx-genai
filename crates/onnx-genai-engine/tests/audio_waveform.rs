@@ -455,18 +455,76 @@ mod mp4_support;
 #[cfg(feature = "native-backend")]
 #[test]
 fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_head() {
-    use onnx_genai_engine::{EngineDecodeBackend, NativeDecodeDevice};
+    use onnx_genai_engine::{
+        DeviceCompatibilityDomain, DeviceMemoryAuthority, EngineDecodeBackend, GenerationBoundary,
+        GenerationCancelled, GenerationControl, HostMemoryAuthority, MemoryAuthorityProvider,
+        NativeDecodeDevice, ResourceLimit,
+    };
+    use onnx_runtime_memory_api::Tier;
+    use onnx_runtime_memory_governor::ProcessMemoryManager;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct AudioHostPolicy {
+        manager: ProcessMemoryManager,
+        host: Mutex<Option<HostMemoryAuthority>>,
+    }
+    impl MemoryAuthorityProvider for AudioHostPolicy {
+        fn process_memory_manager(&self) -> ProcessMemoryManager {
+            self.manager.clone()
+        }
+        fn host_authority(
+            &self,
+            host_bytes: u64,
+            disk_bytes: u64,
+        ) -> anyhow::Result<HostMemoryAuthority> {
+            let mut owner = self.host.lock().unwrap();
+            let host =
+                owner.get_or_insert_with(|| HostMemoryAuthority::new(host_bytes, disk_bytes));
+            anyhow::ensure!(
+                host.host_limit() == host_bytes && host.disk_limit() == disk_bytes,
+                "audio test requires one canonical Host/Disk authority; preserve the caller's configured limits"
+            );
+            Ok(host.clone())
+        }
+        fn validate_limit(
+            &self,
+            _: &DeviceCompatibilityDomain,
+            _: ResourceLimit,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn authority(
+            &self,
+            domain: &DeviceCompatibilityDomain,
+            bytes: u64,
+        ) -> anyhow::Result<DeviceMemoryAuthority> {
+            Ok(DeviceMemoryAuthority::new(domain.clone(), bytes))
+        }
+    }
+    let policy = Arc::new(AudioHostPolicy {
+        manager: ProcessMemoryManager::new().unwrap(),
+        host: Mutex::new(None),
+    });
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let package = opus_waveform_package(&root);
-    let mut engine = Engine::from_dir(
+    let mut engine = Engine::from_dir_with_memory_authority_provider(
         package.path(),
         EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
             native_device: Some(NativeDecodeDevice::Cpu),
             ..Default::default()
         },
+        policy.clone(),
     )
     .unwrap();
+    assert!(
+        engine
+            .governor()
+            .process_memory_manager()
+            .is_same_instance(&policy.manager)
+    );
     let source = std::fs::read(root.join("audio/opus/celt-2.mp4")).unwrap();
     let reference = std::fs::read(root.join("audio/opus/celt-2.reference.f32"))
         .unwrap()
@@ -523,6 +581,19 @@ fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_hea
             edited,
         ),
         (mp4_support::edits(&source, &[(-1, 960)]), vec![0.0; 960]),
+        (
+            mp4_support::affine_edits(&source, &[(120, 960, 131072)], 48000, 960),
+            mono[..1920].iter().step_by(2).copied().collect(),
+        ),
+        (
+            mp4_support::affine_edits(&source, &[(243, 321, 0)], 48000, 321),
+            vec![mono[123]; 321],
+        ),
+        (
+            mp4_support::affine_edits(&source, &[(599, 240, -65536)], 48000, 240),
+            (240..480).rev().map(|i| mono[i]).collect(),
+        ),
+        (mp4_support::reverse_physical_chunks(&source), mono.clone()),
     ] {
         let output = engine.run_pipeline_outputs(request(source)).unwrap();
         let raw = output.aggregate("audio.raw").unwrap();
@@ -545,4 +616,109 @@ fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_hea
         let score = output.aggregate("score").unwrap().to_vec_f32().unwrap()[0];
         assert!((score - features.iter().sum::<f32>() / 8.0).abs() < 1e-6);
     }
+    // This malformed point occurs only on a later fractional repeat cycle,
+    // after private PCM exists. It must not publish or retain partial owners.
+    engine.take_committed_workflow_publications();
+    let before_bad_repeat = policy.manager.process_used(Tier::Host);
+    let short = mp4_support::first_packet_media(&source, 2);
+    let bad_repeat = mp4_support::affine_edits(&short, &[(1, 7, -65536)], 240000, 35);
+    let bad_repeat = mp4_support::rewrite(&bad_repeat, b"elst", |p| p[3] = 1);
+    let failed_repeat = engine
+        .run_pipeline_outputs(request(bad_repeat))
+        .err()
+        .expect("later repeated-phase source underflow must fail atomically");
+    assert!(format!("{failed_repeat:#}").contains("actual global-grid sample"));
+    assert_eq!(policy.manager.process_used(Tier::Host), before_bad_repeat);
+    assert!(engine.take_committed_workflow_publications().is_empty());
+    let request_bytes = mp4_support::affine_edits(&source, &[(120, 960, 131072)], 48000, 960);
+    let expected = mono[..1920].iter().step_by(2).copied().collect::<Vec<_>>();
+    let warm = engine
+        .run_pipeline_outputs(request(request_bytes.clone()))
+        .unwrap();
+    assert_eq!(warm.aggregate("audio.raw").unwrap().shape(), [1, 960]);
+    drop(warm);
+    let manager = policy.manager.clone();
+    let before = manager.process_used(Tier::Host);
+    // Use the actual retained-owner baseline: a stateless head can release
+    // all buffers, while a configured pool may retain already-funded capacity.
+    // In either case the next fresh request receives zero new process headroom.
+    let original_limit = manager.process_limit(Tier::Host);
+    manager.set_process_limit(Tier::Host, before).unwrap();
+    let denied = engine.run_pipeline_outputs(request(request_bytes.clone()));
+    let after_denial = manager.process_used(Tier::Host);
+    manager
+        .set_process_limit(Tier::Host, original_limit)
+        .unwrap();
+    let denied = denied
+        .err()
+        .expect("real zero-headroom process admission must refuse");
+    assert_eq!(
+        after_denial, before,
+        "failed admission must release all partially admitted Host owners while the error remains alive"
+    );
+    let diagnostic = format!("{denied:#}");
+    assert!(diagnostic.to_lowercase().contains("host"), "{diagnostic}");
+    let recovered = engine
+        .run_pipeline_outputs(request(request_bytes.clone()))
+        .unwrap();
+    let raw = recovered
+        .aggregate("audio.raw")
+        .unwrap()
+        .to_vec_f32()
+        .unwrap();
+    for (a, b) in raw.iter().zip(&expected) {
+        assert!((a - b).abs() <= 1.0 / 32768.0);
+    }
+    assert_eq!(raw.len(), expected.len());
+    drop(recovered);
+    engine.take_committed_workflow_publications();
+    let before_cancel = manager.process_used(Tier::Host);
+    let authority = GenerationControl::new();
+    let cancellation = authority.clone();
+    let reached = Arc::new(AtomicBool::new(false));
+    let observed = reached.clone();
+    let control = authority.with_checkpoint(move |boundary| {
+        if boundary == GenerationBoundary::BeforeSemanticCommit {
+            observed.store(true, Ordering::SeqCst);
+            assert!(cancellation.cancel());
+        }
+        Ok(())
+    });
+    let cancelled = engine
+        .run_pipeline_outputs(request(request_bytes.clone()).with_generation_control(control))
+        .err()
+        .expect("cancellation after actual audio/head execution must abort semantic commit");
+    assert!(reached.load(Ordering::SeqCst));
+    assert!(
+        matches!(
+            cancelled.downcast_ref::<GenerationCancelled>(),
+            Some(GenerationCancelled {
+                boundary: GenerationBoundary::BeforeSemanticCommit
+            })
+        ),
+        "{cancelled:#}"
+    );
+    assert!(engine.take_committed_workflow_publications().is_empty());
+    assert_eq!(
+        manager.process_used(Tier::Host),
+        before_cancel,
+        "aborted audio/head execution must restore the actual Host owner ledger"
+    );
+    let retried = engine.run_pipeline_outputs(request(request_bytes)).unwrap();
+    let raw = retried
+        .aggregate("audio.raw")
+        .unwrap()
+        .to_vec_f32()
+        .unwrap();
+    assert_eq!(raw.len(), expected.len());
+    for (a, b) in raw.iter().zip(&expected) {
+        assert!((a - b).abs() <= 1.0 / 32768.0);
+    }
+    drop(retried);
+    drop(engine);
+    assert_eq!(
+        manager.process_used(Tier::Host),
+        0,
+        "last Engine/backing owner release must return the isolated real process scope to zero, even while quota/cancellation errors remain alive"
+    );
 }
