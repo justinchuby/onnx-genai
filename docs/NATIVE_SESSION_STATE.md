@@ -17,13 +17,22 @@ file and restores it into an existing destination. Both return
 the encoded byte count. A selected final token can still be pending; loading a
 file preserves that distinction and does not evaluate the saved prompt again.
 
-The ordinary Native-core frame includes every loaded independent Native MTP or
-Draft participant even when the request used explicit speculation `None`. MTP
-kernels retain their declared proposal-local or session-retained lifetime;
-Draft files preserve its private prefix, KV, conditioning, cached logits and
-semantic kernels. Missing, foreign or extra proposer inventories fail before
-the first target payload byte. Unsupported auxiliary backends and Eagle profiles
-still require their own complete Native participant rather than being omitted.
+The ordinary Native-core frame includes every loaded independent Native MTP,
+Draft or CPU Eagle participant even when the request used explicit speculation
+`None`. MTP kernels retain their declared proposal-local or session-retained
+lifetime. Draft files preserve private prefix, KV, conditioning, cached logits
+and semantic kernels. Eagle files preserve actual per-cache tensors, complete
+head kernel state, materialized prefix, anchor tokens, fused/recycled hidden rows
+and cached logits. Missing, foreign or extra proposer inventories fail before
+the first target payload byte.
+
+Eagle's load-time identity includes the actual loaded head, complete embedding
+table (including input-only rows), token map, ordered feature ports and KV mode.
+Each cache's sequence axis comes from its declared variable or initially-empty
+dimension under the explicit leading-batch single-sequence ABI; remaining
+non-batch input dimensions must be fixed. Missing or ambiguous geometry is
+rejected. Cache layouts and floating types are validated separately per tensor.
+Saving uses the admitted loaded identity and never re-reads changed asset files.
 
 For shared payload owners, fallible snapshots and the remaining memory-accounting
 boundaries, see [Generation payload ownership](memory/GENERATION_PAYLOAD_OWNERSHIP.md).
@@ -311,7 +320,7 @@ semantic version. A full conversation limit refuses publication before a child
 exists; forking never evicts its source or another existing conversation.
 
 This participant covers the Native core, derived ngram caches (cold on the
-child), and the loaded Native MTP head's complete semantic kernel state. Local
+child), and each loaded Native proposer's complete private boundary. Local
 capture, restore, fork and owner switching retain the actual head state and its
 original Host/process funding. By default, proposal-local MTP resets both its
 private KV and its complete kernel state to the declared initial boundary on
@@ -334,16 +343,14 @@ batched verification; absence of semantic node state alone is no such proof.
 Unprojectable participants retain the sequential path. Provisional token events
 remain funded and private until the verifier checkpoint succeeds.
 
-Native-core files include every loaded supported Native MTP and independent
-Draft participant. Eagle and device profiles still require their own complete
-Native participants in this checkpoint; an unsupported loaded participant is
-rejected before consuming or writing a header. Accepted-prefix private-cache
-and kernel alignment remain unfinished functionality, preserving the metadata's
-original semantics rather than silently converting it to proposal-local state.
-Device-owned state without an admitted complete snapshot is
-also rejected; no implicit device copy or token replay substitutes for state.
-These are current boundaries, not complete proposer/provider or whole-worker
-memory-accounting acceptance.
+Native CPU Draft and Eagle models participate in local capture, restore,
+fork, cancellation and complete portable files. The complete frame uses one
+manifest, payload checksum and EOF check for the target and every loaded
+participant. Restored payloads bind to the actual destination provider; they do
+not reconstruct KV or kernel state by replaying saved tokens. Other device or
+auxiliary profiles require their own admitted complete codec. Whole-worker
+memory accounting has the separate boundaries described above.
+
 
 The HTTP `POST /v1/sessions/{source}/fork` route publishes a child without LRU
 eviction. The worker retains the actual source lease while a typed publication
