@@ -435,6 +435,12 @@ pub(crate) fn check() -> Result<()> {
 pub(crate) fn work(units: usize) -> Result<()> {
     current(|budget| budget.map_or(Ok(()), |b| b.debit(units as u64, 0, false, false)))
 }
+/// Charge a bounded caller-side scan to the currently entered request.
+/// Without an entered authority this remains the existing opaque mode; it does
+/// not manufacture a work scope or make any allocation/backing coverage claim.
+pub fn charge_external_work(units: usize) -> Result<()> {
+    work(units)
+}
 pub(crate) fn allocation(bytes: usize) -> Result<()> {
     current(|budget| budget.map_or(Ok(()), |b| b.debit(0, bytes as u64, false, false)))
 }

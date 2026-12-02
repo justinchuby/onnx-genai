@@ -518,23 +518,23 @@ mod tests {
     fn is_literal() {
         let tree = Expr::parse_tree("abc").unwrap();
         let info = analyze(&tree, false).unwrap();
-        assert_eq!(info.is_literal(), true);
+        assert!(info.is_literal());
     }
 
     #[test]
     fn is_literal_with_repeat() {
         let tree = Expr::parse_tree("abc*").unwrap();
         let info = analyze(&tree, false).unwrap();
-        assert_eq!(info.is_literal(), false);
+        assert!(!info.is_literal());
     }
 
     #[test]
     fn anchored_for_starttext_assertions() {
         let tree = Expr::parse_tree(r"^(\w+)\1").unwrap();
-        assert_eq!(can_compile_as_anchored(&tree.expr), true);
+        assert!(can_compile_as_anchored(&tree.expr));
 
         let tree = Expr::parse_tree(r"^").unwrap();
-        assert_eq!(can_compile_as_anchored(&tree.expr), true);
+        assert!(can_compile_as_anchored(&tree.expr));
     }
 
     #[test]
@@ -584,7 +584,7 @@ mod tests {
     #[test]
     fn not_anchored_for_startline_assertions() {
         let tree = Expr::parse_tree(r"(?m)^(\w+)\1").unwrap();
-        assert_eq!(can_compile_as_anchored(&tree.expr), false);
+        assert!(!can_compile_as_anchored(&tree.expr));
     }
 
     #[test]

@@ -1262,9 +1262,11 @@ mod tests {
     }
 
     fn parse_oniguruma(s: &str) -> crate::Result<Expr> {
-        let mut options = RegexOptions::default();
-        options.oniguruma_mode = true;
-        options.pattern = String::from(s);
+        let options = RegexOptions {
+            oniguruma_mode: true,
+            pattern: String::from(s),
+            ..RegexOptions::default()
+        };
         Expr::parse_tree_with_flags(&options.pattern, options.compute_flags()).map(|tree| tree.expr)
     }
 

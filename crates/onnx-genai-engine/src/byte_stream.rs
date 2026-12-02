@@ -952,10 +952,20 @@ pub(crate) fn prepare_literal_output(
 }
 
 fn literal_catalog_limit(tokenizer: &Tokenizer) -> anyhow::Result<usize> {
+    let expansion = tokenizer
+        .inner()
+        .token_event_decode_contract()
+        .map_or(0, |codec| codec.catalogue_expansion_bytes());
     usize::try_from(
         tokenizer
             .canonical_serialized_bytes()
             .checked_mul(4)
+            .and_then(|n| {
+                u64::try_from(expansion)
+                    .ok()
+                    .and_then(|extra| extra.checked_mul(4))
+                    .and_then(|extra| n.checked_add(extra))
+            })
             .and_then(|n| {
                 u64::try_from(tokenizer.inner().get_vocab_size(true))
                     .ok()
@@ -1199,7 +1209,7 @@ impl ByteStreamContract {
                 ensure!(
                     tokenizer
                         .maximum_stored_string_bytes()
-                        .checked_mul(2)
+                        .checked_add(codec.maximum_piece_bytes())
                         .and_then(|scratch| scratch.checked_add(catalog_bytes))
                         .is_some_and(|peak| peak <= limit),
                     "token-event piece {id} exceeds its admitted catalogue construction peak; reduce the vocabulary or token lengths"

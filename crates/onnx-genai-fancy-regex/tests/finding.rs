@@ -386,8 +386,8 @@ fn find_iter_empty_repeat_issue70() {
         let matches: Vec<_> = regex.find_iter(text).collect();
         assert_eq!(matches.len(), 4);
 
-        for i in 0..matches.len() {
-            let mat = &matches[i].as_ref().unwrap();
+        for (i, found) in matches.iter().enumerate() {
+            let mat = found.as_ref().unwrap();
             match i {
                 0 => assert_eq!((mat.start(), mat.end()), (0, 0)),
                 1 => assert_eq!((mat.start(), mat.end()), (2, 2)),
@@ -413,8 +413,8 @@ fn find_iter_empty_repeat_non_greedy_issue70() {
         let matches: Vec<_> = regex.find_iter(text).collect();
         assert_eq!(matches.len(), 5);
 
-        for i in 0..matches.len() {
-            let mat = &matches[i].as_ref().unwrap();
+        for (i, found) in matches.iter().enumerate() {
+            let mat = found.as_ref().unwrap();
             match i {
                 0 => assert_eq!((mat.start(), mat.end()), (0, 0)),
                 1 => assert_eq!((mat.start(), mat.end()), (2, 2)),
@@ -441,8 +441,8 @@ fn find_iter_empty_repeat_anchored_non_greedy_issue70() {
         let matches: Vec<_> = regex.find_iter(text).collect();
         assert_eq!(matches.len(), 3);
 
-        for i in 0..matches.len() {
-            let mat = &matches[i].as_ref().unwrap();
+        for (i, found) in matches.iter().enumerate() {
+            let mat = found.as_ref().unwrap();
             match i {
                 0 => assert_eq!((mat.start(), mat.end()), (0, 1)),
                 1 => assert_eq!((mat.start(), mat.end()), (2, 5)),

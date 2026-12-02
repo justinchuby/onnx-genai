@@ -43,6 +43,7 @@ impl TokenizerProgram {
             crate::RuntimeModel::SentencePiece(model) => {
                 crate::TokenEventDecodeContract::new(model)
             }
+            crate::RuntimeModel::GgufByteBpe(model) => crate::TokenEventDecodeContract::new(model),
             _ => None,
         }
     }
@@ -65,10 +66,8 @@ impl TokenizerProgram {
         ids: &[u32],
         visibility: crate::SpecialTokenVisibility<'_>,
     ) -> tokenizers::Result<String> {
-        if let crate::RuntimeModel::SentencePiece(model) = self.0.get_model()
-            && model.decoding_policy().is_some()
-        {
-            let bytes = model
+        if let Some(codec) = self.token_event_decode_contract() {
+            let bytes = codec
                 .decode_bytes(ids, visibility)
                 .map_err(tokenizers::Error::from)?;
             return Ok(match String::from_utf8(bytes) {

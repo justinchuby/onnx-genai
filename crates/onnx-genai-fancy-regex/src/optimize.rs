@@ -92,7 +92,7 @@ mod tests {
     fn trailing_positive_lookahead_optimized() {
         let mut tree = Expr::parse_tree("a(?=b)").unwrap();
         let requires_capture_group_fixup = optimize(&mut tree);
-        assert_eq!(requires_capture_group_fixup, true);
+        assert!(requires_capture_group_fixup);
         let mut s = String::new();
         tree.expr.to_str(&mut s, 0);
         assert_eq!(s, "(a)b");
@@ -102,7 +102,7 @@ mod tests {
     fn standalone_positive_lookahead_optimized() {
         let mut tree = Expr::parse_tree("(?=b)").unwrap();
         let requires_capture_group_fixup = optimize(&mut tree);
-        assert_eq!(requires_capture_group_fixup, true);
+        assert!(requires_capture_group_fixup);
         let mut s = String::new();
         tree.expr.to_str(&mut s, 0);
         assert_eq!(s, "()b");
@@ -112,7 +112,7 @@ mod tests {
     fn trailing_positive_lookahead_with_alternative_optimized() {
         let mut tree = Expr::parse_tree("a(?=b|c)").unwrap();
         let requires_capture_group_fixup = optimize(&mut tree);
-        assert_eq!(requires_capture_group_fixup, true);
+        assert!(requires_capture_group_fixup);
         let mut s = String::new();
         tree.expr.to_str(&mut s, 0);
         assert_eq!(s, "(a)(?:b|c)");
@@ -122,7 +122,7 @@ mod tests {
     fn trailing_positive_lookahead_moved_even_if_not_easy() {
         let mut tree = Expr::parse_tree(r"(a)\1(?=c)").unwrap();
         let requires_capture_group_fixup = optimize(&mut tree);
-        assert_eq!(requires_capture_group_fixup, true);
+        assert!(requires_capture_group_fixup);
         assert_eq!(
             tree.expr,
             Expr::Concat(vec![
@@ -143,7 +143,7 @@ mod tests {
         let tree = Expr::parse_tree(r"ab?\g<0>?(?=a|$)").unwrap();
         let mut optimized_tree = tree.clone();
         let requires_capture_group_fixup = optimize(&mut optimized_tree);
-        assert_eq!(requires_capture_group_fixup, false);
+        assert!(!requires_capture_group_fixup);
         assert_eq!(&optimized_tree.expr, &tree.expr);
     }
 
@@ -152,7 +152,7 @@ mod tests {
         let tree = Expr::parse_tree(r"a(?!b)").unwrap();
         let mut optimized_tree = tree.clone();
         let requires_capture_group_fixup = optimize(&mut optimized_tree);
-        assert_eq!(requires_capture_group_fixup, false);
+        assert!(!requires_capture_group_fixup);
         assert_eq!(&optimized_tree.expr, &tree.expr);
     }
 
@@ -161,7 +161,7 @@ mod tests {
         let tree = Expr::parse_tree(r"(?<=b)").unwrap();
         let mut optimized_tree = tree.clone();
         let requires_capture_group_fixup = optimize(&mut optimized_tree);
-        assert_eq!(requires_capture_group_fixup, false);
+        assert!(!requires_capture_group_fixup);
         assert_eq!(&optimized_tree.expr, &tree.expr);
     }
 
@@ -170,13 +170,13 @@ mod tests {
         let tree = Expr::parse_tree(r"a(?=(b))\1").unwrap();
         let mut optimized_tree = tree.clone();
         let requires_capture_group_fixup = optimize(&mut optimized_tree);
-        assert_eq!(requires_capture_group_fixup, false);
+        assert!(!requires_capture_group_fixup);
         assert_eq!(&optimized_tree.expr, &tree.expr);
 
         let tree = Expr::parse_tree(r"(?=(b))\1").unwrap();
         let mut optimized_tree = tree.clone();
         let requires_capture_group_fixup = optimize(&mut optimized_tree);
-        assert_eq!(requires_capture_group_fixup, false);
+        assert!(!requires_capture_group_fixup);
         assert_eq!(&optimized_tree.expr, &tree.expr);
     }
 }

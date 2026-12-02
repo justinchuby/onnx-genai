@@ -1,14 +1,8 @@
 //! Import declared SentencePiece BPE facts; no model architecture inference.
 use super::{Facts, error, flag, read_error, token_id, vocabulary};
-use crate::{
-    Result, SentencePieceDecodePolicy, SentencePiecePrependScheme, SentencePieceTokenKind,
-    Tokenizer,
-};
+use crate::{Result, TokenEventDecodePolicy, TokenEventKind, TokenEventPrependScheme, Tokenizer};
 use onnx_runtime_loader::{GgufMetadataValue as Fact, GgufScalarType};
 use serde_json::{Map, Value, json};
-
-#[path = "gguf_sentencepiece_attributes.rs"]
-mod attributes;
 
 pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
     let tokens = vocabulary(facts)?;
@@ -89,14 +83,14 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
                 "GGUF {key} contains an invalid token kind; restore nonnegative integer codes"
             ))
         })?;
-        kinds.push(SentencePieceTokenKind::from_gguf(code).map_err(error)?);
+        kinds.push(TokenEventKind::from_gguf(code).map_err(error)?);
     }
-    let kinds = attributes::resolve(facts, &tokens, &kinds)?;
+    let kinds = super::attributes::resolve(facts, &tokens, &kinds, Some(2))?;
     let scheme = match facts.get("tokenizer.ggml.metaspace.prepend_scheme") {
-        None => SentencePiecePrependScheme::Always,
-        Some(Fact::String("always")) => SentencePiecePrependScheme::Always,
-        Some(Fact::String("first")) => SentencePiecePrependScheme::First,
-        Some(Fact::String("never")) => SentencePiecePrependScheme::Never,
+        None => TokenEventPrependScheme::Always,
+        Some(Fact::String("always")) => TokenEventPrependScheme::Always,
+        Some(Fact::String("first")) => TokenEventPrependScheme::First,
+        Some(Fact::String("never")) => TokenEventPrependScheme::Never,
         value => {
             return Err(error(format!(
                 "GGUF tokenizer.ggml.metaspace.prepend_scheme must be always/first/never, got {value:?}; restore the declared prefix policy"
@@ -113,7 +107,7 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
     } else {
         None
     };
-    let policy = SentencePieceDecodePolicy {
+    let policy = TokenEventDecodePolicy {
         token_types: kinds,
         add_space_prefix: flag(facts, "tokenizer.ggml.add_space_prefix", true)?,
         prepend_scheme: scheme,
@@ -131,7 +125,7 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
         })?,
         clean_spaces: flag(facts, "tokenizer.ggml.clean_spaces", false)?,
     };
-    let added:Vec<Value>=tokens.iter().zip(&policy.token_types).enumerate().filter(|(_,(_,kind))|matches!(kind,SentencePieceTokenKind::Unknown|SentencePieceTokenKind::Control|SentencePieceTokenKind::UserDefined)).map(|(id,(token,kind))|json!({"id":id,"content":token,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":kind.is_special()})).collect();
+    let added:Vec<Value>=tokens.iter().zip(&policy.token_types).enumerate().filter(|(_,(_,kind))|matches!(kind,TokenEventKind::Unknown|TokenEventKind::Control|TokenEventKind::UserDefined)).map(|(id,(token,kind))|json!({"id":id,"content":token,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":kind.is_special()})).collect();
     let mut sequence = Vec::new();
     let mut special = Map::new();
     for (enabled, key, id, before) in [
@@ -164,15 +158,15 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
         Value::Null
     };
     let mut normalizers = vec![json!({"type":"Replace","pattern":{"String":" "},"content":"▁"})];
-    let pre =
-        if policy.prepend_scheme == SentencePiecePrependScheme::First && policy.add_space_prefix {
-            json!({"type":"Metaspace","replacement":"▁","prepend_scheme":"first","split":false})
-        } else {
-            if policy.add_space_prefix {
-                normalizers.push(json!({"type":"Prepend","prepend":"▁"}));
-            }
-            Value::Null
-        };
+    let pre = if policy.prepend_scheme == TokenEventPrependScheme::First && policy.add_space_prefix
+    {
+        json!({"type":"Metaspace","replacement":"▁","prepend_scheme":"first","split":false})
+    } else {
+        if policy.add_space_prefix {
+            normalizers.push(json!({"type":"Prepend","prepend":"▁"}));
+        }
+        Value::Null
+    };
     let decoder = json!({"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"▁"},"content":" "},{"type":"ByteFallback"}]});
     let document = json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":added,"normalizer":{"type":"Sequence","normalizers":normalizers},"pre_tokenizer":pre,"post_processor":processor,"decoder":decoder,"model":{"type":"SentencePieceBPE","tokens":tokens,"scores":scores,"decode_policy":policy}});
     let bytes=serde_json::to_vec(&document).map_err(|e|error(format!("construct SentencePiece tokenizer from {origin}: {e}; restore complete declared vocabulary facts")))?;

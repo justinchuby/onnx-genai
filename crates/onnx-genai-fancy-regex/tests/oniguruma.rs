@@ -162,7 +162,7 @@ fn run_test(test: &Test) -> Option<String> {
 
     match *assertion {
         Assertion::Match { group, start, end } => {
-            let captures_result = regex.captures(&text).unwrap();
+            let captures_result = regex.captures(text).unwrap();
 
             if let Some(captures) = captures_result {
                 let Some(m) = captures.get(group) else {
@@ -184,7 +184,7 @@ fn run_test(test: &Test) -> Option<String> {
             }
         }
         Assertion::NoMatch => {
-            let result = regex.find(&text).unwrap();
+            let result = regex.find(text).unwrap();
             if result.is_some() {
                 Some("Match found".to_string())
             } else {
@@ -205,6 +205,10 @@ fn oniguruma() {
         .into_iter()
         .collect();
 
+    assert!(
+        !tests.is_empty(),
+        "Oniguruma fixture parser must select real cases"
+    );
     let mut ignored = 0;
     let mut success = 0;
 
@@ -213,11 +217,11 @@ fn oniguruma() {
 
         if let Some(expected_failure) = ignore.get(&test) {
             assert!(result.is_some(),
-                    "Expected ignored test to fail, but it succeeded. Remove it from the ignore file: {}", &test.source);
+                    "Expected ignored test to fail, but it succeeded. Remove it from the ignore file: {}", test.source);
             let failure = result.unwrap();
             assert!(failure.starts_with(expected_failure),
                 "Expected failure differed for test, change it in the ignore file: {}\nExpected: {}\nActual  : {}\n",
-                &test.source, &expected_failure, &failure
+                test.source, expected_failure, failure
             );
             ignored += 1;
         } else {
@@ -227,7 +231,7 @@ fn oniguruma() {
                 // content for the ignore file. To do that, disable the assert and enable the print:
 
                 // println!("  // {}\n  {}\n", failure, test.source);
-                assert!(false, "Test {} failed: {}", &test.source, failure);
+                panic!("Test {} failed: {}", test.source, failure);
             } else {
                 // println!("Success: {}", test.source);
                 success += 1;
@@ -235,6 +239,10 @@ fn oniguruma() {
         }
     }
 
+    assert!(
+        success > 0,
+        "Oniguruma suite must execute successful matching cases"
+    );
     println!(
         "{} successful Oniguruma tests, {} ignored",
         success, ignored
