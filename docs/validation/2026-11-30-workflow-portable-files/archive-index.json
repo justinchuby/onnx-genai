@@ -1,0 +1,1384 @@
+{
+  "execution_receipt": "nxrt-workflow-portable-files-main003-r9-receipt.json",
+  "execution_receipt_sha256": "cf5f8a81c1cf6e42816af8840d1d3700c23461de45de04ff2ad30dbf2ffd343a",
+  "execution_snapshot": "/private/tmp/nxrt-workflow-portable-files-main003-r9-source.json",
+  "execution_snapshot_sha256": "33eb7ea9758cabd8969d72242ed7a475b79879cdebf0c9da124c7a26759ada08",
+  "limits": "Raw historical receipts/logs retained, including failed/guard-refused attempts. Current mutable Cargo paths are not immutable binary witnesses. This archive verifies recorded bytes; it does not execute tests or prove universal devices/models.",
+  "parts": [
+    {
+      "path": "materials-01.tar.gz",
+      "bytes": 1196326,
+      "sha256": "51dee40f4e9489be7ba7d2e19c5ca0b0bd78293d50fca85c36d61a3343f4366c",
+      "members": [
+        {
+          "name": "nxrt-hostlock-authority-20261130.json",
+          "original_path": "/private/tmp/nxrt-hostlock-authority-20261130.json",
+          "bytes": 1367,
+          "sha256": "a1740c12d3e3fcfb02226d45c1c462d85e409ff43ec558f18900907262d9e3c2"
+        },
+        {
+          "name": "nxrt-lora-nested-sequential-outcomes.py",
+          "original_path": "/private/tmp/nxrt-lora-nested-sequential-outcomes.py",
+          "bytes": 3677,
+          "sha256": "4b517a1099c058d746911edb568b78b2b02fc7af9618ae351a5068c0695efa3a"
+        },
+        {
+          "name": "nxrt-model-preset-output-profile.toml",
+          "original_path": "/private/tmp/nxrt-model-preset-output-profile.toml",
+          "bytes": 117,
+          "sha256": "fa51e641eaece2550eee2d07baf51c0275f5b802cdb165ad8abdfa050ca0a440"
+        },
+        {
+          "name": "nxrt-regex-hostlock-20261130.py",
+          "original_path": "/private/tmp/nxrt-regex-hostlock-20261130.py",
+          "bytes": 2481,
+          "sha256": "38d96193116e105c24c2869b88329f9f841d05e68f47f0f8b5604df6a37405cb"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-authority-merge-commit.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-authority-merge-commit.log",
+          "bytes": 151,
+          "sha256": "88e56bccd13d59ed4e67abac0f45098c661d3be7563ab248c6e53df35f1fedaf"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-authority-merge-fmt.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-authority-merge-fmt.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-authority-merge-stage.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-authority-merge-stage.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-authority-merge.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-authority-merge.json",
+          "bytes": 766,
+          "sha256": "3be2d9bcc7046b506b3bc138e9873c07ea874b9f489fbc17d5ac8c4a0a542206"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-build-evidence.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-build-evidence.py",
+          "bytes": 4604,
+          "sha256": "4335bdf68d684c39c28df3fd525e1a08564a41c7406117c8490c579d554661c9"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-canonical-addition-projection.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-canonical-addition-projection.json",
+          "bytes": 726,
+          "sha256": "ab3b11e708090c93b89cadab9e1bf7d1058ab835b76820b4335a862046815f63"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-check-r1-observer.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-check-r1-observer.json",
+          "bytes": 371,
+          "sha256": "b4b646c6cd47f8fa929f00078133ea0c880c635aac0f57430cfeb6a889fc2d1c"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-check-r1.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-check-r1.py",
+          "bytes": 3112,
+          "sha256": "ee8e9d5240a92fddd8c22d1b43bd62cbf021060b06d5338c36cc5f0cacfca12d"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-check-r2-receipt.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-check-r2-receipt.json",
+          "bytes": 978,
+          "sha256": "2bd33e1e7090d19b8c271d6a77c2fe18f9ff3411cc594c941e2c06a79a35f3ee"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-check-r2-source.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-check-r2-source.json",
+          "bytes": 1865390,
+          "sha256": "8ebdf8acadd791fb68783cb6af27afe5f3ddbae5da372bb9a2c5305255c92d27"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-check-r2.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-check-r2.log",
+          "bytes": 3814,
+          "sha256": "13d56efae5348c95ef65e832bce17a577a4ec62919c871df11dea21b8560d121"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-check-r2.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-check-r2.py",
+          "bytes": 3217,
+          "sha256": "62612c1f309822d4c5880612d8b4dfb0dba022856925f964b5054148987a7ab2"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-checkpoint-merge.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-checkpoint-merge.json",
+          "bytes": 2089,
+          "sha256": "0502a50564e3952775a81c1bbaf590010a27f38744580f76fd5e63517aac2a35"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-checkpoint-merge.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-checkpoint-merge.py",
+          "bytes": 2242,
+          "sha256": "06b11cd8b4c02ace62bf6152844755149415df7906e333b8fe428cc825bc0fbc"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-checkpoint.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-checkpoint.log",
+          "bytes": 602,
+          "sha256": "2d5d4451590dc09db78fb19b9cea9b710d47da1f37690ca301419cab3abe2102"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-complete-authority-merge.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-complete-authority-merge.py",
+          "bytes": 1351,
+          "sha256": "404620f387f8473c964de77c08f801b5c5809003b9878c4a00c57a7c601fad95"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-complete-main003.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-complete-main003.py",
+          "bytes": 2481,
+          "sha256": "18f61cd6f526bb9b099f1b70b10e7ddeae2780ccbd03cc1645477da244311552"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-core-two-file-integration.patch",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-core-two-file-integration.patch",
+          "bytes": 14198,
+          "sha256": "943a681b1fdcf72e469736160418109402eaa51086065c59aa6b3134194da3c1"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-core-two-file-projection.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-core-two-file-projection.json",
+          "bytes": 1242,
+          "sha256": "602be063adcd037f326814583bd1d1205d5308a7dd526dc4fcc0dadfa83c3bc7"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-documentation-addition.md",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-documentation-addition.md",
+          "bytes": 4349,
+          "sha256": "6128a1c54b971712d84c2224a633c6bff1081cfe416b09de4a7fe47540b2a764"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-extra-tests.rs",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-extra-tests.rs",
+          "bytes": 4992,
+          "sha256": "284fc33329fe3b160df2b72caff61a205a63dc3ed7d5abed749dc472c5345201"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-final-source-transition.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-final-source-transition.json",
+          "bytes": 506,
+          "sha256": "39212f927831ba60b1c0e15fae30e7a20c30dc60ace930e5fb9ee16c557e669a"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-first-format-target-transition.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-first-format-target-transition.json",
+          "bytes": 1157,
+          "sha256": "997f39d528817f174ce3f77d312e5333aac9de99e4206c20c19d574f8c6b1a4c"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-first-format.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-first-format.log",
+          "bytes": 758,
+          "sha256": "bbc4f7babaca1f311c092743ab292aa0a4115a7fd50cb7512bb369aa277191ed"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-first-format.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-first-format.py",
+          "bytes": 2103,
+          "sha256": "41fdf2543057f626f61e83939f82eafa42624eafa1e8cf890d32c5043944c019"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-historical-byte-audit.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-historical-byte-audit.json",
+          "bytes": 46158,
+          "sha256": "f6b9c9369e82afa1d64e12b0e1587d1712defd23dc08dca1dc95994347a0ac17"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-inherited-wip.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-inherited-wip.json",
+          "bytes": 2825,
+          "sha256": "e359137cb4b5316b179b75b8a5d74494b5b23e09055ac5bb47e3c3ee8d8b3e75"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-inherited-wip.tar.gz",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-inherited-wip.tar.gz",
+          "bytes": 93358,
+          "sha256": "4891070d9f694f20dd977f4d6dd16f71af2be391028d8836f8a7e2f709eb4d9b"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-legacy-output-red-format-source.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-legacy-output-red-format-source.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-legacy-output-red-legacy-output-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-legacy-output-red-legacy-output-discovery.log",
+          "bytes": 717,
+          "sha256": "bafe62a8909b224f1078ff3561d877eb42e5b54d356e6e1bbfffa1cc9635360a"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-legacy-output-red-legacy-output-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-legacy-output-red-legacy-output-execution.log",
+          "bytes": 784,
+          "sha256": "df26ddb1047bd99e5dd803b659acb7659ce94829b26e91e427e99c3387a1496b"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-legacy-output-red-preserved-output.rs",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-legacy-output-red-preserved-output.rs",
+          "bytes": 124483,
+          "sha256": "e20c27e456af2aa315f8573fcf2c4f262d100c698899b8bb1177f92b80b34e85"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-legacy-output-red-receipt.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-legacy-output-red-receipt.json",
+          "bytes": 2812,
+          "sha256": "5977f1daea1a0dc5dab1563924daec2caec876f027fea9e079fbda6fe82bb4ba"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-legacy-output-red-source.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-legacy-output-red-source.json",
+          "bytes": 1866311,
+          "sha256": "e315e43ae7b41def452145728e95dc48976b1870b461e1fcf5f49f60baf43408"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-legacy-output-red.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-legacy-output-red.py",
+          "bytes": 4802,
+          "sha256": "4e15debffee4417dc3b8c69933507fb5948306bcaa595df45cb698ef82c2eb11"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-canonical-candidate.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-canonical-candidate.json",
+          "bytes": 577828,
+          "sha256": "494ed44d25b126c3590649faae9922fe360e291d92a37573e9fb4e1e8a542ca9"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-canonical-projection.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-canonical-projection.json",
+          "bytes": 400,
+          "sha256": "5e208c6e657bedde06fa2ddcc1026c73a5a2b544c90787409fe1926930651ccf"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-checkpoint.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-checkpoint.log",
+          "bytes": 254,
+          "sha256": "70ebafa78efe463232e1380e1e5f56b54c8c0a77d5d06c95a4cae7389b7306d6"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-completion-cpu-two-file-apply.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-completion-cpu-two-file-apply.log",
+          "bytes": 209,
+          "sha256": "5a5c016d1d05e9d60bd607abc36066b0aa02ef67a52bc76274a230b5c0fc82d8"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-completion-fmt.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-completion-fmt.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-completion-merge-commit.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-completion-merge-commit.log",
+          "bytes": 151,
+          "sha256": "27f7b3dcc1e8a98a9f131069c24c145463e260a717ac0eeb7748e86b9dd2ed9d"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-completion-stage-conflicts.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-completion-stage-conflicts.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-completion.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-completion.json",
+          "bytes": 1987,
+          "sha256": "5e6706b62aa0bda8481147b813c4c5cb3166ce8928c01af47313d90a6d4171ef"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-fmt.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-fmt.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-integration.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-integration.json",
+          "bytes": 50618,
+          "sha256": "c57ba84994699e46350facdbb504bf55f6ca5c884ca761fb8cf08fbfe1640cad"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-integration.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-integration.py",
+          "bytes": 2509,
+          "sha256": "2c61a7aee1c0ea289f502703f680a67145e693ee99404be0c572163c2dd9afaa"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-json-merge.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-json-merge.py",
+          "bytes": 2788,
+          "sha256": "c87c36fea791c842fab04df7306627652db1a0fb112af3251681c0a883e4a785"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-merge-main003.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-merge-main003.log",
+          "bytes": 1379,
+          "sha256": "dfcd183a358a908c55f459e2fc8bc08c142fcf5d8e91a44622c6b01bc6826475"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r7-format-source.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r7-format-source.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r7-native-library-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r7-native-library-discovery.log",
+          "bytes": 142159,
+          "sha256": "bc30f6fa2c1a2316fd9ad529bbe4c6612fc7ae51d4a18eb29e8e9128ac4ec1ef"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r7-native-library-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r7-native-library-execution.log",
+          "bytes": 154505,
+          "sha256": "c9413d175d438559094d3578f03e1aa778b8fca31ffe5d415f34b7d1ffe001ea"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r7-receipt.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r7-receipt.json",
+          "bytes": 154136,
+          "sha256": "b24d8ad91105dce9ab241e5389ef6d8e1d3596d2fce643dc116fc94fc570a722"
+        }
+      ]
+    },
+    {
+      "path": "materials-02.tar.gz",
+      "bytes": 1499062,
+      "sha256": "569d2277bd30bc883996491ec5260b1425fd96fa700c21dc3eeca178ed5659e7",
+      "members": [
+        {
+          "name": "nxrt-workflow-portable-files-main003-r7-source.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r7-source.json",
+          "bytes": 1994959,
+          "sha256": "d6e7d50c91635c273f62ac5942add97e59456e7d8e2e16774274efda3f55e639"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r7-workflow-all-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r7-workflow-all-discovery.log",
+          "bytes": 11874,
+          "sha256": "451f50e549230cc0d7a4a1c060c99ade1d207ab30c28a9a457fa73819bdde7b0"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r7-workflow-all-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r7-workflow-all-execution.log",
+          "bytes": 4842,
+          "sha256": "9518bb061a2892bc47f08f8e47b4bdc0c5d2e8054997f18ab1b379bf5b3a9359"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r7.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r7.py",
+          "bytes": 7137,
+          "sha256": "3f455707eba8e88056d79540846e7e51bad4f1f5b87c98091aed82d460e672ac"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r8-receipt.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r8-receipt.json",
+          "bytes": 670,
+          "sha256": "5f1f233e1dea9b6fb33278df04093a75af560f07ce6c2056b584a4d96f3c2663"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r8.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r8.py",
+          "bytes": 7190,
+          "sha256": "0f447c7cd908d43be267df32efc1ce43eece9a410deb88fcbb2e36ee3d0a544a"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r8b-engine-native-strict.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r8b-engine-native-strict.log",
+          "bytes": 10269,
+          "sha256": "2f4860e3793fbf0de2de2d43063ad838ae9f1170427e2fa225e13749bb3d56dd"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r8b-format-source.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r8b-format-source.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r8b-receipt.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r8b-receipt.json",
+          "bytes": 2235,
+          "sha256": "04424f2ebe1e0cc4e8be3e32949a8d21644a06e999563ea3962544b38ff4f2a5"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r8b-source.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r8b-source.json",
+          "bytes": 1994960,
+          "sha256": "88c2de0c5d3b2246f6b0e133c7faa2f12becd3d6e24218f1fc74a2dbf4f72df5"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r8b.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r8b.py",
+          "bytes": 7191,
+          "sha256": "5d1cdfa7399fcbf181180dc5e2a6a89efc312a24d527541d7fa5afe05806bb3a"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-canonical-static.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-canonical-static.log",
+          "bytes": 97,
+          "sha256": "ecf51b0efffc19758edb2597940af64404a2878469e06b58c0e849376b29c36b"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-cpu-block-ownership-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-cpu-block-ownership-discovery.log",
+          "bytes": 3132,
+          "sha256": "ce80b190064c81a851d365c7d1752e35d53716afc8bd7af607f3ec1b4b1c77b1"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-cpu-block-ownership-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-cpu-block-ownership-execution.log",
+          "bytes": 234,
+          "sha256": "efef87eb39f5d375000c5b2633d0cd0fce23459a027af84b353ebdfa3d1d2290"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-cpu-block-sharing-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-cpu-block-sharing-discovery.log",
+          "bytes": 477,
+          "sha256": "f6d5d25794ee17ba30416ca1a015799ecff2be214dbd0b6fa12b0196ddeb2b3f"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-cpu-block-sharing-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-cpu-block-sharing-execution.log",
+          "bytes": 398,
+          "sha256": "c82e3196f97f9708fff44088d042c8231ee578ea6c03d0d6f777cba445d4302e"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-cpu-strict.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-cpu-strict.log",
+          "bytes": 3187,
+          "sha256": "9aa03147aa60467c4ad6ace29de5d136e26ce50ea7057c64bc993245077ced2d"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-engine-native-strict.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-engine-native-strict.log",
+          "bytes": 195,
+          "sha256": "e5dcb85e6fa3b6e287a182de425558435785b6e86da9d5518f042c9b374e7300"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-engine-ort-reference-strict.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-engine-ort-reference-strict.log",
+          "bytes": 195,
+          "sha256": "7b13f3b6edd5c27af615f2a08f607be2ee02509f5e89f10e417074010ea87c99"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-final-format-check.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-final-format-check.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-format-source.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-format-source.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-native-library-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-native-library-discovery.log",
+          "bytes": 142158,
+          "sha256": "c5afce5f25a12798d6f1a1f3f34f7875dc2b91291099bd83c3be38a348a7b438"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-native-library-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-native-library-execution.log",
+          "bytes": 152802,
+          "sha256": "a044acb21d592d95be295324208d314121f53553f916be3abfeaf59344564ce2"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-native-portable-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-native-portable-discovery.log",
+          "bytes": 1123,
+          "sha256": "bc30da2d1baeef053b1de63427641dd18e32ba8516964ffe4e4e02c6bf48ab3f"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-native-portable-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-native-portable-execution.log",
+          "bytes": 950,
+          "sha256": "b0c01e08015baca664460f06b66db989dc857ddee9f1fb65ee99864f5b5e47cb"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-receipt.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-receipt.json",
+          "bytes": 169175,
+          "sha256": "cf5f8a81c1cf6e42816af8840d1d3700c23461de45de04ff2ad30dbf2ffd343a"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-server-native-strict.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-server-native-strict.log",
+          "bytes": 9045,
+          "sha256": "85cedfc90e3b6d53c83f5eba9de855f46a5fdadbf7cee6245dddcc8d3891047d"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-source.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-source.json",
+          "bytes": 1994959,
+          "sha256": "33eb7ea9758cabd8969d72242ed7a475b79879cdebf0c9da124c7a26759ada08"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-sse-wire-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-sse-wire-discovery.log",
+          "bytes": 10082,
+          "sha256": "4754526d2910f766b870f3431f439773753c40642449ff640e0e5f30a21e974d"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-sse-wire-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-sse-wire-execution.log",
+          "bytes": 802,
+          "sha256": "d1f2882285477200af2b9d572e412fe35faedceab678004d594d94f9ef743295"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-workflow-all-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-workflow-all-discovery.log",
+          "bytes": 3092,
+          "sha256": "882d8d1e892988f4112cca43e68163c7ea7d1a65570705e53cbb691f425cf0a2"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9-workflow-all-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9-workflow-all-execution.log",
+          "bytes": 3077,
+          "sha256": "aa7d70f97c0ce4e2dfff9879430f0d96e1aac253cd537946bd9c6a194c17e39e"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-r9.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-r9.py",
+          "bytes": 7190,
+          "sha256": "5e0156df2f3d6b8dc94f93346b8637773db0ad3aadaf174341bfc687fd331ac0"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-main003-stage.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-main003-stage.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-maintained-input-projection-r9.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-maintained-input-projection-r9.json",
+          "bytes": 10102,
+          "sha256": "fde13fec87d176e51731fde22a43a70c07f74bee4be50989766e9f154f269986"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-maintained-input-projection-r9.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-maintained-input-projection-r9.py",
+          "bytes": 3911,
+          "sha256": "ffd57d36ef4401cf71b8d7ddb6c9c4246f7874563ce52344e3f5a7b51bf3dc9c"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-maintained-input-projection.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-maintained-input-projection.json",
+          "bytes": 10102,
+          "sha256": "204a17b466624e711976d627755a5805dd3bdf7b283b3d98c7511a1fb13b05b4"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-maintained-input-projection.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-maintained-input-projection.py",
+          "bytes": 3908,
+          "sha256": "b915f0d3692602c59dd35cd3033e0760af2901003ed104aafd1511faf749e6a5"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-merge-incarnation.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-merge-incarnation.log",
+          "bytes": 348,
+          "sha256": "70f1c0c53d001c5df66a6e2aa49bb3fa6d5d0bb5c0e6f221353fda0dd860d072"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-new-canonical-cases.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-new-canonical-cases.json",
+          "bytes": 10557,
+          "sha256": "772a72140f0da6639da9682ebf5de4be1621e7078750b1d034e024f5b8ce93e0"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-new-canonical-cases.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-new-canonical-cases.py",
+          "bytes": 6017,
+          "sha256": "9520cf9fbbd67dcefbdf8a9a0afd4daf7f2ec5a29c6c5dd519dfc21a22d6b829"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-policy-test.rs",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-policy-test.rs",
+          "bytes": 1896,
+          "sha256": "4a257cd88e0e8ebd2fb63a6f2932bba354dd935e47d925ef485d33d2ef61c76f"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-pr-body-draft.md",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-pr-body-draft.md",
+          "bytes": 4200,
+          "sha256": "bf6ddf76945d82fa8b48f5c1567bf65bb3a672ad90343fa17997d4ec68dea9c2"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-preserved-helper-03a3ed80715635e4103bf9184313a6cc0ef0cc292586986853d6a0f4668ce875.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-preserved-helper-03a3ed80715635e4103bf9184313a6cc0ef0cc292586986853d6a0f4668ce875.py",
+          "bytes": 4861,
+          "sha256": "03a3ed80715635e4103bf9184313a6cc0ef0cc292586986853d6a0f4668ce875"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-preserved-helper-0eaf28d8d569f0b4a65adf29d77d2c4fa1326598e1ad76fbea0c456ee16919db.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-preserved-helper-0eaf28d8d569f0b4a65adf29d77d2c4fa1326598e1ad76fbea0c456ee16919db.py",
+          "bytes": 4836,
+          "sha256": "0eaf28d8d569f0b4a65adf29d77d2c4fa1326598e1ad76fbea0c456ee16919db"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-preserved-helper-11cfa00aa3732b26cde651634a3d301cbdd5cfec8f1c41ecacbb9394e96e9590.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-preserved-helper-11cfa00aa3732b26cde651634a3d301cbdd5cfec8f1c41ecacbb9394e96e9590.py",
+          "bytes": 4861,
+          "sha256": "11cfa00aa3732b26cde651634a3d301cbdd5cfec8f1c41ecacbb9394e96e9590"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-preserved-helper-301c5f58245e9988206585e7e5b63258d10697ecc130f3e39e714e2a5287fd74.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-preserved-helper-301c5f58245e9988206585e7e5b63258d10697ecc130f3e39e714e2a5287fd74.py",
+          "bytes": 5367,
+          "sha256": "301c5f58245e9988206585e7e5b63258d10697ecc130f3e39e714e2a5287fd74"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-preserved-helper-37bf0bef481006ac5267d1c79036248181b272d7e68c7e7fb335685801afd494.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-preserved-helper-37bf0bef481006ac5267d1c79036248181b272d7e68c7e7fb335685801afd494.json",
+          "bytes": 1159,
+          "sha256": "37bf0bef481006ac5267d1c79036248181b272d7e68c7e7fb335685801afd494"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-preserved-helper-38d96193116e105c24c2869b88329f9f841d05e68f47f0f8b5604df6a37405cb.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-preserved-helper-38d96193116e105c24c2869b88329f9f841d05e68f47f0f8b5604df6a37405cb.py",
+          "bytes": 2481,
+          "sha256": "38d96193116e105c24c2869b88329f9f841d05e68f47f0f8b5604df6a37405cb"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-preserved-helper-3f455707eba8e88056d79540846e7e51bad4f1f5b87c98091aed82d460e672ac.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-preserved-helper-3f455707eba8e88056d79540846e7e51bad4f1f5b87c98091aed82d460e672ac.py",
+          "bytes": 7137,
+          "sha256": "3f455707eba8e88056d79540846e7e51bad4f1f5b87c98091aed82d460e672ac"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-preserved-helper-4b517a1099c058d746911edb568b78b2b02fc7af9618ae351a5068c0695efa3a.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-preserved-helper-4b517a1099c058d746911edb568b78b2b02fc7af9618ae351a5068c0695efa3a.py",
+          "bytes": 3677,
+          "sha256": "4b517a1099c058d746911edb568b78b2b02fc7af9618ae351a5068c0695efa3a"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-preserved-helper-4e15debffee4417dc3b8c69933507fb5948306bcaa595df45cb698ef82c2eb11.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-preserved-helper-4e15debffee4417dc3b8c69933507fb5948306bcaa595df45cb698ef82c2eb11.py",
+          "bytes": 4802,
+          "sha256": "4e15debffee4417dc3b8c69933507fb5948306bcaa595df45cb698ef82c2eb11"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-preserved-helper-54ef2a06ec465bfcaf3cfdc2a1d10206531c1e369b72196ad1aeef49082a4cdd.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-preserved-helper-54ef2a06ec465bfcaf3cfdc2a1d10206531c1e369b72196ad1aeef49082a4cdd.py",
+          "bytes": 33622,
+          "sha256": "54ef2a06ec465bfcaf3cfdc2a1d10206531c1e369b72196ad1aeef49082a4cdd"
+        }
+      ]
+    },
+    {
+      "path": "materials-03.tar.gz",
+      "bytes": 1477101,
+      "sha256": "f47efa98cbbb94aeac4e2cd70dfcadd3e6b38f3f053b6b1bcf1caa4f5054bb50",
+      "members": [
+        {
+          "name": "nxrt-workflow-portable-files-preserved-helper-5d1cdfa7399fcbf181180dc5e2a6a89efc312a24d527541d7fa5afe05806bb3a.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-preserved-helper-5d1cdfa7399fcbf181180dc5e2a6a89efc312a24d527541d7fa5afe05806bb3a.py",
+          "bytes": 7191,
+          "sha256": "5d1cdfa7399fcbf181180dc5e2a6a89efc312a24d527541d7fa5afe05806bb3a"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-preserved-helper-5e0156df2f3d6b8dc94f93346b8637773db0ad3aadaf174341bfc687fd331ac0.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-preserved-helper-5e0156df2f3d6b8dc94f93346b8637773db0ad3aadaf174341bfc687fd331ac0.py",
+          "bytes": 7190,
+          "sha256": "5e0156df2f3d6b8dc94f93346b8637773db0ad3aadaf174341bfc687fd331ac0"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-preserved-helper-62612c1f309822d4c5880612d8b4dfb0dba022856925f964b5054148987a7ab2.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-preserved-helper-62612c1f309822d4c5880612d8b4dfb0dba022856925f964b5054148987a7ab2.py",
+          "bytes": 3217,
+          "sha256": "62612c1f309822d4c5880612d8b4dfb0dba022856925f964b5054148987a7ab2"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-preserved-helper-7cfa3370aab1f121e76a55f6902b1260d39ef7d54bd835beab7a562b122f7843.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-preserved-helper-7cfa3370aab1f121e76a55f6902b1260d39ef7d54bd835beab7a562b122f7843.py",
+          "bytes": 5183,
+          "sha256": "7cfa3370aab1f121e76a55f6902b1260d39ef7d54bd835beab7a562b122f7843"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-preserved-helper-b4247e68cc32e4e0e85746e5ae6a4555d860aec20f4c2212600b96ae1c303fd1.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-preserved-helper-b4247e68cc32e4e0e85746e5ae6a4555d860aec20f4c2212600b96ae1c303fd1.py",
+          "bytes": 4861,
+          "sha256": "b4247e68cc32e4e0e85746e5ae6a4555d860aec20f4c2212600b96ae1c303fd1"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-preserved-helper-e78fe0d7360ec6f6f3518c5a86f1db338b2f897e07af9d15f06460e00f7c65c7.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-preserved-helper-e78fe0d7360ec6f6f3518c5a86f1db338b2f897e07af9d15f06460e00f7c65c7.py",
+          "bytes": 4836,
+          "sha256": "e78fe0d7360ec6f6f3518c5a86f1db338b2f897e07af9d15f06460e00f7c65c7"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-r2-legal-graph.onnx",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-r2-legal-graph.onnx",
+          "bytes": 908,
+          "sha256": "9cb743d0e0edca1309a25bb6169ceb6e3754abdc527b3799faa061f643870b03"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-r2-onnx-oracle.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-r2-onnx-oracle.json",
+          "bytes": 720,
+          "sha256": "f251413289cd4246503b8983a40a54b144c3721ecd73bc5e1685418db180925a"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-r2-onnx-oracle.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-r2-onnx-oracle.py",
+          "bytes": 2153,
+          "sha256": "ac75f017d4ec979677bce45ff0e22dcc8e87eebb92ed0a4901b9a4b54b0db44a"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-r2-preserved-workflow_session_continuation.rs",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-r2-preserved-workflow_session_continuation.rs",
+          "bytes": 81086,
+          "sha256": "fe3e744a18b7faefca68b0467d61be572fa7ab0fda01486607ad629f87bae018"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-r3-exe-retirement-cancelled.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-r3-exe-retirement-cancelled.json",
+          "bytes": 898,
+          "sha256": "046e72a683dd26eb09e68c71d9d3bd1a458966b045c1970bf3a1df4a25121c5e"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-r3-exe-retirement.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-r3-exe-retirement.py",
+          "bytes": 2168,
+          "sha256": "47653d8d65960bccf5e657691ad6160cdadbd867d07c8498eabe731a332175c1"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-r4-waiting-source-proof.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-r4-waiting-source-proof.json",
+          "bytes": 325,
+          "sha256": "1239fb3d577c45654ec3549367baf72d483c59904277a08584c36d1908b140c2"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-build-real-host-provenance-tools.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-build-real-host-provenance-tools.log",
+          "bytes": 60,
+          "sha256": "f1d0e587f4eaf9c5f6803d3e9210c0e1b536942252f03191c763f7b78b97cc4a"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-comparison-output-preservation.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-comparison-output-preservation.json",
+          "bytes": 7811,
+          "sha256": "1d3e48957045bb52ded13b2d3f313071fdbafeb0959641fc2aba28ca62ba5b5f"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-current-exact-workspace-targets.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-current-exact-workspace-targets.log",
+          "bytes": 392515,
+          "sha256": "2b0ca7a7c21b3628374ae5cae0847f9881807f101970ebecff9485bd12f29061"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-current-full-context.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-current-full-context.log",
+          "bytes": 3339485,
+          "sha256": "a89a5ef298d3ffffd45288a7e3f65e3ccc6b1afd1ac16debe1e9b5fae7ac7dae"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-differential.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-differential.json",
+          "bytes": 9415544,
+          "sha256": "ab5e9ded5cdc406942ca03497f2c0d11417277ab87d09ad73d6f40633e34adf2"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-maintained_lint_rustc-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-maintained_lint_rustc-discovery.log",
+          "bytes": 438,
+          "sha256": "fd36749c785a7cd852055f9913900f80051f741d55707caf2353134865e6ab4b"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-maintained_lint_rustc-exact-0.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-maintained_lint_rustc-exact-0.log",
+          "bytes": 455,
+          "sha256": "7ddc8d40a908f2540b03d839b55fe293a46de1ea17f97d1081511a80199bd478"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-maintained_lint_rustc-exact-1.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-maintained_lint_rustc-exact-1.log",
+          "bytes": 456,
+          "sha256": "eef48e3236b1e6ec8e00c711aa41ab08f8ad3202e00a57f924b7815ab406eb17"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-maintained_source_context-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-maintained_source_context-discovery.log",
+          "bytes": 455,
+          "sha256": "469798c691235a56ece51aa4bdab484562de4469c0c2568c59948f0d1a37c189"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-maintained_source_context-exact-0.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-maintained_source_context-exact-0.log",
+          "bytes": 472,
+          "sha256": "ee8216bcf1adb98cf1a8c455c6e60bc1c0c3540848c8db65d5d387f6f9d61c3b"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-maintained_source_context-exact-1.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-maintained_source_context-exact-1.log",
+          "bytes": 464,
+          "sha256": "170049d9a1b08b44796c02406e0fcb9ba527801dff80f875f72792b76e40c8ed"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-original-exact-workspace-targets.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-original-exact-workspace-targets.log",
+          "bytes": 430206,
+          "sha256": "2c38da08f92252575a66891004d7eef81b29c6de11db48c2e126de74c20ad6ac"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-original-same-workspace-context.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-original-same-workspace-context.log",
+          "bytes": 3549514,
+          "sha256": "8649be189fdcb1ecb114212f8cf80a6c77b0c13ff31a16b97daaeb3135fcae1e"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-original-source-proof.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-original-source-proof.json",
+          "bytes": 31160,
+          "sha256": "65536b35234da3cc1565d79b61b609f3c3186ea4f125d06a915af3fb64725e43"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-receipt.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-receipt.json",
+          "bytes": 21321,
+          "sha256": "d445be7352d4653e2038dbfb0cf839ad72c0d6333b90988510784ef3706b1a97"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-snapshot.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-snapshot.json",
+          "bytes": 1989284,
+          "sha256": "152232ddbd566d7b2cab2661b1181c47e97e602aa04a94e6147adccb71e86450"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-strict-host-provenance-tools.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-strict-host-provenance-tools.log",
+          "bytes": 72,
+          "sha256": "f591e097f22f91dd5c31fbbf7e587d80c0a4e0ed594f9c9012a544f38c52d926"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-engine-strict-non-maintained-primaries.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-engine-strict-non-maintained-primaries.log",
+          "bytes": 3949,
+          "sha256": "676dd72db1e6ac22e71e12a20f81dbcceb1b01281613c1fe64388c3c424b8846"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-material-index.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-material-index.json",
+          "bytes": 11721,
+          "sha256": "893494857baaf1e64020cdd678e3f73164a4b05bcf4704961c4b33ae41d79e7a"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-build-real-host-provenance-tools.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-build-real-host-provenance-tools.log",
+          "bytes": 60,
+          "sha256": "fcce12e8e9a3743502ec98eb1888a43a32489c10219b715f931aa40675ed5311"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-comparison-output-preservation.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-comparison-output-preservation.json",
+          "bytes": 7811,
+          "sha256": "35a44daabd3b99d22f6420355983d2792619bbb6ed1956f21b5882533e3f51a6"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-current-exact-workspace-targets.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-current-exact-workspace-targets.log",
+          "bytes": 392515,
+          "sha256": "2b0ca7a7c21b3628374ae5cae0847f9881807f101970ebecff9485bd12f29061"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-current-full-context.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-current-full-context.log",
+          "bytes": 3435296,
+          "sha256": "bb83489ba9bc09380da895e01630a47340bd0e230b1eaa4f1535737eb2d52d72"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-differential.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-differential.json",
+          "bytes": 9430688,
+          "sha256": "eb7200b448f2544496cf0c6c00776632beae4f68105dc19312d357a389ff5c1d"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-maintained_lint_rustc-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-maintained_lint_rustc-discovery.log",
+          "bytes": 438,
+          "sha256": "fd36749c785a7cd852055f9913900f80051f741d55707caf2353134865e6ab4b"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-maintained_lint_rustc-exact-0.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-maintained_lint_rustc-exact-0.log",
+          "bytes": 455,
+          "sha256": "80bcd5a26fe7fc3d10d49cc2cd9820be317cee63dea7d55315836540f70e74ce"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-maintained_lint_rustc-exact-1.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-maintained_lint_rustc-exact-1.log",
+          "bytes": 456,
+          "sha256": "eef48e3236b1e6ec8e00c711aa41ab08f8ad3202e00a57f924b7815ab406eb17"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-maintained_source_context-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-maintained_source_context-discovery.log",
+          "bytes": 455,
+          "sha256": "fe78437296a9249dd3eab6496b1e5f98df99c95eb731d6bb4531b708078d4760"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-maintained_source_context-exact-0.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-maintained_source_context-exact-0.log",
+          "bytes": 472,
+          "sha256": "ee0ab730b0c5aae839ecb903b2f667507ecd603e096c91482db510d71cd7f4d3"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-maintained_source_context-exact-1.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-maintained_source_context-exact-1.log",
+          "bytes": 464,
+          "sha256": "170049d9a1b08b44796c02406e0fcb9ba527801dff80f875f72792b76e40c8ed"
+        }
+      ]
+    },
+    {
+      "path": "materials-04.tar.gz",
+      "bytes": 1085252,
+      "sha256": "92e0ddb96746e58dde7aac1b757f97020d728a4e7d199f052ded89f443c5d719",
+      "members": [
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-original-exact-workspace-targets.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-original-exact-workspace-targets.log",
+          "bytes": 430206,
+          "sha256": "ffb1f62b5bed91a366711e606659f8ad6daf7cc52d608e45c7f71948524387c6"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-original-same-workspace-context.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-original-same-workspace-context.log",
+          "bytes": 3650185,
+          "sha256": "afdd2aa943e839377919a641a377a78ceea6a67a411f66b2124f35dd6fe14e57"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-original-source-proof.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-original-source-proof.json",
+          "bytes": 31160,
+          "sha256": "65536b35234da3cc1565d79b61b609f3c3186ea4f125d06a915af3fb64725e43"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-receipt.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-receipt.json",
+          "bytes": 21389,
+          "sha256": "a95fd2b4b98349d5299014829b598f5bbaa232a7a4d28dd9ae3f5eeced615baf"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-snapshot.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-snapshot.json",
+          "bytes": 1989301,
+          "sha256": "6b3db5fa603ed0fc41356ba42dd3d181b553d5cd6e6c1d0658819e39c6771514"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-strict-host-provenance-tools.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-strict-host-provenance-tools.log",
+          "bytes": 72,
+          "sha256": "f591e097f22f91dd5c31fbbf7e587d80c0a4e0ed594f9c9012a544f38c52d926"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-reused-gate-server-strict-non-maintained-primaries.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-reused-gate-server-strict-non-maintained-primaries.log",
+          "bytes": 4520,
+          "sha256": "ea541af7b75132c7d464be2839cadc10d0616443d71e72c07630105756f97d48"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r1-format-source.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r1-format-source.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r1-receipt.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r1-receipt.json",
+          "bytes": 2995,
+          "sha256": "b0155c2d785948b9c2abfd9157e879e6136f9bec418aa5359d9e0dc5bee0482a"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r1-source.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r1-source.json",
+          "bytes": 1865380,
+          "sha256": "e2839e9565ed5ec3b3ff3f9875722b0202bfb79cbc50e7a0c696d84aad172cbc"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r1-workflow-files-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r1-workflow-files-discovery.log",
+          "bytes": 4206,
+          "sha256": "eaf1cdd379bcdefe78088ca972c8591261d74ac7b5acd4c2b9c9f4ea613b98da"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r1-workflow-files-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r1-workflow-files-execution.log",
+          "bytes": 1170,
+          "sha256": "f1260f781fd071d72892458eda3c7a08efa4191b959d05f8de9362a8b9798d0f"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r1.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r1.py",
+          "bytes": 4861,
+          "sha256": "03a3ed80715635e4103bf9184313a6cc0ef0cc292586986853d6a0f4668ce875"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r2-format-source.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r2-format-source.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r2-receipt.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r2-receipt.json",
+          "bytes": 2996,
+          "sha256": "9a27c750f0200d56d991935432c177896d621ef491fe3ea3257ccabad6908ef3"
+        }
+      ]
+    },
+    {
+      "path": "materials-05.tar.gz",
+      "bytes": 1272347,
+      "sha256": "af2b086f85db9aa5e186f61c0be24ed927ecd55b8368a60208d8f856aee5ffca",
+      "members": [
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r2-source.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r2-source.json",
+          "bytes": 1865380,
+          "sha256": "5ad0bf578e5040e6127725cd4acbeb6d69a5797864006f13af3d8702fb83a77f"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r2-workflow-files-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r2-workflow-files-discovery.log",
+          "bytes": 720,
+          "sha256": "1765d4129ab61fcde70b5eaf0d3b0b1f58ca5826d995a4d45517e3b8bb0717f2"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r2-workflow-files-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r2-workflow-files-execution.log",
+          "bytes": 868,
+          "sha256": "d4efc68fe05e38d50f842f80b65cc726889ee702971ac0e3313cd9e8618bc2b8"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r2.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r2.py",
+          "bytes": 4861,
+          "sha256": "b4247e68cc32e4e0e85746e5ae6a4555d860aec20f4c2212600b96ae1c303fd1"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r3-format-source.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r3-format-source.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r3-governed-tensors-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r3-governed-tensors-discovery.log",
+          "bytes": 955,
+          "sha256": "b97c83fe7d3f73dedc4330d81ff5b5570ecf50f1783914fdaf92cd760f05412f"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r3-governed-tensors-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r3-governed-tensors-execution.log",
+          "bytes": 469,
+          "sha256": "e0b894c5b849e901c132735f7c7ab101cdf63f9f7cf1d968f58b4e24edf8911b"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r3-receipt.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r3-receipt.json",
+          "bytes": 5276,
+          "sha256": "2f11b4f542d7a7b1d6ecd4ea1b949879d2f3afbdae3dc92280423449a9e69966"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r3-source.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r3-source.json",
+          "bytes": 1865380,
+          "sha256": "288d30fe8f0bb76d8ac80e444a31dbd7fee323fe342d7b9bdaec64caa26d48d8"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r3-workflow-files-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r3-workflow-files-discovery.log",
+          "bytes": 720,
+          "sha256": "72a38acc0d2fbcc60a5c737132c6e382062b38fae14de726b15abf069d3b25b5"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r3-workflow-files-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r3-workflow-files-execution.log",
+          "bytes": 501,
+          "sha256": "b6e0b723cf60ff3105fd5d3cc4e7b7b300b27aa3f991440dcf23d8967363eed1"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r3.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r3.py",
+          "bytes": 4861,
+          "sha256": "11cfa00aa3732b26cde651634a3d301cbdd5cfec8f1c41ecacbb9394e96e9590"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r4-format-source.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r4-format-source.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r4-receipt.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r4-receipt.json",
+          "bytes": 1058,
+          "sha256": "cafe0e896051044d45d9a6ecfc09435ff61e7fb31d391aaa31e04eec5c1ce967"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r4-source.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r4-source.json",
+          "bytes": 1866304,
+          "sha256": "bb3015ee1b74c7c2816cc933b339055b56f2c66957b33fa5553d7c4f5c56d9c8"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r4.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r4.py",
+          "bytes": 4836,
+          "sha256": "e78fe0d7360ec6f6f3518c5a86f1db338b2f897e07af9d15f06460e00f7c65c7"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r4b-governed-tensors-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r4b-governed-tensors-discovery.log",
+          "bytes": 955,
+          "sha256": "1af491065b933118edc3bb5d9ae1de8191a683a993fff31df1f381ae63458da5"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r4b-governed-tensors-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r4b-governed-tensors-execution.log",
+          "bytes": 469,
+          "sha256": "ef6703d4777767feef0ba14ee8c8ec554b412a646332c39a7306d83bb6a1e729"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r4b-receipt.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r4b-receipt.json",
+          "bytes": 5491,
+          "sha256": "95bc49ddb7b79264d441aa6c618c82bbdd5f3c152d6625a4e37a5437b3add011"
+        }
+      ]
+    },
+    {
+      "path": "materials-06.tar.gz",
+      "bytes": 1286512,
+      "sha256": "1f1aa1dc3ffaf2af68bee9d88bae76c11d86f49ca696507239f9f4d8dbd13a49",
+      "members": [
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r4b-source.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r4b-source.json",
+          "bytes": 1866305,
+          "sha256": "65b9deb84d42daf13e030bda87795a1a41fbf40485db1ac7f2a1e26e86bf1890"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r4b-workflow-files-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r4b-workflow-files-discovery.log",
+          "bytes": 879,
+          "sha256": "afb4faea63860c27c18f2889200d58a9fd100ef6c5c154278547a5e4467daffc"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r4b-workflow-files-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r4b-workflow-files-execution.log",
+          "bytes": 671,
+          "sha256": "dc2cd180d3a13636519544bb1fd82d0191c398f87213351568a5a592bf5f876d"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r4b.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r4b.py",
+          "bytes": 5367,
+          "sha256": "301c5f58245e9988206585e7e5b63258d10697ecc130f3e39e714e2a5287fd74"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r5-format-source.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r5-format-source.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r5-receipt.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r5-receipt.json",
+          "bytes": 3324,
+          "sha256": "5a4c1254a885fbdccf8926e43e27455acc627586c156b15b5c45ac44d1a4afbf"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r5-source.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r5-source.json",
+          "bytes": 1866304,
+          "sha256": "f7d029d3ec9b07fb8f23bbfc8fcdf6fdf930fbcad2d238cae0888125b6198704"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r5-workflow-files-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r5-workflow-files-discovery.log",
+          "bytes": 1062,
+          "sha256": "1e1f8445f2e1067d0d8df5d016a5dfc5d576ee54fe49ee12191c8b40efa52eab"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r5-workflow-files-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r5-workflow-files-execution.log",
+          "bytes": 1522,
+          "sha256": "45c8db2765326624959ea6b5ff5dbdda7a12e32f95fa4fe3ae8bf8d3433330be"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r5.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r5.py",
+          "bytes": 4836,
+          "sha256": "0eaf28d8d569f0b4a65adf29d77d2c4fa1326598e1ad76fbea0c456ee16919db"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r6-format-source.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r6-format-source.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r6-governed-tensors-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r6-governed-tensors-discovery.log",
+          "bytes": 832,
+          "sha256": "ac39049e963c6619376a801d54f7ac0c3776072d2ffe53ef302a4e676337e4de"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r6-governed-tensors-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r6-governed-tensors-execution.log",
+          "bytes": 469,
+          "sha256": "8554dbcd6f18fb22f89b1c36f4822fcb1d4d188f189422daeed3381c58dc16d6"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r6-identity-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r6-identity-discovery.log",
+          "bytes": 892,
+          "sha256": "4927846092400d2b204d74cdfe818f162bc247f6109162cb24541abc8d0be819"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r6-identity-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r6-identity-execution.log",
+          "bytes": 535,
+          "sha256": "55928ed18e1bc7a1a8ead7d1dafa91c0eae307e4f989419e2f1459649d118030"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r6-native-portable-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r6-native-portable-discovery.log",
+          "bytes": 1123,
+          "sha256": "8125eac05809a7b14dd6c3476e51f086cb29cde11f36e6651dddf0a0e0b9fa9d"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r6-native-portable-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r6-native-portable-execution.log",
+          "bytes": 950,
+          "sha256": "f3c9f60ce7708d0e4bd3025140254d9c1d1f8ffa138c6090ee7ebe1b3d166399"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r6-output-protocol-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r6-output-protocol-discovery.log",
+          "bytes": 2097,
+          "sha256": "395b5ea97d28f6f516f77f3ef1278aff0be04dcba0b0a46c3a93e92ecd03c4ad"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r6-output-protocol-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r6-output-protocol-execution.log",
+          "bytes": 1819,
+          "sha256": "913f4509780829029bc9c532509031706206f44d1ebccc6c3686dff46c6c0ad8"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r6-protocol-files-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r6-protocol-files-discovery.log",
+          "bytes": 859,
+          "sha256": "15de3b7ad3d03d69a0ef85b0d1b431619e505b4f62f04032700f3f89023830d2"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r6-protocol-files-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r6-protocol-files-execution.log",
+          "bytes": 367,
+          "sha256": "4e4794ce94b096d2381f2b74b917604dfb7670df1ae6fbfb0c09c9efb898c0c7"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r6-receipt.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r6-receipt.json",
+          "bytes": 15635,
+          "sha256": "41539502ddc5ecd249f60bbc31ab807d9feb8fb610efff80354293f84e6e1e63"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r6-source.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r6-source.json",
+          "bytes": 1866510,
+          "sha256": "ee75847df5fdd62c6e13978e32b9354a9315c7e4d8183ba054446b043553e45c"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r6-workflow-files-discovery.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r6-workflow-files-discovery.log",
+          "bytes": 1060,
+          "sha256": "ca0bf9ef97305648a414f2e0a68684c1d6a0524ed1a68eae5842699be6cae54a"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r6-workflow-files-execution.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r6-workflow-files-execution.log",
+          "bytes": 1116,
+          "sha256": "cf128c0c8d0fec0ee640215117012159cd960e294d60cd0677a5c41121220a27"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-runtime-r6.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-runtime-r6.py",
+          "bytes": 5183,
+          "sha256": "7cfa3370aab1f121e76a55f6902b1260d39ef7d54bd835beab7a562b122f7843"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-second-format.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-second-format.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-second-format.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-second-format.py",
+          "bytes": 2104,
+          "sha256": "5e18ab02f897d977d306b89e628cf87bbff6d7d350c39b8e44e5dfcd7f29865a"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-squeeze-open-source-projection.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-squeeze-open-source-projection.json",
+          "bytes": 1111,
+          "sha256": "79c3dcf87935dea75599cc8d802fe2110989dd406a15789123422492778dd1dc"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-stage.log",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-stage.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-stale-library-readonly-inventory.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-stale-library-readonly-inventory.json",
+          "bytes": 89654,
+          "sha256": "b1ef5846ddcfd87657dece8c5d748ef595483edc0450432e284b123d52cc9315"
+        }
+      ]
+    },
+    {
+      "path": "materials-07.tar.gz",
+      "bytes": 224153,
+      "sha256": "5c12e057e2b1c92f2d8645b3f0e881a313b3110cd13d969bb6bf802c1fabb16b",
+      "members": [
+        {
+          "name": "nxrt-workflow-portable-files-stale-library-retirement-proof.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-stale-library-retirement-proof.json",
+          "bytes": 1030355,
+          "sha256": "addcd438c7154afd4c2e34574dd8904d53b1cf603d666ed79a6e2d0a8699fa1b"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-stale-library-retirement.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-stale-library-retirement.py",
+          "bytes": 3164,
+          "sha256": "b5d1f5c2fd1a5f6fb374b4ca56512e3706a226b4b4e875e4651f1ca176af0dc9"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-target-transition.json",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-target-transition.json",
+          "bytes": 1159,
+          "sha256": "37bf0bef481006ac5267d1c79036248181b272d7e68c7e7fb335685801afd494"
+        },
+        {
+          "name": "nxrt-workflow-portable-files-verify-evidence.py",
+          "original_path": "/private/tmp/nxrt-workflow-portable-files-verify-evidence.py",
+          "bytes": 2263,
+          "sha256": "c9df0a8c806bd5ae4a17f9b6fb2635d25d7a133dc5d0709ffad82ac9d57144b1"
+        }
+      ]
+    }
+  ]
+}
