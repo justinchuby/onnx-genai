@@ -77,6 +77,7 @@ pub fn native_cuda_provider_construction_attempts() -> u64 {
 }
 
 pub(crate) struct NativeDecodeLoadOptions<'a> {
+    pub(crate) state_scope: crate::ProcessorAllocationScope,
     pub(crate) parameter_overlay_sources:
         &'a [onnx_runtime_ir::parameter_overlay::ParameterSource],
     pub(crate) external_mapping_admission:
@@ -387,6 +388,7 @@ impl NativeDecodeSession {
                 decode_batch: options.decode_batch,
             },
             options.io,
+            Some(options.state_scope),
         )?;
         native.parameter_inputs = parameter_inputs;
         native.cpu_owner_isolation = cpu_owner_isolation;
@@ -649,10 +651,12 @@ impl NativeDecodeSession {
                 "native CUDA decoder fell back to CPU"
             );
         }
-        Self::from_session_with_cuda_options_and_io(session, options, io).map(|mut session| {
-            session.cpu_owner_isolation = cpu_owner_isolation;
-            session
-        })
+        Self::from_session_with_cuda_options_and_io(session, options, io, None).map(
+            |mut session| {
+                session.cpu_owner_isolation = cpu_owner_isolation;
+                session
+            },
+        )
     }
 
     /// Wrap an already-built native session, validating its decoder-with-past I/O.
@@ -673,6 +677,7 @@ impl NativeDecodeSession {
             session,
             NativeDecodeCudaOptions::default(),
             Some(io),
+            None,
         )
     }
 
@@ -693,6 +698,7 @@ impl NativeDecodeSession {
                 weight_offload_stable_va: None,
             },
             io,
+            None,
         )
     }
 
@@ -700,7 +706,7 @@ impl NativeDecodeSession {
         session: InferenceSession,
         cuda_options: NativeDecodeCudaOptions,
     ) -> anyhow::Result<Self> {
-        Self::from_session_with_cuda_options_and_io(session, cuda_options, None)
+        Self::from_session_with_cuda_options_and_io(session, cuda_options, None, None)
     }
 
     /// Best-effort auto-derived [`DecoderAbi`] for a stock export whose sidecar
@@ -757,6 +763,7 @@ impl NativeDecodeSession {
         mut session: InferenceSession,
         cuda_options: NativeDecodeCudaOptions,
         io: Option<&DecoderAbi>,
+        state_scope: Option<crate::ProcessorAllocationScope>,
     ) -> anyhow::Result<Self> {
         // Auto-derive a decoder I/O spec from the graph ports when the model
         // package declares none. Declared `io` always wins; this fallback is
@@ -1218,7 +1225,12 @@ impl NativeDecodeSession {
                         let mut span = onnx_genai_ort::prof_span!("native.cpu_kv_alloc");
                         span.set_arg("max_len", max_len as u64);
                         span.set_arg("kv_pairs", present_to_past.len() as u64);
-                        DecodeCpuKvState::new(&mut session, &present_to_past, max_len)?
+                        DecodeCpuKvState::new(
+                            &mut session,
+                            &present_to_past,
+                            max_len,
+                            state_scope.as_ref(),
+                        )?
                     }
                     None => None,
                 }
@@ -1242,26 +1254,30 @@ impl NativeDecodeSession {
             compressed_state_stats.telemetry_updates = u64::from(device_allocations > 0);
         }
         Ok(Self {
+            target_verification: onnx_genai_metadata::TargetVerification::Sequential,
             state_identity: None,
             physical_output_origin: Arc::new(()),
             cpu_owner_isolation: false,
+            semantic_payload_scope: state_scope,
+            snapshot_funding: None,
             session,
             step_inputs,
             request_bindings: None,
             parameter_inputs: Vec::new(),
             conditioning_identity: None,
             logits,
+            conditioning_outputs: hidden_output.iter().cloned().collect::<Vec<_>>().into(),
             hidden_output,
             kv_inputs,
             present_to_past,
             compressed_state,
             compressed_state_stats,
-            past: HashMap::new(),
+            past: NativePastMap::empty(),
             cuda,
             cpu_kv,
             trace: TraceContext::noop(),
             current_len: 0,
-            last_hidden: None,
+            last_conditioning: None,
             uses_decode_pool,
             has_plugin_fused,
             position_rank,

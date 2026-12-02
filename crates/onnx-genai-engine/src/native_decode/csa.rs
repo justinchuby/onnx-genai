@@ -1998,6 +1998,10 @@ mod tests {
             );
         }
         assert!(session.supports_past_snapshots());
+        // Live state, saved boundary and staged copies coexist during reset,
+        // borrowed restore and the independent retry oracle below.
+        let state_scope = session.fixture_state_scope(6)?;
+        session.bind_semantic_payload_scope(state_scope)?;
         let snapshot = session.snapshot_past()?;
         assert!(snapshot.bytes() > 0);
         session.reset()?;
@@ -2174,8 +2178,10 @@ mod tests {
             .cloned()
             .expect("fixture carries dense KV");
         let rank = session.past[&dense_name].shape.len();
-        session.past.get_mut(&dense_name).expect("dense KV").layout =
-            onnx_runtime_ir::TensorLayout::strided(vec![0; rank]);
+        session.past.set_layout_for_test(
+            &dense_name,
+            onnx_runtime_ir::TensorLayout::strided(vec![0; rank]),
+        )?;
         let before = identity(&session);
         let before_len = session.current_len();
         let error = session

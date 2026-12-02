@@ -97,6 +97,7 @@ async fn run_owner_overlap(quantized: bool) {
     decoder::build_cycle(
         root.path(),
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+        ["tok22", "tok23", "tok24"],
     )
     .unwrap();
     if quantized {

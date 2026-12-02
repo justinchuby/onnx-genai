@@ -203,7 +203,9 @@ impl OrtEngineWorkerFactory {
             #[cfg(feature = "native-backend")]
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
             draft: None,
-            mtp: None,
+            ort_mtp: None,
+            #[cfg(feature = "native-backend")]
+            native_proposer: None,
             eagle3: None,
             tokenizer: Some(Arc::clone(&self.tokenizer)),
             fim_config: self.fim_config.clone(),
@@ -284,7 +286,7 @@ impl Engine {
     /// the package names. There is no second generation path either way — only
     /// a faster executor for one declared step, when that step is one this
     /// runtime registered an executor for.
-    fn decode_core_covers(
+    pub(super) fn decode_core_covers(
         workflow: &onnx_genai_metadata::WorkflowSpec,
         speculative: Option<&onnx_genai_metadata::SpeculativeContract>,
     ) -> bool {
@@ -335,7 +337,7 @@ impl Engine {
             return Err(OrtSessionWorkerLoadError::CompositeWorkflow);
         }
         if self.draft.is_some()
-            || self.mtp.is_some()
+            || self.ort_mtp.is_some()
             || self.eagle3.is_some()
             || !matches!(self.speculative_mode, SpeculativeMode::None)
             || self.speculative_contract().is_some()
@@ -631,8 +633,9 @@ impl Engine {
     ) -> anyhow::Result<Self> {
         admit_stateful_ngram_backend(&config.speculative_mode, false)?;
         anyhow::ensure!(
-            config.native_state_files != crate::NativeStateFilePolicy::Required,
-            "native_state_files requires a runtime-owned Native decoder; this package executes through interpreted workflow state, whose portable snapshot participant is not implemented"
+            config.native_state_files != crate::NativeStateFilePolicy::Required
+                || config.decode_backend != EngineDecodeBackend::Ort,
+            "native_state_files=Required needs complete Native CPU workflow participants; select backend=native rather than the ORT testing reference"
         );
 
         #[cfg(feature = "workflow-test-support")]
@@ -1009,7 +1012,9 @@ impl Engine {
             #[cfg(feature = "native-backend")]
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
             draft,
-            mtp,
+            ort_mtp: mtp,
+            #[cfg(feature = "native-backend")]
+            native_proposer: None,
             eagle3,
             tokenizer: Some(Arc::new(tokenizer)),
             fim_config,
@@ -1035,18 +1040,21 @@ impl Engine {
         authority_provider: Option<&SharedMemoryAuthorityProvider>,
         authority_domain: &DeviceCompatibilityDomain,
     ) -> anyhow::Result<Self> {
-        if config.draft_model.is_some()
-            || matches!(
-                config.speculative_mode,
-                SpeculativeMode::DraftModel | SpeculativeMode::Eagle3(_)
-            )
-        {
-            // The MTP flag controls enablement/width; its head and weight
-            // bindings must still pass the canonical metadata validation below.
+        if matches!(config.speculative_mode, SpeculativeMode::Eagle3(_)) {
             anyhow::bail!(
-                "native decoder backend does not support this user-configured draft/EAGLE/shared-KV proposer; declare a supported proposer in inference metadata or disable speculation"
+                "Native EAGLE requires its independently admitted graph bridge; select an admitted Draft/MTP proposer or disable EAGLE until that bridge is available"
             );
         }
+        anyhow::ensure!(
+            !matches!(config.speculative_mode, SpeculativeMode::DraftModel)
+                || config.draft_model.is_some(),
+            "Native DraftModel requires draft_model to name an independent decoder package; configure its actual model directory before requesting Draft speculation"
+        );
+        anyhow::ensure!(
+            config.draft_model.is_none()
+                || !matches!(config.speculative_mode, SpeculativeMode::Mtp(_)),
+            "Native configuration selects both an independent draft_model and MTP; choose one actual proposer model for this Engine"
+        );
         if !matches!(&config.kv_connector.backend, KvConnectorBackend::Null) {
             anyhow::bail!("native decoder backend does not yet support external KV connectors");
         }
@@ -1395,6 +1403,10 @@ impl Engine {
                 &model_directory.model_path,
                 native_device.clone(),
                 crate::native_decode::NativeDecodeLoadOptions {
+                    state_scope: crate::ProcessorAllocationScope::external_host(
+                        Arc::new(governor.memory().clone()),
+                        &governor.process_memory_manager(),
+                    )?,
                     parameter_overlay_sources: native_adapter_plan
                         .as_ref()
                         .map_or(&[], |plan| plan.sources()),
@@ -1431,6 +1443,10 @@ impl Engine {
             })
             .transpose()?;
         let mut native_session = native_session;
+        native_session.declare_target_verification(metadata.model.as_ref().map_or(
+            onnx_genai_metadata::TargetVerification::Sequential,
+            |model| model.target_verification,
+        ))?;
         if config.native_state_files != crate::NativeStateFilePolicy::Disabled {
             anyhow::ensure!(
                 config.native_state_files != crate::NativeStateFilePolicy::Required
@@ -1439,7 +1455,7 @@ impl Engine {
             );
             if native_session.supports_past_snapshots() {
                 native_session.state_identity = Some(
-                    super::native_state_identity::identity(
+                    crate::state_identity::decoder_identity(
                         &model_directory,
                         &metadata,
                         &tokenizer,
@@ -1683,8 +1699,8 @@ impl Engine {
         if let Some(trace) = trace {
             native_session.set_trace_context(trace);
         }
-        // MTP is the one native proposer kind; the effective mode is decided
-        // below once the MTP loader has reported.
+        // Pure Host proposal policies need no model holder. Independent Draft
+        // and MTP use one typed physical owner, resolved before publication.
         let shared_kv_mode = match &config.speculative_mode {
             SpeculativeMode::PromptLookup { .. }
             | SpeculativeMode::NgramSimple(_)
@@ -1714,13 +1730,14 @@ impl Engine {
                 metadata: &metadata,
                 directory: &model_directory,
                 graph_weights: &graph_weights,
+                portable_files: native_session.state_identity.is_some(),
+                file_policy: config.native_state_files,
                 mapping_admission: fixed_mapping_admission,
                 target_initializers: Arc::clone(
                     native_session.inference_session().initializer_store(),
                 ),
             },
             &native_device,
-            governor.cpu_memory_resources(cache_retention.clone()),
             || {
                 Ok(crate::speculative::DraftProjection {
                     device: match native_device.cuda_index() {
@@ -1734,23 +1751,97 @@ impl Engine {
             config.num_speculative_tokens,
             matches!(&config.speculative_mode, SpeculativeMode::Mtp(_))
                 || (config.auto_enable_mtp
+                    && config.draft_model.is_none()
                     && matches!(&config.speculative_mode, SpeculativeMode::None)
                     && metadata
                         .speculative
                         .as_ref()
                         .is_some_and(|contract| contract.distribution_preserving)),
         )?;
-        let mtp_mode = mtp.as_ref().map_or(SpeculativeMode::None, |model| {
-            SpeculativeMode::Mtp(model.config.clone())
-        });
-        // A model runs at most one proposer kind; shared-KV drafting and MTP are
-        // mutually exclusive, so at most one of these may be anything but
-        // `None`.
-        let speculative_mode = match (&shared_kv_mode, &mtp_mode) {
+        if let Some(MtpModel {
+            session: MtpHeadModel::Native(head),
+            ..
+        }) = &mtp
+        {
+            head.bind_semantic_payload_scope(crate::ProcessorAllocationScope::external_host(
+                Arc::new(governor.memory().clone()),
+                &governor.process_memory_manager(),
+            )?)
+            .context("admit the Native MTP head's complete initial semantic boundary")?;
+        }
+        if config.native_state_files == crate::NativeStateFilePolicy::Required
+            && let Some(model) = &mtp
+        {
+            model
+                .require_native_execution_state()
+                .context("native_state_files=Required needs an admitted Native MTP provider")?;
+        }
+        let draft = config
+            .draft_model
+            .as_ref()
+            .map(|path| -> anyhow::Result<_> {
+                let directory = ModelDirectory::load(path).with_context(|| {
+                    format!(
+                        "resolve independent Native Draft package {}",
+                        path.display()
+                    )
+                })?;
+                let vocabulary = super::native_proposer::NativeDraftVocabulary::graph_size(
+                    &native_session,
+                    metadata.model.as_ref().and_then(|model| model.vocab_size),
+                    "target",
+                )?;
+                let scope = crate::ProcessorAllocationScope::external_host(
+                    Arc::new(governor.memory().clone()),
+                    &governor.process_memory_manager(),
+                )?;
+                let model = super::native_proposer::NativeDraftExecutor::load_package(
+                    &directory,
+                    &native_session,
+                    &tokenizer,
+                    vocabulary,
+                    &config,
+                    super::native_proposer::NativeDraftLoadResources {
+                        cpu: governor.auxiliary_cpu_memory_resources(cache_retention.clone())?,
+                        mapping: Some(crate::engine::fixed_weights::fixed_host_mapping_admission(
+                            governor.process_memory_manager(),
+                            Arc::new(governor.memory().clone()),
+                        )?),
+                        scope,
+                        #[cfg(feature = "native-cuda")]
+                        governor: Arc::new(governor.memory().clone()),
+                        #[cfg(feature = "native-cuda")]
+                        process: governor.process_memory_manager(),
+                    },
+                )?;
+                Ok(Arc::new(model))
+            })
+            .transpose()?;
+        let native_proposer = match (mtp, draft) {
+            (Some(model), None) => Some(NativeProposerModel::Mtp(Box::new(model))),
+            (None, Some(model)) => Some(NativeProposerModel::Draft(model)),
+            (None, None) => None,
+            _ => anyhow::bail!(
+                "Native package resolved two model proposers; select exactly one independent Draft or MTP owner"
+            ),
+        };
+        let model_mode = match &native_proposer {
+            Some(NativeProposerModel::Mtp(model)) => SpeculativeMode::Mtp(model.config.clone()),
+            Some(NativeProposerModel::Draft(_))
+                if matches!(
+                    config.speculative_mode,
+                    SpeculativeMode::None | SpeculativeMode::DraftModel
+                ) =>
+            {
+                SpeculativeMode::DraftModel
+            }
+            _ => SpeculativeMode::None,
+        };
+        let speculative_mode = match (&shared_kv_mode, &model_mode) {
             (SpeculativeMode::None, mode) => mode.clone(),
             (mode, SpeculativeMode::None) => mode.clone(),
             _ => anyhow::bail!(
-                "native metadata resolved both a shared-KV and an MTP proposer; only one speculative proposer is supported per model"
+                "Native metadata resolves conflicting shared-KV and model proposal policies; select one active speculative policy"
             ),
         };
         // Native CUDA can replace its conservative startup weight reservation
@@ -1794,7 +1885,8 @@ impl Engine {
             native_max_sessions: config.native_max_sessions,
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
             draft: None,
-            mtp,
+            ort_mtp: None,
+            native_proposer,
             eagle3: None,
             tokenizer: Some(Arc::new(tokenizer)),
             fim_config,
@@ -1847,7 +1939,7 @@ impl Engine {
 /// path. The result is installed as a *derived* ABI rather than written into
 /// the deprecated serialized block, so it stays one representation.
 #[cfg(feature = "native-backend")]
-fn maybe_fill_hybrid_io_from_graph(
+pub(super) fn maybe_fill_hybrid_io_from_graph(
     metadata: &mut InferenceMetadata,
     model_path: &Path,
 ) -> anyhow::Result<()> {
@@ -1934,7 +2026,9 @@ struct MetadataResolution {
     decode_path: ModelDecodePath,
 }
 
-fn load_inference_metadata(model_directory: &ModelDirectory) -> anyhow::Result<InferenceMetadata> {
+pub(super) fn load_inference_metadata(
+    model_directory: &ModelDirectory,
+) -> anyhow::Result<InferenceMetadata> {
     let _span = onnx_genai_ort::prof_span!("engine.metadata_load");
     if let Some(metadata_path) = &model_directory.metadata_path {
         return onnx_genai_metadata::load_metadata(metadata_path)
@@ -2019,7 +2113,7 @@ fn admit_native_adapter_discovery(
     Ok(Some(Arc::new(service.clone())))
 }
 
-fn admit_inference_metadata(metadata: &InferenceMetadata) -> anyhow::Result<()> {
+pub(super) fn admit_inference_metadata(metadata: &InferenceMetadata) -> anyhow::Result<()> {
     onnx_genai_metadata::validate_metadata(metadata)
         .map_err(|errors| anyhow::anyhow!("Invalid inference metadata: {errors:?}"))?;
 
@@ -3095,6 +3189,8 @@ fn build_mtp_model_from_resolved(
         batch_size: 1,
         hc_mult: mtp_config.hc_mult,
         hidden_state_rank4: mtp_config.target_hidden_layout == MtpHiddenLayout::Bshc,
+        embedding_input: mtp_config.mtp_embedding_input.clone(),
+        hidden_input: mtp_config.mtp_hidden_input.clone(),
         hidden_output: mtp_config.mtp_hidden_output.clone(),
         state_output: mtp_config.mtp_state_output.clone(),
     };
@@ -3181,13 +3277,14 @@ struct NativeMtpPackage<'a> {
     metadata: &'a InferenceMetadata,
     directory: &'a ModelDirectory,
     graph_weights: &'a crate::keyed_weights::GraphWeightFiles,
+    portable_files: bool,
+    file_policy: crate::NativeStateFilePolicy,
 }
 
 #[cfg(feature = "native-backend")]
 fn load_native_mtp_proposer(
     package: NativeMtpPackage<'_>,
     device: &crate::native_decode::NativeDecodeDevice,
-    resources: onnx_runtime_ep_cpu::CpuMemoryResources,
     draft_projection: impl FnOnce() -> anyhow::Result<crate::speculative::DraftProjection>,
     requested_drafts: usize,
     enabled: bool,
@@ -3198,6 +3295,8 @@ fn load_native_mtp_proposer(
         metadata,
         directory: model_directory,
         graph_weights,
+        portable_files,
+        file_policy,
     } = package;
     if !enabled {
         return Ok(None);
@@ -3233,27 +3332,51 @@ fn load_native_mtp_proposer(
     )?;
     validate_resolved_mtp_config(&resolved)?;
     validate_native_mtp_hidden_output(&model_directory.model_path, &resolved)?;
+    let portable_files = if portable_files {
+        match file_policy {
+            crate::NativeStateFilePolicy::Required => {
+                resolved.require_native_closed_state().context(
+                    "native_state_files=Required needs the complete loaded MTP state participant",
+                )?;
+                true
+            }
+            crate::NativeStateFilePolicy::WhenSupported => {
+                resolved.require_native_closed_state().is_ok()
+            }
+            crate::NativeStateFilePolicy::Disabled => false,
+        }
+    } else {
+        false
+    };
+
     // Resolve managed auxiliary resources only after the metadata has enabled
     // and validated this proposer. Plain Native loads need no auxiliary domain.
     let draft_projection = draft_projection()?;
+    // Only an actually enabled independent head opts into managed ordinary
+    // buffers. Reuse its real auxiliary authority/process owner; plain Native
+    // target loads retain their configured allocation policy.
+    let resources = draft_projection.cpu_resources.clone();
     let weight_allocator = F32WeightAllocator::from_cpu_resources(&draft_projection.cpu_resources);
     let head = MtpHeadModel::Native(
         crate::pipeline::NativeMtpHead::load(
             &resolved.public_config.head_model,
+            &model_directory.root,
             graph_weights,
             device,
             resources,
             mapping_admission,
+            portable_files,
         )
         .context("load the metadata-declared Native MTP head")?,
     );
-    Ok(Some(build_mtp_model_from_resolved(
+    let model = build_mtp_model_from_resolved(
         resolved,
         head,
         Some(draft_projection),
         || Ok(target_initializers),
         weight_allocator,
-    )?))
+    )?;
+    Ok(Some(model))
 }
 
 /// Validate the target decoder's hidden-state seed output against the target

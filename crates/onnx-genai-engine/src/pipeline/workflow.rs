@@ -276,7 +276,7 @@ pub struct WorkflowExecutionPlan<'a> {
     session_id: Option<String>,
     /// Version of the committed baseline used while binding the continuation.
     /// Execution rejects a stale prepared plan after acquiring its lease.
-    session_turn_version: Option<u64>,
+    session_turn_version: Option<super::SessionTurnVersion>,
     component_overrides: HashMap<String, String>,
     max_iterations_only: bool,
     /// Tokens this pass's prompt input carries, when a declared continuation
@@ -1301,8 +1301,14 @@ impl<'a> WorkflowExecutionPlan<'a> {
     /// this to run their component sessions directly; exposing a pre-bound
     /// map avoids a first generic pass whose effects would already be
     /// committed before the construct's transaction is admitted.
-    pub(crate) fn into_bound_values(self) -> (PipelineTensors, Option<String>) {
-        (self.values, self.session_id)
+    pub(crate) fn into_bound_values(
+        self,
+    ) -> (
+        PipelineTensors,
+        Option<String>,
+        Option<super::SessionTurnVersion>,
+    ) {
+        (self.values, self.session_id, self.session_turn_version)
     }
 
     pub(crate) fn ensure_single_stream_generation(&mut self) -> anyhow::Result<()> {
@@ -1400,15 +1406,6 @@ impl<'a> WorkflowExecutionPlan<'a> {
             ..
         } = request;
         let workflow = &engine.plan.workflow;
-        let session_turn_version = session_id.as_ref().map(|session| {
-            engine
-                .worker
-                .session_turn_versions
-                .borrow()
-                .get(session)
-                .copied()
-                .unwrap_or_default()
-        });
         anyhow::ensure!(
             session_id.is_none()
                 || engine.plan.adapter_service.is_none()
@@ -1439,22 +1436,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             &runtime_managed_seeds,
             &serving_controls,
         )?;
-        let dynamic_symbols = workflow
-            .state
-            .values()
-            .filter_map(|state| match &state.recurrence {
-                onnx_genai_metadata::ShapeRecurrence::Growing { axis, .. }
-                | onnx_genai_metadata::ShapeRecurrence::Bounded { axis, .. } => state
-                    .contract
-                    .shape
-                    .get(*axis)
-                    .and_then(|dimension| match dimension {
-                        TensorDimension::Symbol(symbol) => Some(symbol.clone()),
-                        TensorDimension::Fixed(_) | TensorDimension::Any => None,
-                    }),
-                onnx_genai_metadata::ShapeRecurrence::Invariant => None,
-            })
-            .collect::<std::collections::HashSet<_>>();
+        let dynamic_symbols = workflow_dynamic_symbols(workflow);
         let mut initial_symbols = HashMap::new();
         // Two passes: caller/request-supplied values bind the workflow's symbolic
         // axes first, then literal-materialized defaults are re-shaped to the
@@ -1545,6 +1527,10 @@ impl<'a> WorkflowExecutionPlan<'a> {
                     .map(|name| (name.clone(), name.clone())),
             )
             .collect();
+        let session_turn_version = session_id
+            .as_deref()
+            .map(|session| engine.bind_session_turn_version(session))
+            .transpose()?;
         Ok(Self {
             engine,
             generation_control,
@@ -1692,6 +1678,40 @@ impl<'a> WorkflowExecutionPlan<'a> {
             Option<&dyn WorkflowNodeHost>,
         ) -> anyhow::Result<()>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
+        #[cfg(not(feature = "native-backend"))]
+        {
+            self.execute_controlled_pass_inner(host, before_commit)
+        }
+        #[cfg(feature = "native-backend")]
+        {
+            let mut component_turn = None;
+            let result =
+                self.execute_controlled_pass_inner(host, before_commit, &mut component_turn);
+            if let Err(error) = result {
+                if let Some(turn) = component_turn.as_mut()
+                    && let Err(rollback) = turn.abort()
+                {
+                    return Err(error.context(format!("Native workflow turn failed and component rollback failed: {rollback:#}; reload this worker")));
+                }
+                return Err(error);
+            }
+            result
+        }
+    }
+
+    fn execute_controlled_pass_inner(
+        &mut self,
+        host: &mut Option<&mut dyn WorkflowNodeHost>,
+        before_commit: impl FnOnce(
+            &PipelineTensors,
+            &BTreeMap<String, Vec<String>>,
+            bool,
+            Option<&dyn WorkflowNodeHost>,
+        ) -> anyhow::Result<()>,
+        #[cfg(feature = "native-backend")] component_turn: &mut Option<
+            super::native_component::ComponentTurn<'a>,
+        >,
+    ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
         let engine = self.engine;
         engine.worker.last_output_publications.borrow_mut().clear();
         // One named owner for everything this pass alone holds (§3.3): its id
@@ -1809,43 +1829,20 @@ impl<'a> WorkflowExecutionPlan<'a> {
         // package the ability to answer one question.
         let state_plan = &engine.plan.compiled_workflow.state_plan;
         let session_state = onnx_genai_metadata::classify_session_state(workflow);
-        let has_semantic_session_state = state_plan
-            .session_cells()
-            .any(|(_, state)| state.transaction.required);
-        // Taken before the lease is read and released when the pass ends,
-        // whichever way it ends. Declared session contracts validate as
-        // exclusive, and cells without one use the schema's exclusive default,
-        // so every semantic session cell requires this guard.
-        let _session_lease = match (self.session_id.as_deref(), has_semantic_session_state) {
-            (Some(session_id), true) => {
-                match SessionLeaseGuard::acquire(&engine.worker.session_leases, session_id) {
-                    Ok(guard) => Some(guard),
-                    Err(error) => {
-                        return Err(error);
-                    }
-                }
-            }
-            _ => None,
-        };
-        if has_semantic_session_state
-            && let (Some(session), Some(expected)) =
-                (self.session_id.clone(), self.session_turn_version)
-        {
-            let actual = engine
-                .worker
-                .session_turn_versions
-                .borrow()
-                .get(&session)
-                .copied()
-                .unwrap_or_default();
-            if actual != expected {
-                anyhow::bail!(
-                    "prepared workflow turn for session '{session}' is stale: it bound \
-                     committed baseline version {expected}, but version {actual} is current. \
-                     Rebuild the execution plan after the earlier turn completes."
-                );
-            }
-        }
+        // Every named turn owns executable component/effect/output facts,
+        // even when the package declares no required authored session cells.
+        let _session_lease = self
+            .session_id
+            .as_deref()
+            .map(|session| SessionLeaseGuard::acquire(&engine.worker.session_leases, session))
+            .transpose()?;
+        let mut version_advance = self
+            .session_id
+            .as_deref()
+            .map(|session| {
+                engine.prepare_session_version_advance(session, self.session_turn_version.as_ref().context("named workflow plan lost its pre-admitted incarnation; rebuild the plan before execution")?)
+            })
+            .transpose()?;
         // Admission snapshots the complete canonical plan before any state,
         // effect, or output publication can advance. The lease is deliberately
         // separate: a rejected lease has no transaction to abort.
@@ -1872,6 +1869,12 @@ impl<'a> WorkflowExecutionPlan<'a> {
             )
         };
         let mut transaction = transaction?;
+        #[cfg(feature = "native-backend")]
+        if let Some(set) = engine.backend.native_components.as_ref() {
+            *component_turn =
+                super::native_component::ComponentTurn::begin(set, self.session_id.as_deref())?;
+        }
+
         let output_baselines = transaction.output_baselines()?;
         let mut publication_journal = Some(OutputPublicationJournal::new_with_publication_mode(
             transaction.id(),
@@ -2184,6 +2187,13 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 &mut session_effects,
                 &mut session_outputs,
             )?;
+            #[cfg(feature = "native-backend")]
+            if let Some(turn) = component_turn.as_mut() {
+                turn.commit();
+            }
+            if let Some(version) = version_advance.take() {
+                version.commit();
+            }
             session_state.extend(advisory_updates);
             Ok(outcome)
         })();
@@ -2207,11 +2217,6 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 return Err(error);
             }
         };
-        if has_semantic_session_state && let Some(session) = self.session_id.as_deref() {
-            let mut versions = engine.worker.session_turn_versions.borrow_mut();
-            let version = versions.entry(session.to_string()).or_default();
-            *version = version.saturating_add(1);
-        }
         let row_outputs = std::mem::take(&mut pass.telemetry.row_outputs);
         if let Some(journal) = publication_journal.as_mut() {
             journal.record_commit(&commit_outcome)?;
@@ -5665,6 +5670,27 @@ fn resolve_component_output_shapes(
     resolved
 }
 
+pub(super) fn workflow_dynamic_symbols(
+    workflow: &WorkflowSpec,
+) -> std::collections::HashSet<String> {
+    workflow
+        .state
+        .values()
+        .filter_map(|state| match &state.recurrence {
+            onnx_genai_metadata::ShapeRecurrence::Growing { axis, .. }
+            | onnx_genai_metadata::ShapeRecurrence::Bounded { axis, .. } => state
+                .contract
+                .shape
+                .get(*axis)
+                .and_then(|dimension| match dimension {
+                    TensorDimension::Symbol(symbol) => Some(symbol.clone()),
+                    TensorDimension::Fixed(_) | TensorDimension::Any => None,
+                }),
+            onnx_genai_metadata::ShapeRecurrence::Invariant => None,
+        })
+        .collect::<std::collections::HashSet<_>>()
+}
+
 pub(super) fn validate_workflow_value(
     name: &str,
     value: &Value,
@@ -5672,7 +5698,20 @@ pub(super) fn validate_workflow_value(
     symbols: &mut HashMap<String, i64>,
     dynamic_symbols: &std::collections::HashSet<String>,
 ) -> anyhow::Result<()> {
-    let expected_dtype = match contract.dtype.as_str() {
+    validate_workflow_tensor_layout(
+        name,
+        value.dtype(),
+        value.shape(),
+        contract,
+        symbols,
+        dynamic_symbols,
+    )
+}
+
+/// Resolve the actual numeric Value carrier independently of tensor geometry.
+/// Shared by runtime validation and opt-in portable participant admission.
+pub(super) fn workflow_value_dtype(name: &str, dtype: &str) -> anyhow::Result<DataType> {
+    Ok(match dtype {
         "float32" | "fp32" => DataType::Float32,
         "float16" | "fp16" => DataType::Float16,
         "bfloat16" | "bf16" => DataType::BFloat16,
@@ -5691,24 +5730,38 @@ pub(super) fn validate_workflow_value(
         "uint16" => DataType::Uint16,
         "uint8" => DataType::Uint8,
         "bool" => DataType::Bool,
-        dtype => anyhow::bail!("workflow value '{name}' uses unsupported dtype '{dtype}'"),
-    };
-    if value.dtype() != expected_dtype {
+        dtype => anyhow::bail!(
+            "workflow value '{name}' uses unsupported dtype '{dtype}'; use an explicitly supported numeric Value ABI dtype or implement its complete carrier"
+        ),
+    })
+}
+
+/// Validate declared tensor geometry before any portable payload is admitted.
+pub(super) fn validate_workflow_tensor_layout(
+    name: &str,
+    dtype: DataType,
+    shape: &[i64],
+    contract: &TensorContract,
+    symbols: &mut HashMap<String, i64>,
+    dynamic_symbols: &std::collections::HashSet<String>,
+) -> anyhow::Result<()> {
+    let expected_dtype = workflow_value_dtype(name, &contract.dtype)?;
+    if dtype != expected_dtype {
         anyhow::bail!(
             "workflow value '{name}' has dtype {:?}, expected {}",
-            value.dtype(),
+            dtype,
             contract.dtype
         );
     }
-    if value.shape().len() != contract.rank() {
+    if shape.len() != contract.rank() {
         anyhow::bail!(
             "workflow value '{name}' has rank {}, but required shape {:?} has rank {}",
-            value.shape().len(),
+            shape.len(),
             contract.shape,
             contract.rank()
         );
     }
-    for (axis, (declared, actual)) in contract.shape.iter().zip(value.shape()).enumerate() {
+    for (axis, (declared, actual)) in contract.shape.iter().zip(shape).enumerate() {
         let symbolic_actual = if contract.batch_layout.request_axis() == Some(axis) {
             let factor = i64::try_from(contract.batch_layout.request_expansion_factor())?;
             anyhow::ensure!(
@@ -6075,7 +6128,10 @@ fn clone_pipeline_tensors(values: &PipelineTensors) -> anyhow::Result<PipelineTe
         .collect()
 }
 
-fn for_each_workflow_emit<'a>(node: &'a WorkflowNode, visit: &mut impl FnMut(&'a WorkflowNode)) {
+pub(super) fn for_each_workflow_emit<'a>(
+    node: &'a WorkflowNode,
+    visit: &mut impl FnMut(&'a WorkflowNode),
+) {
     match node {
         WorkflowNode::Sequence { nodes } => {
             for node in nodes {
@@ -6351,14 +6407,22 @@ fn emit_chunk_contract(
     emitted: &Value,
     axis: Option<usize>,
 ) -> anyhow::Result<onnx_genai_metadata::TensorContract> {
+    emit_chunk_contract_for_shape(output, emitted.shape(), axis)
+}
+
+pub(super) fn emit_chunk_contract_for_shape(
+    output: &TensorContract,
+    emitted_shape: &[i64],
+    axis: Option<usize>,
+) -> anyhow::Result<TensorContract> {
     let mut contract = output.clone();
     let shape = &mut contract.shape;
     let index = axis.unwrap_or(shape.len().saturating_sub(1));
     anyhow::ensure!(
-        index < shape.len() && index < emitted.shape().len(),
+        index < shape.len() && index < emitted_shape.len(),
         "workflow prefix/append emit axis {index} exceeds the value rank"
     );
-    shape[index] = TensorDimension::Fixed(emitted.shape()[index]);
+    shape[index] = TensorDimension::Fixed(emitted_shape[index]);
     Ok(contract)
 }
 
@@ -8462,6 +8526,223 @@ steps:
     }
 
     #[test]
+    fn named_tensor_turns_lease_validate_and_advance_without_authored_session_cells()
+    -> anyhow::Result<()> {
+        let runtime = test_runtime(lifecycle_workflow());
+        assert_eq!(runtime.resolved_state_plan().session_cells().count(), 0);
+        let request = || lifecycle_request(1, 1).with_session_id("named-tensor");
+        let mut first =
+            WorkflowExecutionPlan::new_hosted(&runtime, request(), &["test.loop.lifecycle"])?;
+        let mut stale =
+            WorkflowExecutionPlan::new_hosted(&runtime, request(), &["test.loop.lifecycle"])?;
+        let mut host = LifecycleHost::default();
+        let lease = SessionLeaseGuard::acquire(&runtime.worker.session_leases, "named-tensor")?;
+        let error = first
+            .execute_retained_with_host(&mut Some(&mut host))
+            .err()
+            .context("rejected named turn unexpectedly committed")?;
+        assert!(
+            format!("{error:#}").contains("already has a turn in flight"),
+            "{error:#}"
+        );
+        assert_eq!((host.setup_runs, host.body_runs), (0, 0));
+        assert_eq!(runtime.session_turn_version("named-tensor"), 0);
+        drop(lease);
+        first.execute_retained_with_host(&mut Some(&mut host))?;
+        assert_eq!((host.setup_runs, host.body_runs), (1, 1));
+        assert_eq!(runtime.session_turn_version("named-tensor"), 1);
+        let mut untouched = LifecycleHost::default();
+        let error = stale
+            .execute_retained_with_host(&mut Some(&mut untouched))
+            .err()
+            .context("rejected named turn unexpectedly committed")?;
+        assert!(format!("{error:#}").contains("stale"), "{error:#}");
+        assert_eq!((untouched.setup_runs, untouched.body_runs), (0, 0));
+        let mut aborted =
+            WorkflowExecutionPlan::new_hosted(&runtime, request(), &["test.loop.lifecycle"])?;
+        let mut failed = LifecycleHost {
+            fail_before_commit: true,
+            ..Default::default()
+        };
+        let error = aborted
+            .execute_retained_with_host(&mut Some(&mut failed))
+            .err()
+            .context("rejected named turn unexpectedly committed")?;
+        assert!(
+            format!("{error:#}").contains("injected lifecycle pre-commit failure"),
+            "{error:#}"
+        );
+        assert_eq!((failed.setup_runs, failed.body_runs), (1, 1));
+        assert_eq!(
+            runtime.session_turn_version("named-tensor"),
+            1,
+            "aborted turns cannot consume a committed version"
+        );
+        let mut next =
+            WorkflowExecutionPlan::new_hosted(&runtime, request(), &["test.loop.lifecycle"])?;
+        next.execute_retained_with_host(&mut Some(&mut host))?;
+        assert_eq!(runtime.session_turn_version("named-tensor"), 2);
+        let mut before_reset =
+            WorkflowExecutionPlan::new_hosted(&runtime, request(), &["test.loop.lifecycle"])?;
+        runtime.reset_session_state("named-tensor")?;
+        assert_eq!(
+            runtime.session_turn_version("named-tensor"),
+            3,
+            "reset retains a new incarnation stamp instead of resurrecting version zero"
+        );
+        assert!(
+            format!(
+                "{:#}",
+                before_reset
+                    .execute_retained_with_host(&mut Some(&mut untouched))
+                    .err()
+                    .context("pre-reset named plan unexpectedly committed")?
+            )
+            .contains("stale")
+        );
+        assert_eq!((untouched.setup_runs, untouched.body_runs), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn named_turn_version_overflow_refuses_before_forward_or_reset() -> anyhow::Result<()> {
+        let runtime = test_runtime(lifecycle_workflow());
+        runtime.worker.session_turn_versions.borrow_mut().insert(
+            "exhausted".into(),
+            super::super::SessionTurnVersion::new(u64::MAX),
+        );
+        let request = lifecycle_request(1, 1).with_session_id("exhausted");
+        let mut plan =
+            WorkflowExecutionPlan::new_hosted(&runtime, request, &["test.loop.lifecycle"])?;
+        let mut host = LifecycleHost::default();
+        let error = plan
+            .execute_retained_with_host(&mut Some(&mut host))
+            .err()
+            .context("rejected named turn unexpectedly committed")?;
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("exhausted")
+                && message.contains(&u64::MAX.to_string())
+                && message.contains("fresh session"),
+            "{message}"
+        );
+        assert_eq!(
+            (host.setup_runs, host.body_runs),
+            (0, 0),
+            "version overflow must be checked before an actual forward"
+        );
+        assert_eq!(runtime.session_turn_version("exhausted"), u64::MAX);
+        let error = runtime.reset_session_state("exhausted").unwrap_err();
+        assert!(format!("{error:#}").contains("cannot advance"), "{error:#}");
+        assert_eq!(runtime.session_turn_version("exhausted"), u64::MAX);
+        assert!(runtime.worker.session_outputs.borrow().is_empty());
+        assert!(runtime.worker.last_output_publications.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn final_close_releases_version_slots_and_raw_name_reuse_never_revives_old_plans()
+    -> anyhow::Result<()> {
+        let runtime = test_runtime(lifecycle_workflow());
+        let request = || lifecycle_request(1, 1).with_session_id("reused-name");
+        let mut old =
+            WorkflowExecutionPlan::new_hosted(&runtime, request(), &["test.loop.lifecycle"])?;
+        assert_eq!(runtime.session_turn_version("reused-name"), 0);
+        runtime.forget_session("reused-name")?;
+        assert!(
+            runtime.worker.session_turn_versions.borrow().is_empty(),
+            "close releases the complete live slot without retaining a tombstone"
+        );
+        let mut fresh =
+            WorkflowExecutionPlan::new_hosted(&runtime, request(), &["test.loop.lifecycle"])?;
+        assert_eq!(runtime.session_turn_version("reused-name"), 0);
+        let mut host = LifecycleHost::default();
+        let error = old
+            .execute_retained_with_host(&mut Some(&mut host))
+            .err()
+            .context("a closed zero-version incarnation unexpectedly resumed")?;
+        assert!(format!("{error:#}").contains("incarnation"), "{error:#}");
+        assert_eq!((host.setup_runs, host.body_runs), (0, 0));
+        fresh.execute_retained_with_host(&mut Some(&mut host))?;
+        assert_eq!(runtime.session_turn_version("reused-name"), 1);
+        runtime
+            .worker
+            .session_turn_versions
+            .borrow_mut()
+            .get_mut("reused-name")
+            .unwrap()
+            .value = u64::MAX;
+        runtime.forget_session("reused-name")?;
+        assert!(
+            runtime.worker.session_turn_versions.borrow().is_empty(),
+            "final close must release an exhausted version instead of stranding a live owner"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_version_token_admits_once_and_abort_releases_only_its_placeholder()
+    -> anyhow::Result<()> {
+        let runtime = test_runtime(lifecycle_workflow());
+        let staged = runtime.prepare_session_replacement_version("fresh-destination")?;
+        assert!(runtime.session_has_active_turn("fresh-destination"));
+        assert_eq!(runtime.session_turn_version("fresh-destination"), 0);
+        assert!(
+            runtime.forget_session("fresh-destination").is_err(),
+            "replacement owns the exclusive destination lease until commit or abort"
+        );
+        drop(staged);
+        assert!(
+            runtime.worker.session_turn_versions.borrow().is_empty(),
+            "aborted new destination must not retain an orphan version slot"
+        );
+        assert!(!runtime.session_has_active_turn("fresh-destination"));
+        runtime
+            .prepare_session_replacement_version("fresh-destination")?
+            .publish();
+        let before = runtime.bind_session_turn_version("fresh-destination")?;
+        assert_eq!(before.value, 1);
+        let staged = runtime.prepare_session_replacement_version("fresh-destination")?;
+        drop(staged);
+        assert!(
+            runtime.session_version_matches("fresh-destination", &before),
+            "aborted replacement must preserve an old destination's exact committed incarnation"
+        );
+        let same_scalar = super::super::PreparedSessionVersionReplacement::prepare(
+            &runtime.worker,
+            "fresh-destination",
+            before.value,
+        )?;
+        same_scalar.publish();
+        assert_eq!(
+            runtime.session_turn_version("fresh-destination"),
+            before.value
+        );
+        assert!(
+            !runtime.session_version_matches("fresh-destination", &before),
+            "fresh origin distinguishes replacement even when legitimate in-memory scalar versions coincide"
+        );
+        let wrong = runtime.prepare_session_replacement_version("unpublished-source")?;
+        let other = test_runtime(lifecycle_workflow());
+        assert!(
+            wrong
+                .ensure_target(&other.worker, "unpublished-source")
+                .is_err()
+        );
+        drop(wrong);
+        assert!(
+            !runtime
+                .worker
+                .session_turn_versions
+                .borrow()
+                .contains_key("unpublished-source")
+        );
+        runtime.forget_session("fresh-destination")?;
+        assert!(runtime.worker.session_turn_versions.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn generic_generation_control_aborts_between_nodes_and_retracts_provisional_output()
     -> anyhow::Result<()> {
         let runtime = test_runtime(provisional_lifecycle_workflow());
@@ -8602,6 +8883,7 @@ steps:
                 sequence: 0,
                 lineage: 0,
                 closed: false,
+                legacy_event_sequence: None,
             }]
         );
         Ok(())
@@ -8917,8 +9199,9 @@ steps:
                 .worker
                 .session_turn_versions
                 .borrow()
-                .get("two-phase"),
-            Some(&2)
+                .get("two-phase")
+                .map(|stamp| stamp.value),
+            Some(2)
         );
         Ok(())
     }

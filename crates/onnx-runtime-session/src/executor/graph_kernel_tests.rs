@@ -208,12 +208,6 @@ impl ExecutionProvider for PatternGraphEp {
         if let Some(claims) = &self.claim_override {
             return Ok(claims.clone());
         }
-        assert_eq!(
-            graph.num_nodes(),
-            3,
-            "claim must see both siblings of the control-flow node"
-        );
-        self.claims.fetch_add(1, Ordering::Relaxed);
         let session = MatchSession::new(graph).map_err(|e| EpError::KernelFailed(e.to_string()))?;
         let mut claimed = Vec::new();
         for pattern in [
@@ -239,6 +233,14 @@ impl ExecutionProvider for PatternGraphEp {
                     .producer
                     .unwrap()
             }));
+        }
+        if !claimed.is_empty() {
+            assert_eq!(
+                graph.num_nodes(),
+                3,
+                "a matched parent claim must see both siblings of the control-flow node"
+            );
+            self.claims.fetch_add(1, Ordering::Relaxed);
         }
         Ok(claimed)
     }

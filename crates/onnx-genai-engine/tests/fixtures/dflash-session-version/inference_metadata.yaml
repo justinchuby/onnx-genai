@@ -1,0 +1,260 @@
+
+schema_version: v1.6
+package:
+  tokenizer:
+    special_tokens:
+      eos_token_id: [3]
+pipeline:
+  workflow:
+    manifest: {}
+    inputs:
+      request.tokens:
+        contract: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: runtime, version: v1, role: prompt_tokens }
+        source: { kind: request }
+        required: true
+      request.active:
+        contract: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: true
+      request.done:
+        contract: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: false
+      request.accepted_len:
+        contract: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: 0
+      request.recurrent:
+        contract: { dtype: float32, shape: [batch, 2], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: 0.0
+      request.history:
+        contract: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: 0
+      package.noise:
+        contract: { dtype: float32, shape: [batch, 8, 2], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: 0.0
+      package.masked:
+        contract: { dtype: bool, shape: [batch, 8], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: false
+      package.positions:
+        contract: { dtype: int64, shape: [batch, total], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: 0
+      package.attention:
+        contract: { dtype: int64, shape: [batch, total], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: 0
+      package.output_projection:
+        contract: { dtype: float32, shape: [2, 4], batch_layout: { kind: shared } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: 0.0
+    outputs: {}
+    components:
+      termination_policy:
+        implementation: { kind: binding }
+        ports: {}
+        contract: { id: onnx-genai.token-policy, version: "1.0" }
+      target_component:
+        implementation: { kind: onnx, artifact: target.onnx.textproto }
+        contract: { id: onnx-genai.dflash-target-state, version: "1.0" }
+        ports:
+          inputs:
+            tokens: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+            recurrent: { dtype: float32, shape: [batch, 2], batch_layout: { kind: request_aligned, axis: 0 } }
+            token_history: { dtype: int64, shape: [batch, state_sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+          outputs:
+            hidden: { dtype: float32, shape: [batch, sequence, 2], batch_layout: { kind: request_aligned, axis: 0 } }
+            tap_5: { dtype: float32, shape: [batch, sequence, 2], batch_layout: { kind: request_aligned, axis: 0 } }
+            tap_19: { dtype: float32, shape: [batch, sequence, 2], batch_layout: { kind: request_aligned, axis: 0 } }
+            tap_33: { dtype: float32, shape: [batch, sequence, 2], batch_layout: { kind: request_aligned, axis: 0 } }
+            tap_47: { dtype: float32, shape: [batch, sequence, 2], batch_layout: { kind: request_aligned, axis: 0 } }
+            tap_61: { dtype: float32, shape: [batch, sequence, 2], batch_layout: { kind: request_aligned, axis: 0 } }
+            combined_features: { dtype: float32, shape: [batch, sequence, 10], batch_layout: { kind: request_aligned, axis: 0 } }
+            alternate_features: { dtype: float32, shape: [batch, sequence, 6], batch_layout: { kind: request_aligned, axis: 0 } }
+            logits: { dtype: float32, shape: [batch, sequence, 4], batch_layout: { kind: request_aligned, axis: 0 } }
+            recurrent_prefixes: { dtype: float32, shape: [batch, sequence, 2], batch_layout: { kind: request_aligned, axis: 0 } }
+            token_history_out: { dtype: int64, shape: [batch, total_sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+          roles:
+            hidden: hidden_states
+            tap_5: hidden_states
+            tap_19: hidden_states
+            tap_33: hidden_states
+            tap_47: hidden_states
+            tap_61: hidden_states
+            logits: logits
+      proposer_component:
+        implementation: { kind: onnx, artifact: proposer.onnx.textproto }
+        ports:
+          inputs:
+            target_features: { dtype: float32, shape: [batch, sequence, 10], batch_layout: { kind: request_aligned, axis: 0 } }
+            noise_embeddings: { dtype: float32, shape: [batch, 8, 2], batch_layout: { kind: request_aligned, axis: 0 } }
+            masked_positions: { dtype: bool, shape: [batch, 8], batch_layout: { kind: request_aligned, axis: 0 } }
+            position_ids: { dtype: int64, shape: [batch, total], batch_layout: { kind: request_aligned, axis: 0 } }
+            attention_mask: { dtype: int64, shape: [batch, total], batch_layout: { kind: request_aligned, axis: 0 } }
+            output_projection: { dtype: float32, shape: [2, 4], batch_layout: { kind: shared } }
+            draft_history: { dtype: int64, shape: [batch, state_sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+          outputs:
+            candidate_tokens: { dtype: int64, shape: [batch, 8], batch_layout: { kind: request_aligned, axis: 0 } }
+            draft_history_out: { dtype: int64, shape: [batch, total_sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+    steps:
+      - kind: invoke
+        component: target_component
+        inputs: { tokens: request.tokens, recurrent: request.recurrent, token_history: request.history }
+        outputs:
+          hidden: target.hidden
+          tap_5: target.tap_5
+          tap_19: target.tap_19
+          tap_33: target.tap_33
+          tap_47: target.tap_47
+          tap_61: target.tap_61
+          combined_features: target.combined_features
+          alternate_features: target.alternate_features
+          logits: target.logits
+          recurrent_prefixes: target.recurrent_prefixes
+          token_history_out: target.token_history
+      - kind: invoke
+        component: proposer_component
+        inputs:
+          target_features: target.combined_features
+          noise_embeddings: package.noise
+          masked_positions: package.masked
+          position_ids: package.positions
+          attention_mask: package.attention
+          output_projection: package.output_projection
+          draft_history: request.history
+        outputs:
+          candidate_tokens: proposal.tokens
+          draft_history_out: proposal.draft_history
+    state:
+      recurrent:
+        contract: { dtype: float32, shape: [batch, 2], batch_layout: { kind: request_aligned, axis: 0 } }
+        scope: invocation
+        initializer: request.recurrent
+        recurrence: { kind: invariant }
+        management: runtime
+        release_boundary: invocation
+        service_group: recurrent
+      token_history:
+        contract: { dtype: int64, shape: [batch, state_sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+        scope: session
+        initializer: request.history
+        recurrence: { kind: invariant }
+        management: runtime
+        release_boundary: session
+        service_group: token_history
+      draft_history:
+        contract: { dtype: int64, shape: [batch, state_sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+        scope: session
+        initializer: request.history
+        recurrence: { kind: invariant }
+        management: runtime
+        release_boundary: session
+        service_group: draft_history
+    serving:
+      active: request.active
+      done: request.done
+      accepted_len: request.accepted_len
+      state_service:
+        groups:
+          recurrent:
+            kind: recurrent
+            layout: bf
+            update: { kind: replace }
+            capabilities: { rollback_positions: 7, snapshot: true, fork: true }
+            ports:
+              target_component:
+                recurrent: { input: recurrent, output: recurrent_prefixes }
+          token_history:
+            kind: full_attention
+            sequence_axis: 1
+            layout: batch_sequence
+            update: { kind: append }
+            capabilities: { rollback_positions: 7, snapshot: true, fork: true, cascade: [draft_history, recurrent] }
+            ports:
+              target_component:
+                token_history: { input: token_history, output: token_history_out }
+          draft_history:
+            kind: full_attention
+            sequence_axis: 1
+            layout: batch_sequence
+            update: { kind: append }
+            capabilities: { rollback_positions: 7, snapshot: true, fork: true, cascade: [token_history, recurrent] }
+            ports:
+              proposer_component:
+                draft_history: { input: draft_history, output: draft_history_out }
+speculative:
+  identity: onnx-genai.speculative
+  version: "1"
+  proposer: proposer_component
+  target: target_component
+  proposal_execution:
+    kind: dflash_flat_block
+    version: "1"
+    conditioning:
+      sources:
+        - { component: target_component, output: tap_5 }
+        - { component: target_component, output: tap_19 }
+        - { component: target_component, output: tap_33 }
+        - { component: target_component, output: tap_47 }
+        - { component: target_component, output: tap_61 }
+      proposer_input: target_features
+      combination: { kind: concatenate, axis: 2 }
+    block:
+      noise_embeddings_input: noise_embeddings
+      masked_positions_input: masked_positions
+      position_ids_input: position_ids
+      attention_mask_input: attention_mask
+      anchor_position: 0
+      first_candidate_position: 1
+      mask_token_id: 0
+    outputs:
+      candidate_tokens: candidate_tokens
+      verifier_logits: { component: target_component, output: logits }
+    shared_weights:
+      input_embedding: { component: target_component, table: token_embedding }
+      output_projection:
+        component: target_component
+        initializer: lm_head
+        proposer_input: output_projection
+        layout: hidden_vocabulary
+    accepted_prefix_state:
+      recurrent: { kind: prefix_snapshots, source: { component: target_component, output: recurrent_prefixes }, axis: 1 }
+      token_history: { kind: sequence, source: { component: target_component, output: token_history_out } }
+      draft_history: { kind: sequence, source: { component: proposer_component, output: draft_history_out } }
+    draft_private_state: [draft_history]
+    structure: { kind: base }
+  shared_weights:
+    - { component: target_component, initializer: token_embedding }
+    - { component: target_component, initializer: lm_head }
+  vocabulary: { kind: identical }
+  max_proposal_width: 7
+  distribution_preserving: true
+  verification:
+    target_output: { component: target_component, output: logits }
+    accepted_path: { kind: runtime, binding: accepted_prefix }
+  rollback_state: [recurrent, token_history, draft_history]

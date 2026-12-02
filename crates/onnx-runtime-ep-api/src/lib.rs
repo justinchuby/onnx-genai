@@ -74,12 +74,13 @@ pub use kernel::{
     HostAdmissionAttempt, HostAdmissionDecision, HostAdmissionRequirement, HostKernelData,
     HostKernelInput, HostKernelOutput, HostStringInput, HostWorkspaceOffer, Kernel,
     KernelConstantInput, KernelInput, KernelMatch, KernelShapeFacts, KernelSizedOutput,
-    KernelSizedOutputMetadata, KernelSizedOutputPolicy, KernelVariantSelection, OutputMetadata,
-    ResolvedWorkspace, ShapeEvolution, TensorMetadata, ViewOutput, WorkspaceAdmissionRequest,
-    WorkspaceCaptureSpan, WorkspaceExecutionPreparation, WorkspaceLifetime, WorkspacePlanning,
-    WorkspacePreparation, WorkspaceRequirement, WorkspaceTightFloor, WorkspaceView,
-    kernel_variant_tracing_enabled, kernel_worker_span, record_kernel_metrics,
-    record_kernel_variant_selection, record_kernel_variant_stage_selection, structural_input_bytes,
+    KernelSizedOutputMetadata, KernelSizedOutputPolicy, KernelVariantSelection, NodeRunState,
+    OutputMetadata, ResolvedWorkspace, ShapeEvolution, TensorMetadata, ViewOutput,
+    WorkspaceAdmissionRequest, WorkspaceCaptureSpan, WorkspaceExecutionPreparation,
+    WorkspaceLifetime, WorkspacePlanning, WorkspacePreparation, WorkspaceRequirement,
+    WorkspaceTightFloor, WorkspaceView, kernel_variant_tracing_enabled, kernel_worker_span,
+    record_kernel_metrics, record_kernel_variant_selection, record_kernel_variant_stage_selection,
+    structural_input_bytes,
 };
 pub use onnx_runtime_optimizer::OptimizationPass as OptimizerPass;
 pub use provider::{

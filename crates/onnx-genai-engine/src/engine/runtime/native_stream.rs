@@ -126,17 +126,7 @@ impl Engine {
         );
         NativeGenerationCursor::validate(&self.workflow)?;
         let mut options = request.options;
-        if options.speculative_mode.is_none()
-            && matches!(
-                self.speculative_mode,
-                SpeculativeMode::NgramSimple(_)
-                    | SpeculativeMode::NgramMap(_)
-                    | SpeculativeMode::NgramMod(_)
-                    | SpeculativeMode::PromptLookup { .. }
-            )
-        {
-            options.speculative_mode = Some(self.speculative_mode.clone());
-        }
+        self.resolve_native_speculation_options(&mut options);
         options.validate()?;
         reject_native_request_speculation(&options)?;
         self.apply_eos_defaults(&mut options)?;
@@ -189,11 +179,15 @@ impl Engine {
                 &prompt,
                 chain.allocation_scope().clone(),
             )?),
-            Some((NativeSpeculationKind::Mtp, _)) => anyhow::bail!(
-                "committed MTP blocks have no admitted resumable proposer participant; select --spec-type none for streaming"
-            ),
+            Some((NativeSpeculationKind::Draft, width)) => Some(crate::native_speculative::NativeSpeculativeExecution::draft(
+                self.native_proposer.as_ref().and_then(NativeProposerModel::as_draft).context("Native Draft request has no independently loaded draft_model; configure its actual decoder package before requesting Draft speculation")?.clone(), width,
+            )),
+            Some((NativeSpeculationKind::Mtp, width)) => Some(self.native_proposer.as_ref().and_then(NativeProposerModel::as_mtp)
+                .context("Native MTP streaming request has no loaded head; enable the package's declared proposer")?
+                .native_execution(width)?),
             None => None,
         };
+        let mut next_version = self.next_native_commit_version(id)?;
         let scheduled = self.admit_generate_request_with_scheduler(
             id,
             prompt.len(),
@@ -324,6 +318,10 @@ impl Engine {
                     .context("Native streaming lost its admitted physical quantum")?
                     .commit()
                     .context("commit Native streaming physical state")?;
+                self.native_sessions
+                    .get_mut(&id)
+                    .expect("exclusive Native quantum retains its owner")
+                    .commit_version = next_version;
                 let committed = prepared_quantum.commit(commit.finish(), physical)?;
                 let (history, map, events, continuation) = committed.into_parts();
                 let stamp = self.touch_native_session();
@@ -332,6 +330,7 @@ impl Engine {
                     .get_mut(&id)
                     .expect("the exclusive streaming response retains its admitted session");
                 state.tokens = history;
+                state.retained_execution = None;
                 if let Some(map) = map {
                     state.ngram_checkpoint = Some(map);
                 }
@@ -401,6 +400,7 @@ impl Engine {
                     .context("committed Native streaming session disappeared")?
                     .tokens
                     .clone();
+                next_version = self.next_native_commit_version(id)?;
                 turn = Some(NativeDecoderTurnParticipant::admit(
                     self,
                     NativeSessionTarget::Conversation(id),
@@ -579,7 +579,37 @@ mod tests {
         let left = left.native_session.as_mut().unwrap().snapshot_past()?;
         let right = right.native_session.as_mut().unwrap().snapshot_past()?;
         assert_eq!(left.len(), right.len());
-        assert_eq!(left.host_contents(), right.host_contents());
+        let actual = left.host_contents();
+        let expected = right.host_contents();
+        for (name, (shape, dtype, bytes)) in &actual {
+            if let Some((_, _, expected_bytes)) = expected.get(name)
+                && bytes != expected_bytes
+                && *dtype == onnx_runtime_ir::DataType::Float32
+                && bytes.len() == expected_bytes.len()
+            {
+                let mut different = 0usize;
+                let mut max_abs = 0f32;
+                let mut max_ulp = 0u32;
+                for (a, b) in bytes.chunks_exact(4).zip(expected_bytes.chunks_exact(4)) {
+                    let a = u32::from_le_bytes(a.try_into()?);
+                    let b = u32::from_le_bytes(b.try_into()?);
+                    different += usize::from(a != b);
+                    max_abs = max_abs.max((f32::from_bits(a) - f32::from_bits(b)).abs());
+                    let ordered = |x: u32| {
+                        if x & (1 << 31) != 0 {
+                            !x
+                        } else {
+                            x | (1 << 31)
+                        }
+                    };
+                    max_ulp = max_ulp.max(ordered(a).abs_diff(ordered(b)));
+                }
+                eprintln!(
+                    "NGRAM_KV_DIAGNOSTIC port={name} shape={shape:?} different={different} max_abs={max_abs} max_ulp={max_ulp}"
+                );
+            }
+        }
+        assert_eq!(actual, expected);
         assert_eq!(left.cpu_kv_snapshot(), right.cpu_kv_snapshot());
         Ok(())
     }
@@ -1652,6 +1682,8 @@ mod tests {
                 }
                 let forwards = Arc::new(AtomicUsize::new(0));
                 let observed = forwards.clone();
+                let verifier_blocks = Arc::new(AtomicUsize::new(0));
+                let completed_verifiers = verifier_blocks.clone();
                 let fail_forward = mode == "forward";
                 let cancel_verifier = mode == "verify_cancel";
                 let cancelled = Arc::new(AtomicBool::new(false));
@@ -1661,17 +1693,17 @@ mod tests {
                 })
                 .with_checkpoint(move |boundary| {
                     if boundary == GenerationBoundary::AfterDecoderForward {
-                        let number = observed.fetch_add(1, Ordering::SeqCst) + 1;
+                        observed.fetch_add(1, Ordering::SeqCst);
                         anyhow::ensure!(
-                            !fail_forward || number != 2,
+                            !fail_forward || completed_verifiers.load(Ordering::SeqCst) == 0,
                             "intentional second block Native forward fault"
                         );
                     }
-                    if cancel_verifier
-                        && boundary == GenerationBoundary::AfterVerifier
-                        && observed.load(Ordering::SeqCst) == 2
-                    {
-                        cancelled.store(true, Ordering::Release);
+                    if boundary == GenerationBoundary::AfterVerifier {
+                        let block = completed_verifiers.fetch_add(1, Ordering::SeqCst) + 1;
+                        if cancel_verifier && block == 2 {
+                            cancelled.store(true, Ordering::Release);
+                        }
                     }
                     Ok(())
                 })
@@ -1712,8 +1744,8 @@ mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(
                     ids,
-                    vec![cycle[0], cycle[1], cycle[2], cycle[0]],
-                    "N=1 M=2 accepts guaranteed + two copied tokens + bonus"
+                    vec![cycle[0], cycle[1], cycle[2]],
+                    "sequential N=1 M=2 emits its guaranteed seed and two actually verified copies; the final selected token stays pending"
                 );
                 assert!(
                     engine.last_speculative_stats().accepted_tokens > 1,
@@ -1740,8 +1772,12 @@ mod tests {
                 let mut expected_history = prompt.clone();
                 expected_history.extend_from_slice(&ids);
                 assert_eq!(logical.as_ref(), expected_history.as_slice());
-                let mut oracle =
-                    cycle_physical_oracle(root.path(), cycle, named, &prompt, 3, 3, false)?;
+                let mut oracle = cycle_physical_oracle(root.path(), cycle, named, &prompt, 2)?;
+                eprintln!(
+                    "NGRAM_TRANSACTION_BOUNDARY mode={mode} named={named} cursor={} oracle={}",
+                    engine.native_session.as_ref().unwrap().current_len(),
+                    oracle.native_session.as_ref().unwrap().current_len()
+                );
                 same_physical_state(&mut engine, &mut oracle)?;
                 assert!(
                     engine.take_committed_workflow_publications().is_empty(),
@@ -1752,10 +1788,19 @@ mod tests {
                 continuation.push(token);
                 let mut retry = request(continuation, 1, false);
                 retry.options.speculative_mode = Some(SpeculativeMode::None);
+                let mut resumed_ids = match &retry.prompt {
+                    GeneratePrompt::TokenIds(tokens) => tokens.clone(),
+                    _ => anyhow::bail!("synthetic continuation must retain exact token ids"),
+                };
                 let actual = match session {
                     Some(id) => engine.generate_in_session(id, retry.clone())?,
                     None => engine.generate(retry.clone())?,
                 };
+                assert_eq!(
+                    actual.prefix_cache_hit_len,
+                    prompt.len() + ids.len() - 1,
+                    "explicit None is a warm continuation, not an implicit cold replay: mode={mode} named={named}"
+                );
                 let control = match reference_session {
                     Some(id) => reference.generate_in_session(id, retry)?,
                     None => reference.generate(retry)?,
@@ -1767,7 +1812,37 @@ mod tests {
                     .native_session
                     .as_mut()
                     .unwrap()
-                    .decode(&[cycle[0], token], past)?;
+                    .decode(&[cycle[2], token], past)?;
+                eprintln!(
+                    "NGRAM_TRANSACTION_BOUNDARY mode={mode} named={named} cursor={} oracle={}",
+                    engine.native_session.as_ref().unwrap().current_len(),
+                    oracle.native_session.as_ref().unwrap().current_len()
+                );
+                same_physical_state(&mut engine, &mut oracle)?;
+                resumed_ids.extend_from_slice(&actual.token_ids);
+                resumed_ids.push(token);
+                let before_resume = engine.native_session.as_ref().unwrap().current_len();
+                let resume_request = request(resumed_ids.clone(), 3, false);
+                let resumed = match session {
+                    Some(id) => engine.generate_in_session(id, resume_request.clone())?,
+                    None => engine.generate(resume_request.clone())?,
+                };
+                let expected = match reference_session {
+                    Some(id) => reference.generate_in_session(id, resume_request)?,
+                    None => reference.generate(resume_request)?,
+                };
+                assert_eq!(
+                    resumed.prefix_cache_hit_len, before_resume,
+                    "re-enabled proposer must continue the real target prefix: mode={mode} named={named}"
+                );
+                assert!(engine.last_speculative_stats().verification_steps > 0);
+                assert_eq!(resumed.token_ids, expected.token_ids);
+                assert_eq!(resumed.text, expected.text);
+                let native = oracle.native_session.as_mut().unwrap();
+                native.decode(&resumed_ids[before_resume..], before_resume)?;
+                for &selected in resumed.token_ids.iter().take(resumed.token_ids.len() - 1) {
+                    native.decode(&[selected], native.current_len())?;
+                }
                 same_physical_state(&mut engine, &mut oracle)?;
             }
         }
@@ -1850,9 +1925,12 @@ mod tests {
                     if boundary == GenerationBoundary::AfterDecoderForward {
                         observed.fetch_add(1, Ordering::SeqCst);
                     }
-                    // Verification may release earlier forward scratch. Apply
-                    // real quota pressure after that work and before selection.
-                    if boundary == GenerationBoundary::AfterVerifier {
+                    // After the first real verifier forward, a selected token still
+                    // needs its admitted text payload. Refuse that work before
+                    // any provisional event can reach the durable batch.
+                    if boundary == GenerationBoundary::AfterDecoderForward
+                        && observed.load(Ordering::SeqCst) == 2
+                    {
                         let available = scope
                             .memory_governor()
                             .available(onnx_runtime_memory_api::Tier::Host);
@@ -1885,7 +1963,11 @@ mod tests {
                     &mut sink,
                 )
                 .expect_err("real governed pressure after forward must refuse unpublished work");
-            assert_eq!(forwards.load(Ordering::SeqCst), 1, "{error:#}");
+            assert_eq!(
+                forwards.load(Ordering::SeqCst),
+                2,
+                "prefill plus one real one-token verifier forward must precede pressure: {error:#}"
+            );
             let diagnostic = format!("{error:#}");
             assert!(
                 diagnostic.contains("shared Host/process capacity before allocation")
@@ -1968,7 +2050,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn metadata_mtp_default_stream_stays_single_token_and_explicit_none_disables_proposer_execution()
+    fn metadata_mtp_explicit_none_stream_stays_single_token_and_disables_proposer_execution()
     -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         ngram_fixture::copy_tree(
@@ -1994,11 +2076,13 @@ mod tests {
         let mut enabled = load(true)?;
         let mut disabled = load(false)?;
         assert!(
-            enabled.mtp.is_some() && matches!(enabled.speculative_mode, SpeculativeMode::Mtp(_)),
+            enabled.native_proposer.is_some()
+                && matches!(enabled.speculative_mode, SpeculativeMode::Mtp(_)),
             "the control must actually auto-load a declared MTP head"
         );
         assert!(
-            disabled.mtp.is_none() && disabled.speculative_mode == SpeculativeMode::None,
+            disabled.native_proposer.is_none()
+                && disabled.speculative_mode == SpeculativeMode::None,
             "explicit none must disable auto-loading, not merely hide its counters"
         );
         let generation = request(vec![0, 1], 3, false);
@@ -2019,9 +2103,11 @@ mod tests {
             reserve_count: 0,
             fail_at: None,
         };
+        let mut explicit_none = generation;
+        explicit_none.options.speculative_mode = Some(SpeculativeMode::None);
         let actual = enabled.generate_committed_batches_with_tool_policy_sink(
             None,
-            generation,
+            explicit_none,
             ToolCallPolicy::Disabled,
             StreamingGenerationControl::new(),
             None,
@@ -2032,7 +2118,7 @@ mod tests {
         assert_eq!(
             enabled.last_speculative_stats(),
             SpeculativeStats::default(),
-            "ordinary streaming must not silently select unsupported MTP block commits"
+            "explicit none must not execute an automatically loaded MTP proposer"
         );
         let batches = batches.lock().unwrap();
         assert_eq!(
@@ -2044,7 +2130,7 @@ mod tests {
         );
         assert!(
             batches.iter().all(|batch| batch.len() <= 1),
-            "unchanged MTP-model ordinary streaming retains M=1 durability"
+            "explicit-none streaming retains its single-token durable boundary"
         );
         Ok(())
     }
@@ -2402,6 +2488,7 @@ mod tests {
         let ids = ngram_fixture::build_cycle(
             root.path(),
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+            ["tok22", "tok23", "tok24"],
         )?;
         Ok((root, ids))
     }
@@ -2413,9 +2500,7 @@ mod tests {
         cycle: [TokenId; 3],
         named: bool,
         prompt: &[TokenId],
-        verify_width: usize,
-        retained: usize,
-        rewrite_last: bool,
+        materialized: usize,
     ) -> anyhow::Result<Engine> {
         let mut oracle = ngram_engine(root, false)?;
         if named {
@@ -2427,18 +2512,8 @@ mod tests {
         let native = oracle.native_session.as_mut().unwrap();
         let past = native.current_len();
         native.decode(&prompt[past..], past)?;
-        let draft = cycle
-            .iter()
-            .copied()
-            .cycle()
-            .take(verify_width)
-            .collect::<Vec<_>>();
-        native.decode_verify(&draft, prompt.len())?;
-        if rewrite_last {
-            native.rewind(prompt.len() + retained - 1)?;
-            native.decode(&draft[retained - 1..retained], prompt.len() + retained - 1)?;
-        } else if retained < verify_width {
-            native.rewind(prompt.len() + retained)?;
+        for index in 0..materialized {
+            native.decode(&[cycle[index % cycle.len()]], prompt.len() + index)?;
         }
         Ok(oracle)
     }
@@ -2553,18 +2628,10 @@ mod tests {
             );
             assert_eq!(
                 engine.native_session.as_ref().unwrap().current_len(),
-                history.len(),
-                "physical rejected suffix must be gone at the exact retained stop boundary: {mode}"
+                history.len() - 1,
+                "the final selected token remains pending at the exact retained stop boundary: {mode}"
             );
-            let mut oracle = cycle_physical_oracle(
-                root.path(),
-                ids,
-                true,
-                &prompt,
-                if mode == "context" { 2 } else { 3 },
-                2,
-                mode != "context",
-            )?;
+            let mut oracle = cycle_physical_oracle(root.path(), ids, true, &prompt, 1)?;
             same_physical_state(&mut engine, &mut oracle)?;
             drop(batches);
             history.push(ids[0]);
@@ -2582,9 +2649,36 @@ mod tests {
                 .native_session
                 .as_mut()
                 .unwrap()
-                .decode(&[ids[0]], past)?;
+                .decode(&[ids[1], ids[0]], past)?;
             same_physical_state(&mut engine, &mut oracle)?;
         }
+        Ok(())
+    }
+    #[test]
+    fn native_explicit_cold_recomputes_the_full_prompt_after_a_warm_none_continuation()
+    -> anyhow::Result<()> {
+        let (root, cycle) = ngram_cycle_fixture()?;
+        let mut engine = ngram_engine(root.path(), false)?;
+        let prompt = cycle.iter().copied().cycle().take(6).collect::<Vec<_>>();
+        let warm = engine.generate(request(prompt.clone(), 3, false))?;
+        let mut continuation = prompt;
+        continuation.extend_from_slice(&warm.token_ids);
+        continuation.push(cycle[0]);
+        let mut cold = request(continuation.clone(), 1, true);
+        cold.options.speculative_mode = Some(SpeculativeMode::None);
+        let result = engine.generate(cold)?;
+        assert_eq!(
+            result.prefix_cache_hit_len, 0,
+            "explicit cold_start still discards target prefix reuse"
+        );
+        let mut oracle = ngram_engine(root.path(), false)?;
+        oracle
+            .native_session
+            .as_mut()
+            .unwrap()
+            .decode(&continuation, 0)?;
+        assert_eq!(result.retained_cache_tokens, continuation.len());
+        same_physical_state(&mut engine, &mut oracle)?;
         Ok(())
     }
 }

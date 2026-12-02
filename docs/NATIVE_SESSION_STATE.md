@@ -3,8 +3,8 @@
 The Native engine can save and restore its committed host-owned decoder state,
 including across engine instances and server restarts. Enable
 `EngineConfig.native_state_files = NativeStateFilePolicy::Required` when loading
-the model. `WhenSupported` enables files only for supported decoders and lets
-unrelated workflow/reference models load normally; `Disabled` is the default. This opts into a
+the model. `WhenSupported` enables files only for supported decoder or ordinary Native CPU
+workflow profiles and lets unsupported workflow/reference models load normally; `Disabled` is the default. This opts into a
 load-time SHA-256 content identity; the default remains disabled and does not
 hash model weights for this feature. Model package artifacts must remain
 immutable during loading, as required by the runtime's weight mappings.
@@ -17,9 +17,35 @@ file and restores it into an existing destination. Both return
 the encoded byte count. A selected final token can still be pending; loading a
 file preserves that distinction and does not evaluate the saved prompt again.
 
+The ordinary Native-core frame includes every loaded independent Native MTP or
+Draft participant even when the request used explicit speculation `None`. MTP
+kernels retain their declared proposal-local or session-retained lifetime;
+Draft files preserve its private prefix, KV, conditioning, cached logits and
+semantic kernels. Missing, foreign or extra proposer inventories fail before
+the first target payload byte. Unsupported auxiliary backends and Eagle profiles
+still require their own complete Native participant rather than being omitted.
+
 For shared payload owners, fallible snapshots and the remaining memory-accounting
 boundaries, see [Generation payload ownership](memory/GENERATION_PAYLOAD_OWNERSHIP.md).
 State-file support alone does not establish complete Host or worker governance.
+Fresh Host past-map/tensor copies and CPU binding names/shapes carry
+independent admissions from the owning Engine governor and process manager.
+Borrowed restore admits new copies; owned restore moves the actual retained map
+and tensor owners and drops snapshot-only CPU/node/header backing. In-place CPU
+logical-length updates preserve their existing shape allocation. Partial growth
+keeps every old or successfully replaced binding funded; retry reuses completed
+growth. Optional in-place eligibility reads graph/I/O metadata before reserving
+or allocating its state inventory.
+
+These descriptor admissions do not opt ordinary target activation payloads into
+a new allocation profile. Governed auxiliary buffers keep their existing actual
+allocator/process owners; the ordinary target still uses its configured payload
+policy and conservative legacy snapshot quota. Imported read-container,
+canonical/generated and parsed-manifest grants remain distinct and live until
+their last backing owner; the read quota is not a claim of exact allocator/RSS
+reconciliation. Worker-wide publication tables/keys and complete ordinary Host
+payload governance remain separate unfinished work.
+
 
 The content identity covers the ONNX model, referenced external weight regions
 (including nested graphs, sparse tensors and local functions), external compiled
@@ -36,9 +62,12 @@ one engine ownership generation; verified files can cross those boundaries.
 `NativeStateFileLimits` defaults to 4 GiB per file, 16 MiB per manifest, and
 1,048,576 logical tokens. The engine also applies its model context ceiling.
 Callers can choose explicit tighter or larger file bounds; host memory admission
-still applies. Input metadata, payload copies and CPU row descriptors reserve
-memory before allocation. Retained imported state owns its leases until restored
-or dropped. Insufficient headroom fails without changing live state.
+still applies. Parsed manifests, captured snapshot descriptors, payload buffers
+and decoded CPU-row inventories reserve memory before allocation. Imported payload, canonical/generated metadata and
+parsed-manifest grants survive live restore, capture and retained-owner switches.
+A fresh complete capture replaces the prior legacy snapshot quota with its own
+quota; it does not build an unbounded chain of operation-history charges. Grants
+are released after their backing and the last shared state owner. Insufficient headroom fails without changing live state.
 
 A restore validates the complete tensor inventory, names, dtypes, ranks, static
 geometry, KV cursors, declared compressed-record/carry contracts, hidden width
@@ -50,8 +79,8 @@ CPU in-place KV storage can grow to fit saved live rows while preserving its
 previous content. Unused capacity is not serialized.
 
 The codec requires a host-state Native decoder on a little-endian machine.
-Device-owned state and interpreted workflow state do not yet expose the required
-portable participant. Enabling the flag for an unsupported executor fails at
+Device-owned decoder state needs its explicit portable participant. Ordinary
+interpreted Native CPU workflows use the separate workflow file API below. Enabling the flag for an unsupported executor fails at
 load; it is never silently ignored. An inactive logical token history is not an
 executable cache and cannot be exported through this API.
 
@@ -63,9 +92,9 @@ finish the write and any required sync, then publish it atomically. An I/O error
 can leave a partial writer output, while the live conversation is unchanged.
 The reader must supply one finite file; trailing data is rejected.
 
-The v2 encoding is `NXRTST02`, a 32-byte model identity, little-endian u64 manifest
+The complete Native-core v1 encoding is `NXRTNC01`, a 32-byte model identity, little-endian u64 complete-manifest
 and payload lengths, a strict JSON layout manifest, contiguous tensor/live-row
-payloads, and a SHA-256 checksum over everything preceding the checksum. This is
+named conditioning offsets/values and semantic-node codec payloads, and a SHA-256 checksum over everything preceding the checksum. This is
 an nxrt format; llama.cpp binary prompt-cache files are not interchangeable.
 The checksum detects corruption; model identity checks compatibility, not an
 artifact producer's identity.
@@ -104,3 +133,229 @@ file to 4 GiB, the directory to 16 GiB and entries to 128; configure these with
 files. These bounds include other directory entries, so use a dedicated
 directory. A process crash may leave a staging file, counted against the bounds;
 remove it while the server is stopped after checking its provenance.
+
+
+## Logical kernel state in control-flow bodies
+
+A semantic node belongs to its lexical graph scope, independently of the
+shape-specialized kernel or `If`/`Loop`/`Scan` plan executing it. The root Session
+retains the complete scope tree, including branches not yet executed. Changing
+input widths, evicting a compiled child plan, or evicting an outer plan therefore
+does not reset the inner node's stream. Provider factories declare participants
+before concrete shapes are available. Compiled mutable nodes must preserve their
+source node identity and codec schema; an undeclared mutable rewrite is rejected
+with its node context rather than acquiring an unrelated state owner.
+
+`NodeExecutionStatePath` contains ordered graph steps, each with an owning
+`NodeId` and a typed `GraphAttribute` name/optional list index, followed by the
+leaf `NodeId`. Repeated leaf IDs or names in sibling bodies are distinct.
+`NodeExecutionStateGraphStep` and the Session visitor API expose that structure
+without flattening it into strings. Native-core v1 manifests encode the graph steps
+as `graphs: [{owner, attribute, index}, ...]` beside the leaf `node`, `schema` and
+payload byte count. A literal attribute name containing brackets is not an
+ordered `GRAPHS` element. The entire loaded participant list and path/schema
+identity are checked before tensor or codec payload reads. Native import validates
+codec payloads before live writes. Errors preserve the exact path and original cause.
+
+The shared registry retains the complete owning `Arc<dyn NodeRunState>`, including
+any provider funding wrapper. Compiled plans only borrow it; they do not detach
+an inner `Any` value, reconstruct an allocator, or implicitly transfer device
+state. Ordinary provider fallback can still occur before semantic state exists.
+Mixed-provider child execution preserves its ordinary placement path and marks
+the logical child unavailable for portable capture; the parent checks that marker
+before lending any codecs. Changing the logical scope's provider does not certify
+portable state on the new owner: mixed-provider transfer, opaque graph-kernel inventories and inline/verify
+sibling provenance still need their explicit participants.
+
+Initialized unseeded streams preserve their actual key and counter, without
+re-seeding on a request or on restore. A not-yet-initialized unseeded branch still
+has future OS entropy: these tests do not claim that two later cold executions
+will draw the same future key. Explicitly seeded unseen branches have a stable
+initial boundary. The maintained tests exercise actual CPU If/Loop/Scan
+execution, multi-level plan eviction, same/fresh-Session continuation, initialized
+unseeded continuation and a real Native nested-file decoder. These nested-kernel tests alone do not establish complete workflow files,
+all devices, every model or global RSS accounting.
+
+Native semantic codec payloads use `ProcessorArray<u8>` with an explicit
+`ProcessorAllocationScope` from the decoder or workflow component governor's
+actual Host authority and process manager. Admission happens before capture,
+initial-state construction, cloning, or imported payload reads. The array retains
+its original scope through owner changes and after its source Session is dropped;
+fallible clones pay that same policy. This does not globally change ordinary
+activation allocators or establish whole-worker/RSS accounting. Complete byte
+reports still include codec bytes, while legacy outer snapshot/file leases omit
+those separately funded bytes to avoid charging them twice.
+
+Commit-only callback delivery uses a shared typed committed-output error. Its
+count comes from the actual committed token output; conversation lengths use the
+committed authored cell when present. A transport failure after semantic commit
+keeps both executable kernel progression and the public logical position.
+
+Every named workflow turn now binds a live incarnation and committed version,
+including tensor/effect/component-only turns without authored session cells.
+Generic and DFlash execution take the same exclusive named lease and prepare a
+checked version advance before forwarding. Publication only updates an existing
+slot. Failure/cancellation leaves that committed stamp unchanged. Reset advances
+it; final close releases the slot, and a new raw binding receives a distinct
+opaque origin so old zero-version plans cannot revive. Closing an exhausted
+counter remains possible without retaining a per-closed-session tombstone.
+Fork positions use actual committed token facts or the authored conversation;
+they never substitute the turn version for a logical token count.
+
+A replacement uses one pre-admitted version token shared by map installation and
+its caller. The token owns the destination's named lease and fresh local origin;
+all arithmetic, keys and table capacity are prepared before live publication.
+An unpublished token drops only its own provisional slot and preserves an old
+committed stamp. Reset and fork use this authority, and portable restore
+consumes the same token without trusting an epoch from the input file.
+
+## Generic Native CPU workflow files
+
+An ordinary interpreted Native CPU workflow can opt into the same load policy,
+using its separate `Engine::write_workflow_session_state(session, writer, limits)`
+and `Engine::restore_workflow_session_state(destination, reader, limits)` APIs.
+`WorkflowStateFileSummary.logical_tokens` comes from actual Engine accounting.
+`materialized_tokens` is `None`: a workflow turn count, authored cell size, or
+logical conversation length does not declare a physical cache cursor. This API
+does not enable server slots or change `endpoint_slots`.
+
+The finite `NXRTWF01` format contains every required committed semantic cell,
+all declared effect domains, output stream heads/cursors/lineage/closure and
+payloads, and the complete Native component semantic-node inventory. Lexical
+node paths distinguish nested graph attributes and sibling bodies that reuse
+local node identities; unexecuted branches remain in the inventory. Payloads
+retain their actual Host/process allocation authority. Derived execution plans
+are rebuilt locally rather than serialized as version or ownership authority.
+
+Identity is fixed at package load from every declared component's actual graph
+artifacts and referenced weights/context payloads, semantic metadata, actual
+loaded shared and component tokenizers and EOS facts, and the current Native CPU
+Model precision profile. Changing files after loading cannot relabel that loaded
+worker. A newly loaded incompatible package refuses the file immediately after
+the header, before manifest/payload admission.
+
+`WorkflowStateFileLimits` separately bounds total bytes (default 4 GiB), manifest
+bytes (16 MiB), inventory entries (1,048,576), and logical tokens (1,048,576).
+These are finite format bounds, not replacement memory quotas. The reader admits
+manifest construction and aligned payloads against the actual Host/process
+scope, checks unique complete inventories and declared tensor contracts, verifies
+the checksum and exact EOF, and only then prepares local replacement authority.
+A rejected file releases its admissions without publishing any participant.
+
+A successful restore installs the imported component capsule as a dormant local
+owner. Replacing the active target invalidates its former physical ownership;
+the next turn materializes the imported capsule through the existing component
+transaction. A different active conversation remains unchanged. The destination
+receives the local checked next version and a fresh incarnation through the
+single pre-admitted replacement token; no file epoch can authorize an old plan.
+Reset and close release imported metadata and payload admissions.
+
+Both APIs take streams rather than paths. Callers must stage writes, finish any
+required synchronization, then atomically publish their file. Failed I/O can
+leave partial writer output but does not change the live conversation. Decoder
+`NXRTST03` files and workflow `NXRTWF01` files have distinct participant contracts
+and are not interchangeable with each other or llama.cpp binary prompt caches.
+
+This profile requires complete ordinary Native CPU participants on a
+little-endian host. Adapter services, speculative workflows, execution islands,
+device-owned participants and other provider transfers remain unsupported until
+their complete portable contracts exist. `Required` refuses unsupported packages
+at load; `WhenSupported` leaves file operations unavailable while permitting
+ordinary inference. These tests do not establish all models, devices, global
+activation admission or whole-process RSS accounting.
+
+Implicit legacy outputs can legitimately emit both events and materialized
+values on the same stream. Their event sequence is independent of the
+materialized head/cursor/lineage and survives files, fork and abort baselines.
+Declared event and revision families retain their own canonical allocators.
+Stored payloads are the actual committed publication heads, including append
+chunks; the file is not a history of every previously delivered event or chunk.
+The same loaded workflow's emit contracts validate chunk geometry. Per-turn SSA
+append buffers reset with each turn; worker transaction identifiers remain local
+authority and are not imported. The declared effect cursor is preserved; an
+external harness remains responsible for external service state and effects.
+
+## In-process Native core forks
+
+`Engine::prepare_session_fork` takes a mutable engine borrow to capture an actual
+committed Native boundary. `Engine::fork_session` publishes a new inactive logical
+conversation from that plan. Preparation accepts the source's current logical
+position, including a selected final token which is not yet KV-materialized;
+historical token positions require a complete checkpoint and are rejected.
+Neither operation executes saved tokens to approximate kernel state.
+
+Host-state decoders retain complete dormant boundaries during owner switches.
+Ordinary graphs without declared semantic node participants may discard that
+advisory cache on an explicit Host-tier capacity refusal and keep their existing
+ordinary replay path. Required semantic-owner capture is admitted before a cold
+turn receives reset-on-abort authority. Refusing that capture leaves the old live
+boundary intact; buffered and committed-stream requests emit no token, release
+temporary Host ledger grants and can retry after headroom returns. This is ledger
+admission behavior, not a claim about whole-process physical memory.
+A new inactive fork then refuses the missing capsule; it
+never replays tokens to manufacture a fork. An already prepared plan retains its
+actual funded boundary independently. Other capture/codec failures propagate. A boundary contains the tensor/CPU KV rows,
+recurrent or compressed carries, immutable hidden owner, typed semantic node
+payloads and request-conditioning identity. Its physical decoder/provider origin
+must match at publication and restore. Restoring copies into the live mutable
+decoder. Multiple dormant children can share one immutable funded boundary: its
+original lease and separately governed payload owners remain alive until the
+last owner drops. Sharing does not duplicate the charge or alias mutable RNG/KV.
+
+Each logical Native generation has an independent checked semantic commit
+version. Actual physical commits advance it even for equal-length/no-emission
+turns and before callback delivery. Reset/restore changes the logical generation.
+Publication rejects changed, closed, poisoned or foreign sources and changed
+provider ownership. Read-only captures and LRU touches do not advance that
+semantic version. A full conversation limit refuses publication before a child
+exists; forking never evicts its source or another existing conversation.
+
+This participant covers the Native core, derived ngram caches (cold on the
+child), and the loaded Native MTP head's complete semantic kernel state. Local
+capture, restore, fork and owner switching retain the actual head state and its
+original Host/process funding. By default, proposal-local MTP resets both its
+private KV and its complete kernel state to the declared initial boundary on
+every proposal outcome. Metadata can explicitly declare
+`kernel_state_lifetime: session_retained` to preserve the successful kernel
+attempt stream across that logical session; private KV still follows its own
+`state` contract. Omission preserves accepted-prefix semantics when that state
+is declared. Accepted-prefix alignment requires an explicit participant and is
+not implemented by guessing one.
+
+An explicit request mode `none` keeps the target's real warm prefix and executes
+no head work. Reenabling a proposer preserves its own closed boundary; fork
+copies that actual boundary even while it is behind the target. Only an
+explicit `cold_start` forces full-prompt target recomputation.
+
+Default Native target verification executes only successive actually selected
+inputs. A selected final token remains pending, including at stop/output limits.
+A package can declare `model.target_verification: prefix_equivalent` to admit
+batched verification; absence of semantic node state alone is no such proof.
+Unprojectable participants retain the sequential path. Provisional token events
+remain funded and private until the verifier checkpoint succeeds.
+
+Native-core files include every loaded supported Native MTP and independent
+Draft participant. Eagle and device profiles still require their own complete
+Native participants in this checkpoint; an unsupported loaded participant is
+rejected before consuming or writing a header. Accepted-prefix private-cache
+and kernel alignment remain unfinished functionality, preserving the metadata's
+original semantics rather than silently converting it to proposal-local state.
+Device-owned state without an admitted complete snapshot is
+also rejected; no implicit device copy or token replay substitutes for state.
+These are current boundaries, not complete proposer/provider or whole-worker
+memory-accounting acceptance.
+
+The HTTP `POST /v1/sessions/{source}/fork` route publishes a child without LRU
+eviction. The worker retains the actual source lease while a typed publication
+acknowledgement is pending. Committing it follows registry publication; dropping
+it makes the worker close the unpublished child before releasing the source,
+without depending on an async cleanup future that could be cancelled.
+A full Engine or server session bound returns 429 and keeps existing
+conversations. Registry refusal closes the unpublished worker child and refunds
+its reservation, so closing an unused session permits a later retry.
+
+### Unannotated ONNX control flow
+
+Portable workflow support does not require extra intermediate ONNX `value_info` declarations. For example, explicit `Squeeze` axes can infer `Bool [batch]` to scalar `Bool []` even when `batch` is symbolic. The actual squeezed extent must still be one at execution: a zero retained dimension does not waive this requirement. Both ordinary execution and cross-worker file continuation are checked with the original unannotated seeded If fixture; deterministic If and Loop fixtures also have independent official ONNX checking, shape inference and reference values.
+
+An unresolved element type now names the actual value and `Undefined` dtype and explains the type-inference remedy. It is distinct from an unrepresentable tensor size or storage geometry.

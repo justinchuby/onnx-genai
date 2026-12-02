@@ -3940,6 +3940,109 @@ impl ExternalCapacityReservation {
         self.bytes
     }
 
+    /// Transfer a pre-admitted share without claiming or refunding Host or
+    /// process capacity. Each returned owner settles only its own remaining
+    /// bytes. A rejected split leaves the original owner and both ledgers intact.
+    pub fn split_off(&mut self, bytes: u64) -> Result<Self, AllocationTransactionError> {
+        let invalid = |reason: String| AllocationTransactionError::Step {
+            stage: "split existing external capacity",
+            reason: Arc::from(reason),
+        };
+        if bytes > self.bytes {
+            return Err(invalid(format!(
+                "requested {bytes} bytes from an owner of {} bytes; split no more than the remaining reservation",
+                self.bytes
+            )));
+        }
+        if self
+            ._grant
+            .as_ref()
+            .is_some_and(|lease| lease.bytes() < bytes)
+            || self
+                ._process
+                .as_ref()
+                .is_some_and(|lease| lease.bytes < bytes)
+        {
+            return Err(invalid(
+                "the retained authority/process grant is smaller than the requested share; keep the original reservation and repair its funding invariant".into(),
+            ));
+        }
+        let manager = self.manager.clone();
+        let id = manager.inner.next()?;
+        let registration = manager
+            .inner
+            .registration_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = manager.inner.lock_state();
+        let closed = if !state
+            .authority_views
+            .contains_key(&self._authority.binding_identity())
+        {
+            Some("authority")
+        } else if !state.holders.contains_key(&self._holder.id()) {
+            Some("holder")
+        } else {
+            None
+        };
+        if let Some(registration) = closed {
+            return Err(AllocationTransactionError::ExternalRegistrationClosed {
+                authority: self._authority.identity(),
+                holder: self._holder.id(),
+                registration,
+            });
+        }
+        state.external_capacities.try_reserve(1).map_err(|error| invalid(format!(
+            "cannot reserve one reservation record: {error}; release bookkeeping capacity and retry without discarding the original owner"
+        )))?;
+        let mut record = state.external_capacities.get(&self.id).cloned().ok_or_else(|| invalid(
+            "the original reservation record is missing; keep its owner alive and report the inconsistent manager state".into()
+        ))?;
+        let process_bytes = self._process.as_ref().map_or(0, |_| bytes);
+        if record.bytes != self.bytes || record.process_reserved_bytes < process_bytes {
+            return Err(invalid(
+                "the original record disagrees with its capacity owner; keep the owner and report the inconsistent ledger".into(),
+            ));
+        }
+        // MemoryLease::split_off only transfers credit; it never invokes an
+        // admission/refund callback. All fallible checks precede either split.
+        let grant = self
+            ._grant
+            .as_mut()
+            .map(|lease| lease.split_off(bytes))
+            .transpose()?;
+        let process = self._process.as_mut().map(|lease| {
+            lease.bytes -= bytes;
+            ProcessQuotaLease {
+                quota: Arc::clone(&lease.quota),
+                tier: lease.tier,
+                bytes,
+            }
+        });
+        self.bytes -= bytes;
+        let original = state
+            .external_capacities
+            .get_mut(&self.id)
+            .expect("the exclusively borrowed reservation remains registered while splitting");
+        original.bytes = self.bytes;
+        original.process_reserved_bytes -= process_bytes;
+        record.id = id;
+        record.bytes = bytes;
+        record.process_reserved_bytes = process_bytes;
+        state.external_capacities.insert(id, record);
+        drop(state);
+        drop(registration);
+        Ok(Self {
+            id,
+            bytes,
+            _grant: grant,
+            _process: process,
+            _authority: self._authority.clone(),
+            _holder: self._holder.clone(),
+            manager,
+        })
+    }
+
     /// Return unused capacity after the corresponding backing has been freed,
     /// retaining the rest of this already-admitted owner without a new claim.
     /// Returns the amount actually returned, capped at this owner's capacity.

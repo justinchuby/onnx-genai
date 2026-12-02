@@ -1,0 +1,8 @@
+ir_version: 8
+opset_import { domain: "" version: 18 }
+graph { name: "symbolic_squeeze_zero_retained_dimension"
+input { name: "x" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_value: 0 } } } } }
+output { name: "y" type { tensor_type { elem_type: 1 shape { dim { dim_value: 0 } } } } }
+initializer { name: "axes" data_type: 7 dims: 1 int64_data: 0 }
+node { op_type: "Squeeze" name: "zero_element_axis_check" input: "x" input: "axes" output: "y" }
+}

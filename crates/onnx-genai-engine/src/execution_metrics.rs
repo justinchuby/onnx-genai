@@ -1170,6 +1170,7 @@ mod tests {
         let ids = cycle_decoder::build_cycle(
             root.path(),
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+            ["tok22", "tok23", "tok24"],
         )?;
         let engine = crate::Engine::from_dir(
             root.path(),
@@ -1243,19 +1244,23 @@ mod tests {
                 );
                 assert_eq!(
                     observed.verification_steps,
-                    u64::from(boundary == crate::GenerationBoundary::AfterVerifier)
+                    if boundary == crate::GenerationBoundary::AfterVerifier {
+                        if seeded { 2 } else { 1 }
+                    } else {
+                        0
+                    }
                 );
                 assert_eq!(
                     observed.verification_input_tokens,
                     if boundary == crate::GenerationBoundary::AfterVerifier {
-                        if seeded { 3 } else { 2 }
+                        if seeded { 2 } else { 1 }
                     } else {
                         0
                     }
                 );
                 assert_eq!(
                     observed.accepted_tokens, 0,
-                    "no matching loop ran before this cancellation"
+                    "provisional selection is unobserved until the verifier checkpoint succeeds"
                 );
                 assert_eq!(observed.predicted_tokens, 0);
                 assert_eq!(observed.incomplete_observations, 0);
@@ -1268,7 +1273,7 @@ mod tests {
     }
     #[cfg(feature = "native-backend")]
     #[test]
-    fn actual_native_speculative_eos_stop_and_publication_failure_keep_full_matched_acceptance()
+    fn actual_native_speculative_stops_count_only_verified_prefix_and_publication_failure_keeps_matched_acceptance()
     -> anyhow::Result<()> {
         for seeded in [false, true] {
             for stop in [0, 1, 2] {
@@ -1283,6 +1288,10 @@ mod tests {
                 } else if stop == 1 {
                     request.options.stop_sequences =
                         vec![crate::StopSequence::Tokens(vec![ids[0]])];
+                } else {
+                    // One complete actual proposal block, without assuming a
+                    // free bonus token or accidentally entering a second block.
+                    request.options.max_new_tokens = if seeded { 3 } else { 2 };
                 }
                 let mut selected = Vec::new();
                 let result = engine.generate_with_callback(
@@ -1305,26 +1314,53 @@ mod tests {
                     assert_eq!(result.token_ids, vec![ids[0]]);
                     assert_eq!(
                         result.timings.unwrap().speculative.unwrap().accepted_tokens,
-                        2
+                        if seeded { 0 } else { 1 }
                     );
                 }
                 assert_eq!(selected, vec![ids[0]]);
                 let observed = metrics.scrape();
                 assert_eq!(observed.draft_tokens, 2);
                 assert_eq!(
-                    observed.accepted_tokens, 2,
-                    "matching is measured before token stop/publication; never trim it to delivered output"
+                    observed.accepted_tokens,
+                    if stop == 2 {
+                        2
+                    } else if seeded {
+                        0
+                    } else {
+                        1
+                    },
+                    "sequential stop verifies only its selected prefix; delivery failure follows the full actually verified block"
                 );
-                assert_eq!(observed.accepted_positions, vec![1, 1]);
-                assert_eq!(observed.verification_steps, 1);
+                assert_eq!(
+                    observed.accepted_positions,
+                    if stop == 2 {
+                        vec![1, 1]
+                    } else if seeded {
+                        vec![0, 0]
+                    } else {
+                        vec![1, 0]
+                    }
+                );
+                assert_eq!(
+                    observed.verification_steps,
+                    if stop == 2 {
+                        if seeded { 2 } else { 1 }
+                    } else {
+                        0
+                    }
+                );
                 assert_eq!(
                     observed.verification_input_tokens,
-                    if seeded { 3 } else { 2 }
+                    if stop == 2 {
+                        if seeded { 2 } else { 1 }
+                    } else {
+                        0
+                    }
                 );
                 assert_eq!(
                     observed.predicted_tokens,
                     if stop == 2 {
-                        if seeded { 4 } else { 3 }
+                        if seeded { 3 } else { 2 }
                     } else {
                         1
                     },
@@ -1402,10 +1438,10 @@ mod tests {
             assert_eq!(observed.draft_tokens, 2);
             assert_eq!(observed.accepted_tokens, 1);
             assert_eq!(observed.accepted_positions, vec![1, 0]);
-            assert_eq!(observed.verification_steps, 1);
+            assert_eq!(observed.verification_steps, if seeded { 2 } else { 1 });
             assert_eq!(
                 observed.verification_input_tokens,
-                if seeded { 3 } else { 2 }
+                if seeded { 2 } else { 1 }
             );
             assert_eq!(
                 result.timings.unwrap().speculative.unwrap().accepted_tokens,

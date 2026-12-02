@@ -668,6 +668,19 @@ impl ExecutionProvider for CpuExecutionProvider {
         onnx_runtime_ep_api::WorkspaceContextReader::new(current_workspace_context)
     }
 
+    fn create_node_run_state(
+        &self,
+        node: &Node,
+        opset: u64,
+    ) -> Result<Option<Box<dyn onnx_runtime_ep_api::NodeRunState>>> {
+        let factory = self.context.registry.lookup(&node.op_type, &node.domain, opset)
+            .ok_or_else(|| EpError::KernelFailed(format!(
+                "CPU semantic-state inventory has no factory for node '{}' ({} opset{}); use a supported registered operator",
+                node.name, node.op_type, opset
+            )))?;
+        factory.create_node_run_state(node)
+    }
+
     fn lazy_weight_delivery(
         &self,
         node: &Node,

@@ -611,6 +611,31 @@ impl onnx_runtime_ir::TensorByteStorage for ProjectionScaleBytes {
     }
 }
 
+// Thread-local pressure injection keeps the real Engine load path and the
+// exact one-byte conversion shortfall independent of earlier descriptor
+// admissions. It never changes production allocation policy.
+#[cfg(all(test, feature = "native-backend"))]
+thread_local! {
+    static SCALE_CONVERSION_PRESSURE: std::cell::RefCell<Option<(onnx_runtime_memory_governor::ProcessMemoryManager, u64)>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(all(test, feature = "native-backend"))]
+fn with_scale_conversion_pressure_for_test<T>(
+    manager: &onnx_runtime_memory_governor::ProcessMemoryManager,
+    expected_bytes: u64,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Guard(Option<(onnx_runtime_memory_governor::ProcessMemoryManager, u64)>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SCALE_CONVERSION_PRESSURE.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = SCALE_CONVERSION_PRESSURE
+        .with(|slot| slot.replace(Some((manager.clone(), expected_bytes))));
+    let _guard = Guard(previous);
+    run()
+}
+
 #[cfg(feature = "native-backend")]
 fn widen_projection_scales(
     source: &WeightRef,
@@ -631,6 +656,25 @@ fn widen_projection_scales(
         source.dims()
     );
     let output_bytes=raw.len().checked_mul(2).with_context(||format!("quantised LM-head scales '{name}' F32 output length overflows; reduce the source geometry"))?;
+    #[cfg(test)]
+    if let Some((manager, expected_bytes)) =
+        SCALE_CONVERSION_PRESSURE.with(|slot| slot.borrow().clone())
+    {
+        let bytes = u64::try_from(output_bytes)?;
+        anyhow::ensure!(
+            bytes == expected_bytes && bytes > 0,
+            "scale conversion pressure fixture expected {expected_bytes} bytes, got {bytes}; derive its bound from the actual initializer"
+        );
+        let used = manager.process_used(onnx_runtime_memory_api::Tier::Host);
+        let limit = used
+            .checked_add(bytes - 1)
+            .context("scale conversion pressure fixture limit overflows")?;
+        manager.set_process_limit(onnx_runtime_memory_api::Tier::Host, limit)?;
+        eprintln!(
+            "scale conversion pressure: actual process base={used}, required={bytes}, available={}",
+            bytes - 1
+        );
+    }
     // Actual manager allocation/admission precedes conversion. The immutable
     // IR owner keeps the complete Weights-role capacity and original domain.
     let bytes = if let Some(domain) = resources.buffer_memory() {
@@ -1827,7 +1871,7 @@ impl Engine {
             SpeculativeMode::NgramSimple(_) => true,
             SpeculativeMode::NgramMap(_) | SpeculativeMode::NgramMod(_) => true,
             SpeculativeMode::Mtp(config) => {
-                self.mtp.as_ref().is_some_and(|mtp| mtp.config == config)
+                self.mtp_model().is_some_and(|mtp| mtp.config == config)
             }
             SpeculativeMode::Eagle3(config) => self
                 .eagle3
@@ -1879,7 +1923,7 @@ impl Engine {
         let draft_width = self.resolve_draft_width(options, &speculative_mode)?;
         let mtp_proposer = if matches!(&speculative_mode, SpeculativeMode::Mtp(_)) {
             let mtp = self
-                .mtp
+                .ort_mtp
                 .as_ref()
                 .context("MTP speculation requested without a loaded MTP head")?;
             Some(mtp.proposer()?)
@@ -2214,7 +2258,7 @@ impl Engine {
                 "{} requires the Native committed proposer; select --backend native or disable map speculation for the ORT reference path", config.kind().as_str()
             ),
             SpeculativeMode::Mtp(_) => {
-                self.mtp
+                self.ort_mtp
                     .as_ref()
                     .map(|mtp| {
                         options
@@ -2287,7 +2331,7 @@ impl Engine {
         let (base_logits, target_hidden, target_hidden_layers) =
             if let SpeculativeMode::Mtp(_) = speculative_mode {
                 let hidden_output = self
-                    .mtp
+                    .ort_mtp
                     .as_ref()
                     .context("MTP speculation requested without a loaded MTP head")?
                     .hidden_output
@@ -2784,6 +2828,7 @@ impl Engine {
                 all_logprobs.push(step_logprobs[commit_idx].clone());
             }
             let finish_reason = commit_selected_token(
+                crate::decode_loop::SelectionObservation::Immediate,
                 &mut commit_state,
                 &prompt_tokens,
                 token_id,
@@ -3086,11 +3131,41 @@ mod tests {
             ..ProcessMemoryLimits::UNLIMITED
         })?;
         let policy = Arc::new(Policy(manager.clone()));
-        let error = Engine::from_dir_with_memory_authority_provider(
+        // Keep the old total-limit case as an independent early-load refusal.
+        // It cannot promise a projection-stage error: genuine head preparation
+        // may consume the finite capacity first.
+        let early = Engine::from_dir_with_memory_authority_provider(
             directory.path(),
             config(SpeculativeMode::Mtp(resolved.public_config.clone())),
             policy.clone(),
         )
+        .err()
+        .expect("127-byte total process pressure must refuse the real Native auxiliary load");
+        assert!(
+            early
+                .chain()
+                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+            "{early:#}"
+        );
+        assert_eq!(
+            manager.process_used(Tier::Host),
+            0,
+            "early head-load failure must release all actual Host owners while its error remains live: {:?}",
+            manager.snapshot()?
+        );
+        assert!(
+            manager.snapshot()?.allocations.is_empty(),
+            "early load refusal cannot strand quarantined allocations"
+        );
+        drop(early);
+        manager.set_process_limit(Tier::Host, 8 * 1024 * 1024)?;
+        let error = with_scale_conversion_pressure_for_test(&manager, converted_bytes, || {
+            Engine::from_dir_with_memory_authority_provider(
+                directory.path(),
+                config(SpeculativeMode::Mtp(resolved.public_config.clone())),
+                policy.clone(),
+            )
+        })
         .err()
         .expect("actual Engine caller must refuse converted scale capacity");
         assert!(
@@ -3121,8 +3196,7 @@ mod tests {
         );
         assert_eq!(engine.generate(request())?.token_ids, expected);
         let retained = engine
-            .mtp
-            .as_ref()
+            .mtp_model()
             .expect("canonical MTP loaded")
             .lm_head
             .clone();
@@ -3935,6 +4009,8 @@ mod tests {
                 batch_size: 1,
                 hc_mult: 2,
                 hidden_state_rank4: true,
+                embedding_input: "inputs_embeds".into(),
+                hidden_input: "hidden_states".into(),
                 hidden_output: "mtp_hidden".into(),
                 state_output: Some("mtp_state".into()),
             },

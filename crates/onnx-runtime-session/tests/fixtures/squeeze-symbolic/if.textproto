@@ -1,0 +1,21 @@
+ir_version: 8
+opset_import { domain: "" version: 18 }
+graph { name: "symbolic_squeeze_if"
+input { name: "active" type { tensor_type { elem_type: 9 shape { dim { dim_param: "batch" } } } } }
+input { name: "x" type { tensor_type { elem_type: 1 shape { dim { dim_param: "width" } } } } }
+output { name: "y" type { tensor_type { elem_type: 1 shape { dim { dim_param: "width" } } } } }
+initializer { name: "axes" data_type: 7 dims: 1 int64_data: 0 }
+node { op_type: "Squeeze" name: "symbolic_condition" input: "active" input: "axes" output: "condition" }
+node { op_type: "If" input: "condition" output: "y"
+attribute { name: "then_branch" type: GRAPH g { name: "then_branch"
+output { name: "branch_output" type { tensor_type { elem_type: 1 shape { dim { dim_param: "width" } } } } }
+initializer { name: "one" data_type: 1 float_data: 1 }
+node { op_type: "Add" input: "x" input: "one" output: "branch_output" }
+} }
+attribute { name: "else_branch" type: GRAPH g { name: "else_branch"
+output { name: "branch_output" type { tensor_type { elem_type: 1 shape { dim { dim_param: "width" } } } } }
+initializer { name: "one" data_type: 1 float_data: 1 }
+node { op_type: "Sub" input: "x" input: "one" output: "branch_output" }
+} }
+}
+}

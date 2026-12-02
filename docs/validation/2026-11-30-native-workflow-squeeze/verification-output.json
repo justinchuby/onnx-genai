@@ -1,0 +1,14 @@
+{
+  "status": "verified",
+  "new_parts": 4,
+  "new_members": 208,
+  "unchanged_old_members": 221,
+  "current_successful_steps": 37,
+  "current_cohorts": 12,
+  "current_runtime_outcomes": {
+    "passed": 2483,
+    "ignored": 1
+  },
+  "executed_typed_source_inputs": 9195,
+  "execution_source_checked": true
+}

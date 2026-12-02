@@ -18,7 +18,7 @@ pub struct NativeSessionSnapshot {
     pub(super) source: SessionId,
     pub(super) tokens: TokenIds,
     pub(super) state: crate::native_decode::NativePastSnapshot,
-    pub(super) _leases: Vec<MemoryLease>,
+    pub(super) proposer: super::native_proposer_state::NativeProposerState,
 }
 
 /// Logical history and executable cursor are independent in a saved file.
@@ -41,7 +41,7 @@ impl std::fmt::Debug for NativeSessionSnapshot {
             .field("source", &self.source)
             .field("logical_tokens", &self.tokens.len())
             .field("materialized_tokens", &self.state.len())
-            .field("state_bytes", &self.state.bytes())
+            .field("state_bytes", &self.state_bytes())
             .finish_non_exhaustive()
     }
 }
@@ -59,8 +59,9 @@ impl NativeSessionSnapshot {
         self.state.len()
     }
 
-    pub fn state_bytes(&self) -> u64 {
-        self.state.bytes()
+    pub fn state_bytes(&self) -> anyhow::Result<u64> {
+        self.state.retained_bytes()?.checked_add(self.proposer.bytes()?)
+            .context("complete Native capture byte count overflow; reduce target/proposer state before capturing")
     }
 }
 
@@ -76,6 +77,9 @@ impl Engine {
         session: SessionId,
     ) -> anyhow::Result<NativeSessionSnapshot> {
         self.require_native_snapshot_backend()?;
+        super::native_proposer_state::NativeProposerState::require_supported(
+            self.native_proposer.as_ref(),
+        )?;
         let logical = self.native_sessions.get(&session).with_context(|| {
             format!(
                 "cannot capture native session {session}: session not found; create a session first"
@@ -100,19 +104,23 @@ impl Engine {
             logical.tokens.len()
         );
         // Logical history is an immutable shared owner, not another payload copy.
-        let bytes = native.past_snapshot_bytes()?;
+        let bytes = native.snapshot_reservation_bytes()?;
         let lease = reserve(self.governor.memory(), bytes).with_context(|| {
             format!("reserve complete state capture for native session {session}")
         })?;
-        let state = native.snapshot_past().with_context(|| {
+        let mut state = native.snapshot_past().with_context(|| {
             format!("capture complete executable state of native session {session}")
         })?;
+        let funding_credit = state.prepare_snapshot_funding_credit()?;
+        state.retain_snapshot_lease(funding_credit, lease);
         Ok(NativeSessionSnapshot {
             origin: self.session_fork_origin,
             source: session,
             tokens: logical.tokens.clone(),
             state,
-            _leases: vec![lease],
+            proposer: super::native_proposer_state::NativeProposerState::capture(
+                self.native_proposer.as_ref(),
+            )?,
         })
     }
 
@@ -136,15 +144,17 @@ impl Engine {
         require_healthy(target, logical)?;
         let next_generation = logical.generation.checked_add(1)
             .with_context(|| format!("cannot restore native session {target}: logical generation exhausted; close it and create a new session"))?;
-        self.install_native_physical_state(target, snapshot.state)?;
+        self.install_native_physical_state(target, snapshot.state, snapshot.proposer)?;
         let stamp = self.native_access_counter.saturating_add(1);
         let logical = self
             .native_sessions
             .get_mut(&target)
             .expect("exclusive restore admission retains destination");
         logical.tokens = snapshot.tokens;
+        logical.retained_execution = None;
         logical.ngram_checkpoint = None;
         logical.generation = next_generation;
+        logical.commit_version = super::model::NativeSessionCommitVersion::initial();
         logical.last_access = stamp;
         self.native_access_counter = stamp;
         self.native_active_session = Some(target);
@@ -157,7 +167,13 @@ impl Engine {
         &mut self,
         target: SessionId,
         state: crate::native_decode::NativePastSnapshot,
+        proposer: super::native_proposer_state::NativeProposerState,
     ) -> anyhow::Result<()> {
+        proposer.validate(self.native_proposer.as_ref())?;
+        let proposer_undo = super::native_proposer_state::NativeProposerState::capture(
+            self.native_proposer.as_ref(),
+        )?;
+        let previous_owner = self.native_active_session;
         let native = self.native_session.as_mut().context(
             "cannot restore native session: native decoder is unavailable; reload the model",
         )?;
@@ -168,10 +184,20 @@ impl Engine {
         // Captures are opaque and engine-bound, so geometry and ports cannot
         // be supplied by a caller. Capacity only grows within this decoder.
         // Keep a full undo even when another conversation currently owns it.
-        let undo = if native.current_len() == 0 {
+        let retain_previous_owner = previous_owner.is_some_and(|id| id != target);
+        if retain_previous_owner {
+            anyhow::ensure!(
+                previous_owner.is_some_and(|id| self.native_sessions.contains_key(&id)),
+                "cannot retain the previous Native owner: its logical state is missing; reset or reload before restoring another conversation"
+            );
+        }
+        let undo = if !retain_previous_owner
+            && native.current_len() == 0
+            && !native.has_semantic_node_state()?
+        {
             None
         } else {
-            let lease = reserve(self.governor.memory(), native.past_snapshot_bytes()?)
+            let lease = reserve(self.governor.memory(), native.snapshot_reservation_bytes()?)
                 .with_context(|| {
                     format!("reserve rollback state before restoring native session {target}")
                 })?;
@@ -182,10 +208,41 @@ impl Engine {
                 lease,
             ))
         };
-        if let Err(error) = native.restore_owned_past_snapshot(state) {
-            let rollback = match undo {
-                Some((state, _lease)) => native.restore_owned_past_snapshot(state),
+        let undo_funding_credit = undo
+            .as_ref()
+            .map(|(snapshot, _)| snapshot.prepare_snapshot_funding_credit())
+            .transpose()?;
+        let previous_boundary_credit = if retain_previous_owner {
+            undo.as_ref()
+                .map(|(snapshot, _)| {
+                    super::model::NativeRetainedExecution::prepare_boundary_credit(snapshot)
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        if let Err(error) = native
+            .restore_owned_past_snapshot(state)
+            .and_then(|()| proposer.restore(self.native_proposer.as_ref()))
+        {
+            let main_rollback = match undo {
+                Some((mut state, lease)) => {
+                    let credit = undo_funding_credit.context("prepared Native undo funding credit is missing; restore using the admitted undo boundary")?;
+                    state.retain_snapshot_lease(credit, lease);
+                    native.restore_owned_past_snapshot(state)
+                }
                 None => native.reset(),
+            };
+            let proposer_rollback = proposer_undo.rollback(
+                self.native_proposer.as_ref(),
+                "Native state installation proposer rollback failed",
+            );
+            let rollback = match (main_rollback, proposer_rollback) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+                (Err(main), Err(proposer)) => {
+                    Err(main.context(format!("proposer rollback also failed: {proposer:#}")))
+                }
             };
             if let Err(rollback) = rollback {
                 let reason = format!(
@@ -204,6 +261,26 @@ impl Engine {
             }
             return Err(error.context(format!("restore native session {target}; previous state was restored; retry with a fresh capture")));
         }
+        // The already-admitted undo is the dormant owner's exact boundary on
+        // success. Retain it rather than replaying its stochastic history later.
+        if retain_previous_owner
+            && let Some(previous) = previous_owner
+            && let Some((snapshot, lease)) = undo
+        {
+            let boundary_credit = previous_boundary_credit.context("prepared previous-owner boundary credit is missing; retain the complete admitted undo boundary")?;
+            let funding_credit = undo_funding_credit.context("prepared previous-owner funding credit is missing; retain the complete admitted undo boundary")?;
+            let previous = self
+                .native_sessions
+                .get_mut(&previous)
+                .expect("exclusive restore admission retains the previous logical owner");
+            previous.retained_execution = Some(super::model::NativeRetainedExecution::new(
+                boundary_credit,
+                snapshot,
+                proposer_undo,
+                Some((funding_credit, lease)),
+                native.physical_output_origin().clone(),
+            ));
+        }
         Ok(())
     }
 
@@ -217,7 +294,8 @@ impl Engine {
         mut limits: crate::native_decode::NativeStateFileLimits,
     ) -> anyhow::Result<NativeStateFileSummary> {
         self.require_native_snapshot_backend()?;
-        let identity = self
+        self.require_native_file_participants()?;
+        self
             .native_session
             .as_ref()
             .and_then(|s| s.state_identity)
@@ -228,18 +306,12 @@ impl Engine {
             limits.max_tokens = limits.max_tokens.min(context);
         }
         let capture = self.capture_native_session(session)?;
-        let bytes = capture.state.write_file(
+        let bytes = self.write_native_boundary(
+            &capture.state,
+            &capture.proposer,
             &capture.tokens,
-            identity,
             writer,
             limits,
-            self.governor.memory(),
-            &self
-                .native_session
-                .as_ref()
-                .context("Native decoder disappeared during state capture; reload the model")?
-                .inference_session()
-                .host_tensor_allocator()?,
         )?;
         Ok(NativeStateFileSummary {
             logical_tokens: capture.tokens.len(),
@@ -274,7 +346,7 @@ impl Engine {
                 source: target,
                 tokens: self.admit_native_token_history(&decoded.tokens, &[])?,
                 state: decoded.state,
-                _leases: decoded.leases,
+                proposer: decoded.proposer,
             },
         )?;
         Ok(report)
@@ -284,25 +356,25 @@ impl Engine {
         &self,
         reader: &mut impl std::io::Read,
         mut limits: crate::native_decode::NativeStateFileLimits,
-    ) -> anyhow::Result<crate::native_decode::DecodedState> {
-        (|| -> anyhow::Result<_> {
+    ) -> anyhow::Result<super::native_portable::DecodedNativeBoundary> {
         if let Some(context) = self.effective_max_context(&GenerateOptions::default()) {
             limits.max_tokens = limits.max_tokens.min(context);
         }
-        let native = self
-            .native_session
-            .as_ref()
-            .context("Native decoder is unavailable; reload the model")?;
-        let decoded = native.read_state_file(reader, limits, self.governor.memory())?;
-        let tokenizer = self.require_tokenizer()?;
-        for (index, token) in decoded.tokens.iter().enumerate() {
-            anyhow::ensure!(
-                tokenizer.inner().id_to_token(*token).is_some(),
-                "Native state token[{index}]={token} is absent from the package vocabulary; restore a file from the original tokenizer"
-            );
-        }
-        Ok(decoded)
-        })().map_err(|error| { let reason = error.to_string(); error.context(NativeStateFileReadError(reason)) })
+        self.read_complete_native_boundary(reader, limits)
+            .map_err(|error| {
+                let reason = error.to_string();
+                error.context(NativeStateFileReadError(reason))
+            })
+    }
+
+    pub(super) fn require_native_file_participants(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.draft.is_none() && self.eagle3.is_none(),
+            "Native complete portable files require independently owned Native proposer codecs; reload the auxiliary graph through its Native participant instead of an ORT Draft/Eagle session"
+        );
+        super::native_proposer_state::NativeProposerState::require_supported(
+            self.native_proposer.as_ref(),
+        )
     }
 
     pub(super) fn require_native_snapshot_backend(&self) -> anyhow::Result<()> {
@@ -390,7 +462,7 @@ mod tests {
                 .native_session
                 .as_ref()
                 .unwrap()
-                .last_hidden()
+                .primary_conditioning()
                 .map(<[f32]>::to_vec);
             hidden_verified |= hidden.is_some();
             let capture = engine.capture_native_session(source)?;
@@ -401,14 +473,18 @@ mod tests {
                 capture.materialized_token_count() < capture.logical_token_count(),
                 "sampled final token must remain pending across restore"
             );
-            assert!(capture.state_bytes() > 0);
+            assert!(capture.state_bytes()? > 0);
             let continuation = request(original.clone(), 3);
             let expected = engine.generate_in_session(source, continuation.clone())?;
             let target = engine.create_session()?;
             engine.restore_native_session(target, capture)?;
             assert_same_physical(&mut engine, &baseline)?;
             assert_eq!(
-                engine.native_session.as_ref().unwrap().last_hidden(),
+                engine
+                    .native_session
+                    .as_ref()
+                    .unwrap()
+                    .primary_conditioning(),
                 hidden.as_deref()
             );
             assert_eq!(
@@ -540,18 +616,22 @@ mod tests {
         let guard = reserve(&memory, engine.governor.snapshot().host_ram.headroom)?;
         let error = engine.capture_native_session(source).unwrap_err();
         assert!(format!("{error:#}").contains("reserve complete state capture"));
-        assert_same_physical(&mut engine, &baseline)?;
         assert_eq!(&(engine.native_sessions[&source].tokens)[..], &(tokens)[..]);
         assert_eq!(engine.native_access_counter, stamp);
         drop(guard);
+        // The diagnostic snapshot is itself a newly admitted copy. Release
+        // intentional pressure before the unchanged exact-byte oracle.
+        assert_same_physical(&mut engine, &baseline)?;
         let capture = engine.capture_native_session(source)?;
         let guard = reserve(&memory, engine.governor.snapshot().host_ram.headroom)?;
         let error = engine.restore_native_session(source, capture).unwrap_err();
         assert!(format!("{error:#}").contains("reserve rollback state"));
-        assert_same_physical(&mut engine, &baseline)?;
         assert_eq!(&(engine.native_sessions[&source].tokens)[..], &(tokens)[..]);
         assert_eq!(engine.native_access_counter, stamp);
         drop(guard);
+        // The diagnostic snapshot is itself a newly admitted copy. Release
+        // intentional pressure before the unchanged exact-byte oracle.
+        assert_same_physical(&mut engine, &baseline)?;
         Ok(())
     }
 
@@ -635,7 +715,7 @@ mod tests {
         );
         assert_eq!(
             MemoryGovernor::used(engine.governor.memory(), Tier::Host) - before,
-            capture.state_bytes()
+            capture.state_bytes()?
         );
         assert_eq!(engine.native_access_counter, stamp);
         drop(capture);

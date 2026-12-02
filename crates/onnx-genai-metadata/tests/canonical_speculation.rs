@@ -91,3 +91,49 @@ fn mtp_uses_declared_target_ports_and_immutable_weight_owners() {
         "{errors:#?}"
     );
 }
+
+#[test]
+fn mtp_kernel_lifetime_omission_preserves_each_original_state_contract() {
+    use onnx_genai_metadata::{MtpKernelStateLifetime, MtpProposalState};
+    assert_eq!(
+        MtpProposalState::ProposalLocal.default_kernel_state_lifetime(),
+        MtpKernelStateLifetime::ProposalLocal
+    );
+    assert_eq!(
+        MtpProposalState::AcceptedPrefix {
+            recurrent: Vec::new()
+        }
+        .default_kernel_state_lifetime(),
+        MtpKernelStateLifetime::AcceptedPrefix
+    );
+    let metadata: InferenceMetadata = serde_yaml::from_str(
+        &std::fs::read_to_string("../../tests/fixtures/tiny-mtp-full/inference_metadata.yaml")
+            .expect("read real MTP metadata"),
+    )
+    .expect("parse real MTP metadata");
+    let serialized = serde_json::to_value(
+        &metadata
+            .speculative
+            .expect("MTP declaration")
+            .proposal_execution,
+    )
+    .expect("serialize default MTP proposal metadata");
+    assert!(serialized.get("kernel_state_lifetime").is_none());
+    let mut explicit = serialized;
+    explicit["kernel_state_lifetime"] = serde_json::json!("session_retained");
+    let decoded: SpeculativeProposalExecution =
+        serde_json::from_value(explicit).expect("explicit independent kernel lifetime parses");
+    let SpeculativeProposalExecution::Mtp {
+        state,
+        kernel_state_lifetime,
+        ..
+    } = decoded
+    else {
+        panic!("MTP fixture must remain MTP")
+    };
+    assert_eq!(state, MtpProposalState::ProposalLocal);
+    assert_eq!(
+        kernel_state_lifetime,
+        Some(MtpKernelStateLifetime::SessionRetained)
+    );
+}

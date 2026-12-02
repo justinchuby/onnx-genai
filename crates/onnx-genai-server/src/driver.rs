@@ -232,6 +232,49 @@ pub(crate) struct SubmittedPrefill {
     pub(crate) result: oneshot::Receiver<Result<onnx_genai_engine::PrefillResult, DriverFailure>>,
 }
 
+/// A child placement awaiting registry publication. Its acknowledgement keeps
+/// the worker's actual source lease alive. Dropping this value closes the
+/// unpublished child on that worker, independently of async route cancellation.
+#[must_use = "commit registry publication or cancel/drop the unpublished child"]
+pub(crate) struct SessionForkPublication {
+    placement: SessionPlacement,
+    acknowledgement: std::sync::mpsc::SyncSender<()>,
+    completion: oneshot::Receiver<anyhow::Result<ForkPublicationOutcome>>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForkPublicationOutcome {
+    Published,
+    Cancelled,
+}
+impl SessionForkPublication {
+    pub(crate) fn placement(&self) -> SessionPlacement {
+        self.placement
+    }
+    pub(crate) async fn commit(self) -> anyhow::Result<()> {
+        self.finish(ForkPublicationOutcome::Published).await
+    }
+    pub(crate) async fn cancel(self) -> anyhow::Result<()> {
+        self.finish(ForkPublicationOutcome::Cancelled).await
+    }
+    async fn finish(self, expected: ForkPublicationOutcome) -> anyhow::Result<()> {
+        let Self {
+            acknowledgement,
+            completion,
+            ..
+        } = self;
+        match expected {
+            ForkPublicationOutcome::Published => acknowledgement.send(()).map_err(|_| anyhow::anyhow!("fork worker stopped before registry publication acknowledgement; remove the unpublished child binding and retry on a live model"))?,
+            ForkPublicationOutcome::Cancelled => drop(acknowledgement),
+        }
+        let actual = completion.await.context("fork worker stopped before completing child publication or cleanup; reload the model and retry")??;
+        anyhow::ensure!(
+            actual == expected,
+            "fork worker completed {actual:?} while caller requested {expected:?}; reload the model before retrying publication"
+        );
+        Ok(())
+    }
+}
+
 pub(crate) enum DriverCommand {
     Realtime(crate::realtime::RealtimeCommand),
     Slot {
@@ -249,6 +292,7 @@ pub(crate) enum DriverCommand {
         position: onnx_genai_engine::SessionPosition,
         reservation: SessionPlacementReservation,
         acknowledgement: std::sync::mpsc::Receiver<()>,
+        publication_done: oneshot::Sender<anyhow::Result<ForkPublicationOutcome>>,
         response: tokio::sync::oneshot::Sender<anyhow::Result<SessionId>>,
     },
     CloseSession {
@@ -1469,7 +1513,7 @@ impl EngineDriver {
         &self,
         source: SessionLeaseGuard,
         position: onnx_genai_engine::SessionPosition,
-    ) -> anyhow::Result<SessionPlacement> {
+    ) -> anyhow::Result<SessionForkPublication> {
         anyhow::ensure!(
             source.model() == &self.model,
             "session lease for model '{}' cannot be forked on model '{}'",
@@ -1483,6 +1527,7 @@ impl EngineDriver {
             .reserve_session_on(placement.worker)
             .map_err(anyhow::Error::new)?;
         let (response, rx) = tokio::sync::oneshot::channel();
+        let (publication_done, completed) = oneshot::channel();
         let (acknowledgement, acknowledgement_rx) = std::sync::mpsc::sync_channel(1);
         self.workers
             .sender_for(placement.worker)
@@ -1492,6 +1537,7 @@ impl EngineDriver {
                 position,
                 reservation,
                 acknowledgement: acknowledgement_rx,
+                publication_done,
                 response,
             })
             .await
@@ -1499,14 +1545,15 @@ impl EngineDriver {
         let child = rx
             .await
             .map_err(|_| anyhow::anyhow!("engine driver stopped"))??;
-        acknowledgement
-            .send(())
-            .map_err(|_| anyhow::anyhow!("engine driver stopped"))?;
-        Ok(SessionPlacement::new(
-            placement.worker,
-            child,
-            self.workers.model_instance(),
-        ))
+        Ok(SessionForkPublication {
+            placement: SessionPlacement::new(
+                placement.worker,
+                child,
+                self.workers.model_instance(),
+            ),
+            acknowledgement,
+            completion: completed,
+        })
     }
 
     async fn enqueue_session_creation_on(
@@ -2962,6 +3009,7 @@ fn handle_driver_command(
             position,
             reservation,
             acknowledgement,
+            publication_done,
             response,
         } => {
             let held_source = source;
@@ -2992,12 +3040,20 @@ fn handle_driver_command(
                     return;
                 }
             };
-            drop(held_source);
             if response.send(Ok(child)).is_err() || acknowledgement.recv().is_err() {
-                let _ = engine.close_session(child);
+                let closed = engine.close_session(child).with_context(|| format!("could not close unpublished fork child {child}; reload this model to discard the unreachable child before retrying"));
+                if closed.is_ok() {
+                    drop(committed);
+                } else {
+                    committed.persist();
+                }
+                drop(held_source);
+                let _ = publication_done.send(closed.map(|()| ForkPublicationOutcome::Cancelled));
                 return;
             }
             committed.persist();
+            drop(held_source);
+            let _ = publication_done.send(Ok(ForkPublicationOutcome::Published));
         }
         DriverCommand::CloseSession {
             lease,
@@ -5588,7 +5644,7 @@ mod native_batch_queue_tests {
                 decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
                 native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
                 speculative_mode: onnx_genai_engine::SpeculativeMode::NgramSimple(
-                    onnx_genai_engine::NgramSimpleConfig::new(1, 2, 1)?,
+                    onnx_genai_engine::NgramSimpleConfig::new(1, 3, 1)?,
                 ),
                 limits: onnx_genai_engine::ResourceLimits {
                     host_ram_limit: onnx_genai_engine::ResourceLimit::Bytes(32 * 1024 * 1024),
@@ -5634,6 +5690,7 @@ mod native_batch_queue_tests {
         let cycle = fixture::build_cycle(
             root.path(),
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+            ["tok22", "tok23", "tok24", "tok25"],
         )?;
         let mut engine = actual_ngram_engine(root.path())?;
         let accounting = engine.governor().memory_accounting();
@@ -5644,7 +5701,12 @@ mod native_batch_queue_tests {
             control: control.clone(),
         };
         let mut request = GenerateRequest::new(onnx_genai_engine::GeneratePrompt::TokenIds(
-            cycle.iter().copied().cycle().take(6).collect(),
+            cycle
+                .iter()
+                .copied()
+                .cycle()
+                .take(2 * cycle.len())
+                .collect(),
         ));
         request.options.max_new_tokens = 6;
         request.options.greedy = true;
@@ -5675,7 +5737,7 @@ mod native_batch_queue_tests {
                 .iter()
                 .map(|event| event.token_id)
                 .collect::<Vec<_>>(),
-            vec![cycle[0], cycle[1], cycle[2], cycle[0]]
+            vec![cycle[0], cycle[1], cycle[2], cycle[3]]
         );
         drop(engine);
         assert!(
@@ -5838,6 +5900,66 @@ mod native_batch_queue_tests {
         drop(result);
         drop(engine);
         assert_eq!(accounting.host_snapshot().used, 0);
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "native-backend"))]
+mod native_fork_publication_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn driver_fork_retains_source_lease_until_registry_publication_or_cleanup()
+    -> anyhow::Result<()> {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-native-random-state");
+        let state = crate::AppState::load_with_config(
+            &directory,
+            Some("native-fork-lease".into()),
+            crate::ServerConfig {
+                parallel: crate::ParallelWorkerCount::ONE,
+                engine_config: onnx_genai_engine::EngineConfig {
+                    decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+                    native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )?;
+        let handle = state
+            .registry
+            .resolve("native-fork-lease")?
+            .context("test model is loaded")?;
+        let source = handle.engine.create_session().await?;
+        let binding = handle.engine.binding(source);
+        assert!(
+            state
+                .sessions
+                .insert("source".into(), binding.clone())?
+                .is_none()
+        );
+        let lease = state.sessions.acquire(binding.clone(), "source")?;
+        let publication = handle
+            .engine
+            .fork_session(lease, onnx_genai_engine::SessionPosition::new(0))
+            .await?;
+        assert!(
+            state.sessions.acquire(binding.clone(), "source").is_err(),
+            "the worker must retain its actual source lease while the publication acknowledgement remains pending"
+        );
+        let child = publication.placement();
+        drop(publication);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                handle.engine.session_token_count(child)
+            )
+            .await?
+            .is_err(),
+            "dropping unpublished output must make the owning worker close the child before its next command, even without an async route cleanup future"
+        );
+        let source_lease = state.sessions.take_for_close("source")?;
+        handle.engine.close_session(source_lease).await?;
         Ok(())
     }
 }

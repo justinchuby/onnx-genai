@@ -405,9 +405,8 @@ pub(crate) struct Executor {
     /// device, executor, and generation and required by every artifact
     /// publication/finalization call.
     pub(super) artifact_config: ExecutorArtifactConfig,
-    /// False while `ExecutorArtifactBuildTransaction` still owns rollback.
-    /// Armed only after the complete executor has been constructed.
-    pub(super) artifact_teardown_armed: bool,
+    /// Unique artifact cleanup authority, including failed-build quarantine.
+    pub(super) artifact_ownership: ExecutorArtifactOwnership,
     pub(super) graph: Graph,
     /// Kept alive so external-weight memory maps outlive buffer population —
     /// **and**, since the weight-streaming change, so borrowed initializer
@@ -522,6 +521,7 @@ pub(crate) struct Executor {
     /// allocation and kernel compilation to the first `run` that fixes shapes.
     pub(super) has_symbols: bool,
     pub(super) cache: KernelCache,
+    pub(super) node_state_scope: Arc<NodeStateScope>,
     /// name → value id for every named value in this graph (inputs, outputs,
     /// initializers and interior SSA values). Used to resolve outer-scope
     /// captures referenced by name from a nested control-flow subgraph body.
@@ -2382,6 +2382,7 @@ pub(crate) struct ChildExecutor {
     pub(super) formal_names: Vec<String>,
     pub(super) capture_names: Vec<String>,
     pub(super) input_names: Vec<String>,
+    pub(super) node_state_scope: Arc<NodeStateScope>,
     pub(super) compiled: Vec<CompiledChildPlan>,
     pub(super) builds: u64,
     pub(super) runs: u64,

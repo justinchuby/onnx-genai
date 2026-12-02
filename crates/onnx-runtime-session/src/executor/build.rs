@@ -1025,6 +1025,135 @@ struct BuildPlacement {
     ordered_probe: bool,
 }
 
+/// Every initialized buffer is sealed before upload can fail. Graph/weight
+/// parameters remain alive while this staged collection drains its provider.
+struct PendingInitializerBuffers<'a> {
+    state: Option<InitializerBufferState<'a>>,
+}
+struct InitializerBufferState<'a> {
+    buffers: HashMap<ValueId, DeviceBuffer>,
+    ep: Arc<dyn ExecutionProvider>,
+    transaction: &'a mut ExecutorArtifactBuildTransaction,
+}
+impl<'a> PendingInitializerBuffers<'a> {
+    fn new(
+        ep: Arc<dyn ExecutionProvider>,
+        transaction: &'a mut ExecutorArtifactBuildTransaction,
+    ) -> Self {
+        Self {
+            state: Some(InitializerBufferState {
+                buffers: HashMap::new(),
+                ep,
+                transaction,
+            }),
+        }
+    }
+    fn upload(&mut self, value: ValueId, bytes: &[u8], alignment: usize) -> Result<()> {
+        let state = self
+            .state
+            .as_mut()
+            .expect("live initializer staging owns its state");
+        let std::collections::hash_map::Entry::Vacant(entry) = state.buffers.entry(value) else {
+            return Err(SessionError::Internal(format!(
+                "initializer value#{} was staged twice; bind one authoritative initializer per value",
+                value.0
+            )));
+        };
+        let target = entry.insert(state.ep.allocate(bytes.len().max(1), alignment)?);
+        state.ep.copy_from_host(bytes, target)?;
+        Ok(())
+    }
+    fn insert_borrowed(&mut self, value: ValueId, buffer: DeviceBuffer) {
+        self.state
+            .as_mut()
+            .expect("live initializer staging owns its state")
+            .buffers
+            .insert(value, buffer);
+    }
+    fn len(&self) -> usize {
+        self.state
+            .as_ref()
+            .expect("live initializer staging owns its state")
+            .buffers
+            .len()
+    }
+    fn into_parts(
+        mut self,
+    ) -> (
+        HashMap<ValueId, DeviceBuffer>,
+        &'a mut ExecutorArtifactBuildTransaction,
+    ) {
+        let state = self
+            .state
+            .take()
+            .expect("initializer staging is consumed exactly once");
+        (state.buffers, state.transaction)
+    }
+}
+impl Drop for PendingInitializerBuffers<'_> {
+    fn drop(&mut self) {
+        let Some(mut state) = self.state.take() else {
+            return;
+        };
+        if state.buffers.is_empty() {
+            return;
+        }
+        let mut safe = state.transaction.abort_for_buffer_cleanup();
+        if let Err(error) = cleanup_provider_call(
+            state.ep.as_ref(),
+            "synchronizing staged initializer cleanup",
+            || state.ep.sync(),
+        ) {
+            safe = false;
+            state.transaction.record_buffer_cleanup_error(error);
+        }
+        let ep = Arc::clone(&state.ep);
+        for (_, buffer) in state.buffers.drain() {
+            if safe {
+                if let Err(error) =
+                    cleanup_provider_call(ep.as_ref(), "releasing a staged initializer", || {
+                        ep.deallocate(buffer)
+                    })
+                {
+                    state.transaction.record_buffer_cleanup_error(error);
+                }
+            } else {
+                drop(buffer);
+            }
+        }
+        if let Err(error) =
+            cleanup_provider_call(ep.as_ref(), "settling staged initializer releases", || {
+                ep.wait_for_deferred_releases()
+            })
+        {
+            state.transaction.record_buffer_cleanup_error(error);
+        }
+    }
+}
+struct PendingExecutorBuild<'a, 'b> {
+    executor: &'a mut Executor,
+    transaction: &'b mut ExecutorArtifactBuildTransaction,
+    armed: bool,
+}
+impl PendingExecutorBuild<'_, '_> {
+    fn commit(&mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for PendingExecutorBuild<'_, '_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if !self.transaction.abort_for_buffer_cleanup() {
+            self.executor.artifact_ownership = ExecutorArtifactOwnership::QuarantinedBuild;
+        }
+        if let Err(error) = self.executor.release_owned_resources() {
+            self.transaction.record_buffer_cleanup_error(error);
+        }
+    }
+}
+
 impl Executor {
     pub(crate) fn host_tensor_allocator(&self) -> Result<crate::tensor::HostTensorAllocator> {
         if self.heterogeneous.is_some() {
@@ -1142,6 +1271,7 @@ impl Executor {
                     ordered_probe: true,
                 },
                 fallback_ep.clone(),
+                None,
             ) {
                 Ok(exec) => return Ok(exec),
                 Err(error @ SessionError::OrderedProviderDeclined { .. }) => {
@@ -1215,6 +1345,7 @@ impl Executor {
                     ordered_probe: false,
                 },
                 fallback_ep,
+                None,
             )
         } else if let Some(cpu) = fallback_ep {
             Self::build_with_mode(graph, weights, cpu, false, false, None)
@@ -1253,13 +1384,75 @@ impl Executor {
         Self::build_with_mode(graph, weights, ep, false, true, None)
     }
 
+    #[cfg(test)]
+    pub(crate) fn build_logical_child_with_heterogeneous_enabled(
+        graph: Graph,
+        weights: Arc<WeightStore>,
+        ep: Arc<dyn ExecutionProvider>,
+    ) -> Result<(Self, Result<()>)> {
+        let mut parent = Graph::new();
+        parent.opset_imports = graph.opset_imports.clone();
+        let key = (NodeId(0), "then_branch".into());
+        parent.subgraphs.insert(key.clone(), graph.clone());
+        let parent_scope = NodeStateScope::root(&parent, Arc::clone(&ep));
+        let child_scope = parent_scope.child(&key)?;
+        let exec = Self::build_with_mode_and_state(
+            graph,
+            weights,
+            ep,
+            false,
+            true,
+            None,
+            Some(child_scope),
+        )?;
+        Ok((exec, parent_scope.ensure_inventory()))
+    }
+
     pub(crate) fn build_with_mode(
+        graph: Graph,
+        weights: Arc<WeightStore>,
+        ep: Arc<dyn ExecutionProvider>,
+        require_cuda: bool,
+        hetero_enabled: bool,
+        fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+    ) -> Result<Self> {
+        Self::build_with_mode_and_state(
+            graph,
+            weights,
+            ep,
+            require_cuda,
+            hetero_enabled,
+            fallback_ep,
+            None,
+        )
+    }
+
+    pub(super) fn build_with_node_state_scope(
+        graph: Graph,
+        weights: Arc<WeightStore>,
+        ep: Arc<dyn ExecutionProvider>,
+        fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+        state: Arc<NodeStateScope>,
+    ) -> Result<Self> {
+        Self::build_with_mode_and_state(
+            graph,
+            weights,
+            ep,
+            onnx_genai_runtime_config::runtime_config().require_cuda,
+            hetero_placement_env_enabled(),
+            fallback_ep,
+            Some(state),
+        )
+    }
+
+    fn build_with_mode_and_state(
         mut graph: Graph,
         weights: Arc<WeightStore>,
         ep: Arc<dyn ExecutionProvider>,
         require_cuda: bool,
         hetero_enabled: bool,
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+        node_state_scope: Option<Arc<NodeStateScope>>,
     ) -> Result<Self> {
         if let Some(fallback) = &fallback_ep {
             validate_cpu_fallback(fallback.as_ref())?;
@@ -1284,7 +1477,13 @@ impl Executor {
             if let crate::hetero::PlacementDecision::Heterogeneous(plan) =
                 crate::hetero::classify_placement(&graph, &providers)?
             {
-                return Self::build_mixed(*plan, &graph, &weights, &providers, &cpu);
+                // Preserve ordinary mixed child execution. The logical parent
+                // must not later serialize this untransferred template state.
+                let exec = Self::build_mixed(*plan, &graph, &weights, &providers, &cpu)?;
+                if let Some(scope) = &node_state_scope {
+                    scope.mark_mixed_placement()?;
+                }
+                return Ok(exec);
             }
         }
 
@@ -1298,6 +1497,7 @@ impl Executor {
                 ordered_probe: false,
             },
             fallback_ep,
+            node_state_scope,
         )
     }
 
@@ -1307,6 +1507,7 @@ impl Executor {
         ep: Arc<dyn ExecutionProvider>,
         placement: BuildPlacement,
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+        node_state_scope: Option<Arc<NodeStateScope>>,
     ) -> Result<Self> {
         ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
         let instance_id = issue_executor_instance_id()?;
@@ -1321,11 +1522,12 @@ impl Executor {
             &mut artifact_transaction,
             placement,
             fallback_ep,
+            node_state_scope,
         );
         match build {
             Ok(mut exec) => {
                 artifact_transaction.commit();
-                exec.artifact_teardown_armed = true;
+                exec.artifact_ownership = ExecutorArtifactOwnership::Executor;
                 Ok(exec)
             }
             Err(build) => match artifact_transaction.abort() {
@@ -1369,6 +1571,10 @@ impl Executor {
         Ok(coordinator)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Artifact lifetime and logical semantic-state ownership are independent explicit construction scopes."
+    )]
     fn build_with_artifact_transaction(
         mut graph: Graph,
         weights: Arc<WeightStore>,
@@ -1377,6 +1583,7 @@ impl Executor {
         artifact_transaction: &mut ExecutorArtifactBuildTransaction,
         placement_mode: BuildPlacement,
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+        node_state_scope: Option<Arc<NodeStateScope>>,
     ) -> Result<Self> {
         let execution_provider_fallback_report = Self::place_graph(
             &mut graph,
@@ -1430,9 +1637,16 @@ impl Executor {
             Vec::new()
         };
 
+        let artifact_config = artifact_transaction.config();
         let string_initializers = Self::load_string_initializers(&graph, ep.as_ref())?;
-        let (mut value_shapes, mut value_dtypes, buffers, buffer_shapes) =
-            Self::materialize_initializers(&graph, &weights, ep.as_ref(), &weight_handles)?;
+        let (mut value_shapes, mut value_dtypes, pending_buffers, buffer_shapes) =
+            Self::materialize_initializers(
+                &graph,
+                &weights,
+                Arc::clone(&ep),
+                &weight_handles,
+                artifact_transaction,
+            )?;
 
         // 2) Record the loader shape + dtype of every remaining value (graph
         //    inputs and node outputs). No allocation yet — shapes may be
@@ -1474,10 +1688,19 @@ impl Executor {
                 classifier.facts(&graph, graph.node(entry.node_id), &capture_growing_symbols)
             })
             .collect();
+        let node_state_scope = match node_state_scope {
+            Some(scope) => {
+                scope.ensure_provider(&ep)?;
+                scope
+            }
+            None => NodeStateScope::root(&graph, Arc::clone(&ep)),
+        };
+        let node_run_states = Arc::clone(&node_state_scope.registry);
+        let (buffers, artifact_transaction) = pending_buffers.into_parts();
         let mut exec = Self {
             instance_id,
-            artifact_config: artifact_transaction.config(),
-            artifact_teardown_armed: false,
+            artifact_config,
+            artifact_ownership: ExecutorArtifactOwnership::BuildTransaction,
             graph,
             weights,
             ep,
@@ -1513,7 +1736,8 @@ impl Executor {
             required_inputs,
             overridable_inputs,
             has_symbols,
-            cache: KernelCache::default(),
+            cache: KernelCache::with_node_states(node_run_states),
+            node_state_scope,
             name_index,
             subgraph_execs: HashMap::new(),
             control_flow_stats: ControlFlowStats::default(),
@@ -1579,90 +1803,104 @@ impl Executor {
             workspace_child_boundaries: workspace_inventory.child_boundaries,
         };
 
-        // Constant preparation depends only on immutable operand metadata.
-        // Providers decide eligibility; unresolved activation shapes do not
-        // postpone load-time preparation to the first request.
-        for node_plan in &exec.plan {
-            let node = exec.graph.node(node_plan.node_id);
-            let constant_inputs: Vec<bool> = node_plan
-                .inputs
-                .iter()
-                .map(|input| {
-                    input.is_some_and(|value| is_immutable_initializer(&exec.graph, value))
-                })
-                .collect();
-            let constants = node_plan
-                .inputs
-                .iter()
-                .map(|input| {
-                    let value = (*input)?;
-                    // Producer-backed initializer storage is writable, not an
-                    // immutable model constant, even when it has default bytes.
-                    if !is_immutable_initializer(&exec.graph, value) {
-                        return None;
-                    }
-                    let weight = exec.graph.initializers.get(&value)?;
-                    let buffer = exec.buffers.get(&value)?;
-                    if !buffer.device().is_host_accessible() {
-                        return None;
-                    }
-                    let bytes = if buffer.is_empty() {
-                        &[]
-                    } else {
-                        // SAFETY: this is an initialized, host-accessible immutable
-                        // initializer buffer owned by this executor for the call.
-                        unsafe {
-                            std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), buffer.len())
-                        }
-                    };
-                    Some(KernelConstantInput {
-                        dtype: weight.dtype(),
-                        shape: exec.buffer_shapes.get(&value)?,
-                        bytes,
+        let mut pending_executor = PendingExecutorBuild {
+            executor: &mut exec,
+            transaction: artifact_transaction,
+            armed: true,
+        };
+        {
+            let exec = &mut *pending_executor.executor;
+            // Constant preparation depends only on immutable operand metadata.
+            // Providers decide eligibility; unresolved activation shapes do not
+            // postpone load-time preparation to the first request.
+            for node_plan in &exec.plan {
+                let node = exec.graph.node(node_plan.node_id);
+                let constant_inputs: Vec<bool> = node_plan
+                    .inputs
+                    .iter()
+                    .map(|input| {
+                        input.is_some_and(|value| is_immutable_initializer(&exec.graph, value))
                     })
-                })
-                .collect::<Vec<_>>();
-            if let Some(state) = exec.ep.prepare_static_constants(
-                node,
-                effective_opset(&exec.graph, node),
-                &constant_inputs,
-                &constants,
-            )? {
-                exec.cache.static_constant_states.insert(
-                    node.id,
-                    StaticConstantState {
+                    .collect();
+                let constants = node_plan
+                    .inputs
+                    .iter()
+                    .map(|input| {
+                        let value = (*input)?;
+                        // Producer-backed initializer storage is writable, not an
+                        // immutable model constant, even when it has default bytes.
+                        if !is_immutable_initializer(&exec.graph, value) {
+                            return None;
+                        }
+                        let weight = exec.graph.initializers.get(&value)?;
+                        let buffer = exec.buffers.get(&value)?;
+                        if !buffer.device().is_host_accessible() {
+                            return None;
+                        }
+                        let bytes = if buffer.is_empty() {
+                            &[]
+                        } else {
+                            // SAFETY: this is an initialized, host-accessible immutable
+                            // initializer buffer owned by this executor for the call.
+                            unsafe {
+                                std::slice::from_raw_parts(
+                                    buffer.as_ptr().cast::<u8>(),
+                                    buffer.len(),
+                                )
+                            }
+                        };
+                        Some(KernelConstantInput {
+                            dtype: weight.dtype(),
+                            shape: exec.buffer_shapes.get(&value)?,
+                            bytes,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(state) = exec.ep.prepare_static_constants(
+                    node,
+                    effective_opset(&exec.graph, node),
+                    &constant_inputs,
+                    &constants,
+                )? {
+                    exec.cache
+                        .constant_states
+                        .entry(node.id)
+                        .or_default()
+                        .load_time = Some(ConstantState {
                         constant_inputs,
                         state,
-                    },
-                );
+                    });
+                }
             }
-        }
 
-        // 5) Fully-static graphs are materialized eagerly (buffers + the whole
-        //    "compiled plan" of kernels), so the first `run` sees only cache
-        //    hits. Symbolic graphs cannot be sized until a `run` fixes their
-        //    shapes, so their buffers/kernels are created on first use.
-        if !exec.has_symbols {
-            let mut span = trace_span("session.static_materialize", "session");
-            let empty = HashMap::new();
-            let resolved = exec.resolve_all(&empty)?;
-            exec.ensure_provider_artifacts_ready(&resolved)?;
-            // Input ownership is resolved at run time: an external binding may
-            // lend this value. Eagerly reserving its owned staging here would
-            // duplicate large foreign banks even on their first scoped call.
-            exec.size_buffers_excluding_slice(&resolved, &exec.graph.inputs.clone())?;
-            if let Some(span) = span.as_mut() {
-                span.set_args(
-                    Args::new()
-                        .with("resolved_values", resolved.len() as u64)
-                        .with("buffers", exec.buffers.len() as u64)
-                        .with("plan_len", exec.plan.len() as u64)
-                        .with("cache_entries", exec.cache.stats().entries as u64),
-                );
+            // 5) Fully-static graphs are materialized eagerly (buffers + the whole
+            //    "compiled plan" of kernels), so the first `run` sees only cache
+            //    hits. Symbolic graphs cannot be sized until a `run` fixes their
+            //    shapes, so their buffers/kernels are created on first use.
+            if !exec.has_symbols {
+                let mut span = trace_span("session.static_materialize", "session");
+                let empty = HashMap::new();
+                let resolved = exec.resolve_all(&empty)?;
+                exec.ensure_provider_artifacts_ready(&resolved)?;
+                // Input ownership is resolved at run time: an external binding may
+                // lend this value. Eagerly reserving its owned staging here would
+                // duplicate large foreign banks even on their first scoped call.
+                exec.size_buffers_excluding_slice(&resolved, &exec.graph.inputs.clone())?;
+                if let Some(span) = span.as_mut() {
+                    span.set_args(
+                        Args::new()
+                            .with("resolved_values", resolved.len() as u64)
+                            .with("buffers", exec.buffers.len() as u64)
+                            .with("plan_len", exec.plan.len() as u64)
+                            .with("cache_entries", exec.cache.stats().entries as u64),
+                    );
+                }
             }
-        }
 
-        exec.validation_registration = Some(exec.ep.register_device_validation_owner()?);
+            exec.validation_registration = Some(exec.ep.register_device_validation_owner()?);
+        }
+        pending_executor.commit();
+        drop(pending_executor);
         Ok(exec)
     }
 
@@ -1914,20 +2152,21 @@ impl Executor {
     /// Preserves the `session.initializer_buffers` tracing span and its
     /// arguments.
     #[allow(clippy::type_complexity)]
-    fn materialize_initializers(
+    fn materialize_initializers<'a>(
         graph: &Graph,
         weights: &Arc<WeightStore>,
-        ep: &dyn ExecutionProvider,
+        ep: Arc<dyn ExecutionProvider>,
         weight_handles: &HashMap<ValueId, WeightHandle>,
+        artifact_transaction: &'a mut ExecutorArtifactBuildTransaction,
     ) -> Result<(
         HashMap<ValueId, Option<Shape>>,
         HashMap<ValueId, DataType>,
-        HashMap<ValueId, DeviceBuffer>,
+        PendingInitializerBuffers<'a>,
         HashMap<ValueId, Vec<usize>>,
     )> {
         let mut value_shapes: HashMap<ValueId, Option<Shape>> = HashMap::new();
         let mut value_dtypes: HashMap<ValueId, DataType> = HashMap::new();
-        let mut buffers: HashMap<ValueId, DeviceBuffer> = HashMap::new();
+        let mut buffers = PendingInitializerBuffers::new(Arc::clone(&ep), artifact_transaction);
         let mut buffer_shapes: HashMap<ValueId, Vec<usize>> = HashMap::new();
 
         let init_align = TensorLayout::contiguous().alignment;
@@ -2000,7 +2239,7 @@ impl Executor {
             } else {
                 init_align
             };
-            let buf = if ep.device_id().is_host_accessible()
+            if ep.device_id().is_host_accessible()
                 && producer_less
                 && !overridable
                 && !bytes.is_empty()
@@ -2016,24 +2255,22 @@ impl Executor {
                 // inline storage in `graph`; both executor fields outlive every
                 // buffer use. The range is `bytes.len()` long,
                 // `borrow_align`-aligned, and treated as read-only.
-                unsafe {
+                let borrowed = unsafe {
                     DeviceBuffer::from_borrowed_parts(
                         bytes.as_ptr() as *mut std::ffi::c_void,
                         ep.device_id(),
                         bytes.len(),
                         borrow_align,
                     )
-                }
+                };
+                buffers.insert_borrowed(vid, borrowed);
             } else {
                 if initializer_span.is_some() {
                     copied_initializers += 1;
                 }
-                let mut owned = ep.allocate(bytes.len().max(1), init_align)?;
-                ep.copy_from_host(bytes, &mut owned)?;
-                owned
-            };
+                buffers.upload(vid, bytes, init_align)?;
+            }
             buffer_shapes.insert(vid, dims);
-            buffers.insert(vid, buf);
         }
         if let Some(span) = initializer_span.as_mut() {
             span.set_args(
@@ -2348,8 +2585,15 @@ impl Executor {
         dtype: DataType,
         dims: &[usize],
     ) -> Result<()> {
-        let numel = checked_numel(dims, || format!("value#{}", vid.0))?;
-        let size = checked_storage_bytes(dtype, numel, || format!("value#{}", vid.0), dims)?;
+        let value_name = || {
+            self.graph
+                .value(vid)
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("value#{}", vid.0))
+        };
+        let numel = checked_numel(dims, value_name)?;
+        let size = checked_storage_bytes(dtype, numel, value_name, dims)?;
         let allocation_bytes = size.max(1);
         if self.buffer_shapes.get(&vid).map(|s| s.as_slice()) == Some(dims)
             && self

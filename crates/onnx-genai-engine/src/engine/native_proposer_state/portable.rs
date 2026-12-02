@@ -1,0 +1,156 @@
+//! Portable codecs for exactly the independently loaded Native proposer.
+use super::*;
+use crate::native_decode::NativeStateFileLimits;
+use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::sync::Arc;
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "state",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub(crate) enum NativeProposerPortableLayout {
+    None,
+    Mtp(crate::pipeline::NativeMtpPortableLayout),
+    Draft(crate::engine::native_proposer::NativeDraftPortableLayout),
+}
+pub(crate) enum ValidatedNativeProposerPortableLayout<'a> {
+    None,
+    Mtp(crate::pipeline::ValidatedNativeMtpPortableLayout<'a>),
+    Draft(crate::engine::native_proposer::ValidatedNativeDraftPortableLayout),
+}
+impl NativeProposerPortableLayout {
+    pub(crate) fn payload_bytes(&self) -> anyhow::Result<u64> {
+        match self {
+            Self::None => Ok(0),
+            Self::Mtp(layout) => layout.payload_bytes(),
+            Self::Draft(layout) => layout.payload_bytes(),
+        }
+    }
+    pub(crate) fn validate_history(&self, history: &[crate::TokenId]) -> anyhow::Result<()> {
+        if let Self::Draft(layout) = self {
+            anyhow::ensure!(
+                layout.materialized_tokens() <= history.len(),
+                "Native Draft portable cursor {} exceeds logical history {}; restore its complete accepted boundary rather than synthesizing missing prefix state",
+                layout.materialized_tokens(),
+                history.len()
+            );
+        }
+        Ok(())
+    }
+}
+impl NativeProposerState {
+    pub(crate) fn validate_history(&self, history: &[crate::TokenId]) -> anyhow::Result<()> {
+        if let Self::Draft(state) = self {
+            anyhow::ensure!(
+                history.starts_with(state.materialized_tokens()),
+                "Native Draft private prefix does not match the complete logical history; restore the original target/proposer pair instead of replaying or truncating the proposer"
+            );
+        }
+        Ok(())
+    }
+    pub(crate) fn portable_layout(
+        &self,
+        model: Option<&NativeProposerModel>,
+        limits: NativeStateFileLimits,
+        memory: &dyn MemoryGovernor,
+    ) -> anyhow::Result<NativeProposerPortableLayout> {
+        self.validate(model)?;
+        match (self, model) {
+            (Self::None, None) => Ok(NativeProposerPortableLayout::None),
+            (Self::Mtp(state), Some(NativeProposerModel::Mtp(model))) => {
+                Ok(NativeProposerPortableLayout::Mtp(state.portable_layout(
+                    mtp_head(model)?,
+                    limits,
+                    memory,
+                )?))
+            }
+            (Self::Draft(state), Some(NativeProposerModel::Draft(_))) => Ok(
+                NativeProposerPortableLayout::Draft(state.portable_layout(limits, memory)?),
+            ),
+            _ => anyhow::bail!(
+                "Native portable proposer differs from its loaded owner; capture the complete current package before exporting"
+            ),
+        }
+    }
+    pub(crate) fn write_portable_payload(
+        &self,
+        layout: &NativeProposerPortableLayout,
+        writer: &mut impl Write,
+    ) -> anyhow::Result<u64> {
+        match (self, layout) {
+            (Self::None, NativeProposerPortableLayout::None) => Ok(0),
+            (Self::Mtp(state), NativeProposerPortableLayout::Mtp(layout)) => {
+                state.write_portable_payload(layout, writer)
+            }
+            (Self::Draft(state), NativeProposerPortableLayout::Draft(layout)) => {
+                state.write_portable_payload(layout, writer)
+            }
+            _ => anyhow::bail!(
+                "Native portable payload inventory differs from its captured proposer; discard the staged file and capture a fresh complete boundary"
+            ),
+        }
+    }
+    pub(crate) fn validate_portable_layout<'a>(
+        model: Option<&'a NativeProposerModel>,
+        layout: NativeProposerPortableLayout,
+        limits: NativeStateFileLimits,
+        memory: &dyn MemoryGovernor,
+    ) -> anyhow::Result<ValidatedNativeProposerPortableLayout<'a>> {
+        match (model, layout) {
+            (None, NativeProposerPortableLayout::None) => {
+                Ok(ValidatedNativeProposerPortableLayout::None)
+            }
+            (Some(NativeProposerModel::Mtp(model)), NativeProposerPortableLayout::Mtp(layout)) => {
+                Ok(ValidatedNativeProposerPortableLayout::Mtp(
+                    mtp_head(model)?.validate_portable_layout(layout, limits, memory)?,
+                ))
+            }
+            (
+                Some(NativeProposerModel::Draft(model)),
+                NativeProposerPortableLayout::Draft(layout),
+            ) => Ok(ValidatedNativeProposerPortableLayout::Draft(
+                model.validate_portable_layout(layout, limits, memory)?,
+            )),
+            _ => anyhow::bail!(
+                "Native portable file omits, adds or replaces the loaded independent proposer; restore with the original complete target/proposer package"
+            ),
+        }
+    }
+    pub(crate) fn read_portable_payload(
+        model: Option<&NativeProposerModel>,
+        proof: ValidatedNativeProposerPortableLayout<'_>,
+        reader: &mut impl Read,
+        memory: &dyn MemoryGovernor,
+        raw_metadata: Arc<MemoryLease>,
+    ) -> anyhow::Result<Self> {
+        match (model, proof) {
+            (None, ValidatedNativeProposerPortableLayout::None) => Ok(Self::None),
+            (
+                Some(NativeProposerModel::Mtp(model)),
+                ValidatedNativeProposerPortableLayout::Mtp(proof),
+            ) => Ok(Self::Mtp(mtp_head(model)?.read_portable_payload(
+                proof,
+                reader,
+                memory,
+                raw_metadata,
+            )?)),
+            (
+                Some(NativeProposerModel::Draft(model)),
+                ValidatedNativeProposerPortableLayout::Draft(proof),
+            ) => Ok(Self::Draft(model.read_portable_payload(
+                proof,
+                reader,
+                memory,
+                raw_metadata,
+            )?)),
+            _ => anyhow::bail!(
+                "Native portable read proof belongs to a different loaded proposer; validate every complete participant before reading payloads"
+            ),
+        }
+    }
+}

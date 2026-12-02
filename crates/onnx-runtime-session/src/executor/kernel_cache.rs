@@ -17,9 +17,18 @@ pub(super) fn is_immutable_initializer(graph: &Graph, value: ValueId) -> bool {
     graph.is_constant_initializer(value) && graph.value(value).producer.is_none()
 }
 
-pub(super) struct StaticConstantState {
+pub(super) struct ConstantState {
     pub(super) constant_inputs: Vec<bool>,
     pub(super) state: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+/// Independent immutable owners, not mutable semantic state. Providers retain
+/// their load-time owner even if no kernel recognizes it. The latest compatible
+/// kernel preparation separately survives retirement of every compiled variant.
+#[derive(Default)]
+pub(super) struct NodeConstantStates {
+    pub(super) load_time: Option<ConstantState>,
+    pub(super) kernel: Option<ConstantState>,
 }
 
 pub(super) fn resolve_kernel_constant_inputs<'a>(
@@ -1149,10 +1158,10 @@ impl CachedKernel {
 #[derive(Default)]
 pub(crate) struct KernelCache {
     pub(super) entries: HashMap<KernelKey, CachedKernel>,
-    /// Node-scoped load-time owners survive specialization/variant eviction and
-    /// are offered to the first kernel, including fully static materialization.
-    pub(super) static_constant_states: HashMap<NodeId, StaticConstantState>,
-    node_run_states: HashMap<NodeId, Arc<dyn std::any::Any + Send + Sync>>,
+    /// Node-scoped immutable owners survive every compiled variant. Keep
+    /// load-time provider ownership distinct from the kernel's shared memo.
+    pub(super) constant_states: HashMap<NodeId, NodeConstantStates>,
+    pub(super) node_run_states: Arc<NodeRunStateRegistry>,
     /// Logical time each entry was last served, for the per-node bound below.
     /// Kept beside `entries` rather than inside them so a shared-reference hit
     /// can record its use without the map itself becoming interior-mutable.
@@ -1206,6 +1215,12 @@ fn variants_per_node() -> usize {
 }
 
 impl KernelCache {
+    pub(super) fn with_node_states(node_run_states: Arc<NodeRunStateRegistry>) -> Self {
+        Self {
+            node_run_states,
+            ..Self::default()
+        }
+    }
     #[inline]
     pub(super) fn contains(&self, key: &KernelKey) -> bool {
         self.entries.contains_key(key)
@@ -1496,10 +1511,11 @@ impl KernelCache {
             })?;
             let next_readiness = artifact_readiness.checked_next_epoch()?;
             let shared_constant_state = self
-                .entries
-                .iter()
-                .filter(|(existing, _)| existing.node == key.node)
-                .find_map(|(_, kernel)| kernel.kernel.shareable_constant_state());
+                .constant_states
+                .get(&node_id)
+                .and_then(|owners| owners.kernel.as_ref())
+                .filter(|state| state.constant_inputs == constant_inputs)
+                .map(|state| Arc::clone(&state.state));
             // Verify the EP claims this op at these concrete shapes/layouts
             // before compiling — same gate the static path used at build.
             let shape_dims: Vec<Shape> = input_shapes
@@ -1562,9 +1578,20 @@ impl KernelCache {
                 Err(error) => return Err(error.into()),
             };
             kernel.configure_shape_facts(shape_facts);
-            kernel.bind_node_run_state(&mut |initial| {
-                Arc::clone(self.node_run_states.entry(node_id).or_insert(initial))
+            let mut binding_error = None;
+            kernel.bind_node_run_state(&mut |initial| match self
+                .node_run_states
+                .bind(node_id, Arc::clone(&initial))
+            {
+                Ok(state) => state,
+                Err(error) => {
+                    binding_error = Some(error);
+                    initial
+                }
             })?;
+            if let Some(error) = binding_error {
+                return Err(error.into());
+            }
             kernel.set_constant_inputs(constant_inputs);
             let mut adopted = if let Some(state) = shared_constant_state {
                 kernel.adopt_shareable_constant_state(state)?
@@ -1572,7 +1599,10 @@ impl KernelCache {
                 false
             };
             if !adopted
-                && let Some(prepared) = self.static_constant_states.get(&node_id)
+                && let Some(prepared) = self
+                    .constant_states
+                    .get(&node_id)
+                    .and_then(|owners| owners.load_time.as_ref())
                 && prepared.constant_inputs == constant_inputs
             {
                 adopted = kernel.adopt_shareable_constant_state(Arc::clone(&prepared.state))?;
@@ -1582,6 +1612,15 @@ impl KernelCache {
             }
             if !adopted && let Some(request_id) = self.block_quantized_moe_traffic_request {
                 kernel.arm_block_quantized_moe_traffic(request_id)?;
+            }
+            let shared = kernel
+                .shareable_constant_state()
+                .map(|state| ConstantState {
+                    constant_inputs: constant_inputs.to_vec(),
+                    state,
+                });
+            if shared.is_some() && !self.constant_states.contains_key(&node_id) {
+                self.constant_states.try_reserve(1).map_err(|error| EpError::KernelFailed(format!("reserve node-owned immutable preparation before publishing a kernel: {error}; release Host memory and retry")))?;
             }
             self.entries.insert(key.clone(), CachedKernel::new(kernel));
             self.last_used
@@ -1593,6 +1632,11 @@ impl KernelCache {
             // and runtime dispatch cannot disagree about readiness.
             artifact_readiness.advance_to(next_readiness);
             self.evict_surplus_variants(key.node, ep, graph_tokens)?;
+            if let Some(shared) = shared {
+                // Publishing this owner never replaces an unrecognized
+                // load-time provider owner. Both die before source buffers.
+                self.constant_states.entry(node_id).or_default().kernel = Some(shared);
+            }
         }
         self.touch(&key);
         #[cfg(test)]

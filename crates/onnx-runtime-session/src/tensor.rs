@@ -687,6 +687,48 @@ impl DeviceIoBinding {
         self.device_validation
     }
 
+    /// Check one logical-axis update without allocating a replacement shape.
+    pub fn validate_logical_axis(&self, axis: usize, len: usize) -> Result<()> {
+        if axis >= self.logical_shape.len()
+            || axis >= self.physical_shape.len()
+            || len > self.physical_shape[axis]
+        {
+            return Err(SessionError::ExternalBuffer {
+                binding: self.input_name.clone(),
+                reason: format!(
+                    "logical axis {axis} length {len} exceeds physical shape {:?}; grow the binding before advancing its logical length",
+                    self.physical_shape
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Update an existing logical dimension in place, preserving its owner.
+    pub fn set_logical_axis(&mut self, axis: usize, len: usize) -> Result<()> {
+        self.validate_logical_axis(axis, len)?;
+        self.logical_shape[axis] = len;
+        Ok(())
+    }
+
+    /// Actual exposed capacities of Host descriptor allocations; excludes
+    /// payload storage and opaque allocator bookkeeping.
+    pub fn descriptor_capacity_bytes(&self) -> Option<usize> {
+        self.input_name
+            .capacity()
+            .checked_add(self.output_name.as_ref().map_or(0, String::capacity))?
+            .checked_add(
+                self.physical_shape
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<usize>())?,
+            )?
+            .checked_add(
+                self.logical_shape
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<usize>())?,
+            )
+    }
+
     pub fn set_logical_shape(&mut self, shape: Vec<usize>) -> Result<()> {
         validate_logical_shape(&self.physical_shape, &shape)?;
         self.logical_shape = shape;
@@ -1220,7 +1262,12 @@ impl HostTensorAllocator {
         }
     }
 
-    pub(crate) fn new(allocator: Arc<dyn ExecutionProvider>) -> Result<Self> {
+    /// Select an explicit Host allocation provider. The returned allocator
+    /// retains this exact provider and its configured funding authority; it
+    /// does not enable managed buffers or select an implicit fallback provider.
+    /// This also permits a mixed-provider session to name its admitted Host
+    /// input owner without pretending that all of its nodes share one EP.
+    pub fn new(allocator: Arc<dyn ExecutionProvider>) -> Result<Self> {
         if !allocator.device_id().is_host_accessible() {
             return Err(SessionError::Internal(format!(
                 "host tensor construction requires a host-accessible provider, got {:?}; use a CPU session or explicit device transfer",
@@ -1437,6 +1484,28 @@ impl Tensor {
     /// Allocation owner used for explicit owned Host copies of this tensor.
     pub fn host_tensor_allocator(&self) -> Result<HostTensorAllocator> {
         HostTensorAllocator::new(Arc::clone(&self.allocator))
+    }
+
+    /// Consume a numeric Host tensor into exclusively owned contiguous
+    /// backing. Existing uniquely writable storage moves without allocation;
+    /// borrowed/imported or strided storage is copied through the original
+    /// provider's Host allocator. This never performs a device transfer.
+    pub fn into_owned_host_contiguous(mut self) -> Result<Self> {
+        Self::require_raw_dtype(self.dtype)?;
+        if !self.device.is_host_accessible() {
+            return Err(SessionError::Internal(format!(
+                "owned Host tensor materialization requires explicit Host transfer from {:?}",
+                self.device
+            )));
+        }
+        let alignment = self.dtype.byte_size().max(1).next_power_of_two();
+        if self.layout.is_contiguous(&self.shape)
+            && (self.as_bytes().as_ptr() as usize).is_multiple_of(alignment)
+            && self.unique_host_bytes_mut().is_ok()
+        {
+            return Ok(self);
+        }
+        self.host_tensor_allocator()?.copy_tensor(&self)
     }
 
     pub(crate) fn unique_host_bytes_mut(&mut self) -> Result<&mut [u8]> {

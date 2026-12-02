@@ -555,6 +555,79 @@ struct OutputPublicationJournalResolutionError {
     operation: &'static str,
 }
 
+/// Complete immutable facts needed to re-admit an output stream. The implicit
+/// legacy contract can carry both a materialized head and an event allocator;
+/// declared output families have one allocator and never use that extra field.
+pub(crate) struct OutputStreamFacts<'a> {
+    pub(crate) stream: &'a str,
+    pub(crate) head: OutputRevision,
+    pub(crate) cursor: OutputSequence,
+    pub(crate) lineage: OutputLineage,
+    pub(crate) closed: bool,
+    pub(crate) payload_present: bool,
+    pub(crate) legacy_event_sequence: Option<OutputSequence>,
+}
+impl OutputStreamFacts<'_> {
+    pub(crate) fn validate(
+        self,
+        output: &str,
+        family: Option<&WorkflowOutputFamily>,
+    ) -> Result<()> {
+        let (head, cursor, lineage) = (self.head.0, self.cursor.0, self.lineage.0);
+        ensure!(
+            family.is_none() || self.legacy_event_sequence.is_none(),
+            "output '{output}' stream '{}' has an implicit legacy event allocator under an explicit family; restore its original complete boundary",
+            self.stream
+        );
+        match family {
+            Some(WorkflowOutputFamily::Revisions { .. }) => {
+                ensure!(
+                    head == cursor,
+                    "output '{output}' stream '{}' has invalid revision admission baseline: head {head} differs from sequence {cursor}; restore the original reconciliable boundary",
+                    self.stream
+                );
+                ensure!(
+                    lineage <= head,
+                    "output '{output}' stream '{}' has invalid revision admission baseline: lineage {lineage} exceeds head {head}; restore the original reconciliable boundary",
+                    self.stream
+                );
+                ensure!(
+                    self.payload_present == (lineage != 0),
+                    "output '{output}' stream '{}' has invalid revision admission baseline: lineage {lineage} and payload presence disagree; restore the original complete head payload",
+                    self.stream
+                );
+            }
+            Some(WorkflowOutputFamily::Events) => {
+                ensure!(
+                    head == cursor && lineage == cursor && !self.closed && !self.payload_present,
+                    "event output '{output}' stream '{}' has inconsistent event cursor/head, closure or retained payload; restore the original event boundary",
+                    self.stream
+                );
+            }
+            Some(WorkflowOutputFamily::Materialized) | None => {
+                if self.payload_present {
+                    ensure!(
+                        self.stream == output
+                            && head != 0
+                            && head == cursor
+                            && lineage == head
+                            && !self.closed,
+                        "materialized output '{output}' stream '{}' has an inconsistent head, sequence, lineage or closure; restore its original complete head",
+                        self.stream
+                    );
+                } else {
+                    ensure!(
+                        head == 0 && cursor == 0 && lineage == 0 && !self.closed,
+                        "output '{output}' stream '{}' omits its materialized head payload; restore the original complete boundary",
+                        self.stream
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct OutputPublicationJournal {
     transaction: TurnTransactionId,
     publication_mode: TurnPublicationMode,
@@ -653,6 +726,27 @@ impl OutputPublicationJournal {
             let Some(family) = outputs.get(&output) else {
                 continue;
             };
+            OutputStreamFacts {
+                stream: &stream.0,
+                head: OutputRevision(baseline.head),
+                cursor: OutputSequence(baseline.cursor),
+                lineage: OutputLineage(baseline.lineage),
+                closed: baseline.closed,
+                payload_present: baseline.payload.is_some(),
+                legacy_event_sequence: baseline.legacy_event_sequence,
+            }
+            .validate(
+                &output,
+                match family {
+                    OutputProtocolFamily::Declared(family) => Some(family),
+                    OutputProtocolFamily::Legacy => None,
+                },
+            )?;
+            if matches!(family, OutputProtocolFamily::Legacy)
+                && let Some(sequence) = baseline.legacy_event_sequence
+            {
+                event_sequences.insert((output.clone(), stream.clone()), sequence.0);
+            }
             match family {
                 OutputProtocolFamily::Declared(WorkflowOutputFamily::Revisions { .. })
                     if baseline.head != 0
@@ -661,31 +755,6 @@ impl OutputPublicationJournal {
                         || baseline.closed
                         || baseline.payload.is_some() =>
                 {
-                    ensure!(
-                        baseline.head == baseline.cursor,
-                        "output '{output}' stream '{}' has invalid revision admission baseline: \
-                         head {} differs from sequence {}; reject before mutation rather than \
-                         publishing an unreconcilable lineage",
-                        stream.0,
-                        baseline.head,
-                        baseline.cursor,
-                    );
-                    ensure!(
-                        baseline.lineage <= baseline.head,
-                        "output '{output}' stream '{}' has invalid revision admission baseline: \
-                         lineage {} exceeds head {}; reject before mutation rather than \
-                         publishing an unreconcilable lineage",
-                        stream.0,
-                        baseline.lineage,
-                        baseline.head,
-                    );
-                    ensure!(
-                        (baseline.lineage == 0) == baseline.payload.is_none(),
-                        "output '{output}' stream '{}' has invalid revision admission baseline: \
-                         lineage {} and payload presence disagree; reject before mutation",
-                        stream.0,
-                        baseline.lineage,
-                    );
                     revisions.streams.insert(
                         (output.clone(), stream.clone()),
                         RevisionStreamState {
@@ -708,6 +777,7 @@ impl OutputPublicationJournal {
                             cursor: baseline.cursor,
                             lineage: baseline.lineage,
                             closed: baseline.closed,
+                            legacy_event_sequence: None,
                             payload: baseline.payload,
                         },
                     );
@@ -720,13 +790,15 @@ impl OutputPublicationJournal {
                             cursor: baseline.cursor,
                             lineage: baseline.lineage,
                             closed: baseline.closed,
+                            legacy_event_sequence: None,
                             payload: baseline.payload,
                         },
                     );
                 }
-                OutputProtocolFamily::Legacy => {
-                    event_sequences.insert((output, stream), baseline.cursor);
-                }
+                // An empty implicit baseline has no event history. Its event
+                // allocator is independent of any materialized head and is
+                // reconstructed only from the typed field above.
+                OutputProtocolFamily::Legacy => {}
                 OutputProtocolFamily::Declared(WorkflowOutputFamily::Revisions { .. }) => {}
             }
         }
@@ -1146,12 +1218,23 @@ impl OutputPublicationJournal {
                         cursor: state.cursor,
                         lineage: state.lineage,
                         closed: state.closed,
+                        legacy_event_sequence: state.legacy_event_sequence,
                         payload: state.payload.as_ref().map(clone_value).transpose()?,
                     },
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         for (identity, sequence) in &self.event_sequences {
+            if matches!(
+                self.outputs.get(&identity.0),
+                Some(OutputProtocolFamily::Legacy)
+            ) {
+                states
+                    .entry(identity.clone())
+                    .or_default()
+                    .legacy_event_sequence = Some(OutputSequence(*sequence));
+                continue;
+            }
             states.insert(
                 identity.clone(),
                 CommittedOutputState {
@@ -1159,6 +1242,7 @@ impl OutputPublicationJournal {
                     cursor: *sequence,
                     lineage: *sequence,
                     closed: false,
+                    legacy_event_sequence: None,
                     payload: None,
                 },
             );
@@ -1171,6 +1255,7 @@ impl OutputPublicationJournal {
                     cursor: stream.sequence,
                     lineage: stream.lineage,
                     closed: stream.closed,
+                    legacy_event_sequence: None,
                     payload: self
                         .revision_payloads
                         .get(identity)
@@ -1523,6 +1608,7 @@ mod tests {
             cursor: reference.cursor,
             lineage: reference.lineage,
             closed: reference.closed,
+            legacy_event_sequence: None,
             payload: reference.payload.map(value),
         }
     }
@@ -2428,6 +2514,7 @@ mod tests {
                     cursor: 2,
                     lineage: 1,
                     closed: false,
+                    legacy_event_sequence: None,
                     payload: Some(value(1)),
                 },
             )]),
@@ -2479,6 +2566,7 @@ mod tests {
                 ("answer".to_string(), OutputStreamId("answer".to_string())),
                 OutputPublicationBaseline {
                     closed: true,
+                    legacy_event_sequence: None,
                     ..Default::default()
                 },
             )]),
@@ -2661,6 +2749,7 @@ mod tests {
                         cursor: state.cursor,
                         lineage: state.lineage,
                         closed: state.closed,
+                        legacy_event_sequence: state.legacy_event_sequence,
                         payload: state.payload.as_ref().map(clone_value).transpose()?,
                     },
                 ))
@@ -2697,6 +2786,7 @@ mod tests {
                         cursor: state.cursor,
                         lineage: state.lineage,
                         closed: state.closed,
+                        legacy_event_sequence: state.legacy_event_sequence,
                         payload: state.payload.as_ref().map(clone_value).transpose()?,
                     },
                 ))
@@ -3119,6 +3209,7 @@ mod tests {
                     sequence: 0,
                     lineage: 0,
                     closed: false,
+                    legacy_event_sequence: None,
                 }),
             "a dynamically introduced stream must reconcile to its empty admission baseline"
         );
@@ -3177,5 +3268,33 @@ mod tests {
                 Some(value(payload.saturating_add(1))),
             )).expect("illegal input cannot mutate the next valid cursor");
         }
+    }
+    #[test]
+    fn legacy_zero_baseline_does_not_override_committed_materialized_head() -> Result<()> {
+        let mut workflow =
+            revision_workflow(onnx_genai_metadata::WorkflowPublicationMode::CommitOnly);
+        let output = workflow.outputs.get_mut("answer").unwrap();
+        output.family = WorkflowOutputFamily::Materialized;
+        output.family_authored = false;
+        let key = ("answer".to_string(), OutputStreamId("answer".to_string()));
+        let mut journal = OutputPublicationJournal::new(
+            TurnTransactionId(71),
+            &workflow,
+            BTreeMap::from([(key.clone(), OutputPublicationBaseline::default())]),
+        )?;
+        journal.publish("answer", None, &WorkflowEmitMode::Append, Some(value(7)))?;
+        journal.finalize_on_commit()?;
+        let states = journal.committed_states()?;
+        let state = &states[&key];
+        assert_eq!((state.head, state.cursor, state.lineage), (1, 1, 1));
+        assert_eq!(
+            state
+                .payload
+                .as_ref()
+                .expect("committed append head payload")
+                .to_vec_i64()?,
+            vec![7]
+        );
+        Ok(())
     }
 }

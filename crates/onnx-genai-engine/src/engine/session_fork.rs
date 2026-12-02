@@ -4,6 +4,9 @@ use super::*;
 use onnx_genai_metadata::{StateManagement, StateSemanticRole};
 use std::collections::BTreeSet;
 
+#[cfg(feature = "native-backend")]
+mod native;
+
 /// Semantic participant reproduced by a session fork.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SessionForkParticipantKind {
@@ -11,6 +14,7 @@ pub enum SessionForkParticipantKind {
     Kv,
     RecurrentOrConvolution,
     GenericFeatureState,
+    KernelExecutionState,
     TokenContextHistory,
     RandomState,
     GrammarConstraint,
@@ -45,11 +49,12 @@ impl SessionForkParticipant {
     }
 }
 
-/// A fully preflighted semantic fork.
+/// An owned semantic fork preparation.
 ///
-/// The private payload owns every fallible deep clone. Consuming the plan in
-/// [`Engine::fork_session`] leaves only page-reference publication and
-/// infallible map insertion after the child identity is created.
+/// The private payload owns the captured participant copies. Consuming the plan
+/// in [`Engine::fork_session`] validates its destination and reserves publication
+/// capacity before any child state becomes visible. A rejected publication
+/// leaves the source and existing conversations intact.
 pub struct SessionForkPlan {
     source: SessionId,
     position: SessionPosition,
@@ -162,11 +167,21 @@ pub enum SessionForkError {
         plan_generation: u64,
         current_generation: u64,
     },
+    #[error(
+        "cannot publish {backend:?} fork for source {session}: engine session limit {maximum} is full; close an unused session or raise the configured bound; forks never evict existing conversations"
+    )]
+    SessionLimit {
+        session: SessionId,
+        maximum: usize,
+        backend: EngineDecodeBackend,
+    },
     #[error("cannot publish semantic session fork: {0}")]
     Publication(String),
 }
 
 enum PreparedSessionFork {
+    #[cfg(feature = "native-backend")]
+    Native(native::PreparedNativeFork),
     Workflow(PreparedWorkflowFork),
     Ort(Box<PreparedOrtFork>),
 }
@@ -174,6 +189,8 @@ enum PreparedSessionFork {
 impl PreparedSessionFork {
     fn origin(&self) -> SessionForkOrigin {
         match self {
+            #[cfg(feature = "native-backend")]
+            Self::Native(prepared) => prepared.origin,
             Self::Workflow(prepared) => prepared.origin,
             Self::Ort(prepared) => prepared.origin,
         }
@@ -182,8 +199,8 @@ impl PreparedSessionFork {
 
 struct PreparedWorkflowFork {
     origin: SessionForkOrigin,
-    source_version: u64,
-    snapshot: crate::pipeline::WorkflowSessionForkSnapshot,
+    source_version: crate::pipeline::SessionTurnVersion,
+    snapshot: crate::pipeline::WorkflowSessionSnapshot,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -205,7 +222,7 @@ struct PreparedOrtFork {
 impl Engine {
     /// Preflight and snapshot every semantic participant before a child exists.
     pub fn prepare_session_fork(
-        &self,
+        &mut self,
         source: SessionId,
         position: SessionPosition,
     ) -> Result<SessionForkPlan, SessionForkError> {
@@ -214,15 +231,7 @@ impl Engine {
         }
         #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
-            return Err(SessionForkError::UnsupportedParticipant {
-                participant: "native.session_state".to_string(),
-                state: source.to_string(),
-                state_type: "native KV plus recurrent/convolution continuation".to_string(),
-                backend: "native".to_string(),
-                reason: "the runtime stores one mutable native decoder across sessions and has no \
-                         per-session snapshot/import participant yet"
-                    .to_string(),
-            });
+            return self.prepare_native_session_fork(source, position);
         }
         self.prepare_ort_session_fork(source, position)
     }
@@ -237,6 +246,10 @@ impl Engine {
             ..
         } = plan;
         match prepared {
+            #[cfg(feature = "native-backend")]
+            PreparedSessionFork::Native(prepared) => {
+                self.publish_native_session_fork(source, position, prepared)
+            }
             PreparedSessionFork::Workflow(prepared) => {
                 self.publish_workflow_session_fork(source, position, prepared)
             }
@@ -278,6 +291,21 @@ impl Engine {
         self.session_fork_origin = self.session_fork_origin.next_generation_for_test();
     }
 
+    fn workflow_committed_token_position(
+        &self,
+        source: SessionId,
+    ) -> Result<usize, SessionForkError> {
+        let committed_tokens = self
+            .workflow_sessions
+            .get(&source)
+            .copied()
+            .ok_or(SessionForkError::SessionNotFound { session: source })?;
+        Ok(self
+            .workflow
+            .session_conversation_len(&source.to_string())
+            .unwrap_or(committed_tokens))
+    }
+
     fn prepare_workflow_session_fork(
         &self,
         source: SessionId,
@@ -313,9 +341,7 @@ impl Engine {
                     .to_string(),
             });
         }
-        let current = self
-            .workflow
-            .session_committed_position(&source.to_string());
+        let current = self.workflow_committed_token_position(source)?;
         validate_requested_position(
             source,
             position.get(),
@@ -336,17 +362,48 @@ impl Engine {
         }
 
         let participants = workflow_fork_participants(&self.workflow)?;
-        let source_version = self.workflow.session_turn_version(&source.to_string());
-        let snapshot = self
+        #[cfg(feature = "native-backend")]
+        let mut participants = participants;
+        let source_version = self
             .workflow
-            .snapshot_session_for_fork(&source.to_string())
+            .bind_session_turn_version(&source.to_string())
             .map_err(|error| SessionForkError::SnapshotFailed {
-                participant: "workflow.semantic_state".to_string(),
+                participant: "workflow.turn_version".into(),
                 state: source.to_string(),
-                state_type: "resolved semantic state/effect/output write set".to_string(),
-                backend: "workflow-interpreter".to_string(),
+                state_type: "live named-session incarnation and committed version".into(),
+                backend: "workflow-interpreter".into(),
                 reason: format!("{error:#}"),
             })?;
+        let snapshot = (|| -> anyhow::Result<_> {
+            let scope = self.processor_allocation_scope()?;
+            self.workflow
+                .capture_session_state(&source.to_string(), &scope)
+        })()
+        .map_err(|error| SessionForkError::SnapshotFailed {
+            participant: "workflow.semantic_state".to_string(),
+            state: source.to_string(),
+            state_type: "complete workflow semantic participants".to_string(),
+            backend: "workflow-interpreter".to_string(),
+            reason: format!("{error:#}"),
+        })?;
+        #[cfg(feature = "native-backend")]
+        if snapshot.has_native_component_state() {
+            participants
+                .try_reserve(1)
+                .map_err(|error| SessionForkError::SnapshotFailed {
+                    participant: "native.components".into(),
+                    state: source.to_string(),
+                    state_type: "typed semantic kernel execution state".into(),
+                    backend: "native-cpu".into(),
+                    reason: format!("reserve component fork participant metadata: {error}"),
+                })?;
+            participants.push(SessionForkParticipant::new(
+                SessionForkParticipantKind::KernelExecutionState,
+                "native.components",
+                "typed component/node/schema/payload state",
+                "native-cpu",
+            ));
+        }
         Ok(SessionForkPlan {
             source,
             position,
@@ -369,18 +426,20 @@ impl Engine {
             .get(&source)
             .copied()
             .ok_or(SessionForkError::SessionNotFound { session: source })?;
-        let current = self
-            .workflow
-            .session_committed_position(&source.to_string());
+        let current = self.workflow_committed_token_position(source)?;
         let current_version = self.workflow.session_turn_version(&source.to_string());
-        if current != position.get() || current_version != prepared.source_version {
+        if current != position.get()
+            || !self
+                .workflow
+                .session_version_matches(&source.to_string(), &prepared.source_version)
+        {
             return Err(SessionForkError::StalePlan {
                 session: source,
                 position: position.get(),
                 reason: format!(
                     "source is now at token {current}, committed version {current_version}, but \
-                     the plan captured version {}",
-                    prepared.source_version
+                     the plan captured version {} or an earlier session incarnation",
+                    prepared.source_version.value()
                 ),
             });
         }

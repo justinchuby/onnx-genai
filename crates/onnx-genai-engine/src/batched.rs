@@ -1150,6 +1150,7 @@ impl<'a> ContinuousBatchManager<'a> {
             Ok(())
         };
         let finish_reason = commit_selected_token(
+            crate::decode_loop::SelectionObservation::Immediate,
             &mut row.state,
             &row.context_tokens,
             token_id,

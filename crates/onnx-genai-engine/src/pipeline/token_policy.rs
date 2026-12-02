@@ -753,6 +753,7 @@ impl PreparedTokenPolicy {
             logprobs.push(record.for_token(&row.logits, token)?);
         }
         self.finish = crate::decode_loop::commit_selected_token(
+            crate::decode_loop::SelectionObservation::Immediate,
             &mut self.state,
             &self.prompt,
             token,

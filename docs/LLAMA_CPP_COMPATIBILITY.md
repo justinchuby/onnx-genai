@@ -659,6 +659,8 @@ activate speculation. Repeated scalar parameters use their last value.
 Unknown strategies and strategy combinations are rejected. `--spec-type none`
 also disables automatic canonical MTP loading; omitting the option preserves
 the model's existing metadata policy.
+An automatically enabled canonical MTP head also participates in eligible
+buffered and streaming requests; explicit `--spec-type none` disables both.
 
 The modulo strategy uses `--spec-ngram-mod-n-match`,
 `--spec-ngram-mod-n-min` and `--spec-ngram-mod-n-max`, defaulting to 24, 48
@@ -697,6 +699,9 @@ parameters in `nxrt_capabilities.speculation`; native terminal
 `generation_settings["speculative.types"]` reports the selected configuration.
 These fields describe configuration rather than a promise that a particular
 request ran verification. Actual proposal/acceptance timings distinguish that.
+These JSON values are resolved output metadata. Request-level speculation input
+controls remain pending verification against the pinned llama.cpp request
+contract; the current HTTP request schema does not declare such an override.
 
 Eligible greedy Native requests use the same target verification/acceptance
 algorithm for buffered cold/named generation and streaming. Supported greedy

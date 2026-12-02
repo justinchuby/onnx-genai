@@ -302,7 +302,7 @@ struct BlockStateParameters {
     arithmetic: ActivationArithmetic,
     cache_bytes: usize,
 }
-struct BoundBlockNodeState {
+struct SharedBlockWeightState {
     parameters: BlockStateParameters,
     state: Arc<BlockNodeState>,
 }
@@ -388,22 +388,31 @@ fn packed_configuration(node: &Node) -> Result<(BlockFormat, ActivationArithmeti
 }
 
 impl Kernel for BlockQuantizedMatMulKernel {
-    fn bind_node_run_state(
-        &mut self,
-        bind: &mut dyn FnMut(
-            Arc<dyn std::any::Any + Send + Sync>,
-        ) -> Arc<dyn std::any::Any + Send + Sync>,
-    ) -> Result<()> {
+    fn shareable_constant_state(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         if self.arithmetic != ActivationArithmetic::Float32
             || self.node_state.cache.byte_limit() == 0
         {
-            return Ok(());
+            return None;
         }
-        if self.prepared_projection.get_mut().is_some() {
-            return Err(error(
-                "cannot bind node weight state while a projection plan or weight ticket is live; finish or discard that execution before rebinding",
-            ));
-        }
+        Some(Arc::new(SharedBlockWeightState {
+            parameters: BlockStateParameters {
+                k: self.k,
+                n: self.n,
+                format: self.format,
+                arithmetic: self.arithmetic,
+                cache_bytes: self.node_state.cache.byte_limit(),
+            },
+            state: Arc::clone(&self.node_state),
+        }))
+    }
+
+    fn adopt_shareable_constant_state(
+        &mut self,
+        state: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<bool> {
+        let Ok(shared) = Arc::downcast::<SharedBlockWeightState>(state) else {
+            return Ok(false);
+        };
         let parameters = BlockStateParameters {
             k: self.k,
             n: self.n,
@@ -411,16 +420,16 @@ impl Kernel for BlockQuantizedMatMulKernel {
             arithmetic: self.arithmetic,
             cache_bytes: self.node_state.cache.byte_limit(),
         };
-        let state = bind(Arc::new(BoundBlockNodeState {
-            parameters,
-            state: Arc::clone(&self.node_state),
-        }));
-        let shared=Arc::downcast::<BoundBlockNodeState>(state).map_err(|_|error("node run state is not Block projection weight state; keep each node's preparation scoped to its selected operation"))?;
-        if parameters != shared.parameters {
-            return Err(error(format!(
-                "node weight state has incompatible packing/cache configuration: expected {parameters:?}, got {:?}; bind shape variants of the same node configuration",
-                shared.parameters
-            )));
+        if self.arithmetic != ActivationArithmetic::Float32
+            || self.node_state.cache.byte_limit() == 0
+            || parameters != shared.parameters
+        {
+            return Ok(false);
+        }
+        if self.prepared_projection.get_mut().is_some() {
+            return Err(error(
+                "cannot adopt derived weight state while a projection plan or weight ticket is live; finish or discard that execution before rebinding",
+            ));
         }
         if !self
             .node_state
@@ -428,11 +437,11 @@ impl Kernel for BlockQuantizedMatMulKernel {
             .shares_source_with(&shared.state.cache)
         {
             return Err(error(
-                "cannot bind node weight state from a different derived-weight grant source; create shape variants from clones of the same CpuMemoryResources",
+                "cannot adopt derived weights from a different derived-weight grant source; create shape variants from clones of the same CpuMemoryResources",
             ));
         }
         self.node_state = Arc::clone(&shared.state);
-        Ok(())
+        Ok(true)
     }
 
     fn set_constant_inputs(&mut self, constant_inputs: &[bool]) {
@@ -4188,6 +4197,93 @@ mod tests {
             );
             black_box(result);
         }
+    }
+    #[test]
+    fn derived_block_weight_state_shares_funding_without_a_semantic_codec() {
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        let (k, n) = (32, 2);
+        let bytes = (k * n * 4) as u64;
+        let books = LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, bytes, 0));
+        let resources = crate::CpuMemoryResources::new(
+            crate::DerivedWeightMemory::governed(&books, HolderId::new(41)).unwrap(),
+            crate::CpuWeightCacheLimits {
+                dense_bytes: bytes as usize,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let provider = CpuExecutionProvider::with_resources(resources);
+        let (graph, node) = model_node("mxfp4", &[1, k], &[n, 1, 17], &[1, n], k, n, false);
+        assert!(
+            provider
+                .create_node_run_state(graph.node(node), 1)
+                .unwrap()
+                .is_none()
+        );
+        let mut owner = provider
+            .get_kernel(graph.node(node), &[vec![1, k]], 1)
+            .unwrap();
+        let mut peer = provider
+            .get_kernel(graph.node(node), &[vec![2, k]], 1)
+            .unwrap();
+        owner.set_constant_inputs(&[false, true]);
+        peer.set_constant_inputs(&[false, true]);
+        let mut semantic_bindings = 0;
+        owner
+            .bind_node_run_state(&mut |state| {
+                semantic_bindings += 1;
+                state
+            })
+            .unwrap();
+        assert_eq!(
+            semantic_bindings, 0,
+            "derived cache is not a semantic participant"
+        );
+        let input = Owned::f32(&[1, k], &vec![0.0625; k]);
+        let weights = Owned::u8(&[n, 1, 17], &packed_for_format(BlockFormat::Mxfp4, 1, n, k));
+        let mut output = Owned::zeros_f32(&[1, n]);
+        owner
+            .execute_prepared(&[input.view(), weights.view()], &mut [output.view_mut()])
+            .unwrap();
+        assert_eq!(books.used(Tier::Host), bytes);
+        assert!(
+            peer.adopt_shareable_constant_state(owner.shareable_constant_state().unwrap())
+                .unwrap()
+        );
+        let input_rows = Owned::f32(&[2, k], &vec![0.0625; 2 * k]);
+        let mut rows = Owned::zeros_f32(&[2, n]);
+        peer.execute_prepared(&[input_rows.view(), weights.view()], &mut [rows.view_mut()])
+            .unwrap();
+        assert_eq!(rows.to_f32(), output.to_f32().repeat(2));
+        assert_eq!(
+            books.used(Tier::Host),
+            bytes,
+            "one physical backing has one actual grant"
+        );
+        let foreign = CpuExecutionProvider::with_resources(
+            crate::CpuMemoryResources::new(
+                crate::DerivedWeightMemory::governed(&books, HolderId::new(41)).unwrap(),
+                crate::CpuWeightCacheLimits {
+                    dense_bytes: bytes as usize,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let mut foreign_kernel = foreign.get_kernel(graph.node(node), &[], 1).unwrap();
+        let error = foreign_kernel
+            .adopt_shareable_constant_state(owner.shareable_constant_state().unwrap())
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("different derived-weight grant source")
+        );
+        drop(owner);
+        assert_eq!(books.used(Tier::Host), bytes);
+        drop(peer);
+        assert_eq!(books.used(Tier::Host), 0);
     }
 }
 

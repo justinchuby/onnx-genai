@@ -670,7 +670,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        246,
+        247,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -679,7 +679,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        309,
+        310,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -3720,7 +3720,7 @@ fn squeeze_v13_axes_input() {
 }
 
 #[test]
-fn squeeze_static_axes_reject_invalid_dims_and_leave_dynamic_dims_unresolved() {
+fn squeeze_static_axes_reject_invalid_dims_and_infer_symbolic_output() {
     let axes_input = node("Squeeze", 2, 1);
     let err = try_run(
         &axes_input,
@@ -3756,7 +3756,8 @@ fn squeeze_static_axes_reject_invalid_dims_and_leave_dynamic_dims_unresolved() {
         vec![f32in(vec![sym(0), c(8)]), sd_vec(vec![c(0)])],
         13,
     );
-    assert!(dynamic_extent[0].type_info.is_none());
+    assert_eq!(out_shape(&dynamic_extent), vec![c(8)]);
+    assert_eq!(out_dtype(&dynamic_extent), DataType::Float32);
 
     let dynamic_axes = run(
         &axes_input,
@@ -8224,6 +8225,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "KvCacheCapacityAppend", 1),
     ("pkg.nxrt._private", "PackedGroupedMatMul", 1),
     ("pkg.nxrt._private", "QuantizedRoutedMoE", 1),
+    ("pkg.nxrt._private", "SoftmaxFirstRoutedMoE", 1),
     ("pkg.nxrt._private", "SparseKvGather", 1),
     ("pkg.nxrt._private", "VarlenAttention", 1),
 ];
@@ -8406,4 +8408,30 @@ fn packed_softmax_first_shape_requires_absent_affine_slots() {
     assert_eq!(out_shape(&run(&n, inputs.clone(), 1)), vec![sym(0), c(32)]);
     n.inputs[3] = Some(ValueId(3));
     assert_invalid(try_run(&n, inputs, 1).unwrap_err(), op, "absent scale/zero");
+}
+
+#[test]
+fn squeeze_explicit_symbolic_axes_preserve_bool_scalar_and_retained_symbols() {
+    for (opset, n, input) in [
+        (
+            11,
+            with_attr(node("Squeeze", 1, 1), "axes", Attribute::Ints(vec![-1])),
+            vec![tin(DataType::Bool, vec![sym(0)])],
+        ),
+        (
+            18,
+            node("Squeeze", 2, 1),
+            vec![tin(DataType::Bool, vec![sym(0)]), sd_vec(vec![c(0)])],
+        ),
+    ] {
+        let out = run(&n, input, opset);
+        assert_eq!(out_dtype(&out), DataType::Bool);
+        assert_eq!(out_shape(&out), Vec::<DimExpr>::new());
+    }
+    let out = run(
+        &node("Squeeze", 2, 1),
+        vec![f32in(vec![sym(0), sym(1), c(0)]), sd_vec(vec![c(-3)])],
+        18,
+    );
+    assert_eq!(out_shape(&out), vec![sym(1), c(0)]);
 }

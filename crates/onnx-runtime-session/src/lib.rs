@@ -44,6 +44,8 @@ pub use onnx_runtime_ep_api::DeviceGraphSlot;
 pub use onnx_runtime_ep_api::WorkspaceRequirement;
 pub use workspace::{WorkspaceBounds, WorkspacePreparationReport};
 mod cpu_workers;
+mod node_execution_state;
+pub use node_execution_state::{NodeExecutionStateGraphStep, NodeExecutionStatePath};
 mod workspace;
 pub use cpu_workers::CpuWorkerPlan;
 pub use onnx_runtime_loader::{
@@ -172,6 +174,22 @@ mod error {
     /// Errors produced by the session layer.
     #[derive(Debug, thiserror::Error)]
     pub enum SessionError {
+        #[error(
+            "semantic state inventory for {node} failed: {source}; implement the selected provider's complete node-state inventory before capture or restore"
+        )]
+        NodeExecutionStateInventory {
+            node: crate::NodeExecutionStatePath,
+            #[source]
+            source: std::sync::Arc<onnx_runtime_ep_api::EpError>,
+        },
+        #[error("node execution-state visitor for {node} failed: {source}")]
+        ExecutionStateVisitor {
+            node: crate::NodeExecutionStatePath,
+            #[source]
+            source: Box<dyn std::error::Error + Send + Sync>,
+        },
+        #[error("portable node execution state is unsupported: {reason}")]
+        UnsupportedExecutionState { reason: String },
         #[error(
             "CPU worker plan is unsupported: {reason}; keep a single executor or supply a supported external-mapped CPU graph"
         )]
@@ -307,7 +325,14 @@ mod error {
             rollback: onnx_runtime_ep_api::EpError,
         },
 
-        #[error("shape element count overflows usize for value {value} (dims {dims:?})")]
+        #[error(
+            "cannot size Native tensor storage for value '{value}' with dtype Undefined (dims {dims:?}): the element type is unresolved; run or fix ONNX type inference, or supply a valid explicit tensor type before execution"
+        )]
+        UnresolvedTensorType { value: String, dims: Vec<usize> },
+
+        #[error(
+            "tensor dimensions or storage geometry cannot be represented for value {value} (dims {dims:?}); reduce tensor dimensions or the requested storage extent"
+        )]
         ShapeOverflow { value: String, dims: Vec<usize> },
 
         /// A caller-supplied buffer cannot back the device binding it was
@@ -1326,7 +1351,45 @@ fn io_meta(graph: &onnx_runtime_ir::Graph, values: &[onnx_runtime_ir::ValueId]) 
         .collect()
 }
 
+/// Visitor errors retain their original source chain without placing the large
+/// Session error enum in every callback's return value.
+pub type NodeStateVisitResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
 impl InferenceSession {
+    /// Borrow declared initial codecs without mutating live kernel progression.
+    /// This is a reset/cold-owner boundary, not an implicit per-request reseed.
+    pub fn visit_initial_node_execution_states(
+        &self,
+        mut visitor: impl FnMut(
+            &NodeExecutionStatePath,
+            &dyn onnx_runtime_ep_api::NodeRunState,
+        ) -> NodeStateVisitResult,
+    ) -> Result<()> {
+        if self.decode_inline_exec.is_some() || self.verify_exec.is_some() {
+            return Err(SessionError::UnsupportedExecutionState {
+                reason: "initial node state requires explicit sibling provenance; implement a complete logical-node inventory before resetting this session".into(),
+            });
+        }
+        self.exec.visit_initial_node_execution_states(&mut visitor)
+    }
+    /// Borrow every semantic node-state codec under exclusive session access.
+    /// The visitor admits and supplies its own payload/undo storage; this method
+    /// does not allocate serialized buffers or certify a full workflow snapshot.
+    /// Provider inventory is resolved before invoking the first visitor.
+    pub fn visit_node_execution_states(
+        &mut self,
+        mut visitor: impl FnMut(
+            &NodeExecutionStatePath,
+            &dyn onnx_runtime_ep_api::NodeRunState,
+        ) -> NodeStateVisitResult,
+    ) -> Result<()> {
+        if self.decode_inline_exec.is_some() || self.verify_exec.is_some() {
+            return Err(SessionError::UnsupportedExecutionState {
+                reason: "node execution-state access requires explicit sibling provenance; disable inline/verify executors or supply a complete shared logical-node inventory before capture or restore".into(),
+            });
+        }
+        self.exec.visit_node_execution_states(&mut visitor)
+    }
     /// Original canonical initializer owners, independent of optimized graph
     /// liveness. Sharing this store retains existing mapping grants and inline
     /// payloads; it does not admit additional payload allocations.

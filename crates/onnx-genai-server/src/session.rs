@@ -94,6 +94,8 @@ pub(crate) enum SessionRegistryError {
     /// any turn in flight ends — which is why it is reported as a resource
     /// limit the caller may retry, not as a permanent rejection.
     AtCapacity { bound: usize },
+    /// Fork publication preserves all existing conversations, even idle ones.
+    ForkAtCapacity { bound: usize },
     /// The client id is already bound. Callers that mint their own id mint a
     /// fresh one; callers that take an id from a client use
     /// [`SessionRegistry::claim`], which resolves the collision instead.
@@ -107,6 +109,10 @@ impl fmt::Display for SessionRegistryError {
             Self::AtCapacity { bound } => write!(
                 formatter,
                 "all {bound} sessions are at capacity with a turn in flight; retry once one ends"
+            ),
+            Self::ForkAtCapacity { bound } => write!(
+                formatter,
+                "fork would exceed the server session limit {bound}; close an unused session or raise --max-sessions; forks never evict existing conversations"
             ),
             Self::AlreadyBound => formatter.write_str("session id is already bound"),
         }
@@ -240,6 +246,27 @@ impl SessionRegistry {
         let evicted = self.make_room(&mut inner)?;
         inner.bind(client_id, binding, &self.gauge);
         Ok(evicted)
+    }
+
+    /// Publish a fork without removing any existing conversation. The capacity
+    /// decision and binding share one lock, so concurrent publishers cannot
+    /// overshoot the bound or evict the source they are copying.
+    pub(crate) fn insert_fork(
+        &self,
+        client_id: String,
+        binding: ModelSessionPlacement,
+    ) -> Result<(), SessionRegistryError> {
+        let mut inner = self.lock()?;
+        if inner.sessions.contains_key(&client_id) {
+            return Err(SessionRegistryError::AlreadyBound);
+        }
+        if inner.sessions.len() >= self.max_sessions {
+            return Err(SessionRegistryError::ForkAtCapacity {
+                bound: self.max_sessions,
+            });
+        }
+        inner.bind(client_id, binding, &self.gauge);
+        Ok(())
     }
 
     /// Bind a client id to a conversation, atomically.
@@ -1346,5 +1373,62 @@ mod tests {
         // And the registry takes its own count with it, so this test does not
         // leave the gauge raised for everybody else.
         drop(registry);
+    }
+    #[test]
+    fn fork_publication_never_evicts_idle_source_or_other_bindings() {
+        let counter = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let registry = SessionRegistry::with_local_gauge(2, &counter);
+        let source = binding(1);
+        let other = binding(2);
+        registry.insert("source".into(), source.clone()).unwrap();
+        registry.insert("other".into(), other.clone()).unwrap();
+        assert!(matches!(
+            registry.insert_fork("child".into(), binding(3)),
+            Err(SessionRegistryError::ForkAtCapacity { bound: 2 })
+        ));
+        assert_eq!(registry.get("source").unwrap(), Some(source));
+        assert_eq!(registry.get("other").unwrap(), Some(other));
+        assert_eq!(registry.len(), 2);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 2);
+        drop(registry.take_for_close("other").unwrap());
+        registry.insert_fork("child".into(), binding(3)).unwrap();
+        assert_eq!(registry.len(), 2);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn concurrent_fork_publications_use_one_available_slot_without_eviction() {
+        let counter = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let registry = SessionRegistry::with_local_gauge(2, &counter);
+        let source = binding(1);
+        registry.insert("source".into(), source.clone()).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let outcomes = std::thread::scope(|scope| {
+            let mut tasks = Vec::new();
+            for id in [2, 3] {
+                let registry = registry.clone();
+                let barrier = barrier.clone();
+                tasks.push(scope.spawn(move || {
+                    barrier.wait();
+                    registry.insert_fork(format!("child-{id}"), binding(id))
+                }));
+            }
+            barrier.wait();
+            tasks
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(outcomes.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|r| matches!(r, Err(SessionRegistryError::ForkAtCapacity { bound: 2 })))
+                .count(),
+            1
+        );
+        assert_eq!(registry.get("source").unwrap(), Some(source));
+        assert_eq!(registry.len(), 2);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

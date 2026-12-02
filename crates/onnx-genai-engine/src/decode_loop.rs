@@ -124,11 +124,18 @@ impl GenerationClock {
             self.prompt_finished = true;
         }
     }
-    fn token_selected(&mut self, generated_tokens: usize) {
-        self.token_selected_at(std::time::Instant::now(), generated_tokens);
+    fn token_selected(&mut self, generated_tokens: usize, observation: SelectionObservation) {
+        self.token_selected_at(std::time::Instant::now(), generated_tokens, observation);
     }
-    fn token_selected_at(&mut self, now: std::time::Instant, generated_tokens: usize) {
-        crate::execution_metrics::predicted(generated_tokens == 1);
+    fn token_selected_at(
+        &mut self,
+        now: std::time::Instant,
+        generated_tokens: usize,
+        observation: SelectionObservation,
+    ) {
+        if observation == SelectionObservation::Immediate {
+            crate::execution_metrics::predicted(generated_tokens == 1);
+        }
         self.pause_work_at(now);
         if let Some(sample) = self.sample.as_mut() {
             sample.generated_tokens = generated_tokens;
@@ -489,6 +496,7 @@ pub(crate) fn select_and_commit_step<B: DecodeLoopBackend + ?Sized>(
     }
     let _commit_span = onnx_genai_ort::prof_span!("loop.commit_selected");
     let finish = commit_selected_token(
+        crate::decode_loop::SelectionObservation::Immediate,
         state,
         backend.processor_prompt_tokens(),
         token_id,
@@ -506,8 +514,19 @@ pub(crate) type SelectedTokenFinalizer<'a> =
 
 // Physical finalization must run after stop selection and before publication;
 // keep its fallible hook explicit at this shared commit boundary.
+/// Selection may be prepared inside a verified block before observers are
+/// allowed to see it. Deferred observations are emitted only after that
+/// block's cancellation/admission boundary succeeds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SelectionObservation {
+    Immediate,
+    #[cfg(feature = "native-backend")]
+    Deferred,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_selected_token(
+    observation: SelectionObservation,
     state: &mut DecodeLoopState,
     prompt_tokens: &[TokenId],
     token_id: TokenId,
@@ -649,7 +668,9 @@ pub(crate) fn commit_selected_token(
             format!("finalize selected token {token_id} physical state before publication")
         })?;
     }
-    state.clock.token_selected(state.generated_tokens.len());
+    state
+        .clock
+        .token_selected(state.generated_tokens.len(), observation);
     if let Some(callback) = callback {
         callback(GenerateToken {
             timings: state.clock.snapshot(),
@@ -1392,6 +1413,7 @@ mod tests {
                 };
                 let chain = ProcessorChain::new(state.allocation_scope.clone());
                 let finish = commit_selected_token(
+                    crate::decode_loop::SelectionObservation::Immediate,
                     &mut state,
                     &[],
                     3,
@@ -1454,6 +1476,7 @@ mod tests {
                 &[(22, 0.0)],
             )?);
             commit_selected_token(
+                crate::decode_loop::SelectionObservation::Immediate,
                 &mut state,
                 &[],
                 22,
@@ -1511,6 +1534,7 @@ mod tests {
         };
         assert_eq!(
             commit_selected_token(
+                crate::decode_loop::SelectionObservation::Immediate,
                 &mut state,
                 &[],
                 22,
@@ -1524,6 +1548,7 @@ mod tests {
         );
         assert_eq!(
             commit_selected_token(
+                crate::decode_loop::SelectionObservation::Immediate,
                 &mut state,
                 &[],
                 22,
@@ -2109,7 +2134,7 @@ mod tests {
 
 #[cfg(test)]
 mod generation_clock_tests {
-    use super::GenerationClock;
+    use super::{GenerationClock, SelectionObservation};
     use std::time::{Duration, Instant};
     #[test]
     fn generation_clock_attributes_prepared_prefix_work_to_its_actual_provenance() {
@@ -2131,7 +2156,11 @@ mod generation_clock_tests {
             let start = Instant::now();
             clock.begin_forward_at(start, 7, prefix.cached_tokens());
             clock.finish_forward_at(start + Duration::from_millis(10));
-            clock.token_selected_at(start + Duration::from_millis(12), 1);
+            clock.token_selected_at(
+                start + Duration::from_millis(12),
+                1,
+                SelectionObservation::Immediate,
+            );
             let sample = clock.snapshot().unwrap();
             assert_eq!(sample.prompt_tokens, 7 - prefix.cached_tokens());
             assert_eq!(sample.cached_prompt_tokens, prefix.cached_tokens());
@@ -2153,18 +2182,30 @@ mod generation_clock_tests {
         // Progress notification takes arbitrary wall time before proposing.
         clock.resume_work_at(start + Duration::from_millis(200));
         clock.resume_work_at(start + Duration::from_millis(201));
-        clock.token_selected_at(start + Duration::from_millis(208), 1);
+        clock.token_selected_at(
+            start + Duration::from_millis(208),
+            1,
+            SelectionObservation::Immediate,
+        );
         let first = clock.snapshot().unwrap();
         assert_eq!(first.prompt_elapsed, Duration::from_millis(10));
         assert_eq!(first.generation_elapsed, Duration::from_millis(10));
         // Another token accepted by the same verify requires no new forward.
-        clock.token_selected_at(start + Duration::from_millis(300), 2);
+        clock.token_selected_at(
+            start + Duration::from_millis(300),
+            2,
+            SelectionObservation::Immediate,
+        );
         let second = clock.snapshot().unwrap();
         assert_eq!(second.generated_tokens, 2);
         assert_eq!(second.generation_elapsed, first.generation_elapsed);
         // Selection of the bonus resumes active work after delivery.
         clock.resume_work_at(start + Duration::from_millis(400));
-        clock.token_selected_at(start + Duration::from_millis(403), 3);
+        clock.token_selected_at(
+            start + Duration::from_millis(403),
+            3,
+            SelectionObservation::Immediate,
+        );
         assert_eq!(clock.snapshot().unwrap().generated_tokens, 3);
         assert_eq!(
             clock.snapshot().unwrap().generation_elapsed,
@@ -2181,7 +2222,11 @@ mod generation_clock_tests {
         let start = Instant::now();
         clock.begin_forward_at(start, 7, 4);
         clock.finish_forward_at(start + Duration::from_millis(10));
-        clock.token_selected_at(start + Duration::from_millis(12), 1);
+        clock.token_selected_at(
+            start + Duration::from_millis(12),
+            1,
+            SelectionObservation::Immediate,
+        );
         let first = clock.snapshot().unwrap();
         assert_eq!(first.prompt_tokens, 3);
         assert_eq!(first.cached_prompt_tokens, 4);
@@ -2192,7 +2237,11 @@ mod generation_clock_tests {
         let mut resumed = clock.clone();
         resumed.begin_forward_at(start + Duration::from_millis(100), 7, 4);
         resumed.finish_forward_at(start + Duration::from_millis(103));
-        resumed.token_selected_at(start + Duration::from_millis(105), 2);
+        resumed.token_selected_at(
+            start + Duration::from_millis(105),
+            2,
+            SelectionObservation::Immediate,
+        );
         let second = resumed.snapshot().unwrap();
         assert_eq!(second.prompt_elapsed, first.prompt_elapsed);
         assert_eq!(second.generation_elapsed, Duration::from_millis(7));

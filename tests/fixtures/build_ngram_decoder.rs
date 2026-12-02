@@ -143,15 +143,24 @@ pub fn extend_context(root: &Path, capacity: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Nontrivial period guarantees two copied candidates at the latest match.
-pub fn build_cycle(root: &Path, fixtures: &Path) -> anyhow::Result<[u32; 3]> {
+/// Explicit analytical period over authored vocabulary tokens. A latest match
+/// in a repeated period leaves at most period-minus-one continuation tokens.
+pub fn build_cycle<const N: usize>(root: &Path, fixtures: &Path, tokens: [&str; N]) -> anyhow::Result<[u32; N]> {
+    anyhow::ensure!(N > 0, "cycle fixture requires a nonempty declared token period");
     build(root, fixtures)?;
     let tokenizer: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("tokenizer.json"))?)?;
     let vocab = tokenizer["model"]["vocab"]
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("cycle fixture requires its declared vocabulary"))?;
-    let ids = ["tok22", "tok23", "tok24"].map(|token| vocab[token].as_u64().unwrap() as u32);
+    let mut ids = [0; N];
+    for (index, token) in tokens.into_iter().enumerate() {
+        let raw = vocab.get(token).and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| anyhow::anyhow!("cycle fixture token '{token}' is absent from its declared vocabulary"))?;
+        let id = u32::try_from(raw).map_err(|_| anyhow::anyhow!("cycle fixture token '{token}' ID {raw} exceeds TokenId"))?;
+        anyhow::ensure!(!ids[..index].contains(&id), "cycle fixture token '{token}' repeats ID {id}; declare distinct period tokens");
+        ids[index] = id;
+    }
     let mut values = String::new();
     for row in 0..vocab.len() {
         let next = ids

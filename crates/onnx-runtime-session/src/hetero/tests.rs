@@ -2114,3 +2114,34 @@ fn borrowed_host_input_api_rejects_a_mixed_plan_before_running_it() {
         [-0., -2., -0., -4.]
     );
 }
+
+#[test]
+fn logical_child_mixed_execution_preserves_outputs_but_invalidates_parent_portability() {
+    let graph = build_chain(&["Relu", "Abs"]);
+    let input = Tensor::from_f32(&[4], &[-2.0, 1.0, -3.0, 4.0]).unwrap();
+    let inputs = [("x", &input)];
+    let expected = reference(&graph, &inputs);
+    let (mut child, parent_inventory) = Executor::build_logical_child_with_heterogeneous_enabled(
+        graph,
+        weights(),
+        accel_slot(0, vec!["Relu"]).provider,
+    )
+    .unwrap();
+    let report = child.heterogeneous_placement_report().unwrap();
+    assert!(report.contains("1 node(s) on accel_ep"), "{report}");
+    assert!(report.contains("1 node(s) on cpu_ep"), "{report}");
+    assert_eq!(
+        child.run(&inputs).unwrap()[0].as_bytes(),
+        expected[0].as_bytes()
+    );
+    let error = parent_inventory.unwrap_err().to_string();
+    assert!(error.contains("then_branch"), "{error}");
+    assert!(
+        error.contains("executed across multiple providers"),
+        "{error}"
+    );
+    assert!(
+        error.contains("before portable capture or restore"),
+        "{error}"
+    );
+}

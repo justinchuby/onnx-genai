@@ -80,6 +80,10 @@ pub struct MtpDecodeOptions {
     pub hc_mult: usize,
     /// Bind `hidden_states` as rank 4 `[B,S,C,H]` instead of legacy rank 3.
     pub hidden_state_rank4: bool,
+    /// Exact graph input receiving the previous token embedding.
+    pub embedding_input: String,
+    /// Exact graph input receiving target or recurrent hidden features.
+    pub hidden_input: String,
     /// Exact sidecar output consumed by the target LM head.
     pub hidden_output: String,
     /// Exact recurrent HC-state output. Legacy `hc_mult == 1` heads may omit it.
@@ -93,6 +97,8 @@ impl Default for MtpDecodeOptions {
             batch_size: 1,
             hc_mult: 1,
             hidden_state_rank4: false,
+            embedding_input: "inputs_embeds".into(),
+            hidden_input: "hidden_states".into(),
             hidden_output: "mtp_hidden".into(),
             state_output: None,
         }
@@ -202,7 +208,14 @@ pub struct MtpDecodeSession<'a> {
 impl<'a> MtpDecodeSession<'a> {
     /// Detect an MTP-head signature from graph I/O, if present.
     pub fn detect(session: &impl GraphIo) -> Result<Option<MtpHeadSignature>> {
-        Ok(detect_mtp_head(session, "mtp_hidden", None)?.map(|(signature, _, _)| signature))
+        Ok(detect_mtp_head(
+            session,
+            "inputs_embeds",
+            "hidden_states",
+            "mtp_hidden",
+            None,
+        )?
+        .map(|(signature, _, _)| signature))
     }
 
     /// Create an MTP decode session from a head graph.
@@ -244,15 +257,16 @@ impl<'a> MtpDecodeSession<'a> {
         }
         let (signature, kv_pairs, io) = detect_mtp_head(
             session.as_ref(),
+            &options.embedding_input,
+            &options.hidden_input,
             &options.hidden_output,
             options.state_output.as_deref(),
         )?
         .ok_or_else(|| {
-            OrtError::InvalidArgument(
-                "model is not an MTP head (needs inputs_embeds + hidden_states inputs and an \
-                 MTP hidden output)"
-                    .into(),
-            )
+            OrtError::InvalidArgument(format!(
+                "MTP graph must declare embedding input '{}', hidden input '{}', and hidden output '{}'; check speculative.proposal_execution port bindings",
+                options.embedding_input, options.hidden_input, options.hidden_output
+            ))
         })?;
         if options.hidden_state_rank4 && io.hidden_rank != 4 {
             return Err(OrtError::InvalidArgument(format!(
@@ -551,17 +565,19 @@ struct MtpIo {
 
 fn detect_mtp_head<T: GraphIo + ?Sized>(
     session: &T,
+    embedding_input_name: &str,
+    hidden_input_name: &str,
     hidden_output_name: &str,
     state_output_name: Option<&str>,
 ) -> Result<Option<(MtpHeadSignature, Vec<MtpKvPair>, MtpIo)>> {
     let embeds_input = session
         .inputs()
         .iter()
-        .find(|input| matches_name(&input.name, "inputs_embeds"));
+        .find(|input| input.name == embedding_input_name);
     let hidden_input = session
         .inputs()
         .iter()
-        .find(|input| matches_name(&input.name, "hidden_states"));
+        .find(|input| input.name == hidden_input_name);
     let hidden_output = session
         .outputs()
         .iter()

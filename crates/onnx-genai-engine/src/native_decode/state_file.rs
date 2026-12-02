@@ -1,14 +1,10 @@
-//! Versioned, bounded host-state codec. Parsing never mutates an executor.
+//! Bounded target-state layout and payload codec; the Native-core frame owns framing.
+use super::node_state::NativeNodeStateLayout;
 use super::*;
 use onnx_runtime_memory_api::Tier;
 use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-
-const MAGIC: &[u8; 8] = b"NXRTST02";
-const HEADER: u64 = 56;
-const DIGEST: u64 = 32;
 
 /// Admission bounds for one state file, independent of allocator headroom.
 #[derive(Debug, Clone, Copy)]
@@ -27,27 +23,37 @@ impl Default for NativeStateFileLimits {
     }
 }
 impl NativeStateFileLimits {
-    fn validate(self) -> anyhow::Result<()> {
+    pub(crate) fn validate(self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.max_bytes > HEADER + DIGEST && self.max_manifest_bytes > 0 && self.max_tokens > 0,
-            "invalid Native state file limits {self:?}; supply positive token/manifest bounds and a byte limit larger than the file header"
+            self.max_bytes > 0 && self.max_manifest_bytes > 0 && self.max_tokens > 0,
+            "invalid Native state file limits {self:?}; supply positive token/manifest bounds and a positive payload byte limit"
         );
         anyhow::ensure!(
             cfg!(target_endian = "little"),
-            "Native state file v2 requires a little-endian host; use a supported host or implement explicit tensor byte conversion"
+            "Native portable tensor state requires a little-endian host; use a supported host or implement explicit tensor byte conversion"
         );
         Ok(())
     }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest<'a> {
+pub(crate) struct NativePastPortableLayout {
     conditioning_identity: Option<NativeConditioningIdentity>,
-    tokens: std::borrow::Cow<'a, [TokenId]>,
     len: usize,
     past: Vec<TensorSpec>,
     cpu: Option<Vec<CpuSpec>>,
-    hidden: Option<usize>,
+    hidden: Option<Vec<ConditioningSpec>>,
+    node_states: Vec<NativeNodeStateLayout>,
+    // Generated layouts retain their own descriptor admission. Deserialized
+    // layouts are covered by the outer frame's retained parsed-JSON admission.
+    #[serde(skip)]
+    metadata_lease: Option<MemoryLease>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConditioningSpec {
+    name: String,
+    width: usize,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,26 +101,21 @@ fn bytes(kind: DataType, shape: &[usize]) -> anyhow::Result<u64> {
 }
 
 impl NativePastSnapshot {
-    pub(crate) fn write_file(
+    /// Build only the target layout. Outer frame serialization/JSON scratch,
+    /// logical history, identity, checksum and EOF have their own admission.
+    pub(crate) fn portable_layout(
         &self,
-        tokens: &[TokenId],
-        identity: [u8; 32],
-        writer: &mut impl Write,
         limits: NativeStateFileLimits,
         memory: &dyn MemoryGovernor,
-        allocator: &onnx_runtime_session::HostTensorAllocator,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<NativePastPortableLayout> {
         limits.validate()?;
         anyhow::ensure!(
-            tokens.len() <= limits.max_tokens && self.len <= tokens.len(),
-            "Native state has {} logical and {} materialized tokens, exceeding file token limit {}; increase the limit or save a shorter state",
-            tokens.len(),
-            self.len,
-            limits.max_tokens
+            self.len <= limits.max_tokens && self.bytes <= limits.max_bytes,
+            "Native target prefix/payload exceeds portable bounds {limits:?}; save a shorter target state or increase explicit bounds"
         );
-        // Reserve before cloning logical history or constructing JSON. Six
+        // Reserve before cloning descriptors. Six
         // bytes per UTF-8 byte bounds JSON escaping; numeric fields need <=20.
-        let mut estimate = add(256, times(tokens.len() as u64, 11)?)?;
+        let mut estimate = 256_u64;
         for name in self.past.keys() {
             estimate = add(estimate, add(512, times(name.len() as u64, 6)?)?)?;
         }
@@ -132,7 +133,21 @@ impl NativePastSnapshot {
                 )?;
             }
         }
-        let _metadata = reserve(memory, times(estimate, 2)?)?;
+        for state in &self.node_states {
+            estimate = add(estimate, add(128, times(state.schema.len() as u64, 6)?)?)?;
+            for step in state.path.graphs.iter() {
+                estimate = add(
+                    estimate,
+                    add(128, times(step.attribute.name.len() as u64, 6)?)?,
+                )?;
+            }
+        }
+        if let Some(hidden) = &self.last_conditioning {
+            for name in hidden.names().iter() {
+                estimate = add(estimate, add(512, times(name.len() as u64, 6)?)?)?;
+            }
+        }
+        let metadata_lease = reserve(memory, estimate)?;
         for (name, tensor) in &self.past {
             anyhow::ensure!(
                 tensor.layout.is_contiguous(&tensor.shape),
@@ -141,9 +156,26 @@ impl NativePastSnapshot {
         }
         let mut names = self.past.keys().collect::<Vec<_>>();
         names.sort();
-        let manifest = Manifest {
+        let hidden = self
+            .last_conditioning
+            .as_ref()
+            .map(|hidden| {
+                hidden
+                    .names()
+                    .iter()
+                    .zip(hidden.offsets().windows(2))
+                    .map(|(name, ends)| {
+                        Ok(ConditioningSpec {
+                            name: name.clone(),
+                            width: usize::try_from(ends[1] - ends[0])?,
+                        })
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()
+            })
+            .transpose()?;
+        let layout = NativePastPortableLayout {
+            metadata_lease: Some(metadata_lease),
             conditioning_identity: self.conditioning_identity,
-            tokens: std::borrow::Cow::Borrowed(tokens),
             len: self.len,
             past: names
                 .iter()
@@ -171,150 +203,146 @@ impl NativePastSnapshot {
                     })
                     .collect()
             }),
-            hidden: self.last_hidden.as_ref().map(NativeHidden::len),
+            hidden,
+            node_states: self
+                .node_states
+                .iter()
+                .map(node_state::NativeNodeState::layout)
+                .collect(),
         };
         anyhow::ensure!(
-            manifest.payload_bytes()? == self.bytes,
-            "Native state snapshot payload accounting disagrees with its tensor layouts; reset this session and report the decoder state contract"
+            layout.payload_bytes()? == self.bytes,
+            "Native target payload accounting differs from its complete layout; reset the session and report its state contract"
         );
-        let capacity=usize::try_from(estimate.min(limits.max_manifest_bytes)).context("Native state manifest output exceeds host address space; reduce explicit manifest limits")?;
-        let mut json = allocator.array::<u8>(capacity).context("admit Native state manifest serialization before materializing bytes; release Host headroom or save a shorter session")?;
-        let mut target = json.as_mut_slice();
-        serde_json::to_writer(&mut target,&manifest).with_context(||format!("encode Native state manifest within {capacity} admitted bytes (max_manifest_bytes {}); increase the explicit bound or shorten metadata",limits.max_manifest_bytes))?;
-        let used = capacity - target.len();
-        let json = &json.as_slice()[..used];
-        anyhow::ensure!(
-            json.len() as u64 <= estimate && json.len() as u64 <= limits.max_manifest_bytes,
-            "Native state manifest requires {} bytes, exceeding its admitted estimate {estimate} or configured bound {}; increase the manifest limit or shorten the state",
-            json.len(),
-            limits.max_manifest_bytes
-        );
-        let size = add(add(HEADER + DIGEST, json.len() as u64)?, self.bytes)?;
-        anyhow::ensure!(
-            size <= limits.max_bytes,
-            "Native state file requires {size} bytes, exceeding max_bytes {}; increase the file bound or save a shorter state",
-            limits.max_bytes
-        );
-        let mut hash = Sha256::new();
+        Ok(layout)
+    }
+
+    /// Write exactly the validated target payload, without inner framing or
+    /// numeric staging. Every source tensor/row already retains its owner.
+    pub(crate) fn write_portable_payload(
+        &self,
+        layout: &NativePastPortableLayout,
+        writer: &mut impl Write,
+    ) -> anyhow::Result<u64> {
+        layout.validate_snapshot(self)?;
+        let mut written = 0;
         let mut put = |data: &[u8]| -> anyhow::Result<()> {
             writer
                 .write_all(data)
-                .context("write Native state file; check storage space and permissions")?;
-            hash.update(data);
+                .context("write Native target payload; check storage space and permissions")?;
+            written = add(written, u64::try_from(data.len())?)?;
             Ok(())
         };
-        put(MAGIC)?;
-        put(&identity)?;
-        put(&(json.len() as u64).to_le_bytes())?;
-        put(&self.bytes.to_le_bytes())?;
-        put(json)?;
-        for name in names {
-            put(self.past[name].as_bytes())?;
+        for spec in &layout.past {
+            put(self.past[&spec.name].as_bytes())?;
         }
         if let Some(cpu) = &self.cpu_kv {
             for entry in &cpu.entries {
-                for rows in entry.rows.iter() {
-                    put(rows)?;
+                for row in entry.rows.iter() {
+                    put(row)?;
                 }
             }
         }
-        if let Some(hidden) = &self.last_hidden {
-            for value in hidden.as_slice() {
+        if let Some(hidden) = &self.last_conditioning {
+            for offset in hidden.offsets() {
+                put(&offset.to_le_bytes())?;
+            }
+            for value in hidden.values() {
                 put(&value.to_le_bytes())?;
             }
         }
-        writer
-            .write_all(&hash.finalize())
-            .context("write Native state file checksum; retry with sufficient storage")?;
-        Ok(size)
+        for state in &self.node_states {
+            put(state.payload.as_slice())?;
+        }
+        Ok(written)
     }
 }
 
-pub(crate) struct DecodedState {
-    pub tokens: Vec<TokenId>,
-    pub state: NativePastSnapshot,
-    pub leases: Vec<MemoryLease>,
-    pub encoded_bytes: u64,
+/// Canonical node inventory proof bound to the exact borrowed target session.
+/// Moving this value consumes the validation; it cannot authorize another owner.
+pub(crate) struct ValidatedNativePastPortableLayout<'a> {
+    owner: &'a NativeDecodeSession,
+    layout: NativePastPortableLayout,
+    nodes: Vec<node_state::ValidatedNodeLayout>,
+    metadata_lease: MemoryLease,
 }
+
+impl ValidatedNativePastPortableLayout<'_> {
+    pub(crate) fn into_layout(self) -> NativePastPortableLayout {
+        self.layout
+    }
+}
+
 impl NativeDecodeSession {
-    pub(crate) fn read_state_file(
+    pub(crate) fn read_portable_payload(
         &self,
+        validated: ValidatedNativePastPortableLayout<'_>,
         reader: &mut impl Read,
-        limits: NativeStateFileLimits,
         memory: &dyn MemoryGovernor,
-    ) -> anyhow::Result<DecodedState> {
-        limits.validate()?;
+        raw_metadata: Arc<MemoryLease>,
+    ) -> anyhow::Result<NativePastSnapshot> {
         anyhow::ensure!(
-            self.supports_past_snapshots(),
-            "Native state files require host-owned state; select the original host-state executor"
-        );
-        let identity = self.state_identity.context("Native state files are disabled for this model; reload with EngineConfig.native_state_files=Required")?;
-        let mut header = [0_u8; HEADER as usize];
-        reader
-            .read_exact(&mut header)
-            .context("read Native state file header; restore a complete NXRT state file")?;
-        anyhow::ensure!(
-            &header[..8] == MAGIC,
-            "unsupported Native state file magic/version; use a v2 NXRT state file (llama.cpp binary caches are not interchangeable)"
+            std::ptr::eq(self, validated.owner),
+            "Native target payload proof belongs to another decoder; validate against this loaded target before reading"
         );
         anyhow::ensure!(
-            header[8..40] == identity,
-            "Native state file model identity differs from the loaded model, metadata, tokenizer or precision; load its original model package"
+            self.semantic_payload_scope()?.host_authority_id()
+                == memory.authority_id(onnx_runtime_memory_api::Tier::Host),
+            "Native read-container quota names a different Host authority; use this decoder's owning Engine governor"
         );
-        let manifest_len = u64::from_le_bytes(header[40..48].try_into()?);
-        let payload_len = u64::from_le_bytes(header[48..56].try_into()?);
-        let total = add(add(HEADER + DIGEST, manifest_len)?, payload_len)?;
-        anyhow::ensure!(
-            manifest_len > 0
-                && manifest_len <= limits.max_manifest_bytes
-                && total <= limits.max_bytes,
-            "Native state file declares {manifest_len} manifest bytes and {payload_len} payload bytes ({total} total), exceeding limits {limits:?}; restore a smaller file or increase explicit bounds"
-        );
-        // Parsed strings/layout records retain conservative legacy admission.
-        // Input staging and imported tensor payloads additionally retain their
-        // actual session allocator owners; parsing never mutates the executor.
-        // Reconcile legacy estimates only with the complete managed profile,
-        // not merely because this particular codec now has owned buffers.
-        let metadata_lease = reserve(memory, times(manifest_len, 16)?)?;
+        let descriptor_scope = self.semantic_payload_scope()?.clone();
+        // Bind the grant first: partially consumed proof backing must drop
+        // before its canonical metadata admission on every read failure.
+        let metadata_lease = validated.metadata_lease;
+        let layout = validated.layout;
+        let validated_nodes = validated.nodes;
+        let payload_len = layout.payload_bytes()?;
         let allocator = self.session.host_tensor_allocator()?;
-        let mut json=allocator.array::<u8>(usize::try_from(manifest_len).context("Native state manifest input exceeds host address space; reduce explicit manifest limits")?).context("admit Native state manifest input before reading; release Host headroom or restore a smaller file")?;
-        reader.read_exact(json.as_mut_slice()).context(
-            "read complete Native state manifest; check read access and restore an intact file",
-        )?;
-        let manifest: Manifest = serde_json::from_slice(json.as_slice()).context(
-            "parse Native state manifest; restore an intact file with the supported schema",
-        )?;
-        self.validate_file_manifest(&manifest, limits)?;
-        self.ensure_full_snapshot_context(manifest.conditioning_identity)
-            .context("Native state file conditioning differs from the active request; restore outside that request scope or bind its original inputs")?;
-        let calculated = manifest.payload_bytes()?;
-        anyhow::ensure!(
-            payload_len == calculated,
-            "Native state payload length {payload_len} disagrees with tensor layouts ({calculated}); restore an intact state file"
-        );
         let row_metadata = times(
-            manifest.cpu.as_ref().map_or(0, Vec::len) as u64,
+            layout.cpu.as_ref().map_or(0, Vec::len) as u64,
             std::mem::size_of::<cpu::CpuKvSnapshotEntry>() as u64,
         )?;
+        let semantic_bytes = layout
+            .node_states
+            .iter()
+            .try_fold(0_u64, |sum, state| add(sum, state.bytes))?;
+        let unfunded_payload = payload_len.checked_sub(semantic_bytes)
+            .context("Native semantic payload accounting exceeds complete file payload; restore an intact manifest")?;
+        // Preserve the existing legacy snapshot quota independently of the
+        // actual allocator/scope owners. Logical-token and parsed-JSON grants
+        // are outer-frame responsibilities; only new decoded containers are
+        // added here, not a second charge for raw layout descriptors.
         let lease = reserve(
             memory,
             add(
+                times(unfunded_payload, 2)?,
                 add(
-                    times(payload_len, 2)?,
-                    times(manifest.tokens.len() as u64, 4)?,
+                    row_metadata,
+                    add(
+                        (std::mem::size_of::<NativePastSnapshot>() as u64)
+                            .checked_add(std::mem::size_of::<NativeReadFunding>() as u64)
+                            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<NativeSnapshotFunding>() as u64))
+                            .and_then(|bytes| bytes.checked_add(3 * (std::mem::size_of::<MemoryLease>() + 2 * std::mem::size_of::<usize>()) as u64))
+                            .and_then(|bytes| bytes.checked_add(4 * std::mem::size_of::<usize>() as u64))
+                            .context("Native read-container header size overflows; reduce the imported state")?,
+                        times(
+                            layout.past.len() as u64,
+                            (std::mem::size_of::<(String, Tensor)>() as u64)
+                                .checked_add(std::mem::size_of::<(String, Arc<super::past_state::NativePastTensor>)>() as u64)
+                                .and_then(|bytes| bytes.checked_mul(4))
+                                .and_then(|bytes| bytes.checked_add(std::mem::size_of::<super::past_state::NativePastTensor>() as u64 + 2 * std::mem::size_of::<usize>() as u64))
+                                .context("Native target map descriptor size overflow")?,
+                        )?,
+                    )?,
                 )?,
-                row_metadata,
             )?,
         )?;
-        let mut hash = Sha256::new();
-        hash.update(header);
-        hash.update(json.as_slice());
-        let mut past = HashMap::new();
-        for spec in manifest.past {
+        let mut past = HashMap::with_capacity(layout.past.len());
+        for spec in layout.past {
             let mut read = Ok(());
             let tensor=allocator.fill(dtype(spec.dtype)?,spec.shape,|bytes| {
                 read=reader.read_exact(bytes);
-                if read.is_ok() {hash.update(bytes);}
+
                 Ok(())
             }).with_context(||format!("admit imported Native state tensor '{}' before reading; release Host headroom or restore a smaller state",spec.name))?;
             read.with_context(|| {
@@ -325,7 +353,7 @@ impl NativeDecodeSession {
             })?;
             past.insert(spec.name, tensor);
         }
-        let cpu_kv = manifest
+        let cpu_kv = layout
             .cpu
             .map(|entries| -> anyhow::Result<_> {
                 let mut decoded = Vec::with_capacity(entries.len());
@@ -340,7 +368,6 @@ impl NativeDecodeSession {
                         reader.read_exact(row).context(
                             "read complete Native CPU KV row payload; restore an intact state file",
                         )?;
-                        hash.update(row);
                         Ok(())
                     })?;
                     decoded.push(cpu::CpuKvSnapshotEntry {
@@ -351,74 +378,138 @@ impl NativeDecodeSession {
                     });
                 }
                 Ok(cpu::CpuKvSnapshot {
-                    logical_len: manifest.len,
+                    logical_len: layout.len,
                     entries: decoded,
                 })
             })
             .transpose()?;
-        let last_hidden = manifest
-            .hidden
-            .map(|len| -> anyhow::Result<_> {
-                let mut values = allocator.array::<f32>(len).context(
-                    "admit Native hidden-state file payload before reading; release Host headroom",
-                )?;
-                for value in values.as_mut_slice() {
-                    let mut bytes = [0; 4];
-                    reader
-                        .read_exact(&mut bytes)
-                        .context("read complete Native hidden state; restore an intact file")?;
-                    hash.update(bytes);
-                    *value = f32::from_le_bytes(bytes);
-                }
-                Ok(NativeHidden::from_cpu(values))
-            })
-            .transpose()?;
-        let mut checksum = [0; 32];
-        reader.read_exact(&mut checksum).context(
-            "read complete Native state checksum; check read access and restore an intact file",
-        )?;
-        anyhow::ensure!(
-            hash.finalize().as_slice() == checksum,
-            "Native state checksum mismatch; the file is corrupt, restore a complete original copy"
-        );
-        let mut extra = [0];
-        anyhow::ensure!(
-            reader
-                .read(&mut extra)
-                .context("check Native state file boundary; ensure the file remains readable")?
-                == 0,
-            "Native state file contains trailing data; restore exactly one complete state file"
-        );
-        Ok(DecodedState {
-            tokens: manifest.tokens.into_owned(),
-            state: NativePastSnapshot {
-                past,
-                len: manifest.len,
-                bytes: payload_len,
-                last_hidden,
-                cpu_kv,
-                conditioning_identity: manifest.conditioning_identity,
+        let last_conditioning = layout.hidden.as_ref().map(|specs| -> anyhow::Result<_> {
+            let len = specs.iter().try_fold(0usize, |n, spec| n.checked_add(spec.width).context("Native conditioning feature count overflows"))?;
+            let mut offsets = allocator.array::<u64>(specs.len().checked_add(1).context("Native conditioning offset count overflows")?)
+                .context("admit Native conditioning offsets before reading; release Host headroom")?;
+            let mut expected = 0u64;
+            for (index, offset) in offsets.as_mut_slice().iter_mut().enumerate() {
+                let mut bytes = [0; 8]; reader.read_exact(&mut bytes).context("read complete Native conditioning offsets; restore an intact file")?;
+                *offset = u64::from_le_bytes(bytes);
+                anyhow::ensure!(*offset == expected, "Native conditioning offset {index} disagrees with declared output widths; restore an intact file");
+                if let Some(spec) = specs.get(index) { expected = expected.checked_add(u64::try_from(spec.width)?).context("Native conditioning offset overflows")?; }
+            }
+            let mut values = allocator.array::<f32>(len).context("admit Native conditioning file payload before reading; release Host headroom")?;
+            for value in values.as_mut_slice() {
+                let mut bytes = [0; 4]; reader.read_exact(&mut bytes).context("read complete Native conditioning values; restore an intact file")?;
+                *value = f32::from_le_bytes(bytes);
+            }
+            NativeConditioningOutputs::from_parts(self.conditioning_outputs.clone(), values, offsets)
+        }).transpose()?;
+        let mut node_states = Vec::with_capacity(layout.node_states.len());
+        for spec in validated_nodes {
+            let state = node_state::NativeNodeState::read_portable(
+                spec,
+                reader,
+                self.semantic_payload_scope()?,
+            )?;
+            node_states.push(state);
+        }
+
+        // There are no fallible operations after moving grants into this
+        // backing-first owner. Every caller receives a fully funded snapshot.
+        let read_funding = Arc::new(NativeReadFunding {
+            _container: Arc::new(lease),
+            _canonical_metadata: Some(Arc::new(metadata_lease)),
+            _generated_metadata: layout.metadata_lease.map(Arc::new),
+            _parsed_metadata: raw_metadata,
+        });
+        let past = NativePastMap::from_imported(past, Arc::clone(&read_funding));
+        Ok(NativePastSnapshot {
+            node_states,
+            past,
+            len: layout.len,
+            bytes: payload_len,
+            last_conditioning,
+            cpu_kv,
+            snapshot_descriptors: NativeSnapshotDescriptors::Imported {
+                _funding: Arc::clone(&read_funding),
             },
-            leases: vec![lease, metadata_lease],
-            encoded_bytes: total,
+            snapshot_funding: Some(Arc::new(NativeSnapshotFunding {
+                _legacy_snapshot_quota: None,
+                _read: Some(read_funding),
+                _metadata: None,
+            })),
+            descriptor_scope,
+            newly_admitted_funding_bytes: 0,
+            conditioning_identity: layout.conditioning_identity,
         })
     }
 
-    fn validate_file_manifest(
+    /// The outer frame retains admission for its parsed JSON/layout. This
+    /// separately admits only canonical-node proof/decoded-node containers and
+    /// transient validation indexes; it does not re-charge raw JSON descriptors.
+    pub(crate) fn validate_portable_layout(
         &self,
-        manifest: &Manifest<'_>,
+        layout: NativePastPortableLayout,
         limits: NativeStateFileLimits,
-    ) -> anyhow::Result<()> {
+        memory: &dyn MemoryGovernor,
+    ) -> anyhow::Result<ValidatedNativePastPortableLayout<'_>> {
+        limits.validate()?;
         anyhow::ensure!(
-            manifest.len <= manifest.tokens.len() && manifest.tokens.len() <= limits.max_tokens,
-            "Native state logical/materialized token counts {}/{} exceed max_tokens {} or disagree; restore an intact file",
-            manifest.tokens.len(),
-            manifest.len,
-            limits.max_tokens
+            self.supports_past_snapshots(),
+            "Native target payload requires host-owned state; select the original host-state executor"
+        );
+        anyhow::ensure!(
+            layout.len <= limits.max_tokens && layout.payload_bytes()? <= limits.max_bytes,
+            "Native target prefix/payload exceeds portable bounds {limits:?}; restore a smaller state or increase explicit limits"
+        );
+        self.ensure_full_snapshot_context(layout.conditioning_identity)
+            .context("Native target conditioning differs from the active request; restore outside that scope or bind the original inputs")?;
+        let mut metadata_bytes = times(
+            layout.node_states.len() as u64,
+            add(
+                std::mem::size_of::<node_state::ValidatedNodeLayout>() as u64,
+                std::mem::size_of::<node_state::NativeNodeState>() as u64,
+            )?,
+        )?;
+        for state in &layout.node_states {
+            metadata_bytes = add(metadata_bytes, times(state.schema.len() as u64, 2)?)?;
+        }
+        let metadata_lease = reserve(memory, metadata_bytes)?;
+        let _validation_scratch = reserve(
+            memory,
+            add(
+                256,
+                times(
+                    add(
+                        self.present_to_past.len() as u64,
+                        layout.cpu.as_ref().map_or(0, Vec::len) as u64,
+                    )?,
+                    128,
+                )?,
+            )?,
+        )?;
+        let mut validated = Vec::new();
+        validated
+            .try_reserve_exact(layout.node_states.len())
+            .context("reserve validated Native semantic inventory before payload reads")?;
+        let mut index = 0;
+        self.session.visit_initial_node_execution_states(|node, codec| {
+            let spec = layout.node_states.get(index).ok_or_else(||
+                onnx_runtime_session::SessionError::Internal(format!(
+                    "Native file omits semantic node {node}; restore a complete file from this graph")))?;
+            if !spec.matches(node, codec.portable_schema()) {
+                return Err(onnx_runtime_session::SessionError::Internal(format!(
+                    "Native file semantic node/schema mismatch at {node}: file node {} graphs {:?} schema '{}'; restore the original graph and codec", spec.node, spec.graphs, spec.schema)).into());
+            }
+            validated.push(node_state::ValidatedNodeLayout::new(spec, node, codec.portable_schema())
+                .map_err(|error| onnx_runtime_session::SessionError::Internal(format!("validate Native semantic participant {node}: {error:#}")))?);
+            index += 1;
+            Ok(())
+        }).context("validate Native semantic manifest before reading payloads")?;
+        anyhow::ensure!(
+            index == layout.node_states.len(),
+            "Native file contains unrecognized semantic participants; restore its original graph"
         );
         let expected_cpu = self.cpu_kv.as_ref();
         anyhow::ensure!(
-            manifest.cpu.is_some() == expected_cpu.is_some(),
+            layout.cpu.is_some() == expected_cpu.is_some(),
             "Native state CPU KV storage mode differs from this executor; load with the original state storage configuration"
         );
         let mut expected = self
@@ -431,15 +522,12 @@ impl NativeDecodeSession {
                 expected.remove(pair.1.as_str());
             }
         }
-        let empty = manifest.len == 0
-            && manifest.tokens.is_empty()
-            && manifest.past.is_empty()
-            && manifest.hidden.is_none();
+        let empty = layout.len == 0 && layout.past.is_empty() && layout.hidden.is_none();
         anyhow::ensure!(
-            empty || expected.len() == manifest.past.len(),
+            empty || expected.len() == layout.past.len(),
             "Native state tensor count differs from the model; restore the original state file"
         );
-        for spec in &manifest.past {
+        for spec in &layout.past {
             anyhow::ensure!(
                 expected.remove(spec.name.as_str()),
                 "Native state tensor '{}' is unexpected or duplicated; restore an intact file",
@@ -469,14 +557,7 @@ impl NativeDecodeSession {
             );
             let facts = csa::RecordTensorFacts::contiguous(kind, &spec.shape);
             if let Some(record) = self.compressed_state.record_for_past(&spec.name) {
-                csa::validate_record_transition(
-                    record,
-                    facts,
-                    facts,
-                    manifest.len,
-                    manifest.len,
-                    1,
-                )?;
+                csa::validate_record_transition(record, facts, facts, layout.len, layout.len, 1)?;
             } else if let Some(carry) = self
                 .compressed_state
                 .carries()
@@ -492,7 +573,7 @@ impl NativeDecodeSession {
                     let wanted = match dim {
                         Dim::Static(n) => *n,
                         Dim::Symbolic(_) if i == 0 => 1,
-                        Dim::Symbolic(_) if i == axis => manifest.len,
+                        Dim::Symbolic(_) if i == axis => layout.len,
                         _ => bail!(
                             "Native state port '{}' axis {i} is symbolic outside batch/sequence; export an explicit state geometry",
                             spec.name
@@ -507,7 +588,7 @@ impl NativeDecodeSession {
                 }
             }
         }
-        if let (Some(specs), Some(cpu)) = (&manifest.cpu, expected_cpu) {
+        if let (Some(specs), Some(cpu)) = (&layout.cpu, expected_cpu) {
             let layouts = cpu.state_layout().collect::<Vec<_>>();
             anyhow::ensure!(
                 layouts.len() == specs.len(),
@@ -519,7 +600,7 @@ impl NativeDecodeSession {
                         && dtype(spec.dtype)? == kind
                         && spec.shape.len() == 4
                         && shape.len() == 4
-                        && spec.shape[2] == manifest.len
+                        && spec.shape[2] == layout.len
                         && spec
                             .shape
                             .iter()
@@ -532,30 +613,45 @@ impl NativeDecodeSession {
                 spec.rows()?;
             }
         }
-        match (&self.hidden_output, manifest.hidden) {
-            (None, None) => {}
-            (Some(name), Some(width)) => {
-                let meta = self
-                    .session
-                    .outputs()
-                    .iter()
-                    .find(|m| m.name == *name)
-                    .context("loaded Native hidden port is missing; reload the model")?;
+        match layout.hidden.as_ref() {
+            None if layout.len == 0 || self.conditioning_outputs.is_empty() => {}
+            Some(specs) => {
                 anyhow::ensure!(
-                    width > 0
-                        && meta.shape.last().is_none_or(|d| match d {
-                            Dim::Static(n) => *n == width,
+                    specs.len() == self.conditioning_outputs.len() && !specs.is_empty(),
+                    "Native state conditioning inventory differs from the model; restore an intact file for the same output bindings"
+                );
+                for (spec, name) in specs.iter().zip(self.conditioning_outputs.iter()) {
+                    anyhow::ensure!(
+                        spec.name == *name && spec.width > 0,
+                        "Native state conditioning output '{}' differs from expected '{name}' or has zero width; restore its original model and bindings",
+                        spec.name
+                    );
+                    let meta = self
+                        .session
+                        .outputs()
+                        .iter()
+                        .find(|meta| meta.name == *name)
+                        .context("loaded Native conditioning port is missing; reload the model")?;
+                    anyhow::ensure!(
+                        meta.shape.last().is_none_or(|d| match d {
+                            Dim::Static(n) => *n == spec.width,
                             _ => true,
                         }),
-                    "Native state hidden width {width} differs from output '{name}'; load its original model"
-                );
+                        "Native state conditioning width {} differs from output '{name}'; load its original model",
+                        spec.width
+                    );
+                }
             }
-            (_, None) if manifest.len == 0 => {}
-            _ => bail!(
-                "Native state hidden conditioning differs from the model; restore an intact state file"
+            None => bail!(
+                "Native state omitted declared conditioning outputs; restore an intact state file"
             ),
         }
-        Ok(())
+        Ok(ValidatedNativePastPortableLayout {
+            owner: self,
+            layout,
+            nodes: validated,
+            metadata_lease,
+        })
     }
 }
 impl CpuSpec {
@@ -571,9 +667,12 @@ impl CpuSpec {
         Ok((blocks, row))
     }
 }
-impl Manifest<'_> {
-    fn payload_bytes(&self) -> anyhow::Result<u64> {
+impl NativePastPortableLayout {
+    pub(crate) fn payload_bytes(&self) -> anyhow::Result<u64> {
         let mut result = 0;
+        for state in &self.node_states {
+            result = add(result, state.bytes)?;
+        }
         for t in &self.past {
             result = add(result, t.bytes)?;
         }
@@ -583,10 +682,118 @@ impl Manifest<'_> {
                 result = add(result, times(blocks as u64, rows)?)?;
             }
         }
-        if let Some(hidden) = self.hidden {
-            result = add(result, times(hidden as u64, 4)?)?;
+        if let Some(hidden) = &self.hidden {
+            result = add(
+                result,
+                times(
+                    u64::try_from(hidden.len())?
+                        .checked_add(1)
+                        .context("Native conditioning offset count overflows")?,
+                    8,
+                )?,
+            )?;
+            for spec in hidden {
+                result = add(result, times(u64::try_from(spec.width)?, 4)?)?;
+            }
         }
         Ok(result)
+    }
+}
+
+impl NativePastPortableLayout {
+    /// Declared target prefix; logical history and cross-participant counts
+    /// remain outer-frame contracts. Compressed-record cursors stay in payloads.
+    pub(crate) fn materialized_tokens(&self) -> usize {
+        self.len
+    }
+
+    fn validate_snapshot(&self, state: &NativePastSnapshot) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.len == state.len
+                && self.conditioning_identity == state.conditioning_identity
+                && self.past.len() == state.past.len()
+                && self.node_states.len() == state.node_states.len(),
+            "Native target layout belongs to another snapshot; prepare a layout from this exact captured state"
+        );
+        let mut previous: Option<&str> = None;
+        for spec in &self.past {
+            anyhow::ensure!(
+                previous.is_none_or(|name| name < spec.name.as_str()),
+                "Native target tensor layout is not uniquely ordered; prepare it from the captured snapshot"
+            );
+            previous = Some(&spec.name);
+            let tensor = state.past.get(&spec.name).with_context(|| {
+                format!(
+                    "Native target layout has unknown tensor '{}'; prepare it from this snapshot",
+                    spec.name
+                )
+            })?;
+            anyhow::ensure!(
+                tensor.layout.is_contiguous(&tensor.shape)
+                    && tensor.dtype == dtype(spec.dtype)?
+                    && tensor.shape == spec.shape
+                    && tensor.as_bytes().len() as u64 == spec.bytes,
+                "Native target tensor '{}' differs from its payload layout; prepare a matching contiguous snapshot",
+                spec.name
+            );
+        }
+        match (&self.cpu, &state.cpu_kv) {
+            (None, None) => {}
+            (Some(specs), Some(cpu)) => {
+                anyhow::ensure!(
+                    specs.len() == cpu.entries.len() && cpu.logical_len == self.len,
+                    "Native target CPU layout inventory/cursor differs from its snapshot; prepare a matching layout"
+                );
+                for (spec, entry) in specs.iter().zip(&cpu.entries) {
+                    let (blocks, row_bytes) = spec.rows()?;
+                    anyhow::ensure!(
+                        spec.pair == entry.pair
+                            && dtype(spec.dtype)? == entry.dtype
+                            && entry.shape.len() == 4
+                            && spec.shape.iter().zip(&entry.shape).enumerate().all(
+                                |(axis, (a, b))| if axis == 2 {
+                                    *a == cpu.logical_len
+                                } else {
+                                    a == b
+                                }
+                            )
+                            && entry.rows.len() == blocks
+                            && entry.rows.iter().all(|row| row.len() as u64 == row_bytes),
+                        "Native target CPU ports/geometry/live rows differ from the prepared layout; capture a matching snapshot"
+                    );
+                }
+            }
+            _ => bail!(
+                "Native target CPU storage mode differs from its layout; prepare a matching snapshot"
+            ),
+        }
+        match (&self.hidden, &state.last_conditioning) {
+            (None, None) => {}
+            (Some(specs), Some(hidden)) => anyhow::ensure!(
+                specs.len() == hidden.names().len()
+                    && specs
+                        .iter()
+                        .zip(hidden.names().iter().zip(hidden.offsets().windows(2)))
+                        .all(|(spec, (name, ends))| spec.name == *name
+                            && u64::try_from(spec.width)
+                                .is_ok_and(|width| width == ends[1] - ends[0])),
+                "Native target conditioning layout differs from captured values; prepare a matching snapshot"
+            ),
+            _ => bail!(
+                "Native target conditioning inventory differs from its layout; prepare a matching snapshot"
+            ),
+        }
+        for (spec, node) in self.node_states.iter().zip(&state.node_states) {
+            anyhow::ensure!(
+                spec.matches(&node.path, &node.schema) && spec.bytes == node.payload_len() as u64,
+                "Native target semantic payload differs from its node/schema layout; prepare a matching snapshot"
+            );
+        }
+        anyhow::ensure!(
+            self.payload_bytes()? == state.bytes,
+            "Native target payload byte accounting differs from its snapshot; prepare a matching complete state"
+        );
+        Ok(())
     }
 }
 

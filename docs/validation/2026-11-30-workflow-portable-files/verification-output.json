@@ -1,0 +1,81 @@
+{
+  "status": "verified",
+  "parts": 7,
+  "members": 221,
+  "steps": 19,
+  "execution_source_checked": true,
+  "runtime_suites": {
+    "workflow-all": {
+      "passed": 38,
+      "ignored": [],
+      "failed": 0,
+      "mandatory": [
+        "workflow_file_corrupt_inventory_checksum_eof_and_quota_refuse_without_mutation",
+        "workflow_file_explicit_limits_and_io_errors_refund_without_publication",
+        "workflow_file_fixed_loaded_identity_and_local_restore_version_are_not_imported_authority",
+        "workflow_file_identity_is_fixed_for_actual_artifacts_and_semantic_metadata",
+        "workflow_file_policy_refuses_disabled_and_ort_without_reading_or_changing_streams",
+        "workflow_file_preserves_nested_lexical_kernel_capsules_including_unexecuted_branches",
+        "workflow_file_restores_real_component_stream_cells_effects_and_outputs_across_engines",
+        "workflow_file_schema_refuses_absent_unsupported_carriers_and_ort_when_supported_infers"
+      ],
+      "binary": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/workflow_session_continuation-e12c349153d7796f",
+      "binary_sha256": "dde934437d28e807f1730c8f0ff2e70881f26a77b4e2b54642f925cca3afc45c"
+    },
+    "native-library": {
+      "passed": 1484,
+      "ignored": [
+        "engine::tests::fim_generation_runs_with_fim_capable_model"
+      ],
+      "failed": 0,
+      "mandatory": [
+        "pipeline::output::tests::legacy_zero_baseline_does_not_override_committed_materialized_head",
+        "pipeline::session_state_tensor::tests::aligned_state_preserves_raw_dtype_bits_shapes_and_empty_geometry",
+        "pipeline::session_state_tensor::tests::denied_capture_preserves_source_and_value_retains_then_refunds_capacity",
+        "pipeline::session_state_tensor::tests::streaming_state_admits_before_read_and_refunds_failed_payloads",
+        "pipeline::state_file::tests::workflow_file_and_fork_preserve_mixed_legacy_allocators_payload_and_abort_baselines",
+        "pipeline::state_file::tests::workflow_file_preserves_real_effect_and_output_protocol_continuations_across_workers",
+        "state_identity::tests::external_weight_identity_paths_are_confined_to_the_package",
+        "state_identity::tests::state_identity_canonicalizes_objects_and_hashes_external_compiled_payloads",
+        "state_identity::tests::state_identity_hashes_external_region_content_and_ignores_padding",
+        "state_identity::tests::state_identity_scan_covers_dense_sparse_attributes_nested_graphs_and_functions"
+      ],
+      "binary": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_genai_engine-e56a57b5ffc14471",
+      "binary_sha256": "caf12af55774f0aa69c1e2e21daf1d851e5222c0dd217f49bdbae2fc5ead99f9"
+    },
+    "native-portable": {
+      "passed": 10,
+      "ignored": [],
+      "failed": 0,
+      "mandatory": [],
+      "binary": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/portable_execution_state-844b2cbaca4b93fa",
+      "binary_sha256": "7742c525c0026848f71cd24526345233849e2d621efecb7b3e39ae45b96527b5"
+    },
+    "cpu-block-ownership": {
+      "passed": 1,
+      "ignored": [],
+      "failed": 0,
+      "mandatory": [],
+      "binary": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_runtime_ep_cpu-5d9b8e820673247f",
+      "binary_sha256": "40cecd81a2ddb96c3e6569dc05aa09c4a5629eadc7ca43ad9bdc7347e14e1d1e"
+    },
+    "cpu-block-sharing": {
+      "passed": 2,
+      "ignored": [],
+      "failed": 0,
+      "mandatory": [],
+      "binary": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_runtime_ep_cpu-5d9b8e820673247f",
+      "binary_sha256": "40cecd81a2ddb96c3e6569dc05aa09c4a5629eadc7ca43ad9bdc7347e14e1d1e"
+    },
+    "sse-wire": {
+      "passed": 7,
+      "ignored": [],
+      "failed": 0,
+      "mandatory": [
+        "sse::reasoning_wire_tests::legacy_mixed_allocator_abort_facts_match_buffered_and_sse"
+      ],
+      "binary": "/private/tmp/nxrt-mp4-multiedit-target/debug/deps/onnx_genai_server-14a4848a16d03040",
+      "binary_sha256": "3df4b0e4fb45642003b82f15260ea9ab24c2b8bc686bdaeef55bf2518ae741e9"
+    }
+  }
+}

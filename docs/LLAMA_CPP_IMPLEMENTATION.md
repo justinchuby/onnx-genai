@@ -2140,14 +2140,17 @@ native generation keeps its existing path. ORT speculative, composite and
 continuous-batch reporting remain separate open work; no GPU performance claim is
 made by these CPU functional tests.
 
-The multi-token fixture also exposed a preexisting out-of-bounds acceptance path
-when a target returned last-token-only logits for a wider verification window.
-The driver now validates exact verify-row count and vocabulary width before
-indexing accepted/bonus positions. A malformed-target regression proves this
-fails actionably without a panic or token publication and that ordinary retry
-matches a fresh engine. The positive fixture explicitly expands its target
-logits along the runtime input sequence, rather than claiming multi-token
-coverage from the original one-row fixture.
+Default Native verification now obtains real next-token logits through successive
+one-token forwards, so a last-token-only target is supported without fabricating
+missing rows. Batched verification requires the package's explicit prefix-equivalence
+declaration and compatible participants. A deliberately false declaration on the
+one-row graph still fails exact row-count validation without a panic or token
+publication, and ordinary retry matches a fresh engine. The explicit batch
+control expands constant per-row logits and exact cast-mask KV, rather than
+claiming a prefix proof for an arbitrary floating-point graph. Sequential stop
+and output limits retain the final selected-token lag and count only verification
+work that actually executed. Events and prediction observations remain provisional
+until the verifier cancellation boundary succeeds.
 
 The Native MTP subprocess regression explicitly removes the ORT backend selection
 and points its ORT library at a nonexistent path. It validates real proposal and

@@ -1017,6 +1017,11 @@ pub enum SpeculativeProposalExecution {
         /// MTP private-state behavior between proposal blocks.
         #[serde(default)]
         state: MtpProposalState,
+        /// Optional independent lifetime for the head's kernel execution state.
+        /// Omission follows `state`: proposal-local kernels reset on every
+        /// outcome; accepted-prefix kernels require accepted-prefix alignment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kernel_state_lifetime: Option<MtpKernelStateLifetime>,
     },
     /// A generic branching candidate tree.
     ///
@@ -1059,8 +1064,9 @@ pub struct MtpSharedWeights {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MtpProposalState {
-    /// The head has no state that survives a proposal. It is reset on every
-    /// outcome and therefore cannot become a hidden transaction participant.
+    /// Private tensors reset on every outcome. Without an explicit independent
+    /// kernel lifetime, the entire head also resets on every outcome and cannot
+    /// become a hidden transaction participant.
     #[default]
     ProposalLocal,
     /// The head state is retained only through the accepted prefix. Every
@@ -1069,6 +1075,28 @@ pub enum MtpProposalState {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         recurrent: Vec<SpeculativeRecurrenceBinding>,
     },
+}
+
+/// Declared lifetime of opaque MTP kernel state, separate from tensor recurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MtpKernelStateLifetime {
+    /// Restore the declared initial kernel boundary on every proposal outcome.
+    ProposalLocal,
+    /// Keep only state aligned to the accepted prefix through an explicit participant.
+    AcceptedPrefix,
+    /// Preserve the successful attempt stream across this logical session.
+    SessionRetained,
+}
+
+impl MtpProposalState {
+    /// Preserve the original whole-head lifetime when no override is authored.
+    pub fn default_kernel_state_lifetime(&self) -> MtpKernelStateLifetime {
+        match self {
+            Self::ProposalLocal => MtpKernelStateLifetime::ProposalLocal,
+            Self::AcceptedPrefix { .. } => MtpKernelStateLifetime::AcceptedPrefix,
+        }
+    }
 }
 
 /// One of the two non-interchangeable candidate-tree topology encodings.

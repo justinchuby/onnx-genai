@@ -1399,6 +1399,28 @@ pub enum HostKernelData {
     Raw { dtype: DataType, bytes: Vec<u8> },
 }
 
+/// Mutable semantic execution state owned by one graph node, independent of
+/// kernel shape specialization and eviction. Immutable preparation is excluded.
+///
+/// The caller admits `portable_len()` bytes before allocating the destination.
+/// These methods must not allocate hidden staging buffers, transfer device state,
+/// or retain the borrowed file bytes. Validation is read-only; restore validates
+/// again and either replaces the complete state or leaves it unchanged. The
+/// executor holds its exclusive execution boundary for the entire operation.
+/// Schema identity includes codec version and precision semantics.
+///
+/// A provider unable to supply this contract must not advertise portable state.
+pub trait NodeRunState: Any + Send + Sync {
+    /// Borrow the concrete state while retaining this complete owning wrapper.
+    /// Funding wrappers forward this borrow without detaching the owner.
+    fn as_any(&self) -> &dyn Any;
+    fn portable_schema(&self) -> &'static str;
+    fn portable_len(&self) -> usize;
+    fn write_portable(&self, destination: &mut [u8]) -> Result<()>;
+    fn validate_portable(&self, source: &[u8]) -> Result<()>;
+    fn restore_portable(&self, source: &[u8]) -> Result<()>;
+}
+
 /// A kernel ready to execute a specific op with specific shapes (§4.2).
 pub trait Kernel: Send + KernelType {
     /// Optional scoped routed execution for resident tensor-view delivery.
@@ -1444,10 +1466,12 @@ pub trait Kernel: Send + KernelType {
 
     /// Bind mutable execution state scoped to this node in this executor.
     /// The callback retains the initial state across shape specialization and
-    /// eviction; kernels without per-node state must not call it.
+    /// eviction; kernels without per-node state must not call it. All mutable
+    /// semantic state must use this participant, not an opaque private cache.
+    /// Derived immutable-weight preparations and disposable scratch are excluded.
     fn bind_node_run_state(
         &mut self,
-        _bind: &mut dyn FnMut(Arc<dyn Any + Send + Sync>) -> Arc<dyn Any + Send + Sync>,
+        _bind: &mut dyn FnMut(Arc<dyn NodeRunState>) -> Arc<dyn NodeRunState>,
     ) -> Result<()> {
         Ok(())
     }

@@ -119,7 +119,10 @@ pub struct Engine {
     /// Optional draft model used by the speculative decoding path.
     pub(crate) draft: Option<DraftModel>,
     /// Optional MTP head and target-side projections.
-    pub(crate) mtp: Option<MtpModel>,
+    pub(crate) ort_mtp: Option<MtpModel>,
+    /// Exactly one separately mutable Native proposer is loaded at a time.
+    #[cfg(feature = "native-backend")]
+    pub(crate) native_proposer: Option<NativeProposerModel>,
     /// Optional EAGLE-3 head and target-side embedding.
     pub(crate) eagle3: Option<Eagle3Model>,
     /// Optional shared-KV draft proposer.
@@ -222,7 +225,9 @@ impl Engine {
             #[cfg(feature = "native-backend")]
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
             draft: None,
-            mtp: None,
+            ort_mtp: None,
+            #[cfg(feature = "native-backend")]
+            native_proposer: None,
             eagle3: None,
             tokenizer: None,
             fim_config: None,
@@ -247,6 +252,11 @@ pub(crate) struct NativePrefixSnapshot {
 /// `current_len` represents the *KV-materialized* position.
 #[cfg(feature = "native-backend")]
 pub(crate) struct NativeSessionState {
+    /// Advances on every committed physical boundary, including no-emission turns.
+    pub(crate) commit_version: NativeSessionCommitVersion,
+    /// A dormant logical owner's complete boundary. Token replay is insufficient
+    /// when a graph has mutable semantic kernels (for example a seeded stream).
+    pub(crate) retained_execution: Option<NativeRetainedExecution>,
     /// Full token history of this session (prompt + generated tokens from all turns).
     pub(crate) tokens: TokenIds,
     /// A verified immutable Host proposer cache, never provisional feedback.
@@ -258,6 +268,102 @@ pub(crate) struct NativeSessionState {
     pub(crate) generation: u64,
     /// A failed atomic rollback poisons only this exact logical generation.
     pub(crate) poison: Option<String>,
+}
+
+#[cfg(feature = "native-backend")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NativeSessionCommitVersion(u64);
+#[cfg(feature = "native-backend")]
+impl NativeSessionCommitVersion {
+    pub(crate) const fn initial() -> Self {
+        Self(0)
+    }
+    pub(crate) fn next(self) -> anyhow::Result<Self> {
+        self.0.checked_add(1).map(Self).context("Native semantic commit version exhausted; close this conversation and create a new one before another physical commit")
+    }
+}
+
+/// One immutable executable boundary and its complete funding lifetime. Sharing
+/// this owner never shares mutable decoder state: restore copies into live state.
+#[cfg(feature = "native-backend")]
+#[derive(Clone)]
+pub(crate) struct NativeRetainedExecution(std::sync::Arc<NativeFundedBoundary>);
+#[cfg(feature = "native-backend")]
+struct NativeFundedBoundary {
+    snapshot: crate::native_decode::NativePastSnapshot,
+    proposer: super::native_proposer_state::NativeProposerState,
+    physical_origin: std::sync::Arc<()>,
+    _metadata: RetainedBoundaryCredit,
+}
+#[cfg(feature = "native-backend")]
+pub(crate) struct RetainedBoundaryCredit {
+    _admission: crate::ProcessorExternalAdmission,
+}
+#[cfg(feature = "native-backend")]
+impl NativeRetainedExecution {
+    pub(crate) fn prepare_boundary_credit(
+        snapshot: &crate::native_decode::NativePastSnapshot,
+    ) -> anyhow::Result<RetainedBoundaryCredit> {
+        let bytes = std::mem::size_of::<NativeFundedBoundary>()
+            - crate::native_decode::NativePastSnapshot::descriptor_header_bytes()
+            + 2 * std::mem::size_of::<usize>();
+        Ok(RetainedBoundaryCredit { _admission: snapshot.descriptor_scope().reserve_external(u64::try_from(bytes)?, crate::ProcessorAllocationRole::SemanticState)
+            .context("admit a fresh retained Native boundary wrapper before installing or switching owners")? })
+    }
+    pub(crate) fn new(
+        boundary_credit: RetainedBoundaryCredit,
+        mut snapshot: crate::native_decode::NativePastSnapshot,
+        proposer: super::native_proposer_state::NativeProposerState,
+        lease: Option<(
+            crate::native_decode::SnapshotFundingCredit,
+            onnx_runtime_memory_governor::MemoryLease,
+        )>,
+        physical_origin: std::sync::Arc<()>,
+    ) -> Self {
+        if let Some((credit, lease)) = lease {
+            snapshot.retain_snapshot_lease(credit, lease);
+        }
+        Self(std::sync::Arc::new(NativeFundedBoundary {
+            snapshot,
+            proposer,
+            physical_origin,
+            _metadata: boundary_credit,
+        }))
+    }
+    pub(crate) fn snapshot(&self) -> &crate::native_decode::NativePastSnapshot {
+        &self.0.snapshot
+    }
+    pub(crate) fn proposer(&self) -> &super::native_proposer_state::NativeProposerState {
+        &self.0.proposer
+    }
+    pub(crate) fn ensure_origin(&self, origin: &std::sync::Arc<()>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            std::sync::Arc::ptr_eq(&self.0.physical_origin, origin),
+            "retained Native executable state belongs to a different decoder/provider instance; restore a boundary on the actual owning decoder instead of replaying its tokens"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(feature = "native-backend")]
+pub(crate) enum NativeProposerModel {
+    Mtp(Box<MtpModel>),
+    Draft(Arc<super::native_proposer::NativeDraftExecutor>),
+}
+#[cfg(feature = "native-backend")]
+impl NativeProposerModel {
+    pub(crate) fn as_mtp(&self) -> Option<&MtpModel> {
+        match self {
+            Self::Mtp(model) => Some(model),
+            Self::Draft(_) => None,
+        }
+    }
+    pub(crate) fn as_draft(&self) -> Option<&Arc<super::native_proposer::NativeDraftExecutor>> {
+        match self {
+            Self::Draft(model) => Some(model),
+            Self::Mtp(_) => None,
+        }
+    }
 }
 
 pub(crate) enum MtpHeadModel {
@@ -294,6 +400,46 @@ pub(crate) struct MtpModel {
 }
 
 impl MtpModel {
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn hidden_width(&self) -> anyhow::Result<usize> {
+        self.runtime_config.hc_mult.checked_mul(self.config.hidden_size)
+            .filter(|&width| width > 0)
+            .context("Native MTP target hidden width is zero or overflows usize; correct the declared hidden size and channel multiplier")
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn require_native_execution_state(&self) -> anyhow::Result<()> {
+        self.runtime_config.require_native_closed_state()?;
+        let head = super::native_proposer_state::mtp_head(self)?;
+        anyhow::ensure!(
+            head.supports_execution_state(),
+            "Native MTP proposer has no complete admitted Host snapshot participant; select a supported provider before named generation, streaming or session fork"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn native_execution(
+        &self,
+        width: usize,
+    ) -> anyhow::Result<crate::native_speculative::NativeSpeculativeExecution> {
+        self.require_native_execution_state()?;
+        crate::native_speculative::NativeSpeculativeExecution::mtp(
+            crate::native_speculative::NativeScopedMtpProposer::new(
+                self.proposer()?,
+                match &self.session {
+                    MtpHeadModel::Native(head) => Arc::clone(head),
+                    MtpHeadModel::Ort(_) => anyhow::bail!(
+                        "Native MTP execution requires the actual Native head provider; reload this package with Native enabled"
+                    ),
+                },
+                &self.runtime_config,
+            )?,
+            self.hidden_width()?,
+            width,
+        )
+    }
+
     pub(crate) fn proposer(
         &self,
     ) -> anyhow::Result<crate::speculative::MtpProposer<'static, MtpEmbedder, MtpLmHead>> {
@@ -304,6 +450,8 @@ impl MtpModel {
                 hc_mult: self.runtime_config.hc_mult,
                 hidden_state_rank4: self.runtime_config.target_hidden_layout
                     == MtpHiddenLayout::Bshc,
+                embedding_input: self.runtime_config.mtp_embedding_input.clone(),
+                hidden_input: self.runtime_config.mtp_hidden_input.clone(),
                 hidden_output: self.runtime_config.mtp_hidden_output.clone(),
                 state_output: self.runtime_config.mtp_state_output.clone(),
             })?,
@@ -322,6 +470,30 @@ pub(crate) struct Eagle3Model {
     pub(crate) hidden_outputs: Vec<String>,
     pub(crate) kv_mode: onnx_genai_ort::Eagle3DraftKvMode,
     pub(crate) num_speculative_tokens: usize,
+}
+
+impl Engine {
+    #[cfg(feature = "native-backend")]
+    pub(super) fn resolve_native_speculation_options(&self, options: &mut GenerateOptions) {
+        if options.speculative_mode.is_none() {
+            options.speculative_mode = Some(self.speculative_mode.clone());
+        }
+        if matches!(options.speculative_mode, Some(SpeculativeMode::DraftModel))
+            && options.num_speculative_tokens.is_none()
+        {
+            options.num_speculative_tokens = Some(self.num_speculative_tokens);
+        }
+    }
+    pub(crate) fn mtp_model(&self) -> Option<&MtpModel> {
+        #[cfg(feature = "native-backend")]
+        if self.decode_backend == EngineDecodeBackend::Native {
+            return self
+                .native_proposer
+                .as_ref()
+                .and_then(NativeProposerModel::as_mtp);
+        }
+        self.ort_mtp.as_ref()
+    }
 }
 
 #[cfg(test)]
@@ -351,5 +523,118 @@ mod ownership_tests {
     #[test]
     fn primary_and_speculative_ort_session_holders_are_arc_owned() {
         let _ = assert_engine_session_holders as fn(&Engine, &DraftModel, &MtpModel, &Eagle3Model);
+    }
+}
+
+#[cfg(all(test, feature = "native-backend"))]
+mod native_commit_version_tests {
+    use super::NativeSessionCommitVersion;
+
+    #[test]
+    fn native_semantic_commit_counter_refuses_exhaustion() {
+        assert_eq!(
+            NativeSessionCommitVersion::initial().next().unwrap(),
+            NativeSessionCommitVersion(1)
+        );
+        let error = NativeSessionCommitVersion(u64::MAX).next().unwrap_err();
+        assert!(error.to_string().contains("close this conversation"));
+    }
+    #[test]
+    fn native_core_fork_exhausted_version_refuses_before_any_physical_forward() -> anyhow::Result<()>
+    {
+        use crate::{
+            Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
+            SessionPosition, ToolCallPolicy,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let mut engine = Engine::from_dir(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/tiny-native-random-state"),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(crate::NativeDecodeDevice::Cpu),
+                ..EngineConfig::default()
+            },
+        )?;
+        fn request(tokens: &[u32]) -> GenerateRequest {
+            let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(tokens.to_vec()));
+            request.options.max_new_tokens = 2;
+            request.options.temperature = 0.0;
+            request.options.stop_on_eos = false;
+            request
+        }
+        let source = engine.create_session()?;
+        engine.generate_in_session(source, request(&[0]))?;
+        let tokens = engine.native_sessions[&source].tokens.clone();
+        engine
+            .native_sessions
+            .get_mut(&source)
+            .unwrap()
+            .commit_version = NativeSessionCommitVersion(u64::MAX);
+        let plan = engine.prepare_session_fork(source, SessionPosition::new(tokens.len()))?;
+        let baseline = engine.native_session.as_mut().unwrap().snapshot_past()?;
+        let forwards = Arc::new(AtomicUsize::new(0));
+        for streaming in [false, true] {
+            let observed = forwards.clone();
+            let control = crate::GenerationControl::new().with_checkpoint(move |boundary| {
+                if boundary == crate::pipeline::GenerationBoundary::AfterDecoderForward {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            });
+            let error = if streaming {
+                engine
+                    .generate_committed_stream_with_tool_policy_callbacks(
+                        Some(source),
+                        request(&tokens),
+                        ToolCallPolicy::Disabled,
+                        control.into_streaming()?,
+                        None,
+                        None,
+                    )
+                    .unwrap_err()
+            } else {
+                engine
+                    .generate_in_session_with_tool_policy_callbacks(
+                        source,
+                        request(&tokens),
+                        ToolCallPolicy::Disabled,
+                        Some(control),
+                        None,
+                        None,
+                    )
+                    .unwrap_err()
+            };
+            assert!(format!("{error:#}").contains("semantic commit version exhausted"));
+            assert_eq!(
+                forwards.load(Ordering::SeqCst),
+                0,
+                "version exhaustion must refuse before a real Native forward, not execute and then roll back"
+            );
+            assert_eq!(
+                engine.native_sessions[&source].tokens.as_slice(),
+                tokens.as_slice()
+            );
+            assert_eq!(
+                engine.native_sessions[&source].commit_version,
+                NativeSessionCommitVersion(u64::MAX)
+            );
+            let actual = engine.native_session.as_mut().unwrap().snapshot_past()?;
+            assert_eq!(actual.host_contents(), baseline.host_contents());
+            assert_eq!(actual.semantic_contents(), baseline.semantic_contents());
+        }
+        // The rejected operations did not advance the actual captured stream.
+        let child = engine.fork_session(plan)?;
+        assert_eq!(
+            engine
+                .generate_in_session(child, request(&tokens))?
+                .token_ids
+                .as_slice(),
+            &[0, 1]
+        );
+        Ok(())
     }
 }

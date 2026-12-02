@@ -1240,16 +1240,9 @@ fn unaddressable_optional_dense_expansion_preserves_valid_streamed_metadata() {
 }
 
 #[test]
-fn node_weight_state_shares_payload_and_source_memo_but_not_live_plans() {
-    fn bind(
-        kernel: &mut BlockQuantizedMatMulKernel,
-        slot: &mut Option<Arc<dyn std::any::Any + Send + Sync>>,
-    ) -> Result<()> {
-        kernel.bind_node_run_state(&mut |initial| Arc::clone(slot.get_or_insert(initial)))
-    }
-    let mut state = None;
-    let mut first = kernel(ActivationArithmetic::Float32, true);
-    bind(&mut first, &mut state).unwrap();
+fn derived_weight_state_shares_payload_and_source_memo_but_not_live_plans() {
+    let first = kernel(ActivationArithmetic::Float32, true);
+    let state = first.shareable_constant_state().unwrap();
     let f = fixture();
     let inputs = f.iter().map(Owned::view).collect::<Vec<_>>();
     let requirement = prepare(&first, &inputs);
@@ -1262,7 +1255,7 @@ fn node_weight_state_shares_payload_and_source_memo_but_not_live_plans() {
     assert_eq!(first.node_state.identity.stats(), (1, 68));
     assert_eq!(first.node_state.cache.activity().1, 1);
     let mut second = kernel(ActivationArithmetic::Float32, true);
-    bind(&mut second, &mut state).unwrap();
+    assert!(second.adopt_shareable_constant_state(state).unwrap());
     assert!(Arc::ptr_eq(&first.node_state, &second.node_state));
     let a = Owned::f32(&[1, 32], &[1.; 32]);
     let inputs = [a.view(), f[1].view(), f[2].view()];
@@ -1283,34 +1276,22 @@ fn node_weight_state_shares_payload_and_source_memo_but_not_live_plans() {
     assert!(first.node_state.cache.activity().0 >= 1);
     prepare(&second, &inputs);
     let original = Arc::clone(&second.node_state);
-    let mut calls = 0;
     assert!(
         second
-            .bind_node_run_state(&mut |state| {
-                calls += 1;
-                state
-            })
+            .adopt_shareable_constant_state(first.shareable_constant_state().unwrap())
             .unwrap_err()
             .to_string()
             .contains("projection plan")
     );
-    assert_eq!(calls, 0);
     assert!(Arc::ptr_eq(&second.node_state, &original));
     assert!(second.prepared_projection.borrow().is_some());
     second.discard_host_workspace_admission();
 }
 
 #[test]
-fn node_weight_state_refuses_foreign_configuration_type_and_grant_source() {
+fn derived_weight_state_refuses_foreign_configuration_type_and_grant_source() {
     let mut producer = kernel(ActivationArithmetic::Float32, true);
-    let mut state = None;
-    producer
-        .bind_node_run_state(&mut |initial| {
-            state = Some(initial.clone());
-            initial
-        })
-        .unwrap();
-    let state = state.unwrap();
+    let state = producer.shareable_constant_state().unwrap();
     for mismatch in 0..4 {
         let mut receiver = kernel(ActivationArithmetic::Float32, true);
         match mismatch {
@@ -1321,22 +1302,18 @@ fn node_weight_state_refuses_foreign_configuration_type_and_grant_source() {
         }
         let before = Arc::clone(&receiver.node_state);
         assert!(
-            receiver
-                .bind_node_run_state(&mut |_| state.clone())
-                .unwrap_err()
-                .to_string()
-                .contains("configuration")
+            !receiver
+                .adopt_shareable_constant_state(state.clone())
+                .unwrap()
         );
         assert!(Arc::ptr_eq(&receiver.node_state, &before));
     }
     let mut receiver = kernel(ActivationArithmetic::Float32, true);
     let before = Arc::clone(&receiver.node_state);
     assert!(
-        receiver
-            .bind_node_run_state(&mut |_| Arc::new(7usize))
-            .unwrap_err()
-            .to_string()
-            .contains("not Block")
+        !receiver
+            .adopt_shareable_constant_state(Arc::new(7usize))
+            .unwrap()
     );
     assert!(Arc::ptr_eq(&receiver.node_state, &before));
     use crate::kernels::testutil::RecordingGovernor;
@@ -1345,18 +1322,12 @@ fn node_weight_state_refuses_foreign_configuration_type_and_grant_source() {
     let source = books.weight_memory(HolderId::new(91));
     let foreign = books.weight_memory(HolderId::new(91));
     producer.node_state = BlockNodeState::new(WeightCache::new(source, 1 << 20));
-    let mut state = None;
-    producer
-        .bind_node_run_state(&mut |initial| {
-            state = Some(initial.clone());
-            initial
-        })
-        .unwrap();
+    let state = producer.shareable_constant_state().unwrap();
     receiver.node_state = BlockNodeState::new(WeightCache::new(foreign, 1 << 20));
     let before = Arc::clone(&receiver.node_state);
     assert!(
         receiver
-            .bind_node_run_state(&mut |_| state.as_ref().unwrap().clone())
+            .adopt_shareable_constant_state(state)
             .unwrap_err()
             .to_string()
             .contains("different derived-weight grant source")
@@ -1366,14 +1337,7 @@ fn node_weight_state_refuses_foreign_configuration_type_and_grant_source() {
         (ActivationArithmetic::Q8_0, true),
         (ActivationArithmetic::Float32, false),
     ] {
-        let mut streamed = kernel(arithmetic, dense);
-        let mut calls = 0;
-        streamed
-            .bind_node_run_state(&mut |state| {
-                calls += 1;
-                state
-            })
-            .unwrap();
-        assert_eq!(calls, 0);
+        let streamed = kernel(arithmetic, dense);
+        assert!(streamed.shareable_constant_state().is_none());
     }
 }

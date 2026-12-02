@@ -1,4 +1,6 @@
 use super::*;
+use sha2::{Digest, Sha256};
+const HEADER: u64 = 56;
 use crate::{Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest};
 
 fn path(name: &str) -> std::path::PathBuf {
@@ -42,7 +44,7 @@ fn assert_state(
     let actual = engine.native_session.as_mut().unwrap().snapshot_past()?;
     assert_eq!(actual.len, baseline.len);
     assert_eq!(actual.host_contents(), baseline.host_contents());
-    assert_eq!(actual.last_hidden, baseline.last_hidden);
+    assert_eq!(actual.last_conditioning, baseline.last_conditioning);
     assert_eq!(actual.conditioning_identity, baseline.conditioning_identity);
     if let (Some(a), Some(b)) = (&actual.cpu_kv, &baseline.cpu_kv) {
         assert_eq!(a.logical_len, b.logical_len);
@@ -227,7 +229,12 @@ fn state_file_restores_live_cpu_rows_into_a_smaller_initial_capacity() -> anyhow
     drop(original);
     let mut restarted = load(&root)?;
     let native = restarted.native_session.as_mut().unwrap();
-    native.cpu_kv = cpu::DecodeCpuKvState::new(&mut native.session, &native.present_to_past, 2)?;
+    native.cpu_kv = cpu::DecodeCpuKvState::new(
+        &mut native.session,
+        &native.present_to_past,
+        2,
+        native.semantic_payload_scope.as_ref(),
+    )?;
     assert_eq!(native.cpu_kv.as_ref().unwrap().max_len, 2);
     let target = restarted.create_session()?;
     restarted.restore_native_session_state(
@@ -266,6 +273,11 @@ fn edit_manifest(
     let json = serde_json::to_vec(&value)?;
     let mut result = file[..HEADER as usize].to_vec();
     result[40..48].copy_from_slice(&(json.len() as u64).to_le_bytes());
+    // Forge a self-consistent outer length so malformed target contracts reach
+    // their typed preflight, rather than only tripping the outer size check.
+    let target: NativePastPortableLayout = serde_json::from_value(value["target"].clone())?;
+    assert_eq!(value["proposer"]["kind"], "none");
+    result[48..56].copy_from_slice(&target.payload_bytes()?.to_le_bytes());
     result.extend(json);
     result.extend_from_slice(&file[HEADER as usize + len..file.len() - 32]);
     let digest = Sha256::digest(&result);
@@ -283,19 +295,25 @@ fn state_file_rejects_corruption_and_forged_layouts_without_touching_live_state(
     let mut candidates = vec![
         (file[..file.len() - 1].to_vec(), "checksum"),
         (
-            edit_manifest(&file, |v| v["past"][0]["dtype"] = serde_json::json!(255))?,
+            edit_manifest(&file, |v| {
+                v["target"]["past"][0]["dtype"] = serde_json::json!(255)
+            })?,
             "dtype",
         ),
         (
-            edit_manifest(&file, |v| v["past"][0]["dtype"] = serde_json::json!(12))?,
+            edit_manifest(&file, |v| {
+                v["target"]["past"][0]["dtype"] = serde_json::json!(12)
+            })?,
             "dtype/rank",
         ),
         (
-            edit_manifest(&file, |v| v["past"][0]["shape"][0] = serde_json::json!(2))?,
+            edit_manifest(&file, |v| {
+                v["target"]["past"][0]["shape"][0] = serde_json::json!(2)
+            })?,
             "byte count",
         ),
         (
-            edit_manifest(&file, |v| v["len"] = serde_json::json!(4))?,
+            edit_manifest(&file, |v| v["target"]["len"] = serde_json::json!(4))?,
             "axis",
         ),
         (
@@ -310,14 +328,14 @@ fn state_file_rejects_corruption_and_forged_layouts_without_touching_live_state(
         ),
         (
             edit_manifest(&file, |v| {
-                v["past"].as_array_mut().unwrap().pop();
+                v["target"]["past"].as_array_mut().unwrap().pop();
             })?,
             "tensor count",
         ),
         (
             edit_manifest(&file, |v| {
-                let first = v["past"][0].clone();
-                v["past"][1] = first;
+                let first = v["target"]["past"][0].clone();
+                v["target"]["past"][1] = first;
             })?,
             "duplicated",
         ),
@@ -413,9 +431,19 @@ fn state_file_enforces_limits_memory_admission_and_opt_in() -> anyhow::Result<()
     let error = engine
         .restore_native_session_state(target, &mut file.as_slice(), Default::default())
         .unwrap_err();
-    assert!(format!("{error:#}").contains("reserve bounded Native state file buffers"));
-    assert_state(&mut engine, &baseline, &tokens, target)?;
+    assert!(format!("{error:#}").contains("complete Native state metadata"));
+    assert_eq!(
+        engine.native_session.as_ref().unwrap().current_len(),
+        baseline.len()
+    );
+    assert_eq!(
+        engine.native_sessions[&target].tokens.as_ref(),
+        tokens.as_ref()
+    );
     drop(guard);
+    // Exact state comparison also deep-copies real descriptors and must obtain
+    // its own admission; pressure release does not execute or alter the model.
+    assert_state(&mut engine, &baseline, &tokens, target)?;
     let mut disabled = Engine::from_dir(&path("tiny-native-engine"), EngineConfig::default())?;
     let session = disabled.create_session()?;
     disabled.generate_in_session(session, request(vec![0], 1))?;
@@ -529,7 +557,7 @@ fn state_file_compressed_records_cursors_and_partial_carries_survive_restart() -
         restarted.restore_native_session_state(target, &mut file.as_slice(), Default::default())?;
         assert_state(&mut restarted, &baseline, &tokens, target)?;
         let forged = edit_manifest(&file, |v| {
-            let spec = v["past"]
+            let spec = v["target"]["past"]
                 .as_array_mut()
                 .unwrap()
                 .iter_mut()
@@ -580,7 +608,7 @@ fn state_file_invalid_inplace_binding_is_rejected_before_capacity_or_state_chang
     let baseline = engine.native_session.as_mut().unwrap().snapshot_past()?;
     let tokens = engine.native_sessions[&session].tokens.clone();
     let forged = edit_manifest(&file, |v| {
-        v["cpu"][1]["pair"][1] = serde_json::json!("wrong-port")
+        v["target"]["cpu"][1]["pair"][1] = serde_json::json!("wrong-port")
     })?;
     let error = engine
         .restore_native_session_state(session, &mut forged.as_slice(), Default::default())
@@ -628,7 +656,7 @@ fn state_file_writer_io_failure_does_not_change_or_retain_session_state() -> any
 }
 
 #[test]
-fn state_file_configuration_rejects_unsupported_execution_paths_at_load() -> anyhow::Result<()> {
+fn state_file_configuration_requires_native_and_admits_interpreted_cpu() -> anyhow::Result<()> {
     let error = Engine::from_dir(
         &path("tiny-native-engine"),
         EngineConfig {
@@ -643,18 +671,18 @@ fn state_file_configuration_rejects_unsupported_execution_paths_at_load() -> any
         error.to_string().contains("requires backend=native"),
         "{error:#}"
     );
-    let error = Engine::from_dir(
+    let interpreted = Engine::from_dir(
         &path("onnx_genai_workflows/reranking"),
         EngineConfig {
+            decode_backend: EngineDecodeBackend::Native,
+            native_device: Some(crate::NativeDecodeDevice::Cpu),
             native_state_files: crate::NativeStateFilePolicy::Required,
             ..Default::default()
         },
-    )
-    .err()
-    .context("interpreted state must not silently ignore state files")?;
+    )?;
     assert!(
-        error.to_string().contains("interpreted workflow state"),
-        "{error:#}"
+        !interpreted.holds_decode_core(),
+        "ordinary interpreted Native CPU participants are now admitted at load"
     );
     Ok(())
 }
@@ -693,6 +721,10 @@ fn managed_native_file_fixture(
         session,
         &super::super::tests::tiny_decoder_io(),
     )?;
+    native.bind_semantic_payload_scope(crate::ProcessorAllocationScope::external_host(
+        books.clone(),
+        &manager,
+    )?)?;
     native.state_identity = Some([17; 32]);
     Ok((native, manager, books))
 }
@@ -709,38 +741,24 @@ fn managed_state_file_owned_payload_survives_source_drop_and_pressure_retry() ->
         assert_eq!(tensor.to_vec_f32(), vec![2., 3.]);
     }
     let mut file = Vec::new();
-    snapshot.write_file(
-        &[2, 3],
-        [17; 32],
-        &mut file,
-        NativeStateFileLimits::default(),
-        books.as_ref(),
-        &allocator,
-    )?;
+    let layout = snapshot.portable_layout(NativeStateFileLimits::default(), books.as_ref())?;
+    snapshot.write_portable_payload(&layout, &mut file)?;
+    drop(layout);
     let before = native.snapshot_past()?;
     let used = books.used(Tier::Host);
     let blocker = allocator.array::<u8>(usize::try_from(limit - used - 1)?)?;
     let mut input = std::io::Cursor::new(file.as_slice());
-    let refused =
-        native.read_state_file(&mut input, NativeStateFileLimits::default(), books.as_ref());
+    let refused = read_target_payload(&native, &snapshot, &mut input, books.as_ref());
     assert_eq!(
         input.position(),
-        HEADER,
-        "refused admission must precede reading manifest/payload bytes"
+        0,
+        "refused target layout/proof admission must precede every payload byte"
     );
     let mut refused_output = Vec::new();
-    assert!(
-        snapshot
-            .write_file(
-                &[2, 3],
-                [17; 32],
-                &mut refused_output,
-                NativeStateFileLimits::default(),
-                books.as_ref(),
-                &allocator
-            )
-            .is_err()
-    );
+    let refused_write = snapshot
+        .portable_layout(NativeStateFileLimits::default(), books.as_ref())
+        .and_then(|layout| snapshot.write_portable_payload(&layout, &mut refused_output));
+    assert!(refused_write.is_err());
     assert!(
         refused_output.is_empty(),
         "refused serialization admission must not publish a partial file"
@@ -759,12 +777,7 @@ fn managed_state_file_owned_payload_survives_source_drop_and_pressure_retry() ->
         assert_eq!(tensor.as_bytes(), before.past[name].as_bytes());
     }
     drop(blocker);
-    let decoded = native.read_state_file(
-        &mut file.as_slice(),
-        NativeStateFileLimits::default(),
-        books.as_ref(),
-    )?;
-    assert_eq!(decoded.tokens.as_slice(), [2, 3]);
+    let decoded = read_target_payload(&native, &snapshot, &mut file.as_slice(), books.as_ref())?;
     assert_eq!(decoded.state.len, 2);
     for tensor in decoded.state.past.values() {
         assert_eq!(tensor.to_vec_f32(), vec![2., 3.]);
@@ -863,5 +876,77 @@ fn managed_cpu_snapshot_and_growth_admit_contiguous_live_rows_before_copy() -> a
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
     assert!(manager.snapshot()?.allocations.is_empty());
+    Ok(())
+}
+
+struct TargetPayload {
+    state: NativePastSnapshot,
+}
+fn read_target_payload(
+    native: &NativeDecodeSession,
+    source: &NativePastSnapshot,
+    reader: &mut impl std::io::Read,
+    memory: &dyn onnx_runtime_memory_governor::MemoryGovernor,
+) -> anyhow::Result<TargetPayload> {
+    let limits = NativeStateFileLimits::default();
+    let layout = source.portable_layout(limits, memory)?;
+    let proof = native.validate_portable_layout(layout, limits, memory)?;
+    let raw_metadata = Arc::new(memory.reserve(
+        Tier::Host,
+        0,
+        crate::engine::Holder::NativeSessionSnapshot.role(),
+        crate::engine::Holder::NativeSessionSnapshot.id(),
+    )?);
+    let state = native.read_portable_payload(proof, reader, memory, raw_metadata)?;
+    Ok(TargetPayload { state })
+}
+
+#[test]
+fn complete_file_capture_restore_replaces_legacy_quota_and_keeps_imported_metadata_until_last_owner()
+-> anyhow::Result<()> {
+    let mut engine = load(&path("tiny-native-engine"))?;
+    let id = engine.create_session()?;
+    engine.generate_in_session(id, request([0], 3))?;
+    let file = save(&mut engine, id)?;
+    engine.restore_native_session_state(id, &mut file.as_slice(), Default::default())?;
+    let books = engine.governor.memory().clone();
+    let parsed = std::sync::Arc::downgrade(
+        &engine
+            .native_session
+            .as_ref()
+            .unwrap()
+            .snapshot_funding
+            .as_ref()
+            .unwrap()
+            ._read
+            .as_ref()
+            .unwrap()
+            ._parsed_metadata,
+    );
+    let mut steady = None;
+    for _ in 0..8 {
+        let capsule = engine.capture_native_session(id)?;
+        engine.restore_native_session(id, capsule)?;
+        let used = MemoryGovernor::used(&books, Tier::Host);
+        if let Some(expected) = steady {
+            assert_eq!(
+                used, expected,
+                "repeated complete capture/restore must replace legacy quota instead of retaining an operation-history chain"
+            );
+        } else {
+            steady = Some(used);
+        }
+        assert!(
+            parsed.upgrade().is_some(),
+            "fresh copied capsules retain independently shared imported metadata grants"
+        );
+    }
+    drop(file);
+    drop(engine);
+    assert!(
+        parsed.upgrade().is_none(),
+        "the last target owner must refund its parsed metadata grant"
+    );
+    assert_eq!(MemoryGovernor::used(&books, Tier::Host), 0);
     Ok(())
 }

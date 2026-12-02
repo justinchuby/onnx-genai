@@ -1,4 +1,3 @@
-use std::any::Any;
 use std::sync::Arc;
 
 use half::{bf16, f16};
@@ -12,6 +11,13 @@ use onnx_runtime_ir::{DataType, Node};
 pub struct RandomFactory(pub u64);
 
 impl KernelFactory for RandomFactory {
+    fn create_node_run_state(
+        &self,
+        _node: &Node,
+    ) -> Result<Option<Box<dyn onnx_runtime_ep_api::NodeRunState>>> {
+        Ok(Some(Generator::initial_node_run_state()))
+    }
+
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(RandomKernel(Generator::from_node(node, self.0)?)))
     }
@@ -76,7 +82,9 @@ impl Kernel for RandomKernel {
 
     fn bind_node_run_state(
         &mut self,
-        bind: &mut dyn FnMut(Arc<dyn Any + Send + Sync>) -> Arc<dyn Any + Send + Sync>,
+        bind: &mut dyn FnMut(
+            Arc<dyn onnx_runtime_ep_api::NodeRunState>,
+        ) -> Arc<dyn onnx_runtime_ep_api::NodeRunState>,
     ) -> Result<()> {
         self.0.bind_node_run_state(bind)
     }

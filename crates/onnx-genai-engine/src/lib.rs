@@ -34,6 +34,8 @@ pub mod logits;
 pub mod logits_batch;
 pub mod processor_memory;
 pub mod processor_workspace;
+#[cfg(feature = "native-backend")]
+mod state_identity;
 pub use logits::PreparedProcessorChain;
 mod canonical_decode_bound;
 pub use canonical_decode_bound::TokenTextFragments;
@@ -60,6 +62,8 @@ pub mod native_decode_device;
 #[cfg(feature = "native-backend")]
 pub(crate) mod native_speculative;
 pub mod pipeline;
+#[cfg(feature = "native-backend")]
+pub use pipeline::{WorkflowStateFileLimits, WorkflowStateFileSummary};
 pub mod pipeline_cache;
 pub(crate) mod platform_capacity;
 mod prediction_limit;

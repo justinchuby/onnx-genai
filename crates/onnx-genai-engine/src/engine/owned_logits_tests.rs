@@ -49,6 +49,12 @@ fn managed_engine() -> anyhow::Result<(Engine, HostTensorAllocator)> {
             &super::tests::tiny_dense_decoder_io(),
         )?,
     );
+    let scope = engine.processor_allocation_scope()?;
+    engine
+        .native_session
+        .as_mut()
+        .unwrap()
+        .bind_semantic_payload_scope(scope)?;
     Ok((engine, context))
 }
 /// Measure the actual admitted numeric workspace in this fixture's real Host

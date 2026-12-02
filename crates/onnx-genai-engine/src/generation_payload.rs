@@ -251,12 +251,23 @@ impl<T: ProcessorElement> PayloadBuilder<T> {
 #[derive(Clone)]
 pub struct TokenIds(SharedPayload<TokenId>);
 impl TokenIds {
-    #[cfg(test)]
+    #[cfg(any(feature = "native-backend", test))]
     pub(crate) fn retained_capacity_bytes(&self) -> usize {
         self.0
             .data
             .as_ref()
             .map_or(0, |data| data.capacity() * std::mem::size_of::<TokenId>())
+    }
+    /// Transfer an already admitted complete token buffer without copying or
+    /// releasing its original allocation authority.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn from_owned_array(data: ProcessorArray<TokenId>) -> Self {
+        let length = data.len();
+        Self(SharedPayload {
+            data: Some(Arc::new(data)),
+            start: 0,
+            length,
+        })
     }
     pub fn empty() -> Self {
         Self(SharedPayload::empty())

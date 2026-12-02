@@ -1,13 +1,17 @@
-//! Content identity fixed at model load for opt-in Native state files.
+//! Content identity fixed at package load for opt-in portable state files.
 //! Selective prost messages skip inline payloads without copying them; binary
 //! models are mapped while hashing, including every declared external region.
-use super::*;
+use anyhow::Context;
+use onnx_genai_metadata::InferenceMetadata;
+use onnx_genai_ort::Tokenizer;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::path::PathBuf;
 
-pub(super) fn identity(
+pub(crate) fn decoder_identity(
     directory: &onnx_genai_ort::ModelDirectory,
     metadata: &InferenceMetadata,
     tokenizer: &Tokenizer,
@@ -15,143 +19,14 @@ pub(super) fn identity(
     graph: &onnx_runtime_ir::Graph,
     keyed: &crate::keyed_weights::GraphWeightFiles,
 ) -> anyhow::Result<[u8; 32]> {
-    let file = std::fs::File::open(&directory.model_path).with_context(|| {
-        format!(
-            "open Native state identity model '{}'",
-            directory.model_path.display()
-        )
-    })?;
-    let converted;
-    let mapped;
-    let bytes = if onnx_runtime_loader::is_textproto_path(&directory.model_path) {
-        converted = onnx_runtime_loader::read_model_binary(&directory.model_path)?;
-        converted.as_slice()
-    } else {
-        // SAFETY: As for runtime weight mappings, package artifacts are immutable
-        // during loading. This read-only mapping is retained throughout hashing
-        // and selective scanning; no pointer or borrowed payload escapes.
-        mapped = unsafe { memmap2::MmapOptions::new().map(&file) }.with_context(|| {
-            format!(
-                "map Native state identity model '{}'",
-                directory.model_path.display()
-            )
-        })?;
-        &mapped[..]
-    };
-    let model = ScanModel::decode(bytes)
-        .context("scan Native state identity external-weight declarations")?;
     let mut hash = Sha256::new();
-    part(&mut hash, b"nxrt.native-state.model.v1");
-    part(&mut hash, bytes);
-    let mut regions = BTreeSet::new();
-    if let Some(graph) = model.graph {
-        graph.collect(
-            &mut regions,
-            keyed.for_graph(&directory.model_path)?.is_some(),
-        )?;
-    }
-    for function in model.functions {
-        for node in function.nodes {
-            node.collect(&mut regions)?;
-        }
-        for attr in function.attributes {
-            attr.collect(&mut regions)?;
-        }
-    }
-    let base = directory
-        .model_path
-        .parent()
-        .context("Native model path has no parent")?;
-    hash_contexts(&mut hash, graph, base)?;
-    let mut buffer = [0_u8; 64 * 1024];
-    for (location, offset, length) in regions {
-        anyhow::ensure!(
-            !Path::new(&location).is_absolute()
-                && Path::new(&location).components().all(|c| !matches!(
-                    c,
-                    std::path::Component::ParentDir
-                        | std::path::Component::RootDir
-                        | std::path::Component::Prefix(_)
-                )),
-            "Native state identity external location {location:?} escapes its model directory; use a model-relative weight path"
-        );
-        let path = base.join(&location);
-        let mut file = std::fs::File::open(&path)
-            .with_context(|| format!("open Native state identity weight '{}'", path.display()))?;
-        let available = file.metadata()?.len().checked_sub(offset)
-            .with_context(|| format!("external weight '{}' offset {offset} exceeds its file length; restore the original model package", path.display()))?;
-        let length = length.unwrap_or(available);
-        anyhow::ensure!(
-            length <= available,
-            "external weight '{}' region {offset}+{length} exceeds its file length; restore the original model package",
-            path.display()
-        );
-        part(&mut hash, location.as_bytes());
-        hash.update(offset.to_le_bytes());
-        hash.update(length.to_le_bytes());
-        file.seek(SeekFrom::Start(offset))?;
-        let mut remaining = length;
-        while remaining > 0 {
-            let count = usize::try_from(remaining.min(buffer.len() as u64))?;
-            file.read_exact(&mut buffer[..count])
-                .with_context(|| format!("hash external weight '{}' at offset {}; restore a complete immutable model package", path.display(), offset + length - remaining))?;
-            hash.update(&buffer[..count]);
-            remaining -= count as u64;
-        }
-    }
-    // A keyed initializer's bytes live in its declared container rather than
-    // an ONNX location/offset region. Bind state files to complete immutable
-    // containers, including their directory/index metadata and encoding.
-    let sources = keyed.sources();
-    if !sources.is_empty() {
-        let root = directory
-            .root
-            .canonicalize()
-            .context("resolve Native keyed-weight identity package root")?;
-        let sources = sources
-            .into_iter()
-            .map(|path| {
-                let label = path.strip_prefix(&root).with_context(|| {
-                    format!(
-                        "keyed-weight identity source '{}' escapes its admitted package",
-                        path.display()
-                    )
-                })?;
-                let label = label
-                    .components()
-                    .map(|part| {
-                        part.as_os_str()
-                            .to_str()
-                            .map(str::to_owned)
-                            .context("keyed-weight identity path must be UTF-8")
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()?
-                    .join("/");
-                Ok((label, path))
-            })
-            .collect::<anyhow::Result<std::collections::BTreeMap<_, _>>>()?;
-        part(&mut hash, b"nxrt.native-state.keyed-containers.v1");
-        hash.update((sources.len() as u64).to_le_bytes());
-        for (label, path) in sources {
-            part(&mut hash, b"nxrt.native-state.keyed-container.v1");
-            part(&mut hash, label.as_bytes());
-            let mut file = std::fs::File::open(path).with_context(|| {
-                format!(
-                    "open Native keyed-weight identity source '{}'",
-                    path.display()
-                )
-            })?;
-            let length = file.metadata()?.len();
-            hash.update(length.to_le_bytes());
-            let mut remaining = length;
-            while remaining > 0 {
-                let count = usize::try_from(remaining.min(buffer.len() as u64))?;
-                file.read_exact(&mut buffer[..count]).with_context(|| format!("hash keyed-weight identity source '{}' at byte {}; restore its complete immutable container", path.display(), length - remaining))?;
-                hash.update(&buffer[..count]);
-                remaining -= count as u64;
-            }
-        }
-    }
+    hash_model_artifacts(
+        &mut hash,
+        &directory.model_path,
+        &directory.root,
+        graph,
+        keyed,
+    )?;
     // Canonical object ordering prevents HashMap-backed tokenizer vocabulary
     // iteration from creating different identities on a server restart.
     for path in [
@@ -185,6 +60,166 @@ pub(super) fn identity(
     Ok(hash.finalize().into())
 }
 
+/// Hash the actual graph artifacts without requiring decoder or tokenizer
+/// metadata. Workflow components use the same artifact semantics as decoders;
+/// callers fix this identity while loading immutable package files.
+pub(crate) fn hash_model_artifacts(
+    hash: &mut Sha256,
+    model_path: &Path,
+    package_root: &Path,
+    graph: &onnx_runtime_ir::Graph,
+    keyed: &crate::keyed_weights::GraphWeightFiles,
+) -> anyhow::Result<()> {
+    let file = std::fs::File::open(model_path).with_context(|| {
+        format!(
+            "open Native state identity model '{}'",
+            model_path.display()
+        )
+    })?;
+    let converted;
+    let mapped;
+    let bytes = if onnx_runtime_loader::is_textproto_path(model_path) {
+        converted = onnx_runtime_loader::read_model_binary(model_path)?;
+        converted.as_slice()
+    } else {
+        // SAFETY: As for runtime weight mappings, package artifacts are immutable
+        // during loading. This read-only mapping is retained throughout hashing
+        // and selective scanning; no pointer or borrowed payload escapes.
+        mapped = unsafe { memmap2::MmapOptions::new().map(&file) }.with_context(|| {
+            format!("map Native state identity model '{}'", model_path.display())
+        })?;
+        &mapped[..]
+    };
+    let model = ScanModel::decode(bytes)
+        .context("scan Native state identity external-weight declarations")?;
+    part(hash, b"nxrt.native-state.model.v1");
+    part(hash, bytes);
+    let mut regions = BTreeSet::new();
+    if let Some(graph) = model.graph {
+        graph.collect(&mut regions, keyed.for_graph(model_path)?.is_some())?;
+    }
+    for function in model.functions {
+        for node in function.nodes {
+            node.collect(&mut regions)?;
+        }
+        for attr in function.attributes {
+            attr.collect(&mut regions)?;
+        }
+    }
+    let base = model_path
+        .parent()
+        .context("Native model path has no parent")?;
+    hash_contexts(hash, graph, base)?;
+    let mut buffer = [0_u8; 64 * 1024];
+    for (location, offset, length) in regions {
+        let path = external_weight_path(base, package_root, &location)?;
+        let mut file = std::fs::File::open(&path)
+            .with_context(|| format!("open Native state identity weight '{}'", path.display()))?;
+        let available = file.metadata()?.len().checked_sub(offset)
+            .with_context(|| format!("external weight '{}' offset {offset} exceeds its file length; restore the original model package", path.display()))?;
+        let length = length.unwrap_or(available);
+        anyhow::ensure!(
+            length <= available,
+            "external weight '{}' region {offset}+{length} exceeds its file length; restore the original model package",
+            path.display()
+        );
+        part(hash, location.as_bytes());
+        hash.update(offset.to_le_bytes());
+        hash.update(length.to_le_bytes());
+        file.seek(SeekFrom::Start(offset))?;
+        let mut remaining = length;
+        while remaining > 0 {
+            let count = usize::try_from(remaining.min(buffer.len() as u64))?;
+            file.read_exact(&mut buffer[..count])
+                .with_context(|| format!("hash external weight '{}' at offset {}; restore a complete immutable model package", path.display(), offset + length - remaining))?;
+            hash.update(&buffer[..count]);
+            remaining -= count as u64;
+        }
+    }
+    // A keyed initializer's bytes live in its declared container rather than
+    // an ONNX location/offset region. Bind state files to complete immutable
+    // containers, including their directory/index metadata and encoding.
+    let sources = keyed.sources();
+    if !sources.is_empty() {
+        let root = package_root
+            .canonicalize()
+            .context("resolve Native keyed-weight identity package root")?;
+        let sources = sources
+            .into_iter()
+            .map(|path| {
+                let label = path.strip_prefix(&root).with_context(|| {
+                    format!(
+                        "keyed-weight identity source '{}' escapes its admitted package",
+                        path.display()
+                    )
+                })?;
+                let label = label
+                    .components()
+                    .map(|part| {
+                        part.as_os_str()
+                            .to_str()
+                            .map(str::to_owned)
+                            .context("keyed-weight identity path must be UTF-8")
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?
+                    .join("/");
+                Ok((label, path))
+            })
+            .collect::<anyhow::Result<std::collections::BTreeMap<_, _>>>()?;
+        part(hash, b"nxrt.native-state.keyed-containers.v1");
+        hash.update((sources.len() as u64).to_le_bytes());
+        for (label, path) in sources {
+            part(hash, b"nxrt.native-state.keyed-container.v1");
+            part(hash, label.as_bytes());
+            let mut file = std::fs::File::open(path).with_context(|| {
+                format!(
+                    "open Native keyed-weight identity source '{}'",
+                    path.display()
+                )
+            })?;
+            let length = file.metadata()?.len();
+            hash.update(length.to_le_bytes());
+            let mut remaining = length;
+            while remaining > 0 {
+                let count = usize::try_from(remaining.min(buffer.len() as u64))?;
+                file.read_exact(&mut buffer[..count]).with_context(|| format!("hash keyed-weight identity source '{}' at byte {}; restore its complete immutable container", path.display(), length - remaining))?;
+                hash.update(&buffer[..count]);
+                remaining -= count as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// ONNX external locations are model-relative, while the admitted trust boundary
+/// is the package root. Nested components may share a sibling weight directory.
+fn external_weight_path(
+    base: &Path,
+    package_root: &Path,
+    location: &str,
+) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        !Path::new(location).is_absolute(),
+        "Native state identity external location {location:?} must be relative to its model; use a weight path inside the admitted package"
+    );
+    let root = package_root.canonicalize().with_context(|| {
+        format!(
+            "resolve Native state identity package root '{}'",
+            package_root.display()
+        )
+    })?;
+    let path = base.join(location).canonicalize().with_context(|| {
+        format!("resolve Native state identity external location {location:?} from '{}'; restore its complete immutable model package", base.display())
+    })?;
+    anyhow::ensure!(
+        path.starts_with(&root),
+        "Native state identity external location {location:?} resolves to '{}' outside admitted package '{}'; place the weight file inside the package",
+        path.display(),
+        root.display()
+    );
+    Ok(path)
+}
+
 fn hash_contexts(
     hash: &mut Sha256,
     graph: &onnx_runtime_ir::Graph,
@@ -207,11 +242,11 @@ fn hash_contexts(
     Ok(())
 }
 
-fn part(hash: &mut Sha256, bytes: &[u8]) {
+pub(crate) fn part(hash: &mut Sha256, bytes: &[u8]) {
     hash.update((bytes.len() as u64).to_le_bytes());
     hash.update(bytes);
 }
-fn canonical(hash: &mut Sha256, value: &serde_json::Value) -> anyhow::Result<()> {
+pub(crate) fn canonical(hash: &mut Sha256, value: &serde_json::Value) -> anyhow::Result<()> {
     match value {
         serde_json::Value::Object(map) => {
             part(hash, b"object");
@@ -463,6 +498,43 @@ mod tests {
         Ok(result)
     }
     #[test]
+    fn external_weight_identity_paths_are_confined_to_the_package() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let package = fixture.path().join("package");
+        let components = package.join("components");
+        std::fs::create_dir_all(&components)?;
+        let weights = package.join("weights.bin");
+        std::fs::write(&weights, [1, 2, 3])?;
+        assert_eq!(
+            external_weight_path(&components, &package, "../weights.bin")?,
+            weights.canonicalize()?
+        );
+        let outside = fixture.path().join("outside.bin");
+        std::fs::write(&outside, [4])?;
+        let absolute = external_weight_path(
+            &components,
+            &package,
+            outside.to_str().context("test path UTF-8")?,
+        )
+        .unwrap_err();
+        assert!(absolute.to_string().contains("must be relative"));
+        let error = external_weight_path(&components, &package, "../../outside.bin").unwrap_err();
+        assert!(error.to_string().contains("outside admitted package"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, components.join("escaped.bin"))?;
+            let error = external_weight_path(&components, &package, "escaped.bin").unwrap_err();
+            assert!(error.to_string().contains("outside admitted package"));
+            std::os::unix::fs::symlink(&weights, components.join("shared.bin"))?;
+            assert_eq!(
+                external_weight_path(&components, &package, "shared.bin")?,
+                weights.canonicalize()?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn state_identity_scan_covers_dense_sparse_attributes_nested_graphs_and_functions()
     -> anyhow::Result<()> {
         let attr = onnx::AttributeProto {
@@ -569,7 +641,7 @@ mod tests {
         let tokenizer = directory.tokenizer_asset.load()?;
         let graph = onnx_runtime_ir::Graph::new();
         let hash = || {
-            identity(
+            decoder_identity(
                 &directory,
                 &metadata,
                 &tokenizer,

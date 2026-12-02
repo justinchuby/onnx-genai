@@ -1,0 +1,20 @@
+ir_version: 8
+opset_import { domain: "" version: 18 }
+graph { name: "symbolic_squeeze_loop"
+input { name: "active" type { tensor_type { elem_type: 9 shape { dim { dim_param: "batch" } } } } }
+input { name: "x" type { tensor_type { elem_type: 1 shape { dim { dim_param: "width" } } } } }
+output { name: "y" type { tensor_type { elem_type: 1 shape { dim { dim_param: "width" } } } } }
+initializer { name: "axes" data_type: 7 dims: 1 int64_data: 0 }
+node { op_type: "Squeeze" name: "symbolic_condition" input: "active" input: "axes" output: "condition" }
+initializer { name: "trips" data_type: 7 int64_data: 3 }
+node { op_type: "Loop" input: "trips" input: "condition" input: "x" output: "y" attribute { name: "body" type: GRAPH g { name: "loop_body"
+input { name: "iteration" type { tensor_type { elem_type: 7 shape {  } } } }
+input { name: "keep_going" type { tensor_type { elem_type: 9 shape {  } } } }
+input { name: "state" type { tensor_type { elem_type: 1 shape { dim { dim_param: "width" } } } } }
+output { name: "continue" type { tensor_type { elem_type: 9 shape {  } } } }
+output { name: "next" type { tensor_type { elem_type: 1 shape { dim { dim_param: "width" } } } } }
+initializer { name: "one" data_type: 1 float_data: 1 }
+node { op_type: "Identity" input: "keep_going" output: "continue" }
+node { op_type: "Add" input: "state" input: "one" output: "next" }
+} } }
+}

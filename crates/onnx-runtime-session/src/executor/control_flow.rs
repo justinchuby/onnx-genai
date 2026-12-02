@@ -147,14 +147,18 @@ impl ChildExecutor {
     /// `body.inputs` and `body.outputs` are the loader-preserved ordered formal
     /// signature. Producer-less named values that are neither formals nor local
     /// initializers are lexical captures and are bound from `outer_scope`.
-    pub(crate) fn new(
+    pub(super) fn new(
         name: impl Into<String>,
-        body: Graph,
+        mut body: Graph,
         inherited_opsets: HashMap<String, u64>,
         weights: Arc<WeightStore>,
         ep: Arc<dyn ExecutionProvider>,
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+        node_state_scope: Option<Arc<NodeStateScope>>,
     ) -> Result<Self> {
+        body.opset_imports = inherited_opsets.clone();
+        let node_state_scope =
+            node_state_scope.unwrap_or_else(|| NodeStateScope::root(&body, Arc::clone(&ep)));
         let name = name.into();
         let formal_names = body
             .inputs
@@ -186,6 +190,7 @@ impl ChildExecutor {
             formal_names,
             capture_names,
             input_names,
+            node_state_scope,
             compiled: Vec::new(),
             builds: 0,
             runs: 0,
@@ -275,11 +280,12 @@ impl ChildExecutor {
 
         Ok(CompiledChildPlan {
             exec: {
-                let mut exec = Executor::build(
+                let mut exec = Executor::build_with_node_state_scope(
                     graph,
                     self.weights.clone(),
                     self.ep.clone(),
                     self.fallback_ep.clone(),
+                    Arc::clone(&self.node_state_scope),
                 )?;
                 exec.set_trace_context(self.trace.clone());
                 exec.set_release_dead_values(self.release_dead_values);
@@ -962,6 +968,7 @@ impl Executor {
                 self.weights.clone(),
                 self.ep.clone(),
                 self.fallback_ep.clone(),
+                Some(self.node_state_scope.child(key)?),
             )?;
             child.set_trace_context(self.trace.clone());
             child.set_release_dead_values(self.release_dead_values_enabled);
