@@ -95,9 +95,9 @@ pub use provider::{
     ExecutorInstanceId, ExecutorKernelScope, ExecutorRouteResidencyConfig, Fence,
     GraphKernelClaims, GraphKernelCompiler, GraphKernelRequest, GraphKernelScope,
     HostPayloadFunding, HostToDeviceCopier, HostWorkspaceExecutionProof, NestedGraphPolicy,
-    RawDeviceAllocationSiteStats, SealedDeviceAllocation, StructuralCaptureDecline,
-    SynchronousHostWorkspace, TensorBodyOutputStorage, TensorBodyRequest, WorkspaceAllocation,
-    WorkspaceUpgradeAttempts,
+    RawDeviceAllocationSiteStats, SealedDeviceAllocation, StableInputBacking,
+    StructuralCaptureDecline, SynchronousHostWorkspace, TensorBodyOutputStorage, TensorBodyRequest,
+    WorkspaceAllocation, WorkspaceUpgradeAttempts,
 };
 pub use registry::{EpRegistry, ExpertProgramBuilder, KernelFactory, OpKey, OpRegistry};
 pub use tensor::{

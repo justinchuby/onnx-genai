@@ -1154,6 +1154,21 @@ impl ExecutionProvider for CpuExecutionProvider {
         })
     }
 
+    fn stable_input_backing<'a>(
+        &self,
+        buffer: &'a DeviceBuffer,
+    ) -> Option<onnx_runtime_ep_api::StableInputBacking<'a>> {
+        let memory = self.context.resources.buffer_memory()?;
+        let owner = buffer.managed_owner()?;
+        if buffer.device() != self.device || !memory.owns(owner) {
+            return None;
+        }
+        // SAFETY: this exact managed owner belongs to CpuBufferMemory's
+        // private HostAllocator mechanism. It has no remap/decommit capability;
+        // funded reuse is possible only after the actual owner is returned.
+        Some(unsafe { onnx_runtime_ep_api::StableInputBacking::new(buffer) })
+    }
+
     fn synchronous_host_workspace(
         &self,
     ) -> Option<&dyn onnx_runtime_ep_api::SynchronousHostWorkspace> {

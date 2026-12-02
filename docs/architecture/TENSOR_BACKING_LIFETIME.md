@@ -7,9 +7,25 @@ charge; a provider may return it to funded idle storage or quarantine an uncerta
 release. A retained owner never issues a new reservation. A raw buffer transfer refuses
 an attached foreign import guard and returns the complete owner to the caller.
 
-This is the lifetime foundation for persistent native input wraps. The current
-implementation uses it for Sequence and Optional values. Persistent mutable input
-export is the next integration; the contract below does not enable it yet.
+The current implementation uses this owner for Sequence and Optional values,
+and for explicit Rust `DeviceIoBinding::retain_input_backing()` registration.
+That cold operation requires the exact managed allocation and a provider-issued
+`StableInputBacking` proof. The governed CPU ordinary-buffer domain certifies
+only its own private HostAllocator mechanism; foreign domains, borrowed aliases
+and providers without a physical stability guarantee are rejected.
+
+The binding keeps a separate writable invocation descriptor. It never obtains a
+mutable reference to the allocation descriptor inside the shared owner. Existing
+synchronization, validation consumption and graph retirement still run at binding
+Drop; final allocation release and validation-slot retirement wait for the last
+backing lease. Cleanup failure quarantines the original allocation and charges.
+An unsuccessful validation unregister retains its registration and provider/code
+context rather than destroying unproven state. Mapping mutation is disabled after
+export; logical layout changes remain subject to the existing extent checks.
+
+C ABI dispatch propagation and the MLX persistent mutable input consumer are the
+next integration. Ordinary invocation-bounded inputs do not yet carry this lease
+to a native EP. The remaining protocol below specifies that integration.
 
 ## Separate lifetime from access
 

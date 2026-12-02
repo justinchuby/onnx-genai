@@ -649,6 +649,33 @@ pub struct DeviceBuffer {
     owner: BufferOwner,
 }
 
+/// Provider proof that one exact allocation keeps the same physical backing
+/// until its owning buffer is released. This borrows metadata; it neither owns
+/// the allocation nor grants read/write access. A persistent consumer must also
+/// retain the original allocation owner and obey invocation completion rules.
+#[derive(Debug)]
+pub struct StableInputBacking<'a> {
+    buffer: &'a DeviceBuffer,
+}
+
+impl<'a> StableInputBacking<'a> {
+    /// Certify the exact allocation selected by the provider.
+    ///
+    /// # Safety
+    /// The provider must guarantee that the entire buffer's physical backing
+    /// cannot be decommitted, remapped, or replaced until that buffer's actual
+    /// owner releases it. This promise outlives this temporary proof. A stable
+    /// virtual address or a fully committed snapshot is not sufficient.
+    pub unsafe fn new(buffer: &'a DeviceBuffer) -> Self {
+        Self { buffer }
+    }
+
+    /// Exact allocation descriptor covered by the provider's guarantee.
+    pub fn buffer(&self) -> &'a DeviceBuffer {
+        self.buffer
+    }
+}
+
 /// Whether a [`DeviceBuffer`] owns the allocation it names, or merely borrows
 /// (aliases) memory owned elsewhere.
 #[derive(Debug)]
@@ -1838,6 +1865,17 @@ pub trait ExecutionProvider: Send + Sync {
 
     /// Allocate device memory.
     fn allocate(&self, size: usize, alignment: usize) -> Result<DeviceBuffer>;
+
+    /// Certify physical backing stability for a persistent input export.
+    /// Providers opt in per actual allocation, never merely by device type.
+    /// `None` keeps the input invocation-bounded. This cold query must not
+    /// reserve quota or replace the allocation being certified.
+    fn stable_input_backing<'a>(
+        &self,
+        _buffer: &'a DeviceBuffer,
+    ) -> Option<StableInputBacking<'a>> {
+        None
+    }
 
     fn allocate_with_mapped_growth(
         &self,

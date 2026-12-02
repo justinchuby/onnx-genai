@@ -328,6 +328,58 @@ mod tests {
         )))
     }
     #[test]
+    fn stable_input_proof_requires_the_original_host_domain_owner() {
+        let manager = ProcessMemoryManager::new().unwrap();
+        let governor = books(512);
+        let first = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
+        let second = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
+        let provider = CpuExecutionProvider::initialized_with_resources(
+            CpuMemoryResources::default()
+                .with_buffer_memory(first.clone())
+                .unwrap(),
+        )
+        .unwrap();
+        let foreign = CpuExecutionProvider::initialized_with_resources(
+            CpuMemoryResources::default()
+                .with_buffer_memory(second.clone())
+                .unwrap(),
+        )
+        .unwrap();
+        let buffer = provider.allocate(64, 64).unwrap();
+        let other = foreign.allocate(64, 64).unwrap();
+        let original = buffer.managed_owner().unwrap().identity();
+        let charged = governor.used(Tier::Host);
+        for _ in 0..32 {
+            let proof = provider.stable_input_backing(&buffer).unwrap();
+            assert!(std::ptr::eq(proof.buffer(), &buffer));
+            assert_eq!(proof.buffer().managed_owner().unwrap().identity(), original);
+            assert_eq!(governor.used(Tier::Host), charged);
+        }
+        assert!(provider.stable_input_backing(&other).is_none());
+        // SAFETY: a temporary descriptor only; the original owner stays live.
+        let alias = unsafe {
+            DeviceBuffer::from_borrowed_parts(
+                buffer.as_ptr().cast_mut(),
+                buffer.device(),
+                buffer.len(),
+                buffer.alignment(),
+            )
+        };
+        assert!(provider.stable_input_backing(&alias).is_none());
+        assert!(
+            CpuExecutionProvider::new()
+                .stable_input_backing(&buffer)
+                .is_none()
+        );
+        provider.deallocate(buffer).unwrap();
+        foreign.deallocate(other).unwrap();
+        first.trim_idle(u64::MAX).unwrap();
+        second.trim_idle(u64::MAX).unwrap();
+        assert_eq!(governor.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+
+    #[test]
     fn activation_reuses_funded_owner_without_refund_and_exact_layout_only() {
         let manager = ProcessMemoryManager::new().unwrap();
         let governor = books(256);
