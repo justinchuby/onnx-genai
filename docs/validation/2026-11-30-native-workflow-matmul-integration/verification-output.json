@@ -1,0 +1,23 @@
+{
+  "status": "verified",
+  "fresh_steps": 39,
+  "fresh_cohorts": 12,
+  "fresh_runtime": {
+    "passed": 4677,
+    "ignored": 27
+  },
+  "fresh_primary_strict": 6,
+  "projected_prior_cohorts": [
+    "shape-op-rules",
+    "shape-graphs",
+    "shape-scan-inline"
+  ],
+  "typed_source_inputs": 9212,
+  "source_checked": true,
+  "external_executable_members_checked": 38,
+  "new_parts": 2,
+  "new_members": 88,
+  "prior_r7_members": 44,
+  "prior_r6_members": 208,
+  "prior_older_members": 221
+}
