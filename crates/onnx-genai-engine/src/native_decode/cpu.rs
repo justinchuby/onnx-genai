@@ -44,6 +44,10 @@ pub(crate) struct DecodeCpuKvState {
     dtype: DataType,
     pub(crate) max_len: usize,
     logical_len: usize,
+    // All backing fields precede the grants that fund them.
+    binding_metadata: Vec<Option<crate::ProcessorExternalAdmission>>,
+    state_metadata: Option<crate::ProcessorExternalAdmission>,
+    metadata_scope: Option<crate::ProcessorAllocationScope>,
 }
 
 /// Only live rows are copied; unused physical capacity is not durable state.
@@ -77,6 +81,10 @@ impl PartialEq for CpuKvSnapshotRows {
 }
 impl Eq for CpuKvSnapshotRows {}
 impl CpuKvSnapshotRows {
+    pub(super) fn descriptor_bytes(&self) -> usize {
+        // OwnedHostArray::array constructs one exact-length byte-shape Vec.
+        usize::from(self.backing.is_some()) * std::mem::size_of::<usize>()
+    }
     pub(super) fn new(
         allocator: &onnx_runtime_session::HostTensorAllocator,
         blocks: usize,
@@ -137,7 +145,93 @@ impl CpuKvSnapshotRows {
     }
 }
 
+fn admit_cpu_metadata(
+    scope: Option<&crate::ProcessorAllocationScope>,
+    bytes: usize,
+) -> anyhow::Result<Option<crate::ProcessorExternalAdmission>> {
+    scope.map(|scope| scope.reserve_external(u64::try_from(bytes)?, crate::ProcessorAllocationRole::SemanticState)).transpose()
+        .context("admit Native CPU KV descriptor backing before allocation; release retained state or increase Host headroom")
+}
+fn binding_metadata_bound(past: &str, present: &str, rank: usize) -> anyhow::Result<usize> {
+    past.len()
+        .checked_add(present.len())
+        .and_then(|bytes| bytes.checked_add(rank.checked_mul(2 * std::mem::size_of::<usize>())?))
+        .context("Native CPU KV descriptor size overflows; reduce names or rank")
+}
+fn audit_cpu_metadata(
+    grant: &mut Option<crate::ProcessorExternalAdmission>,
+    actual: usize,
+) -> anyhow::Result<()> {
+    if let Some(grant) = grant {
+        let actual = u64::try_from(actual)?;
+        anyhow::ensure!(
+            actual <= grant.bytes(),
+            "Native CPU KV descriptor capacity {actual} exceeds admitted {}; use exact-capacity storage",
+            grant.bytes()
+        );
+        grant.shrink_to(actual);
+    }
+    Ok(())
+}
+
 impl DecodeCpuKvState {
+    fn container_descriptor_bytes(
+        bindings: &Vec<DeviceIoBinding>,
+        pairs: &Vec<(String, String)>,
+        grants: &Vec<Option<crate::ProcessorExternalAdmission>>,
+    ) -> anyhow::Result<usize> {
+        bindings
+            .capacity()
+            .checked_mul(std::mem::size_of::<DeviceIoBinding>())
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    pairs
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<(String, String)>())?,
+                )
+            })
+            .and_then(|bytes| {
+                bytes.checked_add(grants.capacity().checked_mul(std::mem::size_of::<
+                    Option<crate::ProcessorExternalAdmission>,
+                >())?)
+            })
+            .and_then(|bytes| {
+                pairs.iter().try_fold(bytes, |sum, (present, past)| {
+                    sum.checked_add(present.capacity())?
+                        .checked_add(past.capacity())
+                })
+            })
+            .context("Native CPU KV container descriptor capacity overflows")
+    }
+    pub(super) fn bind_metadata_scope(
+        &mut self,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<()> {
+        if let Some(bound) = &self.metadata_scope {
+            anyhow::ensure!(
+                bound.same_scope(scope),
+                "Native CPU KV metadata belongs to another scope; retain the original owner"
+            );
+            return Ok(());
+        }
+        let state_metadata = admit_cpu_metadata(
+            Some(scope),
+            Self::container_descriptor_bytes(&self.bindings, &self.pairs, &self.binding_metadata)?,
+        )?;
+        let mut grants = Vec::with_capacity(self.bindings.len());
+        for binding in &self.bindings {
+            grants.push(admit_cpu_metadata(
+                Some(scope),
+                binding
+                    .descriptor_capacity_bytes()
+                    .context("Native CPU KV descriptor capacity overflows")?,
+            )?);
+        }
+        self.binding_metadata = grants;
+        self.state_metadata = state_metadata;
+        self.metadata_scope = Some(scope.clone());
+        Ok(())
+    }
     pub(super) fn state_layout(
         &self,
     ) -> impl Iterator<Item = (&(String, String), &[usize], DataType)> {
@@ -163,7 +257,10 @@ impl DecodeCpuKvState {
         &mut self,
         allocator: &onnx_runtime_session::HostTensorAllocator,
     ) -> anyhow::Result<CpuKvSnapshot> {
-        let mut entries = Vec::with_capacity(self.bindings.len());
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(self.bindings.len())
+            .context("reserve admitted Native CPU KV snapshot entry descriptors before copying")?;
         for (binding, pair) in self.bindings.iter_mut().zip(&self.pairs) {
             let rows = CpuKvSnapshotRows::capture(allocator, binding, self.logical_len)
                 .with_context(|| format!("snapshot live CPU KV input '{}'", pair.1))?;
@@ -239,27 +336,46 @@ impl DecodeCpuKvState {
         session: &mut InferenceSession,
         present_to_past: &HashMap<String, String>,
         max_len: usize,
+        metadata_scope: Option<&crate::ProcessorAllocationScope>,
     ) -> anyhow::Result<Option<Self>> {
+        // Optional in-place eligibility reads the declared inventory without
+        // allocating or consuming capacity for a profile that cannot be used.
+        if !all_pasts_consumed_by_gqa(session.graph(), present_to_past.values()) {
+            return Ok(None);
+        }
+        for past in present_to_past.values() {
+            let meta = session
+                .inputs()
+                .iter()
+                .find(|meta| &meta.name == past)
+                .with_context(|| format!("missing native KV input metadata for '{past}'"))?;
+            if CpuKvBindingGeometry::resolve(meta, max_len).is_none() {
+                return Ok(None);
+            }
+        }
+        let count = present_to_past.len();
+        let names = present_to_past
+            .iter()
+            .try_fold(0usize, |sum, (present, past)| {
+                sum.checked_add(present.len())?.checked_add(past.len())
+            })
+            .context("Native CPU KV name inventory overflows; reduce the binding inventory")?;
+        let slot = std::mem::size_of::<DeviceIoBinding>()
+            + std::mem::size_of::<Option<crate::ProcessorExternalAdmission>>()
+            + 2 * std::mem::size_of::<(String, String)>();
+        let state_bound = count
+            .checked_mul(slot)
+            .and_then(|v| v.checked_add(names.checked_mul(2)?))
+            .context("Native CPU KV container inventory overflows; reduce the binding inventory")?;
+        let mut state_metadata = admit_cpu_metadata(metadata_scope, state_bound)?;
         let mut pairs = present_to_past
             .iter()
             .map(|(present, past)| (present.clone(), past.clone()))
             .collect::<Vec<_>>();
         pairs.sort_unstable_by(|left, right| left.1.cmp(&right.1));
-        // The append-only in-place path lives ONLY in the CPU GroupQueryAttention
-        // kernel (see `group_query_attention.rs::detect_inplace_kv`). Binding
-        // present==past for a cache consumed by any other op (e.g. a plain Concat)
-        // would not append in place and could corrupt output, so require every
-        // bound past KV input to feed a GroupQueryAttention node; otherwise leave
-        // the model on the safe host copy path.
-        let past_names = pairs
-            .iter()
-            .map(|(_, past)| past.clone())
-            .collect::<Vec<_>>();
-        if !all_pasts_consumed_by_gqa(session.graph(), &past_names) {
-            return Ok(None);
-        }
-        let mut bindings = Vec::with_capacity(pairs.len());
+        let mut binding_metadata = Vec::with_capacity(count);
         let mut bound_pairs = Vec::with_capacity(pairs.len());
+        let mut bindings = Vec::with_capacity(pairs.len());
         let mut kv_dtype = None;
         for (present, past) in pairs {
             let meta = session
@@ -267,47 +383,48 @@ impl DecodeCpuKvState {
                 .iter()
                 .find(|meta| meta.name == past)
                 .with_context(|| format!("missing native KV input metadata for '{past}'"))?;
-            // Only contiguous rank-4 f32 caches take the in-place path; anything
-            // else (f16, non-rank-4, dynamic non-seq dims) disables it so the
-            // model keeps the correct host copy path with no regression.
-            if meta.dtype != DataType::Float32 || meta.shape.len() != 4 {
-                return Ok(None);
-            }
-            let mut physical_shape = Vec::with_capacity(4);
-            for (axis, dim) in meta.shape.iter().copied().enumerate() {
-                let value = if axis == 0 {
-                    1
-                } else if axis == 2 {
-                    max_len
-                } else if let Dim::Static(value) = dim {
-                    value
-                } else {
-                    return Ok(None);
-                };
-                physical_shape.push(value);
-            }
+            let geometry = CpuKvBindingGeometry::resolve(meta, max_len)
+                .context("validated CPU KV geometry changed during binding construction; retain immutable graph I/O metadata")?;
+            let mut descriptor = admit_cpu_metadata(
+                metadata_scope,
+                binding_metadata_bound(&past, &present, geometry.physical.len())?,
+            )?;
+            let physical_shape = geometry.physical.to_vec();
             let mut logical_shape = physical_shape.clone();
             logical_shape[2] = 0;
             kv_dtype = Some(meta.dtype);
-            bindings.push(session.allocate_device_binding(
+            let binding = session.allocate_device_binding(
                 past.clone(),
                 Some(present.clone()),
                 meta.dtype,
                 physical_shape,
                 logical_shape,
-            )?);
+            )?;
+            audit_cpu_metadata(
+                &mut descriptor,
+                binding
+                    .descriptor_capacity_bytes()
+                    .context("Native CPU KV descriptor capacity overflows")?,
+            )?;
+            bindings.push(binding);
+            binding_metadata.push(descriptor);
             bound_pairs.push((present, past));
         }
         if bindings.is_empty() {
             return Ok(None);
         }
         let dtype = kv_dtype.context("bound KV pairs without an element type")?;
+        let actual = Self::container_descriptor_bytes(&bindings, &bound_pairs, &binding_metadata)?;
+        audit_cpu_metadata(&mut state_metadata, actual)?;
         Ok(Some(Self {
             bindings,
             pairs: bound_pairs,
             dtype,
             max_len,
             logical_len: 0,
+            binding_metadata,
+            state_metadata,
+            metadata_scope: metadata_scope.cloned(),
         }))
     }
 
@@ -350,8 +467,22 @@ impl DecodeCpuKvState {
         let mut bindings = std::mem::take(&mut self.bindings);
         let mut failure = None;
         for (index, binding) in bindings.iter_mut().enumerate() {
-            match Self::regrow(session, binding, &pairs[index], dtype, new_max, live) {
-                Ok(replacement) => *binding = replacement,
+            if binding.physical_shape()[2] >= new_max {
+                continue;
+            }
+            match Self::regrow(
+                session,
+                binding,
+                &pairs[index],
+                dtype,
+                new_max,
+                live,
+                self.metadata_scope.as_ref(),
+            ) {
+                Ok((replacement, metadata)) => {
+                    *binding = replacement;
+                    self.binding_metadata[index] = metadata;
+                }
                 Err(error) => {
                     failure = Some(error);
                     break;
@@ -378,7 +509,15 @@ impl DecodeCpuKvState {
         dtype: DataType,
         capacity: usize,
         live: usize,
-    ) -> anyhow::Result<DeviceIoBinding> {
+        metadata_scope: Option<&crate::ProcessorAllocationScope>,
+    ) -> anyhow::Result<(DeviceIoBinding, Option<crate::ProcessorExternalAdmission>)> {
+        let mut metadata = admit_cpu_metadata(
+            metadata_scope,
+            binding_metadata_bound(past, present, binding.physical_shape().len())?,
+        )?;
+        // Staging shapes and the OwnedHostArray byte shape are temporary,
+        // separately admitted and retained until their backing is dropped.
+        let _scratch = admit_cpu_metadata(metadata_scope, std::mem::size_of::<usize>())?;
         let physical = binding.physical_shape().to_vec();
         let head_dim = physical[3];
         let row_bytes = head_dim * dtype.byte_size();
@@ -399,7 +538,13 @@ impl DecodeCpuKvState {
         for (block, rows) in carried.iter().enumerate() {
             grown.write_bytes(block_offset(block, capacity, row_bytes), rows)?;
         }
-        Ok(grown)
+        audit_cpu_metadata(
+            &mut metadata,
+            grown
+                .descriptor_capacity_bytes()
+                .context("grown Native CPU KV descriptor capacity overflows")?,
+        )?;
+        Ok((grown, metadata))
     }
 
     /// Assemble a state directly from already-allocated bindings.
@@ -414,12 +559,16 @@ impl DecodeCpuKvState {
         max_len: usize,
         logical_len: usize,
     ) -> Self {
+        let binding_metadata = (0..bindings.len()).map(|_| None).collect();
         Self {
             bindings,
             pairs,
             dtype,
             max_len,
             logical_len,
+            binding_metadata,
+            state_metadata: None,
+            metadata_scope: None,
         }
     }
 
@@ -431,10 +580,11 @@ impl DecodeCpuKvState {
     /// Advance every KV binding's logical sequence length to `len`, exposing the
     /// freshly-appended rows to the next step's consumers.
     pub(crate) fn set_logical_len(&mut self, len: usize) -> anyhow::Result<()> {
+        for binding in &self.bindings {
+            binding.validate_logical_axis(2, len)?;
+        }
         for binding in &mut self.bindings {
-            let mut shape = binding.physical_shape().to_vec();
-            shape[2] = len;
-            binding.set_logical_shape(shape)?;
+            binding.set_logical_axis(2, len)?;
         }
         self.logical_len = len;
         Ok(())
@@ -500,23 +650,49 @@ pub(crate) fn cpu_inplace_kv_max_len_from_env() -> anyhow::Result<Option<usize>>
 /// node — the only CPU kernel that implements the append-only in-place path. The
 /// persistent present==past binding is safe to apply only under this condition;
 /// any other producer (e.g. a plain `Concat`) requires the host copy path.
-pub(crate) fn all_pasts_consumed_by_gqa(
+pub(crate) fn all_pasts_consumed_by_gqa<'a>(
     graph: &onnx_runtime_ir::Graph,
-    past_names: &[String],
+    past_names: impl IntoIterator<Item = &'a String>,
 ) -> bool {
-    if past_names.is_empty() {
-        return false;
+    let mut seen = false;
+    let covered = past_names.into_iter().all(|past| {
+        seen = true;
+        graph
+            .nodes
+            .values()
+            .filter(|node| node.op_type == "GroupQueryAttention")
+            .flat_map(|node| node.inputs.iter().copied().flatten())
+            .any(|id| graph.value(id).name.as_deref() == Some(past.as_str()))
+    });
+    seen && covered
+}
+
+/// Resolved geometry of the CPU kernel's explicit rank-4 f32 in-place profile.
+/// This stack value owns no allocation and can be computed before admission.
+struct CpuKvBindingGeometry {
+    physical: [usize; 4],
+}
+impl CpuKvBindingGeometry {
+    fn resolve(meta: &onnx_runtime_session::IoMeta, max_len: usize) -> Option<Self> {
+        if meta.dtype != DataType::Float32 || meta.shape.len() != 4 {
+            return None;
+        }
+        let mut physical = [0; 4];
+        for (axis, dim) in meta.shape.iter().copied().enumerate() {
+            physical[axis] = match axis {
+                0 => 1,
+                2 => max_len,
+                _ => {
+                    if let Dim::Static(value) = dim {
+                        value
+                    } else {
+                        return None;
+                    }
+                }
+            };
+        }
+        Some(Self { physical })
     }
-    let gqa_consumed: HashSet<&str> = graph
-        .nodes
-        .iter()
-        .filter(|(_, node)| node.op_type == "GroupQueryAttention")
-        .flat_map(|(_, node)| node.inputs.iter().copied().flatten())
-        .filter_map(|value_id| graph.value(value_id).name.as_deref())
-        .collect();
-    past_names
-        .iter()
-        .all(|past| gqa_consumed.contains(past.as_str()))
 }
 
 impl NativeDecodeSession {
@@ -618,7 +794,7 @@ impl NativeDecodeSession {
     fn finalize_cpu_logits_and_hidden(
         &mut self,
         logits: Option<Tensor>,
-        hidden: Option<Tensor>,
+        mut hidden: std::collections::BTreeMap<String, Tensor>,
         greedy: bool,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
         let logits = logits
@@ -636,16 +812,17 @@ impl NativeDecodeSession {
             }
             NativeCpuDecodeResult::Logits(logits)
         };
-        self.last_hidden = match (&self.hidden_output, hidden) {
-            (Some(name), Some(tensor)) => Some(
-                tensor::extract_owned_last_row(&tensor, &self.session.host_tensor_allocator()?)
-                    .map(NativeHidden::from_cpu)
-                    .with_context(|| format!("read native decoder hidden output '{name}'"))?,
-            ),
-            (Some(name), None) => {
-                bail!("native decoder omitted declared hidden output '{name}'")
-            }
-            (None, _) => None,
+        self.last_conditioning = if self.conditioning_outputs.is_empty() {
+            None
+        } else {
+            let tensors = self.conditioning_outputs.iter().map(|name| {
+                hidden.remove(name).with_context(|| format!("native decoder omitted declared conditioning output '{name}'; export all bound target feature outputs"))
+            }).collect::<anyhow::Result<Vec<_>>>()?;
+            Some(NativeConditioningOutputs::from_cpu_tensors(
+                self.conditioning_outputs.clone(),
+                &tensors,
+                &self.session.host_tensor_allocator()?,
+            )?)
         };
         Ok(result)
     }
@@ -730,6 +907,14 @@ impl NativeDecodeSession {
         let total_len = past_len
             .checked_add(token_ids.len())
             .context("native decode context length overflow")?;
+        let mut next_past = PendingPastMap::new(
+            self.semantic_payload_scope.as_ref(),
+            self.present_to_past.values().map(|name| {
+                let input = self.session.inputs().iter().find(|input| &input.name == name)
+                    .with_context(|| format!("Native present mapping refers to missing input '{name}'; export matching state ports"))?;
+                Ok((name.as_str(), input.shape.len(), true))
+            }),
+        )?;
         let prepare_span = onnx_genai_ort::prof_span!("native.prepare_inputs");
         let mut owned =
             self.prepare_cpu_step_inputs(token_ids, past_len, total_len, supplied_inputs)?;
@@ -754,7 +939,7 @@ impl NativeDecodeSession {
         bindings.reserve(self.past.len());
         for name in &self.kv_inputs {
             if let Some(tensor) = self.past.get(name) {
-                bindings.push((name.as_str(), tensor));
+                bindings.push((name.as_str(), &***tensor));
             }
         }
         drop(prepare_span);
@@ -802,14 +987,13 @@ impl NativeDecodeSession {
             );
         }
         let mut logits = None;
-        let mut hidden = None;
-        let mut next_past = HashMap::with_capacity(self.kv_inputs.len());
+        let mut hidden = std::collections::BTreeMap::new();
         let compressed_state_enabled = !self.compressed_state.is_empty();
         for (metadata, tensor) in self.session.outputs().iter().zip(outputs) {
             if metadata.name == self.logits {
                 logits = Some(tensor);
-            } else if self.hidden_output.as_deref() == Some(metadata.name.as_str()) {
-                hidden = Some(tensor);
+            } else if self.conditioning_outputs.contains(&metadata.name) {
+                hidden.insert(metadata.name.clone(), tensor);
             } else if let Some(past) = self.present_to_past.get(&metadata.name) {
                 // Fixed-size recurrent states (conv_state / recurrent_state) are
                 // replaced wholesale each step and carry a static feature dim on
@@ -911,7 +1095,17 @@ impl NativeDecodeSession {
                     }
                     None => {}
                 }
-                next_past.insert(past.clone(), tensor);
+                let rank = self
+                    .session
+                    .inputs()
+                    .iter()
+                    .find(|input| &input.name == past)
+                    .with_context(|| {
+                        format!("Native state input '{past}' disappeared after preflight")
+                    })?
+                    .shape
+                    .len();
+                next_past.insert_owned(past, tensor, rank)?;
             }
         }
         for (present, past) in &self.present_to_past {
@@ -923,7 +1117,7 @@ impl NativeDecodeSession {
         drop(fetch_span);
 
         let _kv_span = onnx_genai_ort::prof_span!("native.kv_update");
-        self.past = next_past;
+        self.past = next_past.finish()?;
         self.current_len = total_len;
         Ok(result)
     }
@@ -1065,7 +1259,7 @@ impl NativeDecodeSession {
             );
         }
         let mut logits = None;
-        let mut hidden = None;
+        let mut hidden = std::collections::BTreeMap::new();
         for (metadata, tensor) in self.session.outputs().iter().zip(outputs) {
             let Some(tensor) = tensor else {
                 // A `None` output is a suppressed present==past KV binding, which
@@ -1080,8 +1274,8 @@ impl NativeDecodeSession {
             };
             if metadata.name == self.logits {
                 logits = Some(tensor);
-            } else if self.hidden_output.as_deref() == Some(metadata.name.as_str()) {
-                hidden = Some(tensor);
+            } else if self.conditioning_outputs.contains(&metadata.name) {
+                hidden.insert(metadata.name.clone(), tensor);
             } else if self.present_to_past.contains_key(&metadata.name) {
                 bail!(
                     "native in-place decoder unexpectedly materialized bound present output '{}'",

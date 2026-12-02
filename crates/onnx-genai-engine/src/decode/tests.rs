@@ -104,6 +104,7 @@ fn model_capabilities(
     runtime_configurable: Option<RuntimeConfigurable>,
 ) -> ModelCapabilities {
     ModelCapabilities {
+        target_verification: Default::default(),
         vocab_size: None,
         attention: Some(attention),
         max_sequence_length,

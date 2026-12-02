@@ -284,12 +284,28 @@ pub(crate) struct ResolvedMtpConfig {
     pub(crate) embedding_weights: MtpWeightSource,
     pub(crate) lm_head_weights: MtpWeightSource,
     pub(crate) hc_mult: usize,
+    pub(crate) mtp_hidden_input: String,
+    pub(crate) mtp_embedding_input: String,
     pub(crate) mtp_hidden_output: String,
     pub(crate) mtp_state_output: Option<String>,
     pub(crate) cache_scope: MtpCacheScope,
+    pub(crate) kernel_state_lifetime: onnx_genai_metadata::MtpKernelStateLifetime,
 }
 
 impl ResolvedMtpConfig {
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn require_native_closed_state(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.cache_scope == MtpCacheScope::ProposalLocal
+                && self.kernel_state_lifetime
+                    != onnx_genai_metadata::MtpKernelStateLifetime::AcceptedPrefix,
+            "Native MTP execution-state admission rejects cache_scope={:?}, kernel_state_lifetime={:?}: accepted-prefix tensors or kernels require their complete alignment participant; export state.kind=proposal_local with proposal_local or session_retained kernels until that participant is implemented",
+            self.cache_scope,
+            self.kernel_state_lifetime
+        );
+        Ok(())
+    }
+
     pub(crate) fn from_manual(config: MtpConfig) -> Self {
         Self {
             embedding_weights: MtpWeightSource::File(config.embedding_weights.clone()),
@@ -297,9 +313,12 @@ impl ResolvedMtpConfig {
             public_config: config,
             target_hidden_layout: MtpHiddenLayout::Bsh,
             hc_mult: 1,
+            mtp_hidden_input: "hidden_states".into(),
+            mtp_embedding_input: "inputs_embeds".into(),
             mtp_hidden_output: "mtp_hidden".into(),
             mtp_state_output: None,
             cache_scope: MtpCacheScope::ProposalLocal,
+            kernel_state_lifetime: onnx_genai_metadata::MtpKernelStateLifetime::ProposalLocal,
         }
     }
 
@@ -323,8 +342,8 @@ impl ResolvedMtpConfig {
             .context("MTP loading requires a workflow-native speculative declaration")?;
         let SpeculativeProposalExecution::Mtp {
             target_hidden,
-            target_hidden_input: _,
-            token_embedding_input: _,
+            target_hidden_input,
+            token_embedding_input,
             hidden_output,
             hidden_layout,
             hidden_size,
@@ -332,6 +351,7 @@ impl ResolvedMtpConfig {
             state_output,
             weights,
             state,
+            kernel_state_lifetime,
         } = &speculative.proposal_execution
         else {
             anyhow::bail!(
@@ -400,9 +420,13 @@ impl ResolvedMtpConfig {
             public_config,
             target_hidden_layout,
             hc_mult: *hc_mult,
+            mtp_hidden_input: target_hidden_input.clone(),
+            mtp_embedding_input: token_embedding_input.clone(),
             mtp_hidden_output: hidden_output.clone(),
             mtp_state_output: state_output.clone(),
             cache_scope,
+            kernel_state_lifetime: kernel_state_lifetime
+                .unwrap_or_else(|| state.default_kernel_state_lifetime()),
         })
     }
 }
@@ -2447,9 +2471,12 @@ mod mtp_config_tests {
             embedding_weights: MtpWeightSource::File("embedding.f32".into()),
             lm_head_weights: MtpWeightSource::File("lm_head.f32".into()),
             hc_mult: 0,
+            mtp_hidden_input: "hidden_states".into(),
+            mtp_embedding_input: "inputs_embeds".into(),
             mtp_hidden_output: "mtp_hidden".into(),
             mtp_state_output: Some("mtp_state".into()),
             cache_scope: MtpCacheScope::ProposalLocal,
+            kernel_state_lifetime: onnx_genai_metadata::MtpKernelStateLifetime::ProposalLocal,
         };
         assert!(
             validate_resolved_mtp_config(&config)

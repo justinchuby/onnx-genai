@@ -78,6 +78,12 @@ mod memory_strategy;
 mod metadata;
 mod model;
 #[cfg(feature = "native-backend")]
+mod native_portable;
+#[cfg(feature = "native-backend")]
+pub(crate) mod native_proposer;
+#[cfg(feature = "native-backend")]
+mod native_proposer_state;
+#[cfg(feature = "native-backend")]
 mod native_session_snapshot;
 #[cfg(feature = "native-backend")]
 mod token_history;
@@ -85,8 +91,6 @@ mod token_history;
 pub(crate) use crate::TokenIds;
 #[cfg(feature = "native-backend")]
 mod native_slot;
-#[cfg(feature = "native-backend")]
-mod native_state_identity;
 #[cfg(feature = "native-backend")]
 pub use native_slot::NativeSlotState;
 #[cfg(feature = "native-backend")]
@@ -97,6 +101,8 @@ mod session_fork;
 pub(crate) mod session_state;
 mod speculative_load;
 mod workflow_api;
+#[cfg(feature = "native-backend")]
+mod workflow_state_file;
 pub use execution_error::{
     PackageExecutionError, RuntimeSamplingUnavailableReason, SessionPrefillCarry,
     package_execution_error,
@@ -264,7 +270,9 @@ mod tests {
             #[cfg(feature = "native-backend")]
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
             draft: None,
-            mtp: None,
+            ort_mtp: None,
+            #[cfg(feature = "native-backend")]
+            native_proposer: None,
             eagle3: None,
             tokenizer: Some(Arc::new(tokenizer)),
             fim_config: None,
@@ -653,6 +661,12 @@ mod tests {
         engine.native_session = Some(crate::native_decode::NativeDecodeSession::from_session(
             tiny_hybrid_native_decoder(),
         )?);
+        let scope = engine.processor_allocation_scope()?;
+        engine
+            .native_session
+            .as_mut()
+            .unwrap()
+            .bind_semantic_payload_scope(scope)?;
         Ok(engine)
     }
 
@@ -667,6 +681,12 @@ mod tests {
                 Some(&tiny_dense_decoder_io()),
             )?,
         );
+        let scope = engine.processor_allocation_scope()?;
+        engine
+            .native_session
+            .as_mut()
+            .unwrap()
+            .bind_semantic_payload_scope(scope)?;
         Ok(engine)
     }
 

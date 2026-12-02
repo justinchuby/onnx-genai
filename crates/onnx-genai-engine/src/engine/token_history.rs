@@ -113,12 +113,15 @@ mod tests {
         assert_eq!(engine.native_sessions[&session].tokens, prior);
         assert_eq!(engine.native_access_counter, stamp);
         assert!(engine.native_sessions[&session].poison.is_none());
+        // The typed history refusal/publication/state facts above are checked
+        // while the real blocker remains. Only the diagnostic deep copy needs
+        // its own additional payload/descriptor headroom.
+        drop(blocker.lock().unwrap().take());
         let restored = engine.native_session.as_mut().unwrap().snapshot_past()?;
         assert_eq!(restored.host_contents(), past.host_contents());
         assert_eq!(restored.cpu_kv_snapshot(), past.cpu_kv_snapshot());
         drop(restored);
         drop(past);
-        drop(blocker.lock().unwrap().take());
         let result = engine.generate_in_session(session, request(vec![5, 4]))?;
         assert_eq!(result.token_ids, vec![1]);
         assert_eq!(

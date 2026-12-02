@@ -28,7 +28,8 @@ impl Engine {
                 0
             },
             max_context: self.effective_max_context(&GenerateOptions::default()),
-            state_files: native.state_identity.is_some(),
+            state_files: native.state_identity.is_some()
+                && self.require_native_file_participants().is_ok(),
         })
     }
 
@@ -38,6 +39,7 @@ impl Engine {
         limits: NativeStateFileLimits,
     ) -> anyhow::Result<NativeStateFileSummary> {
         self.require_native_slot()?;
+        self.require_native_file_participants()?;
         if let Some(id) = self.native_active_session {
             let logical = self
                 .native_sessions
@@ -49,22 +51,16 @@ impl Engine {
         }
         let native = self
             .native_session
-            .as_ref()
+            .as_mut()
             .expect("admitted Native decoder");
-        let identity = native.state_identity.context("Native slot state files are disabled; enable Native state files for this host-state decoder")?;
-        let _lease = super::native_session_snapshot::reserve(
-            self.governor.memory(),
-            native.empty_snapshot_memory_bytes()?,
-        )?;
+        native.state_identity.context("Native slot state files are disabled; enable Native state files for this host-state decoder")?;
         let empty = native.empty_past_snapshot()?;
-        let bytes = empty.write_file(
-            &[],
-            identity,
-            writer,
-            limits,
-            self.governor.memory(),
-            &native.inference_session().host_tensor_allocator()?,
+        // The declared initial proposer is captured without rewinding the
+        // head of a named conversation which currently owns the physical lane.
+        let proposer = super::native_proposer_state::NativeProposerState::initial(
+            self.native_proposer.as_ref(),
         )?;
+        let bytes = self.write_native_boundary(&empty, &proposer, &[], writer, limits)?;
         Ok(NativeStateFileSummary {
             logical_tokens: 0,
             materialized_tokens: 0,
@@ -98,7 +94,7 @@ impl Engine {
                     source: id,
                     tokens: history.clone(),
                     state: decoded.state,
-                    _leases: decoded.leases,
+                    proposer: decoded.proposer,
                 },
             )?;
         } else {
@@ -108,11 +104,13 @@ impl Engine {
                 .try_reserve(1)
                 .context("reserve Native default-cache ownership; free host memory and retry")?;
             let id = self.next_native_session_id();
-            self.install_native_physical_state(id, decoded.state)?;
+            self.install_native_physical_state(id, decoded.state, decoded.proposer)?;
             let stamp = self.touch_native_session();
             self.native_sessions.insert(
                 id,
                 NativeSessionState {
+                    commit_version: super::model::NativeSessionCommitVersion::initial(),
+                    retained_execution: None,
                     tokens: history.clone(),
                     ngram_checkpoint: None,
                     last_access: stamp,
@@ -142,28 +140,31 @@ impl Engine {
             .transpose()?;
         let native = self
             .native_session
-            .as_ref()
+            .as_mut()
             .expect("admitted Native decoder");
         anyhow::ensure!(
             native.supports_past_snapshots(),
             "Native slot erase requires an admitted host-state participant; select a host-state executor"
         );
-        let _lease = super::native_session_snapshot::reserve(
-            self.governor.memory(),
-            native.empty_snapshot_memory_bytes()?,
-        )?;
         let empty = native.empty_past_snapshot()?;
         let label = self
             .native_active_session
             .or(self.native_default_session)
             .unwrap_or_else(|| self.next_native_session_id());
-        self.install_native_physical_state(label, empty)?;
+        self.install_native_physical_state(
+            label,
+            empty,
+            super::native_proposer_state::NativeProposerState::initial(
+                self.native_proposer.as_ref(),
+            )?,
+        )?;
         if let Some(id) = self.native_default_session
             && let Some(state) = self.native_sessions.get_mut(&id)
         {
             state.tokens.clear();
             state.ngram_checkpoint = None;
             state.generation = generation.expect("existing default generation was preflighted");
+            state.commit_version = super::model::NativeSessionCommitVersion::initial();
             state.poison = None;
         }
         self.native_active_session = None;
@@ -332,8 +333,11 @@ mod tests {
         let first_stats = speculative.last_speculative_stats();
         assert!(first_stats.proposed_tokens > 0);
         assert!(first_stats.verification_steps > 0);
-        let second = speculative.generate(speculative_request)?;
-        assert_eq!(second.prefix_cache_hit_len, 0);
+        let second = speculative.generate(speculative_request.clone())?;
+        assert!(
+            second.prefix_cache_hit_len > 0,
+            "successful MTP retains an actual reusable target prefix"
+        );
         assert_eq!(second.token_ids, first.token_ids);
         assert!(second.retained_cache_tokens > 0);
         let second_stats = speculative.last_speculative_stats();
@@ -343,6 +347,11 @@ mod tests {
             second.retained_cache_tokens,
             speculative.native_slot_state().unwrap().materialized_tokens
         );
+        speculative_request.options.cold_start = true;
+        let explicit_cold = speculative.generate(speculative_request)?;
+        assert_eq!(explicit_cold.prefix_cache_hit_len, 0);
+        assert_eq!(explicit_cold.token_ids, first.token_ids);
+        assert!(speculative.last_speculative_stats().verification_steps > 0);
         Ok(())
     }
 }

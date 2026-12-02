@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(test)]
 pub(super) fn stage_host_prefix_rewind(
     past: &HashMap<String, Tensor>,
     skip_names: &HashSet<String>,
@@ -174,13 +175,7 @@ impl NativeDecodeSession {
 
     pub(super) fn rewind_inner(&mut self, target_len: usize) -> anyhow::Result<()> {
         #[cfg(test)]
-        if let Some(remaining) = self.fail_rewind_after.as_mut() {
-            if *remaining == 0 {
-                self.fail_rewind_after = None;
-                bail!("injected native decoder rewind failure");
-            }
-            *remaining -= 1;
-        }
+        self.check_rewind_failure_for_test()?;
         if let Some(cuda) = &self.cuda {
             cuda.ensure_state_restore_healthy()?;
         }
@@ -238,15 +233,15 @@ impl NativeDecodeSession {
             // appended step overwrites [target_len, ...) in place.
             state.set_logical_len(target_len)?;
             if target_len == 0 {
-                self.last_hidden = None;
+                self.last_conditioning = None;
             }
             self.current_len = target_len;
             return Ok(());
         }
         if target_len == 0 {
-            self.past.clear();
+            self.past = NativePastMap::empty();
             self.current_len = 0;
-            self.last_hidden = None;
+            self.last_conditioning = None;
             return Ok(());
         }
         let mut skip_names: HashSet<String> = self
@@ -263,19 +258,28 @@ impl NativeDecodeSession {
         if !self.compressed_state.is_empty() {
             skip_names.extend(self.compressed_state.state_past_names().cloned());
         }
-        let rewound = stage_host_prefix_rewind(
-            &self.past,
-            &skip_names,
-            target_len,
-            &tensor::host_tensors_for_session(&self.session)?,
+        let mut rewound = PendingPastMap::new(
+            self.semantic_payload_scope.as_ref(),
+            self.past.iter().map(|(name, value)| {
+                Ok((name.as_str(), value.shape.len(), !skip_names.contains(name)))
+            }),
         )?;
-        for (name, tensor) in rewound {
-            let slot = self
-                .past
-                .get_mut(&name)
-                .with_context(|| format!("native KV tensor '{name}' disappeared during rewind"))?;
-            *slot = tensor;
+        let allocator = tensor::host_tensors_for_session(&self.session)?;
+        for (name, value) in &self.past {
+            if skip_names.contains(name) {
+                rewound.insert_shared(name, Arc::clone(value));
+            } else {
+                let axis = value
+                    .shape
+                    .len()
+                    .checked_sub(2)
+                    .with_context(|| format!("native KV tensor '{name}' rank is below 2"))?;
+                let sliced = prefix_slice(&allocator, value, axis, target_len)
+                    .with_context(|| format!("rewind native KV tensor '{name}'"))?;
+                rewound.insert_owned(name, sliced, value.shape.len())?;
+            }
         }
+        self.past = rewound.finish()?;
         self.current_len = target_len;
         Ok(())
     }

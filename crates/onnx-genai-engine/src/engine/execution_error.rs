@@ -71,13 +71,10 @@ pub enum PackageExecutionError {
         /// The bound the package declares for that cell.
         bound: usize,
     },
-    /// A turn is already in flight for this session, whose lease is declared
-    /// exclusive. Running both would let one read a conversation the other is
-    /// about to replace.
+    /// A named turn is already in flight. Its executable component, effect,
+    /// output and authored cell facts form one exclusive committed boundary.
     #[error(
-        "session {session} already has a turn in flight, and its workflow declares the \
-         conversation an exclusive lease; run the turns one after another so neither reads a \
-         conversation the other is about to replace"
+        "session {session} already has a turn in flight and holds the named workflow's exclusive lease; run turns one after another so component, effect, output and authored state cannot read a boundary another turn is replacing"
     )]
     ExclusiveLeaseConflict {
         /// The session whose exclusive lease is already held.

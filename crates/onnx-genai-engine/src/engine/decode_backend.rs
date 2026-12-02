@@ -205,14 +205,14 @@ pub(crate) fn reject_native_request_speculation(options: &GenerateOptions) -> an
         | Some(SpeculativeMode::PromptLookup { .. })
         | Some(SpeculativeMode::NgramSimple(_))
         | Some(SpeculativeMode::NgramMap(_))
-        | Some(SpeculativeMode::NgramMod(_)) => None,
-        Some(SpeculativeMode::DraftModel) => Some("draft-model"),
-        Some(SpeculativeMode::Mtp(_)) => None,
+        | Some(SpeculativeMode::NgramMod(_))
+        | Some(SpeculativeMode::DraftModel)
+        | Some(SpeculativeMode::Mtp(_)) => None,
         Some(SpeculativeMode::Eagle3(_)) => Some("EAGLE-3"),
     };
     if let Some(mode) = unsupported {
         anyhow::bail!(
-            "native decoder backend does not support per-request {mode} speculative decoding; select prompt-lookup, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, or an admitted MTP proposer"
+            "native decoder backend does not support per-request {mode} speculative decoding; select prompt-lookup, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod, or an admitted independent Draft/MTP proposer"
         );
     }
     // `num_speculative_tokens` only has meaning alongside an implemented native
@@ -226,11 +226,12 @@ pub(crate) fn reject_native_request_speculation(options: &GenerateOptions) -> an
                     | SpeculativeMode::NgramMap(_)
                     | SpeculativeMode::NgramMod(_)
                     | SpeculativeMode::Mtp(_)
+                    | SpeculativeMode::DraftModel
             )
         )
     {
         anyhow::bail!(
-            "native decoder backend requires an implemented speculative_mode for num_speculative_tokens; select prompt-lookup, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod or admitted MTP, or remove the width override"
+            "native decoder backend requires an implemented speculative_mode for num_speculative_tokens; select prompt-lookup, ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod or admitted Draft/MTP, or remove the width override"
         );
     }
     Ok(())
@@ -250,12 +251,13 @@ pub(crate) enum NativeSpeculationKind {
     NgramSimple(crate::config::NgramSimpleConfig),
     NgramMap(crate::NgramMapConfig),
     NgramMod(crate::NgramModConfig),
+    Draft,
     Mtp,
 }
 
 /// Decide whether a native request should run through the speculative driver.
 ///
-/// Returns `Some` only for an implemented, greedy prompt-lookup request with no
+/// Returns `Some` only for an implemented greedy proposal policy with no
 /// logits-changing processors and no logprobs — the regime in which host-argmax
 /// acceptance reproduces plain greedy selection. Output-only stop observers run
 /// at each accepted token boundary. Every other request (including non-greedy,
@@ -285,6 +287,10 @@ pub(crate) fn native_speculation_plan(
         SpeculativeMode::NgramMod(config) if config.maximum_draft().get() > 0 => (
             NativeSpeculationKind::NgramMod(*config),
             config.maximum_draft().get() + 1,
+        ),
+        SpeculativeMode::DraftModel => (
+            NativeSpeculationKind::Draft,
+            options.num_speculative_tokens.unwrap_or(1),
         ),
         SpeculativeMode::Mtp(config) => (
             NativeSpeculationKind::Mtp,

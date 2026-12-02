@@ -450,6 +450,11 @@ pub(crate) struct NativeDecoderTurnParticipant {
     session_id: SessionId,
     identity: crate::native_decode::NativeLogicalStateIdentity,
     baseline: NativeTurnBaseline,
+    node_undo: Option<(
+        Vec<crate::native_decode::NativeNodeState>,
+        onnx_runtime_memory_governor::MemoryLease,
+    )>,
+    proposer_undo: Option<super::native_proposer_state::NativeProposerState>,
     speculative_stats: SpeculativeStats,
     connector_stats: ConnectorStats,
 }
@@ -482,7 +487,9 @@ enum NativeTurnBaseline {
     Empty,
     PreservedPrefix {
         length: usize,
+        host_past: Option<crate::native_decode::NativeHostPastCheckpoint>,
         recurrent: Option<crate::native_decode::RecurrentStateSnapshot>,
+        conditioning: crate::native_decode::NativeConditioningCheckpoint,
     },
     Complete {
         snapshot: crate::native_decode::NativePastSnapshot,
@@ -549,6 +556,25 @@ impl NativeDecoderTurnParticipant {
         let session_id = target.id();
         let identity = engine.native_turn_identity(session_id)?;
         let active_before = engine.native_active_session;
+        if active_before.is_some()
+            && (active_before != Some(session_id)
+                || matches!(target, NativeSessionTarget::CachedRequest(_)))
+        {
+            let native = engine.native_session.as_mut().context(
+                "cannot admit Native owner retention: the physical decoder is unavailable; reload the model",
+            )?;
+            if native.supports_past_snapshots()
+                && (native.has_semantic_node_state()?
+                    || super::native_proposer_state::NativeProposerState::requires_owner_retention(
+                        engine.native_proposer.as_ref(),
+                    )?)
+            {
+                // A cold turn's abort resets the physical decoder. Fund the
+                // previous semantic owner before creating that abort authority,
+                // so admission refusal leaves its actual live boundary intact.
+                engine.retain_active_native_owner()?;
+            }
+        }
         let native = engine.native_session.as_mut().context(
             "cannot admit atomic native decoder turn: native decoder session is unavailable",
         )?;
@@ -577,7 +603,7 @@ impl NativeDecoderTurnParticipant {
                 if !native.supports_past_snapshots() {
                     return Err(PackageExecutionError::NativePromptReplacementUnavailable.into());
                 }
-                let bytes = native.past_snapshot_bytes()?;
+                let bytes = native.snapshot_reservation_bytes()?;
                 let lease = onnx_runtime_memory_governor::MemoryGovernor::reserve(
                     engine.governor.memory(),
                     onnx_runtime_memory_api::Tier::Host,
@@ -593,14 +619,53 @@ impl NativeDecoderTurnParticipant {
                     _lease: lease,
                 }
             } else {
-                let recurrent = (length > 0 && native.has_recurrent_state())
+                let host_past = native.capture_host_past_checkpoint();
+                let recurrent = (host_past.is_none() && length > 0 && native.has_recurrent_state())
                     .then(|| native.snapshot_recurrent_state())
                     .transpose()
                     .context("capture non-prefix-sliceable state before native append")?;
-                NativeTurnBaseline::PreservedPrefix { length, recurrent }
+                NativeTurnBaseline::PreservedPrefix {
+                    length,
+                    host_past,
+                    recurrent,
+                    conditioning: native.capture_conditioning_checkpoint(),
+                }
             }
         };
+        // Complete boundaries already own these bytes. Prefix-only and cold
+        // boundaries still need semantic kernel undo independently of KV length.
+        let node_undo = if !matches!(&baseline, NativeTurnBaseline::Complete { .. })
+            && native.supports_past_snapshots()
+        {
+            let bytes = native.node_state_payload_bytes()?;
+            if bytes == 0 {
+                None
+            } else {
+                let lease = onnx_runtime_memory_governor::MemoryGovernor::reserve(
+                    engine.governor.memory(),
+                    onnx_runtime_memory_api::Tier::Host,
+                    bytes,
+                    Holder::DecoderTurnSnapshot.role(),
+                    Holder::DecoderTurnSnapshot.id(),
+                )
+                .context("admit semantic kernel undo before executing a Native turn")?;
+                Some((native.capture_node_states()?, lease))
+            }
+        } else {
+            None
+        };
+        let proposer_undo = native
+            .supports_past_snapshots()
+            .then(|| {
+                super::native_proposer_state::NativeProposerState::capture(
+                    engine.native_proposer.as_ref(),
+                )
+            })
+            .transpose()
+            .context("admit the complete Native proposer undo boundary before executing a turn")?;
         Ok(Self {
+            node_undo,
+            proposer_undo,
             turn: crate::pipeline::TurnTransaction::admit_runtime_participant(
                 engine.workflow.next_turn_transaction_id(),
             ),
@@ -647,21 +712,52 @@ impl NativeDecoderTurnParticipant {
             let native = engine.native_session.as_mut().context(
                 "cannot abort atomic native decoder turn: native decoder session is unavailable",
             )?;
-            match self.baseline {
-                NativeTurnBaseline::PreservedPrefix { length, recurrent } => {
+            let restored = match self.baseline {
+                NativeTurnBaseline::PreservedPrefix {
+                    length,
+                    host_past,
+                    recurrent,
+                    conditioning,
+                } => {
                     native.ensure_logical_state(self.identity)?;
-                    if let Some(snapshot) = &recurrent {
+                    native.validate_conditioning_checkpoint(&conditioning)?;
+                    let restored = if let Some(checkpoint) = host_past {
+                        native.restore_host_past_checkpoint(checkpoint)
+                    } else if let Some(snapshot) = &recurrent {
                         native.restore_state_snapshot_at(snapshot, length)
                     } else {
                         native.rewind(length)
-                    }
+                    };
+                    restored.and_then(|()| native.restore_conditioning_checkpoint(conditioning))
                 }
                 NativeTurnBaseline::Complete { snapshot, _lease } => {
                     native.ensure_logical_state(self.identity)?;
                     native.restore_owned_turn_snapshot(snapshot, &self.output_authority)
                 }
                 NativeTurnBaseline::Empty => native.reset(),
-            }
+            };
+            restored.and_then(|()| {
+                if let Some((saved, _lease)) = &self.node_undo {
+                    native.restore_node_states(saved)
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        // Attempt both rollbacks even if one fails. A proposer is separately
+        // mutable physical execution state, not a cache of the target's tokens.
+        let proposer_restored = self.proposer_undo.as_ref().map_or(Ok(()), |state| {
+            state.rollback(
+                engine.native_proposer.as_ref(),
+                "Native turn proposer rollback failed",
+            )
+        });
+        let restored = match (restored, proposer_restored) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Err(main), Err(proposer)) => Err(main.context(format!(
+                "Native proposer rollback also failed: {proposer:#}; reload this model"
+            ))),
         };
         if let Err(rollback) = restored {
             engine.native_active_session = None;
@@ -1004,7 +1100,7 @@ impl SessionStore for NativeSessions<'_> {
                 .context("native decoder session is unavailable")?;
             native.ensure_logical_state_owner(identity)?;
             native
-                .reset()
+                .reset_semantic_owner()
                 .with_context(|| format!("reset physical state for native session {id}"))?;
         }
         let last_access = engine.native_access_counter.saturating_add(1);
@@ -1013,10 +1109,12 @@ impl SessionStore for NativeSessions<'_> {
             .native_sessions
             .get_mut(&id)
             .expect("native session was preflighted before physical reset");
+        state.retained_execution = None;
         state.tokens.clear();
         state.ngram_checkpoint = None;
         state.last_access = last_access;
         state.generation = next_generation;
+        state.commit_version = super::model::NativeSessionCommitVersion::initial();
         state.poison = None;
         if was_active || owns_physical {
             engine.native_active_session = None;
@@ -1364,9 +1462,7 @@ impl Engine {
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
         self.workflow.discard_committed_output_publications();
-        if request.options.speculative_mode.is_none() {
-            request.options.speculative_mode = Some(self.speculative_mode.clone());
-        }
+        self.resolve_native_speculation_options(&mut request.options);
         reject_native_request_speculation(&request.options)?;
         request.options.validate()?;
         let mut options = request.options;
@@ -1397,11 +1493,12 @@ impl Engine {
             .flatten();
         // Cold describes input reuse, not retirement of newly evaluated state.
         let retained = self.default_native_session()?;
+        let next_version = self.next_native_commit_version(retained)?;
         let scheduler_session_id = retained;
         // Admit isolated proposer storage before reset/workspace preparation.
         // A quota rejection must leave the prior successful physical cache intact.
         let identity = self.ensure_native_session_dispatchable(retained)?;
-        let ngram_execution = match speculation_plan
+        let prepared_speculation = match speculation_plan
             .as_ref()
             .map(|plan| (plan.kind, plan.width))
         {
@@ -1415,6 +1512,9 @@ impl Engine {
                 &prompt_tokens,
                 chain.allocation_scope().clone(),
             )?),
+            Some((NativeSpeculationKind::Draft, width)) => Some(crate::native_speculative::NativeSpeculativeExecution::draft(
+                self.native_proposer.as_ref().and_then(NativeProposerModel::as_draft).context("Native Draft request has no independently loaded draft_model; configure its decoder package before requesting Draft speculation")?.clone(), width,
+            )),
             _ => None,
         };
         let scheduled = self.admit_generate_request_with_scheduler(
@@ -1543,27 +1643,32 @@ impl Engine {
                         NativeSpeculationKind::NgramMap(_) | NativeSpeculationKind::NgramMod(_) => {
                             crate::native_speculative::NativeSpeculativeDriver::from_execution(
                                 native_session,
-                                ngram_execution
+                                prepared_speculation
                                     .context("Native n-gram plan lost its prepared proposer")?,
                             )
                         }
+                        NativeSpeculationKind::Draft => {
+                            crate::native_speculative::NativeSpeculativeDriver::from_execution(
+                                native_session,
+                                prepared_speculation.context(
+                                    "Native Draft request lost its pre-admitted actual proposer",
+                                )?,
+                            )
+                        }
                         NativeSpeculationKind::Mtp => {
-                            let mtp = self.mtp.as_ref().context(
-                                "native MTP speculation requested without a loaded MTP head",
-                            )?;
+                            let mtp = self
+                                .native_proposer
+                                .as_ref()
+                                .and_then(NativeProposerModel::as_mtp)
+                                .context(
+                                    "native MTP speculation requested without a loaded MTP head",
+                                )?;
                             // The head uses the selected Native graph executor;
                             // shared proposal/verification state stays backend-neutral.
-                            let proposer = mtp.proposer()?;
-                            let hidden_size = mtp
-                                .runtime_config
-                                .hc_mult
-                                .saturating_mul(mtp.config.hidden_size);
-                            crate::native_speculative::NativeSpeculativeDriver::new_mtp(
+                            crate::native_speculative::NativeSpeculativeDriver::from_execution(
                                 native_session,
-                                proposer,
-                                hidden_size,
-                                plan.width,
-                            )?
+                                mtp.native_execution(plan.width)?,
+                            )
                         }
                     };
                     driver.generate(
@@ -1614,6 +1719,10 @@ impl Engine {
         let result = match result {
             Ok(prepared) => {
                 let committed = turn.commit()?;
+                self.native_sessions
+                    .get_mut(&retained)
+                    .expect("exclusive Native commit retains its logical owner")
+                    .commit_version = next_version;
                 let (mut result, history, map) = prepared.complete(committed)?;
                 let stamp = self.touch_native_session();
                 let state = self
@@ -1621,6 +1730,7 @@ impl Engine {
                     .get_mut(&retained)
                     .expect("admitted default cache remains until commit");
                 state.tokens = history;
+                state.retained_execution = None;
                 if let Some(map) = map {
                     state.ngram_checkpoint = Some(map);
                 }
@@ -1686,6 +1796,14 @@ impl Engine {
         self.native_session_ids.mint()
     }
 
+    #[cfg(feature = "native-backend")]
+    pub(super) fn next_native_commit_version(
+        &self,
+        id: SessionId,
+    ) -> anyhow::Result<super::model::NativeSessionCommitVersion> {
+        self.native_sessions.get(&id).with_context(||format!("cannot admit Native semantic commit for missing session {id}; create the session first"))?.commit_version.next().with_context(||format!("admit Native semantic commit version for session {id} before physical publication"))
+    }
+
     /// Stamp a session as most-recently-used and return the new stamp.
     #[cfg(feature = "native-backend")]
     pub(super) fn touch_native_session(&mut self) -> u64 {
@@ -1730,6 +1848,8 @@ impl Engine {
         self.native_sessions.insert(
             id,
             NativeSessionState {
+                commit_version: super::model::NativeSessionCommitVersion::initial(),
+                retained_execution: None,
                 tokens: TokenIds::default(),
                 ngram_checkpoint: None,
                 last_access,
@@ -1756,10 +1876,11 @@ impl Engine {
     /// is written this way because adding any limit that `keep` alone can
     /// exceed would make a fallback reachable again instantly.
     ///
-    /// This bounds retained history, not memory. Native sessions hold only a
-    /// token list -- one KV cache exists and switching resets it -- so a byte
-    /// budget here would bound nothing. That belongs to the resource governor
-    /// once native sessions hold leases on the central KV manager.
+    /// The count limit bounds logical histories. Graphs with semantic kernels
+    /// additionally retain admitted dormant execution boundaries; removing a
+    /// victim releases both its Host tensor owners and snapshot lease. Their
+    /// payload budget is enforced by the central resource governor, independent
+    /// of this logical-session count limit.
     #[cfg(feature = "native-backend")]
     pub(super) fn evict_native_sessions(&mut self, keep: SessionId) {
         while self.native_max_sessions != 0 && self.native_sessions.len() > self.native_max_sessions
@@ -2047,6 +2168,7 @@ impl Engine {
     ) -> anyhow::Result<PrefillResult> {
         let session = self.default_native_session()?;
         let identity = self.ensure_native_session_dispatchable(session)?;
+        let next_version = self.next_native_commit_version(session)?;
         self.admit_generate_request_with_scheduler(session, tokens.len(), 0, Priority::Normal)?;
         let result = (|| -> anyhow::Result<PrefillResult> {
             let turn = NativeDecoderTurnParticipant::admit(
@@ -2139,14 +2261,16 @@ impl Engine {
                 .and_then(|result| Ok((result, self.admit_native_token_history(tokens, &[])?)));
             match result {
                 Ok((result, history)) => {
+                    turn.commit()?;
                     let last_access = self.touch_native_session();
                     let state = self
                         .native_sessions
                         .get_mut(&session)
                         .context("admitted native prefill session disappeared")?;
                     state.tokens = history;
+                    state.retained_execution = None;
                     state.last_access = last_access;
-                    turn.commit()?;
+                    state.commit_version = next_version;
                     if let Some(control) = control {
                         control.finish_commit();
                     }
@@ -2347,9 +2471,7 @@ impl Engine {
             .as_ref()
             .err()
             .and_then(|error| {
-                error
-                    .downcast_ref::<crate::pipeline::speculative::CandidateTreeOutputDeliveryError>(
-                    )
+                error.downcast_ref::<crate::pipeline::generation::CommittedOutputDeliveryError>()
             })
             .map(|error| error.committed_tokens);
         let result = match result {
@@ -2358,7 +2480,10 @@ impl Engine {
                 if let Some(committed) = delivery_commit
                     && let Some(count) = self.workflow_sessions.get_mut(&session_id)
                 {
-                    *count = count.saturating_add(committed);
+                    *count = self
+                        .workflow
+                        .session_conversation_len(&session_id.to_string())
+                        .unwrap_or_else(|| count.saturating_add(committed));
                 }
                 return Err(error);
             }
@@ -2723,14 +2848,11 @@ impl Engine {
         }
         #[cfg(feature = "native-backend")]
         if self.decode_backend == EngineDecodeBackend::Native {
-            // Speculation still runs cold: the native speculative paths own
-            // the KV cache themselves and cannot resume a shared prefix. Both
-            // cold and session-reusing paths still admit through the scheduler
-            // before touching the native backend.
-            let native_spec_requested = request.options.speculative_mode.is_some()
-                || request.options.num_speculative_tokens.is_some()
-                || self.mtp.is_some();
-            if request.options.cold_start || native_spec_requested {
+            // Every supported Native proposer participates in the prepared
+            // session transaction. Merely specifying a mode (including None)
+            // must not discard its owned target prefix; only an explicit cold
+            // request chooses the full-prompt cold execution path.
+            if request.options.cold_start {
                 return self.generate_native_cold_with_callback(
                     request,
                     tool_call_policy,
@@ -3533,7 +3655,7 @@ impl Engine {
                 self.workflow_sessions.contains_key(&session_id),
                 "session {session_id} not found"
             );
-            self.workflow.forget_session(&session_id.to_string());
+            self.workflow.reset_session_state(&session_id.to_string())?;
             if let Some(count) = self.workflow_sessions.get_mut(&session_id) {
                 *count = 0;
             }
@@ -3580,10 +3702,11 @@ impl Engine {
     pub fn close_session(&mut self, session_id: SessionId) -> anyhow::Result<()> {
         if !self.holds_decode_core() {
             anyhow::ensure!(
-                self.workflow_sessions.remove(&session_id).is_some(),
+                self.workflow_sessions.contains_key(&session_id),
                 "session {session_id} not found"
             );
-            self.workflow.forget_session(&session_id.to_string());
+            self.workflow.forget_session(&session_id.to_string())?;
+            self.workflow_sessions.remove(&session_id);
             return Ok(());
         }
         #[cfg(feature = "native-backend")]
@@ -4842,8 +4965,148 @@ impl Engine {
         TEST_NATIVE_OUTPUT_STAGE_LIMIT.with(|stage_limit| stage_limit.set(limit));
     }
 
+    /// Retain the actual closed physical owner before a cold rollback guard
+    /// could detach it. Immutable retained capsules share their original lease.
+    fn retain_active_native_owner(&mut self) -> anyhow::Result<()> {
+        let Some(previous) = self.native_active_session else {
+            return Ok(());
+        };
+        let identity = self.native_turn_identity(previous)?;
+        let native = self
+            .native_session
+            .as_mut()
+            .context("Native owner retention requires its physical decoder; reload the model")?;
+        native.ensure_logical_state(identity)?;
+        if let Some(retained) = self
+            .native_sessions
+            .get(&previous)
+            .context("previous Native owner is missing; reset or reload the decoder")?
+            .retained_execution
+            .as_ref()
+        {
+            retained.ensure_origin(native.physical_output_origin())?;
+            retained
+                .proposer()
+                .validate(self.native_proposer.as_ref())?;
+            return Ok(());
+        }
+        let bytes = native.snapshot_reservation_bytes()?;
+        let required = native.has_semantic_node_state()?
+            || super::native_proposer_state::NativeProposerState::requires_owner_retention(
+                self.native_proposer.as_ref(),
+            )?;
+        let lease = match onnx_runtime_memory_governor::MemoryGovernor::reserve(
+            self.governor.memory(), onnx_runtime_memory_api::Tier::Host, bytes,
+            Holder::NativeSessionSnapshot.role(), Holder::NativeSessionSnapshot.id(),
+        ) {
+            Ok(lease) => Some(lease),
+            Err(onnx_runtime_memory_api::MemoryError::TierExhausted { .. }) if !required => {
+                // Ordinary replay already reconstructs this graph's KV. Its
+                // retained boundary is advisory; refusing that cache must
+                // not turn an otherwise admissible owner switch into an
+                // error. Fork preparation still requires an actual capsule.
+                None
+            }
+            Err(error) => return Err(error).context("admit dormant Native owner state before switching conversations; release Host headroom or close an inactive conversation"),
+        };
+        let retained = if let Some(lease) = lease {
+            let snapshot = native.snapshot_past().context(
+                "capture the previous Native owner's executable boundary before switching",
+            )?;
+            let proposer = super::native_proposer_state::NativeProposerState::capture(
+                self.native_proposer.as_ref(),
+            )?;
+            let boundary_credit =
+                super::model::NativeRetainedExecution::prepare_boundary_credit(&snapshot)?;
+            let funding_credit = snapshot.prepare_snapshot_funding_credit()?;
+            Some(super::model::NativeRetainedExecution::new(
+                boundary_credit,
+                snapshot,
+                proposer,
+                Some((funding_credit, lease)),
+                native.physical_output_origin().clone(),
+            ))
+        } else {
+            None
+        };
+        self.native_sessions
+            .get_mut(&previous)
+            .context("previous Native owner is missing; reset or reload the decoder")?
+            .retained_execution = retained;
+        Ok(())
+    }
+
     /// Resolve retained physical/logical prompt state once, shared by atomic
     /// and streaming generation. This performs no new-token sampling/publication.
+    /// Transfer a logical graph owner before changing request conditioning.
+    /// Host-owned kernels retain the complete executable boundary, including
+    /// KV-only graphs when admitted. Ordinary graphs may discard an advisory
+    /// capsule under Host pressure; fork preparation never substitutes replay.
+    fn prepare_native_semantic_owner(
+        &mut self,
+        target: NativeSessionTarget,
+        identity: crate::native_decode::NativeLogicalStateIdentity,
+    ) -> anyhow::Result<Option<bool>> {
+        if self.native_active_session == Some(target.id()) {
+            return Ok(None);
+        }
+        if !self
+            .native_session
+            .as_ref()
+            .context("Native owner transfer requires its decoder; reload the model")?
+            .supports_past_snapshots()
+        {
+            return Ok(None);
+        }
+        self.retain_active_native_owner()?;
+        let native = self
+            .native_session
+            .as_mut()
+            .context("Native owner transfer requires its decoder; reload the model")?;
+        let retained = self
+            .native_sessions
+            .get(&target.id())
+            .context("destination Native owner is missing; create the session before switching")?
+            .retained_execution
+            .as_ref();
+        let initial = if retained.is_none() {
+            Some((
+                native.capture_initial_node_states()?,
+                super::native_proposer_state::NativeProposerState::initial(
+                    self.native_proposer.as_ref(),
+                )?,
+            ))
+        } else {
+            None
+        };
+        if let Some((initial, proposer)) = &initial {
+            native.validate_node_states(initial)?;
+            proposer.validate(self.native_proposer.as_ref())?;
+        }
+        if let Some(retained) = retained {
+            retained.ensure_origin(native.physical_output_origin())?;
+            retained
+                .proposer()
+                .validate(self.native_proposer.as_ref())?;
+        }
+        native.reset()?;
+        native.bind_logical_state(identity)?;
+        let reused = if let Some(retained) = retained {
+            let reused = native.restore_retained_owner(retained.snapshot())?;
+            retained.proposer().restore(self.native_proposer.as_ref())?;
+            reused
+        } else {
+            let (initial, proposer) = initial
+                .as_ref()
+                .expect("complete initial participant admission precedes writes");
+            native.restore_node_states(initial)?;
+            proposer.restore(self.native_proposer.as_ref())?;
+            false
+        };
+        self.native_active_session = Some(target.id());
+        Ok(Some(reused))
+    }
+
     fn prepare_native_session_prompt(
         &mut self,
         target: NativeSessionTarget,
@@ -4852,6 +5115,7 @@ impl Engine {
         options: &GenerateOptions,
         control: Option<&crate::pipeline::GenerationControl>,
     ) -> anyhow::Result<NativePreparedSessionPrompt> {
+        let retained_owner = self.prepare_native_semantic_owner(target, identity)?;
         self.establish_native_request_conditioning()?;
         let conditioning = self
             .native_session
@@ -4861,7 +5125,8 @@ impl Engine {
         let session_id = target.id();
         let cached_request = matches!(target, NativeSessionTarget::CachedRequest(_));
         let mut pending_semantic_snapshot = None;
-        let active_matches = self.native_active_session == Some(session_id);
+        let active_matches =
+            retained_owner.unwrap_or(self.native_active_session == Some(session_id));
         let semantic_prefix_len = options
             .semantic_prefix_len
             .filter(|&len| len > 0 && len < prompt_tokens.len());
@@ -4870,8 +5135,10 @@ impl Engine {
                 .native_session
                 .as_mut()
                 .context("native decoder session is unavailable")?;
-            native.reset()?;
-            native.bind_logical_state(identity)?;
+            if retained_owner.is_none() {
+                native.reset()?;
+                native.bind_logical_state(identity)?;
+            }
             self.native_active_session = Some(session_id);
         } else {
             self.native_session
@@ -4958,6 +5225,7 @@ impl Engine {
             };
             match snapshot {
                 Ok(snapshot) => {
+                    let reservation_bytes = snapshot.reservation_bytes()?;
                     // Borrow the governor field directly, not through
                     // `governor()`: the closure below runs while
                     // `self.prefix_cache` is mutably borrowed, and a
@@ -4967,7 +5235,7 @@ impl Engine {
                         onnx_runtime_memory_governor::MemoryGovernor::reserve(
                             governor_memory,
                             onnx_runtime_memory_api::Tier::Host,
-                            snapshot.bytes(),
+                            reservation_bytes,
                             Holder::RecurrentPrefixSnapshot.role(),
                             Holder::RecurrentPrefixSnapshot.id(),
                         )
@@ -5093,17 +5361,7 @@ impl Engine {
         let session_id = target.id();
         request.options.validate()?;
         let mut options = request.options;
-        if options.speculative_mode.is_none()
-            && matches!(
-                self.speculative_mode,
-                SpeculativeMode::NgramSimple(_)
-                    | SpeculativeMode::NgramMap(_)
-                    | SpeculativeMode::NgramMod(_)
-                    | SpeculativeMode::PromptLookup { .. }
-            )
-        {
-            options.speculative_mode = Some(self.speculative_mode.clone());
-        }
+        self.resolve_native_speculation_options(&mut options);
         reject_native_request_speculation(&options)?;
         self.apply_eos_defaults(&mut options)?;
         let prompt_tokens = self.tokenize_prompt(&request.prompt)?;
@@ -5131,7 +5389,7 @@ impl Engine {
         let identity = self.ensure_native_session_dispatchable(session_id)?;
         // Proposer admission is read-only with respect to committed session/KV state.
         // Complete it before admitting any participant that can reset that state.
-        let ngram_execution = match speculation.as_ref().map(|plan| (plan.kind, plan.width)) {
+        let prepared_speculation = match speculation.as_ref().map(|plan| (plan.kind, plan.width)) {
             Some((
                 kind @ (NativeSpeculationKind::NgramMap(_) | NativeSpeculationKind::NgramMod(_)),
                 width,
@@ -5142,8 +5400,15 @@ impl Engine {
                 &prompt_tokens,
                 chain.allocation_scope().clone(),
             )?),
+            Some((NativeSpeculationKind::Draft, width)) => Some(crate::native_speculative::NativeSpeculativeExecution::draft(
+                self.native_proposer.as_ref().and_then(NativeProposerModel::as_draft).context("Native Draft request has no independently loaded draft_model; configure its actual decoder package before requesting Draft speculation")?.clone(), width,
+            )),
+            Some((NativeSpeculationKind::Mtp, width)) => Some(self.native_proposer.as_ref().and_then(NativeProposerModel::as_mtp)
+                .context("named Native MTP request has no loaded head; enable the package's declared proposer")?
+                .native_execution(width)?),
             _ => None,
         };
+        let next_version = self.next_native_commit_version(session_id)?;
         let scheduled = self.admit_generate_request_with_scheduler(
             session_id,
             prompt_tokens.len(),
@@ -5231,13 +5496,22 @@ impl Engine {
                         NativeSpeculationKind::NgramMap(_) | NativeSpeculationKind::NgramMod(_) => {
                             crate::native_speculative::NativeSpeculativeDriver::from_execution(
                                 native,
-                                ngram_execution
+                                prepared_speculation
                                     .context("Native n-gram plan lost its prepared proposer")?,
                             )
                         }
-                        NativeSpeculationKind::Mtp => anyhow::bail!(
-                            "named Native MTP generation lacks an admitted persistent proposer participant; select ngram-simple or ordinary decoding"
+                        NativeSpeculationKind::Draft => crate::native_speculative::NativeSpeculativeDriver::from_execution(
+                            native,
+                            prepared_speculation.context("named Native Draft request lost its pre-admitted actual proposer")?,
                         ),
+                        NativeSpeculationKind::Mtp => {
+                            crate::native_speculative::NativeSpeculativeDriver::from_execution(
+                                native,
+                                prepared_speculation.context(
+                                    "named Native MTP plan lost its pre-admitted proposer",
+                                )?,
+                            )
+                        }
                     };
                     driver
                         .generate_prepared(
@@ -5289,6 +5563,10 @@ impl Engine {
         let result = match result {
             Ok(prepared) => {
                 let committed = turn.commit()?;
+                self.native_sessions
+                    .get_mut(&session_id)
+                    .expect("exclusive Native commit retains its logical owner")
+                    .commit_version = next_version;
                 let (mut result, history, map) = prepared.complete(committed)?;
                 // Staging validation and cancellation must finish before any
                 // durable history or retention policy changes. The exclusive
@@ -5299,6 +5577,7 @@ impl Engine {
                     .get_mut(&session_id)
                     .expect("admitted native session remains until turn resolution");
                 state.tokens = history;
+                state.retained_execution = None;
                 if let Some(map) = map {
                     state.ngram_checkpoint = Some(map);
                 }
@@ -5883,7 +6162,7 @@ mod tests {
                 assert_eq!(engine.scheduler.running_count(), 0);
                 let retry = engine.generate(request)?;
                 assert_eq!(retry.token_ids, vec![1]);
-                assert_eq!(retry.retained_cache_tokens, 6);
+                assert_eq!(retry.retained_cache_tokens, 5);
             } else {
                 let result = result?;
                 assert_eq!(result.token_ids, vec![1]);
@@ -5893,10 +6172,10 @@ mod tests {
                 );
                 assert!(engine.last_speculative_stats().multi_token_accepts > 0);
                 assert_eq!(
-                    result.retained_cache_tokens, 6,
-                    "only five prompt tokens and the one published accepted token may remain materialized"
+                    result.retained_cache_tokens, 5,
+                    "five prompt tokens remain materialized while the selected stop token stays pending"
                 );
-                assert_eq!(engine.native_slot_state().unwrap().materialized_tokens, 6);
+                assert_eq!(engine.native_slot_state().unwrap().materialized_tokens, 5);
                 assert_eq!(events.len(), 1);
                 assert_eq!(events[0].timings, result.timings);
             }
@@ -6022,7 +6301,7 @@ mod tests {
         append_turn.abort(&mut engine, crate::pipeline::TurnAbortReason::Cancellation)?;
         let snapshot_bytes = engine
             .native_session
-            .as_ref()
+            .as_mut()
             .unwrap()
             .past_snapshot_bytes()?;
         let replacement_turn = NativeDecoderTurnParticipant::admit(
@@ -6034,11 +6313,38 @@ mod tests {
             &replacement_turn.baseline,
             NativeTurnBaseline::Complete { .. }
         ));
+        anyhow::ensure!(
+            engine
+                .native_session
+                .as_ref()
+                .unwrap()
+                .inference_session()
+                .host_tensor_allocator()?
+                .host_payload_funding()
+                .is_none(),
+            "this legacy snapshot-quota fixture requires the ordinary Native target payload profile; add managed-payload charges explicitly when changing its resource profile"
+        );
+        let complete_charge = match &replacement_turn.baseline {
+            NativeTurnBaseline::Complete { snapshot, _lease } => {
+                assert_eq!(
+                    snapshot.bytes(),
+                    snapshot_bytes,
+                    "payload inventory semantics remain unchanged"
+                );
+                snapshot
+                    .retained_bytes()?
+                    .checked_sub(snapshot.bytes())
+                    .and_then(|descriptors| descriptors.checked_add(_lease.bytes()))
+                    .context("test complete snapshot charge overflow")?
+            }
+            _ => anyhow::bail!("replacement fixture requires a complete rollback boundary"),
+        };
         assert_eq!(
             used(),
-            before + snapshot_bytes,
-            "complete snapshots must be charged before mutation"
+            before + complete_charge,
+            "copied descriptors and the explicit legacy payload quota must exactly match actual Host charges before mutation"
         );
+
         replacement_turn.abort(&mut engine, crate::pipeline::TurnAbortReason::Cancellation)?;
         assert_eq!(
             used(),
@@ -6761,6 +7067,15 @@ mod tests {
             directory.join("model.onnx.textproto"),
             onnx_std::textproto::to_textproto(&onnx_std::Model::from_proto(model)?)?,
         )?;
+        // This authored graph emits per-row constants and appends exact cast
+        // mask values to KV. It has no sequence reduction or mutable kernel;
+        // every retained row is exactly the same under successive one-row calls.
+        let metadata_path = directory.join("inference_metadata.yaml");
+        let mut metadata: serde_yaml::Value =
+            serde_yaml::from_slice(&std::fs::read(&metadata_path)?)?;
+        metadata["model"]["target_verification"] =
+            serde_yaml::Value::String("prefix_equivalent".into());
+        std::fs::write(metadata_path, serde_yaml::to_string(&metadata)?)?;
         Engine::from_dir(
             directory,
             EngineConfig {
@@ -6773,18 +7088,44 @@ mod tests {
 
     #[cfg(feature = "native-backend")]
     #[test]
-    fn native_speculative_reporting_rejects_last_only_verify_rows_without_panicking_or_publication()
+    fn native_speculative_reporting_supports_sequential_last_only_rows_and_rejects_false_batch_proof()
     -> anyhow::Result<()> {
         let mut engine = tiny_native_cold_engine()?;
         let mut request = tiny_native_cold_request(true);
         request.prompt = GeneratePrompt::TokenIds(vec![0, 1, 1, 1, 0]);
         request.options.max_new_tokens = 8;
         let mut output = Vec::new();
+        let actual = engine.generate_with_callback(
+            request.clone(),
+            Some(&mut |token| {
+                output.push(token.token_id);
+                Ok(())
+            }),
+        )?;
+        let mut reference_request = request.clone();
+        reference_request.options.speculative_mode = None;
+        let expected = tiny_native_cold_engine()?.generate(reference_request)?;
+        assert_eq!(actual.token_ids, expected.token_ids);
+        assert_eq!(output.as_slice(), actual.token_ids.as_ref());
+        assert_eq!(actual.retained_cache_tokens, actual.token_ids.len() + 5 - 1);
+        assert_eq!(engine.scheduler.running_count(), 0);
+
+        // A deliberately false batched-row declaration must still reject the
+        // real one-row graph before publishing any selected token.
+        let mut engine = tiny_native_cold_engine()?;
+        engine
+            .native_session
+            .as_mut()
+            .context("Native target")?
+            .declare_target_verification(
+                onnx_genai_metadata::TargetVerification::PrefixEquivalent,
+            )?;
+        output.clear();
         let error = engine
             .generate_with_callback(
                 request.clone(),
                 Some(&mut |token| {
-                    output.push(token);
+                    output.push(token.token_id);
                     Ok(())
                 }),
             )
@@ -8238,7 +8579,9 @@ mod tests {
             native_max_sessions: 8,
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
             draft: None,
-            mtp: None,
+            ort_mtp: None,
+            #[cfg(feature = "native-backend")]
+            native_proposer: None,
             eagle3: None,
             tokenizer: Some(Arc::new(tokenizer)),
             fim_config: None,
@@ -8862,7 +9205,9 @@ mod tests {
             native_max_sessions: 8,
             native_recurrent_prefix_stats: RecurrentPrefixCacheStats::default(),
             draft: None,
-            mtp: None,
+            ort_mtp: None,
+            #[cfg(feature = "native-backend")]
+            native_proposer: None,
             eagle3: None,
             tokenizer: Some(Arc::new(tokenizer)),
             fim_config: None,
@@ -9154,6 +9499,8 @@ mod literal_rollback_tests {
             let after = engine.native_session.as_mut().unwrap().snapshot_past()?;
             assert_eq!(after.host_contents(), before.host_contents());
             assert_eq!(after.cpu_kv_snapshot(), before.cpu_kv_snapshot());
+            drop(after); // The diagnostic copy owns new descriptor/payload backing.
+
             assert_eq!(
                 engine.native_session.as_ref().unwrap().current_len(),
                 length
@@ -9175,6 +9522,226 @@ mod literal_rollback_tests {
             assert_eq!(recovered.token_ids, expected.token_ids);
             assert_eq!(recovered.text, expected.text);
             assert_eq!(recovered.text, "12345678");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "native-backend"))]
+mod native_owner_pressure_tests {
+    use super::*;
+    fn engine(fixture: &str) -> anyhow::Result<Engine> {
+        Engine::from_dir(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures")
+                .join(fixture),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(crate::NativeDecodeDevice::Cpu),
+                ..EngineConfig::default()
+            },
+        )
+    }
+    fn request(tokens: impl AsRef<[TokenId]>, count: usize) -> GenerateRequest {
+        let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(tokens.as_ref().to_vec()));
+        request.options.max_new_tokens = count;
+        request.options.temperature = 0.0;
+        request.options.stop_on_eos = false;
+        request
+    }
+
+    #[test]
+    fn native_core_fork_advisory_kv_pressure_preserves_ordinary_switch_and_prepared_capsule()
+    -> anyhow::Result<()> {
+        for fixture in ["tiny-native-engine", "tiny-native-random-state"] {
+            let mut engine = engine(fixture)?;
+            let source = engine.create_session()?;
+            let target = engine.create_session()?;
+            engine.generate_in_session(source, request([0], 2))?;
+            let tokens = engine.native_sessions[&source].tokens.clone();
+            let position = SessionPosition::new(tokens.len());
+            let plan = engine.prepare_session_fork(source, position)?;
+            let version = engine.native_sessions[&source].commit_version;
+            let baseline = engine.native_session.as_mut().unwrap().snapshot_past()?;
+            let required = engine
+                .native_session
+                .as_mut()
+                .unwrap()
+                .has_semantic_node_state()?;
+            assert_eq!(required, fixture == "tiny-native-random-state");
+            let memory = engine.governor.memory().clone();
+            let pressure = super::super::native_session_snapshot::reserve(
+                &memory,
+                engine.governor.snapshot().host_ram.headroom,
+            )?;
+            let identity = crate::native_decode::NativeLogicalStateIdentity {
+                session_id: target,
+                generation: engine.native_sessions[&target].generation,
+            };
+            let switched = engine
+                .prepare_native_semantic_owner(NativeSessionTarget::Conversation(target), identity);
+            if required {
+                assert!(
+                    format!("{:#}", switched.unwrap_err())
+                        .contains("admit dormant Native owner state")
+                );
+                assert_eq!(engine.native_active_session, Some(source));
+            } else {
+                assert_eq!(switched?, Some(false));
+                assert_eq!(engine.native_active_session, Some(target));
+                assert!(engine.native_sessions[&source].retained_execution.is_none());
+                assert!(
+                    engine.prepare_session_fork(source, position).is_err(),
+                    "an absent advisory capsule must not be replaced with replay during fork preparation"
+                );
+            }
+            assert_eq!(engine.native_sessions[&source].commit_version, version);
+            assert_eq!(
+                engine.native_sessions[&source].tokens.as_slice(),
+                tokens.as_slice()
+            );
+            drop(pressure);
+            if required {
+                let actual = engine.native_session.as_mut().unwrap().snapshot_past()?;
+                assert_eq!(actual.host_contents(), baseline.host_contents());
+                assert_eq!(actual.semantic_contents(), baseline.semantic_contents());
+            }
+            let child = engine.fork_session(plan)?;
+            let expected = engine.generate_in_session(source, request(&tokens, 2))?;
+            let actual = engine.generate_in_session(child, request(&tokens, 2))?;
+            assert_eq!(actual.token_ids, expected.token_ids);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_core_fork_required_owner_admission_failure_preserves_whole_request_boundary()
+    -> anyhow::Result<()> {
+        use crate::pipeline::StreamingGenerationControl;
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor;
+        let original = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-native-random-state");
+        let directory = tempfile::tempdir()?;
+        for name in ["model.onnx.textproto", "tokenizer.json"] {
+            std::fs::copy(original.join(name), directory.path().join(name))?;
+        }
+        let mut metadata: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(
+            original.join("inference_metadata.yaml"),
+        )?)?;
+        metadata["model"]["max_sequence_length"] = serde_yaml::Value::Number(1024.into());
+        metadata["pipeline"]["workflow"]["inputs"]["package.sequence_capacity"]["default"] =
+            serde_yaml::Value::Number(1024.into());
+        std::fs::write(
+            directory.path().join("inference_metadata.yaml"),
+            serde_yaml::to_string(&metadata)?,
+        )?;
+        fn make_engine(path: &Path) -> anyhow::Result<Engine> {
+            Engine::from_dir(
+                path,
+                EngineConfig {
+                    decode_backend: EngineDecodeBackend::Native,
+                    native_device: Some(crate::NativeDecodeDevice::Cpu),
+                    limits: ResourceLimits {
+                        host_ram_limit: ResourceLimit::Bytes(1024 * 1024),
+                        ..ResourceLimits::default()
+                    },
+                    ..EngineConfig::default()
+                },
+            )
+        }
+        for streaming in [false, true] {
+            let mut engine = make_engine(directory.path())?;
+            let mut reference = make_engine(directory.path())?;
+            let source = engine.create_session()?;
+            let target = engine.create_session()?;
+            let reference_source = reference.create_session()?;
+            let prompt = vec![0; 512];
+            engine.generate_in_session(source, request(&prompt, 2))?;
+            reference.generate_in_session(reference_source, request(&prompt, 2))?;
+            let tokens = engine.native_sessions[&source].tokens.clone();
+            let version = engine.native_sessions[&source].commit_version;
+            let baseline = engine.native_session.as_mut().unwrap().snapshot_past()?;
+            let bytes = engine
+                .native_session
+                .as_mut()
+                .unwrap()
+                .snapshot_reservation_bytes()?;
+            assert!(
+                bytes > 1024,
+                "fixture must make the dormant boundary larger than the next short request's undo"
+            );
+            let memory = engine.governor.memory().clone();
+            let scope = engine.processor_allocation_scope()?;
+            assert_eq!(
+                scope.memory_governor().authority_id(Tier::Host),
+                memory.authority_id(Tier::Host)
+            );
+            let host_before = engine.governor.snapshot().host_ram.used;
+            let headroom = engine.governor.snapshot().host_ram.headroom;
+            let blocker =
+                super::super::native_session_snapshot::reserve(&memory, headroom - bytes / 2)?;
+            let mut emissions = 0;
+            let error = if streaming {
+                engine
+                    .generate_committed_stream_with_tool_policy_callbacks(
+                        Some(target),
+                        request([0], 1),
+                        ToolCallPolicy::Disabled,
+                        StreamingGenerationControl::new(),
+                        None,
+                        Some(&mut |_event| {
+                            emissions += 1;
+                            Ok(())
+                        }),
+                    )
+                    .unwrap_err()
+            } else {
+                engine
+                    .generate_in_session(target, request([0], 1))
+                    .unwrap_err()
+            };
+            assert_eq!(
+                emissions, 0,
+                "denied owner admission must publish no tokens"
+            );
+            assert!(
+                format!("{error:#}").contains("admit dormant Native owner state"),
+                "reach the required dormant-owner admission, not an unrelated early quota: {error:#}"
+            );
+            drop(blocker);
+            assert_eq!(
+                engine.governor.snapshot().host_ram.used,
+                host_before,
+                "denied owner admission refunds its temporary Host ledger grants"
+            );
+            let actual = engine.native_session.as_mut().unwrap().snapshot_past()?;
+            assert_eq!(
+                actual.len(),
+                baseline.len(),
+                "a denied owner capture must not enter a cold abort that resets the previous source"
+            );
+            assert_eq!(actual.host_contents(), baseline.host_contents());
+            assert_eq!(actual.semantic_contents(), baseline.semantic_contents());
+            assert_eq!(engine.native_active_session, Some(source));
+            assert_eq!(
+                engine.native_sessions[&source].tokens.as_slice(),
+                tokens.as_slice()
+            );
+            assert_eq!(engine.native_sessions[&source].commit_version, version);
+            assert!(engine.native_sessions[&target].tokens.is_empty());
+            let expected = reference.generate_in_session(reference_source, request(&tokens, 2))?;
+            let actual = engine.generate_in_session(source, request(&tokens, 2))?;
+            assert_eq!(actual.token_ids, expected.token_ids);
+            engine.generate_in_session(target, request([0], 1))?;
+            let continuation = engine.native_sessions[&source].tokens.clone();
+            let expected =
+                reference.generate_in_session(reference_source, request(&continuation, 2))?;
+            let actual = engine.generate_in_session(source, request(&continuation, 2))?;
+            assert_eq!(
+                actual.token_ids, expected.token_ids,
+                "owner admission retries with restored headroom and the source continues independently"
+            );
         }
         Ok(())
     }
