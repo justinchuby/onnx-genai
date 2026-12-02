@@ -20,7 +20,9 @@
 //! loop iteration) reuses one native session rather than reloading or
 //! re-serializing — observable through [`NativeComponentSet::run_count`].
 //!
-//! The CPU path bridges each boundary through host element bytes. The CUDA path
+//! The CPU path admits input copies through its explicitly registered Host
+//! provider and retains output Tensor owners without copying their Host
+//! payload. The CUDA path
 //! keeps tensors device-resident end-to-end: a device-resident input `Value` is
 //! bound zero-copy into the native session through an external-memory
 //! [`onnx_runtime_session::DeviceIoBinding`], and each device output
@@ -31,6 +33,19 @@
 //! explicit host-materialization boundaries.
 
 use std::collections::{BTreeMap, HashMap};
+mod execution_state;
+mod fork;
+#[cfg(test)]
+mod host_ownership_tests;
+mod identity;
+pub(super) mod portable;
+mod state;
+pub(crate) use execution_state::{
+    NativeGraphExecutionState, NativeMtpPortableLayout, ValidatedNativeMtpPortableLayout,
+};
+pub(crate) use fork::NativeComponentSnapshot;
+pub(crate) use state::ComponentTurn;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -91,7 +106,12 @@ fn native_shape(component: &str, port: &str, shape: &[i64]) -> anyhow::Result<Ve
 /// an actionable diagnostic rather than reading device memory as host bytes.
 /// The CUDA path never routes device inputs through this function — it binds
 /// them zero-copy instead (see [`run_native_component_cuda`]).
-fn value_to_native_tensor(component: &str, port: &str, value: &Value) -> anyhow::Result<Tensor> {
+fn value_to_native_tensor(
+    component: &str,
+    port: &str,
+    value: &Value,
+    allocator: &onnx_runtime_session::HostTensorAllocator,
+) -> anyhow::Result<Tensor> {
     if !value.is_host_resident().with_context(|| {
         format!(
             "native workflow component '{component}' could not classify input '{port}' residency"
@@ -105,7 +125,7 @@ fn value_to_native_tensor(component: &str, port: &str, value: &Value) -> anyhow:
             value.device_id().unwrap_or(-1)
         );
     }
-    host_value_to_tensor(component, port, value)
+    host_value_to_tensor(component, port, value, allocator)
 }
 
 /// Build a native input tensor from a value already known to be host-resident.
@@ -113,13 +133,18 @@ fn value_to_native_tensor(component: &str, port: &str, value: &Value) -> anyhow:
 /// Shared by the CPU path (after its residency guard) and the CUDA path (for the
 /// genuinely host inputs it feeds through `run_with_device_bindings`'s host
 /// input slot, e.g. token ids that originate on the host).
-fn host_value_to_tensor(component: &str, port: &str, value: &Value) -> anyhow::Result<Tensor> {
+fn host_value_to_tensor(
+    component: &str,
+    port: &str,
+    value: &Value,
+    allocator: &onnx_runtime_session::HostTensorAllocator,
+) -> anyhow::Result<Tensor> {
     let dtype = ir_dtype_from_ort(value.dtype());
     let shape = native_shape(component, port, value.shape())?;
-    let bytes = value.to_raw_bytes().with_context(|| {
+    let bytes = value.as_raw_bytes().with_context(|| {
         format!("native workflow component '{component}' could not read input '{port}' bytes")
     })?;
-    Tensor::from_raw(dtype, shape, &bytes).with_context(|| {
+    allocator.from_raw(dtype, shape, bytes).with_context(|| {
         format!(
             "native workflow component '{component}' could not build input tensor for port \
              '{port}'"
@@ -129,35 +154,59 @@ fn host_value_to_tensor(component: &str, port: &str, value: &Value) -> anyhow::R
 
 /// Bridge a host-accessible native output tensor back into a workflow value.
 ///
-/// A host-accessible tensor is bridged through its element bytes. A
+/// A uniquely writable contiguous Host tensor transfers its owning buffer.
+/// Borrowed, shared or strided outputs are materialized through their original
+/// allocator before a workflow value may refill their bytes. A
 /// device-resident output is **not** read as host bytes here (`Tensor::as_bytes`
 /// is documented host-only and would be unsound): on the CUDA path a
 /// device-resident output is instead wrapped zero-copy into an owning `Value`
 /// by [`device_tensor_to_value`]. Reaching the guard below therefore means a
 /// device tensor surfaced on a path that cannot own it (the CPU path), so it
 /// fails closed rather than reading device memory as host bytes.
-fn native_tensor_to_value(component: &str, port: &str, tensor: &Tensor) -> anyhow::Result<Value> {
-    if !tensor.device().is_host_accessible() {
-        anyhow::bail!(
-            "native workflow component '{component}' produced a device-resident output '{port}' \
-             on device {:?} on a path that bridges through host bytes; run this workflow on a CUDA \
-             native device (which keeps the output device-resident) or the ORT backend.",
-            tensor.device()
-        );
-    }
+fn native_tensor_to_value(component: &str, port: &str, tensor: Tensor) -> anyhow::Result<Value> {
+    anyhow::ensure!(
+        tensor.device().is_host_accessible(),
+        "native workflow component '{component}' output '{port}' is on {:?}; use its device-owning value boundary rather than implicit Host transfer",
+        tensor.device()
+    );
     let dtype = ort_dtype_from_ir(component, port, tensor.dtype)?;
-    let shape: Vec<i64> = tensor.shape.iter().map(|&dim| dim as i64).collect();
-    Value::from_raw_bytes(tensor.as_bytes().to_vec(), &shape, dtype).with_context(|| {
-        format!(
-            "native workflow component '{component}' could not publish output '{port}' into the \
-             value pool"
-        )
-    })
+    let tensor = tensor.into_owned_host_contiguous()
+        .with_context(|| format!("materialize exclusively writable Native component '{component}' output '{port}' through its original Host allocator"))?;
+    let shape = tensor.shape.iter().map(|&dim| i64::try_from(dim))
+        .collect::<Result<Vec<_>, _>>()
+        .with_context(|| format!("Native component '{component}' output '{port}' shape exceeds workflow int64 geometry"))?;
+    let elements = onnx_runtime_ir::checked_numel(&tensor.shape).with_context(|| {
+        format!("Native component '{component}' output '{port}' element count overflows")
+    })?;
+    if elements == 0 {
+        return Value::from_raw_bytes(Vec::new(), &shape, dtype).map_err(anyhow::Error::from);
+    }
+    let bytes = elements.checked_mul(dtype.size_of()).with_context(|| {
+        format!("Native component '{component}' output '{port}' byte count overflows")
+    })?;
+    anyhow::ensure!(
+        bytes <= tensor.as_bytes().len(),
+        "Native component '{component}' output '{port}' backing is shorter than its declared shape; correct the provider output layout"
+    );
+    anyhow::ensure!(
+        dtype != DataType::Bool || tensor.as_bytes()[..bytes].iter().all(|&value| value <= 1),
+        "Native component '{component}' output '{port}' has invalid Bool bits; correct the provider's canonical zero/one output contract"
+    );
+    let pointer = tensor.as_bytes().as_ptr().cast_mut().cast();
+    let memory = onnx_genai_ort::MemoryInfo::cpu()?;
+    // SAFETY: the validated contiguous Host tensor owns at least `bytes`
+    // initialized uniquely writable bytes at pointer. Value retains this tensor
+    // (and its original funding) until its final alias is dropped. Native
+    // component inputs are copied through their destination allocator, so a
+    // later mutable execution cannot mutate this retained output owner.
+    unsafe { Value::from_external_memory_with_owner(pointer, bytes, &shape, dtype, &memory, Box::new(tensor)) }
+        .with_context(|| format!("retain Native component '{component}' output '{port}' with its original Host allocation owner"))
 }
 
 /// One native component graph plus the output port names it publishes.
 struct NativeComponent {
     session: InferenceSession,
+    host_allocator: onnx_runtime_session::HostTensorAllocator,
     output_names: Vec<String>,
 }
 
@@ -166,6 +215,10 @@ struct NativeComponent {
 /// for the life of the [`WorkflowRuntime`], so a component invoked once per loop
 /// iteration reuses one session.
 pub(crate) struct NativeComponentSet {
+    execution_state_origin: Arc<()>,
+    pub(super) portable_identity: Option<[u8; 32]>,
+    semantic_owners: state::ComponentSemanticOwners,
+    semantic_payload_scope: Option<crate::ProcessorAllocationScope>,
     components: HashMap<String, NativeComponent>,
     device_label: String,
     /// CUDA device ordinal when the resolved native device is CUDA; `None` for
@@ -184,6 +237,26 @@ pub(crate) struct NativeComponentSet {
 }
 
 impl NativeComponentSet {
+    pub(crate) fn bind_semantic_payload_scope(
+        &mut self,
+        scope: crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.semantic_payload_scope.is_none(),
+            "workflow semantic payload scope is already bound; retain its actual Host/process owner"
+        );
+        self.semantic_payload_scope = Some(scope);
+        Ok(())
+    }
+    pub(super) fn semantic_payload_scope(
+        &self,
+    ) -> anyhow::Result<&crate::ProcessorAllocationScope> {
+        anyhow::ensure!(
+            self.semantic_owners.enabled,
+            "workflow semantic payload ownership is not supported by this provider profile; select Native CPU or supply explicit device participants"
+        );
+        self.semantic_payload_scope.as_ref().context("Native workflow semantic state requires its actual Host/process allocation scope; bind the component governor before snapshot or owner switching")
+    }
     /// Prefer an actual component domain matching the caller's physical Host
     /// books and process manager. A foreign domain is left explicit so the
     /// caller can apply its existing externally-funded Host staging policy.
@@ -193,9 +266,8 @@ impl NativeComponentSet {
         manager: &onnx_runtime_memory_governor::ProcessMemoryManager,
     ) -> anyhow::Result<Option<onnx_runtime_session::HostTensorAllocator>> {
         let mut foreign = None;
-        for (name, component) in &self.components {
-            let allocator = crate::native_decode::host_tensors_for_session(&component.session)
-                .with_context(|| format!("resolve processor Host allocation from Native workflow component '{name}'; inspect its configured execution provider and Host memory resources"))?;
+        for component in self.components.values() {
+            let allocator = component.host_allocator.clone();
             if allocator
                 .host_payload_funding()
                 .is_some_and(|funding| funding.matches(authority, manager))
@@ -226,7 +298,7 @@ impl NativeComponentSet {
         let mut components = HashMap::with_capacity(model_paths.len());
         for (component, path) in model_paths {
             let files = graph_weights.for_graph(path)?;
-            let session = load_native_component(
+            let (session, host_allocator) = load_native_component(
                 component,
                 path,
                 files.map_or(&[][..], |files| files.containers.as_slice()),
@@ -239,12 +311,20 @@ impl NativeComponentSet {
                 component.clone(),
                 NativeComponent {
                     session,
+                    host_allocator,
                     output_names,
                 },
             );
         }
         Ok(Self {
+            execution_state_origin: Arc::new(()),
+            portable_identity: None,
+            semantic_owners: state::ComponentSemanticOwners::new(matches!(
+                device,
+                NativeDecodeDevice::Cpu
+            )),
             components,
+            semantic_payload_scope: None,
             device_label: native_device_label(device),
             cuda_ordinal: native_cuda_ordinal(device),
             run_count: 0,
@@ -347,19 +427,21 @@ impl NativeComponentSet {
     }
 }
 
-/// CPU path: bridge every tensor through host bytes.
+/// CPU path: admit input copies through the actual session allocator and
+/// transfer output tensor ownership into immutable workflow values.
 fn run_native_component_host(
     component: &str,
     native: &mut NativeComponent,
     resolved: &[(&str, &Value)],
     observation: Option<&super::execution_observation::ProviderObservation>,
 ) -> anyhow::Result<Vec<(String, Value)>> {
+    let allocator = &native.host_allocator;
     let inputs = resolved
         .iter()
         .map(|(port, value)| {
             Ok((
                 (*port).to_string(),
-                value_to_native_tensor(component, port, value)?,
+                value_to_native_tensor(component, port, value, allocator)?,
             ))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -387,7 +469,7 @@ fn run_native_component_host(
     native
         .output_names
         .iter()
-        .zip(outputs.iter())
+        .zip(outputs)
         .map(|(name, tensor)| {
             Ok((
                 name.clone(),
@@ -461,7 +543,7 @@ fn run_native_component_cuda(
         if host_resident {
             host_inputs.push((
                 (*port).to_string(),
-                host_value_to_tensor(component, port, value)?,
+                host_value_to_tensor(component, port, value, &native.host_allocator)?,
             ));
             continue;
         }
@@ -713,7 +795,7 @@ fn device_tensor_to_value(
     use onnx_genai_ort::MemoryInfo;
 
     if tensor.device().is_host_accessible() {
-        return native_tensor_to_value(component, port, &tensor);
+        return native_tensor_to_value(component, port, tensor);
     }
     let dtype = ort_dtype_from_ir(component, port, tensor.dtype)?;
     let shape: Vec<i64> = tensor.shape.iter().map(|&dim| dim as i64).collect();
@@ -782,13 +864,14 @@ fn load_native_component(
     device: &NativeDecodeDevice,
     cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
     mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
-) -> anyhow::Result<InferenceSession> {
+) -> anyhow::Result<(InferenceSession, onnx_runtime_session::HostTensorAllocator)> {
     let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(
         onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(cpu_resources)
             .with_context(|| {
                 format!("initialize CPU fallback resources for workflow component '{component}'")
             })?,
     );
+    let host_allocator = onnx_runtime_session::HostTensorAllocator::new(Arc::clone(&cpu))?;
     let mut builder = InferenceSession::builder()
         .model(path)
         .fallback_execution_provider(Arc::clone(&cpu));
@@ -850,32 +933,55 @@ fn load_native_component(
                 .execution_provider(Arc::new(ep));
         }
     }
-    builder.build().with_context(|| {
+    let session = builder.build().with_context(|| {
         format!(
             "native workflow backend failed to load component '{component}' from '{}'. If this \
              component uses operators the native backend does not implement, run the workflow on \
              the ORT backend (decode_backend = Ort / ONNX_GENAI_BACKEND=ort).",
             path.display()
         )
-    })
+    })?;
+    Ok((session, host_allocator))
 }
 
 /// One admitted native MTP graph. Decode/KV state belongs to each proposer;
 /// the shared executor serializes access to the session's workspace caches.
 pub(crate) struct NativeMtpHead {
-    components: std::sync::Mutex<NativeComponentSet>,
+    components: std::sync::Mutex<NativeMtpPhysical>,
+    initial_state: std::sync::OnceLock<NativeGraphExecutionState>,
     io: onnx_genai_ort::GraphIoMetadata,
     cuda_ordinal: Option<u32>,
+    portable_identity: Option<[u8; 32]>,
+}
+struct NativeMtpPhysical {
+    components: NativeComponentSet,
+    at_declared_initial: bool,
+    completed_executions: u64,
+    // Last: live kernels and component owners drop before imported metadata grants.
+    portable_funding: Option<Arc<execution_state::MtpPortableFunding>>,
+}
+impl std::ops::Deref for NativeMtpPhysical {
+    type Target = NativeComponentSet;
+    fn deref(&self) -> &Self::Target {
+        &self.components
+    }
+}
+impl std::ops::DerefMut for NativeMtpPhysical {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.components
+    }
 }
 impl NativeMtpHead {
     pub(crate) fn load(
         path: &Path,
+        package_root: &Path,
         graph_weights: &crate::keyed_weights::GraphWeightFiles,
         device: &NativeDecodeDevice,
         resources: onnx_runtime_ep_cpu::CpuMemoryResources,
         mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+        portable_files: bool,
     ) -> anyhow::Result<Arc<Self>> {
-        let components = NativeComponentSet::load(
+        let mut components = NativeComponentSet::load(
             &BTreeMap::from([("mtp_head".into(), path.to_owned())]),
             graph_weights,
             device,
@@ -901,12 +1007,145 @@ impl NativeMtpHead {
             convert(compiled.inputs())?,
             convert(compiled.outputs())?,
         );
+        // Fix the actual head graph and external/keyed artifacts at load, never
+        // re-read mutable package paths when exporting an execution boundary.
+        let portable_identity = if portable_files {
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            crate::state_identity::part(&mut hash, b"nxrt.native-mtp-state.v1/model-precision");
+            crate::state_identity::hash_model_artifacts(
+                &mut hash,
+                path,
+                package_root,
+                compiled.graph(),
+                graph_weights,
+            )
+            .context(
+                "fix Native MTP portable identity from its loaded graph and weight artifacts",
+            )?;
+            Some(hash.finalize().into())
+        } else {
+            None
+        };
+        components.portable_identity = portable_identity;
         Ok(Arc::new(Self {
+            portable_identity,
             cuda_ordinal: components.cuda_ordinal(),
-            components: std::sync::Mutex::new(components),
+            components: std::sync::Mutex::new(NativeMtpPhysical {
+                components,
+                at_declared_initial: true,
+                completed_executions: 0,
+                portable_funding: None,
+            }),
+            initial_state: std::sync::OnceLock::new(),
             io,
         }))
     }
+    fn locked_components(&self) -> anyhow::Result<std::sync::MutexGuard<'_, NativeMtpPhysical>> {
+        self.components.lock().map_err(|_| anyhow::anyhow!(
+            "Native MTP component lock was poisoned; reload the owning model before snapshot or generation"
+        ))
+    }
+
+    /// Bind the actual Engine books and preserve one funded, immutable declared
+    /// initial boundary. In particular, stateless heads need no per-turn cache
+    /// allocation merely to prove their empty semantic inventory.
+    pub(crate) fn bind_semantic_payload_scope(
+        &self,
+        scope: crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<()> {
+        let mut components = self.locked_components()?;
+        components.bind_semantic_payload_scope(scope)?;
+        if components.semantic_owners.enabled {
+            let initial = components.initial_execution_state()?;
+            self.initial_state.set(initial).map_err(|_| anyhow::anyhow!(
+                "Native MTP initial boundary is already bound; retain the original provider and Host authority instead of rebinding this head"
+            ))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_semantic_host_authority(
+        &self,
+        memory: &dyn onnx_runtime_memory_governor::MemoryGovernor,
+    ) -> anyhow::Result<()> {
+        let components = self.locked_components()?;
+        let actual = components
+            .semantic_payload_scope()?
+            .memory_governor()
+            .authority_id(onnx_runtime_memory_api::Tier::Host);
+        let expected = memory.authority_id(onnx_runtime_memory_api::Tier::Host);
+        anyhow::ensure!(
+            actual == expected,
+            "MTP semantic participant uses Host authority {actual:?}, but pressure is applied to {expected:?}; use the actual allocation domain"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn poison_execution_state(&self, reason: String) -> anyhow::Result<()> {
+        let mut physical = self.locked_components()?;
+        physical.at_declared_initial = false;
+        physical.semantic_owners.poisoned = Some(reason);
+        Ok(())
+    }
+
+    pub(crate) fn supports_execution_state(&self) -> bool {
+        self.initial_state.get().is_some()
+    }
+
+    pub(crate) fn has_semantic_execution_state(&self) -> anyhow::Result<bool> {
+        self.locked_components()?.has_semantic_execution_state()
+    }
+
+    pub(crate) fn initial_execution_state(&self) -> anyhow::Result<NativeGraphExecutionState> {
+        self.initial_state.get().cloned().context(
+            "Native MTP has no admitted complete Host initial boundary; select a supported provider and bind the owning Engine allocation scope before restoring a logical proposer"
+        )
+    }
+
+    pub(crate) fn capture_execution_state(&self) -> anyhow::Result<NativeGraphExecutionState> {
+        let mut components = self.locked_components()?;
+        components.require_execution_boundary()?;
+        if components.portable_funding.is_none()
+            && (components.at_declared_initial || !components.has_semantic_execution_state()?)
+        {
+            self.initial_execution_state()
+        } else {
+            let funding = components.portable_funding.clone();
+            let mut saved = components.capture_execution_state()?;
+            saved.retain_portable_funding(funding)?;
+            Ok(saved)
+        }
+    }
+
+    pub(crate) fn validate_execution_state(
+        &self,
+        state: &NativeGraphExecutionState,
+    ) -> anyhow::Result<()> {
+        self.locked_components()?.validate_execution_state(state)
+    }
+
+    pub(crate) fn restore_execution_state(
+        &self,
+        state: &NativeGraphExecutionState,
+    ) -> anyhow::Result<()> {
+        let mut physical = self.locked_components()?;
+        physical.at_declared_initial = false;
+        physical.restore_execution_state(state)?;
+        physical.portable_funding = state.portable_funding();
+        physical.at_declared_initial = self
+            .initial_state
+            .get()
+            .is_some_and(|initial| initial.shares_execution_boundary(state));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn completed_executions(&self) -> anyhow::Result<u64> {
+        Ok(self.locked_components()?.completed_executions)
+    }
+
     pub(crate) fn executor(self: &Arc<Self>) -> Box<dyn onnx_genai_ort::MtpHeadExecution> {
         Box::new(NativeMtpExecution {
             head: Arc::clone(self),
@@ -945,9 +1184,18 @@ impl onnx_genai_ort::MtpHeadExecution for NativeMtpExecution {
                 "native MTP workspace lock was poisoned; rebuild the head session".into(),
             )
         })?;
+        if let Some(reason) = &components.semantic_owners.poisoned {
+            return Err(onnx_genai_ort::OrtError::InvalidArgument(format!(
+                "Native MTP physical state is poisoned after rollback failure: {reason}; reload the model before executing another proposal"
+            )));
+        }
+        components.at_declared_initial = false;
+        let next_execution = components.completed_executions.checked_add(1)
+            .ok_or_else(|| mtp_backend_error("MTP head execution", anyhow::anyhow!("Native MTP execution counter exhausted; reload the head before another proposal")))?;
         let produced = components
             .run_component("mtp_head", inputs, &BTreeMap::new(), &BTreeMap::new(), None)
             .map_err(|error| mtp_backend_error("MTP head execution", error))?;
+        components.completed_executions = next_execution;
         let mut by_name: HashMap<_, _> = produced.into_iter().collect();
         self.output_names().iter().map(|name| by_name.remove(name).ok_or_else(|| onnx_genai_ort::OrtError::InvalidArgument(format!("native MTP head did not produce declared output '{name}'; repair the graph output mapping")))).collect()
     }
@@ -1040,10 +1288,12 @@ mod mtp_execution_tests {
         manager.set_process_limit(Tier::Host, mapped - 1)?;
         let failure = match NativeMtpHead::load(
             &path,
+            path.parent().context("fixture graph package root")?,
             &crate::keyed_weights::GraphWeightFiles::default(),
             &NativeDecodeDevice::Cpu,
             resources.clone(),
             Some(Arc::clone(&admission)),
+            false,
         ) {
             Ok(_) => {
                 anyhow::bail!("MTP head mapping must pay its full backing capacity before load")
@@ -1065,16 +1315,19 @@ mod mtp_execution_tests {
         manager.set_process_limit(Tier::Host, 16 * 1024 * 1024)?;
         let head = NativeMtpHead::load(
             &path,
+            path.parent().context("fixture graph package root")?,
             &crate::keyed_weights::GraphWeightFiles::default(),
             &NativeDecodeDevice::Cpu,
             resources,
             Some(admission),
+            false,
         )?;
         let weak = Arc::downgrade(&head);
         let mut native =
             MtpDecodeSession::from_executor(head.executor(), MtpDecodeOptions::default())?;
         let reference_head = NativeMtpHead::load(
             &source,
+            source.parent().context("fixture graph package root")?,
             &crate::keyed_weights::GraphWeightFiles::default(),
             &NativeDecodeDevice::Cpu,
             // Compare storage policies under the same numerical execution
@@ -1082,6 +1335,7 @@ mod mtp_execution_tests {
             onnx_runtime_ep_cpu::CpuMemoryResources::default()
                 .with_cache_retention(onnx_runtime_ep_cpu::CpuCacheRetention::new(false)),
             None,
+            false,
         )?;
         let mut reference = MtpDecodeSession::from_executor(
             reference_head.executor(),
@@ -1166,10 +1420,12 @@ mod mtp_execution_tests {
             ] {
                 let head = NativeMtpHead::load(
                     path,
+                    path.parent().context("fixture graph package root")?,
                     &bindings,
                     &NativeDecodeDevice::Cpu,
                     onnx_runtime_ep_cpu::CpuMemoryResources::default(),
                     None,
+                    false,
                 )?;
                 sessions.push(MtpDecodeSession::from_executor(
                     head.executor(),
@@ -1239,10 +1495,12 @@ mod mtp_execution_tests {
         ] {
             let head = NativeMtpHead::load(
                 &path,
+                path.parent().context("fixture graph package root")?,
                 &crate::keyed_weights::GraphWeightFiles::default(),
                 &NativeDecodeDevice::Cpu,
                 onnx_runtime_ep_cpu::CpuMemoryResources::default(),
                 None,
+                false,
             )?;
             let mut native = MtpDecodeSession::from_executor(head.executor(), options.clone())?;
             let h = native.signature().hidden_size;

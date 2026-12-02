@@ -1082,6 +1082,18 @@ impl WorkflowNodeHost for StagedOutputObserverHost<'_> {
     }
 }
 
+/// A semantic workflow turn committed before transport delivery failed. The
+/// token count is the actual committed output, never a turn-version estimate.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "workflow output delivery failed after semantic commit for {committed_tokens} token(s); committed state remains durable and this partial delivery will not be replayed automatically: {source}"
+)]
+pub struct CommittedOutputDeliveryError {
+    pub committed_tokens: usize,
+    #[source]
+    pub source: anyhow::Error,
+}
+
 /// Run a package's declared generation loop to completion.
 ///
 /// The one drive. The loop bound, the liveness predicate, the carried state and
@@ -1380,6 +1392,12 @@ pub(crate) fn run_declared_generation(
                 token_id,
                 text: token_text.clone(),
                 finish_reason: (index + 1 == token_ids.len()).then(|| finish_reason.clone()),
+            })
+            .map_err(|source| {
+                anyhow::Error::new(CommittedOutputDeliveryError {
+                    committed_tokens: token_ids.len(),
+                    source: source.context(format!("callback failed at token {index}")),
+                })
             })?;
         }
     }

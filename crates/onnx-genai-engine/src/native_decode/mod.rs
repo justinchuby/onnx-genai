@@ -29,7 +29,7 @@ mod csa;
 mod cuda;
 mod hidden;
 mod io;
-use hidden::NativeHidden;
+use hidden::NativeConditioningOutputs;
 mod kv_commit;
 mod load;
 mod paged_gqa;
@@ -43,9 +43,14 @@ pub use request_bindings::{
     NativeConditioningIdentity, NativeRequestBindingScope, NativeRequestBindings,
     NativeRequestInputValues,
 };
+pub(crate) mod node_state;
+pub(crate) use node_state::NativeNodeState;
+mod past_state;
+use past_state::{NativePastMap, PendingPastMap};
+mod snapshot_descriptors;
 mod state_file;
 mod stream_cursor;
-pub(crate) use state_file::DecodedState;
+pub(crate) use state_file::NativePastPortableLayout;
 pub use state_file::NativeStateFileLimits;
 pub(crate) use stream_cursor::{NativeGenerationCursor, NativeQuantumContinuation};
 mod tensor;
@@ -134,8 +139,10 @@ pub struct NativeDecodeCudaOptions {
 
 /// Stateful decoder-with-past adapter over the pure-Rust native runtime.
 pub struct NativeDecodeSession {
+    target_verification: onnx_genai_metadata::TargetVerification,
     physical_output_origin: Arc<()>,
     cpu_owner_isolation: bool,
+    semantic_payload_scope: Option<crate::ProcessorAllocationScope>,
     session: InferenceSession,
     pub(crate) state_identity: Option<[u8; 32]>,
     step_inputs: Vec<NativeStepInputBinding>,
@@ -146,6 +153,7 @@ pub struct NativeDecodeSession {
     conditioning_identity: Option<NativeConditioningIdentity>,
     logits: String,
     hidden_output: Option<String>,
+    conditioning_outputs: Arc<[String]>,
     kv_inputs: Vec<String>,
     present_to_past: HashMap<String, String>,
     /// Resolved CSA/HCA record transitions whose growth axis is a
@@ -166,12 +174,12 @@ pub struct NativeDecodeSession {
     /// operation refusals all consume this same authority.
     compressed_state: csa::CompressedStatePlan,
     compressed_state_stats: CompressedStatePathStats,
-    past: HashMap<String, Tensor>,
+    past: NativePastMap,
     cuda: Option<DecodeCudaState>,
     cpu_kv: Option<DecodeCpuKvState>,
     trace: TraceContext,
     pub(crate) current_len: usize,
-    last_hidden: Option<NativeHidden>,
+    last_conditioning: Option<NativeConditioningOutputs>,
     uses_decode_pool: bool,
     has_plugin_fused: bool,
     /// Coordinate rank of the `position_ids` input, derived from the graph's
@@ -215,6 +223,8 @@ pub struct NativeDecodeSession {
     fail_past_restores: usize,
     #[cfg(test)]
     fail_rewind_after: Option<usize>,
+    // Last: imported maps/conditioning and executor backing release before grants.
+    snapshot_funding: Option<Arc<NativeSnapshotFunding>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,15 +347,97 @@ pub struct CompressedStatePathStats {
 /// own matching input owners before reuse. The snapshot does not retain those
 /// potentially large input payloads merely to keep an address-based cache key.
 pub(crate) struct NativePastSnapshot {
-    past: HashMap<String, Tensor>,
+    node_states: Vec<node_state::NativeNodeState>,
+    past: NativePastMap,
     len: usize,
     bytes: u64,
-    last_hidden: Option<NativeHidden>,
+    last_conditioning: Option<NativeConditioningOutputs>,
     cpu_kv: Option<cpu::CpuKvSnapshot>,
     conditioning_identity: Option<NativeConditioningIdentity>,
+    snapshot_descriptors: NativeSnapshotDescriptors,
+    // Last: every parsed descriptor and payload owner precedes its grants.
+    snapshot_funding: Option<Arc<NativeSnapshotFunding>>,
+    descriptor_scope: crate::ProcessorAllocationScope,
+    newly_admitted_funding_bytes: u64,
 }
 
+enum NativeSnapshotDescriptors {
+    Intrinsic(Arc<crate::ProcessorExternalAdmission>),
+    Imported { _funding: Arc<NativeReadFunding> },
+}
+impl NativeSnapshotDescriptors {
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Intrinsic(owner) => owner.bytes(),
+            Self::Imported { .. } => 0,
+        }
+    }
+}
+
+pub(crate) struct NativeReadFunding {
+    // This mandatory read-container allowance is not a replaceable capture quota.
+    _container: Arc<onnx_runtime_memory_governor::MemoryLease>,
+    _canonical_metadata: Option<Arc<onnx_runtime_memory_governor::MemoryLease>>,
+    _generated_metadata: Option<Arc<onnx_runtime_memory_governor::MemoryLease>>,
+    _parsed_metadata: Arc<onnx_runtime_memory_governor::MemoryLease>,
+}
+pub(crate) struct NativeSnapshotFunding {
+    _legacy_snapshot_quota: Option<Arc<onnx_runtime_memory_governor::MemoryLease>>,
+    // Shared imported backing keeps this single original read owner, never an
+    // operation-history chain. Further read-quota reconciliation is explicit.
+    _read: Option<Arc<NativeReadFunding>>,
+    _metadata: Option<SnapshotFundingCredit>,
+}
+
+/// Non-clone proof for exactly one new Funding Arc and one new lease Arc.
+pub(crate) struct SnapshotFundingCredit(crate::ProcessorExternalAdmission);
+
 impl NativePastSnapshot {
+    /// Every sealed capture/read factory funds this complete value header.
+    pub(crate) const fn descriptor_header_bytes() -> usize {
+        std::mem::size_of::<Self>()
+    }
+    /// A complete capture deep-copies maps, tensor shapes/data, CPU rows and
+    /// semantic-node containers. Its fresh quota replaces the prior quota;
+    /// independently shared metadata grants still survive with their backing.
+    pub(crate) fn prepare_snapshot_funding_credit(&self) -> anyhow::Result<SnapshotFundingCredit> {
+        let bytes = std::mem::size_of::<NativeSnapshotFunding>()
+            + std::mem::size_of::<onnx_runtime_memory_governor::MemoryLease>()
+            + 4 * std::mem::size_of::<usize>();
+        Ok(SnapshotFundingCredit(self.descriptor_scope.reserve_external(u64::try_from(bytes)?, crate::ProcessorAllocationRole::SemanticState)
+            .context("admit fresh Native snapshot funding/lease wrappers before installing executable state")?))
+    }
+    pub(crate) fn descriptor_scope(&self) -> &crate::ProcessorAllocationScope {
+        &self.descriptor_scope
+    }
+    pub(crate) fn retain_snapshot_lease(
+        &mut self,
+        credit: SnapshotFundingCredit,
+        lease: onnx_runtime_memory_governor::MemoryLease,
+    ) {
+        let read = self
+            .snapshot_funding
+            .as_ref()
+            .and_then(|funding| funding._read.clone());
+        self.newly_admitted_funding_bytes = credit.0.bytes();
+        self.snapshot_funding = Some(Arc::new(NativeSnapshotFunding {
+            _legacy_snapshot_quota: Some(Arc::new(lease)),
+            _read: read,
+            _metadata: Some(credit),
+        }));
+    }
+
+    pub(crate) fn tensor_state_entries(&self) -> usize {
+        self.past.len() + self.cpu_kv.as_ref().map_or(0, |state| state.entries.len())
+    }
+    pub(crate) fn semantic_state_entries(&self) -> usize {
+        self.node_states.len()
+    }
+    pub(crate) fn hidden_state_elements(&self) -> usize {
+        self.last_conditioning
+            .as_ref()
+            .map_or(0, |hidden| hidden.values().len())
+    }
     pub(crate) fn conditioning_identity(&self) -> Option<NativeConditioningIdentity> {
         self.conditioning_identity
     }
@@ -368,6 +460,13 @@ impl NativePastSnapshot {
             .collect()
     }
     #[cfg(test)]
+    pub(crate) fn semantic_contents(&self) -> Vec<(String, Vec<u8>)> {
+        self.node_states
+            .iter()
+            .map(|state| (state.schema.clone(), state.payload.to_vec()))
+            .collect()
+    }
+    #[cfg(test)]
     pub(crate) fn cpu_kv_snapshot(&self) -> Option<&cpu::CpuKvSnapshot> {
         self.cpu_kv.as_ref()
     }
@@ -376,6 +475,25 @@ impl NativePastSnapshot {
     }
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
+    }
+    /// Per-capsule payload plus its newly copied intrinsic descriptor owner.
+    /// Shared imported metadata/legacy quotas are not unique process RSS.
+    pub(crate) fn retained_bytes(&self) -> anyhow::Result<u64> {
+        let past_descriptors = self.past.descriptor_bytes()?;
+        self.bytes
+            .checked_add(self.snapshot_descriptors.bytes())
+            .and_then(|bytes| bytes.checked_add(past_descriptors))
+            .and_then(|bytes| bytes.checked_add(self.newly_admitted_funding_bytes))
+            .context("Native retained payload/descriptor bytes overflow; reduce the retained state")
+    }
+    pub(crate) fn reservation_bytes(&self) -> anyhow::Result<u64> {
+        let semantic = self.node_states.iter().try_fold(0_u64, |sum, state| {
+            sum.checked_add(u64::try_from(state.payload.len())?)
+                .context("Native semantic payload byte accounting overflow")
+        })?;
+        self.bytes
+            .checked_sub(semantic)
+            .context("Native semantic payload exceeds complete retained snapshot bytes")
     }
 }
 
@@ -394,7 +512,7 @@ impl NativePastSnapshot {
 pub(crate) struct RecurrentStateSnapshot {
     len: usize,
     conditioning_identity: Option<NativeConditioningIdentity>,
-    host: Option<HashMap<String, Tensor>>,
+    host: Option<NativePastMap>,
     /// CUDA fixed-state bindings staged by device→device copies. The snapshot
     /// owns the allocations and their exact providers, so dropping the handle
     /// submits every allocation to provider-fenced deferred release.
@@ -554,6 +672,9 @@ impl NativeDecodeSession {
         &self.physical_output_origin
     }
 
+    pub(crate) fn logits_output_name(&self) -> &str {
+        &self.logits
+    }
     pub(crate) fn inference_session(&self) -> &InferenceSession {
         &self.session
     }
@@ -607,6 +728,18 @@ impl NativeDecodeSession {
     #[cfg(test)]
     pub(crate) fn fail_rewind_after_for_test(&mut self, successful_rewinds: usize) {
         self.fail_rewind_after = Some(successful_rewinds);
+    }
+
+    #[cfg(test)]
+    fn check_rewind_failure_for_test(&mut self) -> anyhow::Result<()> {
+        if let Some(remaining) = self.fail_rewind_after.as_mut() {
+            if *remaining == 0 {
+                self.fail_rewind_after = None;
+                bail!("injected native decoder rewind failure");
+            }
+            *remaining -= 1;
+        }
+        Ok(())
     }
 
     pub fn current_len(&self) -> usize {
@@ -884,8 +1017,9 @@ impl NativeDecodeSession {
         !self.recurrent_past_names().is_empty() || !self.compressed_state.is_empty()
     }
 
-    pub(crate) fn past_snapshot_bytes(&self) -> anyhow::Result<u64> {
-        let past = self.past.values().try_fold(0u64, |sum, tensor| {
+    pub(crate) fn past_snapshot_bytes(&mut self) -> anyhow::Result<u64> {
+        let node_bytes = self.node_state_payload_bytes()?;
+        let past = self.past.values().try_fold(node_bytes, |sum, tensor| {
             sum.checked_add(u64::try_from(tensor.as_bytes().len())?)
                 .context("native state snapshot byte count overflow")
         })?;
@@ -896,42 +1030,38 @@ impl NativeDecodeSession {
                     .map_or(Ok(0), DecodeCpuKvState::snapshot_bytes)?,
             )
             .context("native in-place KV snapshot byte count overflow")?;
-        let hidden = self.last_hidden.as_ref().map_or(0, |hidden| hidden.len());
-        past.checked_add(
-            u64::try_from(hidden)?
-                .checked_mul(4)
-                .context("native hidden-state snapshot byte count overflow")?,
-        )
-        .context("native complete state snapshot byte count overflow")
+        let hidden = self
+            .last_conditioning
+            .as_ref()
+            .map_or(Ok(0), NativeConditioningOutputs::bytes)?;
+        past.checked_add(hidden)
+            .context("native complete state snapshot byte count overflow")
     }
 
-    pub(crate) fn empty_snapshot_memory_bytes(&self) -> anyhow::Result<u64> {
-        let mut result = 0_u64;
-        if let Some(cpu) = &self.cpu_kv {
-            for (pair, shape, _) in cpu.state_layout() {
-                result = result
-                    .checked_add(u64::try_from(
-                        std::mem::size_of::<cpu::CpuKvSnapshotEntry>()
-                            + pair.0.len()
-                            + pair.1.len()
-                            + std::mem::size_of_val(shape)
-                            + 128,
-                    )?)
-                    .context("empty CPU KV snapshot metadata size overflow")?;
-            }
-        }
-        Ok(result)
+    /// Legacy non-semantic buffers/metadata still require the outer snapshot
+    /// lease; each semantic codec payload already owns its exact scope grant.
+    pub(crate) fn snapshot_reservation_bytes(&mut self) -> anyhow::Result<u64> {
+        self.past_snapshot_bytes()?
+            .checked_sub(self.node_state_payload_bytes()?)
+            .context("Native semantic payload exceeds complete snapshot bytes; reload this decoder")
     }
-    pub(crate) fn empty_past_snapshot(&self) -> anyhow::Result<NativePastSnapshot> {
+    pub(crate) fn empty_past_snapshot(&mut self) -> anyhow::Result<NativePastSnapshot> {
         anyhow::ensure!(
             self.supports_past_snapshots(),
             "empty Native snapshots require host-owned state"
         );
+        let descriptor_scope = self.semantic_payload_scope()?.clone();
+        let mut descriptors = self.admit_snapshot_descriptors(true)?;
         let cpu_kv = self
             .cpu_kv
             .as_ref()
             .map(|cpu| -> anyhow::Result<_> {
                 let mut entries = Vec::new();
+                entries
+                    .try_reserve_exact(cpu.state_layout().count())
+                    .context(
+                        "reserve admitted empty Native CPU KV entry descriptors before copying",
+                    )?;
                 for (pair, shape, dtype) in cpu.state_layout() {
                     let blocks = shape[0]
                         .checked_mul(shape[1])
@@ -955,14 +1085,23 @@ impl NativeDecodeSession {
                 })
             })
             .transpose()?;
-        Ok(NativePastSnapshot {
-            past: HashMap::new(),
+        let node_states = self.capture_initial_node_states()?;
+        let bytes = self.initial_node_state_payload_bytes()?;
+        descriptors.audit_parts(&node_states, node_states.capacity(), cpu_kv.as_ref())?;
+        let snapshot = NativePastSnapshot {
+            node_states,
+            past: NativePastMap::empty(),
             len: 0,
-            bytes: 0,
-            last_hidden: None,
+            bytes,
+            last_conditioning: None,
             cpu_kv,
             conditioning_identity: self.conditioning_identity,
-        })
+            snapshot_funding: None,
+            snapshot_descriptors: NativeSnapshotDescriptors::Intrinsic(descriptors.into_owner()),
+            descriptor_scope,
+            newly_admitted_funding_bytes: 0,
+        };
+        Ok(snapshot)
     }
 
     pub(crate) fn snapshot_past(&mut self) -> anyhow::Result<NativePastSnapshot> {
@@ -971,10 +1110,20 @@ impl NativeDecodeSession {
                 "complete native state snapshots require host-owned state; this decoder keeps state on the device"
             );
         }
-        let recurrent = self.recurrent_past_names();
-        if !recurrent.iter().all(|name| self.past.contains_key(name)) {
+        // Validate against borrowed factory metadata without temporary cloned
+        // name sets before descriptor admission.
+        let complete_recurrent = self
+            .session
+            .inputs()
+            .iter()
+            .filter(|meta| self.present_to_past.values().any(|name| name == &meta.name))
+            .filter(|meta| is_recurrent_state_shape(&meta.shape))
+            .all(|meta| self.past.contains_key(&meta.name));
+        if self.current_len > 0 && !complete_recurrent {
             bail!("cannot snapshot recurrent prefix before all recurrent tensors are materialized");
         }
+        let descriptor_scope = self.semantic_payload_scope()?.clone();
+        let mut descriptors = self.admit_snapshot_descriptors(false)?;
         let bytes = self.past_snapshot_bytes()?;
         let allocator = self.session.host_tensor_allocator()?;
         let cpu_kv = self
@@ -982,45 +1131,74 @@ impl NativeDecodeSession {
             .as_mut()
             .map(|cpu| cpu.snapshot(&allocator))
             .transpose()?;
-        let mut past = HashMap::with_capacity(self.past.len());
-        for (name, tensor) in &self.past {
-            past.insert(
-                name.clone(),
-                tensor.try_clone().map_err(anyhow::Error::from)?,
-            );
-        }
-        Ok(NativePastSnapshot {
+        let past = self
+            .past
+            .clone_admitted(Some(self.semantic_payload_scope()?))?;
+        let node_states = self.capture_node_states()?;
+        descriptors.audit_parts(&node_states, node_states.capacity(), cpu_kv.as_ref())?;
+        let snapshot = NativePastSnapshot {
+            node_states,
             past,
             len: self.current_len,
             bytes,
-            last_hidden: self.last_hidden.clone(),
+            last_conditioning: self.last_conditioning.clone(),
             cpu_kv,
             conditioning_identity: self.conditioning_identity,
-        })
+            snapshot_funding: self.snapshot_funding.clone(),
+            snapshot_descriptors: NativeSnapshotDescriptors::Intrinsic(descriptors.into_owner()),
+            descriptor_scope,
+            newly_admitted_funding_bytes: 0,
+        };
+        Ok(snapshot)
     }
 
-    pub(crate) fn restore_past_snapshot(
+    pub(crate) fn validate_past_snapshot(
         &mut self,
         snapshot: &NativePastSnapshot,
     ) -> anyhow::Result<()> {
         self.ensure_full_snapshot_context(snapshot.conditioning_identity)?;
-        if !self.supports_past_snapshots() {
-            bail!(
-                "complete native state snapshots require host-owned state; this decoder keeps state on the device"
-            );
+        self.validate_past_snapshot_payload(snapshot)
+    }
+    fn validate_past_snapshot_payload(
+        &mut self,
+        snapshot: &NativePastSnapshot,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.supports_past_snapshots(),
+            "complete native state snapshots require host-owned state; this decoder keeps state on the device"
+        );
+        self.validate_conditioning_snapshot(snapshot)?;
+        self.validate_node_states(&snapshot.node_states)?;
+        match (self.cpu_kv.as_ref(), snapshot.cpu_kv.as_ref()) {
+            (Some(state), Some(saved)) => {
+                anyhow::ensure!(
+                    saved.logical_len == snapshot.len,
+                    "Native snapshot CPU cursor differs from its token prefix; restore an intact complete boundary"
+                );
+                state.validate_snapshot_layout(saved)?;
+            }
+            (None, None) => {}
+            _ => bail!(
+                "native state snapshot uses a different CPU KV storage mode; restore with the original decoder"
+            ),
         }
-        let mut restored = HashMap::with_capacity(snapshot.past.len());
-        for (name, tensor) in &snapshot.past {
-            restored.insert(
-                name.clone(),
-                tensor.try_clone().map_err(anyhow::Error::from)?,
-            );
-        }
+        Ok(())
+    }
+    pub(crate) fn restore_past_snapshot(
+        &mut self,
+        snapshot: &NativePastSnapshot,
+    ) -> anyhow::Result<()> {
+        self.validate_past_snapshot(snapshot)?;
+        let restored = snapshot
+            .past
+            .clone_admitted(Some(self.semantic_payload_scope()?))?;
         self.restore_cpu_snapshot(snapshot.cpu_kv.as_ref())?;
+        self.restore_node_states(&snapshot.node_states)?;
         self.past = restored;
         self.current_len = snapshot.len;
-        self.last_hidden = snapshot.last_hidden.clone();
+        self.last_conditioning = snapshot.last_conditioning.clone();
         self.conditioning_identity = snapshot.conditioning_identity;
+        self.snapshot_funding = snapshot.snapshot_funding.clone();
         Ok(())
     }
 
@@ -1030,6 +1208,7 @@ impl NativeDecodeSession {
         snapshot: NativePastSnapshot,
     ) -> anyhow::Result<()> {
         self.ensure_full_snapshot_context(snapshot.conditioning_identity)?;
+        self.validate_conditioning_snapshot(&snapshot)?;
         self.restore_owned_past_snapshot_inner(snapshot)
     }
 
@@ -1046,11 +1225,9 @@ impl NativeDecodeSession {
         &mut self,
         snapshot: NativePastSnapshot,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.supports_past_snapshots(),
-            "complete native state restore requires host-owned state; this decoder keeps state on the device"
-        );
+        self.validate_past_snapshot_payload(&snapshot)?;
         self.restore_cpu_snapshot(snapshot.cpu_kv.as_ref())?;
+        self.restore_node_states(&snapshot.node_states)?;
         #[cfg(test)]
         if self.fail_past_restores > 0 {
             self.fail_past_restores -= 1;
@@ -1058,8 +1235,9 @@ impl NativeDecodeSession {
         }
         self.past = snapshot.past;
         self.current_len = snapshot.len;
-        self.last_hidden = snapshot.last_hidden;
+        self.last_conditioning = snapshot.last_conditioning;
         self.conditioning_identity = snapshot.conditioning_identity;
+        self.snapshot_funding = snapshot.snapshot_funding;
         Ok(())
     }
 
@@ -1116,16 +1294,20 @@ impl NativeDecodeSession {
         if !self.compressed_state.is_empty() {
             snapshot_names.extend(self.compressed_state.state_past_names().cloned());
         }
-        let mut host = HashMap::with_capacity(snapshot_names.len());
+        let mut host = PendingPastMap::new(
+            self.semantic_payload_scope.as_ref(),
+            snapshot_names.iter().map(|name| {
+                let tensor = self.past.get(name).with_context(|| {
+                    format!("state '{name}' is not materialized yet; snapshot it after a step")
+                })?;
+                Ok((name.as_str(), tensor.shape.len(), true))
+            }),
+        )?;
         for name in &snapshot_names {
-            let tensor = self.past.get(name).with_context(|| {
-                format!("state '{name}' is not materialized yet; snapshot it after a step")
-            })?;
-            host.insert(
-                name.clone(),
-                tensor.try_clone().map_err(anyhow::Error::from)?,
-            );
+            let tensor = &self.past[name];
+            host.insert_owned(name, tensor.try_clone()?, tensor.shape.len())?;
         }
+        let host = host.finish()?;
         Ok(RecurrentStateSnapshot {
             len,
             conditioning_identity: self.conditioning_identity,
@@ -1151,22 +1333,26 @@ impl NativeDecodeSession {
             return Ok(());
         }
         if let Some(host) = &snapshot.host {
-            let mut restored = HashMap::with_capacity(host.len());
-            for (name, tensor) in host {
-                if !self.past.contains_key(name) {
-                    bail!("native state '{name}' is not materialized; cannot restore snapshot");
-                }
-                restored.insert(
-                    name.clone(),
-                    tensor.try_clone().map_err(anyhow::Error::from)?,
+            for name in host.keys() {
+                anyhow::ensure!(
+                    self.past.contains_key(name),
+                    "native state '{name}' is not materialized; cannot restore snapshot"
                 );
             }
-            for (name, tensor) in restored {
-                let slot = self.past.get_mut(&name).with_context(|| {
-                    format!("recurrent state '{name}' is not materialized; cannot restore snapshot")
-                })?;
-                *slot = tensor;
+            let mut restored = PendingPastMap::new(
+                self.semantic_payload_scope.as_ref(),
+                self.past.iter().map(|(name, tensor)| {
+                    Ok((name.as_str(), tensor.shape.len(), host.contains_key(name)))
+                }),
+            )?;
+            for (name, tensor) in &self.past {
+                if let Some(saved) = host.get(name) {
+                    restored.insert_owned(name, saved.try_clone()?, saved.shape.len())?;
+                } else {
+                    restored.insert_shared(name, Arc::clone(tensor));
+                }
             }
+            self.past = restored.finish()?;
             return Ok(());
         }
         bail!("recurrent snapshot carried neither host nor device state");
@@ -1176,7 +1362,7 @@ impl NativeDecodeSession {
         &self,
         snapshot: &RecurrentStateSnapshot,
         target_len: usize,
-    ) -> anyhow::Result<HashMap<String, Tensor>> {
+    ) -> anyhow::Result<NativePastMap> {
         let host = snapshot
             .host
             .as_ref()
@@ -1209,9 +1395,13 @@ impl NativeDecodeSession {
             );
         }
 
-        let mut next = HashMap::new();
-        next.try_reserve(self.past.len())
-            .context("allocate native state restore transaction")?;
+        let mut next = PendingPastMap::new(
+            self.semantic_payload_scope.as_ref(),
+            self.past
+                .iter()
+                .filter(|(name, _)| target_len > 0 || state_names.contains(*name))
+                .map(|(name, tensor)| Ok((name.as_str(), tensor.shape.len(), true))),
+        )?;
 
         if target_len > 0 {
             let mut dense_names = self
@@ -1235,7 +1425,8 @@ impl NativeDecodeSession {
                     target_len,
                 )
                 .with_context(|| format!("stage native KV tensor '{name}' for rollback"))?;
-                next.insert(name, tensor);
+                let rank = tensor.shape.len();
+                next.insert_owned(&name, tensor, rank)?;
             }
         }
 
@@ -1252,9 +1443,10 @@ impl NativeDecodeSession {
                 .with_context(|| {
                     format!("stage fixed native state '{name}' for atomic rollback")
                 })?;
-            next.insert(name, tensor);
+            let rank = tensor.shape.len();
+            next.insert_owned(&name, tensor, rank)?;
         }
-        Ok(next)
+        next.finish()
     }
 
     /// Restore an exact transaction boundary while bypassing the public bare
@@ -1298,7 +1490,7 @@ impl NativeDecodeSession {
         self.past = restored;
         self.current_len = target_len;
         if target_len == 0 {
-            self.last_hidden = None;
+            self.last_conditioning = None;
         }
         Ok(())
     }
@@ -1488,14 +1680,30 @@ impl NativeDecodeSession {
             );
         }
         let allocator = tensor::host_tensors_for_session(&self.session)?;
-        let mut staged = HashMap::new();
+        let mut staged = PendingPastMap::new(
+            self.semantic_payload_scope.as_ref(),
+            self.past
+                .iter()
+                .filter(|(name, _)| !entries.iter().any(|(new_name, _, _)| new_name == *name))
+                .map(|(name, value)| Ok((name.as_str(), value.shape.len(), false)))
+                .chain(
+                    entries
+                        .iter()
+                        .map(|(name, _, shape)| Ok((name.as_str(), shape.len(), true))),
+                ),
+        )?;
+        for (name, value) in &self.past {
+            if !entries.iter().any(|(new_name, _, _)| new_name == name) {
+                staged.insert_shared(name, Arc::clone(value));
+            }
+        }
         for (name, data, shape) in entries {
             let tensor = allocator
                 .from_f32(&shape, &data)
                 .with_context(|| format!("seed native paged prefix KV '{name}'"))?;
-            staged.insert(name, tensor);
+            staged.insert_owned(&name, tensor, shape.len())?;
         }
-        self.past.extend(staged);
+        self.past = staged.finish()?;
         self.current_len = current_len;
         Ok(())
     }
@@ -1569,9 +1777,67 @@ impl NativeDecodeSession {
         )
     }
 
+    /// Bind exactly the requested graph outputs before the first forward.
+    /// Neither model family nor layer count determines this inventory.
+    #[cfg(test)]
+    pub(crate) fn declare_conditioning_outputs(&mut self, names: &[String]) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.current_len == 0 && self.last_conditioning.is_none(),
+            "Native conditioning bindings cannot change after a forward; declare target feature outputs before starting a session"
+        );
+        let mut bindings: Vec<String> = self.hidden_output.iter().cloned().collect();
+        for (index, name) in names.iter().enumerate() {
+            anyhow::ensure!(
+                !name.is_empty() && !names[..index].contains(name),
+                "Native conditioning output '{name}' is empty or duplicated; declare each target graph output once"
+            );
+            anyhow::ensure!(
+                name != &self.logits && !self.present_to_past.contains_key(name),
+                "Native conditioning output '{name}' overlaps logits or mutable state; declare an independent graph feature output"
+            );
+            let output = self.session.outputs().iter().find(|output| output.name == *name)
+                .with_context(|| format!("Native conditioning output '{name}' is not a declared graph output; export it explicitly"))?;
+            anyhow::ensure!(
+                matches!(
+                    output.dtype,
+                    DataType::Float32 | DataType::Float16 | DataType::BFloat16
+                ),
+                "Native conditioning output '{name}' has unsupported dtype {:?}; export floating features",
+                output.dtype
+            );
+            if !bindings.contains(name) {
+                bindings.push(name.clone());
+            }
+        }
+        anyhow::ensure!(
+            self.cuda.is_none() || bindings.len() <= 1,
+            "Native CUDA conditioning currently exposes one declared auxiliary output; select Native CPU for multiple target features"
+        );
+        self.conditioning_outputs = bindings.into();
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn conditioning_output(&self, name: &str) -> Option<&[f32]> {
+        self.last_conditioning.as_ref()?.get(name)
+    }
+    fn validate_conditioning_snapshot(&self, snapshot: &NativePastSnapshot) -> anyhow::Result<()> {
+        match &snapshot.last_conditioning {
+            Some(outputs) => anyhow::ensure!(
+                outputs.names().as_ref() == self.conditioning_outputs.as_ref(),
+                "Native conditioning snapshot binding inventory differs from this executor; restore its original target output configuration"
+            ),
+            None => anyhow::ensure!(
+                snapshot.len == 0 || self.conditioning_outputs.is_empty(),
+                "Native snapshot omitted conditioning outputs for an initialized prefix; restore an intact complete snapshot"
+            ),
+        }
+        Ok(())
+    }
     /// Last target hidden-state row produced by the most recent forward.
-    pub(crate) fn last_hidden(&self) -> Option<&[f32]> {
-        self.last_hidden.as_deref()
+    pub(crate) fn primary_conditioning(&self) -> Option<&[f32]> {
+        self.last_conditioning
+            .as_ref()?
+            .get(self.hidden_output.as_deref()?)
     }
 
     pub fn cuda_kv_debug_stats(&self) -> Option<CudaKvDebugStats> {
@@ -2184,7 +2450,7 @@ impl NativeDecodeSession {
         if let Some(state) = &mut self.cuda {
             state.reset_generation(&mut self.session)?;
             self.current_len = 0;
-            self.last_hidden = None;
+            self.last_conditioning = None;
             return Ok(());
         }
         self.rewind(0)
@@ -2572,3 +2838,106 @@ mod prefill_chunk_tests {
 
 #[cfg(test)]
 mod owned_payload_tests;
+
+impl NativeDecodeSession {
+    pub(crate) fn declare_target_verification(
+        &mut self,
+        verification: onnx_genai_metadata::TargetVerification,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.current_len() == 0,
+            "cannot change target verification semantics after materialization; load the original package's declared capability before forwarding"
+        );
+        self.target_verification = verification;
+        Ok(())
+    }
+
+    pub(crate) fn batch_verification_is_admitted(&mut self) -> anyhow::Result<bool> {
+        Ok(
+            self.target_verification == onnx_genai_metadata::TargetVerification::PrefixEquivalent
+                && !self.has_semantic_node_state()?,
+        )
+    }
+}
+
+/// Immutable Host map/tensor owners retained before a turn mutates physical
+/// state. Restoring this proof never allocates a replacement past map under
+/// pressure. Dense in-place CPU buffers preserve prefix rows independently.
+pub(crate) struct NativeHostPastCheckpoint {
+    past: NativePastMap,
+    origin: Arc<()>,
+    len: usize,
+}
+impl NativeDecodeSession {
+    pub(crate) fn capture_host_past_checkpoint(&self) -> Option<NativeHostPastCheckpoint> {
+        self.cuda.is_none().then(|| NativeHostPastCheckpoint {
+            past: self.past.clone(),
+            origin: Arc::clone(&self.physical_output_origin),
+            len: self.current_len,
+        })
+    }
+    pub(crate) fn restore_host_past_checkpoint(
+        &mut self,
+        checkpoint: NativeHostPastCheckpoint,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Arc::ptr_eq(&checkpoint.origin, &self.physical_output_origin) && self.cuda.is_none(),
+            "Native Host past checkpoint belongs to another executor; retain its original physical owner"
+        );
+        #[cfg(test)]
+        self.check_rewind_failure_for_test()?;
+        anyhow::ensure!(
+            checkpoint.len <= self.current_len,
+            "Native Host append rollback cannot restore forward from {} to {}; restore the complete original boundary",
+            self.current_len,
+            checkpoint.len
+        );
+        if let Some(cpu) = &mut self.cpu_kv {
+            cpu.set_logical_len(checkpoint.len)?;
+        }
+        self.past = checkpoint.past;
+        self.current_len = checkpoint.len;
+        Ok(())
+    }
+}
+
+/// Read-only target features retained with their original allocator lifetime.
+/// Prefix KV undo must restore this exact row owner too, not a later forward's
+/// features or a replay-generated approximation.
+#[derive(Clone)]
+pub(crate) struct NativeConditioningCheckpoint {
+    origin: Arc<()>,
+    outputs: Option<NativeConditioningOutputs>,
+}
+impl NativeDecodeSession {
+    pub(crate) fn capture_conditioning_checkpoint(&self) -> NativeConditioningCheckpoint {
+        NativeConditioningCheckpoint {
+            origin: self.physical_output_origin.clone(),
+            outputs: self.last_conditioning.clone(),
+        }
+    }
+    pub(crate) fn validate_conditioning_checkpoint(
+        &self,
+        checkpoint: &NativeConditioningCheckpoint,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Arc::ptr_eq(&checkpoint.origin, &self.physical_output_origin),
+            "Native conditioning undo belongs to another decoder/provider; restore the actual owning executable boundary"
+        );
+        if let Some(outputs) = &checkpoint.outputs {
+            anyhow::ensure!(
+                outputs.names().as_ref() == self.conditioning_outputs.as_ref(),
+                "Native conditioning undo binding inventory changed; reload the original target configuration before rollback"
+            );
+        }
+        Ok(())
+    }
+    pub(crate) fn restore_conditioning_checkpoint(
+        &mut self,
+        checkpoint: NativeConditioningCheckpoint,
+    ) -> anyhow::Result<()> {
+        self.validate_conditioning_checkpoint(&checkpoint)?;
+        self.last_conditioning = checkpoint.outputs;
+        Ok(())
+    }
+}

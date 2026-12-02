@@ -323,3 +323,118 @@ fn hidden_final_row_conversion_keeps_only_selected_row_geometry_and_values() {
     assert_eq!(books.used(Tier::Host), 0);
     assert!(manager.snapshot().unwrap().allocations.is_empty());
 }
+
+#[test]
+fn cpu_binding_partial_growth_retains_exact_owners_and_retry_does_not_regrow_successes()
+-> anyhow::Result<()> {
+    const LIMIT: u64 = 64 * 1024;
+    let (native, manager, books) = managed_tiny(LIMIT);
+    let session = &native.session;
+    let baseline = books.used(Tier::Host);
+    let scope = crate::ProcessorAllocationScope::external_host(books.clone(), &manager)?;
+    let pairs = vec![
+        ("present.a".to_owned(), "past.a".to_owned()),
+        ("present.b".to_owned(), "past.b".to_owned()),
+    ];
+    let (capacity, live) = (4usize, 4usize);
+    let mut bindings = Vec::new();
+    for (salt, (present, past)) in pairs.iter().enumerate() {
+        let mut binding = session.allocate_device_binding(
+            past.clone(),
+            Some(present.clone()),
+            DataType::Float32,
+            vec![1, 1, capacity, 2],
+            vec![1, 1, live, 2],
+        )?;
+        let data = (0..capacity * 2)
+            .map(|index| (index + salt * 100) as f32)
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        binding.write_bytes(0, &data)?;
+        bindings.push(binding);
+    }
+    let descriptors = u64::try_from(
+        bindings[0]
+            .descriptor_capacity_bytes()
+            .context("fixture descriptor capacity")?,
+    )?;
+    let payload = u64::try_from(capacity * 2 * DataType::Float32.byte_size())?;
+    let mut state = cpu::DecodeCpuKvState::from_parts_for_test(
+        bindings,
+        pairs,
+        DataType::Float32,
+        capacity,
+        live,
+    );
+    state.bind_metadata_scope(&scope)?;
+    let before = books.used(Tier::Host);
+    let process_before = manager.process_used(Tier::Host);
+    let process_limit = manager.process_limit(Tier::Host);
+    // First growth peak is old live-row staging + doubled replacement +
+    // replacement descriptor + one OwnedHostArray shape. After its publication
+    // the second growth needs one additional old-payload quantum and must fail.
+    manager.set_process_limit(
+        Tier::Host,
+        process_before + 3 * payload + descriptors + std::mem::size_of::<usize>() as u64,
+    )?;
+    let failed = state.grow_to(session, capacity + 1, live);
+    manager.set_process_limit(Tier::Host, process_limit)?;
+    let error = failed.expect_err("second real allocation must exceed the exact first-growth peak");
+    assert!(
+        error
+            .chain()
+            .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+        "{error:#}"
+    );
+    assert_eq!(state.max_len, capacity);
+    assert_eq!(state.binding_for_test(0).physical_shape()[2], capacity * 2);
+    assert_eq!(state.binding_for_test(1).physical_shape()[2], capacity);
+    assert_eq!(
+        books.used(Tier::Host),
+        before + payload,
+        "only the published larger binding remains charged after failure"
+    );
+    assert_eq!(manager.process_used(Tier::Host), process_before + payload);
+    let first_owner = state.binding_for_test(0).device_ptr();
+    let first_rows = state.binding_for_test(0).read_bytes()?;
+    let second_rows = state.binding_for_test(1).read_bytes()?;
+    let first_shape = state.binding_for_test(0).logical_shape().to_vec();
+    let second_shape = state.binding_for_test(1).logical_shape().to_vec();
+    assert!(state.set_logical_len(capacity + 1).is_err());
+    assert_eq!(
+        state.binding_for_test(0).logical_shape(),
+        first_shape,
+        "a later invalid binding must not change an earlier logical dimension"
+    );
+    assert_eq!(state.binding_for_test(1).logical_shape(), second_shape);
+    assert_eq!(
+        books.used(Tier::Host),
+        before + payload,
+        "logical validation never allocates replacement shapes"
+    );
+    state.grow_to(session, capacity + 1, live)?;
+    assert_eq!(
+        state.binding_for_test(0).device_ptr(),
+        first_owner,
+        "retry must reuse the already funded successful growth"
+    );
+    assert_eq!(state.binding_for_test(0).read_bytes()?, first_rows);
+    let second = state.binding_for_test(1).read_bytes()?;
+    assert_eq!(&second[..second_rows.len()], &second_rows);
+    assert_eq!(books.used(Tier::Host), before + 2 * payload);
+    assert_eq!(
+        manager.process_used(Tier::Host),
+        process_before + 2 * payload
+    );
+    drop(state);
+    assert_eq!(
+        books.used(Tier::Host),
+        baseline,
+        "last binding/header/name/shape owner releases every actual grant"
+    );
+    drop(scope);
+    drop(native);
+    assert_eq!(books.used(Tier::Host), 0);
+    assert!(manager.snapshot()?.allocations.is_empty());
+    Ok(())
+}

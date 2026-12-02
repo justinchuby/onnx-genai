@@ -287,7 +287,9 @@ where
     Ok(best_index - row_start)
 }
 
-fn last_row_values(tensor: &Tensor) -> anyhow::Result<impl ExactSizeIterator<Item = f32> + '_> {
+pub(super) fn last_row_values(
+    tensor: &Tensor,
+) -> anyhow::Result<impl ExactSizeIterator<Item = f32> + '_> {
     let width = *tensor
         .shape
         .last()

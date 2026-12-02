@@ -1967,7 +1967,7 @@ impl NativeDecodeSession {
             .with_context(|| format!("native decoder omitted logits output '{}'", self.logits))?;
         // The declared hidden seed (if any) materialized to host because it is an
         // auxiliary output; record its last row so the MTP proposer can read it
-        // via `last_hidden()`. Inert when no hidden output is declared.
+        // via `last_conditioning()`. Inert when no hidden output is declared.
         let hidden = self
             .hidden_output
             .as_ref()
@@ -1980,11 +1980,13 @@ impl NativeDecodeSession {
                 "native CUDA {error_context} unexpectedly materialized bound output '{unexpected}'"
             );
         }
-        self.last_hidden = match (&self.hidden_output, hidden) {
+        self.last_conditioning = match (&self.hidden_output, hidden) {
             (Some(name), Some(tensor)) => Some(
-                extract_last_row(&tensor)
-                    .map(NativeHidden::from_host)
-                    .with_context(|| format!("read native decoder hidden output '{name}'"))?,
+                NativeConditioningOutputs::from_host_single(
+                    self.conditioning_outputs.clone(),
+                    extract_last_row(&tensor)?,
+                )
+                .with_context(|| format!("read native decoder hidden output '{name}'"))?,
             ),
             (Some(name), None) => {
                 bail!("native decoder omitted declared hidden output '{name}'")
@@ -3044,10 +3046,10 @@ impl NativeDecodeSession {
                     profile.finish("decode_inline", step_wall);
                 }
                 if let Some(hidden_output) = self.hidden_output.as_deref() {
-                    self.last_hidden = Some(NativeHidden::from_host(read_aux_hidden_last_row(
-                        state,
-                        hidden_output,
-                    )?));
+                    self.last_conditioning = Some(NativeConditioningOutputs::from_host_single(
+                        self.conditioning_outputs.clone(),
+                        read_aux_hidden_last_row(state, hidden_output)?,
+                    )?);
                 }
                 state.set_logical_len(total_len)?;
                 self.current_len = total_len;
@@ -3089,10 +3091,10 @@ impl NativeDecodeSession {
                 profile.finish("decode", step_wall);
             }
             if let Some(hidden_output) = self.hidden_output.as_deref() {
-                self.last_hidden = Some(NativeHidden::from_host(read_aux_hidden_last_row(
-                    state,
-                    hidden_output,
-                )?));
+                self.last_conditioning = Some(NativeConditioningOutputs::from_host_single(
+                    self.conditioning_outputs.clone(),
+                    read_aux_hidden_last_row(state, hidden_output)?,
+                )?);
             }
             state.set_logical_len(total_len)?;
             self.current_len = total_len;

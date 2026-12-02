@@ -318,7 +318,12 @@ pub(crate) struct WorkerRuntimeState {
     /// Monotonic committed-turn versions. A reusable execution plan records
     /// this before binding a continuation and must be rebuilt if another turn
     /// commits first.
-    pub(crate) session_turn_versions: RefCell<HashMap<String, u64>>,
+    pub(crate) session_turn_versions: RefCell<HashMap<String, super::SessionTurnVersion>>,
+    /// Imported manifest/map capacity stays charged with its committed owner.
+    /// Payload Values and semantic capsules retain their own exact grants.
+    #[cfg(feature = "native-backend")]
+    pub(crate) portable_file_admissions:
+        RefCell<HashMap<String, crate::ProcessorExternalAdmission>>,
     /// Sibling interpreters over this package's loop re-authored for another
     /// iteration policy, built on first use and keyed by the policy.
     ///
@@ -370,6 +375,8 @@ impl Default for WorkerRuntimeState {
             last_dflash_block_traces: RefCell::new(Vec::new()),
             session_leases: RefCell::new(HashSet::new()),
             session_turn_versions: RefCell::new(HashMap::new()),
+            #[cfg(feature = "native-backend")]
+            portable_file_admissions: RefCell::new(HashMap::new()),
             iteration_runtimes: RefCell::new(BTreeMap::new()),
             adapter_cache: RefCell::new(adapters::AdapterCache::default()),
             active_adapter_context: RefCell::new(None),

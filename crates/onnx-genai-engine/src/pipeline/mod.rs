@@ -34,6 +34,7 @@ pub(crate) use adapters::{NativeAdapterPlan, NativeAdapterRuntime};
 mod arg_reduce;
 mod audio;
 mod batching;
+mod committed_state;
 mod device_ops;
 mod execution_admission;
 mod execution_observation;
@@ -44,6 +45,12 @@ mod native_component;
 mod output;
 mod row_state;
 mod runtime_state;
+mod session_snapshot;
+mod session_state_tensor;
+#[cfg(feature = "native-backend")]
+mod state_file;
+#[cfg(feature = "native-backend")]
+pub use state_file::{WorkflowStateFileLimits, WorkflowStateFileSummary};
 pub mod speculative;
 mod stream_control;
 pub(crate) mod token_policy;
@@ -66,7 +73,11 @@ pub(crate) use execution_admission::WorkflowExecutionAdmission;
 pub(crate) use generation::validate_generation_workflow;
 pub use islands::ExecutionIslandDiagnostic;
 #[cfg(feature = "native-backend")]
-pub(crate) use native_component::NativeMtpHead;
+pub(crate) use native_component::NativeGraphExecutionState;
+#[cfg(feature = "native-backend")]
+pub(crate) use native_component::{
+    NativeMtpHead, NativeMtpPortableLayout, ValidatedNativeMtpPortableLayout,
+};
 pub use onnx_genai_metadata::WorkflowOutputRole;
 pub use output::{
     OutputFinality, OutputLineage, OutputRevision, OutputSequence, OutputStreamId,
@@ -532,18 +543,8 @@ pub struct WorkflowSessionCheckpoint {
     contracts: HashMap<String, TensorContract>,
 }
 
-/// Fully cloned committed workflow-session state prepared before a child
-/// identity is created.
-pub(crate) struct WorkflowSessionForkSnapshot {
-    semantic_state: Vec<(String, Value)>,
-    effects: Vec<(String, u64)>,
-    outputs: Vec<(
-        String,
-        OutputStreamId,
-        turn_transaction::CommittedOutputState,
-    )>,
-    turn_version: u64,
-}
+use committed_state::CommittedWorkflowSessionState;
+pub(crate) use session_snapshot::WorkflowSessionSnapshot;
 
 /// A request for the universal workflow interpreter.
 pub struct PipelineGenerateRequest {
@@ -639,6 +640,147 @@ pub(crate) struct WorkflowRuntime {
     /// their plugin/provider teardown outlive every component and execution-island
     /// session that may still call back into them.
     _ort_environment: Option<Arc<onnx_genai_ort::Environment>>,
+}
+
+/// A bounded live owner slot. Prepared plans retain its allocation identity;
+/// final close can delete the slot without allowing old zero-version plans to
+/// reappear when the same raw workflow name is later bound again.
+#[derive(Clone)]
+pub(crate) struct SessionTurnVersion {
+    value: u64,
+    incarnation: Arc<()>,
+}
+impl SessionTurnVersion {
+    pub(crate) fn value(&self) -> u64 {
+        self.value
+    }
+    fn new(value: u64) -> Self {
+        Self {
+            value,
+            incarnation: Arc::new(()),
+        }
+    }
+    fn next_value(session_id: &str, value: u64) -> anyhow::Result<u64> {
+        value.checked_add(1).with_context(|| format!(
+            "named workflow session '{session_id}' cannot advance committed version {value}; close this owner and create a fresh session before another turn or reset"
+        ))
+    }
+    fn matches(&self, other: &Self) -> bool {
+        self.value == other.value && Arc::ptr_eq(&self.incarnation, &other.incarnation)
+    }
+}
+
+/// The version slot and arithmetic are admitted before any named execution or
+/// reset. Publication only updates an existing slot and cannot allocate.
+struct PreparedSessionVersionAdvance<'a> {
+    versions: &'a RefCell<HashMap<String, SessionTurnVersion>>,
+    session: String,
+    next: u64,
+    incarnation: Arc<()>,
+}
+impl PreparedSessionVersionAdvance<'_> {
+    fn commit(self) {
+        let mut versions = self.versions.borrow_mut();
+        let version = versions.get_mut(&self.session).expect(
+            "pre-admitted named-session version slot must survive its active lease until commit",
+        );
+        assert!(
+            Arc::ptr_eq(&version.incarnation, &self.incarnation),
+            "named-session incarnation cannot change while its exclusive turn lease is held"
+        );
+        version.value = self.next;
+    }
+}
+
+/// One fresh local incarnation, including its destination slot and named lease.
+/// Unpublished drop removes only a placeholder this token introduced; an old
+/// committed slot is never changed by preparation or by a failed replacement.
+pub(crate) struct PreparedSessionVersionReplacement<'a> {
+    versions: &'a RefCell<HashMap<String, SessionTurnVersion>>,
+    session: String,
+    pending: Option<SessionTurnVersion>,
+    placeholder: Option<Arc<()>>,
+    _lease: workflow::SessionLeaseGuard<'a>,
+}
+impl<'a> PreparedSessionVersionReplacement<'a> {
+    fn prepare(
+        worker: &'a runtime_state::WorkerRuntimeState,
+        target: &str,
+        value: u64,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !worker.session_leases.borrow().contains(target),
+            "cannot replace workflow session '{target}' during an active turn; wait for commit or abort"
+        );
+        let lease = workflow::SessionLeaseGuard::acquire(&worker.session_leases, target)?;
+        let mut session = String::new();
+        session
+            .try_reserve_exact(target.len())
+            .context("reserve replacement incarnation owner before any publication")?;
+        session.push_str(target);
+        let pending = SessionTurnVersion::new(value);
+        let mut versions = worker.session_turn_versions.borrow_mut();
+        let placeholder = if versions.contains_key(target) {
+            None
+        } else {
+            let mut key = String::new();
+            key.try_reserve_exact(target.len())
+                .context("reserve replacement version slot key before any publication")?;
+            key.push_str(target);
+            let old = SessionTurnVersion::new(0);
+            let identity = Arc::clone(&old.incarnation);
+            versions
+                .try_reserve(1)
+                .context("reserve replacement incarnation slot before any publication")?;
+            versions.insert(key, old);
+            Some(identity)
+        };
+        drop(versions);
+        Ok(Self {
+            versions: &worker.session_turn_versions,
+            session,
+            pending: Some(pending),
+            placeholder,
+            _lease: lease,
+        })
+    }
+    fn ensure_target(
+        &self,
+        worker: &runtime_state::WorkerRuntimeState,
+        target: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            std::ptr::eq(self.versions, &worker.session_turn_versions) && self.session == target,
+            "workflow replacement token belongs to a different worker or owner than '{target}'; prepare it from the destination worker before installing state"
+        );
+        Ok(())
+    }
+    pub(crate) fn publish(mut self) {
+        let stamp = self
+            .pending
+            .take()
+            .expect("replacement token publishes its fresh incarnation exactly once");
+        let mut versions = self.versions.borrow_mut();
+        let slot = versions.get_mut(&self.session).expect(
+            "replacement's exclusive lease retains its pre-admitted version slot until publication",
+        );
+        *slot = stamp;
+    }
+}
+impl Drop for PreparedSessionVersionReplacement<'_> {
+    fn drop(&mut self) {
+        if self.pending.is_some()
+            && let Some(identity) = self.placeholder.as_ref()
+        {
+            let mut versions = self.versions.borrow_mut();
+            if versions
+                .get(&self.session)
+                .is_some_and(|stamp| stamp.value == 0 && Arc::ptr_eq(&stamp.incarnation, identity))
+            {
+                versions.remove(&self.session);
+            }
+        }
+    }
 }
 
 impl WorkflowRuntime {
@@ -1270,7 +1412,7 @@ impl WorkflowRuntime {
             let device = native_device
                 .as_ref()
                 .expect("native device is resolved when the decode backend is Native");
-            Some(RefCell::new(native_component::NativeComponentSet::load(
+            let mut components = native_component::NativeComponentSet::load(
                 &directory.model_paths,
                 &graph_weights,
                 device,
@@ -1282,10 +1424,66 @@ impl WorkflowRuntime {
                 // Composite pipeline planning ownership is a separate profile;
                 // preserve its existing behavior until pre-admission is wired.
                 None,
-            )?))
+            )?;
+            components.bind_semantic_payload_scope(
+                crate::ProcessorAllocationScope::external_host(
+                    Arc::new(resource_governor.memory().clone()),
+                    &resource_governor.process_memory_manager(),
+                )?,
+            )?;
+            if config.native_state_files != crate::NativeStateFilePolicy::Disabled {
+                let support = (|| -> anyhow::Result<_> {
+                    state_file::require_supported_platform()?;
+                    anyhow::ensure!(
+                        directory.adapters.is_none()
+                            && speculative.is_none()
+                            && execution_islands.is_empty(),
+                        "portable workflow files require complete ordinary Native CPU participants; adapter services, speculative workflows and execution islands need their own portable participants"
+                    );
+                    // A complete file participant includes authored map/output
+                    // carriers as well as kernel codecs. Reuse the interpreter's
+                    // resolved dtype classification rather than a file allowlist.
+                    for (name, cell) in compiled_workflow
+                        .state_plan
+                        .session_cells()
+                        .filter(|(_, cell)| cell.transaction.required)
+                    {
+                        workflow::workflow_value_dtype(name, &cell.contract.dtype).with_context(
+                            || format!("admit required workflow file cell '{name}' at load"),
+                        )?;
+                    }
+                    for (name, output) in &workflow.outputs {
+                        workflow::workflow_value_dtype(name, &output.contract.dtype).with_context(
+                            || format!("admit workflow file output '{name}' at load"),
+                        )?;
+                    }
+                    components.require_portable_provider()?;
+                    components.portable_content_identity(&models, &graph_weights)
+                })();
+                match support {
+                    Ok(identity) => components.portable_identity = Some(identity),
+                    Err(error)
+                        if config.native_state_files == crate::NativeStateFilePolicy::Required =>
+                    {
+                        return Err(error.context(
+                            "admit required portable workflow state files at package construction",
+                        ));
+                    }
+                    Err(_) => {}
+                }
+            }
+            Some(RefCell::new(components))
         } else {
             None
         };
+        #[cfg(feature = "native-backend")]
+        anyhow::ensure!(
+            config.native_state_files != crate::NativeStateFilePolicy::Required
+                || native_components
+                    .as_ref()
+                    .is_some_and(|set| set.borrow().portable_identity.is_some()),
+            "required workflow state files need complete Native CPU participants and package identity; select backend=native and a supported workflow"
+        );
         let ort_environment = models.environment_handle();
         let worker = runtime_state::WorkerRuntimeState::default();
         if directory.adapters.is_some() {
@@ -1500,25 +1698,87 @@ impl WorkflowRuntime {
             .session_turn_versions
             .borrow()
             .get(session_id)
-            .copied()
-            .unwrap_or_default()
+            .map_or(0, |stamp| stamp.value)
     }
 
-    pub(crate) fn session_committed_position(&self, session_id: &str) -> usize {
-        self.session_conversation_len(session_id)
-            .unwrap_or_else(|| {
-                usize::try_from(self.session_turn_version(session_id)).unwrap_or(usize::MAX)
-            })
+    pub(crate) fn bind_session_turn_version(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<SessionTurnVersion> {
+        let mut versions = self.worker.session_turn_versions.borrow_mut();
+        if let Some(stamp) = versions.get(session_id) {
+            return Ok(stamp.clone());
+        }
+        let mut key = String::new();
+        key.try_reserve_exact(session_id.len())
+            .context("reserve named-session incarnation identity before binding a plan")?;
+        key.push_str(session_id);
+        versions
+            .try_reserve(1)
+            .context("reserve live named-session incarnation table before binding a plan")?;
+        let stamp = SessionTurnVersion::new(0);
+        versions.insert(key, stamp.clone());
+        Ok(stamp)
+    }
+
+    pub(crate) fn session_version_matches(
+        &self,
+        session_id: &str,
+        expected: &SessionTurnVersion,
+    ) -> bool {
+        self.worker
+            .session_turn_versions
+            .borrow()
+            .get(session_id)
+            .is_some_and(|actual| actual.matches(expected))
+    }
+
+    fn prepare_session_version_advance(
+        &self,
+        session_id: &str,
+        expected: &SessionTurnVersion,
+    ) -> anyhow::Result<PreparedSessionVersionAdvance<'_>> {
+        anyhow::ensure!(
+            self.session_version_matches(session_id, expected),
+            "prepared workflow turn for session '{session_id}' is stale: its committed version {} or incarnation changed; rebuild the plan after the earlier turn, reset or close",
+            expected.value
+        );
+        let next = SessionTurnVersion::next_value(session_id, expected.value)?;
+        let mut session = String::new();
+        session
+            .try_reserve_exact(session_id.len())
+            .context("reserve named-session version identity before execution or reset")?;
+        session.push_str(session_id);
+        Ok(PreparedSessionVersionAdvance {
+            versions: &self.worker.session_turn_versions,
+            session,
+            next,
+            incarnation: Arc::clone(&expected.incarnation),
+        })
+    }
+
+    pub(crate) fn prepare_session_replacement_version(
+        &self,
+        target: &str,
+    ) -> anyhow::Result<PreparedSessionVersionReplacement<'_>> {
+        self.require_session_idle(target)?;
+        let value = SessionTurnVersion::next_value(target, self.session_turn_version(target))?;
+        PreparedSessionVersionReplacement::prepare(&self.worker, target, value)
     }
 
     pub(crate) fn session_has_active_turn(&self, session_id: &str) -> bool {
         self.worker.session_leases.borrow().contains(session_id)
     }
 
-    pub(crate) fn snapshot_session_for_fork(
+    fn capture_committed_maps(
         &self,
         session_id: &str,
-    ) -> anyhow::Result<WorkflowSessionForkSnapshot> {
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<CommittedWorkflowSessionState> {
+        anyhow::ensure!(
+            !self.session_has_active_turn(session_id),
+            "cannot capture workflow session '{session_id}' during an active turn; wait for commit or abort"
+        );
         let state_plan = self.resolved_state_plan();
         let session_state = self.worker.session_state.borrow();
         let mut semantic_state = Vec::new();
@@ -1531,14 +1791,16 @@ impl WorkflowRuntime {
             {
                 semantic_state.push((
                     cell.identity.0.clone(),
-                    clone_value(value).with_context(|| {
-                        format!(
-                            "failed to clone semantic workflow state '{}' ({:?}, rank {})",
-                            cell.identity.0,
-                            cell.contract.dtype,
-                            cell.contract.rank()
-                        )
-                    })?,
+                    session_state_tensor::SessionStateTensor::capture(value, scope)
+                        .and_then(session_state_tensor::SessionStateTensor::into_value)
+                        .with_context(|| {
+                            format!(
+                                "failed to clone semantic workflow state '{}' ({:?}, rank {})",
+                                cell.identity.0,
+                                cell.contract.dtype,
+                                cell.contract.rank()
+                            )
+                        })?,
                 ));
             }
         }
@@ -1565,10 +1827,14 @@ impl WorkflowRuntime {
                     cursor: state.cursor,
                     lineage: state.lineage,
                     closed: state.closed,
+                    legacy_event_sequence: state.legacy_event_sequence,
                     payload: state
                         .payload
                         .as_ref()
-                        .map(clone_value)
+                        .map(|value| {
+                            session_state_tensor::SessionStateTensor::capture(value, scope)
+                                .and_then(session_state_tensor::SessionStateTensor::into_value)
+                        })
                         .transpose()
                         .with_context(|| {
                             format!(
@@ -1579,19 +1845,42 @@ impl WorkflowRuntime {
                 },
             ));
         }
-        Ok(WorkflowSessionForkSnapshot {
+        let maps = CommittedWorkflowSessionState {
             semantic_state,
             effects,
             outputs,
             turn_version: self.session_turn_version(session_id),
+        };
+        Ok(maps)
+    }
+
+    pub(crate) fn capture_session_state(
+        &self,
+        session_id: &str,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<WorkflowSessionSnapshot> {
+        let maps = self.capture_committed_maps(session_id, scope)?;
+        #[cfg(feature = "native-backend")]
+        let native_components = self
+            .backend
+            .native_components
+            .as_ref()
+            .map(|set| set.borrow_mut().capture_fork_snapshot(session_id))
+            .transpose()?
+            .flatten();
+        Ok(WorkflowSessionSnapshot {
+            maps,
+            #[cfg(feature = "native-backend")]
+            native_components,
         })
     }
 
     pub(crate) fn install_session_fork(
         &self,
         session_id: &str,
-        snapshot: WorkflowSessionForkSnapshot,
+        snapshot: WorkflowSessionSnapshot,
     ) -> anyhow::Result<()> {
+        self.require_session_idle(session_id)?;
         anyhow::ensure!(
             !self
                 .worker
@@ -1614,33 +1903,27 @@ impl WorkflowRuntime {
             "workflow session '{session_id}' already owns semantic state"
         );
 
-        let mut session_state = self.worker.session_state.borrow_mut();
-        let mut session_effects = self.worker.session_effects.borrow_mut();
-        let mut session_outputs = self.worker.session_outputs.borrow_mut();
-        let mut session_versions = self.worker.session_turn_versions.borrow_mut();
-        session_state
-            .try_reserve(snapshot.semantic_state.len())
-            .context("failed to reserve workflow fork state entries")?;
-        session_effects
-            .try_reserve(snapshot.effects.len())
-            .context("failed to reserve workflow fork effect entries")?;
-        session_outputs
-            .try_reserve(snapshot.outputs.len())
-            .context("failed to reserve workflow fork output entries")?;
-        session_versions
-            .try_reserve(1)
-            .context("failed to reserve workflow fork version entry")?;
-
-        for (cell, value) in snapshot.semantic_state {
-            session_state.insert((session_id.to_string(), cell), value);
+        let replacement = PreparedSessionVersionReplacement::prepare(
+            &self.worker,
+            session_id,
+            snapshot.maps.turn_version,
+        )?;
+        #[cfg(feature = "native-backend")]
+        let component_publication = if let Some(state) = snapshot.native_components {
+            let set = self.backend.native_components.as_ref()
+                .context("workflow fork has Native component state but destination backend has no Native components; reload the original package")?;
+            let prepared = set.borrow_mut().prepare_fork_snapshot(session_id, state)?;
+            Some((set, prepared))
+        } else {
+            None
+        };
+        snapshot
+            .maps
+            .install(&self.worker, session_id, replacement)?;
+        #[cfg(feature = "native-backend")]
+        if let Some((set, prepared)) = component_publication {
+            set.borrow_mut().publish_fork_snapshot(prepared);
         }
-        for (effect, cursor) in snapshot.effects {
-            session_effects.insert((session_id.to_string(), effect), cursor);
-        }
-        for (output, stream, state) in snapshot.outputs {
-            session_outputs.insert((session_id.to_string(), output, stream), state);
-        }
-        session_versions.insert(session_id.to_string(), snapshot.turn_version);
         Ok(())
     }
 
@@ -1785,12 +2068,18 @@ impl WorkflowRuntime {
             .or_default() += 1;
     }
 
-    /// Drop every session-scoped cell a conversation accumulated.
-    ///
-    /// Closing a session must actually release what it held; leaving the cells
-    /// behind would grow the map for the process's life and let a re-used id
-    /// resume a conversation the caller ended.
-    pub(crate) fn forget_session(&self, session_id: &str) {
+    fn require_session_idle(&self, session_id: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.session_has_active_turn(session_id),
+            "cannot reset, close or replace workflow session '{session_id}' during an active named turn; wait for commit or abort"
+        );
+        Ok(())
+    }
+    fn clear_committed_session_data(&self, session_id: &str) -> anyhow::Result<()> {
+        #[cfg(feature = "native-backend")]
+        if let Some(components) = self.backend.native_components.as_ref() {
+            components.borrow_mut().forget_semantic_owner(session_id)?;
+        }
         self.worker
             .session_state
             .borrow_mut()
@@ -1803,10 +2092,34 @@ impl WorkflowRuntime {
             .session_outputs
             .borrow_mut()
             .retain(|(session, _, _), _| session != session_id);
+        #[cfg(feature = "native-backend")]
+        self.worker
+            .portable_file_admissions
+            .borrow_mut()
+            .remove(session_id);
+        Ok(())
+    }
+
+    /// Reset data without resurrecting the previous committed incarnation.
+    pub(crate) fn reset_session_state(&self, session_id: &str) -> anyhow::Result<()> {
+        self.require_session_idle(session_id)?;
+        let version = self.prepare_session_replacement_version(session_id)?;
+        self.clear_committed_session_data(session_id)?;
+        version.publish();
+        Ok(())
+    }
+
+    /// Final close releases the live incarnation, including an exhausted
+    /// version. Old plans retain its identity and cannot match a new slot
+    /// created later under the same raw name; no worker tombstone is retained.
+    pub(crate) fn forget_session(&self, session_id: &str) -> anyhow::Result<()> {
+        self.require_session_idle(session_id)?;
+        self.clear_committed_session_data(session_id)?;
         self.worker
             .session_turn_versions
             .borrow_mut()
             .remove(session_id);
+        Ok(())
     }
 
     /// Length of the conversation this session has accumulated, when the
@@ -3085,7 +3398,7 @@ mod state_split_contracts {
         assert_eq!(runtime.session_conversation_len("session-a"), Some(3));
         assert_eq!(runtime.session_prepended_prompt_len("session-a"), 3);
 
-        runtime.forget_session("session-a");
+        runtime.forget_session("session-a").unwrap();
         assert_eq!(
             runtime.session_conversation("session-a"),
             Some(Vec::new()),

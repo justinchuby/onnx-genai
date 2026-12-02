@@ -1,32 +1,16 @@
-//! Native speculative-decoding driver (WP2).
+//! Native proposal/verification controller for authored speculative blocks.
 //!
-//! This is the outer token loop used ONLY when a native-backend request opts
-//! into an *implemented* speculative mode (prompt-lookup / n-gram, greedy). The
-//! plain M=1 captured-graph greedy path
-//! ([`NativeDecodeSession::generate_with_callback`] -> the interpreter's
-//! declared generation loop ->
-//! `NativeLoopAdapter`) is never reached from here, so the 762 tok/s
-//! non-regression guarantee holds structurally: speculation-off control never
-//! enters this file.
+//! The default target path selects and compares real next-token logits one
+//! input at a time. It never advances a rejected hypothesis into target KV,
+//! recurrent state or semantic kernels. Batched verification additionally
+//! requires an explicit prefix-equivalence declaration and participants that
+//! can project the accepted prefix. Every path retains the final selected token
+//! as an unmaterialized continuation and shares the ordinary stop policy.
 //!
-//! Per outer step (design §3):
-//!   1. `past = session.current_len()`; fold the trailing committed token(s) into
-//!      the KV via `decode` and read `base_logits` (the target's next-token
-//!      distribution for the first uncommitted position).
-//!   2. Propose `K` tokens host-side with the [`NgramProposer`]. An empty
-//!      proposal early-exits to a single plain greedy step (worst case: no
-//!      regression, never a slowdown).
-//!   3. `rows = session.decode_verify(&draft, base)` — one target row per draft
-//!      position (eager M=K, [K, vocab] host logits).
-//!   4. Accept via HOST argmax: the longest draft prefix whose tokens match the
-//!      target's greedy pick, plus the free bonus token at the first mismatch.
-//!   5. `session.rewind(base + accepted)` — the accepted draft columns stay
-//!      resident, unaccepted columns are dropped, and the bonus token trails in
-//!      `pending` (fed on the next step), exactly like the plain loop trails the
-//!      KV by one committed token.
-//!   6. Commit the accepted tokens and the bonus through the shared
-//!      [`commit_selected_token`], reusing the plain loop's EOS / stop-sequence /
-//!      `max_new_tokens` / `max_context` / streaming semantics.
+//! Requests with speculation disabled keep the ordinary Native decode loop.
+
+mod scoped_mtp;
+pub(crate) use scoped_mtp::NativeScopedMtpProposer;
 
 use crate::config::{FinishReason, GenerateOptions, GenerateResult, GenerateTokenCallback};
 use crate::decode_loop::{
@@ -149,6 +133,44 @@ pub(crate) struct NativeSpeculativeExecution {
 }
 
 impl NativeSpeculativeExecution {
+    pub(crate) fn draft(
+        model: std::sync::Arc<crate::engine::native_proposer::NativeDraftExecutor>,
+        draft_width: usize,
+    ) -> Self {
+        Self {
+            proposer: NativeProposer::Draft(model),
+            draft_width: draft_width.max(1),
+            t_base: 0.0,
+            t_propose: 0.0,
+            t_verify: 0.0,
+            t_commit: 0.0,
+            n_base: 0,
+            n_verify: 0,
+        }
+    }
+    pub(crate) fn mtp(
+        proposer: NativeScopedMtpProposer,
+        hidden_size: usize,
+        draft_width: usize,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            hidden_size > 0,
+            "Native MTP proposer requires a positive declared target hidden width; correct the MTP metadata"
+        );
+        Ok(Self {
+            proposer: NativeProposer::Mtp {
+                proposer: Box::new(proposer),
+                hidden_size,
+            },
+            draft_width: draft_width.max(1),
+            t_base: 0.0,
+            t_propose: 0.0,
+            t_verify: 0.0,
+            t_commit: 0.0,
+            n_base: 0,
+            n_verify: 0,
+        })
+    }
     pub(crate) fn prompt_lookup(
         ngram: usize,
         max_tokens: usize,
@@ -341,6 +363,7 @@ fn own_opaque_native_proposal(
 }
 
 enum NativeProposer {
+    Draft(std::sync::Arc<crate::engine::native_proposer::NativeDraftExecutor>),
     PromptLookup(NgramProposer),
     NgramSimple(crate::speculative::NgramSimpleProposer),
     NgramMap(crate::speculative::ngram_map::proposer::NativeMapProposer),
@@ -351,7 +374,7 @@ enum NativeProposer {
     /// seed width (`hc_mult * hidden`) used to fail fast on a metadata/model
     /// mismatch before the proposer runs.
     Mtp {
-        proposer: Box<MtpProposer<'static, MtpEmbedder, MtpLmHead>>,
+        proposer: Box<NativeScopedMtpProposer>,
         hidden_size: usize,
     },
 }
@@ -397,39 +420,6 @@ impl<'a> NativeSpeculativeDriver<'a> {
     }
     pub(crate) fn into_execution(self) -> NativeSpeculativeExecution {
         self.execution
-    }
-
-    /// Build an MTP self-speculative driver over `session`.
-    ///
-    /// The generic [`MtpProposer`] owns the ORT MTP-head session plus the shared
-    /// target embedding / LM head; it is seeded each step from the native
-    /// target's declared hidden output (`last_hidden()`), which the Gap-2
-    /// executor fix makes available on the CUDA path.
-    pub(crate) fn new_mtp(
-        session: &'a mut NativeDecodeSession,
-        proposer: MtpProposer<'static, MtpEmbedder, MtpLmHead>,
-        hidden_size: usize,
-        draft_width: usize,
-    ) -> anyhow::Result<Self> {
-        if hidden_size == 0 {
-            anyhow::bail!("native MTP proposer requires a positive target hidden width");
-        }
-        Ok(Self {
-            session,
-            execution: NativeSpeculativeExecution {
-                proposer: NativeProposer::Mtp {
-                    proposer: Box::new(proposer),
-                    hidden_size,
-                },
-                draft_width: draft_width.max(1),
-                t_base: 0.0,
-                t_propose: 0.0,
-                t_verify: 0.0,
-                t_commit: 0.0,
-                n_base: 0,
-                n_verify: 0,
-            },
-        })
     }
 
     /// Setup does not reset or prefill: the Engine's admitted participant owns
@@ -742,6 +732,245 @@ impl<'a> NativeSpeculativeDriver<'a> {
         );
     }
 
+    fn record_acceptance(
+        &mut self,
+        prefix: ProposalPrefix,
+        matched: usize,
+        stats: &mut SpeculativeStats,
+    ) -> anyhow::Result<()> {
+        let speculative_accepted = prefix.speculative_accepted(matched);
+        if matches!(
+            self.execution.proposer,
+            NativeProposer::NgramMap(_) | NativeProposer::NgramMod(_)
+        ) {
+            let count = u16::try_from(speculative_accepted)
+                .context("verified n-gram prefix exceeds uint16; retain its bounded draft width")?;
+            match &mut self.execution.proposer {
+                NativeProposer::NgramMap(map) => map.accept(count)?,
+                NativeProposer::NgramMod(modulo) => modulo.accept(count)?,
+                _ => unreachable!("the declared n-gram participant was matched"),
+            }
+        }
+        stats.accepted_tokens += speculative_accepted;
+        crate::execution_metrics::speculative_accepted(speculative_accepted);
+        if speculative_accepted >= 2 {
+            stats.multi_token_accepts += 1;
+        }
+        Ok(())
+    }
+
+    fn restore_verified_prefix(
+        &mut self,
+        base: usize,
+        keep: usize,
+        draft: &[TokenId],
+        recurrent: Option<&crate::native_decode::RecurrentStateSnapshot>,
+        conditioning: &crate::native_decode::NativeConditioningCheckpoint,
+    ) -> anyhow::Result<()> {
+        if let Some(recurrent) = recurrent {
+            self.session
+                .commit_recurrent_state_to_accepted(recurrent, base, &draft[..keep])?;
+        } else if keep > 0 {
+            // Refresh the final retained row's exact feature owner as well as
+            // its KV length. This path has an explicit prefix-equivalence
+            // declaration and no unprojectable semantic node participant.
+            self.session.rewind(base + keep - 1)?;
+            self.session
+                .decode(&draft[keep - 1..keep], base + keep - 1)?;
+        } else {
+            self.session.rewind(base)?;
+        }
+        if keep == 0 {
+            self.session
+                .restore_conditioning_checkpoint(conditioning.clone())?;
+        }
+        Ok(())
+    }
+
+    /// No unselected token enters the target. After each accepted token the
+    /// next real one-token forward supplies the next comparison. The final
+    /// selected token stays pending, including full accept and stop/max paths.
+    fn verify_sequential(
+        &mut self,
+        draft: NativeProposal,
+        mut logits: crate::logits_batch::LogitsRow,
+        block: &mut NativeSpeculativeBlock<'_, '_>,
+        independent: Option<crate::engine::native_proposer::NativeDraftProposal<'_, '_>>,
+    ) -> anyhow::Result<Option<GenerateResult>> {
+        let NativeSpeculativeBlock {
+            prompt_tokens,
+            options,
+            chain,
+            tokenizer,
+            prompt_len,
+            phase_profile,
+            ..
+        } = *block;
+        let control = block.control;
+        let state = &mut block.state;
+        let pending = &mut block.pending;
+        let stats = &mut *block.stats;
+        let callback = block.callback.as_deref_mut();
+        let start_selected = state.generated_tokens.len();
+        // Own each event's admitted text/probability payload until verification
+        // cancellation has succeeded. Only the descriptor array is additional
+        // storage; the events retain their actual existing payload grants.
+        let stage_events = callback.is_some();
+        let _staged_admission = if stage_events {
+            let bytes = draft
+                .len()
+                .checked_mul(std::mem::size_of::<crate::GenerateToken>())
+                .context(
+                    "Native provisional token-event descriptor size overflow; reduce draft width",
+                )?;
+            let admission = chain.allocation_scope().reserve_external(
+                u64::try_from(bytes)?, crate::ProcessorAllocationRole::Scratch,
+            ).context("admit Native provisional token-event descriptors before sequential verification; release Host headroom or reduce draft width")?;
+            Some(admission)
+        } else {
+            None
+        };
+        let mut staged = Vec::<crate::GenerateToken>::new();
+        if stage_events {
+            staged.try_reserve_exact(draft.len()).context(
+                "reserve admitted Native provisional token-event slots before verification",
+            )?;
+            anyhow::ensure!(
+                staged.capacity() <= draft.len(),
+                "Native provisional token-event backing exceeds its descriptor admission; retry with exact-capacity storage"
+            );
+        }
+        let mut stage = |event: crate::GenerateToken| -> anyhow::Result<()> {
+            anyhow::ensure!(
+                staged.len() < staged.capacity(),
+                "Native sequential selection exceeded its admitted proposal event slots; reduce draft width and report the selection contract"
+            );
+            staged.push(event);
+            Ok(())
+        };
+        stats.verification_steps += 1;
+        let mut matched = 0;
+        let mut terminal = None;
+        for (index, &candidate) in draft.iter().enumerate() {
+            let token = sample_greedy(&logits);
+            let accepted = token == candidate;
+            if accepted {
+                matched += 1;
+            }
+            terminal = commit_selected_token(
+                crate::decode_loop::SelectionObservation::Deferred,
+                state,
+                prompt_tokens,
+                token,
+                options,
+                chain,
+                tokenizer,
+                if stage_events { Some(&mut stage) } else { None },
+                None,
+            )?;
+            if terminal.is_some() {
+                break;
+            }
+            let emitted = state.generated_tokens.len();
+            if !accepted
+                || index + 1 == draft.len()
+                || emitted >= options.max_new_tokens
+                || reached_context_limit(prompt_len + emitted, options.max_context)
+            {
+                pending.push(token);
+                break;
+            }
+            if let Some(control) = control {
+                control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
+            }
+            let past = self.session.current_len();
+            let _verification =
+                crate::execution_metrics::verification(crate::execution_metrics::ExecutedTokens(1));
+            state
+                .clock
+                .begin_forward(prompt_len, state.prefix_cache_hit_len);
+            let started = phase_profile.then(std::time::Instant::now);
+            let rows = self.session.decode(&[token], past)?;
+            anyhow::ensure!(
+                rows.len() == 1 && !rows[0].is_empty(),
+                "sequential Native verification requires one nonempty target logits row, received {}; repair the declared single-token decoder ABI",
+                rows.len()
+            );
+            logits = rows.into_iter().next().expect("one row was validated");
+            state.clock.finish_forward();
+            if let Some(started) = started {
+                self.execution.t_verify += started.elapsed().as_secs_f64() * 1e3;
+                self.execution.n_verify += 1;
+            }
+            state.clock.pause_work();
+            if let Some(control) = control {
+                control.check(crate::GenerationBoundary::AfterDecoderForward)?;
+            }
+            state.clock.resume_work();
+        }
+        state.clock.pause_work();
+        if let Some(control) = control {
+            control.check(crate::GenerationBoundary::AfterVerifier)?;
+        }
+        state.clock.resume_work();
+        if let Some(proposal) = independent {
+            let committed = crate::TokenIds::copy_from_slices(
+                chain.allocation_scope().clone(),
+                prompt_tokens,
+                &state.generated_tokens,
+                crate::ProcessorAllocationRole::Scratch,
+            )?;
+            let started = phase_profile.then(std::time::Instant::now);
+            proposal
+                .commit_verified(
+                    crate::engine::native_proposer::NativeVerifiedProposerCommit::from_target(
+                        &committed,
+                        self.session,
+                    )?,
+                )
+                .context("commit the actual Native Draft accepted branch before token delivery")?;
+            if let Some(started) = started {
+                self.execution.t_commit += started.elapsed().as_secs_f64() * 1e3;
+            }
+        }
+        self.record_acceptance(draft.prefix, matched, stats)?;
+        state.clock.record_speculative(*stats);
+        // Include actual accepted-branch compute, then stop the work clock
+        // before invoking caller code. The last event observes this complete
+        // boundary; earlier events retain their own token counts/timing points.
+        state.clock.pause_work();
+        let completed_timings = state.clock.snapshot();
+        let last_event = staged.len().checked_sub(1);
+        if let Some(callback) = callback {
+            for (index, mut event) in staged.into_iter().enumerate() {
+                crate::execution_metrics::predicted(start_selected + index == 0);
+                if Some(index) == last_event {
+                    event.timings = completed_timings;
+                } else if let Some(timings) = event.timings.as_mut() {
+                    timings.speculative = Some(*stats);
+                }
+                callback(event)?;
+            }
+        } else {
+            for index in start_selected..state.generated_tokens.len() {
+                crate::execution_metrics::predicted(index == 0);
+            }
+        }
+        if let Some(reason) = terminal {
+            Ok(Some(finish_result(
+                tokenizer,
+                &state.generated_tokens,
+                reason,
+                state.prefix_cache_hit_len,
+                state.logprobs.as_deref(),
+                options,
+                crate::publication_decoder::PublicationContext::from_chain(chain),
+            )?))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Run one propose-verify-accept block against the native session.
     ///
     /// Exactly one iteration and nothing about the loop around it. `Ok(None)`
@@ -897,7 +1126,39 @@ impl<'a> NativeSpeculativeDriver<'a> {
             crate::ProcessorAllocationRole::Scratch,
         )?;
         let tp = phase_profile.then(std::time::Instant::now);
+        // The cloned immutable model handle outlives its physical proposal
+        // guard, while verification may mutably borrow the target decoder.
+        let independent_model = match &self.execution.proposer {
+            NativeProposer::Draft(model) => Some(model.clone()),
+            _ => None,
+        };
+        let independent_width = independent_model
+            .as_ref()
+            .map(|model| model.proposal_width(context_tokens.len(), width))
+            .transpose()?
+            .unwrap_or(width);
+        let independent = if independent_width == 0 {
+            None
+        } else {
+            independent_model
+                .as_ref()
+                .map(|model| {
+                    model.prepare_proposal(
+                        &context_tokens,
+                        independent_width,
+                        self.session,
+                        control,
+                    )
+                })
+                .transpose()?
+        };
         let draft = match &mut self.execution.proposer {
+            NativeProposer::Draft(_) => NativeProposal::owned(
+                independent
+                    .as_ref()
+                    .map_or_else(crate::TokenIds::empty, |proposal| proposal.tokens().clone()),
+                ProposalPrefix::Speculative,
+            ),
             NativeProposer::PromptLookup(proposer) => {
                 let admission = admit_opaque_native_proposal(chain, width)?;
                 let proposer_context = SpeculativeProposerContext {
@@ -1000,7 +1261,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 hidden_size,
             } => {
                 let admission = admit_opaque_native_proposal(chain, width)?;
-                let target_hidden = self.session.last_hidden().with_context(|| {
+                let target_hidden = self.session.primary_conditioning().with_context(|| {
                     "native MTP proposer requires the target decoder's declared hidden output; the target forward produced no hidden state"
                 })?;
                 if target_hidden.len() != *hidden_size {
@@ -1040,8 +1301,15 @@ impl<'a> NativeSpeculativeDriver<'a> {
             self.execution.t_propose += tp.elapsed().as_secs_f64() * 1e3;
         }
         state.clock.pause_work();
-        if let Some(control) = control {
-            control.check(crate::GenerationBoundary::AfterProposer)?;
+        if let Some(control) = control
+            && let Err(error) = control.check(crate::GenerationBoundary::AfterProposer)
+        {
+            if let Some(proposal) = independent
+                && let Err(rollback) = proposal.abort()
+            {
+                return Err(error.context(format!("Native Draft proposal abort also failed: {rollback:#}; the enclosing full turn must restore its retained source before retry")));
+            }
+            return Err(error);
         }
         state.clock.resume_work();
 
@@ -1051,6 +1319,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             let token = sample_greedy(&base_logits);
             state.clock.resume_work();
             if let Some(reason) = commit_selected_token(
+                crate::decode_loop::SelectionObservation::Immediate,
                 state,
                 prompt_tokens,
                 token,
@@ -1074,6 +1343,12 @@ impl<'a> NativeSpeculativeDriver<'a> {
             return Ok(None);
         }
 
+        // Independent graph state has no generic prefix projection. Keep
+        // exact one-token target verification even when the target permits a
+        // faster prefix-equivalent batch; existing proposers keep that path.
+        if independent.is_some() || !self.session.batch_verification_is_admitted()? {
+            return self.verify_sequential(draft, base_logits, block, independent);
+        }
         stats.verification_steps += 1;
 
         // A hybrid decoder's Gated-DeltaNet recurrent (SSM) + conv1d state is
@@ -1084,6 +1359,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // committed state from exactly the accepted prefix. Inert (returns
         // `None`) for every pure-attention decoder — those keep the plain
         // `rewind`.
+        let base_conditioning = self.session.capture_conditioning_checkpoint();
         let recurrent_snapshot = if self.session.has_recurrent_state() {
             Some(self.session.snapshot_recurrent_state()?)
         } else {
@@ -1154,26 +1430,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // yields at position base + K).
         let bonus = target_tokens[accepted];
 
-        let speculative_accepted = draft.prefix.speculative_accepted(accepted);
-        if matches!(
-            self.execution.proposer,
-            NativeProposer::NgramMap(_) | NativeProposer::NgramMod(_)
-        ) {
-            let count = u16::try_from(speculative_accepted)
-                .context("verified n-gram prefix exceeds uint16; retain its bounded draft width")?;
-            // This is the raw target-matched speculative prefix, excluding the
-            // guaranteed seed, before stop/EOS/output limits shorten delivery.
-            match &mut self.execution.proposer {
-                NativeProposer::NgramMap(map) => map.accept(count)?,
-                NativeProposer::NgramMod(modulo) => modulo.accept(count)?,
-                _ => unreachable!("matched stateful n-gram proposer"),
-            }
-        }
-        stats.accepted_tokens += speculative_accepted;
-        crate::execution_metrics::speculative_accepted(speculative_accepted);
-        if speculative_accepted >= 2 {
-            stats.multi_token_accepts += 1;
-        }
+        self.record_acceptance(draft.prefix, accepted, stats)?;
         state.clock.record_speculative(*stats);
 
         // Roll the device KV back to the committed length: accepted draft
@@ -1226,6 +1483,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             .copied()
             .chain(std::iter::once(bonus))
             .enumerate();
+        let mut last_selection = None;
         for (idx, token) in commit_iter.by_ref() {
             let is_bonus = idx == accepted;
             if state.generated_tokens.len() >= options.max_new_tokens {
@@ -1242,31 +1500,17 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     break;
                 }
             }
+            last_selection = Some((idx, token));
             state.clock.resume_work();
             let mut finalize_stop_prefix = |reason: Option<&FinishReason>| -> anyhow::Result<()> {
-                if reason.is_some() && !is_bonus && idx + 1 < accepted {
-                    let keep = idx + 1;
-                    let result = match recurrent_snapshot.as_ref() {
-                        Some(snapshot) => self.session.commit_recurrent_state_to_accepted(
-                            snapshot,
-                            base,
-                            &draft[..keep],
-                        ),
-                        None => {
-                            // Refresh the last retained token too: merely slicing
-                            // KV would leave hidden conditioning from a later row.
-                            self.session.rewind(base + idx).and_then(|()| {
-                                self.session
-                                    .decode(&draft[idx..keep], base + idx)
-                                    .map(|_| ())
-                            })
-                        }
-                    };
-                    result.with_context(||format!("restore Native speculative stop prefix {keep}/{accepted} before publication"))?;
+                if reason.is_some() && !is_bonus {
+                    self.restore_verified_prefix(base, idx, &draft, recurrent_snapshot.as_ref(), &base_conditioning)
+                        .with_context(|| format!("restore actual Native selected-token lag at stop {idx}/{accepted} before publication"))?;
                 }
                 Ok(())
             };
             if let Some(reason) = commit_selected_token(
+                crate::decode_loop::SelectionObservation::Immediate,
                 state,
                 prompt_tokens,
                 token,
@@ -1289,6 +1533,13 @@ impl<'a> NativeSpeculativeDriver<'a> {
             if is_bonus {
                 pending.push(token);
             }
+        }
+        if let Some((index, token)) = last_selection
+            && index < accepted
+        {
+            self.restore_verified_prefix(base, index, &draft, recurrent_snapshot.as_ref(), &base_conditioning)
+                .context("preserve the final selected-token lag after Native output/context budget truncates a verified block")?;
+            pending.push(token);
         }
         Ok(None)
     }

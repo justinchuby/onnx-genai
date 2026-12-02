@@ -1873,6 +1873,7 @@ fn build_cuda_decoder_with_fixed_state(
                 weight_offload_stable_va: None,
             },
             Some(&tiny_decoder_io()),
+            None,
         )
     }
 }
@@ -4196,8 +4197,9 @@ fn decode_cpu_kv_state_declines_non_gqa_model() {
         "present.0.value".to_string(),
         "past_key_values.0.value".to_string(),
     );
-    let state =
-        DecodeCpuKvState::new(&mut session, &present_to_past, 128).expect("gate must not error");
+    let scope = crate::ProcessorAllocationScope::standalone(0);
+    let state = DecodeCpuKvState::new(&mut session, &present_to_past, 128, Some(&scope))
+        .expect("an ineligible optional CPU profile must not consume descriptor quota");
     assert!(
         state.is_none(),
         "Concat producer must not take in-place path"
@@ -5351,11 +5353,16 @@ fn request_static_decoder() -> NativeDecodeSession {
         logits,
         &[],
     );
-    NativeDecodeSession::from_session_with_io(
+    let mut native = NativeDecodeSession::from_session_with_io(
         InferenceSession::from_graph(graph).unwrap(),
         &tiny_decoder_io(),
     )
-    .unwrap()
+    .unwrap();
+    // One live map, two retained boundaries, and their staged restore/forward
+    // copies coexist in these request-conditioning fixtures.
+    let state_scope = native.fixture_state_scope(6).unwrap();
+    native.bind_semantic_payload_scope(state_scope).unwrap();
+    native
 }
 fn static_scalar(value: f32) -> NativeRequestInputValues {
     NativeRequestInputValues::new(vec![(
@@ -5662,11 +5669,16 @@ fn request_static_default_decoder() -> NativeDecodeSession {
             0_f32.to_le_bytes().to_vec(),
         ))),
     );
-    NativeDecodeSession::from_session_with_io(
+    let mut native = NativeDecodeSession::from_session_with_io(
         InferenceSession::from_graph(graph).unwrap(),
         &tiny_decoder_io(),
     )
-    .unwrap()
+    .unwrap();
+    // One live map, two retained boundaries, and their staged restore/forward
+    // copies coexist in these request-conditioning fixtures.
+    let state_scope = native.fixture_state_scope(6).unwrap();
+    native.bind_semantic_payload_scope(state_scope).unwrap();
+    native
 }
 
 #[test]
@@ -5753,6 +5765,10 @@ fn request_static_recurrent_snapshots_refuse_mixed_conditioning_before_writes() 
         &io,
     )
     .unwrap();
+    // One live map, two retained boundaries, and their staged restore/forward
+    // copies coexist in these request-conditioning fixtures.
+    let state_scope = native.fixture_state_scope(6).unwrap();
+    native.bind_semantic_payload_scope(state_scope).unwrap();
     let first = native.bind_request_inputs(&static_scalar(1.0)).unwrap();
     let mut scope = native.enter_request_bindings(first).unwrap();
     scope.decode(&[1, 2], 0).unwrap();
@@ -6941,5 +6957,85 @@ fn automatic_sparse_adapter_references_use_actual_factor_count_and_retry_exact_h
     drop(pressure);
     drop(runtime);
     assert_eq!(authority.used(Tier::Host), 0);
+    Ok(())
+}
+
+#[test]
+fn native_core_fork_preserves_conditioning_and_rebuilds_changed_request_kv() -> anyhow::Result<()> {
+    use crate::{
+        Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, SessionPosition,
+    };
+    fn make_engine() -> anyhow::Result<Engine> {
+        let mut engine = Engine::from_dir(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/tiny-native-engine"),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(crate::NativeDecodeDevice::Cpu),
+                ..EngineConfig::default()
+            },
+        )?;
+        // The existing authored graph changes actual KV bytes with its explicit
+        // scalar port. Inject it before any logical/physical owner exists.
+        engine.native_session = Some(request_static_decoder());
+        Ok(engine)
+    }
+    fn bind(engine: &mut Engine, value: f32) -> anyhow::Result<()> {
+        let native = engine.native_session.as_mut().unwrap();
+        let bindings = native.bind_request_inputs(&static_scalar(value))?;
+        native.install_request_bindings(bindings)
+    }
+    fn request(tokens: &[u32]) -> GenerateRequest {
+        let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(tokens.to_vec()));
+        request.options.max_new_tokens = 2;
+        request.options.temperature = 0.0;
+        request.options.stop_on_eos = false;
+        request
+    }
+    let mut engine = make_engine()?;
+    let source = engine.create_session()?;
+    bind(&mut engine, 10.0)?;
+    engine.generate_in_session(source, request(&[0]))?;
+    let tokens = engine.native_sessions[&source].tokens.clone();
+    let position = SessionPosition::new(tokens.len());
+    let same_plan = engine.prepare_session_fork(source, position)?;
+    let changed_plan = engine.prepare_session_fork(source, position)?;
+    let same = engine.fork_session(same_plan)?;
+    let changed = engine.fork_session(changed_plan)?;
+    engine.generate_in_session(source, request(&tokens))?;
+    let expected = engine.native_session.as_mut().unwrap().snapshot_past()?;
+    engine.generate_in_session(same, request(&tokens))?;
+    let actual = engine.native_session.as_mut().unwrap().snapshot_past()?;
+    assert_eq!(
+        actual.conditioning_identity(),
+        expected.conditioning_identity()
+    );
+    assert_eq!(actual.host_contents(), expected.host_contents());
+    engine
+        .native_session
+        .as_mut()
+        .unwrap()
+        .leave_request_bindings();
+    bind(&mut engine, 20.0)?;
+    engine.generate_in_session(changed, request(&tokens))?;
+    let changed_state = engine.native_session.as_mut().unwrap().snapshot_past()?;
+    assert_ne!(
+        changed_state.conditioning_identity(),
+        expected.conditioning_identity()
+    );
+    assert_ne!(changed_state.host_contents(), expected.host_contents());
+    let mut reference = make_engine()?;
+    let reference_source = reference.create_session()?;
+    bind(&mut reference, 20.0)?;
+    reference.generate_in_session(reference_source, request(&tokens))?;
+    let reference_state = reference.native_session.as_mut().unwrap().snapshot_past()?;
+    assert_eq!(
+        changed_state.host_contents(),
+        reference_state.host_contents()
+    );
+    assert_eq!(
+        changed_state.cpu_kv_snapshot(),
+        reference_state.cpu_kv_snapshot()
+    );
     Ok(())
 }

@@ -837,6 +837,7 @@ mod tests {
         let ids = ngram_fixture::build_cycle(
             fixture.path(),
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
+            ["tok22", "tok23", "tok24"],
         )?;
         let prompt = ids.into_iter().cycle().take(18).collect::<Vec<_>>();
         let manifest: serde_json::Value =
