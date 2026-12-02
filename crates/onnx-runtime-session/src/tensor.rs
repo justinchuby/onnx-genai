@@ -559,7 +559,15 @@ impl DeviceIoBinding {
         let validation_registration = match allocator.register_device_validation_owner() {
             Ok(registration) => registration,
             Err(error) => {
-                let _ = allocator.deallocate(buffer);
+                let mut buffer = buffer;
+                buffer.require_backing_release();
+                if let Err(cleanup) = allocator.deallocate(buffer) {
+                    return Err(SessionError::DeviceBindingRollbackFailed {
+                        binding: input_name,
+                        initialization: Box::new(error),
+                        cleanup: Box::new(cleanup),
+                    });
+                }
                 return Err(error.into());
             }
         };
@@ -1419,6 +1427,34 @@ impl Drop for DeviceIoBinding {
 pub struct HostTensorAllocator {
     allocator: Arc<dyn ExecutionProvider>,
 }
+/// Until publication, errors and unwind must release the exact provisional
+/// allocation rather than turn a failed constructor into funded idle storage.
+pub(crate) struct PendingHostTensor(Option<Tensor>);
+impl PendingHostTensor {
+    pub(crate) fn new(tensor: Tensor) -> Self {
+        Self(Some(tensor))
+    }
+    pub(crate) fn tensor_mut(&mut self) -> &mut Tensor {
+        self.0
+            .as_mut()
+            .expect("pending tensor has not been published")
+    }
+    pub(crate) fn publish(mut self) -> Tensor {
+        self.0
+            .take()
+            .expect("pending tensor publishes exactly once")
+    }
+}
+impl Drop for PendingHostTensor {
+    fn drop(&mut self) {
+        if let Some(tensor) = &mut self.0
+            && let Some(buffer) = tensor.storage.raw_mut()
+        {
+            buffer.require_backing_release();
+        }
+    }
+}
+
 impl HostTensorAllocator {
     /// Explicit standalone Host allocator, outside any model-specific budget.
     /// Managed Engine paths must use InferenceSession::host_tensor_allocator.
@@ -1572,8 +1608,13 @@ impl HostTensorAllocator {
             .allocator
             .allocate(expected.max(1), TensorLayout::contiguous().alignment)?;
         // Install RAII ownership before host validation or any user fill/copy.
-        let mut tensor =
-            Tensor::from_owned_buffer(Arc::clone(&self.allocator), dtype, shape, buffer);
+        let mut pending = PendingHostTensor::new(Tensor::from_owned_buffer(
+            Arc::clone(&self.allocator),
+            dtype,
+            shape,
+            buffer,
+        ));
+        let tensor = pending.tensor_mut();
         if !tensor.device.is_host_accessible() {
             return Err(SessionError::Internal("host tensor allocator returned non-host backing; fix the provider's device/allocation contract".into()));
         }
@@ -1586,7 +1627,7 @@ impl HostTensorAllocator {
         unsafe {
             std::ptr::write_bytes(buffer.as_mut_ptr().cast::<u8>(), 0, expected.max(1));
         }
-        Ok(tensor)
+        Ok(pending.publish())
     }
     /// Fill initialized bytes; errors and panics release the RAII tensor owner.
     /// A failed physical release remains funded through the manager quarantine.
@@ -1598,7 +1639,8 @@ impl HostTensorAllocator {
             &mut [u8],
         ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>,
     ) -> Result<Tensor> {
-        let mut tensor = self.zeros(dtype, shape)?;
+        let mut pending = PendingHostTensor::new(self.zeros(dtype, shape)?);
+        let tensor = pending.tensor_mut();
         let expected = tensor.as_bytes().len();
         let buffer = tensor
             .storage
@@ -1612,7 +1654,7 @@ impl HostTensorAllocator {
             shape: tensor.shape.clone(),
             source,
         })?;
-        Ok(tensor)
+        Ok(pending.publish())
     }
 }
 
@@ -1623,7 +1665,8 @@ impl Tensor {
         dtype: DataType,
         shape: Vec<usize>,
     ) -> Result<Self> {
-        let mut tensor = Self::allocate_cpu(dtype, shape)?;
+        let mut pending = PendingHostTensor::new(Self::allocate_cpu(dtype, shape)?);
+        let tensor = pending.tensor_mut();
         let destination = tensor.storage.raw_mut().ok_or_else(|| {
             SessionError::Internal("new host output tensor has no backing buffer".into())
         })?;
@@ -1640,7 +1683,7 @@ impl Tensor {
             std::slice::from_raw_parts_mut(destination.as_mut_ptr().cast::<u8>(), destination.len())
         };
         source_allocator.copy_to_host(source, host)?;
-        Ok(tensor)
+        Ok(pending.publish())
     }
 
     pub(crate) fn allocate_cpu(dtype: DataType, shape: Vec<usize>) -> Result<Self> {
@@ -1730,7 +1773,13 @@ impl Tensor {
             )));
         }
         let buffer = allocator.allocate(expected.max(1), TensorLayout::contiguous().alignment)?;
-        let mut tensor = Self::from_owned_buffer(Arc::clone(&allocator), dtype, shape, buffer);
+        let mut pending = PendingHostTensor::new(Self::from_owned_buffer(
+            Arc::clone(&allocator),
+            dtype,
+            shape,
+            buffer,
+        ));
+        let tensor = pending.tensor_mut();
         allocator.copy_from_host(
             bytes,
             tensor
@@ -1738,7 +1787,7 @@ impl Tensor {
                 .raw_mut()
                 .expect("new raw tensor owns backing"),
         )?;
-        Ok(tensor)
+        Ok(pending.publish())
     }
 
     /// Build a tensor from raw little-endian bytes on the shared CPU device.
@@ -2114,11 +2163,17 @@ impl std::fmt::Debug for Tensor {
 impl Drop for Tensor {
     fn drop(&mut self) {
         if let Some(buffer) = self.storage.take_raw() {
-            // `DeviceBuffer` has no `Drop`; the owning EP must free it exactly
-            // once (ep-api §4.4 invariant #2). Errors here cannot be surfaced
-            // from `drop`, so we swallow them — a failed free leaks, never
-            // double-frees.
-            let _ = self.allocator.deallocate(buffer);
+            // Return the original owner once; never retry a consumed release.
+            let required = buffer.requires_backing_release();
+            if let Err(error) = self.allocator.deallocate(buffer) {
+                eprintln!(
+                    "tensor {:?} {:?} on {:?} could not retire through '{}' (requires backing release: {required}): {error}; inspect retained ownership/quarantine before recreating the provider context",
+                    self.dtype,
+                    self.shape,
+                    self.device,
+                    self.allocator.name()
+                );
+            }
         }
         // Release any foreign (DLPack-imported) allocation *after* the buffer
         // aliasing it has been handed back to the EP. For a borrowed buffer the
@@ -2412,3 +2467,7 @@ mod tests {
 #[cfg(test)]
 #[path = "tensor/persistent_backing_tests.rs"]
 mod persistent_backing_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "tensor/mlx_input_backing_tests.rs"]
+mod mlx_input_backing_tests;

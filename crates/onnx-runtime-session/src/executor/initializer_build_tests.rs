@@ -21,6 +21,7 @@ enum Fault {
 }
 struct FaultCpu {
     cpu: Arc<CpuExecutionProvider>,
+    memory: CpuBufferMemory,
     fault: Fault,
     allocations: AtomicUsize,
     copies: AtomicUsize,
@@ -235,7 +236,7 @@ fn resources(
     let cpu = Arc::new(
         CpuExecutionProvider::initialized_with_resources(
             CpuMemoryResources::default()
-                .with_buffer_memory(memory)
+                .with_buffer_memory(memory.clone())
                 .unwrap(),
         )
         .unwrap(),
@@ -243,6 +244,7 @@ fn resources(
     (
         Arc::new(FaultCpu {
             cpu,
+            memory,
             fault,
             allocations: AtomicUsize::new(0),
             copies: AtomicUsize::new(0),
@@ -340,6 +342,14 @@ fn initializer_build_allocation_failure_releases_real_managed_buffers_and_retrie
     assert_eq!(outputs[0].to_vec_f32(), [6., 6.]);
     drop(outputs);
     drop(session);
+    assert_eq!(manager.process_used(Tier::Host), 40);
+    assert_eq!(books.used(Tier::Host), 40);
+    assert_eq!(
+        ep.memory.retained_bytes(),
+        40,
+        "only the successful retry may retain completed payloads"
+    );
+    assert_eq!(ep.memory.trim_idle(u64::MAX).unwrap(), 40);
     assert_eq!(manager.process_used(Tier::Host), 0);
     assert_eq!(books.used(Tier::Host), 0);
 }

@@ -1116,7 +1116,8 @@ impl Drop for PendingInitializerBuffers<'_> {
             state.transaction.record_buffer_cleanup_error(error);
         }
         let ep = Arc::clone(&state.ep);
-        for (_, buffer) in state.buffers.drain() {
+        for (_, mut buffer) in state.buffers.drain() {
+            buffer.require_backing_release();
             if safe {
                 if let Err(error) =
                     cleanup_provider_call(ep.as_ref(), "releasing a staged initializer", || {

@@ -23,6 +23,7 @@ fn fixture(
     Arc<CpuExecutionProvider>,
     ProcessMemoryManager,
     Arc<LedgerGovernor>,
+    CpuBufferMemory,
 ) {
     let manager = ProcessMemoryManager::new().unwrap();
     let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
@@ -33,14 +34,14 @@ fn fixture(
     )));
     let domain = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
     let resources = CpuMemoryResources::default()
-        .with_buffer_memory(domain)
+        .with_buffer_memory(domain.clone())
         .unwrap();
     let provider = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-    (provider, manager, governor)
+    (provider, manager, governor, domain)
 }
 #[test]
 fn initialized_fill_error_and_unwind_release_real_managed_backing() {
-    let (provider, manager, governor) = fixture(16);
+    let (provider, manager, governor, memory) = fixture(16);
     let context = HostTensorAllocator::new(provider).unwrap();
     let error = context
         .fill(DataType::Float32, vec![4], |bytes| {
@@ -72,11 +73,13 @@ fn initialized_fill_error_and_unwind_release_real_managed_backing() {
     let retried = context.from_f32(&[4], &[1.0, 2.0, 3.0, 4.0]).unwrap();
     assert_eq!(retried.try_as_slice_f32().unwrap(), &[1.0, 2.0, 3.0, 4.0]);
     drop(retried);
+    assert_eq!(governor.used(Tier::Host), memory.retained_bytes());
+    assert!(memory.trim_idle(u64::MAX).unwrap() > 0);
     assert_eq!(governor.used(Tier::Host), 0);
 }
 #[test]
 fn zero_size_and_clone_keep_actual_capacity_funded() {
-    let (provider, manager, governor) = fixture(9);
+    let (provider, manager, governor, memory) = fixture(9);
     let context = HostTensorAllocator::new(provider).unwrap();
     let empty = context.zeros(DataType::Float32, vec![0]).unwrap();
     assert!(empty.as_bytes().is_empty());
@@ -85,14 +88,19 @@ fn zero_size_and_clone_keep_actual_capacity_funded() {
     assert_eq!(governor.used(Tier::Host), 9);
     assert!(original.try_clone().is_err());
     drop(empty);
+    assert_eq!(governor.used(Tier::Host), 9);
+    assert_eq!(memory.retained_bytes(), 1);
+    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 1);
     assert_eq!(original.to_vec_i64(), [17]);
     assert_eq!(governor.used(Tier::Host), 8);
     drop(original);
+    assert_eq!(governor.used(Tier::Host), 8);
+    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 8);
     assert_eq!(manager.process_used(Tier::Host), 0);
 }
 #[test]
 fn transpose_copy_output_remains_readable_and_funded_after_session_drop() {
-    let (provider, manager, governor) = fixture(256);
+    let (provider, manager, governor, memory) = fixture(256);
     let mut graph = Graph::new();
     graph.opset_imports.insert(String::new(), 17);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([2, 2]));
@@ -123,6 +131,9 @@ fn transpose_copy_output_remains_readable_and_funded_after_session_drop() {
     drop(context);
     drop(session);
     drop(provider);
+    assert_eq!(governor.used(Tier::Host), 48);
+    assert_eq!(memory.retained_bytes(), 32);
+    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 32);
     assert_eq!(
         governor.used(Tier::Host),
         16,
@@ -134,6 +145,8 @@ fn transpose_copy_output_remains_readable_and_funded_after_session_drop() {
         &[1.0, 3.0, 2.0, 4.0]
     );
     drop(outputs);
+    assert_eq!(governor.used(Tier::Host), 16);
+    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 16);
     assert_eq!(governor.used(Tier::Host), 0);
     assert!(manager.snapshot().unwrap().allocations.is_empty());
 }
@@ -218,7 +231,7 @@ impl ExecutionProvider for RefusingUpload {
 }
 #[test]
 fn upload_failure_after_real_allocation_releases_instead_of_quarantining_bare_token() {
-    let (cpu, manager, governor) = fixture(4);
+    let (cpu, manager, governor, memory) = fixture(4);
     let provider = Arc::new(RefusingUpload {
         cpu,
         refuse: AtomicBool::new(true),
@@ -237,12 +250,14 @@ fn upload_failure_after_real_allocation_releases_instead_of_quarantining_bare_to
         .unwrap();
     assert_eq!(retried.try_as_slice_f32().unwrap(), &[3.0]);
     drop(retried);
+    assert_eq!(governor.used(Tier::Host), memory.retained_bytes());
+    assert!(memory.trim_idle(u64::MAX).unwrap() > 0);
     assert_eq!(governor.used(Tier::Host), 0);
 }
 
 #[test]
 fn strided_sequence_view_copies_directly_into_admitted_backing() {
-    let (provider, manager, governor) = fixture(32);
+    let (provider, manager, governor, memory) = fixture(32);
     let context = HostTensorAllocator::new(provider).unwrap();
     let source = context.from_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]).unwrap();
     let mut element = crate::sequence::SeqTensor::new(source).unwrap();
@@ -257,9 +272,14 @@ fn strided_sequence_view_copies_directly_into_admitted_backing() {
     assert_eq!(governor.used(Tier::Host), 32);
     assert!(context.zeros(DataType::Float32, vec![1]).is_err());
     drop(element);
+    assert_eq!(governor.used(Tier::Host), 32);
+    assert_eq!(memory.retained_bytes(), 16);
+    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 16);
     assert_eq!(governor.used(Tier::Host), 16);
     assert_eq!(copied.try_as_slice_f32().unwrap(), &[1.0, 3.0, 2.0, 4.0]);
     drop(copied);
+    assert_eq!(governor.used(Tier::Host), 16);
+    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 16);
     assert_eq!(governor.used(Tier::Host), 0);
     assert!(manager.snapshot().unwrap().allocations.is_empty());
 }

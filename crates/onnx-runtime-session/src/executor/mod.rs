@@ -1078,7 +1078,10 @@ impl Executor {
         self.cache.entries.clear();
         self.cache.constant_states.clear();
         let ep = Arc::clone(&self.ep);
-        for (_, buffer) in self.buffers.drain() {
+        for (_, mut buffer) in self.buffers.drain() {
+            if ownership != ExecutorArtifactOwnership::Executor {
+                buffer.require_backing_release();
+            }
             if safe_to_release {
                 if let Err(error) =
                     cleanup_provider_call(ep.as_ref(), "releasing an executor buffer", || {
@@ -1091,7 +1094,10 @@ impl Executor {
                 drop(buffer);
             }
         }
-        for (_, buffer) in self.parked_input_buffers.drain(..) {
+        for (_, mut buffer) in self.parked_input_buffers.drain(..) {
+            if ownership != ExecutorArtifactOwnership::Executor {
+                buffer.require_backing_release();
+            }
             if safe_to_release {
                 if let Err(error) =
                     cleanup_provider_call(ep.as_ref(), "releasing a parked input buffer", || {

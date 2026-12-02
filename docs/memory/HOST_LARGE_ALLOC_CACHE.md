@@ -150,17 +150,48 @@ settlement. See [the canonical allocator release contract](ALLOCATOR_RELEASE.md)
 Completed eligible activations retain their original boxed managed owner and its
 Host/process funding. An exact physical `(bytes, alignment)` hit transfers that
 owner without allocating backing or requesting/returning a grant. A live output
-or outstanding owned view prevents reuse. Weights, KV and sub-floor payloads
-release directly; workspace retains its separate capacity-based policy.
+or outstanding owned view prevents reuse. Weights and KV release directly;
+workspace retains its separate capacity-based policy.
 
 The two managed pools share physical release and weak pressure callbacks, while
 keeping their distinct matching policies. Pressure releases only idle owners,
 outside the storage lock, and refunds only confirmed physical release. The
 activation cache drains before the CPU binding registration retires.
 
-`HostRetentionPolicy` shares the raw cache's configured cap and floor override.
-Managed defaults use the documented platform fallback without an unbudgeted
-calibration allocation. The existing raw cache keeps its lazy calibration.
-The cap bounds retained bytes, not a second source of admission authority.
+Managed activation reuse uses `HostPayloadCachePolicy`, independently of the
+raw allocator's `HostRetentionPolicy` and malloc floor. Small managed outputs
+also retain their original grant and registration, avoiding repeated admission
+even when libc already reuses their physical storage. The default byte cap uses
+the existing bounded idle-budget calculation; at most 1024 idle owners bound
+small-allocation metadata too. Either a zero byte budget or zero idle-owner
+limit disables retention. Weights/KV roles still bypass activation reuse.
+The raw cache keeps its existing floor and lazy calibration. These limits bound
+retained owners, not a second source of admission authority.
 Warm hits still take a mutex/hash lookup; ownership tests establish accounting
 and exclusivity, not an inference latency improvement.
+
+The macOS-only MLX Session tests run a symbolic-shape `Add(x, x)` graph through
+both compiled and eager native execution. They mutate the registered caller
+input between runs, reject input donation, and assert that the complete
+same-shape Run issues no new quota requests after warmup. They also cover layout
+changes, caller-first and Session-first drops, and replacement by an unregistered
+input. Both paths passed on Apple M1 Max; these are lifecycle and admission
+checks, not latency measurements or evidence for CUDA execution.
+
+Unpublished constructor rollback differs from normal completed-buffer retirement.
+A provisional Host tensor or executor build marks its exact original buffer as
+requiring backing release on error or unwind. The one-way `BufferRetirement`
+intent travels through forwarding providers; CPU reads it before dismantling
+managed ownership and bypasses idle retention while preserving structured
+release/quarantine. It neither releases borrowed backing nor proves completion.
+Raw ownership escape returns the intent alongside the owner, so reconstruction
+can restore it without weakening an existing release requirement. Rollback
+never trims unrelated idle owners. Successfully published tensors and resized
+arrays retain their normal reuse policy and remain charged while idle.
+
+CUDA's existing physical pool does not yet expose ordered per-owner
+nonretaining release. A stronger retirement request is explicitly refused and
+the original owner remains funded in quarantine; ordinary deferred retirement
+keeps its existing fence ordering. This is a current limitation, not verified
+CUDA rollback support. The native MLX/CPU fallback path forwards the original
+buffer and uses the Host release implementation described above.

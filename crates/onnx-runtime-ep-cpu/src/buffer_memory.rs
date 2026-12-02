@@ -5,7 +5,7 @@ use onnx_runtime_ep_api::{DeviceBuffer, EpError, Result};
 use onnx_runtime_ir::DeviceId;
 use onnx_runtime_memory_api::{DeviceKey, HostAllocator, MemoryRole, Tier};
 use onnx_runtime_memory_governor::{
-    AllocationPublication, AllocationRequest, HostPayloadCache, HostRetentionPolicy,
+    AllocationPublication, AllocationRequest, HostPayloadCache, HostPayloadCachePolicy,
     MemoryAuthorityId, MemoryGovernor, ProcessMemoryManager, RegisteredMemoryAuthority,
     RegisteredMemoryContext, RegisteredMemoryMechanism, ScopedMemoryBinding,
 };
@@ -14,7 +14,7 @@ use onnx_runtime_memory_governor::{
 ///
 /// Every physical allocation is charged for its actual nonzero capacity.
 /// Eligible completed activations retain that same funded owner for exact-layout
-/// reuse. Weights/KV and small buffers remain uncached.
+/// reuse, including small buffers. Weights/KV remain uncached.
 /// This covers provider-owned tensor/state backing and explicit role-labelled
 /// owned byte payloads, not mmap weight residency, arbitrary IR heap, or
 /// caller-owned tensors. Workspace and packed weights keep
@@ -142,12 +142,12 @@ impl CpuBufferMemory {
         manager: &ProcessMemoryManager,
         governor: Arc<dyn MemoryGovernor + Send + Sync>,
     ) -> Result<Self> {
-        Self::governed_with_policy(manager, governor, HostRetentionPolicy::default())
+        Self::governed_with_policy(manager, governor, HostPayloadCachePolicy::default())
     }
     fn governed_with_policy(
         manager: &ProcessMemoryManager,
         governor: Arc<dyn MemoryGovernor + Send + Sync>,
-        policy: HostRetentionPolicy,
+        policy: HostPayloadCachePolicy,
     ) -> Result<Self> {
         let authority = manager
             .register_authority(
@@ -386,7 +386,7 @@ mod tests {
         let domain = CpuBufferMemory::governed_with_policy(
             &manager,
             governor.clone(),
-            HostRetentionPolicy::with_floor(128, 0),
+            HostPayloadCachePolicy::new(128),
         )
         .unwrap();
         let provider = CpuExecutionProvider::initialized_with_resources(
@@ -429,7 +429,7 @@ mod tests {
         let domain = CpuBufferMemory::governed_with_policy(
             &manager,
             governor.clone(),
-            HostRetentionPolicy::with_floor(64, 32),
+            HostPayloadCachePolicy::new(64),
         )
         .unwrap();
         for role in [MemoryRole::Weights, MemoryRole::KvCache] {
@@ -438,6 +438,12 @@ mod tests {
             assert_eq!(governor.used(Tier::Host), 0);
         }
         drop(domain.owned_bytes(16, MemoryRole::Activation).unwrap());
+        assert_eq!(
+            governor.used(Tier::Host),
+            16,
+            "small managed payloads retain their actual admission too"
+        );
+        assert_eq!(domain.trim_idle(u64::MAX).unwrap(), 16);
         assert_eq!(governor.used(Tier::Host), 0);
         let first = domain.owned_bytes(64, MemoryRole::Activation).unwrap();
         let second = domain.owned_bytes(64, MemoryRole::Activation).unwrap();
@@ -457,7 +463,7 @@ mod tests {
         let domain = CpuBufferMemory::governed_with_policy(
             &manager,
             governor.clone(),
-            HostRetentionPolicy::with_floor(128, 0),
+            HostPayloadCachePolicy::new(128),
         )
         .unwrap();
         let mut escaped = domain.owned_bytes(64, MemoryRole::Activation).unwrap();
@@ -494,13 +500,13 @@ mod tests {
         let domain = CpuBufferMemory::governed_with_policy(
             &manager,
             governor.clone(),
-            HostRetentionPolicy::with_floor(128, 0),
+            HostPayloadCachePolicy::new(128),
         )
         .unwrap();
         let foreign = CpuBufferMemory::governed_with_policy(
             &manager,
             governor.clone(),
-            HostRetentionPolicy::with_floor(128, 0),
+            HostPayloadCachePolicy::new(128),
         )
         .unwrap();
         let buffer = domain.allocate(64, 64, DeviceId::cpu()).unwrap();
@@ -564,7 +570,7 @@ mod tests {
         let governor = books(16);
         let domain = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
         let resources = CpuMemoryResources::default()
-            .with_buffer_memory(domain)
+            .with_buffer_memory(domain.clone())
             .unwrap();
         // Ordinary capability is independent of the derived-weight predicate.
         assert!(!resources.is_governed());
@@ -583,6 +589,12 @@ mod tests {
         first.deallocate(live).unwrap();
         let retried = second.allocate(16, 64).unwrap();
         second.deallocate(retried).unwrap();
+        assert_eq!(
+            governor.used(Tier::Host),
+            16,
+            "completed idle backing remains funded"
+        );
+        assert_eq!(domain.trim_idle(u64::MAX).unwrap(), 16);
         assert_eq!(governor.used(Tier::Host), 0);
         assert_eq!(manager.process_used(Tier::Host), 0);
         assert!(manager.snapshot().unwrap().allocations.is_empty());
@@ -594,7 +606,7 @@ mod tests {
         let domain = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
         let provider = CpuExecutionProvider::initialized_with_resources(
             CpuMemoryResources::default()
-                .with_buffer_memory(domain)
+                .with_buffer_memory(domain.clone())
                 .unwrap(),
         )
         .unwrap();
@@ -606,8 +618,248 @@ mod tests {
         assert_eq!(manager.process_used(Tier::Host), 1);
         assert!(provider.allocate(0, 64).is_err());
         provider.deallocate(zero).unwrap();
+        assert_eq!(
+            governor.used(Tier::Host),
+            1,
+            "idle backing keeps its original physical byte charged"
+        );
+        assert_eq!(domain.trim_idle(u64::MAX).unwrap(), 1);
         assert_eq!(governor.used(Tier::Host), 0);
     }
+    #[test]
+    fn default_managed_policy_reuses_small_output_admission_and_pressure_releases_idle_only() {
+        let bytes = 32 * 1024;
+        let manager = ProcessMemoryManager::new().unwrap();
+        let governor = books((bytes * 4) as u64);
+        let domain = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
+        let provider = CpuExecutionProvider::initialized_with_resources(
+            CpuMemoryResources::default()
+                .with_buffer_memory(domain.clone())
+                .unwrap(),
+        )
+        .unwrap();
+        let first = provider.allocate(bytes, 64).unwrap();
+        let identity = first.managed_owner().unwrap().identity();
+        provider.deallocate(first).unwrap();
+        assert_eq!(
+            domain.retained_bytes(),
+            bytes as u64,
+            "managed output retention must not inherit the large-malloc floor"
+        );
+        for _ in 0..16 {
+            let output = provider.allocate(bytes, 64).unwrap();
+            assert_eq!(output.managed_owner().unwrap().identity(), identity);
+            assert_eq!(manager.snapshot().unwrap().allocations.len(), 1);
+            provider.deallocate(output).unwrap();
+            assert_eq!(governor.used(Tier::Host), bytes as u64);
+        }
+        let idle = provider.allocate(bytes, 64).unwrap();
+        let mut active = provider.allocate(bytes, 64).unwrap();
+        assert_ne!(
+            idle.as_ptr(),
+            active.as_ptr(),
+            "a live output is never recycled"
+        );
+        provider
+            .copy_from_host(&vec![7; bytes], &mut active)
+            .unwrap();
+        provider.deallocate(idle).unwrap();
+        assert_eq!(
+            governor
+                .pressure_registry(Tier::Host)
+                .unwrap()
+                .reclaim((bytes * 2) as u64)
+                .unwrap(),
+            bytes as u64
+        );
+        let mut actual = vec![0; bytes];
+        provider.copy_to_host(&active, &mut actual).unwrap();
+        assert!(actual.iter().all(|&value| value == 7));
+        assert_eq!(governor.used(Tier::Host), bytes as u64);
+        provider.deallocate(active).unwrap();
+        assert_eq!(domain.trim_idle(u64::MAX).unwrap(), bytes as u64);
+        assert_eq!(governor.used(Tier::Host), 0);
+        let cold = provider.allocate(bytes, 64).unwrap();
+        assert_ne!(
+            cold.managed_owner().unwrap().identity(),
+            identity,
+            "confirmed physical release ends the original admission"
+        );
+        provider.deallocate(cold).unwrap();
+        domain.trim_idle(u64::MAX).unwrap();
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+
+    #[test]
+    fn managed_idle_owner_limit_bounds_small_allocation_metadata() {
+        let manager = ProcessMemoryManager::new().unwrap();
+        let governor = books(1024);
+        let domain = CpuBufferMemory::governed_with_policy(
+            &manager,
+            governor.clone(),
+            HostPayloadCachePolicy::new(1024).with_max_idle_allocations(2),
+        )
+        .unwrap();
+        let mut live = (0..3)
+            .map(|_| domain.owned_bytes(4, MemoryRole::Activation).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(governor.used(Tier::Host), 12);
+        live.clear();
+        assert_eq!(
+            domain.retained_bytes(),
+            8,
+            "owner cap applies before retaining another tiny block"
+        );
+        assert_eq!(manager.snapshot().unwrap().allocations.len(), 2);
+        // Taking and returning an existing slot must update the owner count.
+        let reused = domain.owned_bytes(4, MemoryRole::Activation).unwrap();
+        drop(reused);
+        assert_eq!(domain.retained_bytes(), 8);
+        assert_eq!(manager.snapshot().unwrap().allocations.len(), 2);
+        assert_eq!(domain.trim_idle(u64::MAX).unwrap(), 8);
+        assert_eq!(governor.used(Tier::Host), 0);
+        let next = domain.owned_bytes(4, MemoryRole::Activation).unwrap();
+        drop(next);
+        assert_eq!(
+            domain.retained_bytes(),
+            4,
+            "trim must return the owner-count capacity too"
+        );
+        drop(domain);
+        assert_eq!(governor.used(Tier::Host), 0);
+    }
+
+    #[test]
+    fn managed_owner_count_stays_exact_across_layout_bucket_replacement_and_pressure() {
+        let manager = ProcessMemoryManager::new().unwrap();
+        let governor = books(128);
+        let domain = CpuBufferMemory::governed_with_policy(
+            &manager,
+            governor.clone(),
+            HostPayloadCachePolicy::new(128).with_max_idle_allocations(2),
+        )
+        .unwrap();
+        let layouts = [4, 8, 12];
+        for round in 0..9 {
+            let a = layouts[round % 3];
+            let b = layouts[(round + 1) % 3];
+            let c = layouts[(round + 2) % 3];
+            let first = domain.owned_bytes(a, MemoryRole::Activation).unwrap();
+            let second = domain.owned_bytes(b, MemoryRole::Activation).unwrap();
+            drop(first);
+            drop(second);
+            let third = domain.owned_bytes(c, MemoryRole::Activation).unwrap();
+            let active = domain.owned_bytes(a, MemoryRole::Activation).unwrap();
+            // Returning a new layout reuses the empty historical bucket for a.
+            drop(third);
+            drop(active); // cap=2 refuses this third idle owner without drift.
+            assert_eq!(domain.retained_bytes(), (b + c) as u64);
+            assert_eq!(manager.snapshot().unwrap().allocations.len(), 2);
+            let freed = governor
+                .pressure_registry(Tier::Host)
+                .unwrap()
+                .reclaim(1)
+                .unwrap();
+            assert!(freed > 0);
+            assert_eq!(manager.snapshot().unwrap().allocations.len(), 1);
+            assert_eq!(domain.retained_bytes(), (b + c) as u64 - freed);
+            domain.trim_idle(u64::MAX).unwrap();
+            assert!(manager.snapshot().unwrap().allocations.is_empty());
+            assert_eq!(governor.used(Tier::Host), 0);
+        }
+    }
+
+    #[test]
+    fn zero_idle_owner_limit_disables_managed_retention() {
+        let manager = ProcessMemoryManager::new().unwrap();
+        let governor = books(64);
+        let domain = CpuBufferMemory::governed_with_policy(
+            &manager,
+            governor.clone(),
+            HostPayloadCachePolicy::new(64).with_max_idle_allocations(0),
+        )
+        .unwrap();
+        drop(domain.owned_bytes(4, MemoryRole::Activation).unwrap());
+        assert_eq!(domain.retained_bytes(), 0);
+        assert_eq!(governor.used(Tier::Host), 0);
+        assert!(manager.snapshot().unwrap().allocations.is_empty());
+    }
+
+    #[test]
+    fn required_backing_release_bypasses_reuse_without_trimming_unrelated_idle() {
+        let manager = ProcessMemoryManager::new().unwrap();
+        let governor = books(1024);
+        let domain = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
+        let pool = HostWorkspacePool::governed(&manager, governor.clone()).unwrap();
+        let provider = CpuExecutionProvider::initialized_with_resources(
+            CpuMemoryResources::default()
+                .with_buffer_memory(domain.clone())
+                .unwrap()
+                .with_workspace_pool(pool)
+                .unwrap(),
+        )
+        .unwrap();
+        let idle = provider.allocate(16, 64).unwrap();
+        let identity = idle.managed_owner().unwrap().identity();
+        let mut failed = provider.allocate(32, 64).unwrap();
+        provider.deallocate(idle).unwrap();
+        assert_eq!(domain.retained_bytes(), 16);
+        failed.require_backing_release();
+        provider.deallocate(failed).unwrap();
+        assert_eq!(
+            domain.retained_bytes(),
+            16,
+            "rollback must not trim another owner"
+        );
+        assert_eq!(governor.used(Tier::Host), 16);
+        assert_eq!(manager.process_used(Tier::Host), 16);
+        let mut failed_workspace = provider
+            .allocate_workspace(
+                onnx_runtime_ep_api::CapacityRange::exact(32),
+                64,
+                MemoryRole::Workspace { step_scoped: true },
+            )
+            .unwrap();
+        failed_workspace.buffer_mut().require_backing_release();
+        let workspace_identity = failed_workspace.managed_owner().unwrap().identity();
+        let mut current = Some(failed_workspace);
+        let error = provider
+            .synchronous_host_workspace()
+            .unwrap()
+            .try_upgrade(
+                &mut current,
+                64,
+                64,
+                MemoryRole::Workspace { step_scoped: true },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("marked for backing release"));
+        let failed_workspace = current.take().unwrap();
+        assert!(failed_workspace.buffer().requires_backing_release());
+        assert_eq!(
+            failed_workspace.managed_owner().unwrap().identity(),
+            workspace_identity
+        );
+        assert_eq!(
+            governor.used(Tier::Host),
+            48,
+            "refused upgrade preserves both original owners"
+        );
+        provider.deallocate_workspace(failed_workspace).unwrap();
+        assert_eq!(
+            governor.used(Tier::Host),
+            16,
+            "workspace retirement must honor the same original owner intent"
+        );
+        assert_eq!(manager.snapshot().unwrap().allocations.len(), 1);
+        let reused = provider.allocate(16, 64).unwrap();
+        assert_eq!(reused.managed_owner().unwrap().identity(), identity);
+        provider.deallocate(reused).unwrap();
+        assert_eq!(domain.trim_idle(u64::MAX).unwrap(), 16);
+        assert_eq!(governor.used(Tier::Host), 0);
+        assert!(manager.snapshot().unwrap().allocations.is_empty());
+    }
+
     #[test]
     fn attachment_orders_require_exact_authority_and_process_manager() {
         let manager = ProcessMemoryManager::new().unwrap();

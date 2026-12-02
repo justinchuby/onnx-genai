@@ -498,6 +498,16 @@ impl<'a> ManagedHostWorkspaceSlot<'a> {
         slot: &'a mut Option<onnx_runtime_ep_api::WorkspaceAllocation>,
         device: DeviceId,
     ) -> Result<Self> {
+        // This adapter reconstructs a reusable descriptor after optional growth.
+        // A one-way retirement request cannot be weakened by that transfer.
+        if slot
+            .as_ref()
+            .is_some_and(|workspace| workspace.buffer().requires_backing_release())
+        {
+            return Err(EpError::KernelFailed(
+                "CPU Host workspace is marked for backing release and cannot be reused or upgraded; retire this exact owner before allocating another workspace".into(),
+            ));
+        }
         if let Some(previous) = slot.as_ref()
             && (previous.device() != device || previous.managed_owner().is_none())
         {
@@ -1196,8 +1206,11 @@ impl ExecutionProvider for CpuExecutionProvider {
         &self,
         workspace: onnx_runtime_ep_api::WorkspaceAllocation,
     ) -> Result<()> {
-        let pool = self.workspace_pool()?;
         let buffer = workspace.into_buffer();
+        if buffer.requires_backing_release() {
+            return self.deallocate(buffer);
+        }
+        let pool = self.workspace_pool()?;
         let onnx_runtime_ep_api::BoundBufferOwnership::Managed(owner)=buffer.into_bound_ownership().map_err(|_|EpError::KernelFailed("CPU workspace is missing managed backing ownership; use this provider's allocate_workspace".into()))? else {
             return Err(EpError::KernelFailed("CPU workspace must retain its managed backing owner; return workspace obtained from this provider's allocate_workspace".into()));
         };
@@ -1222,9 +1235,11 @@ impl ExecutionProvider for CpuExecutionProvider {
         if buffer.is_borrowed() {
             return Ok(());
         }
+        let require_backing_release = buffer.requires_backing_release();
         let buffer = match buffer.into_bound_ownership() {
             Ok(onnx_runtime_ep_api::BoundBufferOwnership::Managed(owner)) => {
-                if let Some(memory) = self.context.resources.buffer_memory()
+                if !require_backing_release
+                    && let Some(memory) = self.context.resources.buffer_memory()
                     && memory.owns(owner.as_ref())
                 {
                     return memory.recycle_completed(owner);
@@ -1259,7 +1274,13 @@ impl ExecutionProvider for CpuExecutionProvider {
         // from `self.context.memory` in `allocate` (invariant #2); `into_raw` consumed
         // the owning handle so no alias remains, and this is the single free of
         // that allocation.
-        let outcome = unsafe { self.context.memory.release(ptr, size, align) };
+        let outcome = unsafe {
+            if require_backing_release {
+                self.context.memory.release_backing(ptr, size, align)
+            } else {
+                self.context.memory.release(ptr, size, align)
+            }
+        };
         if outcome.is_complete() {
             Ok(())
         } else {

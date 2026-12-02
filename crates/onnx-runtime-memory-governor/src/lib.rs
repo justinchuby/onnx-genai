@@ -101,7 +101,7 @@ mod payload_cache;
 pub mod shareability;
 pub mod shared_prefix;
 pub use host_idle::HostPoolError;
-pub use payload_cache::HostPayloadCache;
+pub use payload_cache::{HostPayloadCache, HostPayloadCachePolicy};
 pub mod workspace;
 pub use workspace::{HostWorkspacePool, TightWorkspaceRequest};
 
