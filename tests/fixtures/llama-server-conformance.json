@@ -292,7 +292,8 @@
         "lora_startup_rollback",
         "lora_startup_process_retry",
         "lora_startup_worker_identity",
-        "lora_startup_header_budget"
+        "lora_startup_header_budget",
+        "hosted_contextual_regex_cancel_http"
       ],
       "remaining": [
         "Finish destructive native-cache rollback audit for device-owned state; refresh full expiry/pressure/cancellation acceptance.",
@@ -401,7 +402,8 @@
         "preset_output_native_protocols",
         "hosted_policy_budget",
         "hosted_policy_http_budget",
-        "hosted_policy_http_live"
+        "hosted_policy_http_live",
+        "hosted_contextual_regex_tool_lark_http"
       ],
       "remaining": [
         "Linked canonical Responses/Anthropic cases cover required/auto tools, reasoning/text, active cancellation and execution-error recovery on synthetic Native CPU graphs. Broader model/device, reconnect, tool-result and generation-control combinations remain open; declared speculative blocks and whole-pass workflow state require their own complete streaming participants.",
@@ -611,7 +613,11 @@
         "contextual_regex_literal_capture_http",
         "contextual_regex_raw_grammars",
         "contextual_regex_lora_parameter_frames",
-        "native_explicit_cold_control"
+        "native_explicit_cold_control",
+        "contextual_regex_native_backref_http",
+        "contextual_regex_native_lookahead_http",
+        "hosted_contextual_regex_tool_lark_http",
+        "hosted_contextual_regex_cancel_http"
       ],
       "remaining": [
         "Continuous batching progress and the full control/default/reporting cross-product remain open. These source definitions do not claim fresh complete-cohort execution.",
@@ -10894,6 +10900,63 @@
         "cuda-13000",
         "workflow-test-support"
       ]
+    },
+    "hosted_contextual_regex_tool_lark_http": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/hosted_token_policy_http.rs",
+      "target": "test:hosted_token_policy_http",
+      "test": "computed_audio_contextual_regex_tool_lark_masks_actual_hosted_selection_and_retries",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source definition requiring exact revision-bound positive discovery and execution. Explicit Native CPU through actual in-process HTTP; no broader backend/model or fresh runtime claim.",
+      "assertions": "Computed-media interpreted graph plus contextual anchored Regex Replace and declared tagged-json tool Lark mask the actual higher-biased world control; typed weather/Paris calls and usage1 publish without raw envelope leakage in buffered/SSE; invalid schema is JSON400 before SSE and same-router valid retry succeeds.",
+      "source_markers": []
+    },
+    "hosted_contextual_regex_cancel_http": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/hosted_token_policy_http.rs",
+      "target": "test:hosted_token_policy_http",
+      "test": "live_control::computed_audio_contextual_regex_second_forward_cancel_discards_pending_history_and_retries",
+      "required_features": [
+        "native-backend",
+        "workflow-test-support"
+      ],
+      "execution_contract": "Source definition requiring exact revision-bound positive discovery and execution. Explicit Native CPU through actual in-process HTTP; no broader backend/model or fresh runtime claim.",
+      "assertions": "Pause after second actual interpreted forward while backreference decoder retains first hello, disconnect SSE and observe actual cancellation before release/timeout; same-owner changed-WAV retry returns canonical single hello, not the cancelled pair X. This is HTTP transaction/conditioning/history behavior, not an independent full numeric ledger proof.",
+      "source_markers": []
+    },
+    "contextual_regex_native_lookahead_http": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/regex_replace_http.rs",
+      "target": "test:regex_replace_http",
+      "test": "native_contextual_lookahead_uses_real_future_tokens_in_buffered_and_sse",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source definition requiring exact revision-bound positive discovery and execution. Explicit Native CPU through actual in-process HTTP; no broader backend/model or fresh runtime claim.",
+      "assertions": "Existing Native lookahead HTTP case preserves the actual future-token canonical result X@source@ through buffered and SSE output; requires fresh execution.",
+      "source_markers": []
+    },
+    "contextual_regex_native_backref_http": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/regex_replace_http.rs",
+      "target": "test:regex_replace_http",
+      "test": "native_contextual_backreference_exact_continuation_masks_before_true_terminal",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source definition requiring exact revision-bound positive discovery and execution. Explicit Native CPU through actual in-process HTTP; no broader backend/model or fresh runtime claim.",
+      "assertions": "Existing Native nonregular backreference HTTP case compares buffered/SSE/probability content against independent canonical tokenizer output and retries; requires fresh execution.",
+      "source_markers": []
     }
   },
   "routes": [
@@ -11704,14 +11767,19 @@
         "contextual_regex_raw_grammars",
         "request_repetition_alias",
         "request_repetition_alias_http",
-        "request_repetition_alias_wire_validation"
+        "request_repetition_alias_wire_validation",
+        "contextual_regex_native_backref_http",
+        "contextual_regex_native_lookahead_http",
+        "hosted_contextual_regex_tool_lark_http",
+        "hosted_contextual_regex_cancel_http"
       ],
       "assertions": "Actual streamed generation/usage, tools and raw constrained output. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
       "remaining": [
         "Full reasoning/tool/error/cancellation/default cross-product and contextual decoder limitations.",
         "Fresh final-source reasoning/default/media cross-product acceptance remains required; source linkage is not a passing receipt or general parity claim.",
         "Fresh exact-source ABI3 multiple-image Native HTTP and official chooser execution remains required; source-linked contracts and synthetic reference execution are not runtime acceptance.",
-        "The repetition_penalty alias case is source-defined and still requires fresh execution on this integration revision."
+        "The repetition_penalty alias case is source-defined and still requires fresh execution on this integration revision.",
+        "Broader hosted-policy/contextual Regex/tool-Lark/cancellation cross-products and unsupported response-boundary capabilities remain open."
       ]
     },
     {
