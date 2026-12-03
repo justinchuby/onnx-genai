@@ -2868,7 +2868,7 @@ mod tests {
 mod owned_logits_tests;
 
 #[cfg(feature = "native-backend")]
-pub(crate) use runtime::{NativeCommittedTurn, NativeTurnOutputAuthority};
+pub(crate) use runtime::{NativeCommittedTurn, NativeTurnOutputAuthority, native_state_boundary};
 
 #[cfg(all(test, feature = "native-backend"))]
 pub(crate) use runtime::NativeDecoderTurnParticipant;

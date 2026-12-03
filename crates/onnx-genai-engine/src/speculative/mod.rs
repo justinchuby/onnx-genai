@@ -11,6 +11,11 @@ pub(crate) mod ngram_map;
 #[cfg(any(feature = "native-backend", test))]
 pub(crate) mod ngram_mod;
 
+#[cfg(feature = "native-backend")]
+mod mtp_identity;
+#[cfg(feature = "native-backend")]
+pub(crate) use mtp_identity::execution_identity as mtp_execution_identity;
+
 use crate::logits_batch::{LogitsBatch, LogitsRow};
 
 use crate::TokenId;
@@ -1229,6 +1234,41 @@ where
         Self::from_decode_session(session, embedder, lm_head, cache_scope)
     }
 
+    /// Native managed execution keeps per-forward cache/temporary admissions
+    /// with its actual participant instead of reserving one stale block bound.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn native_vocab_size(&self) -> usize {
+        self.lm_head.vocab_size()
+    }
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn with_native_decode_ref<R>(
+        &self,
+        run: impl FnOnce(&MtpDecodeSession<'a>) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        run(&self.session)
+    }
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn with_native_decode<R>(
+        &mut self,
+        run: impl FnOnce(&mut MtpDecodeSession<'a>, &E, &L) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        run(&mut self.session, &self.embedder, &self.lm_head)
+    }
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn tensor_snapshot(&self) -> onnx_genai_ort::MtpPastSnapshot {
+        self.session.snapshot_past()
+    }
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn restore_tensor_snapshot(
+        &mut self,
+        state: &onnx_genai_ort::MtpPastSnapshot,
+    ) -> anyhow::Result<()> {
+        self.session.restore_past(state).map_err(Into::into)
+    }
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn cache_descriptor_bytes(&self) -> anyhow::Result<u64> {
+        Ok(self.session.cache_descriptor_bytes()?)
+    }
     pub fn from_decode_session(
         session: MtpDecodeSession<'a>,
         embedder: E,
@@ -1303,7 +1343,7 @@ where
             self.session.reset();
         } else if context.first_step > 0 {
             anyhow::bail!(
-                "MTP accepted_prefix KV reuse is not enabled: the frozen Mobius contract does not define correction-token/cache alignment"
+                "MTP accepted_prefix KV reuse requires a complete Engine target-history, KV/cursor and correction-input replay participant; this standalone proposer cannot authorize a rewind from acceptance counts"
             );
         }
         let mut tokens = Vec::with_capacity(draft_count + 1);

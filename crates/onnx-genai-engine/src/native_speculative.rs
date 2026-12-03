@@ -10,7 +10,10 @@
 //! Requests with speculation disabled keep the ordinary Native decode loop.
 
 mod scoped_mtp;
-pub(crate) use scoped_mtp::NativeScopedMtpProposer;
+pub(crate) use scoped_mtp::{
+    NativeMtpPortableLayout, NativeMtpState, NativeScopedMtpProposer,
+    ValidatedNativeMtpPortableLayout, read_mtp_portable, validate_mtp_portable,
+};
 
 use crate::config::{FinishReason, GenerateOptions, GenerateResult, GenerateTokenCallback};
 use crate::decode_loop::{
@@ -165,6 +168,7 @@ impl NativeSpeculativeExecution {
     }
     pub(crate) fn mtp(
         proposer: NativeScopedMtpProposer,
+        target: crate::engine::ValidatedNativeMtpTarget,
         hidden_size: usize,
         draft_width: usize,
     ) -> anyhow::Result<Self> {
@@ -174,7 +178,8 @@ impl NativeSpeculativeExecution {
         );
         Ok(Self {
             proposer: NativeProposer::Mtp {
-                proposer: Box::new(proposer),
+                proposer,
+                target,
                 hidden_size,
             },
             draft_width: draft_width.max(1),
@@ -467,18 +472,21 @@ fn commit_native_draft_box(
     (*proposal).commit_verified(feedback)
 }
 enum NativeIndependentProposal<'e, 'c> {
+    Mtp(scoped_mtp::NativeMtpProposal),
     Draft(FundedNativeDraftProposal<'e, 'c>),
     Eagle(crate::engine::native_eagle::NativeEagleProposal<'e, 'c>),
 }
 impl NativeIndependentProposal<'_, '_> {
     fn tokens(&self) -> &crate::TokenIds {
         match self {
+            Self::Mtp(proposal) => proposal.tokens(),
             Self::Draft(proposal) => proposal.tokens(),
             Self::Eagle(proposal) => proposal.tokens(),
         }
     }
     fn abort(self) -> anyhow::Result<()> {
         match self {
+            Self::Mtp(proposal) => proposal.abort(),
             Self::Draft(proposal) => proposal.abort(),
             Self::Eagle(proposal) => proposal.abort(),
         }
@@ -486,9 +494,10 @@ impl NativeIndependentProposal<'_, '_> {
     fn commit_verified(
         self,
         history: &[TokenId],
-        target: &NativeDecodeSession,
+        target: &mut NativeDecodeSession,
     ) -> anyhow::Result<()> {
         match self {
+            Self::Mtp(proposal) => proposal.commit_verified(history, target),
             Self::Draft(proposal) => proposal.commit_verified(history, target),
             Self::Eagle(proposal) => proposal.commit_verified(history, target),
         }
@@ -508,7 +517,8 @@ enum NativeProposer {
     /// seed width (`hc_mult * hidden`) used to fail fast on a metadata/model
     /// mismatch before the proposer runs.
     Mtp {
-        proposer: Box<NativeScopedMtpProposer>,
+        proposer: NativeScopedMtpProposer,
+        target: crate::engine::ValidatedNativeMtpTarget,
         hidden_size: usize,
     },
 }
@@ -1266,7 +1276,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             .map(|model| model.proposal_width(context_tokens.len(), width))
             .transpose()?
             .unwrap_or(width);
-        let independent = if independent_width == 0 {
+        let mut independent = if independent_width == 0 {
             None
         } else {
             independent_model
@@ -1395,9 +1405,12 @@ impl<'a> NativeSpeculativeDriver<'a> {
             }
             NativeProposer::Mtp {
                 proposer,
+                target,
                 hidden_size,
             } => {
+                target.validate(self.session)?;
                 let admission = admit_opaque_native_proposal(chain, width)?;
+                let mut prepared = proposer.prepare_target(self.session, &context_tokens)?;
                 let target_hidden = self.session.primary_conditioning().with_context(|| {
                     "native MTP proposer requires the target decoder's declared hidden output; the target forward produced no hidden state"
                 })?;
@@ -1424,7 +1437,20 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     target_hidden_layers: None,
                     guaranteed_token: Some(guaranteed),
                 };
-                own_opaque_native_proposal(proposer.propose(&proposer_context)?, admission)?
+                let proposal = proposer.propose(&proposer_context)?;
+                let tokens = crate::TokenIds::copy_from_slices(
+                    chain.allocation_scope().clone(),
+                    &proposal.tokens,
+                    &[],
+                    crate::ProcessorAllocationRole::Scratch,
+                )?;
+                prepared.set_tokens(tokens.clone());
+                independent = Some(NativeIndependentProposal::Mtp(prepared));
+                // The temporary opaque proposal dies before its separate
+                // admission, while the verification guard owns typed tokens.
+                drop(proposal);
+                drop(admission);
+                NativeProposal::owned(tokens, ProposalPrefix::GuaranteedSeed)
             }
         };
         anyhow::ensure!(

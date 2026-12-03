@@ -147,6 +147,14 @@ impl<T: sealed::Backing> Drop for NativeFilePayload<T> {
     }
 }
 
+impl<T: ProcessorElement> NativeFilePayload<ProcessorArray<T>> {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        self.value
+            .as_mut()
+            .expect("file payload remains owned")
+            .as_mut_slice()
+    }
+}
 impl<T: HostElement> NativeFilePayload<OwnedHostArray<T>> {
     pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
         self.value

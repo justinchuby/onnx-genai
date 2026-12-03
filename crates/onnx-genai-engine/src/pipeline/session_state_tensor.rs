@@ -10,12 +10,26 @@ use std::io::Read;
 /// u64 carrier provides the alignment required by every workflow Value dtype.
 pub(super) struct SessionStateTensor {
     words: ProcessorArray<u64>,
+    #[cfg(feature = "native-backend")]
+    publication: Option<crate::native_file_publication::NativeFileReadLease>,
     bytes: usize,
     shape: Vec<i64>,
     dtype: DataType,
     scope: ProcessorAllocationScope,
     // Owned shape and boxed capsule backing drop before this admission.
-    _descriptors: ProcessorExternalAdmission,
+    _descriptors: Option<ProcessorExternalAdmission>,
+}
+#[cfg(feature = "native-backend")]
+impl Drop for SessionStateTensor {
+    fn drop(&mut self) {
+        if self
+            .publication
+            .as_ref()
+            .is_some_and(crate::native_file_publication::NativeFileReadLease::is_pending)
+        {
+            self.words.require_backing_release();
+        }
+    }
 }
 impl SessionStateTensor {
     fn descriptor_bytes(rank: usize) -> anyhow::Result<u64> {
@@ -29,6 +43,8 @@ impl SessionStateTensor {
             .checked_mul(std::mem::size_of::<i64>())
             .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Self>().checked_mul(2)?))
             .and_then(|bytes| bytes.checked_add(header))
+            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<ProcessorExternalAdmission>()))
+            .and_then(|bytes| bytes.checked_add(2 * std::mem::size_of::<usize>()))
             .context(
                 "workflow state shape/capsule descriptor size overflows; reduce the declared rank",
             )?;
@@ -69,6 +85,28 @@ impl SessionStateTensor {
         dtype: DataType,
         scope: &ProcessorAllocationScope,
     ) -> anyhow::Result<Self> {
+        Self::read_with_publication(
+            reader,
+            shape,
+            dtype,
+            scope,
+            #[cfg(feature = "native-backend")]
+            None,
+        )
+    }
+    fn read_with_publication(
+        reader: &mut impl Read,
+        shape: &[i64],
+        dtype: DataType,
+        scope: &ProcessorAllocationScope,
+        #[cfg(feature = "native-backend")] publication: Option<
+            crate::native_file_publication::NativeFileReadLease,
+        >,
+    ) -> anyhow::Result<Self> {
+        #[cfg(feature = "native-backend")]
+        if let Some(lease) = &publication {
+            lease.verify_scope(scope)?;
+        }
         let bytes = Self::payload_bytes(shape, dtype)?;
         let mut descriptors = scope.reserve_external(
             Self::descriptor_bytes(shape.len())?, ProcessorAllocationRole::History,
@@ -89,12 +127,25 @@ impl SessionStateTensor {
             .checked_add(7)
             .context("workflow state alignment padding overflows; reduce the state footprint")?
             / 8;
-        let mut storage = scope.allocate::<u64>(words, ProcessorAllocationRole::History)
+        let storage = scope.allocate::<u64>(words, ProcessorAllocationRole::History)
             .context("admit aligned workflow state payload before copying; release retained session state or increase Host headroom")?;
+        let mut owner = Self {
+            words: storage,
+            #[cfg(feature = "native-backend")]
+            publication,
+            bytes,
+            shape: owned_shape,
+            dtype,
+            scope: scope.clone(),
+            _descriptors: Some(descriptors),
+        };
         // SAFETY: u64 permits every bit pattern; the initialized, uniquely
         // owned word allocation covers bytes plus explicit alignment padding.
         let target = unsafe {
-            std::slice::from_raw_parts_mut(storage.as_mut_slice().as_mut_ptr().cast::<u8>(), bytes)
+            std::slice::from_raw_parts_mut(
+                owner.words.as_mut_slice().as_mut_ptr().cast::<u8>(),
+                bytes,
+            )
         };
         reader.read_exact(target).with_context(|| format!(
             "read complete workflow state payload for {dtype:?} {shape:?} ({bytes} bytes); restore an untruncated state file"
@@ -103,14 +154,7 @@ impl SessionStateTensor {
             dtype != DataType::Bool || target.iter().all(|&byte| byte <= 1),
             "workflow Bool state contains invalid element bits; supply canonical zero/one values before capturing it"
         );
-        Ok(Self {
-            words: storage,
-            bytes,
-            shape: owned_shape,
-            dtype,
-            scope: scope.clone(),
-            _descriptors: descriptors,
-        })
+        Ok(owner)
     }
     pub(super) fn into_state_value(mut self) -> anyhow::Result<WorkflowStateValue> {
         let pointer = self.words.as_mut_slice().as_mut_ptr().cast();
@@ -158,6 +202,9 @@ impl SessionStateTensor {
         // SAFETY: the carrier is aligned for all supported scalar dtypes and
         // remains allocated by the complete owning capsule retained in Value.
         // Payload length/shape and canonical Bool bits were validated above.
+        let capsule_credit = self._descriptors.take().context(
+            "workflow numeric capsule lost its original descriptor credit before publication",
+        )?;
         let value = unsafe {
             Value::from_external_memory_with_owner(
                 pointer,
@@ -168,7 +215,11 @@ impl SessionStateTensor {
                 Box::new(self),
             )
         }
-        .context("publish admitted workflow state tensor without detaching its capacity owner")?;
+        .context("publish admitted workflow state tensor without detaching its capacity owner")?
+        .with_owner(std::sync::Arc::new(capsule_credit))
+        .context(
+            "retain workflow capsule descriptor credit until after actual backing deallocation",
+        )?;
         WorkflowStateValue::fund(descriptors, value_scope, value)
     }
 }
@@ -195,6 +246,89 @@ impl std::ops::Deref for WorkflowStateValue {
     }
 }
 impl WorkflowStateValue {
+    /// Decode directly into a numeric carrier whose owner is Send + Sync;
+    /// never claim those traits for Value/ORT handles themselves.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn read_ort_host_with_publication(
+        reader: &mut impl Read,
+        shape: &[i64],
+        dtype: DataType,
+        scope: &ProcessorAllocationScope,
+        publication: Option<crate::native_file_publication::NativeFileReadLease>,
+    ) -> anyhow::Result<Value> {
+        struct Owner {
+            _tensor: SessionStateTensor,
+        }
+        let header = |alignment| {
+            (2 * std::mem::size_of::<usize>())
+                .checked_next_multiple_of(alignment)
+                .context("state tensor owner header alignment overflows")
+        };
+        let extra = std::mem::size_of::<Owner>()
+            .checked_sub(std::mem::size_of::<SessionStateTensor>())
+            .and_then(|n| n.checked_mul(2))
+            .and_then(|n| {
+                n.checked_add(
+                    header(std::mem::align_of::<Owner>())
+                        .ok()?
+                        .checked_sub(header(std::mem::align_of::<SessionStateTensor>()).ok()?)?,
+                )
+            })
+            .and_then(|n| n.checked_add(shape.len().checked_mul(std::mem::size_of::<i64>())?))
+            .and_then(|n| n.checked_add(std::mem::size_of::<ProcessorExternalAdmission>()))
+            .context("state tensor numeric owner/view envelope overflows")?;
+        let envelope = scope
+            .reserve_external(
+                u64::try_from(extra)?,
+                ProcessorAllocationRole::SemanticState,
+            )
+            .context("admit imported numeric tensor owner/view before reading its payload")?;
+        let mut tensor =
+            SessionStateTensor::read_with_publication(reader, shape, dtype, scope, publication)?;
+        let pointer = tensor.words.as_mut_slice().as_mut_ptr().cast();
+        let bytes = tensor.bytes;
+        let memory = MemoryInfo::cpu()?;
+        let capsule_credit = tensor
+            ._descriptors
+            .take()
+            .context("imported numeric capsule lost its original descriptor credit")?;
+        let owner = Owner { _tensor: tensor };
+        // SAFETY: Owner retains the admitted aligned numeric carrier; shape
+        // and canonical bits were validated before publication. No Value or
+        // foreign runtime handle is placed behind a Send + Sync assertion.
+        unsafe {
+            Value::from_external_memory_with_owner(
+                pointer,
+                bytes,
+                shape,
+                dtype,
+                &memory,
+                Box::new(owner),
+            )
+        }
+        .context("publish complete imported numeric tensor owner without detaching its grants")?
+        .with_owner(std::sync::Arc::new((capsule_credit, envelope)))
+        .context("retain imported numeric capsule and view credits until actual external backing is destroyed")
+    }
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn retained_bytes(&self) -> anyhow::Result<u64> {
+        anyhow::ensure!(
+            self.value.is_host_accessible(),
+            "retained numeric tensor accounting requires its actual Host carrier"
+        );
+        let payload = SessionStateTensor::payload_bytes(self.value.shape(), self.value.dtype())?;
+        let padded = payload
+            .checked_add(7)
+            .context("retained tensor aligned payload overflows")?
+            / 8
+            * 8;
+        u64::try_from(padded)?
+            .checked_add(SessionStateTensor::descriptor_bytes(
+                self.value.shape().len(),
+            )?)
+            .and_then(|n| n.checked_add(self._descriptors.bytes()))
+            .context("durable state tensor retained charge overflows")
+    }
     // Parameters drop backwards: Value backing precedes its grant on error.
     fn fund(
         mut descriptors: ProcessorExternalAdmission,
@@ -214,7 +348,29 @@ impl WorkflowStateValue {
             _descriptors: descriptors,
         })
     }
-    pub(super) fn capture(value: &Value, scope: &ProcessorAllocationScope) -> anyhow::Result<Self> {
+    /// Decode an immutable Host tensor view directly into its original scoped
+    /// numeric owner; callers never need Value's mutable copy/alias surface.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn read_host(
+        reader: &mut impl Read,
+        shape: &[i64],
+        dtype: DataType,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<Self> {
+        SessionStateTensor::read_from(reader, shape, dtype, scope)?.into_state_value()
+    }
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn read_host_with_publication(
+        reader: &mut impl Read,
+        shape: &[i64],
+        dtype: DataType,
+        scope: &ProcessorAllocationScope,
+        publication: crate::native_file_publication::NativeFileReadLease,
+    ) -> anyhow::Result<Self> {
+        SessionStateTensor::read_with_publication(reader, shape, dtype, scope, Some(publication))?
+            .into_state_value()
+    }
+    pub(crate) fn capture(value: &Value, scope: &ProcessorAllocationScope) -> anyhow::Result<Self> {
         if value.is_host_accessible() {
             return SessionStateTensor::capture(value, scope)?.into_state_value();
         }
@@ -345,6 +501,37 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn durable_numeric_alias_retains_original_capsule_credit_after_source_drop() {
+        let scope = ProcessorAllocationScope::standalone(1 << 20);
+        let input = Value::from_vec_i64(vec![13, -9], &[2]).unwrap();
+        let original = SessionStateTensor::capture(&input, &scope)
+            .unwrap()
+            .into_state_value()
+            .unwrap();
+        let alias = original.try_clone(&scope).unwrap();
+        let before = scope
+            .memory_governor()
+            .used(onnx_runtime_memory_api::Tier::Host);
+        drop(original);
+        assert_eq!(alias.to_vec_i64().unwrap(), [13, -9]);
+        let retained = scope
+            .memory_governor()
+            .used(onnx_runtime_memory_api::Tier::Host);
+        assert!(
+            retained > 16,
+            "the surviving alias must retain original payload and capsule descriptors"
+        );
+        assert!(retained <= before);
+        drop(alias);
+        assert_eq!(
+            scope
+                .memory_governor()
+                .used(onnx_runtime_memory_api::Tier::Host),
+            0
+        );
+    }
+
     #[test]
     fn denied_capture_preserves_source_and_value_retains_then_refunds_capacity() {
         let descriptors = SessionStateTensor::descriptor_bytes(1).unwrap();

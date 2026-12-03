@@ -44,7 +44,7 @@ def emit(root, tokenizer):
         inputs[names[name]]={'contract':{'dtype':'float32'if dtype==1 else'int64','shape':shape},'role':role,'source':source,'required':True}
         if name=='tokens':inputs[names[name]]['contract']['batch_layout']={'kind':'request_aligned','axis':0}
     outputs={name:{'contract':{'dtype':dtype,'shape':shape},'family':{'kind':'materialized'},'role':'tensor','stage':'pre_adapter'}for name,dtype,shape in [('probabilities','float32',['offered']),('label_logits','float32',['questions',32]),('prompt_tokens','int64',[])]}
-    metadata={'schema_version':'v1.24','package':{'tokenizer':{'algorithm':'word_level','vocab_size':32,'artifacts':[{'location':'tokenizer.json'}],'special_tokens':{'bos_token_id':2,'eos_token_id':[3]}}},
+    metadata={'schema_version':'v1.25','package':{'tokenizer':{'algorithm':'word_level','vocab_size':32,'artifacts':[{'location':'tokenizer.json'}],'special_tokens':{'bos_token_id':2,'eos_token_id':[3]}}},
       'profiles':{'decision_head':{'kind':'decision','version':'4','outputs':{name:name for name in outputs},'decision':{
         'input_policy':{'state':'payload_or_null','instructions':{'kind':'required','payload':'text'},'default_type':'choice','choice':{'kind':'dynamic','minimum':2,'order':'request','descriptions':'payload','nonempty_keys':True},'score':{'minimum':2,'maximum':3,'descriptions':'payload','legend':'structured'},'noul':{'order':'false_first','criteria':{'kind':'strict','descriptions':'payload'}}},'max_options':3,'variants':'direct','choice_confidence':'uniform_margin','score_confidence':'mode_distance','score':'expected_level',
         'set':{'execution':{'mode':'packed','max_questions':2,'spoken':'reject'},'media_order':'declared_mixed','attention':'causal',

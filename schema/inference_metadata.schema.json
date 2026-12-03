@@ -3403,6 +3403,32 @@
       },
       "type": "object"
     },
+    "MtpConditioningInitialization": {
+      "description": "The workflow initializer materializes cold/reset backing. The first actual\nhead input after that event adopts the matching-position target hidden seed;\nlater aligned inputs consume the cell's real output, never a second feed.",
+      "enum": [
+        "target_hidden_on_cold_or_reset"
+      ],
+      "type": "string"
+    },
+    "MtpConditioningState": {
+      "additionalProperties": false,
+      "description": "One declared owner for an MTP conditioning port that is also recurrent.",
+      "properties": {
+        "initialization": {
+          "$ref": "#/$defs/MtpConditioningInitialization"
+        },
+        "state": {
+          "description": "The same workflow cell named by exactly one recurrent input binding.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "initialization"
+      ],
+      "type": "object"
+    },
     "MtpHiddenStateLayout": {
       "description": "Layout of the target activation consumed by an MTP head.",
       "oneOf": [
@@ -3459,6 +3485,17 @@
           "additionalProperties": false,
           "description": "The head state is retained only through the accepted prefix. Every\nnamed cell must be a rollback participant.",
           "properties": {
+            "conditioning": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MtpConditioningState"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Schema v1.24+. Required exactly when a recurrent cell owns target_hidden_input.\nIts explicit cold/reset event replaces the workflow literal seed;\naligned subsequent steps use this one cell's actual carried output."
+            },
             "kind": {
               "const": "accepted_prefix",
               "type": "string"
@@ -4933,7 +4970,7 @@
             },
             "target_hidden": {
               "$ref": "#/$defs/SpeculativeValueRef",
-              "description": "Target output that seeds the first MTP step."
+              "description": "Target output that seeds the first MTP step of each proposal unless\na recurrent conditioning owner is explicitly declared. Such an owner\nadopts this seed only on its typed cold/reset event, then carries its\nactual aligned state output across proposal boundaries."
             },
             "target_hidden_input": {
               "description": "MTP-head input receiving `target_hidden`.",

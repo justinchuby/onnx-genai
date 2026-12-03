@@ -19,7 +19,7 @@ fn copy_tree(from: &Path, to: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn fixture() -> anyhow::Result<tempfile::TempDir> {
+fn declared_fixture() -> anyhow::Result<tempfile::TempDir> {
     let root = tempfile::tempdir()?;
     copy_tree(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full"),
@@ -29,6 +29,11 @@ fn fixture() -> anyhow::Result<tempfile::TempDir> {
     let mut metadata: serde_yaml::Value = serde_yaml::from_slice(&std::fs::read(&metadata_path)?)?;
     metadata["speculative"]["distribution_preserving"] = serde_yaml::Value::Bool(true);
     std::fs::write(metadata_path, serde_yaml::to_string(&metadata)?)?;
+    Ok(root)
+}
+
+pub(super) fn fixture() -> anyhow::Result<tempfile::TempDir> {
+    let root = declared_fixture()?;
     let path = root.path().join("mtp/model.onnx.textproto");
     let source = std::fs::read_to_string(&path)?;
     anyhow::ensure!(
@@ -83,7 +88,7 @@ fn session_fixture() -> anyhow::Result<tempfile::TempDir> {
     Ok(root)
 }
 
-fn engine(root: &Path) -> anyhow::Result<Engine> {
+pub(super) fn engine(root: &Path) -> anyhow::Result<Engine> {
     let engine = Engine::from_dir(
         root,
         EngineConfig {
@@ -327,6 +332,198 @@ fn native_mtp_state_file_roundtrip_preserves_complete_head_target_and_warm_none(
 }
 
 #[test]
+fn native_mtp_reference_model_does_not_create_native_owner_on_state_requests() -> anyhow::Result<()>
+{
+    use onnx_runtime_memory_api::Tier;
+    use onnx_runtime_memory_governor::MemoryGovernor;
+    // This tests ReferenceBackend ownership refusal, not Native RNG support.
+    // Keep the same authored lifetime while loading the real original head.
+    let root = declared_fixture()?;
+    let metadata_path = root.path().join("inference_metadata.yaml");
+    let mut metadata: serde_yaml::Value = serde_yaml::from_slice(&std::fs::read(&metadata_path)?)?;
+    metadata["speculative"]["proposal_execution"]["kernel_state_lifetime"] =
+        serde_yaml::Value::String("session_retained".into());
+    std::fs::write(metadata_path, serde_yaml::to_string(&metadata)?)?;
+    assert!(
+        !std::fs::read_to_string(root.path().join("mtp/model.onnx.textproto"))?
+            .contains("independent_mtp_seeded_probe")
+    );
+    let reference = Engine::from_dir(
+        root.path(),
+        EngineConfig {
+            decode_backend: EngineDecodeBackend::Ort,
+            auto_enable_mtp: true,
+            ..Default::default()
+        },
+    )?;
+    let model = reference
+        .ort_mtp
+        .as_ref()
+        .context("the ORT reference fixture must load its declared MTP head")?;
+    assert!(matches!(
+        &model.native_owner,
+        NativeMtpModelOwner::ReferenceBackend
+    ));
+    let memory = reference.governor.memory();
+    let process = reference.governor.process_memory_manager();
+    let before = (memory.used(Tier::Host), process.process_used(Tier::Host));
+    assert!(model.native_physical_owner().is_err());
+    assert!(model.capture_native_state().is_err());
+    assert!(model.require_native_execution_state().is_err());
+    assert!(matches!(
+        &model.native_owner,
+        NativeMtpModelOwner::ReferenceBackend
+    ));
+    assert_eq!(
+        (memory.used(Tier::Host), process.process_used(Tier::Host)),
+        before,
+        "ReferenceBackend rejection must not allocate a Native owner or scope"
+    );
+    Ok(())
+}
+
+// Uses the supported Local profile to pin the common Model-publication
+// boundary through the real Engine file API. The shared oracle also runs for
+// public AcceptedPrefix profiles below, against their actual load footprints.
+#[test]
+fn native_mtp_fresh_engine_file_failures_preserve_prepared_owner_and_actual_load_ledger()
+-> anyhow::Result<()> {
+    let root = session_fixture()?;
+    assert_fresh_mtp_engine_import_failures(root.path())
+}
+
+fn assert_fresh_mtp_engine_import_failures(root: &Path) -> anyhow::Result<()> {
+    use onnx_runtime_memory_api::Tier;
+    use onnx_runtime_memory_governor::MemoryGovernor;
+    fn model(engine: &Engine) -> anyhow::Result<&MtpModel> {
+        engine
+            .native_proposer
+            .as_ref()
+            .and_then(NativeProposerModel::as_mtp)
+            .context("fresh file fixture needs its actual Native MTP Model")
+    }
+    let mut source = engine(root)?;
+    let source_id = source.create_session()?;
+    source.generate_in_session(source_id, request([0, 1], 7))?;
+    let history = source.native_sessions[&source_id].tokens.clone();
+    let mut bytes = Vec::new();
+    source.write_native_session_state(source_id, &mut bytes, Default::default())?;
+
+    // No generate, capture/probe forward, import or warm-up on this receiver.
+    let mut destination = engine(root)?;
+    let original = model(&destination)?.native_physical_owner()?;
+    assert_eq!(
+        mtp_head(model(&destination)?)?.completed_executions()?,
+        0,
+        "prepublication owner preparation must not execute the MTP head or a target conditioning seed"
+    );
+    mtp_head(model(&destination)?)?
+        .assert_semantic_host_authority(destination.governor.memory())?;
+    let id = destination.create_session()?;
+    let target_before = destination
+        .native_session
+        .as_mut()
+        .context("fresh target")?
+        .snapshot_past()?;
+    let head_before = mtp_head(model(&destination)?)?
+        .capture_execution_state()?
+        .semantic_contents()?;
+    let memory = destination.governor.memory().clone();
+    let process = destination.governor.process_memory_manager();
+    if let Some(registry) = memory.pressure_registry(Tier::Host) {
+        registry.reclaim(u64::MAX)?;
+    }
+    // Pin the actual newly loaded footprint after funding the original owner;
+    // this is not the pre-eager load budget or a relaxed rollback allowance.
+    let load_governed = memory.used(Tier::Host);
+    let load_process = process.process_used(Tier::Host);
+    {
+        let assert_unchanged = |destination: &mut Engine| -> anyhow::Result<()> {
+            assert!(
+                original.shares_physical_owner(&model(destination)?.native_physical_owner()?),
+                "failed import must retain the same funded original participant, not initialize or replace a runner"
+            );
+            assert_eq!(mtp_head(model(destination)?)?.completed_executions()?, 0);
+            assert_eq!(
+                mtp_head(model(destination)?)?
+                    .capture_execution_state()?
+                    .semantic_contents()?,
+                head_before
+            );
+            assert!(destination.native_sessions[&id].tokens.is_empty());
+            assert_eq!(
+                destination.native_sessions[&id].commit_version,
+                NativeSessionCommitVersion::initial()
+            );
+            assert!(destination.native_active_session.is_none());
+            let after = destination
+                .native_session
+                .as_mut()
+                .context("unchanged fresh target")?
+                .snapshot_past()?;
+            assert_eq!(after.host_contents(), target_before.host_contents());
+            assert_eq!(after.cpu_kv_snapshot(), target_before.cpu_kv_snapshot());
+            drop(after);
+            assert_eq!(memory.used(Tier::Host), load_governed);
+            assert_eq!(process.process_used(Tier::Host), load_process);
+            Ok(())
+        };
+        let mut crc = bytes.clone();
+        *crc.last_mut().context("nonempty complete CRC")? ^= 1;
+        let truncated = bytes[..bytes.len().checked_sub(1).context("nonempty frame")?].to_vec();
+        let mut trailing = bytes.clone();
+        trailing.push(0x5a);
+        for (bad, reason) in [
+            (crc, "checksum"),
+            (truncated, "checksum"),
+            (trailing, "trailing"),
+        ] {
+            let error = destination
+                .restore_native_session_state(id, &mut bad.as_slice(), Default::default())
+                .expect_err(
+                    "fresh Engine must reject the corrupt complete frame before publication",
+                );
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            assert_unchanged(&mut destination)?;
+        }
+        let available = memory.available(Tier::Host);
+        assert!(available > 1);
+        let pressure = super::super::native_session_snapshot::reserve(&memory, available - 1)?;
+        assert!(
+            destination
+                .restore_native_session_state(id, &mut bytes.as_slice(), Default::default())
+                .is_err()
+        );
+        drop(pressure);
+        assert_unchanged(&mut destination)?;
+    }
+
+    destination.restore_native_session_state(id, &mut bytes.as_slice(), Default::default())?;
+    assert!(original.shares_physical_owner(&model(&destination)?.native_physical_owner()?));
+    drop(bytes);
+    let expected = source.generate_in_session(source_id, request(&history, 4))?;
+    let actual = destination.generate_in_session(id, request(&history, 4))?;
+    assert_eq!(actual.token_ids, expected.token_ids);
+    assert_eq!(actual.text, expected.text);
+    assert_eq!(peek_head(&destination)?, peek_head(&source)?);
+    drop(actual);
+    drop(expected);
+    drop(history);
+    drop(head_before);
+    drop(target_before);
+    drop(original);
+    drop(destination);
+    drop(source);
+    assert_eq!(
+        memory.used(Tier::Host),
+        0,
+        "the last receiving Model/owner drop releases its actual original grants"
+    );
+    assert_eq!(process.process_used(Tier::Host), 0);
+    Ok(())
+}
+
+#[test]
 fn native_mtp_complete_file_rejects_proposer_inventory_before_any_target_payload_and_retries()
 -> anyhow::Result<()> {
     use sha2::{Digest, Sha256};
@@ -349,8 +546,13 @@ fn native_mtp_complete_file_rejects_proposer_inventory_before_any_target_payload
         if missing {
             manifest["proposer"] = serde_json::json!({"kind":"none"});
         } else {
-            manifest["proposer"]["state"]["components"][0]["nodes"][0]["schema"] =
-                serde_json::json!("foreign.schema");
+            assert_eq!(manifest["proposer"]["state"]["version"], 1);
+            let node = &mut manifest["proposer"]["state"]["graph"]["components"][0]["nodes"][0];
+            assert!(
+                node["schema"].is_string(),
+                "tamper the actual nested MTP graph schema, not an absent compatibility field"
+            );
+            node["schema"] = serde_json::json!("foreign.schema");
         }
         let json = serde_json::to_vec(&manifest)?;
         let mut forged = file[..56].to_vec();
@@ -459,24 +661,44 @@ fn native_mtp_required_head_alone_makes_owner_admission_atomic() -> anyhow::Resu
         bytes > 0,
         "the required-owner test must impose a nonempty real capture"
     );
-    let pressure = super::super::native_session_snapshot::reserve(&memory, headroom - bytes / 2)?;
-    eprintln!(
-        "MTP_QUOTA_AFTER_PRESSURE used={} grantable={}",
-        memory.used(Tier::Host),
-        memory.available(Tier::Host)
-    );
+    // Model publication has already funded the original empty private owner.
+    // Apply pressure at the actual dormant-owner reservation so this still
+    // pins the retained transaction rather than an earlier load participant.
+    let pressure = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let captured_pressure = pressure.clone();
+    let phase_memory = memory.clone();
+    let error = super::super::runtime::with_native_owner_admission_hook(
+        move |actual_bytes| {
+            assert_eq!(
+                actual_bytes, bytes,
+                "the prepared owner inventory is unchanged"
+            );
+            let headroom = phase_memory.available(Tier::Host);
+            let reserve = headroom
+                .checked_sub(actual_bytes / 2)
+                .context("owner admission test needs headroom for its actual prepare phase")?;
+            *captured_pressure.borrow_mut() = Some(super::super::native_session_snapshot::reserve(
+                &phase_memory,
+                reserve,
+            )?);
+            assert!(
+                phase_memory.available(Tier::Host) < actual_bytes,
+                "actual owner reservation must be denied by real capacity"
+            );
+            Ok(())
+        },
+        || engine.generate_in_session(target, request([0], 1)),
+    )
+    .unwrap_err();
     assert!(
-        memory.available(Tier::Host) < bytes,
-        "the actual capture authority must be unable to grant its real required bytes"
+        pressure.borrow().is_some(),
+        "the actual dormant-owner admission hook executed"
     );
-    let error = engine
-        .generate_in_session(target, request([0], 1))
-        .unwrap_err();
     assert!(
         format!("{error:#}").contains("admit dormant Native owner state"),
         "reach the complete-owner admission, not an unrelated earlier quota: {error:#}"
     );
-    drop(pressure);
+    drop(pressure.borrow_mut().take());
     assert_eq!(
         memory.used(Tier::Host),
         used,
@@ -525,10 +747,14 @@ impl crate::TokenBatchSink for Sink {
 #[test]
 fn native_mtp_stream_abort_restores_head_after_real_second_verifier_execution() -> anyhow::Result<()>
 {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     let root = session_fixture()?;
-    let mut tested = engine(root.path())?;
-    let mut reference = engine(root.path())?;
+    assert_mtp_stream_abort_after_second_verifier(root.path())
+}
+
+fn assert_mtp_stream_abort_after_second_verifier(root: &Path) -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut tested = engine(root)?;
+    let mut reference = engine(root)?;
     let source = tested.create_session()?;
     let reference_source = reference.create_session()?;
     let before_head = peek_head(&tested)?;
@@ -592,10 +818,30 @@ fn native_mtp_stream_abort_restores_head_after_real_second_verifier_execution() 
     let actual = tested.native_session.as_mut().unwrap().snapshot_past()?;
     assert_eq!(actual.host_contents(), expected.host_contents());
     assert_eq!(actual.cpu_kv_snapshot(), expected.cpu_kv_snapshot());
-    assert_ne!(
-        peek_head(&reference)?,
-        before_head,
-        "the committed first quantum must run a real head"
+    let reference_model = reference
+        .native_proposer
+        .as_ref()
+        .and_then(NativeProposerModel::as_mtp)
+        .context("actual committed reference participant")?;
+    assert!(
+        mtp_head(reference_model)?.completed_executions()? > 0,
+        "the committed first quantum must execute a real head"
+    );
+    if reference_model.runtime_config.kernel_state_lifetime
+        == onnx_genai_metadata::MtpKernelStateLifetime::ProposalLocal
+    {
+        assert_eq!(peek_head(&reference)?, before_head);
+    } else {
+        assert_ne!(
+            peek_head(&reference)?,
+            before_head,
+            "nonlocal kernel state must preserve the committed first quantum"
+        );
+    }
+    assert_eq!(
+        full_mtp_capsule_bytes(&tested)?,
+        full_mtp_capsule_bytes(&reference)?,
+        "failed executed second verifier restores the full committed private owner, not only the head RNG"
     );
     assert_eq!(
         peek_head(&tested)?,
@@ -654,116 +900,128 @@ fn add_random_target(root: &Path) -> anyhow::Result<()> {
 #[test]
 fn native_mtp_sequential_random_target_rejection_matches_plain_rng_kv_and_continuation()
 -> anyhow::Result<()> {
-    for declared in ["sequential", "prefix_equivalent"] {
-        let root = session_fixture()?;
-        add_random_target(root.path())?;
-        let path = root.path().join("inference_metadata.yaml");
-        let mut metadata: serde_yaml::Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
-        metadata["model"]["target_verification"] = serde_yaml::Value::String(declared.into());
-        std::fs::write(path, serde_yaml::to_string(&metadata)?)?;
-        let mut tested = engine(root.path())?;
-        let mut reference = Engine::from_dir(
-            root.path(),
-            EngineConfig {
-                decode_backend: EngineDecodeBackend::Native,
-                native_device: Some(crate::NativeDecodeDevice::Cpu),
-                auto_enable_mtp: false,
-                ..Default::default()
-            },
-        )?;
-        assert!(
-            !tested
-                .native_session
-                .as_mut()
-                .unwrap()
-                .batch_verification_is_admitted()?,
-            "a semantic target still requires a real accepted-prefix participant even if metadata permits batching"
-        );
-        let source = tested.create_session()?;
-        let reference_source = reference.create_session()?;
-        let expected = reference.generate_in_session(reference_source, request([0, 1], 5))?;
-        let actual = tested.generate_in_session(source, request([0, 1], 5))?;
-        assert_eq!(
-            actual.token_ids, expected.token_ids,
-            "a rejected hypothesis must not consume target RNG draws"
-        );
-        assert!(
-            tested.last_speculative_stats.proposed_tokens
-                > tested.last_speculative_stats.accepted_tokens,
-            "the synthetic RNG target must actually reject a proposed token"
-        );
-        let expected = reference.native_session.as_mut().unwrap().snapshot_past()?;
-        let actual = tested.native_session.as_mut().unwrap().snapshot_past()?;
-        assert_eq!(actual.len(), expected.len());
-        assert_eq!(actual.semantic_contents(), expected.semantic_contents());
-        assert_eq!(actual.host_contents(), expected.host_contents());
-        assert_eq!(actual.cpu_kv_snapshot(), expected.cpu_kv_snapshot());
-        assert_eq!(
-            tested
-                .native_session
-                .as_ref()
-                .unwrap()
-                .primary_conditioning(),
-            reference
-                .native_session
-                .as_ref()
-                .unwrap()
-                .primary_conditioning()
-        );
-        let history = tested.native_sessions[&source].tokens.clone();
-        let before_head = peek_head(&tested)?;
-        let before_hidden = tested
-            .native_session
-            .as_ref()
-            .unwrap()
-            .primary_conditioning()
-            .unwrap()
-            .to_vec();
-        let control = crate::GenerationControl::from_cancellation_probe(|| false).with_checkpoint(
-            move |boundary| {
-                if boundary == crate::GenerationBoundary::AfterVerifier {
-                    anyhow::bail!("intentional uncommitted random-target verifier failure");
-                }
-                Ok(())
-            },
-        );
-        let error = tested
-            .generate_in_session_with_control_callbacks(
-                source,
-                request(&history, 3),
-                control,
-                None,
-                None,
-            )
-            .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("intentional uncommitted random-target verifier failure")
-        );
-        assert_eq!(peek_head(&tested)?, before_head);
-        assert_eq!(
-            tested
+    for accepted in [false, true] {
+        for declared in ["sequential", "prefix_equivalent"] {
+            let root = if accepted {
+                accepted_fixture("accepted_prefix", None)?
+            } else {
+                session_fixture()?
+            };
+            add_random_target(root.path())?;
+            let path = root.path().join("inference_metadata.yaml");
+            let mut metadata: serde_yaml::Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
+            metadata["model"]["target_verification"] = serde_yaml::Value::String(declared.into());
+            std::fs::write(path, serde_yaml::to_string(&metadata)?)?;
+            let mut tested = engine(root.path())?;
+            let mut reference = Engine::from_dir(
+                root.path(),
+                EngineConfig {
+                    decode_backend: EngineDecodeBackend::Native,
+                    native_device: Some(crate::NativeDecodeDevice::Cpu),
+                    auto_enable_mtp: false,
+                    ..Default::default()
+                },
+            )?;
+            assert!(
+                !tested
+                    .native_session
+                    .as_mut()
+                    .unwrap()
+                    .batch_verification_is_admitted()?,
+                "a semantic target still requires a real accepted-prefix participant even if metadata permits batching"
+            );
+            let source = tested.create_session()?;
+            let reference_source = reference.create_session()?;
+            let expected = reference.generate_in_session(reference_source, request([0, 1], 5))?;
+            let actual = tested.generate_in_session(source, request([0, 1], 5))?;
+            assert_eq!(
+                actual.token_ids, expected.token_ids,
+                "a rejected hypothesis must not consume target RNG draws"
+            );
+            assert!(
+                tested.last_speculative_stats.proposed_tokens
+                    > tested.last_speculative_stats.accepted_tokens,
+                "the synthetic RNG target must actually reject a proposed token"
+            );
+            let expected = reference.native_session.as_mut().unwrap().snapshot_past()?;
+            let actual = tested.native_session.as_mut().unwrap().snapshot_past()?;
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(actual.semantic_contents(), expected.semantic_contents());
+            assert_eq!(actual.host_contents(), expected.host_contents());
+            assert_eq!(actual.cpu_kv_snapshot(), expected.cpu_kv_snapshot());
+            assert_eq!(
+                tested
+                    .native_session
+                    .as_ref()
+                    .unwrap()
+                    .primary_conditioning(),
+                reference
+                    .native_session
+                    .as_ref()
+                    .unwrap()
+                    .primary_conditioning()
+            );
+            let history = tested.native_sessions[&source].tokens.clone();
+            let before_head = peek_head(&tested)?;
+            let before_capsule = full_mtp_capsule_bytes(&tested)?;
+            let before_hidden = tested
                 .native_session
                 .as_ref()
                 .unwrap()
                 .primary_conditioning()
-                .unwrap(),
-            before_hidden
-        );
-        let after = tested.native_session.as_mut().unwrap().snapshot_past()?;
-        assert_eq!(after.semantic_contents(), expected.semantic_contents());
-        assert_eq!(after.host_contents(), expected.host_contents());
-        let expected = reference.generate_in_session(reference_source, request(&history, 3))?;
-        let actual = tested.generate_in_session(source, request(&history, 3))?;
-        assert_eq!(
-            actual.token_ids, expected.token_ids,
-            "continuation after a real rejected/aborted verify remains ordinary generation"
-        );
-        let produced = actual.token_ids.len();
-        let expected = reference.native_session.as_mut().unwrap().snapshot_past()?;
-        let actual = tested.native_session.as_mut().unwrap().snapshot_past()?;
-        assert_eq!(actual.semantic_contents(), expected.semantic_contents());
-        assert_eq!(actual.host_contents(), expected.host_contents());
-        assert_eq!(actual.len(), history.len() + produced.saturating_sub(1));
+                .unwrap()
+                .to_vec();
+            let control = crate::GenerationControl::from_cancellation_probe(|| false)
+                .with_checkpoint(move |boundary| {
+                    if boundary == crate::GenerationBoundary::AfterVerifier {
+                        anyhow::bail!("intentional uncommitted random-target verifier failure");
+                    }
+                    Ok(())
+                });
+            let error = tested
+                .generate_in_session_with_control_callbacks(
+                    source,
+                    request(&history, 3),
+                    control,
+                    None,
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                format!("{error:#}")
+                    .contains("intentional uncommitted random-target verifier failure")
+            );
+            assert_eq!(peek_head(&tested)?, before_head);
+            assert_eq!(
+                full_mtp_capsule_bytes(&tested)?,
+                before_capsule,
+                "actual rejected/aborted verifier restores the complete accepted private owner"
+            );
+            assert_eq!(
+                tested
+                    .native_session
+                    .as_ref()
+                    .unwrap()
+                    .primary_conditioning()
+                    .unwrap(),
+                before_hidden
+            );
+            let after = tested.native_session.as_mut().unwrap().snapshot_past()?;
+            assert_eq!(after.semantic_contents(), expected.semantic_contents());
+            assert_eq!(after.host_contents(), expected.host_contents());
+            let expected = reference.generate_in_session(reference_source, request(&history, 3))?;
+            let actual = tested.generate_in_session(source, request(&history, 3))?;
+            assert_eq!(
+                actual.token_ids, expected.token_ids,
+                "continuation after a real rejected/aborted verify remains ordinary generation"
+            );
+            let produced = actual.token_ids.len();
+            let expected = reference.native_session.as_mut().unwrap().snapshot_past()?;
+            let actual = tested.native_session.as_mut().unwrap().snapshot_past()?;
+            assert_eq!(actual.semantic_contents(), expected.semantic_contents());
+            assert_eq!(actual.host_contents(), expected.host_contents());
+            assert_eq!(actual.len(), history.len() + produced.saturating_sub(1));
+        }
     }
     Ok(())
 }
@@ -1201,191 +1459,269 @@ fn native_mtp_default_local_cancel_after_real_proposal_restores_initial_kernel_a
     Ok(())
 }
 
+/// Author the mask's actual ONNX axis inputs for a growing single-input MTP
+/// fixture. The sanitized source contains zero literals and only happens to
+/// execute at P=0,T=1. Do not promote that accident to a general cache contract.
+fn author_growing_mtp_mask(root: &Path, metadata: &mut serde_yaml::Value) -> anyhow::Result<()> {
+    use prost::Message;
+    use std::collections::BTreeSet;
+    let source = root.join("mtp/model.onnx.textproto");
+    let mut model = onnx_runtime_loader::proto::decode_model(
+        &onnx_runtime_loader::read_model_binary(&source)?,
+    )?;
+    let graph = model.graph.as_mut().context("authored MTP graph")?;
+    // CumSum must scan the token axis; Slice must select that same axis.
+    // Key positions broadcast as [B,1,K]; queries as [B,T,1], then the
+    // attention mask gains its independent head axis as [B,1,T,K].
+    for (name, value, scalar, consumers) in [
+        ("const_1_i64", 1_i64, true, vec![("CumSum_node_9", 1)]),
+        (
+            "const_1d_2",
+            1_i64,
+            false,
+            vec![
+                ("Unsqueeze_node_10", 1),
+                ("Slice_node_14", 3),
+                ("Unsqueeze_node_17", 1),
+                ("Unsqueeze_node_22", 1),
+            ],
+        ),
+        ("const_1d_3", 2_i64, false, vec![("Unsqueeze_node_15", 1)]),
+    ] {
+        let actual = graph
+            .node
+            .iter()
+            .flat_map(|node| {
+                node.input
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, input)| input.as_str() == name)
+                    .map(|(index, _)| (node.name.clone(), index))
+            })
+            .collect::<BTreeSet<_>>();
+        let expected = consumers
+            .into_iter()
+            .map(|(node, index)| (node.to_owned(), index))
+            .collect::<BTreeSet<_>>();
+        anyhow::ensure!(
+            actual == expected,
+            "authored mask literal '{name}' has unexpected consumers: {actual:?}; review every ONNX axis use before changing its value"
+        );
+        let matches = graph
+            .initializer
+            .iter_mut()
+            .filter(|tensor| tensor.name == name)
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            matches.len() == 1,
+            "authored mask axis '{name}' must identify exactly one actual initializer"
+        );
+        let tensor = matches
+            .into_iter()
+            .next()
+            .context("one checked initializer")?;
+        anyhow::ensure!(
+            tensor.data_type == 7
+                && tensor.dims == if scalar { vec![] } else { vec![1] }
+                && tensor.raw_data == 0_i64.to_le_bytes()
+                && tensor.int64_data.is_empty(),
+            "authored mask axis '{name}' no longer has the checked sanitized INT64 scalar/vector source; revalidate its declared ONNX input"
+        );
+        tensor.raw_data = value.to_le_bytes().to_vec();
+    }
+    let artifact = "mtp/growing-mask.onnx";
+    std::fs::write(root.join(artifact), model.encode_to_vec())?;
+    metadata["pipeline"]["workflow"]["components"]["mtp"]["implementation"]["artifact"] =
+        serde_yaml::Value::String(artifact.into());
+    Ok(())
+}
+
+fn accepted_fixture(private: &str, kernel: Option<&str>) -> anyhow::Result<tempfile::TempDir> {
+    let root = fixture()?;
+    let path = root.path().join("inference_metadata.yaml");
+    let mut metadata: serde_yaml::Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
+    metadata["speculative"]["proposal_execution"]["state"] =
+        serde_yaml::from_str(&format!("kind: {private}"))?;
+    if private == "accepted_prefix" {
+        author_growing_mtp_mask(root.path(), &mut metadata)?;
+        // Declare real, independent head KV cells/ports. An empty recurrent
+        // list is invalid metadata and would not test capability admission.
+        let mut group =
+            metadata["pipeline"]["workflow"]["serving"]["state_service"]["groups"]["decoder_kv"]
+                .clone();
+        let mut aliases = serde_yaml::Mapping::new();
+        let mut recurrent = Vec::new();
+        for suffix in ["0000", "0001"] {
+            let old = format!("decoder_kv.{suffix}");
+            let name = format!("mtp_kv.{suffix}");
+            let mut cell = metadata["pipeline"]["workflow"]["state"][&old].clone();
+            cell["service_group"] = serde_yaml::Value::String("mtp_kv".into());
+            metadata["pipeline"]["workflow"]["state"][&name] = cell;
+            let binding = group["ports"]["decoder"][&old].clone();
+            let input = binding["input"]
+                .as_str()
+                .context("actual head input binding")?;
+            let output = binding["output"]
+                .as_str()
+                .context("actual head output binding")?;
+            assert!(
+                metadata["pipeline"]["workflow"]["components"]["mtp"]["ports"]["inputs"][input]
+                    .is_mapping()
+            );
+            assert!(
+                metadata["pipeline"]["workflow"]["components"]["mtp"]["ports"]["outputs"][output]
+                    .is_mapping()
+            );
+            recurrent.push(serde_yaml::to_value(
+                serde_json::json!({"state":name,"input":input,"output":output}),
+            )?);
+            aliases.insert(serde_yaml::Value::String(name.clone()), binding);
+            metadata["speculative"]["rollback_state"]
+                .as_sequence_mut()
+                .context("rollback inventory")?
+                .push(serde_yaml::Value::String(name));
+        }
+        group["ports"] =
+            serde_yaml::to_value(std::collections::BTreeMap::from([("mtp", aliases)]))?;
+        metadata["pipeline"]["workflow"]["serving"]["state_service"]["groups"]["mtp_kv"] = group;
+        metadata["speculative"]["proposal_execution"]["state"]["recurrent"] =
+            serde_yaml::Value::Sequence(recurrent);
+    }
+    if let Some(lifetime) = kernel {
+        metadata["speculative"]["proposal_execution"]["kernel_state_lifetime"] =
+            serde_yaml::Value::String(lifetime.into());
+    } else {
+        metadata["speculative"]["proposal_execution"]
+            .as_mapping_mut()
+            .context("MTP proposal mapping")?
+            .remove(serde_yaml::Value::String("kernel_state_lifetime".into()));
+    }
+    std::fs::write(&path, serde_yaml::to_string(&metadata)?)?;
+    Ok(root)
+}
+
+fn full_mtp_capsule_bytes(engine: &Engine) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+    let model = engine
+        .native_proposer
+        .as_ref()
+        .and_then(NativeProposerModel::as_mtp)
+        .context("actual Native MTP participant")?;
+    let state = model.capture_native_state()?;
+    let layout = state.portable_layout(model, Default::default(), engine.governor.memory())?;
+    let mut payload = Vec::new();
+    state.write_portable_payload(&layout, &mut payload)?;
+    Ok((serde_json::to_vec(&layout)?, payload))
+}
+
 #[test]
-fn native_mtp_unimplemented_accepted_prefix_contract_is_not_reinterpreted_or_advertised_as_closed_state()
+fn native_mtp_accepted_public_paths_preserve_metadata_none_fork_and_complete_import()
 -> anyhow::Result<()> {
     for (private, kernel) in [
         ("accepted_prefix", None),
-        ("proposal_local", Some("accepted_prefix")),
+        ("accepted_prefix", Some("proposal_local")),
         ("accepted_prefix", Some("session_retained")),
+        ("proposal_local", Some("accepted_prefix")),
     ] {
-        let root = fixture()?;
-        let path = root.path().join("inference_metadata.yaml");
-        let mut metadata: serde_yaml::Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
-        metadata["speculative"]["proposal_execution"]["state"] =
-            serde_yaml::from_str(&format!("kind: {private}"))?;
-        if private == "accepted_prefix" {
-            // Declare real, independent head KV cells/ports. An empty recurrent
-            // list is invalid metadata and would not test capability admission.
-            let mut group = metadata["pipeline"]["workflow"]["serving"]["state_service"]["groups"]
-                ["decoder_kv"]
-                .clone();
-            let mut aliases = serde_yaml::Mapping::new();
-            let mut recurrent = Vec::new();
-            for suffix in ["0000", "0001"] {
-                let old = format!("decoder_kv.{suffix}");
-                let name = format!("mtp_kv.{suffix}");
-                let mut cell = metadata["pipeline"]["workflow"]["state"][&old].clone();
-                cell["service_group"] = serde_yaml::Value::String("mtp_kv".into());
-                metadata["pipeline"]["workflow"]["state"][&name] = cell;
-                let binding = group["ports"]["decoder"][&old].clone();
-                let input = binding["input"]
-                    .as_str()
-                    .context("actual head input binding")?;
-                let output = binding["output"]
-                    .as_str()
-                    .context("actual head output binding")?;
-                assert!(
-                    metadata["pipeline"]["workflow"]["components"]["mtp"]["ports"]["inputs"][input]
-                        .is_mapping()
-                );
-                assert!(
-                    metadata["pipeline"]["workflow"]["components"]["mtp"]["ports"]["outputs"]
-                        [output]
-                        .is_mapping()
-                );
-                recurrent.push(serde_yaml::to_value(
-                    serde_json::json!({"state":name,"input":input,"output":output}),
-                )?);
-                aliases.insert(serde_yaml::Value::String(name.clone()), binding);
-                metadata["speculative"]["rollback_state"]
-                    .as_sequence_mut()
-                    .context("rollback inventory")?
-                    .push(serde_yaml::Value::String(name));
-            }
-            group["ports"] =
-                serde_yaml::to_value(std::collections::BTreeMap::from([("mtp", aliases)]))?;
-            metadata["pipeline"]["workflow"]["serving"]["state_service"]["groups"]["mtp_kv"] =
-                group;
-            metadata["speculative"]["proposal_execution"]["state"]["recurrent"] =
-                serde_yaml::Value::Sequence(recurrent);
-        }
-        if let Some(lifetime) = kernel {
-            metadata["speculative"]["proposal_execution"]["kernel_state_lifetime"] =
-                serde_yaml::Value::String(lifetime.into());
-        } else {
-            metadata["speculative"]["proposal_execution"]
-                .as_mapping_mut()
-                .context("MTP proposal mapping")?
-                .remove(serde_yaml::Value::String("kernel_state_lifetime".into()));
-        }
-        std::fs::write(&path, serde_yaml::to_string(&metadata)?)?;
-        let validated = onnx_genai_metadata::load_metadata(&path)?;
+        let root = accepted_fixture(private, kernel)?;
+        let metadata =
+            onnx_genai_metadata::load_metadata(&root.path().join("inference_metadata.yaml"))?;
         let resolved = crate::config::ResolvedMtpConfig::from_canonical_metadata(
-            &validated,
+            &metadata,
             root.path(),
-            validated
+            metadata
                 .model
                 .as_ref()
-                .and_then(|model| model.vocab_size)
+                .and_then(|m| m.vocab_size)
                 .context("actual declared vocabulary")?,
             3,
         )?;
-        assert!(
-            format!("{:#}", resolved.require_native_closed_state().unwrap_err())
-                .contains("accepted-prefix")
-        );
+        resolved.require_native_state_contract()?;
         if private == "accepted_prefix" {
-            assert_eq!(
-                resolved.cache_scope,
-                crate::config::MtpCacheScope::AcceptedPrefix
-            );
+            assert_eq!(resolved.cache_scope(), crate::MtpCacheScope::AcceptedPrefix);
+            assert!(!resolved.recurrent_cells.is_empty());
             if kernel.is_none() {
                 assert_eq!(
                     resolved.kernel_state_lifetime,
-                    onnx_genai_metadata::MtpKernelStateLifetime::AcceptedPrefix
+                    onnx_genai_metadata::MtpKernelStateLifetime::AcceptedPrefix,
+                    "omitted kernel metadata must retain its authored AcceptedPrefix meaning"
                 );
             }
-            // Independent recurrent state also requires its actual Core owner;
-            // this proves valid metadata meaning, not an implemented participant.
-            continue;
         }
-        let config = |policy| EngineConfig {
-            decode_backend: EngineDecodeBackend::Native,
-            native_device: Some(crate::NativeDecodeDevice::Cpu),
-            native_state_files: policy,
-            ..Default::default()
-        };
-        let error =
-            match Engine::from_dir(root.path(), config(crate::NativeStateFilePolicy::Required)) {
-                Ok(_) => anyhow::bail!(
-                    "Required files admitted an unimplemented accepted-prefix kernel alignment"
-                ),
-                Err(error) => error,
-            };
-        assert!(
-            format!("{error:#}").contains("accepted-prefix"),
-            "{error:#}"
-        );
-        let mut engine = Engine::from_dir(
-            root.path(),
-            config(crate::NativeStateFilePolicy::WhenSupported),
+        let mut tested = engine(root.path())?;
+        let target = tested
+            .native_session
+            .as_ref()
+            .context("actual selected replay target")?;
+        let allocator = target.inference_session().host_tensor_allocator()?;
+        let actual = allocator.host_payload_funding().context(
+            "selected replay capability must publish a target with real managed Host payloads",
         )?;
-        let model = engine
+        let funding = target.semantic_payload_scope()?.host_resource_funding()?;
+        assert!(
+            funding.matches_host_payload(&actual),
+            "the loaded target must use its original governor and process manager, not a shadow domain"
+        );
+        assert_eq!(
+            target.current_len(),
+            0,
+            "cold resource selection must not execute a seed/model input"
+        );
+        let model = tested
             .native_proposer
             .as_ref()
             .and_then(NativeProposerModel::as_mtp)
-            .context("unsupported kernel profile remains explicitly loaded")?;
-        let head = match &model.session {
-            MtpHeadModel::Native(head) => Arc::clone(head),
-            _ => anyhow::bail!("actual Native head required"),
-        };
-        assert!(
-            !engine
-                .native_slot_state()
-                .context("serial Native slot")?
-                .state_files
-        );
-        let before = peek_head(&engine)?;
-        let executions = head.completed_executions()?;
-        let id = engine.create_session()?;
-        let mut none = request([0, 1], 2);
+            .context("actual admitted complete participant")?;
+        assert_eq!(mtp_head(model)?.completed_executions()?, 0);
+        model
+            .native_target_contract()?
+            .validate(tested.native_session.as_ref().context("actual target")?)?;
+        let source = tested.create_session()?;
+        tested.generate_in_session(source, request([0, 1], 7))?;
+        let before = full_mtp_capsule_bytes(&tested)?;
+        let executions = mtp_head(
+            tested
+                .native_proposer
+                .as_ref()
+                .and_then(NativeProposerModel::as_mtp)
+                .context("actual model")?,
+        )?
+        .completed_executions()?;
+        let history = tested.native_sessions[&source].tokens.clone();
+        let mut none = request(&history, 2);
         none.options.speculative_mode = Some(SpeculativeMode::None);
-        let ordinary = engine.generate_in_session(id, none)?;
-        assert_eq!(ordinary.token_ids.len(), 2);
-        assert!(engine.native_session.as_ref().unwrap().current_len() > 0);
+        tested.generate_in_session(source, none)?;
         assert_eq!(
-            head.completed_executions()?,
-            executions,
-            "file capability changes must not break ordinary None generation or execute its unused head"
-        );
-        let history = engine.native_sessions[&id].tokens.clone();
-        let mut output = Vec::new();
-        assert!(
-            format!(
-                "{:#}",
-                engine
-                    .write_native_slot_state(&mut output, Default::default())
-                    .unwrap_err()
-            )
-            .contains("accepted-prefix")
-        );
-        assert!(output.is_empty());
-        let mut input = std::io::Cursor::new(Vec::<u8>::new());
-        assert!(
-            format!(
-                "{:#}",
-                engine
-                    .restore_native_slot_state(&mut input, Default::default())
-                    .unwrap_err()
-            )
-            .contains("accepted-prefix")
-        );
-        assert_eq!(input.position(), 0);
-        let error = match engine.prepare_session_fork(id, SessionPosition::new(history.len())) {
-            Ok(_) => anyhow::bail!("fork admitted an incomplete accepted-prefix participant"),
-            Err(error) => error,
-        };
-        assert!(format!("{error:#}").contains("accepted-prefix"));
-        assert!(
-            format!("{:#}", engine.capture_native_session(id).unwrap_err())
-                .contains("accepted-prefix")
+            full_mtp_capsule_bytes(&tested)?,
+            before,
+            "explicit None preserves the complete private cache/carry/cells/kernels/anchor, not only graph bytes"
         );
         assert_eq!(
-            engine.native_sessions[&id].tokens.as_ref(),
-            history.as_ref()
+            mtp_head(
+                tested
+                    .native_proposer
+                    .as_ref()
+                    .and_then(NativeProposerModel::as_mtp)
+                    .context("actual model")?
+            )?
+            .completed_executions()?,
+            executions
         );
-        assert_eq!(peek_head(&engine)?, before);
+        let history = tested.native_sessions[&source].tokens.clone();
+        let plan = tested.prepare_session_fork(source, SessionPosition::new(history.len()))?;
+        let child = tested.fork_session(plan)?;
+        assert_eq!(full_mtp_capsule_bytes(&tested)?, before);
+        let expected = tested.generate_in_session(source, request(&history, 4))?;
+        let expected_capsule = full_mtp_capsule_bytes(&tested)?;
+        let actual = tested.generate_in_session(child, request(&history, 4))?;
+        assert_eq!(actual.token_ids, expected.token_ids);
+        assert_eq!(actual.text, expected.text);
+        assert_eq!(full_mtp_capsule_bytes(&tested)?, expected_capsule);
+        drop((actual, expected, history, before, tested));
+        // Same real public constructor, fresh never-forwarded receiver, CRC,
+        // truncated EOF, trailing byte, true pressure and unchanged two ledgers,
+        // original owner, full language retry and final last-owner release.
+        assert_fresh_mtp_engine_import_failures(root.path())?;
+        assert_mtp_stream_abort_after_second_verifier(root.path())?;
     }
     Ok(())
 }

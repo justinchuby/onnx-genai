@@ -291,6 +291,24 @@ fn validate_schema_version(metadata: &InferenceMetadata, errors: &mut Vec<String
         ));
         return;
     }
+    if metadata.speculative.as_ref().is_some_and(|spec| {
+        matches!(
+            &spec.proposal_execution,
+            crate::schema::SpeculativeProposalExecution::Mtp {
+                state: crate::schema::MtpProposalState::AcceptedPrefix {
+                    conditioning: Some(_),
+                    ..
+                },
+                ..
+            }
+        )
+    }) && let Err(error) = crate::version::gate_feature_use(
+        declared,
+        crate::version::SchemaFeature::MtpConditioningState,
+        "speculative.proposal_execution.state.conditioning",
+    ) {
+        errors.push(error);
+    }
     if let Some(path) = compressed_state_schema_feature(metadata)
         && let Err(error) = crate::version::gate_feature_use(
             declared,
@@ -5258,6 +5276,108 @@ fn workflow_step_produced_values(steps: &[WorkflowStep]) -> BTreeSet<String> {
 ///
 /// This deliberately checks `speculation_safety`, never the retry class: an
 /// idempotent effect can be safely retried and still be impossible to rewind.
+fn validate_speculative_recurrences(
+    speculative: &crate::schema::SpeculativeContract,
+    workflow: &WorkflowSpec,
+    recurrent: &[crate::schema::SpeculativeRecurrenceBinding],
+    profile: &str,
+    errors: &mut Vec<String>,
+) {
+    let Some(proposer) = workflow.components.get(&speculative.proposer) else {
+        return;
+    };
+    // Every state-service port map the proposer owns, across all groups. A
+    // recurrence must resolve to a read_write alias in one of these.
+    let proposer_group_aliases = workflow
+        .serving
+        .as_ref()
+        .map(|serving| &serving.state_service.groups)
+        .into_iter()
+        .flat_map(|groups| groups.values())
+        .filter_map(|group| group.ports.get(&speculative.proposer))
+        .collect::<Vec<_>>();
+    let mut states = BTreeSet::new();
+    for binding in recurrent {
+        if !states.insert(&binding.state) {
+            errors.push(format!(
+                "speculative {profile} proposal repeats recurrent state '{}'",
+                binding.state
+            ));
+        }
+        if !workflow.state.contains_key(&binding.state) {
+            errors.push(format!(
+                "speculative {profile} proposal references unknown recurrent state '{}'",
+                binding.state
+            ));
+        }
+        if !speculative.rollback_state.contains(&binding.state) {
+            errors.push(format!(
+                "speculative {profile} recurrent state '{}' must be listed in rollback_state",
+                binding.state
+            ));
+        }
+        if !proposer.ports.inputs.contains_key(&binding.input) {
+            errors.push(format!(
+                    "speculative {profile} recurrence input '{}' is not an input port of component '{}'",
+                    binding.input, speculative.proposer
+                ));
+        }
+        if !proposer.ports.outputs.contains_key(&binding.output) {
+            errors.push(format!(
+                    "speculative {profile} recurrence output '{}' is not an output port of component '{}'",
+                    binding.output, speculative.proposer
+                ));
+        }
+        // A recurrence is a genuine state transition, so it must resolve to a
+        // read_write state-service alias on the proposer that advances this
+        // exact cell through the same input/output ports the binding names. A
+        // missing, read_only, or mismatched alias means the loop carry would
+        // never be persisted between proposer invocations — reject it
+        // fail-closed rather than silently dropping the recurrence.
+        match proposer_group_aliases
+            .iter()
+            .find_map(|ports| ports.get(&binding.state))
+        {
+            None => errors.push(format!(
+                "speculative {profile} recurrent state '{}' has no state-service alias on \
+                     proposer '{}'; a recurrence must resolve through \
+                     serving.state_service.groups.*.ports.{}",
+                binding.state, speculative.proposer, speculative.proposer
+            )),
+            Some(alias) => {
+                if alias.access != crate::schema::StatePortAccess::ReadWrite {
+                    errors.push(format!(
+                        "speculative {profile} recurrent state '{}' resolves to a read_only \
+                             state-service alias on proposer '{}', but a recurrence must advance \
+                             the state (read_write)",
+                        binding.state, speculative.proposer
+                    ));
+                }
+                if alias.input != binding.input {
+                    errors.push(format!(
+                        "speculative {profile} recurrent state '{}' binds input '{}' but its \
+                             state-service alias names input '{}'",
+                        binding.state, binding.input, alias.input
+                    ));
+                }
+                match alias.output.as_deref() {
+                    Some(output) if output == binding.output => {}
+                    Some(output) => errors.push(format!(
+                        "speculative {profile} recurrent state '{}' binds output '{}' but its \
+                             state-service alias names output '{}'",
+                        binding.state, binding.output, output
+                    )),
+                    None => errors.push(format!(
+                        "speculative {profile} recurrent state '{}' binds output '{}' but its \
+                             state-service alias declares no output",
+                        binding.state, binding.output
+                    )),
+                }
+            }
+        }
+    }
+}
+
 fn validate_speculative_rollback(metadata: &InferenceMetadata, errors: &mut Vec<String>) {
     let Some(speculative) = &metadata.speculative else {
         return;
@@ -5622,7 +5742,32 @@ fn validate_speculative_rollback(metadata: &InferenceMetadata, errors: &mut Vec<
                                     .to_string(),
                             );
                     }
-                    crate::schema::MtpProposalState::AcceptedPrefix { recurrent } => {
+                    crate::schema::MtpProposalState::AcceptedPrefix {
+                        recurrent,
+                        conditioning,
+                    } => {
+                        let owners = recurrent
+                            .iter()
+                            .filter(|binding| binding.input == *target_hidden_input)
+                            .collect::<Vec<_>>();
+                        match (owners.as_slice(), conditioning) {
+                            ([], None) => {},
+                            ([binding], Some(policy)) => {
+                                if policy.state != binding.state {
+                                    errors.push("MTP conditioning.state must name the unique recurrent owner of target_hidden_input; do not select a second state owner".into());
+                                }
+                                if binding.output != *state_output.as_ref().unwrap_or(hidden_output) {
+                                    errors.push("MTP conditioning recurrence output must be the declared state_output (or hidden_output when no separate state_output exists)".into());
+                                }
+                                if workflow.state.get(&binding.state).is_some_and(|cell| cell.recurrence != crate::schema::ShapeRecurrence::Invariant) {
+                                    errors.push("MTP conditioning state must have invariant carry geometry; declare KV growth through separate cache ports".into());
+                                }
+                            }
+                            ([], Some(_)) => errors.push("MTP conditioning policy has no recurrent target_hidden_input owner; omit it for KV-only AcceptedPrefix, which uses a real target seed per proposal".into()),
+                            ([_], None) => errors.push("MTP recurrent target_hidden_input requires explicit conditioning.state and initialization=target_hidden_on_cold_or_reset; literal initializer and target seed cannot be ordered implicitly".into()),
+                            _ => errors.push("MTP target_hidden_input must have exactly one typed conditioning-state owner; remove duplicate feeds".into()),
+                        }
+
                         if recurrent.is_empty() {
                             errors.push(
                                     "speculative.proposal_execution.state accepted_prefix must declare \
@@ -5630,15 +5775,13 @@ fn validate_speculative_rollback(metadata: &InferenceMetadata, errors: &mut Vec<
                                         .to_string(),
                                 );
                         }
-                        for binding in recurrent {
-                            if !speculative.rollback_state.contains(&binding.state) {
-                                errors.push(format!(
-                                    "speculative MTP accepted-prefix state '{}' must be listed in \
-                                         rollback_state",
-                                    binding.state
-                                ));
-                            }
-                        }
+                        validate_speculative_recurrences(
+                            speculative,
+                            workflow,
+                            recurrent,
+                            "MTP accepted-prefix",
+                            errors,
+                        );
                     }
                     crate::schema::MtpProposalState::ProposalLocal => {}
                 }
@@ -5841,96 +5984,7 @@ fn validate_speculative_rollback(metadata: &InferenceMetadata, errors: &mut Vec<
                 },
             }
         }
-        // Every state-service port map the proposer owns, across all groups. A
-        // recurrence must resolve to a read_write alias in one of these.
-        let proposer_group_aliases = workflow
-            .serving
-            .as_ref()
-            .map(|serving| &serving.state_service.groups)
-            .into_iter()
-            .flat_map(|groups| groups.values())
-            .filter_map(|group| group.ports.get(&speculative.proposer))
-            .collect::<Vec<_>>();
-        let mut states = BTreeSet::new();
-        for binding in recurrent {
-            if !states.insert(&binding.state) {
-                errors.push(format!(
-                    "speculative chained proposal repeats recurrent state '{}'",
-                    binding.state
-                ));
-            }
-            if !workflow.state.contains_key(&binding.state) {
-                errors.push(format!(
-                    "speculative chained proposal references unknown recurrent state '{}'",
-                    binding.state
-                ));
-            }
-            if !speculative.rollback_state.contains(&binding.state) {
-                errors.push(format!(
-                    "speculative chained recurrent state '{}' must be listed in rollback_state",
-                    binding.state
-                ));
-            }
-            if !proposer.ports.inputs.contains_key(&binding.input) {
-                errors.push(format!(
-                    "speculative chained recurrence input '{}' is not an input port of component '{}'",
-                    binding.input, speculative.proposer
-                ));
-            }
-            if !proposer.ports.outputs.contains_key(&binding.output) {
-                errors.push(format!(
-                    "speculative chained recurrence output '{}' is not an output port of component '{}'",
-                    binding.output, speculative.proposer
-                ));
-            }
-            // A recurrence is a genuine state transition, so it must resolve to a
-            // read_write state-service alias on the proposer that advances this
-            // exact cell through the same input/output ports the binding names. A
-            // missing, read_only, or mismatched alias means the loop carry would
-            // never be persisted between proposer invocations — reject it
-            // fail-closed rather than silently dropping the recurrence.
-            match proposer_group_aliases
-                .iter()
-                .find_map(|ports| ports.get(&binding.state))
-            {
-                None => errors.push(format!(
-                    "speculative chained recurrent state '{}' has no state-service alias on \
-                     proposer '{}'; a recurrence must resolve through \
-                     serving.state_service.groups.*.ports.{}",
-                    binding.state, speculative.proposer, speculative.proposer
-                )),
-                Some(alias) => {
-                    if alias.access != crate::schema::StatePortAccess::ReadWrite {
-                        errors.push(format!(
-                            "speculative chained recurrent state '{}' resolves to a read_only \
-                             state-service alias on proposer '{}', but a recurrence must advance \
-                             the state (read_write)",
-                            binding.state, speculative.proposer
-                        ));
-                    }
-                    if alias.input != binding.input {
-                        errors.push(format!(
-                            "speculative chained recurrent state '{}' binds input '{}' but its \
-                             state-service alias names input '{}'",
-                            binding.state, binding.input, alias.input
-                        ));
-                    }
-                    match alias.output.as_deref() {
-                        Some(output) if output == binding.output => {}
-                        Some(output) => errors.push(format!(
-                            "speculative chained recurrent state '{}' binds output '{}' but its \
-                             state-service alias names output '{}'",
-                            binding.state, binding.output, output
-                        )),
-                        None => errors.push(format!(
-                            "speculative chained recurrent state '{}' binds output '{}' but its \
-                             state-service alias declares no output",
-                            binding.state, binding.output
-                        )),
-                    }
-                }
-            }
-        }
+        validate_speculative_recurrences(speculative, workflow, recurrent, "chained", errors);
     }
     let declared_groups = workflow
         .serving

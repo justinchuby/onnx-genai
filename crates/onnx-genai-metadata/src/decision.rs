@@ -786,7 +786,7 @@ mod set_tests {
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("storage_policy") && error.contains("v1.24"),
+            error.contains("storage_policy") && error.contains("v1.25"),
             "{error}"
         );
         let mut metadata = crate::parser::parse_metadata_json(&source()).unwrap();
@@ -794,7 +794,7 @@ mod set_tests {
         assert_eq!(contract.label_output(), Some(("label_logits", 32)));
         metadata.schema_version = Some("v1.23".into());
         let error = decision_contract(&metadata).unwrap_err().to_string();
-        assert!(error.contains("v1.24"), "{error}");
+        assert!(error.contains("v1.25"), "{error}");
     }
     #[test]
     fn decision_set_ports_roles_and_actual_output_label_width_fail_closed() {
@@ -867,5 +867,47 @@ mod set_tests {
             serde_json::json!("grouped_kinds");
         let error = admit(&value).unwrap_err().to_string();
         assert!(error.contains("image endpoints before audio"), "{error}");
+    }
+
+    #[test]
+    fn private_workflow_storage_is_explicit_versioned_and_old_default_serialization_is_unchanged() {
+        let mut value = source();
+        value["profiles"] = serde_json::json!({});
+        value["schema_version"] = serde_json::json!("v1.24");
+        for policy in ["private_host", "reusable"] {
+            value["pipeline"]["workflow"]["storage_policy"] = serde_json::json!(policy);
+            let cause = crate::parser::parse_metadata_json(&value)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                cause.contains("storage_policy") && cause.contains("v1.25"),
+                "{cause}"
+            );
+        }
+        value["pipeline"]["workflow"]
+            .as_object_mut()
+            .unwrap()
+            .remove("storage_policy");
+        let mut metadata = crate::parser::parse_metadata_json(&value).unwrap();
+        let spec = metadata.pipeline.as_mut().unwrap();
+        assert_eq!(
+            spec.workflow.storage_policy,
+            crate::WorkflowStoragePolicy::Reusable
+        );
+        let serialized = serde_json::to_value(&spec.workflow).unwrap();
+        assert!(serialized.get("storage_policy").is_none());
+        spec.workflow.storage_policy = crate::WorkflowStoragePolicy::PrivateHost;
+        let cause = crate::validation::validate_pipeline_spec(
+            spec,
+            crate::version::SchemaVersion::new(1, 24),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            cause.contains("storage_policy") && cause.contains("v1.25"),
+            "{cause}"
+        );
+        crate::validation::validate_pipeline_spec(spec, crate::version::SchemaVersion::new(1, 25))
+            .unwrap();
     }
 }

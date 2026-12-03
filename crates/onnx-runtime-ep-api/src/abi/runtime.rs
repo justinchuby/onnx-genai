@@ -257,8 +257,8 @@ impl PluginCompiledKernel {
         context.resources = execution.resources();
         context.native_code = Some(&self.shared.runtime.lib);
         context.prepare_scratch(
-            self.shared.host_provider.clone(),
-            self.shared.scratch_peak.clone(),
+            self.shared.host_provider.as_ref(),
+            self.shared.scratch_peak.as_ref(),
             execution.workspace(),
         );
         let mut states = self.shared.states.lock().map_err(|_| {

@@ -3897,9 +3897,9 @@ impl WorkflowRuntime {
                         output_shapes,
                         observation,
                         if private_host_workspace {
-                            super::native_component::NativeHostInputLifetime::PrivateScratch
+                            super::native_component::NativeHostInvocationStorage::PrivateScratch
                         } else {
-                            super::native_component::NativeHostInputLifetime::CompletedReusable
+                            super::native_component::NativeHostInvocationStorage::CompletedReusable
                         },
                     )
                 }
@@ -5426,7 +5426,7 @@ fn workflow_literal_value(
 /// Split out from [`workflow_literal_value`] so a literal whose contract has
 /// symbolic axes can be re-materialized once request inputs have bound those
 /// symbols, instead of being frozen at the singleton `literal_shape` guess.
-fn workflow_literal_value_with_shape(
+pub(crate) fn workflow_literal_value_with_shape(
     literal: &LiteralValue,
     contract: &TensorContract,
     shape: &[i64],
@@ -5803,7 +5803,7 @@ pub(super) fn validate_workflow_value(
 
 /// Resolve the actual numeric Value carrier independently of tensor geometry.
 /// Shared by runtime validation and opt-in portable participant admission.
-pub(super) fn workflow_value_dtype(name: &str, dtype: &str) -> anyhow::Result<DataType> {
+pub(crate) fn workflow_value_dtype(name: &str, dtype: &str) -> anyhow::Result<DataType> {
     Ok(match dtype {
         "float32" | "fp32" => DataType::Float32,
         "float16" | "fp16" => DataType::Float16,

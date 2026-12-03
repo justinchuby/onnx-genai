@@ -297,13 +297,26 @@ fn gate_document(document: &serde_yaml::Value) -> Result<(), crate::MetadataErro
         .get("pipeline")
         .and_then(|p| p.get("workflow"))
         .and_then(|w| w.get("storage_policy"))
-        .and_then(serde_yaml::Value::as_str)
-        == Some("private_host")
+        .is_some()
     {
         crate::version::gate_feature_use(
             version,
             crate::version::SchemaFeature::PrivateHostWorkflows,
             "pipeline.workflow.storage_policy",
+        )
+        .map_err(crate::MetadataError::Parse)?;
+    }
+    if document
+        .get("speculative")
+        .and_then(|spec| spec.get("proposal_execution"))
+        .and_then(|proposal| proposal.get("state"))
+        .and_then(|state| state.get("conditioning"))
+        .is_some()
+    {
+        crate::version::gate_feature_use(
+            version,
+            crate::version::SchemaFeature::MtpConditioningState,
+            "speculative.proposal_execution.state.conditioning",
         )
         .map_err(crate::MetadataError::Parse)?;
     }

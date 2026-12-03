@@ -126,6 +126,32 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(all(test, feature = "native-backend"))]
+type NativeOwnerAdmissionHook = Box<dyn FnOnce(u64) -> anyhow::Result<()>>;
+#[cfg(all(test, feature = "native-backend"))]
+thread_local! {
+    static TEST_NATIVE_OWNER_ADMISSION: std::cell::RefCell<Option<NativeOwnerAdmissionHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(all(test, feature = "native-backend"))]
+pub(super) fn with_native_owner_admission_hook<T>(
+    hook: impl FnOnce(u64) -> anyhow::Result<()> + 'static,
+    operation: impl FnOnce() -> T,
+) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            TEST_NATIVE_OWNER_ADMISSION.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    TEST_NATIVE_OWNER_ADMISSION.with(|slot| {
+        assert!(slot.borrow().is_none(), "owner admission hooks cannot nest");
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _clear = Clear;
+    operation()
+}
+
 #[cfg(feature = "native-backend")]
 fn native_output_stage_limit(admitted_limit: usize) -> usize {
     #[cfg(any(test, feature = "test-output-staging"))]
@@ -443,6 +469,29 @@ impl PreparedNativeBufferedExecution {
         Ok((result, self.history, map))
     }
 }
+/// Contain a Native state operation at a transaction boundary. Provider
+/// panics become ordinary rollback errors so every remaining participant and
+/// logical-owner poison/recovery path still runs.
+#[cfg(feature = "native-backend")]
+pub(crate) fn native_state_boundary<T>(
+    operation: &str,
+    work: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("non-string panic payload");
+            anyhow::bail!(
+                "Native {operation} panicked: {detail}; abort the complete owning turn and reload it if state restoration fails"
+            )
+        }
+    }
+}
+
 #[cfg(feature = "native-backend")]
 pub(crate) struct NativeDecoderTurnParticipant {
     output_authority: NativeTurnOutputAuthority,
@@ -713,7 +762,7 @@ impl NativeDecoderTurnParticipant {
         engine.last_speculative_stats = self.speculative_stats;
         engine.connector.restore_stats(self.connector_stats);
         let materialized_len = self.baseline.len();
-        let restored = {
+        let restored = native_state_boundary("target rollback", || {
             let native = engine.native_session.as_mut().context(
                 "cannot abort atomic native decoder turn: native decoder session is unavailable",
             )?;
@@ -748,14 +797,16 @@ impl NativeDecoderTurnParticipant {
                     Ok(())
                 }
             })
-        };
+        });
         // Attempt both rollbacks even if one fails. A proposer is separately
         // mutable physical execution state, not a cache of the target's tokens.
-        let proposer_restored = self.proposer_undo.as_ref().map_or(Ok(()), |state| {
-            state.rollback(
-                engine.native_proposer.as_ref(),
-                "Native turn proposer rollback failed",
-            )
+        let proposer_restored = native_state_boundary("proposer rollback", || {
+            self.proposer_undo.as_ref().map_or(Ok(()), |state| {
+                state.rollback(
+                    engine.native_proposer.as_ref(),
+                    "Native turn proposer rollback failed",
+                )
+            })
         });
         let restored = match (restored, proposer_restored) {
             (Ok(()), Ok(())) => Ok(()),
@@ -774,13 +825,14 @@ impl NativeDecoderTurnParticipant {
                     format!("{rollback:#}"),
                 );
             }
-            let recovery = engine
-                .native_session
-                .as_mut()
-                .context(
+            let recovery = native_state_boundary(
+                "physical decoder recovery after failed rollback",
+                || {
+                    engine.native_session.as_mut().context(
                     "cannot recover failed atomic native decoder turn: native decoder session is unavailable",
-                )?
-                .reset();
+                )?.reset()
+                },
+            );
             return match recovery {
                 Ok(()) if logical_baseline_lost => Err(rollback.context(format!(
                     "logical session {} generation {} was poisoned and detached; the shared \
@@ -5024,6 +5076,10 @@ impl Engine {
             || super::native_proposer_state::NativeProposerState::requires_owner_retention(
                 self.native_proposer.as_ref(),
             )?;
+        #[cfg(test)]
+        if let Some(hook) = TEST_NATIVE_OWNER_ADMISSION.with(|slot| slot.borrow_mut().take()) {
+            hook(bytes)?;
+        }
         let lease = match onnx_runtime_memory_governor::MemoryGovernor::reserve(
             self.governor.memory(), onnx_runtime_memory_api::Tier::Host, bytes,
             Holder::NativeSessionSnapshot.role(), Holder::NativeSessionSnapshot.id(),
@@ -9581,6 +9637,153 @@ mod native_owner_pressure_tests {
         request.options.temperature = 0.0;
         request.options.stop_on_eos = false;
         request
+    }
+
+    #[test]
+    fn ordinary_native_load_does_not_silently_select_replay_payload_policy() -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor;
+        let engine = engine("tiny-native-engine")?;
+        let target = engine
+            .native_session
+            .as_ref()
+            .context("ordinary Native target")?;
+        assert!(
+            target
+                .inference_session()
+                .host_tensor_allocator()?
+                .host_payload_funding()
+                .is_none(),
+            "ordinary existing allocation policy must not opt in merely because the backend is Native"
+        );
+        let memory = engine.governor.memory();
+        let process = engine.governor.process_memory_manager();
+        let before = (memory.used(Tier::Host), process.process_used(Tier::Host));
+        let error = target.validate_historical_host_arena().expect_err("missing actual ordinary Host funding proof must refuse readiness, never mean unmanaged success");
+        assert!(
+            format!("{error:#}").contains("actual ordinary Host allocator funding proof"),
+            "{error:#}"
+        );
+        assert_eq!(target.current_len(), 0);
+        assert_eq!(
+            (memory.used(Tier::Host), process.process_used(Tier::Host)),
+            before
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_abort_restore_panic_attempts_proposer_undo_and_poisons_named_none()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor;
+        for (poison_head, recovery_fault) in [
+            (false, None),
+            (true, None),
+            (true, Some(false)),
+            (true, Some(true)),
+        ] {
+            let (_fixture, mut engine) =
+                crate::engine::native_proposer_state::seeded_native_mtp_test_engine()?;
+            let id = engine.create_session()?;
+            let mut plain = request([0, 1], 3);
+            plain.options.speculative_mode = Some(crate::config::SpeculativeMode::None);
+            engine.generate_in_session(id, plain)?;
+            let tokens = engine.native_sessions[&id].tokens.clone();
+            let generation = engine.native_sessions[&id].generation;
+            let version = engine.native_sessions[&id].commit_version;
+            let turn = NativeDecoderTurnParticipant::admit_reset(
+                &mut engine,
+                NativeSessionTarget::Conversation(id),
+                &tokens,
+            )?;
+            assert!(
+                matches!(&turn.baseline, NativeTurnBaseline::Complete { .. }),
+                "failure must exercise actual owned complete target rollback after materialization"
+            );
+            let native = engine.native_session.as_mut().context("actual target")?;
+            let cursor = native.current_len();
+            drop(native.decode(&[0], cursor)?);
+            native.panic_past_restores_for_test(2);
+            match recovery_fault {
+                None => {}
+                Some(false) => native.fail_next_reset_for_test(),
+                Some(true) => native.panic_next_reset_for_test(),
+            }
+            let model = engine
+                .native_proposer
+                .as_ref()
+                .and_then(super::super::NativeProposerModel::as_mtp)
+                .context("real separate MTP participant")?;
+            let head = match &model.session {
+                super::super::MtpHeadModel::Native(head) => head.clone(),
+                _ => anyhow::bail!("cleanup regression needs actual Native head"),
+            };
+            if poison_head {
+                head.poison_execution_state(
+                    "intentional pre-existing proposer rollback refusal".into(),
+                )?;
+            }
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                turn.abort(
+                    &mut engine,
+                    crate::pipeline::TurnAbortReason::ExecutionFailure,
+                )
+            }));
+            let error = match caught {
+                Ok(Err(error)) => error,
+                Ok(Ok(_)) => {
+                    anyhow::bail!("actual owned target rollback panic was swallowed as success")
+                }
+                Err(_) => {
+                    anyhow::bail!("target rollback panic bypassed other undo and logical poisoning")
+                }
+            };
+            let detail = format!("{error:#}");
+            assert!(
+                detail.contains("injected native state restore panic after CPU KV writes"),
+                "{detail}"
+            );
+            assert!(detail.contains("poisoned and detached"), "{detail}");
+            if poison_head {
+                assert!(
+                    detail.contains("Native proposer rollback also failed"),
+                    "persistent target panic must not skip the real separately failing proposer undo: {detail}"
+                );
+            }
+            if let Some(panic) = recovery_fault {
+                assert!(detail.contains("recovery also failed"), "{detail}");
+                assert!(
+                    detail.contains(if panic {
+                        "injected native decoder reset panic"
+                    } else {
+                        "injected native decoder reset failure"
+                    }),
+                    "{detail}"
+                );
+            }
+            drop(error);
+            assert!(engine.native_sessions[&id].poison.is_some());
+            assert_eq!(engine.native_active_session, None);
+            assert_eq!(engine.native_sessions[&id].tokens, tokens);
+            assert_eq!(engine.native_sessions[&id].generation, generation);
+            assert_eq!(engine.native_sessions[&id].commit_version, version);
+            let mut none = request(&tokens, 1);
+            none.options.speculative_mode = Some(crate::config::SpeculativeMode::None);
+            let rejected = engine.generate_in_session(id, none).unwrap_err();
+            assert!(format!("{rejected:#}").contains("poison"), "{rejected:#}");
+            drop(rejected);
+            let memory = engine.governor.memory().clone();
+            let process = engine.governor.process_memory_manager();
+            drop((head, tokens, engine));
+            assert_eq!(
+                memory.used(Tier::Host),
+                0,
+                "irrecoverable cleanup must keep real owners until final drop, not fake-refund or globally trim them"
+            );
+            assert_eq!(process.process_used(Tier::Host), 0);
+        }
+        Ok(())
     }
 
     #[test]
