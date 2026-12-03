@@ -158,3 +158,6 @@ pub use utils::ProgressFormat;
 // Re-export for from_pretrained
 #[cfg(feature = "http")]
 pub use utils::from_pretrained::FromPretrainedParameters;
+
+pub mod id_inventory;
+pub use id_inventory::TokenIdInventory;

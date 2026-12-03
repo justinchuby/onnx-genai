@@ -15,9 +15,54 @@ use tokenizers::{
 };
 use toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 
-/// Dense token bytes and explicit role facts resolved by the model loader.
+/// toktrie's 8:24 node format reserves the all-ones 24-bit ID as NO_TOKEN.
+/// This backend format limit is checked before constructing dense header rows.
+pub const TOKTRIE_TOKEN_CAPACITY: usize = 0x00ff_ffff;
+pub fn validate_toktrie_extent(sampled_extent: usize, recognizer_cells: usize) -> Result<usize> {
+    anyhow::ensure!(
+        sampled_extent > 0,
+        "grammar sampled output extent must be nonzero; declare the actual logits shape"
+    );
+    let total=sampled_extent.checked_add(recognizer_cells).context("grammar sampled extent plus recognizer cells overflows Host addressing; reduce the output extent or existing prefix")?;
+    anyhow::ensure!(total<=TOKTRIE_TOKEN_CAPACITY,"grammar sampled extent {sampled_extent} plus {recognizer_cells} recognizer cells requires {total} rows, exceeding toktrie's 24-bit capacity {TOKTRIE_TOKEN_CAPACITY}; reduce the explicit output extent or prefix to the grammar backend's supported range");
+    Ok(total)
+}
+#[cfg(test)]
+thread_local! {static DENSE_PROJECTIONS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};}
+
+/// Occupied rows in sorted original-ID order and explicit role facts resolved by the model loader.
 pub struct DecodedVocabulary {
+    pub ids: tokenizers::TokenIdInventory,
     pub token_bytes: Vec<Vec<u8>>,
+    pub roles: DecodedTokenRoles,
+}
+
+/// Original-ID role facts, independent of inventory row count or output extent.
+#[derive(Clone, Copy, Debug)]
+pub struct DecodedTokenRoles {
+    pub tok_eos: TokenId,
+    pub tok_bos: Option<TokenId>,
+    pub tok_pad: Option<TokenId>,
+    pub tok_unk: Option<TokenId>,
+    pub tok_end_of_turn: Option<TokenId>,
+}
+impl Default for DecodedTokenRoles {
+    fn default() -> Self {
+        Self {
+            tok_eos: toktrie::INVALID_TOKEN,
+            tok_bos: None,
+            tok_pad: None,
+            tok_unk: None,
+            tok_end_of_turn: None,
+        }
+    }
+}
+
+/// Dense downstream projection with explicit occupancy. The empty Vec in an
+/// absent slot is internal storage only; `ids` is authoritative membership.
+pub struct DecodedProjection {
+    pub token_bytes: Vec<Vec<u8>>,
+    pub ids: tokenizers::TokenIdInventory,
     pub info: TokRxInfo,
 }
 
@@ -51,9 +96,10 @@ pub struct ByteTokenizer<M = ModelWrapper> {
     /// Name or identifier of the HuggingFace model.
     pub hf_model: String,
     /// The underlying HuggingFace [`Tokenizer`] instance.
-    pub hf_tokenizer: ModelTokenizer<M>,
-    info: TokRxInfo,
+    hf_tokenizer: ModelTokenizer<M>,
+    roles: DecodedTokenRoles,
     token_bytes: Vec<Vec<u8>>,
+    inventory: tokenizers::TokenIdInventory,
     eos_tokens_extra: Vec<TokenId>,
 }
 
@@ -163,26 +209,26 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
         vocabulary: DecodedVocabulary,
     ) -> Result<Self> {
         let mut hft = hft.into_model_tokenizer();
-        let count = hft.get_vocab_size(true);
+        let inventory = tokenizers::TokenIdInventory::from_ids(hft.get_vocab(true).into_values());
+        let count = inventory.len();
         anyhow::ensure!(
-            vocabulary.token_bytes.len() == count && vocabulary.info.vocab_size as usize == count,
-            "declared decoded vocabulary has {} rows/info {} for {count} model entries; supply the dense loaded inventory",
-            vocabulary.token_bytes.len(),
-            vocabulary.info.vocab_size
+            vocabulary.token_bytes.len() == count && vocabulary.ids == inventory,
+            "declared decoded vocabulary has {} rows for {count} actual model IDs; supply one byte row for each defined original ID",
+            vocabulary.token_bytes.len()
         );
         for (role, id) in [
             (
                 "eos",
-                (vocabulary.info.tok_eos != toktrie::INVALID_TOKEN)
-                    .then_some(vocabulary.info.tok_eos),
+                (vocabulary.roles.tok_eos != toktrie::INVALID_TOKEN)
+                    .then_some(vocabulary.roles.tok_eos),
             ),
-            ("bos", vocabulary.info.tok_bos),
-            ("pad", vocabulary.info.tok_pad),
-            ("unk", vocabulary.info.tok_unk),
-            ("end_of_turn", vocabulary.info.tok_end_of_turn),
+            ("bos", vocabulary.roles.tok_bos),
+            ("pad", vocabulary.roles.tok_pad),
+            ("unk", vocabulary.roles.tok_unk),
+            ("end_of_turn", vocabulary.roles.tok_end_of_turn),
         ] {
             anyhow::ensure!(
-                id.is_none_or(|id| (id as usize) < count),
+                id.is_none_or(|id| inventory.contains(id)),
                 "declared grammar {role} ID {id:?} is outside the {count}-entry inventory; restore explicit token-role metadata"
             );
         }
@@ -190,8 +236,9 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
         Ok(Self {
             hf_model: "declared-vocabulary".to_owned(),
             hf_tokenizer: hft,
-            info: vocabulary.info,
+            roles: vocabulary.roles,
             token_bytes: vocabulary.token_bytes,
+            inventory,
             eos_tokens_extra: Vec::new(),
         })
     }
@@ -200,7 +247,26 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
     /// applying normalizer and pre-tokenizer fixes and extracting byte-level
     /// token representations.
     pub fn from_tokenizer(hft: impl IntoModelTokenizer<M>) -> Result<Self> {
+        let hft = hft.into_model_tokenizer();
+        let inventory = tokenizers::TokenIdInventory::from_ids(hft.get_vocab(true).into_values());
+        Self::from_tokenizer_with_inventory(hft, inventory)
+    }
+    pub fn from_tokenizer_with_inventory(
+        hft: impl IntoModelTokenizer<M>,
+        inventory: tokenizers::TokenIdInventory,
+    ) -> Result<Self> {
         let mut hft = hft.into_model_tokenizer();
+        anyhow::ensure!(
+            inventory
+                .ids()
+                .iter()
+                .all(|id| hft.id_to_token(*id).is_some())
+                && hft
+                    .get_vocab(true)
+                    .values()
+                    .all(|id| inventory.contains(*id)),
+            "token byte inventory does not belong to this actual tokenizer program; supply its admitted immutable inventory"
+        );
         let mut is_byte_level = false;
         let mut is_byte_fallback = false;
         let mut space_ch = ' ';
@@ -244,7 +310,7 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
             bail!("can't determine decoder type: {:?}", hft.get_decoder());
         }
 
-        let vocab_size = hft.get_vocab_size(true) as u32;
+        let count = inventory.len();
         let mut added = hft
             .get_added_tokens_decoder()
             .into_iter()
@@ -253,8 +319,9 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
 
         let mut res = ByteTokenizer {
             hf_model: "foobar".to_string(),
-            info: TokRxInfo::new(vocab_size, 0),
-            token_bytes: (0..vocab_size).map(|_| Vec::new()).collect(),
+            roles: DecodedTokenRoles::default(),
+            token_bytes: (0..count).map(|_| Vec::new()).collect(),
+            inventory,
             hf_tokenizer: hft,
             eos_tokens_extra: Vec::new(),
         };
@@ -269,22 +336,25 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
                     | "<|endoftext|>"
                     | "<|end_of_text|>"
                     | "<｜end▁of▁sentence｜>" // funky bars from DeepSeek tokenizer
-                    | "<eos>" => res.info.tok_eos = *id,
+                    | "<eos>" => res.roles.tok_eos = *id,
 
-                    "<|end|>" | "<|eot_id|>" | "<|im_end|>" => res.info.tok_end_of_turn = Some(*id),
-                    "<unk>" | "<|unk|>" => res.info.tok_unk = Some(*id),
-                    "<pad>" | "<|pad|>" => res.info.tok_pad = Some(*id),
+                    "<|end|>" | "<|eot_id|>" | "<|im_end|>" => res.roles.tok_end_of_turn = Some(*id),
+                    "<unk>" | "<|unk|>" => res.roles.tok_unk = Some(*id),
+                    "<pad>" | "<|pad|>" => res.roles.tok_pad = Some(*id),
                     _ => {}
                 }
                 specials.insert(*id);
             } else {
-                res.token_bytes[*id as usize] = info.content.clone().into_bytes();
+                let slot = res.inventory.position(*id).ok_or_else(|| {
+                    anyhow!("added token ID {id} is absent from the actual inventory")
+                })?;
+                res.token_bytes[slot] = info.content.clone().into_bytes();
             }
         }
 
         let char_map = build_char_map();
 
-        for tok_id in 0..vocab_size {
+        for (slot, &tok_id) in res.inventory.ids().iter().enumerate() {
             if let Some(tok_name) = res.hf_tokenizer.id_to_token(tok_id) {
                 let bytes = if specials.contains(&tok_id) {
                     let mut bytes = tok_name.as_bytes().to_vec();
@@ -323,7 +393,7 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
                 } else {
                     panic!();
                 };
-                res.token_bytes[tok_id as usize] = bytes;
+                res.token_bytes[slot] = bytes;
             } else {
                 log::warn!("missing token: {tok_id}");
             }
@@ -332,23 +402,68 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
         Ok(res)
     }
 
-    /// Returns the [`TokRxInfo`] metadata for this tokenizer (vocab size, special token IDs).
-    pub fn tokrx_info(&self) -> TokRxInfo {
-        self.info
+    /// Occupied rows in original token-ID order; holes are not empty tokens.
+    pub fn decoded_rows(&self) -> impl Iterator<Item = (TokenId, &[u8])> {
+        self.inventory
+            .ids()
+            .iter()
+            .copied()
+            .zip(self.token_bytes.iter().map(Vec::as_slice))
     }
-    /// Returns the byte representation of every token in the vocabulary.
-    pub fn token_bytes(&self) -> Vec<Vec<u8>> {
-        self.token_bytes.clone()
+    pub fn inventory(&self) -> &tokenizers::TokenIdInventory {
+        &self.inventory
+    }
+    pub fn token_piece(&self, id: TokenId) -> Result<&[u8]> {
+        let slot = self.inventory.position(id).ok_or_else(|| {
+            anyhow!("token ID {id} is absent from the defined tokenizer inventory")
+        })?;
+        Ok(&self.token_bytes[slot])
+    }
+    /// Dense rows only for an explicitly admitted sampled extent. Missing rows
+    /// are paired with actual membership and must never become model terminals.
+    pub fn projected_vocabulary(&self, width: usize) -> Result<DecodedProjection> {
+        validate_toktrie_extent(width, 0)?;
+        #[cfg(test)]
+        DENSE_PROJECTIONS.with(|calls| calls.set(calls.get() + 1));
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(width)?;
+        rows.resize_with(width, Vec::new);
+        for (id, bytes) in self.decoded_rows().filter(|(id, _)| (*id as usize) < width) {
+            rows[id as usize] = bytes.to_vec();
+        }
+        let ids = tokenizers::TokenIdInventory::from_ids(
+            self.inventory
+                .ids()
+                .iter()
+                .copied()
+                .filter(|id| (*id as usize) < width),
+        );
+        let mut info = TokRxInfo::new(u32::try_from(width)?, self.roles.tok_eos);
+        info.tok_bos = self.roles.tok_bos;
+        info.tok_pad = self.roles.tok_pad;
+        info.tok_unk = self.roles.tok_unk;
+        info.tok_end_of_turn = self.roles.tok_end_of_turn;
+        if !ids.contains(info.tok_eos) {
+            info.tok_eos = toktrie::INVALID_TOKEN;
+        }
+        info.tok_bos = info.tok_bos.filter(|id| ids.contains(*id));
+        info.tok_pad = info.tok_pad.filter(|id| ids.contains(*id));
+        info.tok_unk = info.tok_unk.filter(|id| ids.contains(*id));
+        info.tok_end_of_turn = info.tok_end_of_turn.filter(|id| ids.contains(*id));
+        Ok(DecodedProjection {
+            token_bytes: rows,
+            ids,
+            info,
+        })
     }
 
     /// Sets a single end-of-sequence token ID, clearing any previously set extra EOS tokens.
     pub fn set_eos_token(&mut self, tok_id: u32) {
         assert!(
-            tok_id < self.info.vocab_size,
-            "EOS token ID {tok_id} is out of range (vocab_size={})",
-            self.info.vocab_size
+            self.inventory.contains(tok_id),
+            "EOS token ID {tok_id} is absent from the actual tokenizer inventory; use a defined original ID"
         );
-        self.info.tok_eos = tok_id;
+        self.roles.tok_eos = tok_id;
         self.eos_tokens_extra.clear();
     }
 
@@ -358,25 +473,28 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
         assert!(!tokens.is_empty(), "eos_tokens must not be empty");
         for &tok in tokens {
             assert!(
-                tok < self.info.vocab_size,
-                "EOS token ID {tok} is out of range (vocab_size={})",
-                self.info.vocab_size
+                self.inventory.contains(tok),
+                "EOS token ID {tok} is absent from the actual tokenizer inventory; use a defined original ID"
             );
         }
-        self.info.tok_eos = tokens[0];
+        self.roles.tok_eos = tokens[0];
         self.eos_tokens_extra = tokens[1..].to_vec();
     }
 
     /// Returns all end-of-sequence token IDs (primary plus extras).
     pub fn eos_tokens(&self) -> Vec<TokenId> {
-        let mut r = vec![self.info.tok_eos];
+        let mut r = Vec::new();
+        if self.inventory.contains(self.roles.tok_eos) {
+            r.push(self.roles.tok_eos);
+        }
         r.extend_from_slice(&self.eos_tokens_extra);
         r
     }
 
-    /// Consumes this tokenizer and builds a [`TokEnv`], optionally overriding the vocabulary size.
-    pub fn into_tok_env(self, n_vocab: Option<usize>) -> Result<TokEnv> {
-        let b = ByteTokenizerEnv::new(self, n_vocab)?;
+    /// Builds a [`TokEnv`] for the caller's explicitly admitted output extent.
+    /// Inventory membership never supplies or narrows this authority implicitly.
+    pub fn into_tok_env(self, sampled_extent: usize) -> Result<TokEnv> {
+        let b = ByteTokenizerEnv::new(self, sampled_extent)?;
         Ok(b.to_env())
     }
 }
@@ -384,41 +502,44 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizer<
 /// Combines a [`ByteTokenizer`] with a [`TokTrie`] and implements the [`TokenizerEnv`] trait.
 pub struct ByteTokenizerEnv<M = ModelWrapper> {
     /// The wrapped [`ByteTokenizer`].
-    pub tokenizer: ByteTokenizer<M>,
+    tokenizer: ByteTokenizer<M>,
     /// The token trie built from the tokenizer's vocabulary.
-    pub tok_trie: TokTrie,
+    tok_trie: TokTrie,
+    generated_inventory: tokenizers::TokenIdInventory,
 }
 
 impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> ByteTokenizerEnv<M> {
     /// Builds a [`TokTrie`] from the tokenizer's vocabulary and metadata.
-    /// If `n_vocab` is provided and larger than the token count, the vocabulary
-    /// is padded with placeholder special tokens.
-    pub fn new(tokenizer: ByteTokenizer<M>, n_vocab: Option<usize>) -> Result<Self> {
-        let mut info = tokenizer.tokrx_info();
-        let mut token_bytes = tokenizer.token_bytes();
-        if let Some(n_vocab) = n_vocab {
-            if n_vocab < token_bytes.len() {
-                bail!("vocab size too small; {} vs {}", n_vocab, token_bytes.len());
-            }
-            while n_vocab > token_bytes.len() {
-                let mut name = format!(".<[{}]>", token_bytes.len()).into_bytes();
-                name[0] = TokTrie::SPECIAL_TOKEN_MARKER;
-                token_bytes.push(name);
-            }
-            info.vocab_size = n_vocab as u32;
-        }
-        let eos_tokens = tokenizer.eos_tokens();
-        let mut tok_trie = TokTrie::from(&info, &token_bytes);
+    /// `sampled_extent` is the explicit admitted output range, not an entry count.
+    /// Real IDs retain identity; there is no implicit prefix or max-ID inference.
+    pub fn new(tokenizer: ByteTokenizer<M>, sampled_extent: usize) -> Result<Self> {
+        let projection = tokenizer.projected_vocabulary(sampled_extent)?;
+        let eos_tokens = tokenizer
+            .eos_tokens()
+            .into_iter()
+            .filter(|id| projection.ids.contains(*id))
+            .collect::<Vec<_>>();
+        let mut tok_trie = TokTrie::from(&projection.info, &projection.token_bytes);
         if eos_tokens.len() > 1 {
             tok_trie = tok_trie.with_eos_tokens(&eos_tokens);
         }
         Ok(ByteTokenizerEnv {
             tokenizer,
             tok_trie,
+            generated_inventory: projection.ids,
         })
     }
 
+    /// Defined IDs in this explicit output projection. Model-token grammar
+    /// consumers must intersect their numeric ranges with this membership;
+    /// the upstream `TokEnv` trait represents only trie bytes and extent.
+    pub fn generated_inventory(&self) -> &tokenizers::TokenIdInventory {
+        &self.generated_inventory
+    }
+
     /// Wraps this environment in an `Arc`, returning a [`TokEnv`].
+    /// Retain `generated_inventory` before erasing this concrete type when
+    /// compiling numeric model-token terminals or selecting output IDs.
     pub fn to_env(self) -> TokEnv {
         Arc::new(self)
     }
@@ -460,6 +581,48 @@ impl<M: Model + Clone + serde::Serialize + Send + Sync + 'static> TokenizerEnv
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn backend_extent_preflight_refuses_huge_compact_projection_before_dense_headers() -> Result<()>
+    {
+        let document = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"model":{"type":"WordLevel","vocab":{"unknown":2,"forty":40,"input":200},"unk_token":"unknown"}}"#;
+        let raw = || -> Result<_> {
+            ByteTokenizer::from_tokenizer(
+                Tokenizer::from_bytes(document.as_bytes())
+                    .map_err(|error| anyhow!(error.to_string()))?,
+            )
+        };
+        let model = raw()?;
+        assert_eq!(model.inventory().len(), 3);
+        let before = DENSE_PROJECTIONS.with(std::cell::Cell::get);
+        let error = model
+            .projected_vocabulary(u32::MAX as usize)
+            .err()
+            .expect("explicit unsupported extent must not allocate dense headers");
+        assert!(error.to_string().contains("24-bit"));
+        let error = ByteTokenizerEnv::new(raw()?, u32::MAX as usize)
+            .err()
+            .expect("public environment must preflight before projection");
+        assert!(error.to_string().contains("24-bit"));
+        assert_eq!(DENSE_PROJECTIONS.with(std::cell::Cell::get), before);
+        assert_eq!(
+            validate_toktrie_extent(TOKTRIE_TOKEN_CAPACITY, 0)?,
+            TOKTRIE_TOKEN_CAPACITY
+        );
+        assert!(validate_toktrie_extent(TOKTRIE_TOKEN_CAPACITY, 1).is_err());
+        for width in [41, 64] {
+            let projected = model.projected_vocabulary(width)?;
+            assert_eq!(projected.ids.ids(), &[2, 40]);
+            assert_eq!(projected.token_bytes[40], b"forty");
+        }
+        assert_eq!(
+            ByteTokenizerEnv::new(raw()?, 64)?
+                .generated_inventory()
+                .ids(),
+            &[2, 40]
+        );
+        Ok(())
+    }
+
     use super::*;
     use std::str::FromStr;
     use tokenizers::Tokenizer;
@@ -475,9 +638,86 @@ mod tests {
         assert_eq!(original.encode("a", false).unwrap().get_ids(), &[0, 1]);
         let raw = ByteTokenizer::from_tokenizer(original.clone()).unwrap();
         assert_eq!(raw.hf_tokenizer.encode("a", false).unwrap().get_ids(), &[1]);
-        let env = ByteTokenizerEnv::new(raw, None).unwrap();
+        let env = ByteTokenizerEnv::new(raw, 2).unwrap();
         assert_eq!(env.tokenize_bytes(b"a"), vec![1]);
         assert_eq!(original.encode("a", false).unwrap().get_ids(), &[0, 1]);
+    }
+
+    #[test]
+    fn sparse_environment_requires_explicit_extent_and_roles_do_not_imply_row_count() -> Result<()>
+    {
+        let document = serde_json::json!({"version":"1.0","truncation":null,"padding":null,
+            "added_tokens":[],"normalizer":null,"post_processor":null,
+            "pre_tokenizer":{"type":"WhitespaceSplit"},
+            "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+            "model":{"type":"WordLevel","vocab":{"[UNK]":0,"a":1,"c":2,"":4,"b":12,"z":40},"unk_token":"[UNK]"}});
+        let raw = || ByteTokenizer::from_json_bytes(&serde_json::to_vec(&document).unwrap());
+        let wide = ByteTokenizerEnv::new(raw()?, 41)?;
+        assert_eq!(wide.generated_inventory().ids(), &[0, 1, 2, 4, 12, 40]);
+        assert!(
+            wide.generated_inventory().contains(4),
+            "actual empty piece is defined"
+        );
+        assert!(
+            !wide.generated_inventory().contains(5),
+            "absent row is not empty token"
+        );
+        assert_eq!(
+            wide.tokenize_bytes(b"z"),
+            vec![40],
+            "explicit output extent retains sparse high language"
+        );
+        let narrow = ByteTokenizerEnv::new(raw()?, 7)?;
+        assert_eq!(narrow.generated_inventory().ids(), &[0, 1, 2, 4]);
+        assert!(!narrow.generated_inventory().contains(12));
+        assert_eq!(
+            narrow
+                .tokenizer
+                .hf_tokenizer
+                .encode("b", false)
+                .unwrap()
+                .get_ids(),
+            &[12],
+            "narrow output does not crop input encoder"
+        );
+        let erased = raw()?.into_tok_env(41)?;
+        assert_eq!(erased.tokenize_bytes(b"z"), vec![40]);
+        assert!(ByteTokenizerEnv::new(raw()?, 0).is_err());
+
+        let model = raw()?;
+        let ids = model.inventory().clone();
+        let token_bytes = model
+            .decoded_rows()
+            .map(|(_, bytes)| bytes.to_vec())
+            .collect();
+        let declared = ByteTokenizer::from_tokenizer_with_vocabulary(
+            model.hf_tokenizer,
+            DecodedVocabulary {
+                ids,
+                token_bytes,
+                roles: DecodedTokenRoles {
+                    tok_eos: 40,
+                    tok_bos: Some(12),
+                    ..DecodedTokenRoles::default()
+                },
+            },
+        )?;
+        assert_eq!(
+            declared.inventory().len(),
+            6,
+            "compact row count is not a numeric ID bound"
+        );
+        assert_eq!(declared.eos_tokens(), vec![40]);
+        let full = declared.projected_vocabulary(41)?;
+        assert_eq!(full.info.vocab_size, 41);
+        assert_eq!(full.info.tok_eos, 40);
+        assert_eq!(full.info.tok_bos, Some(12));
+        let small = declared.projected_vocabulary(7)?;
+        assert_eq!(small.info.vocab_size, 7);
+        assert_eq!(small.info.tok_eos, toktrie::INVALID_TOKEN);
+        assert_eq!(small.info.tok_bos, None);
+        assert_eq!(declared.token_piece(40)?, b"z");
+        Ok(())
     }
 
     const MINIMAL_TOKENIZER_JSON: &str = r#"{
@@ -514,7 +754,10 @@ mod tests {
     #[test]
     fn tokenize_special_respects_toktrie_specials() {
         let hf_tokenizer = Tokenizer::from_str(MINIMAL_TOKENIZER_JSON).unwrap();
-        let info = TokRxInfo::new(2, 0);
+        let roles = DecodedTokenRoles {
+            tok_eos: 0,
+            ..DecodedTokenRoles::default()
+        };
         let mut token_bytes = vec![b"a".to_vec()];
         let mut special_bytes = Vec::new();
         special_bytes.push(TokTrie::SPECIAL_TOKEN_MARKER);
@@ -523,11 +766,12 @@ mod tests {
         let tokenizer = ByteTokenizer {
             hf_model: "test".to_string(),
             hf_tokenizer: hf_tokenizer.into_inner(),
-            info,
+            roles,
             token_bytes,
+            inventory: tokenizers::TokenIdInventory::from_ids([0, 1]),
             eos_tokens_extra: Vec::new(),
         };
-        let env = ByteTokenizerEnv::new(tokenizer, None).unwrap();
+        let env = ByteTokenizerEnv::new(tokenizer, 2).unwrap();
         let special_id = env.tok_trie().get_special_token("<|end|>").unwrap();
         assert_eq!(env.tokenize("<|end|>"), Vec::<TokenId>::new());
         let tokens = env.tokenize_special("<|end|>");

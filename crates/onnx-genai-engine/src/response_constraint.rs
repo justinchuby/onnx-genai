@@ -30,6 +30,94 @@ struct ResponseConstraintRecovery {
     recovery: anyhow::Error,
 }
 
+/// Implementation search limits are distinct from the final output language.
+/// The optional workspace override is the existing decoded-text resource policy;
+/// no new public request cap or unbounded search mode is introduced.
+#[derive(Clone, Copy, Debug)]
+enum FrontierResource {
+    States,
+    Transitions,
+    RetainedBytes,
+    ByteWork,
+}
+impl std::fmt::Display for FrontierResource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::States => "states",
+            Self::Transitions => "transitions",
+            Self::RetainedBytes => "retained bytes",
+            Self::ByteWork => "byte-work units",
+        })
+    }
+}
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{stage} continuation search needs {requested} {resource} with an allowance of {limit} {resource}; increase GenerateOptions::max_decoder_workspace_bytes with matching Host/process headroom and retry the same grammar; no language rejection was established"
+)]
+pub(crate) struct FrontierResourceExceeded {
+    stage: &'static str,
+    resource: FrontierResource,
+    requested: usize,
+    limit: usize,
+}
+#[derive(Clone, Copy)]
+struct FrontierLimits {
+    states: usize,
+    transitions: usize,
+    retained_bytes: usize,
+    byte_work: usize,
+}
+impl FrontierLimits {
+    fn new(output_bytes: usize, workspace: Option<usize>) -> anyhow::Result<Self> {
+        // Preserve the historical finite default. An explicit decoder workspace
+        // changes resource allowance, never the accepted grammar or output cap.
+        let default_bytes = output_bytes.saturating_mul(4).clamp(4096, 16 * 1024 * 1024);
+        let retained_bytes = workspace.unwrap_or(default_bytes);
+        ensure!(
+            retained_bytes > 0,
+            "max_decoder_workspace_bytes must be positive for decoded continuation search; omit it for the finite default or supply a nonzero workspace allowance"
+        );
+        // Work/state ceilings scale together with explicit retained workspace.
+        // Below-default workspaces keep the old ceilings and are refused by the
+        // earlier byte limit, rather than changing a language decision.
+        let scale = retained_bytes.div_ceil(default_bytes).max(1);
+        let scaled = |base: usize| {
+            base.checked_mul(scale)
+            .ok_or(fancy_regex::budget::BudgetError::SizeOverflow)
+            .context("decoded continuation workspace implies an unrepresentable finite search allowance; reduce max_decoder_workspace_bytes")
+        };
+        Ok(Self {
+            states: scaled(4096)?,
+            transitions: scaled(262144)?,
+            retained_bytes,
+            byte_work: scaled(256 * 1024 * 1024)?,
+        })
+    }
+    fn require(
+        &self,
+        resource: FrontierResource,
+        requested: usize,
+        stage: &'static str,
+    ) -> anyhow::Result<()> {
+        let limit = match resource {
+            FrontierResource::States => self.states,
+            FrontierResource::Transitions => self.transitions,
+            FrontierResource::RetainedBytes => self.retained_bytes,
+            FrontierResource::ByteWork => self.byte_work,
+        };
+        if requested > limit {
+            return Err(FrontierResourceExceeded {
+                stage,
+                resource,
+                requested,
+                limit,
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
 // Only the arena owns each retained mutable payload. Predecessor indices
 // reconstruct a real token witness without cloning full histories per state.
 struct ContextualProductRow {
@@ -184,6 +272,10 @@ impl CanonicalDecoderSlot {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "keep funded contextual state inline instead of adding an unaccounted Box allocation or another owner"
+)]
 enum DecoderState {
     Bytes(ByteStreamState),
     Canonical(CanonicalDecoderSlot),
@@ -330,7 +422,7 @@ impl ContentTokenHistory {
     }
     fn install(
         &mut self,
-        replacement: Option<crate::ProcessorArray<TokenId>>,
+        replacement: Option<crate::processor_memory::PendingProcessorArray<TokenId>>,
     ) -> anyhow::Result<()> {
         if let Some(mut replacement) = replacement {
             // An earlier current-mask consumption may already have installed
@@ -344,7 +436,7 @@ impl ContentTokenHistory {
                 "response content history grew beyond its prepared capacity; prepare this exact context again"
             );
             replacement.as_mut_slice()[..self.length].copy_from_slice(self);
-            self.storage = Some(replacement);
+            self.storage = Some(replacement.publish());
         }
         Ok(())
     }
@@ -362,7 +454,7 @@ impl std::ops::Deref for ContentTokenHistory {
 /// preparation. It is installed only after that outer proof is consumed.
 pub(crate) struct PreparedContentCapacity {
     identity: Arc<crate::constraint_workspace::ConstraintOwnerIdentity>,
-    replacement: Option<crate::ProcessorArray<TokenId>>,
+    replacement: Option<crate::processor_memory::PendingProcessorArray<TokenId>>,
 }
 
 #[derive(Default)]
@@ -411,6 +503,8 @@ pub(crate) enum ConstraintTokens {
     Decoded {
         preparation: Option<Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
         max_tokens: usize,
+        search_workspace: Option<usize>,
+        vocabulary: Option<crate::pipeline::token_policy::SelectionVocabulary>,
         endings: Vec<TokenId>,
         preserved: std::collections::BTreeSet<u32>,
     },
@@ -425,9 +519,38 @@ impl ConstraintTokens {
         Self::Decoded {
             preparation,
             max_tokens,
+            search_workspace: None,
+            vocabulary: None,
             endings,
             preserved: preserved.clone(),
         }
+    }
+    pub(crate) fn with_sampling_vocabulary(
+        mut self,
+        authority: crate::pipeline::token_policy::SelectionVocabulary,
+    ) -> anyhow::Result<Self> {
+        let Self::Decoded { vocabulary, .. } = &mut self else {
+            anyhow::bail!(
+                "raw constraint vocabulary is owned by its resolved byte catalogue; do not attach a separate decoded domain"
+            );
+        };
+        *vocabulary = Some(authority);
+        Ok(self)
+    }
+    pub(crate) fn with_search_workspace(
+        mut self,
+        workspace: Option<usize>,
+    ) -> anyhow::Result<Self> {
+        let Self::Decoded {
+            search_workspace, ..
+        } = &mut self
+        else {
+            anyhow::bail!(
+                "raw token grammars cannot attach a decoded continuation workspace; prepare the declared decoded-token product instead"
+            );
+        };
+        *search_workspace = workspace;
+        Ok(self)
     }
 }
 
@@ -438,6 +561,7 @@ pub(crate) struct ContentConstraint {
     prefix: String,
     max_bytes: usize,
     max_tokens: Option<usize>,
+    frontier_limits: FrontierLimits,
     endings: HashSet<TokenId>,
     vocabulary: HashSet<TokenId>,
     codec: Codec,
@@ -534,27 +658,61 @@ impl ContentConstraint {
         max_bytes: usize,
         tokens: ConstraintTokens,
     ) -> anyhow::Result<Self> {
-        let (raw, decoded, max_tokens, endings, preserved) = match tokens {
-            ConstraintTokens::Raw(contract) => {
-                (Some(contract), None, None, Vec::new(), Default::default())
-            }
-            ConstraintTokens::Decoded {
-                preparation,
-                max_tokens,
-                endings,
-                preserved,
-            } => (None, preparation, Some(max_tokens), endings, preserved),
-        };
+        let (raw, decoded, max_tokens, search_workspace, authority, endings, preserved) =
+            match tokens {
+                ConstraintTokens::Raw(contract) => {
+                    let authority = contract.sampled_vocabulary.map_or_else(
+                        || {
+                            crate::pipeline::token_policy::SelectionVocabulary::for_tokenizer(
+                                tokenizer,
+                            )
+                        },
+                        Ok,
+                    )?;
+                    (
+                        Some(contract),
+                        None,
+                        None,
+                        None,
+                        Some(authority),
+                        Vec::new(),
+                        Default::default(),
+                    )
+                }
+                ConstraintTokens::Decoded {
+                    preparation,
+                    max_tokens,
+                    search_workspace,
+                    vocabulary,
+                    endings,
+                    preserved,
+                } => (
+                    None,
+                    preparation,
+                    Some(max_tokens),
+                    search_workspace,
+                    vocabulary,
+                    endings,
+                    preserved,
+                ),
+            };
+        let authority = authority.map_or_else(
+            || crate::pipeline::token_policy::SelectionVocabulary::for_tokenizer(tokenizer),
+            Ok,
+        )?;
+        authority.validate_tokenizer(tokenizer)?;
+        let output_width = authority.preparation_width();
         let vocabulary = tokenizer
-            .inner()
-            .get_vocab(true)
-            .values()
+            .token_id_inventory()
+            .ids()
+            .iter()
             .copied()
+            .filter(|id| (*id as usize) < output_width)
             .collect::<HashSet<_>>();
         let codec = if let Some(plan) = decoded.as_ref().and_then(|prepared| prepared.contextual())
         {
             ensure!(
-                max_tokens.is_some_and(|n| n > 0 && n <= plan.limits().history_tokens),
+                max_tokens.is_some_and(|n| n > 0 && n <= plan.limits().generation_tokens),
                 "contextual grammar needs the same finite generation token budget as its publication plan; prepare the actual request before constraining it"
             );
             Codec::Contextual(
@@ -594,7 +752,9 @@ impl ContentConstraint {
                 if !matches!(normalization, Normalization::CanonicalXml)
                     && !contract.has_literal_replace() =>
             {
-                Some(GrammarTokenVocabulary::new(&contract.pieces)?)
+                Some(GrammarTokenVocabulary::new(
+                    &contract.pieces.dense_bytes(output_width)?,
+                )?)
             }
             _ => None,
         };
@@ -606,7 +766,11 @@ impl ContentConstraint {
             prefix: prefix.into(),
             max_bytes,
             max_tokens,
-            endings: endings.into_iter().collect(),
+            frontier_limits: FrontierLimits::new(max_bytes, search_workspace)?,
+            endings: endings
+                .into_iter()
+                .filter(|id| (*id as usize) < output_width)
+                .collect(),
             vocabulary,
             codec,
             plain_vocabulary,
@@ -632,9 +796,21 @@ impl ContentConstraint {
         let state = self.state.lock().map_err(|_| {
             anyhow::anyhow!("response content history state is poisoned; rebuild this constraint")
         })?;
+        let physical_limit = if let Codec::Contextual(prepared) = &self.codec {
+            let plan = prepared
+                .contextual()
+                .context("contextual history preparation lost its plan")?;
+            plan.require_history_capacity(required)?;
+            plan.limits().history_tokens
+        } else {
+            usize::MAX
+        };
         let replacement = if required > state.history.capacity() {
-            let capacity = required.checked_next_power_of_two().unwrap_or(required);
-            Some(scope.allocate(capacity, crate::ProcessorAllocationRole::History).context("admit response content committed token history before decoder/parser mutation; release Host headroom or shorten generation")?)
+            let capacity = required
+                .checked_next_power_of_two()
+                .unwrap_or(required)
+                .min(physical_limit);
+            Some(crate::processor_memory::PendingProcessorArray::new(scope.allocate(capacity, crate::ProcessorAllocationRole::History).context("admit response content committed token history before decoder/parser mutation; release Host headroom or shorten generation")?))
         } else {
             None
         };
@@ -656,7 +832,12 @@ impl ContentConstraint {
 
     fn reset(&self, state: &mut State) -> anyhow::Result<()> {
         state.projection = self.projection_kind.create(&self.prefix, self.max_bytes)?;
-        state.decoder = self.codec.new_state(&self.preserved)?;
+        match &mut state.decoder {
+            // Same capacity-retaining principle as ContentTokenHistory::clear:
+            // replay must retain this live entity, not replace its funded IDs.
+            DecoderState::Contextual(decoder) => decoder.reset(),
+            _ => state.decoder = self.codec.new_state(&self.preserved)?,
+        }
         state.history.clear();
         state.raw = state.projection.content(false)?;
         state.normalized = self.normalization.parse(&state.raw)?;
@@ -856,12 +1037,15 @@ impl ContentConstraint {
         decoder: ByteStreamState,
     ) -> anyhow::Result<bool> {
         use std::collections::VecDeque;
-        const MAX_STATES: usize = 4096;
-        const MAX_WORK: usize = 262144;
-        let memory_limit = self
-            .max_bytes
-            .saturating_mul(4)
-            .clamp(4096, 16 * 1024 * 1024);
+        let limits = self.frontier_limits;
+        limits.require(
+            FrontierResource::RetainedBytes,
+            bytes
+                .len()
+                .saturating_add(decoder.storage_bytes())
+                .saturating_add(std::mem::size_of::<(Vec<u8>, ByteStreamState)>()),
+            "literal Replace initial state",
+        )?;
         let Codec::Bytes(contract) = &self.codec else {
             unreachable!("literal state owns byte codec")
         };
@@ -874,10 +1058,11 @@ impl ContentConstraint {
                 .and_then(|n| n.checked_add(64))
                 .context("literal continuation catalogue work overflow")?;
         }
-        ensure!(
-            catalogue_work <= 256 * 1024 * 1024,
-            "literal continuation catalogue exceeds its 256 MiB work budget; reduce tokenizer vocabulary"
-        );
+        limits.require(
+            FrontierResource::ByteWork,
+            catalogue_work,
+            "literal vocabulary catalogue",
+        )?;
         let mut pieces = HashSet::new();
         ids.retain(|id| {
             pieces.insert((
@@ -895,7 +1080,7 @@ impl ContentConstraint {
         let mut memory = 0usize;
         let mut work = 0usize;
         let mut byte_work = 0usize;
-        let mut transform_work = crate::byte_stream::StreamWork::new(256 * 1024 * 1024);
+        let mut transform_work = crate::byte_stream::StreamWork::new(limits.byte_work);
         while let Some((output, decoder)) = queue.pop_front() {
             transform_work.charge(
                 output.len() + decoder.storage_bytes(),
@@ -928,10 +1113,7 @@ impl ContentConstraint {
                 work = work
                     .checked_add(1)
                     .context("literal decoder viability work overflow")?;
-                ensure!(
-                    work <= MAX_WORK,
-                    "literal Replace continuation viability exceeds its {MAX_WORK}-transition budget; simplify decoder stages/patterns or use a tokenizer with fewer distinct continuations"
-                );
+                limits.require(FrontierResource::Transitions, work, "literal Replace")?;
                 let piece = contract
                     .pieces
                     .get(id as usize)
@@ -944,10 +1126,7 @@ impl ContentConstraint {
                     .and_then(|n| n.checked_add(decoder.storage_bytes()))
                     .and_then(|n| n.checked_add(output.len()))
                     .context("literal decoder byte-work overflow")?;
-                ensure!(
-                    byte_work <= 256 * 1024 * 1024,
-                    "literal Replace continuation viability exceeds its 256 MiB byte-work budget; simplify decoder state or vocabulary continuations"
-                );
+                limits.require(FrontierResource::ByteWork, byte_work, "literal Replace")?;
                 let mut next = decoder.clone();
                 let mut emitted = output.clone();
                 emitted.extend_from_slice(&next.step_with_work(
@@ -1005,12 +1184,11 @@ impl ContentConstraint {
                 effect_memory = effect_memory
                     .checked_add(effect_bytes)
                     .context("literal effect memory overflow")?;
-                ensure!(
-                    memory
-                        .checked_add(effect_memory)
-                        .is_some_and(|n| n <= memory_limit),
-                    "literal Replace continuation effects exceed {memory_limit}-byte search budget; simplify decoder composition"
-                );
+                limits.require(
+                    FrontierResource::RetainedBytes,
+                    memory.saturating_add(effect_memory),
+                    "literal Replace effects",
+                )?;
                 effects.insert(effect.clone());
                 let (emitted, next) = effect;
 
@@ -1028,10 +1206,12 @@ impl ContentConstraint {
                         ) + 128,
                     )
                     .context("literal decoder viability memory overflow")?;
-                ensure!(
-                    visited.len() < MAX_STATES && memory <= memory_limit,
-                    "literal Replace continuation viability exceeds its {MAX_STATES}-state/{memory_limit}-byte budget; simplify decoder composition or retained patterns"
-                );
+                limits.require(
+                    FrontierResource::States,
+                    visited.len().saturating_add(1),
+                    "literal Replace",
+                )?;
+                limits.require(FrontierResource::RetainedBytes, memory, "literal Replace")?;
                 visited.insert(key.clone());
                 queue.push_back(key);
             }
@@ -1048,11 +1228,17 @@ impl ContentConstraint {
         decoder: ByteStreamState,
     ) -> anyhow::Result<bool> {
         use std::collections::VecDeque;
-        const MAX_STATES: usize = 4096;
-        let memory_limit = self
-            .max_bytes
-            .saturating_mul(4)
-            .clamp(4096, 16 * 1024 * 1024);
+        let limits = self.frontier_limits;
+        limits.require(
+            FrontierResource::RetainedBytes,
+            bytes
+                .len()
+                .saturating_add(decoder.storage_bytes())
+                .saturating_add(std::mem::size_of::<(Vec<u8>, ByteStreamState)>()),
+            "trailing Strip initial state",
+        )?;
+        let mut transform_work = crate::byte_stream::StreamWork::new(limits.byte_work);
+        let mut transitions = 0usize;
         let mut memory = 0usize;
         #[expect(
             clippy::mutable_key_type,
@@ -1062,7 +1248,11 @@ impl ContentConstraint {
         let mut queue = VecDeque::from([(bytes, decoder)]);
         while let Some((bytes, decoder)) = queue.pop_front() {
             let mut terminal = bytes.clone();
-            terminal.extend(decoder.clone().finish(self.max_bytes)?);
+            terminal.extend(
+                decoder
+                    .clone()
+                    .finish_with_work(self.max_bytes, &mut transform_work)?,
+            );
             if Self::admit_preview(state.projection.with_preview(&terminal, true, |view| {
                 Self::inspect_grammar(
                     view,
@@ -1076,12 +1266,15 @@ impl ContentConstraint {
                 return Ok(true);
             }
             for continuation in decoder.suffix_continuations() {
+                transitions = transitions.saturating_add(1);
+                limits.require(FrontierResource::Transitions, transitions, "trailing Strip")?;
                 let mut next = decoder.clone();
                 let mut output = bytes.clone();
-                output.extend_from_slice(&next.step(
+                output.extend_from_slice(&next.step_with_work(
                     &continuation,
                     crate::byte_stream::BytePieceKind::Text,
                     self.max_bytes,
+                    &mut transform_work,
                 )?);
                 if state
                     .projection
@@ -1111,10 +1304,12 @@ impl ContentConstraint {
                 memory = memory.saturating_add(
                     4 * (key.0.len() + key.1.storage_bytes() + std::mem::size_of_val(&key)) + 128,
                 );
-                anyhow::ensure!(
-                    visited.len() < MAX_STATES && memory <= memory_limit,
-                    "tokenizer.decoder trailing Strip viability exceeded its {MAX_STATES}-state/{memory_limit}-byte search budget; reduce Strip stop counts or simplify the composed Strip stages"
-                );
+                limits.require(
+                    FrontierResource::States,
+                    visited.len().saturating_add(1),
+                    "trailing Strip",
+                )?;
+                limits.require(FrontierResource::RetainedBytes, memory, "trailing Strip")?;
                 visited.insert(key.clone());
                 queue.push_back(key);
             }
@@ -1222,14 +1417,17 @@ impl ContentConstraint {
         let plan = prepared
             .contextual()
             .context("contextual product lost its canonical plan")?;
-        let _workspace = plan.reserve_workspace(scope)?;
-        let mut history =
-            scope.allocate::<TokenId>(maximum, crate::ProcessorAllocationRole::History)?;
+        let logical_maximum = maximum;
+        let maximum = maximum.min(plan.limits().history_tokens);
         let base = state
             .history
             .len()
             .checked_add(1)
             .context("contextual base history size overflows")?;
+        plan.require_history_capacity(base)?;
+        let _workspace = plan.reserve_without_token_history(scope)?;
+        let mut history =
+            scope.allocate::<TokenId>(maximum, crate::ProcessorAllocationRole::History)?;
         ensure!(
             base <= maximum,
             "contextual product base exceeds actual max_new_tokens; synchronize the real generation history before masking"
@@ -1239,7 +1437,7 @@ impl ContentConstraint {
         let witness_len = state.contextual_witness.len();
         let witness_valid = witness_len > 0 && witness_len <= maximum - base;
         let witness_terminal = witness_valid
-            && (base + witness_len == maximum
+            && (base + witness_len == logical_maximum
                 || state
                     .contextual_witness
                     .last()
@@ -1259,7 +1457,7 @@ impl ContentConstraint {
                     .and_then(|text| self.contextual_inspect_text(state, text.as_bytes(), true)),
             )
         };
-        if self.endings.contains(&id) || base == maximum {
+        if self.endings.contains(&id) || base == logical_maximum {
             return terminal_accept(&history.as_slice()[..base]);
         }
         // A retained hint is revalidated at its genuine token/EOS boundary.
@@ -1275,6 +1473,10 @@ impl ContentConstraint {
         if !self.contextual_inspect_text(state, &output, false)? {
             return Ok(false);
         }
+        if base == maximum {
+            plan.require_history_capacity(maximum.saturating_add(1))?;
+        }
+        let mut truncated = false;
         let mut arena = OwnedIndexArena::<ContextualProductRow>::new(scope, 64 * 1024 * 1024);
         let root_hash = Self::contextual_effect_hash(maximum - base, &output, &stream, budget)?;
         let root_bytes = Self::contextual_retained_payload(&output, &stream)?;
@@ -1346,7 +1548,7 @@ impl ContentConstraint {
                 }
                 budget.charge_work(1)?;
                 history.as_mut_slice()[active] = id;
-                let terminal = self.endings.contains(&id) || active + 1 == maximum;
+                let terminal = self.endings.contains(&id) || active + 1 == logical_maximum;
                 let row = arena
                     .get(cursor)
                     .context("contextual BFS source disappeared")?;
@@ -1390,6 +1592,10 @@ impl ContentConstraint {
                 if !self.contextual_inspect_text(state, &emitted, false)? {
                     continue;
                 }
+                if active + 1 == maximum {
+                    truncated = true;
+                    continue;
+                }
                 let remaining = maximum - active - 1;
                 let hash = Self::contextual_effect_hash(remaining, &emitted, &next, budget)?;
                 if arena
@@ -1428,6 +1634,9 @@ impl ContentConstraint {
             }
             cursor += 1;
         }
+        if truncated {
+            plan.require_history_capacity(maximum.saturating_add(1))?;
+        }
         Ok(false)
     }
 
@@ -1448,7 +1657,14 @@ impl ContentConstraint {
         let plan = preparation
             .contextual()
             .context("contextual mask lost its canonical plan")?;
-        let _workspace = plan.reserve_workspace(scope)?;
+        plan.require_history_capacity(
+            state
+                .history
+                .len()
+                .checked_add(1)
+                .context("contextual candidate history size overflows")?,
+        )?;
+        let _workspace = plan.reserve_without_token_history(scope)?;
         let (base, decoder) =
             Self::contextual_stream_prefix(contract, &state.history, self.max_bytes, budget)?;
         let mut work =
@@ -1556,11 +1772,31 @@ impl ContentConstraint {
                 ContextualSearch { scope, budget },
             );
         }
-        let _workspace = plan.reserve_workspace(scope)?;
+        let logical_maximum = maximum;
+        let maximum = maximum.min(plan.limits().history_tokens);
+        plan.require_history_capacity(
+            state
+                .history
+                .len()
+                .checked_add(1)
+                .context("contextual continuation history size overflows")?,
+        )?;
+        let _workspace = plan.reserve_without_token_history(scope)?;
+        let numeric = maximum
+            .checked_mul(std::mem::size_of::<TokenId>())
+            .context("contextual search numeric history allocation overflows")?;
+        let _history_owner = scope.reserve_external(
+            u64::try_from(numeric)?,
+            crate::ProcessorAllocationRole::History,
+        )?;
         let mut history = Vec::new();
         history
             .try_reserve_exact(maximum)
-            .context("reserve exact contextual continuation history before search")?;
+            .context("reserve exact admitted contextual continuation history before search")?;
+        ensure!(
+            history.capacity() == maximum,
+            "contextual search history capacity differs from its admitted numeric backing; report allocator/source mismatch"
+        );
         history.extend_from_slice(&state.history);
         history.push(id);
         let base = history.len();
@@ -1619,7 +1855,7 @@ impl ContentConstraint {
                 )
             }))
         };
-        if terminal || base == maximum {
+        if terminal || base == logical_maximum {
             return Self::admit_preview(evaluate(&history, true));
         }
         if !Self::admit_preview(evaluate(&history, false))? {
@@ -1628,7 +1864,7 @@ impl ContentConstraint {
         if !witness.is_empty() && witness.len() <= maximum - base {
             history.extend_from_slice(&witness);
             let true_end = history.last().is_some_and(|id| self.endings.contains(id))
-                || history.len() == maximum;
+                || history.len() == logical_maximum;
             if true_end && Self::admit_preview(evaluate(&history, true))? {
                 return Ok(true);
             }
@@ -1641,7 +1877,11 @@ impl ContentConstraint {
             .copied()
             .filter(|id| self.endings.contains(id))
             .collect::<Vec<_>>();
+        if base == maximum {
+            plan.require_history_capacity(maximum.saturating_add(1))?;
+        }
         let remaining = maximum - base;
+        let mut truncated = false;
         for depth_limit in 1..=remaining {
             budget.check_cancelled()?;
             let mut frames = vec![0usize];
@@ -1668,7 +1908,7 @@ impl ContentConstraint {
                 let token = choices[*next];
                 *next += 1;
                 history.push(token);
-                let end = self.endings.contains(&token) || history.len() == maximum;
+                let end = self.endings.contains(&token) || history.len() == logical_maximum;
                 if end {
                     if Self::admit_preview(evaluate(&history, true))? {
                         state.contextual_witness.set(&history[base..], scope)?;
@@ -1676,6 +1916,12 @@ impl ContentConstraint {
                     }
                     history.pop();
                 } else if last {
+                    if history.len() == maximum
+                        && maximum < logical_maximum
+                        && Self::admit_preview(evaluate(&history, false))?
+                    {
+                        truncated = true;
+                    }
                     history.pop();
                 } else if Self::admit_preview(evaluate(&history, false))? {
                     frames.push(0);
@@ -1683,6 +1929,9 @@ impl ContentConstraint {
                     history.pop();
                 }
             }
+        }
+        if truncated {
+            plan.require_history_capacity(maximum.saturating_add(1))?;
         }
         Ok(false)
     }
@@ -2474,6 +2723,165 @@ mod tests {
         assert_eq!(execution.memory_governor().used(Tier::Host), 0);
     }
 
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn managed_content_capacity_candidates_retire_on_drop_error_poison_and_overshadow_without_retiring_committed_history()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{
+            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+        };
+        let manager = ProcessMemoryManager::new()?;
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            4096,
+            0,
+        )));
+        let memory = onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone())?;
+        let scope = crate::ProcessorAllocationScope::host(
+            books.clone(),
+            &manager,
+            crate::processor_memory::tests::allocator_in_memory(memory.clone()),
+        )?;
+        let constraint = history_constraint();
+        constraint.install_capacity(constraint.prepare_capacity(2, &scope)?)?;
+        {
+            let mut state = constraint.state.lock().unwrap();
+            state.history.push(4)?;
+            state.history.push(5)?;
+        }
+        let pointer = constraint.state.lock().unwrap().history.as_ptr();
+        let original = manager.snapshot()?.allocations[0].identity;
+        let verify = || -> anyhow::Result<()> {
+            let state = constraint.state.lock().unwrap();
+            assert_eq!(&*state.history, &[4, 5]);
+            assert_eq!(state.history.as_ptr(), pointer);
+            assert_eq!(books.used(Tier::Host), 8);
+            assert_eq!(manager.process_used(Tier::Host), 8);
+            assert_eq!(memory.retained_bytes(), 0);
+            let snapshot = manager.snapshot()?;
+            assert_eq!(snapshot.allocations.len(), 1);
+            assert_eq!(snapshot.allocations[0].identity, original);
+            Ok(())
+        };
+        drop(constraint.prepare_capacity(4, &scope)?);
+        verify()?;
+        let context = ProcessorContext {
+            generated_tokens: &[4, 5, 6],
+            ..Default::default()
+        };
+        drop(constraint.prepare(&context, &scope)?);
+        verify()?;
+        let wrong_context = ProcessorContext {
+            generated_tokens: &[4, 5, 7],
+            ..Default::default()
+        };
+        let context_error = (|| -> anyhow::Result<()> {
+            let mut outer = constraint.prepare(&context, &scope)?;
+            constraint.allowed_next_tokens(
+                &wrong_context,
+                TokenCandidateSource::empty(),
+                &mut [],
+                &mut outer,
+            )
+        })()
+        .unwrap_err();
+        verify()?;
+        assert!(context_error.to_string().contains("different"));
+        let nested_error = (|| -> anyhow::Result<()> {
+            let mut outer = crate::PreparedConstraint::empty(&context, &scope)
+                .with_content_capacity(constraint.prepare_capacity(4, &scope)?);
+            outer.begin(&wrong_context)
+        })()
+        .unwrap_err();
+        verify()?;
+        assert!(nested_error.to_string().contains("different"));
+
+        let late_error = (|| -> anyhow::Result<()> {
+            let _candidate = constraint.prepare_capacity(4, &scope)?;
+            anyhow::bail!("later recognizer preparation refused")
+        })()
+        .unwrap_err();
+        verify()?;
+        assert!(late_error.to_string().contains("later recognizer"));
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _candidate = constraint.prepare_capacity(4, &scope).unwrap();
+            panic!("outer preparation unwinds")
+        }));
+        assert!(unwind.is_err());
+        verify()?;
+        let wrong = history_constraint();
+        let wrong_error = wrong
+            .install_capacity(constraint.prepare_capacity(4, &scope)?)
+            .unwrap_err();
+        verify()?;
+        assert!(wrong_error.to_string().contains("another grammar"));
+        let poisoned = history_constraint();
+        let pending = poisoned.prepare_capacity(4, &scope)?;
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _state = poisoned.state.lock().unwrap();
+            panic!("test actual poisoned mutex")
+        }));
+        assert!(panic.is_err());
+        let poison_error = poisoned.install_capacity(pending).unwrap_err();
+        verify()?;
+        assert!(poison_error.to_string().contains("poisoned"));
+        drop(poisoned);
+        let retry = constraint.prepare_capacity(4, &scope)?;
+        {
+            let mut state = constraint.state.lock().unwrap();
+            state.history.clear();
+            state.history.push(7)?;
+            state.history.push(8)?;
+        }
+        constraint.install_capacity(retry)?;
+        assert_eq!(&*constraint.state.lock().unwrap().history, &[7, 8]);
+        assert_eq!(memory.retained_bytes(), 8);
+        assert_eq!(books.used(Tier::Host), 24);
+        assert_eq!(manager.process_used(Tier::Host), 24);
+        let smaller = constraint.prepare_capacity(8, &scope)?;
+        let larger = constraint.prepare_capacity(16, &scope)?;
+        constraint.install_capacity(larger)?;
+        let current = constraint.state.lock().unwrap().history.as_ptr();
+        assert_eq!(books.used(Tier::Host), 120);
+        assert_eq!(manager.process_used(Tier::Host), 120);
+        assert_eq!(memory.retained_bytes(), 24);
+        let retained_ids = manager
+            .snapshot()?
+            .allocations
+            .into_iter()
+            .filter(|allocation| allocation.charged_bytes != 32)
+            .map(|allocation| allocation.identity)
+            .collect::<Vec<_>>();
+        constraint.install_capacity(smaller)?;
+        assert_eq!(constraint.state.lock().unwrap().history.as_ptr(), current);
+        assert_eq!(&*constraint.state.lock().unwrap().history, &[7, 8]);
+        assert_eq!(books.used(Tier::Host), 88);
+        assert_eq!(manager.process_used(Tier::Host), 88);
+        assert_eq!(memory.retained_bytes(), 24);
+        assert_eq!(
+            manager
+                .snapshot()?
+                .allocations
+                .into_iter()
+                .map(|allocation| allocation.identity)
+                .collect::<Vec<_>>(),
+            retained_ids,
+            "discarded smaller capacity cannot change original committed allocation IDs"
+        );
+        assert_eq!(manager.snapshot()?.allocations.len(), 3);
+        drop(wrong);
+        drop(constraint);
+        drop(scope);
+        assert_eq!(memory.retained_bytes(), 88);
+        drop(memory);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert!(manager.snapshot()?.allocations.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn content_history_capacity_stages_old_plus_new_peak_and_copies_current_prefix_only_at_commit()
     {
@@ -2709,7 +3117,8 @@ mod tests {
                         Some(&tokenizer),
                         false,
                         None,
-                        crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024)
+                        crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                        None
                     )
                     .err()
                     .unwrap()
@@ -2722,6 +3131,7 @@ mod tests {
                     false,
                     None,
                     crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                    None,
                 )
                 .unwrap();
                 let initial = mask(&chain, &[]);
@@ -3159,6 +3569,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .err()
         .unwrap();
@@ -3200,10 +3611,10 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         let tokenizer = Tokenizer::from_file(path).unwrap();
         let schema = json!({"const":"é"});
-        let legacy = crate::logits::LlguidanceConstraint::from_tokenizer_program(
+        let legacy = crate::logits::LlguidanceConstraint::from_tokenizer(
             crate::logits::GrammarConstraintKind::JsonSchema,
             &schema.to_string(),
-            tokenizer.inner(),
+            &tokenizer,
             32,
             Some(3),
             &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),
@@ -3242,6 +3653,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         for opening in [22u32, 23] {
@@ -3278,6 +3690,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         for opening in [22u32, 23] {
@@ -3415,6 +3828,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         assert!(mask(&chain, &[])[4].is_finite());
@@ -3434,6 +3848,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         assert!(
@@ -3449,6 +3864,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         assert!(
@@ -3483,6 +3899,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         for history in [
@@ -3527,6 +3944,7 @@ mod tests {
                 false,
                 None,
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                None,
             )
             .unwrap();
             let mut history = Vec::new();
@@ -3557,6 +3975,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         let first = mask(&chain, &[22]);
@@ -3601,6 +4020,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         assert!(mask(&chain, &[22])[4].is_finite());
@@ -3623,6 +4043,7 @@ mod tests {
                 false,
                 None,
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                None,
             )
             .unwrap();
             assert_eq!(mask(&chain, &[22])[6].is_finite(), space_allowed);
@@ -3657,6 +4078,7 @@ mod tests {
                 false,
                 None,
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                None,
             )
             .unwrap();
             // C3 cannot extend X終, so the complete X closes content before it.
@@ -3695,6 +4117,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         let initial = mask(&chain, &[]);
@@ -3732,9 +4155,19 @@ mod tests {
                     false,
                     None,
                     crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                    None,
                 )
                 .unwrap();
-                let mut logits = vec![0.0; 34];
+                let mut outside_domain = vec![0.0; 34];
+                let error = chain.process(&mut outside_domain, &ProcessorContext::default())
+                    .expect_err("provider row wider than admitted output domain must reject before semantic masking");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("34 exceeds admitted dynamic output bound 32"),
+                    "{error:#}"
+                );
+                let mut logits = vec![0.0; 32];
                 chain
                     .process(&mut logits, &ProcessorContext::default())
                     .unwrap();
@@ -3742,12 +4175,11 @@ mod tests {
                 assert!(
                     !logits[23].is_finite() && !logits[24].is_finite() && !logits[3].is_finite()
                 );
-                assert!(!logits[32].is_finite() && !logits[33].is_finite());
                 let context = ProcessorContext {
                     generated_tokens: &[22],
                     ..Default::default()
                 };
-                let mut logits = vec![0.0; 34];
+                let mut logits = vec![0.0; 32];
                 chain.process(&mut logits, &context).unwrap();
                 assert!(
                     logits[3].is_finite(),
@@ -3767,6 +4199,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         for ids in [vec![], vec![25], vec![22], vec![25], vec![], vec![22]] {
@@ -3783,6 +4216,7 @@ mod tests {
                 false,
                 None,
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                None,
             )
             .unwrap()
             .process(&mut expected, &context)
@@ -3813,6 +4247,137 @@ mod tests {
             )
             .unwrap();
         assert!(logits[3].is_finite());
+    }
+    #[test]
+    fn literal_and_strip_frontier_workspace_refusal_is_resource_unknown_and_same_language_retries()
+    {
+        let base = byte_tokenizer(
+            true,
+            &[(4, "a"), (5, "b"), (8, "x"), (9, "\""), (10, "\"A")],
+        );
+        for strip in [false, true] {
+            let mut value: Value =
+                serde_json::from_str(&base.inner().to_string(false).unwrap()).unwrap();
+            let stage = if strip {
+                json!({"type":"Strip","content":"\"","start":0,"stop":1000})
+            } else {
+                json!({"type":"Replace","pattern":{"String":"ab"},"content":"7"})
+            };
+            value["decoder"] = json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"},stage]});
+            let scratch = tempfile::tempdir().unwrap();
+            let path = scratch.path().join("tokenizer.json");
+            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            let tokenizer = Tokenizer::from_file(&path).unwrap();
+            let independent = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
+            if strip {
+                assert_eq!(independent.decode(&[10, 9, 9], true).unwrap(), "\"A");
+                let mut ending = vec![10];
+                ending.extend(std::iter::repeat_n(9, 1001));
+                assert_eq!(independent.decode(&ending, true).unwrap(), "\"A\"");
+            } else {
+                assert_eq!(independent.decode(&[4, 5], true).unwrap(), "7");
+            }
+            let build = |workspace| {
+                ContentConstraint::json_schema(
+                    &tokenizer,
+                    &if strip {
+                        json!({"const":"A"})
+                    } else {
+                        json!({"const":7})
+                    },
+                    ProjectionKind::Plain,
+                    "",
+                    4096,
+                    ConstraintTokens::decoded(vec![3], &Default::default(), None, 2048)
+                        .with_search_workspace(Some(workspace))
+                        .unwrap(),
+                )
+                .unwrap()
+            };
+            let limited = build(1);
+            let history = if strip { vec![10, 9] } else { vec![] };
+            let context = ProcessorContext {
+                generated_tokens: &history,
+                ..Default::default()
+            };
+            let candidates = [TokenCandidate {
+                token_id: if strip { 9 } else { 4 },
+                text: "",
+                is_eos: false,
+            }];
+            for _ in 0..2 {
+                let error = limited
+                    .mask_owned_for_test(&context, &candidates)
+                    .unwrap_err();
+                let resource=error.downcast_ref::<FrontierResourceExceeded>().unwrap_or_else(||panic!("expected typed search allowance refusal, not grammar rejection: {error:#}"));
+                assert!(matches!(resource.resource, FrontierResource::RetainedBytes));
+                assert_eq!(resource.limit, 1);
+                assert!(
+                    crate::decoded_text_resource_limit(&error),
+                    "serving must retain retryable resource classification: {error:#}"
+                );
+                assert!(error.to_string().contains("max_decoder_workspace_bytes"));
+            }
+            let retry = build(1024 * 1024);
+            assert_eq!(
+                retry
+                    .mask_owned_for_test(&context, &candidates)
+                    .unwrap()
+                    .as_slice(),
+                [true],
+                "only workspace allowance changed; tokenizer/grammar/output cap/history/candidate retain the same language"
+            );
+            if !strip {
+                // Exercise the actual options->processor compiler seam too;
+                // direct construction alone would not prove policy plumbing.
+                let scope = crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024);
+                for workspace in [1, 1024 * 1024] {
+                    let options = crate::GenerateOptions {
+                        max_constraint_bytes: 4096,
+                        max_new_tokens: 2048,
+                        max_decoder_workspace_bytes: Some(workspace),
+                        eos_token_ids: vec![3],
+                        constraint: Some(crate::GenerateConstraint::JsonSchema {
+                            schema: json!({"const":7}).to_string(),
+                            prefix: String::new(),
+                        }),
+                        ..Default::default()
+                    };
+                    let compiled = crate::processors::build_constraint(
+                        &options, &tokenizer, None, &scope, None,
+                    )
+                    .unwrap();
+                    let mut prepared = compiled.constraint.prepare(&context, &scope).unwrap();
+                    let mut mask = [false];
+                    let result = compiled.constraint.allowed_next_tokens(
+                        &context,
+                        TokenCandidateSource::from_slice(&candidates),
+                        &mut mask,
+                        &mut prepared,
+                    );
+                    if workspace == 1 {
+                        let error = result.unwrap_err();
+                        assert!(
+                            crate::decoded_text_resource_limit(&error),
+                            "actual public workspace policy must reach continuation evaluation: {error:#}"
+                        );
+                    } else {
+                        result.unwrap();
+                        assert_eq!(mask, [true]);
+                    }
+                }
+                let state = limited.state.lock().unwrap();
+                assert!(state.history.is_empty() && state.raw.is_empty() && !state.ended);
+                let DecoderState::Bytes(decoder) = &state.decoder else {
+                    panic!("literal fixture must use the byte codec")
+                };
+                assert_eq!(
+                    decoder.retained_bytes(),
+                    0,
+                    "failed candidate preview must not commit its held literal prefix"
+                );
+            }
+        }
     }
     #[test]
     fn literal_frontier_deduplicates_large_equivalent_vocab_without_losing_distinct_tokens() {
@@ -3992,6 +4557,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         let initial = mask(&chain, &[]);

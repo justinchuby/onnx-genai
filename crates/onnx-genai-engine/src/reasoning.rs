@@ -929,6 +929,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         assert!(chain.names().contains(&"reasoning_budget"));
@@ -1031,6 +1032,7 @@ mod tests {
                 false,
                 None,
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                None,
             )
             .unwrap();
             let mut logits = vec![1.0; 32];

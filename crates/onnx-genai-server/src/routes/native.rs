@@ -1076,6 +1076,7 @@ fn utf8_prefix(bytes: &[u8]) -> &str {
 /// Resolve byte pieces once per request, preserving incomplete UTF-8 in bytes.
 struct ProbabilityOutput {
     config: NativeProbabilities,
+    ids: onnx_genai_ort::TokenIdInventory,
     pieces: Vec<Vec<u8>>,
 }
 impl ProbabilityOutput {
@@ -1084,19 +1085,22 @@ impl ProbabilityOutput {
         tokenizer: &onnx_genai_ort::Tokenizer,
     ) -> Result<Self, ApiError> {
         let ids = if config.top == 0 {
-            Vec::new()
+            onnx_genai_ort::TokenIdInventory::from_ids([])
         } else {
-            (0..tokenizer.inner().get_vocab_size(true)).map(|id| u32::try_from(id)
-                .map_err(|_| ApiError::invalid_request("probability vocabulary exceeds u32 token IDs; select a smaller tokenizer")))
-                .collect::<Result<Vec<_>,_>>()?
+            tokenizer.token_id_inventory().clone()
         };
-        let pieces =
-            onnx_genai_engine::tokenization::token_pieces(tokenizer, &ids).map_err(|error| {
+        let pieces = onnx_genai_engine::tokenization::token_pieces(tokenizer, ids.ids()).map_err(
+            |error| {
                 ApiError::invalid_request(format!(
                     "native probability token bytes cannot be resolved: {error:#}"
                 ))
-            })?;
-        Ok(Self { config, pieces })
+            },
+        )?;
+        Ok(Self {
+            config,
+            ids,
+            pieces,
+        })
     }
     fn render(
         &self,
@@ -1118,7 +1122,8 @@ impl ProbabilityOutput {
             if self.config.post && logprob.exp() == 0.0 {
                 continue;
             }
-            let bytes = self.pieces.get(id as usize).ok_or_else(|| ApiError::internal(format!("probability token ID {id} is outside the resolved vocabulary; repair decoder output")))?;
+            let slot=self.ids.position(id).ok_or_else(||ApiError::internal(format!("probability token ID {id} is absent from the defined tokenizer inventory; repair the decoder output contract")))?;
+            let bytes=self.pieces.get(slot).ok_or_else(||ApiError::internal(format!("probability token ID {id} has no resolved byte piece at compact slot {slot}; repair the tokenizer catalogue geometry")))?;
             top.push(json!({"id":id,"token":utf8_prefix(bytes),"bytes":bytes,(score_key):score(logprob)}));
         }
         Ok(
@@ -1303,6 +1308,7 @@ mod probability_tests {
                 top: 1,
                 post: false,
             },
+            ids: onnx_genai_ort::TokenIdInventory::from_ids([0]),
             pieces: vec![vec![0xc3]],
         };
         let probability = onnx_genai_engine::TokenLogprob::new(

@@ -78,8 +78,11 @@ impl RegexReplacement {
             _funding: funding,
         })
     }
-    pub(crate) fn workspace_bytes(&self) -> anyhow::Result<u64> {
-        let text = u64::try_from(self.retained_limit)?
+    pub(crate) fn bind_retained_limit(&mut self, limit: usize) {
+        self.retained_limit = limit;
+    }
+    pub(crate) fn workspace_bytes_for_limit(&self, limit: usize) -> anyhow::Result<u64> {
+        let text = u64::try_from(limit)?
             .checked_mul(8)
             .context("Regex stream retained-source clone bound overflows")?;
         text.checked_add(

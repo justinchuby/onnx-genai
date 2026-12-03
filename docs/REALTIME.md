@@ -131,6 +131,44 @@ disconnect cancellation and worker shutdown bound cleanup. An ordinary GET does
 not reserve a worker or impersonate a WebSocket handshake. Transport/prompt
 budgets are configurable through `ServerConfig.realtime` / `RealtimeLimits`.
 
+The native session's immutable `RealtimeTextResources` supplies one output,
+mutable decoder-workspace and immutable program policy to both publication and
+constraint preparation. `RealtimeLimits.text` carries that same value to the
+native worker; transport text limits also read `text.output_bytes`. Defaults
+remain 4 MiB output and the existing default workspace/program policies.
+
+```rust,ignore
+use std::num::NonZeroUsize;
+let mut config = onnx_genai_server::ServerConfig::default();
+config.realtime.text.decoder_workspace_bytes = NonZeroUsize::new(8 * 1024 * 1024);
+config.realtime.text.decoder_program_bytes = NonZeroUsize::new(4 * 1024 * 1024);
+```
+
+These are nxrt operator configuration extensions, not llama.cpp
+`session.update` fields. Choose a new session with explicitly larger resources
+for a resource retry; no update silently changes an active session's limits.
+Failed grammar preparation preserves the previous grammar and its original
+owners. Publication admission uses the same session policy rather than an
+independent output-size argument.
+
+Unlimited is the logical generation budget, separate from finite retained-history
+resources. Contextual Regex preparation derives its token-history capacity from
+the same checked mutable-layout calculation used for reservation, including actual
+Regex matcher/thread geometry and text-stage buffers. It never allocates
+`usize::MAX` token histories or silently replaces Unlimited with the ordinary
+128-token generation default. Concrete numeric history is charged to its own
+ProcessorAllocationScope owner, including forks; zero-byte tokens still consume
+history slots. Reaching physical history/search capacity is a typed retryable
+resource result, not grammar rejection or successful EOF. Open a new session with
+explicitly larger resources to retry. Native capacity checks precede the quantum,
+and cancellation remains usable after refusal.
+
+The native Regex/empty-token and funding tests are source-linked acceptance
+requirements; fresh execution on the final integration tree remains necessary.
+Arbitrary nonregular decoder/grammar cross-products can still exhaust their
+finite work or search budgets. Existing Vec/HashSet/string metadata boundaries
+are not a claim of complete heap/RSS governance.
+
 ## Native constrained sampling contract
 
 A workflow declaring `inputs.token_mask` consumes the host grammar mask before

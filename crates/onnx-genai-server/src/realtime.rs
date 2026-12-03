@@ -30,7 +30,8 @@ pub struct RealtimeLimits {
     pub source_bytes: std::num::NonZeroUsize,
     pub native_samples: std::num::NonZeroUsize,
     pub audio_event_samples: std::num::NonZeroUsize,
-    pub text_bytes: std::num::NonZeroUsize,
+    /// nxrt operator extension; not a realtime session.update wire field.
+    pub text: onnx_genai_engine::realtime::RealtimeTextResources,
     pub prompt_bytes: std::num::NonZeroUsize,
     pub prompt_tokens: std::num::NonZeroUsize,
     pub template_operations: std::num::NonZeroU64,
@@ -44,7 +45,7 @@ impl Default for RealtimeLimits {
             source_bytes: NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
             native_samples: NonZeroUsize::new(1024 * 1024).unwrap(),
             audio_event_samples: NonZeroUsize::new(65536).unwrap(),
-            text_bytes: NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
+            text: onnx_genai_engine::realtime::RealtimeTextResources::default(),
             prompt_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
             prompt_tokens: NonZeroUsize::new(8192).unwrap(),
             template_operations: NonZeroU64::new(1_000_000).unwrap(),
@@ -99,7 +100,6 @@ struct Step {
 enum ConnectionRequest {
     PrepareDecoder {
         preserved: std::collections::BTreeSet<u32>,
-        max_bytes: std::num::NonZeroUsize,
         reply: oneshot::Sender<anyhow::Result<onnx_genai_engine::tokenization::TokenTextDecoder>>,
     },
     Quantum(Step),
@@ -126,15 +126,10 @@ impl RealtimeConnection {
     pub(crate) async fn prepare_decoder(
         &mut self,
         preserved: std::collections::BTreeSet<u32>,
-        max_bytes: std::num::NonZeroUsize,
     ) -> anyhow::Result<onnx_genai_engine::tokenization::TokenTextDecoder> {
         let (reply, response) = oneshot::channel();
         self.steps
-            .send(ConnectionRequest::PrepareDecoder {
-                preserved,
-                max_bytes,
-                reply,
-            })
+            .send(ConnectionRequest::PrepareDecoder { preserved, reply })
             .await
             .context("native realtime owner closed before publication admission")?;
         response
@@ -181,6 +176,7 @@ impl RealtimeConnection {
 pub(crate) struct RealtimeCommand {
     mode: RealtimeMode,
     initial_tokens: Vec<u32>,
+    text_resources: onnx_genai_engine::realtime::RealtimeTextResources,
     ready: oneshot::Sender<anyhow::Result<RealtimeOutput>>,
     steps: mpsc::Receiver<ConnectionRequest>,
     cancelled: Arc<AtomicBool>,
@@ -195,6 +191,7 @@ impl EngineDriver {
         &self,
         mode: RealtimeMode,
         initial_tokens: Vec<u32>,
+        text_resources: onnx_genai_engine::realtime::RealtimeTextResources,
     ) -> anyhow::Result<(RealtimeConnection, RealtimeOutput)> {
         let contract = self.realtime.as_ref().context(
             "model does not declare a realtime quantum profile; choose a compatible model package",
@@ -218,6 +215,7 @@ impl EngineDriver {
             .send(DriverCommand::Realtime(RealtimeCommand {
                 mode,
                 initial_tokens,
+                text_resources,
                 ready,
                 steps: receiver,
                 cancelled: Arc::clone(&cancellation.0),
@@ -255,14 +253,18 @@ impl RealtimeCommand {
         if self.ready.is_closed() || *shutdown.borrow() {
             return;
         }
-        let (mut session, initial) =
-            match engine.open_realtime_session(self.mode, &self.initial_tokens, control()) {
-                Ok(opened) => opened,
-                Err(error) => {
-                    let _ = self.ready.send(Err(error));
-                    return;
-                }
-            };
+        let (mut session, initial) = match engine.open_realtime_session(
+            self.mode,
+            &self.initial_tokens,
+            self.text_resources,
+            control(),
+        ) {
+            Ok(opened) => opened,
+            Err(error) => {
+                let _ = self.ready.send(Err(error));
+                return;
+            }
+        };
         if self.ready.send(Ok(initial)).is_err() {
             return;
         }
@@ -279,14 +281,10 @@ impl RealtimeCommand {
             });
             let step = match next {
                 None => break,
-                Some(ConnectionRequest::PrepareDecoder {
-                    preserved,
-                    max_bytes,
-                    reply,
-                }) => {
+                Some(ConnectionRequest::PrepareDecoder { preserved, reply }) => {
                     if !reply.is_closed()
                         && reply
-                            .send(session.prepare_text_decoder(&preserved, max_bytes))
+                            .send(session.prepare_text_decoder(&preserved))
                             .is_err()
                     {
                         break;
@@ -360,7 +358,13 @@ mod tests {
             NonZeroUsize::new(8192).unwrap(),
             NonZeroUsize::new(8192).unwrap(),
         )?;
-        let (mut native, _) = driver.open_realtime(RealtimeMode::Duplex, vec![]).await?;
+        let (mut native, _) = driver
+            .open_realtime(
+                RealtimeMode::Duplex,
+                vec![],
+                onnx_genai_engine::realtime::RealtimeTextResources::default(),
+            )
+            .await?;
         let (mut response, _) = super::events::ResponseEvents::new(
             "resp_native".into(),
             "item_native".into(),
@@ -407,12 +411,22 @@ mod tests {
     async fn native_connection_owns_worker_until_disconnect_cleanup_finishes() -> anyhow::Result<()>
     {
         let driver = driver();
-        let (mut connection, initial) = driver.open_realtime(RealtimeMode::Duplex, vec![4]).await?;
+        let (mut connection, initial) = driver
+            .open_realtime(
+                RealtimeMode::Duplex,
+                vec![4],
+                onnx_genai_engine::realtime::RealtimeTextResources::default(),
+            )
+            .await?;
         assert_eq!(initial.tokens, [4]);
         assert_eq!(driver.worker_statuses()[0].worker.active_turns, 1);
         assert!(
             driver
-                .open_realtime(RealtimeMode::Duplex, vec![])
+                .open_realtime(
+                    RealtimeMode::Duplex,
+                    vec![],
+                    onnx_genai_engine::realtime::RealtimeTextResources::default()
+                )
                 .await
                 .is_err()
         );
@@ -464,7 +478,11 @@ mod tests {
             driver.generation_capacity_size as usize
         );
         let (mut fresh, _) = driver
-            .open_realtime(RealtimeMode::Transcription, vec![])
+            .open_realtime(
+                RealtimeMode::Transcription,
+                vec![],
+                onnx_genai_engine::realtime::RealtimeTextResources::default(),
+            )
             .await?;
         assert_eq!(
             fresh
@@ -482,7 +500,13 @@ mod tests {
     async fn model_shutdown_cancels_a_live_native_connection_without_waiting_for_client()
     -> anyhow::Result<()> {
         let driver = driver();
-        let (mut connection, _) = driver.open_realtime(RealtimeMode::Duplex, vec![]).await?;
+        let (mut connection, _) = driver
+            .open_realtime(
+                RealtimeMode::Duplex,
+                vec![],
+                onnx_genai_engine::realtime::RealtimeTextResources::default(),
+            )
+            .await?;
         let shutdown_driver = driver.clone();
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
