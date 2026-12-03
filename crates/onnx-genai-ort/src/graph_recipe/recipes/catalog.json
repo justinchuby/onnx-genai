@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "id": "gguf.llama.dense@1",
+      "selector_key": "general.architecture",
+      "selector_value": "llama",
+      "semantic_prefix": "llama.",
+      "graph": "llama-dense.textproto.jinja",
+      "metadata": "llama-dense.metadata.json.jinja",
+      "facts": [
+        {"key": "general.architecture", "required": true},
+        {"key": "general.type"},
+        {"key": "llama.block_count", "required": true},
+        {"key": "llama.embedding_length", "required": true},
+        {"key": "llama.context_length", "required": true},
+        {"key": "llama.attention.layer_norm_rms_epsilon", "required": true},
+        {"key": "llama.attention.head_count", "required": true},
+        {"key": "llama.attention.head_count_kv"},
+        {"key": "llama.attention.key_length"},
+        {"key": "llama.attention.value_length"},
+        {"key": "llama.attention.causal"},
+        {"key": "llama.attention.sliding_window"},
+        {"key": "llama.attention.sliding_window_pattern"},
+        {"key": "llama.rope.freq_base"},
+        {"key": "llama.rope.dimension_count"},
+        {"key": "llama.rope.scale_linear"},
+        {"key": "llama.rope.scaling.factor"},
+        {"key": "llama.rope.scaling.type"},
+        {"key": "llama.rope.scaling.finetuned"},
+        {"key": "llama.rope.scaling.original_context_length"},
+        {"key": "llama.expert_count"},
+        {"key": "llama.feed_forward_length"},
+        {"key": "llama.vocab_size"},
+        {"key": "tokenizer.ggml.eos_token_id"},
+        {"key": "tokenizer.ggml.bos_token_id"},
+        {"key": "tokenizer.ggml.padding_token_id"},
+        {"key": "tokenizer.ggml.seperator_token_id"}
+      ]
+    }
+  ]
+}

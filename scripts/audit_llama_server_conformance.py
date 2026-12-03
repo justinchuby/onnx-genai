@@ -285,7 +285,7 @@ def render(inventory: dict) -> str:
         "",
         "## Pinned endpoint contracts",
         "",
-        "All 55 distinct method/path contracts are accounted for, including the four external-harness exclusions.",
+        f"All {len(inventory['routes'])} distinct method/path contracts are accounted for, including the {len(EXTERNAL_HARNESS)} external-harness exclusions.",
         "The [registration audit](LLAMA_CPP_ENDPOINT_MATRIX.md) separately checks handler presence.",
         "",
         "| Contract | Scope | Linked assertion coverage | Evidence IDs | Remaining acceptance |",

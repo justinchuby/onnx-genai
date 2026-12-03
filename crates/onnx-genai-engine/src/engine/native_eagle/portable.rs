@@ -366,6 +366,7 @@ impl NativeEagleExecutor {
         reader: &mut impl Read,
         memory: &dyn MemoryGovernor,
         raw_metadata: Arc<MemoryLease>,
+        publication: crate::native_file_publication::NativeFileReadLease,
     ) -> anyhow::Result<NativeEagleState> {
         let physical = self.lock()?;
         anyhow::ensure!(
@@ -373,6 +374,7 @@ impl NativeEagleExecutor {
             "Native EAGLE portable proof belongs to another actual provider; validate against this loaded model before reading payload"
         );
         check_authority(&physical, memory)?;
+        publication.verify_scope(&physical.scope)?;
         validate_header(&physical, &validated.layout, validated.limits)?;
         let NativeEaglePortableLayout {
             artifact,
@@ -406,17 +408,22 @@ impl NativeEagleExecutor {
             physical.cache_descriptors,
             ProcessorAllocationRole::SemanticState,
         )?;
-        let mut history_values = physical
-            .scope
-            .allocate::<TokenId>(history, ProcessorAllocationRole::SemanticState)?;
-        let mut anchor_values = physical
-            .scope
-            .allocate::<TokenId>(anchor, ProcessorAllocationRole::SemanticState)?;
+        let mut history_values = crate::processor_memory::PendingProcessorArray::new(
+            physical
+                .scope
+                .allocate::<TokenId>(history, ProcessorAllocationRole::SemanticState)?,
+        );
+        let mut anchor_values = crate::processor_memory::PendingProcessorArray::new(
+            physical
+                .scope
+                .allocate::<TokenId>(anchor, ProcessorAllocationRole::SemanticState)?,
+        );
         let mut fused_values = fused
             .map(|n| {
                 physical
                     .scope
                     .allocate::<f32>(n, ProcessorAllocationRole::SemanticState)
+                    .map(crate::processor_memory::PendingProcessorArray::new)
             })
             .transpose()?;
         let mut recycled_values = recycled
@@ -424,6 +431,7 @@ impl NativeEagleExecutor {
                 physical
                     .scope
                     .allocate::<f32>(n, ProcessorAllocationRole::SemanticState)
+                    .map(crate::processor_memory::PendingProcessorArray::new)
             })
             .transpose()?;
         let mut logits_values = logits
@@ -431,12 +439,16 @@ impl NativeEagleExecutor {
                 physical
                     .scope
                     .allocate::<f32>(n, ProcessorAllocationRole::SemanticState)
+                    .map(crate::processor_memory::PendingProcessorArray::new)
             })
             .transpose()?;
-        let graph =
-            physical
-                .head
-                .read_portable_payload(proof, reader, memory, raw_metadata.clone())?;
+        let graph = physical.head.read_portable_payload(
+            proof,
+            reader,
+            memory,
+            raw_metadata.clone(),
+            publication.clone(),
+        )?;
         let staging_bytes = inventory
             .cache
             .len()
@@ -459,6 +471,7 @@ impl NativeEagleExecutor {
                     entry.dtype.loaded(),
                     std::mem::take(&mut entry.shape),
                     reader,
+                    publication.clone(),
                 )
                 .with_context(|| {
                     format!(
@@ -503,11 +516,43 @@ impl NativeEagleExecutor {
             artifact: Some(artifact),
             graph,
             cache,
-            history: TokenIds::from_owned_array(history_values),
-            anchor: TokenIds::from_owned_array(anchor_values),
-            fused: fused_values.map(Arc::new),
-            recycled: recycled_values.map(Arc::new),
-            logits: logits_values.map(Arc::new),
+            history: TokenIds::from_read_array(
+                history_values.publish(),
+                publication.clone(),
+                &physical.scope,
+            )?,
+            anchor: TokenIds::from_read_array(
+                anchor_values.publish(),
+                publication.clone(),
+                &physical.scope,
+            )?,
+            fused: fused_values
+                .map(|x| {
+                    crate::native_file_publication::NativeFileShared::imported(
+                        x.publish(),
+                        publication.clone(),
+                        &physical.scope,
+                    )
+                })
+                .transpose()?,
+            recycled: recycled_values
+                .map(|x| {
+                    crate::native_file_publication::NativeFileShared::imported(
+                        x.publish(),
+                        publication.clone(),
+                        &physical.scope,
+                    )
+                })
+                .transpose()?,
+            logits: logits_values
+                .map(|x| {
+                    crate::native_file_publication::NativeFileShared::imported(
+                        x.publish(),
+                        publication.clone(),
+                        &physical.scope,
+                    )
+                })
+                .transpose()?,
             _descriptors: descriptors,
             _portable_metadata: Some(inventory.metadata.clone()),
         }));

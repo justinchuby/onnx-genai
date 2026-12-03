@@ -10238,8 +10238,30 @@ mod llama_router_compat {
     async fn tools_are_owned_by_external_harnesses_not_server_routes() {
         let state = lazy_state(ServerConfig::default());
         let router = app(state.clone());
-        for path in ["/tools", "/cors-proxy"] {
-            for method in ["GET", "POST"] {
+        let discovery = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/tools")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(discovery.status(), StatusCode::FORBIDDEN);
+        let disabled = json_body(discovery).await;
+        assert_eq!(disabled["error"]["type"], "permission_error");
+        assert!(
+            disabled["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("external harness")
+        );
+        for (path, methods) in [
+            ("/tools", &["POST"][..]),
+            ("/cors-proxy", &["GET", "POST"][..]),
+        ] {
+            for method in methods.iter().copied() {
                 let response = router.clone().oneshot(Request::builder()
                     .method(method).uri(path)
                     .header("content-type", "application/json")
@@ -10270,6 +10292,55 @@ mod llama_router_compat {
         let props = json_body(response).await;
         assert_eq!(props["nxrt_capabilities"]["server_tools"], false);
         assert_eq!(props["cors_proxy_enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn disabled_tool_discovery_requires_authentication_and_never_enables_execution() {
+        let state = lazy_state(ServerConfig {
+            api_keys: crate::ApiKeys::from_keys(["discovery-test-key"]).unwrap(),
+            ..Default::default()
+        });
+        let router = app(state);
+        for (key, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("Bearer discovery-test-key"), StatusCode::FORBIDDEN),
+        ] {
+            let mut request = Request::builder().uri("/tools");
+            if let Some(key) = key {
+                request = request.header("authorization", key);
+            }
+            let response = router
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            let value = json_body(response).await;
+            assert!(
+                value["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| !message.is_empty())
+            );
+        }
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/tools")
+                    .header("authorization", "Bearer discovery-test-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"tool":"exec_shell_command","params":{"command":"must-not-run"}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            json_body(response).await["error"]["type"],
+            "not_found_error"
+        );
     }
 
     #[tokio::test]
@@ -17527,3 +17598,6 @@ async fn model_props_total_slots_reports_real_owner_pool_and_native_slot_capabil
 
 #[cfg(feature = "native-backend")]
 mod tokenizer_source;
+
+#[cfg(feature = "native-backend")]
+pub(crate) mod prepared_gguf;

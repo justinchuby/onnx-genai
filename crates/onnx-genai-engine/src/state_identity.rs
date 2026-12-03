@@ -139,6 +139,13 @@ pub(crate) fn hash_model_artifacts(
     // A keyed initializer's bytes live in its declared container rather than
     // an ONNX location/offset region. Bind state files to complete immutable
     // containers, including their directory/index metadata and encoding.
+    if let Some((product, source, length)) = keyed.prepared_identity() {
+        part(hash, b"nxrt.native-state.prepared-gguf.v1");
+        part(hash, b"source.gguf");
+        hash.update(length.to_le_bytes());
+        part(hash, &source);
+        part(hash, &product);
+    }
     let sources = keyed.sources();
     if !sources.is_empty() {
         let root = package_root

@@ -6,14 +6,16 @@
 //! outputs, a `state_service` group declares the KV cache and its past/present
 //! aliases, and a `loop` step drives generation and emits tokens.
 //!
-//! This module exists for two callers, neither of which is the runtime:
+//! Foreign-source converters and the offline migration tool use this module:
 //!
 //! * the offline migration tool, which rewrites a package that still carries a
 //!   retired `model.io` block, and
 //! * the `genai_config.json` importer, which adapts a *foreign* producer's
-//!   format into this one.
+//!   format into this one, and
+//! * an explicitly selected GGUF graph recipe's companion product, which
+//!   states the generated graph's semantic ports using its actual I/O facts.
 //!
-//! Loading never calls it. A package that does not declare a workflow is
+//! Normal package loading never calls it. A package that does not declare a workflow is
 //! rejected, not repaired — silently synthesizing one at load is precisely the
 //! second authoritative answer the canonical rule exists to prevent.
 //!

@@ -1,20 +1,17 @@
 //! Immutable hidden conditioning retained by sessions and their snapshots.
-use onnx_runtime_session::OwnedHostArray;
+use onnx_runtime_session::{OwnedHostArray, PendingHostArray};
 use std::sync::Arc;
 
 /// There is no mutable accessor: a subsequent forward publishes a new owner,
 /// so snapshots can share the old allocation and its entire funding lifetime.
 #[derive(Clone)]
 enum NativeHidden {
-    Cpu(Arc<OwnedHostArray<f32>>),
+    Cpu(crate::native_file_publication::NativeFileShared<OwnedHostArray<f32>>),
     // CUDA retains its existing explicit Host allocation boundary. This does
     // not assert that CUDA staging has joined the CPU managed-payload domain.
     Host(Arc<Vec<f32>>),
 }
 impl NativeHidden {
-    pub(super) fn from_cpu(values: OwnedHostArray<f32>) -> Self {
-        Self::Cpu(Arc::new(values))
-    }
     pub(super) fn from_host(values: Vec<f32>) -> Self {
         Self::Host(Arc::new(values))
     }
@@ -50,7 +47,7 @@ pub(super) struct NativeConditioningOutputs {
 }
 #[derive(Clone)]
 enum NativeConditioningOffsets {
-    Cpu(Arc<OwnedHostArray<u64>>),
+    Cpu(crate::native_file_publication::NativeFileShared<OwnedHostArray<u64>>),
     // Preserve the existing CUDA Host staging profile explicitly. This is not
     // an assertion that ordinary CUDA output buffers carry CPU funding.
     Host(Arc<Vec<u64>>),
@@ -82,6 +79,31 @@ impl PartialEq for NativeConditioningOutputs {
     }
 }
 impl NativeConditioningOutputs {
+    #[cfg(test)]
+    pub(super) fn imported_owner_metadata_bytes(&self) -> anyhow::Result<u64> {
+        if let (NativeHidden::Cpu(values), NativeConditioningOffsets::Cpu(offsets)) =
+            (&self.values, &self.offsets)
+        {
+            let bytes = values
+                .wrapper_admission_bytes()
+                .checked_add(offsets.wrapper_admission_bytes())
+                .and_then(|n| n.checked_add(values.publication_admission_bytes()))
+                .and_then(|n| {
+                    n.checked_add(if values.shares_publication(offsets) {
+                        0
+                    } else {
+                        offsets.publication_admission_bytes()
+                    })
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("imported conditioning owner metadata inventory overflows")
+                })?;
+            Ok(bytes)
+        } else {
+            Ok(0)
+        }
+    }
+
     pub(super) fn from_cpu_tensors(
         names: Arc<[String]>,
         tensors: &[onnx_runtime_session::Tensor],
@@ -107,16 +129,16 @@ impl NativeConditioningOutputs {
             .len()
             .checked_add(1)
             .context("Native conditioning output count overflows")?;
-        let mut offsets = allocator.array::<u64>(offsets_count).context(
+        let mut offsets = PendingHostArray::new(allocator.array::<u64>(offsets_count).context(
             "admit Native conditioning row offsets before publishing; release Host headroom",
-        )?;
-        let mut values = if let [tensor] = tensors {
+        )?);
+        let mut values = PendingHostArray::new(if let [tensor] = tensors {
             super::tensor::extract_owned_last_row(tensor, allocator)?
         } else {
             allocator.array::<f32>(count).context(
                 "admit all Native conditioning values before publishing; release Host headroom",
             )?
-        };
+        });
         let mut position = 0usize;
         for (index, (name, tensor)) in names.iter().zip(tensors).enumerate() {
             for value in super::tensor::last_row_values(tensor)
@@ -131,8 +153,28 @@ impl NativeConditioningOutputs {
     }
     pub(super) fn from_parts(
         names: Arc<[String]>,
-        values: OwnedHostArray<f32>,
-        offsets: OwnedHostArray<u64>,
+        values: PendingHostArray<f32>,
+        offsets: PendingHostArray<u64>,
+    ) -> anyhow::Result<Self> {
+        Self::from_parts_with_publication(names, values, offsets, None)
+    }
+    pub(super) fn from_read_parts(
+        names: Arc<[String]>,
+        values: PendingHostArray<f32>,
+        offsets: PendingHostArray<u64>,
+        publication: crate::native_file_publication::NativeFileReadLease,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<Self> {
+        Self::from_parts_with_publication(names, values, offsets, Some((publication, scope)))
+    }
+    fn from_parts_with_publication(
+        names: Arc<[String]>,
+        values: PendingHostArray<f32>,
+        offsets: PendingHostArray<u64>,
+        publication: Option<(
+            crate::native_file_publication::NativeFileReadLease,
+            &crate::ProcessorAllocationScope,
+        )>,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             offsets.len().checked_sub(1) == Some(names.len()) && !names.is_empty(),
@@ -154,10 +196,28 @@ impl NativeConditioningOutputs {
                 .all(|(index, name)| !name.is_empty() && !names[..index].contains(name)),
             "Native conditioning output bindings are empty or duplicated; declare each graph output once"
         );
+        let (values, offsets) = match publication {
+            Some((publication, scope)) => (
+                crate::native_file_publication::NativeFileShared::imported(
+                    values.publish(),
+                    publication.clone(),
+                    scope,
+                )?,
+                crate::native_file_publication::NativeFileShared::imported(
+                    offsets.publish(),
+                    publication,
+                    scope,
+                )?,
+            ),
+            None => (
+                crate::native_file_publication::NativeFileShared::completed(values.publish()),
+                crate::native_file_publication::NativeFileShared::completed(offsets.publish()),
+            ),
+        };
         Ok(Self {
             names,
-            values: NativeHidden::from_cpu(values),
-            offsets: NativeConditioningOffsets::Cpu(Arc::new(offsets)),
+            values: NativeHidden::Cpu(values),
+            offsets: NativeConditioningOffsets::Cpu(offsets),
         })
     }
     pub(super) fn from_host_single(names: Arc<[String]>, values: Vec<f32>) -> anyhow::Result<Self> {

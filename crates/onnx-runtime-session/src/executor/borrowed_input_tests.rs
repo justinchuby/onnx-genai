@@ -301,3 +301,81 @@ fn failed_binding_preparation_does_not_keep_a_source_owner_in_scratch() {
     );
     assert!(executor.scratch_external_bindings.host_inputs.is_empty());
 }
+
+#[test]
+fn managed_primary_buffer_visitor_reports_exact_value_owners_without_borrowed_inference() {
+    let mut fixture = fixture();
+    let resident = fixture.executor.ep.allocate(64, 64).unwrap();
+    let resident_id = resident.managed_owner().unwrap().identity();
+    let shared_buffer = fixture.executor.ep.allocate(64, 64).unwrap();
+    let shared_id = shared_buffer.managed_owner().unwrap().identity();
+    let shared = crate::tensor::TensorBackingOwner::new(fixture.executor.ep.clone(), shared_buffer);
+    let output = fixture.executor.graph.outputs[0];
+    if let Some(previous) = fixture.executor.buffers.insert(fixture.values[0], resident) {
+        fixture.executor.ep.deallocate(previous).unwrap();
+    }
+    if let Some(previous) = fixture
+        .executor
+        .buffers
+        .insert(output, shared.read_only_alias())
+    {
+        fixture.executor.ep.deallocate(previous).unwrap();
+    }
+    fixture
+        .executor
+        .shared_buffers
+        .insert(fixture.values[1], shared.clone());
+    let before = (
+        fixture.books.used(Tier::Host),
+        fixture.manager.process_used(Tier::Host),
+    );
+    let mut rows = Vec::new();
+    fixture.executor.visit_primary_managed_buffers(&mut |row| {
+        rows.push((
+            row.value,
+            row.name.map(str::to_owned),
+            row.allocation,
+            row.buffer_bytes,
+            row.storage,
+        ))
+    });
+    assert_eq!(
+        rows.len(),
+        2,
+        "borrowed output aliases do not mint or infer another managed owner"
+    );
+    assert!(rows.contains(&(
+        fixture.values[0],
+        Some("state".to_owned()),
+        resident_id,
+        64,
+        crate::SessionBufferStorage::Resident
+    )));
+    assert!(rows.contains(&(
+        fixture.values[1],
+        Some("other".to_owned()),
+        shared_id,
+        64,
+        crate::SessionBufferStorage::Shared
+    )));
+    assert_eq!(
+        (
+            fixture.books.used(Tier::Host),
+            fixture.manager.process_used(Tier::Host)
+        ),
+        before
+    );
+    let all = fixture.manager.snapshot().unwrap().allocations;
+    assert!(all.iter().any(|row| row.identity == resident_id));
+    assert!(all.iter().any(|row| row.identity == shared_id));
+    assert!(
+        all.len() > rows.len(),
+        "the visitor is deliberately not a complete process inventory"
+    );
+    drop(fixture.executor);
+    drop(fixture.bindings);
+    drop(shared);
+    fixture.memory.trim_idle(u64::MAX).unwrap();
+    assert_eq!(fixture.books.used(Tier::Host), 0);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 0);
+}

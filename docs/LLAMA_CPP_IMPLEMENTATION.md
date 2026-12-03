@@ -9,6 +9,36 @@ scope; external harnesses own them. Chat tool-call protocols remain required.
 The upstream baseline is pinned in `crates/onnx-genai-server/vendor/llama-chat/UPSTREAM`. A matching route
 name or a successful empty response is not an implemented capability.
 
+## Reading this historical ledger
+
+This file preserves implementation milestones and their original test counts.
+Statements such as “No merge has been performed”, references to PR #2427 and old
+unchecked delivery rows describe their recorded checkpoints, not the current
+repository or proof that later work is complete. Current supported capabilities
+and remaining acceptance are tracked in [compatibility scope](LLAMA_CPP_COMPATIBILITY.md)
+and the full [behavioral matrix](LLAMA_CPP_BEHAVIOR_MATRIX.md); source-linked test
+definitions are not fresh passing results.
+
+Server-provided tool execution, shell/MCP runtimes and their background-task
+endpoints are explicitly excluded by the user's scope and belong to external
+harnesses. Any older optional-tools proposal in this history is superseded;
+tool-call protocols and grammar constraints remain required. The user authorized
+self-review and merging locally verified increments without waiting for blocked
+remote CI. This removes a waiting gate, not the requirement for relevant local
+checks, honest revision-bound receipts, review and the repository PR template.
+
+The current bare-GGUF implementation supports the explicitly declared dense
+Native CPU recipe with separate input embedding/output/tokenizer facts, sealed
+source/cache owners and explicit Host/Disk authority. Additional architecture,
+GPU/MoE/sliding/rotary profiles, combined adapters, actual cross-filesystem work
+and broader full-goal acceptance remain open. See [bare import boundaries](BARE_GGUF_IMPORT.md).
+Sibling-header funding, sparse-input probability reporting and load rollback
+require matching revision-bound Session, Engine and HTTP evidence. Actual
+CLI/TCP and official-frontend acceptance use a real executable and its served
+assets; source-linked definitions alone do not establish those results. Installed
+artifacts and broader compatibility acceptance remain separate requirements.
+A merged increment does not complete all remaining compatibility requirements.
+
 ## Current goal status
 
 PR #2427 delivered the first compatibility implementation and is merged. This
@@ -30,7 +60,7 @@ The supported surface and explicit limitations are documented in
 - [ ] Responses and Anthropic Messages, including tools and streamed event contracts.
 - [ ] Generation controls/sampling and reporting needed by the upstream frontend.
 - [ ] Capability-backed ranking, adapter and slot/state operations; audit the engine boundary before introducing transport support.
-- [ ] Complete model catalogue/source-format semantics and audio transports; preserve explicit configuration and resource bounds. Native-package download/resume/deletion, GGUF artifact and sidecar management, explicit Hub file selection and lazy preset catalogues are implemented. Bare GGUF executable graph import and broader model/audio acceptance remain open; see [managed model contracts](MODEL_MANAGEMENT.md).
+- [ ] Complete model catalogue/source-format semantics and audio transports; preserve explicit configuration and resource bounds. Native-package download/resume/deletion, GGUF artifact and sidecar management, explicit Hub file selection and lazy preset catalogues are implemented. The initial dense Native CPU bare GGUF importer is implemented; broader recipes and model/audio acceptance remain open; see [managed model contracts](MODEL_MANAGEMENT.md).
 - [ ] Full compatibility matrix and executable conformance tests.
 - [ ] Fresh full checks, adversarial self-review, PR description update and merge (CI is currently blocked; user authorized merging after local verification).
 

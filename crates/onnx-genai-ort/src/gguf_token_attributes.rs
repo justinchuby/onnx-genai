@@ -178,12 +178,62 @@ fn optional_id(facts: &Facts<'_>, key: &str, count: usize) -> Result<Option<usiz
     }
 }
 
+pub(super) struct ResolvedTokenAttributes {
+    pub kinds: Vec<Kind>,
+    pub primary_eos_token_id: Option<u32>,
+    pub facts: Result<onnx_genai_metadata::TokenFacts>,
+}
+pub(super) fn numeric_id_value(
+    value: Option<&onnx_runtime_loader::GgufMetadataValue<'_>>,
+) -> Option<u32> {
+    match value {
+        Some(onnx_runtime_loader::GgufMetadataValue::Uint32(id)) => Some(*id),
+        Some(onnx_runtime_loader::GgufMetadataValue::Int32(id)) => u32::try_from(*id).ok(),
+        _ => None,
+    }
+}
+pub(super) fn numeric_facts(
+    facts: &Facts<'_>,
+    valid: impl Fn(u32) -> bool,
+) -> Result<onnx_genai_metadata::TokenFacts> {
+    let id = |key: &str| -> Result<Option<u32>> {
+        if !facts.contains_key(key) {
+            return Ok(None);
+        }
+        numeric_id_value(facts.get(key)).filter(|id|valid(*id)).map(Some).ok_or_else(||error(format!("GGUF {key} must name an actual source tokenizer input ID using INT32/UINT32; restore the numeric role declaration")))
+    };
+    let eot = id("tokenizer.ggml.eot_token_id")?;
+    let mut eos: Vec<_> = [
+        id("tokenizer.ggml.eos_token_id")?,
+        eot,
+        id("tokenizer.ggml.eom_token_id")?,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for slot in [5, 6, 7] {
+        if let Some(value) = id(GROUPS[slot].key)? {
+            eos.push(value);
+        }
+    }
+    eos.sort_unstable();
+    eos.dedup();
+    Ok(onnx_genai_metadata::TokenFacts {
+        bos_token_id: id("tokenizer.ggml.bos_token_id")?,
+        pad_token_id: id("tokenizer.ggml.padding_token_id")?,
+        sep_token_id: id("tokenizer.ggml.seperator_token_id")?,
+        eos_token_id: eos,
+        eot_token_id: eot,
+        ..Default::default()
+    })
+}
+
 pub(super) fn resolve(
     facts: &Facts<'_>,
     tokens: &[Cow<'_, str>],
     declared: &[Kind],
     default_eos: Option<usize>,
-) -> Result<Vec<Kind>> {
+) -> Result<ResolvedTokenAttributes> {
     let count = tokens.len();
     // Validate the original BYTE declaration before any CONTROL override can
     // project away its kind. Ordinary spellings resembling bytes remain valid.
@@ -205,6 +255,7 @@ pub(super) fn resolve(
     }
     let mut attrs: Vec<_> = declared.iter().copied().map(Attr::declared).collect();
     let mut ids = [None; 8];
+    let mut ambiguous_stop_group = None;
     for (slot, group) in GROUPS.iter().enumerate() {
         let mut configured = optional_id(facts, group.key, count)?;
         if let Some(key) = group.legacy
@@ -240,6 +291,13 @@ pub(super) fn resolve(
                     EOG.contains(&word)
                         || (attrs[id].has(Attr::CONTROL) && !MEMBERSHIP_SENSITIVE.contains(&word))
                 });
+                if matches!(slot, 0 | 1 | 5 | 6 | 7)
+                    && candidates
+                        .iter()
+                        .any(|&id| !EOG.contains(&tokens[id].as_ref()))
+                {
+                    ambiguous_stop_group = Some(group.key);
+                }
                 if !invariant {
                     let choices: Vec<_> = candidates
                         .iter()
@@ -317,5 +375,117 @@ pub(super) fn resolve(
             }
         }
     }
-    Ok(attrs.into_iter().map(Attr::semantic).collect())
+    let token_facts = (|| {
+        if let Some(key) = ambiguous_stop_group {
+            return Err(error(format!(
+                "GGUF {key} has multiple aliases whose stopping membership is unresolved; declare its numeric ID before preparing generation metadata (ordinary token-kind projection remains unchanged)"
+            )));
+        }
+        let mut result = numeric_facts(facts, |id| usize::try_from(id).is_ok_and(|id| id < count))?;
+        result.eos_token_id = eog
+            .iter()
+            .enumerate()
+            .filter(|(_, stop)| **stop)
+            .map(|(id, _)| {
+                u32::try_from(id).map_err(|_| {
+                    error("GGUF stopping ID exceeds u32; reduce its input vocabulary".into())
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        result.eot_token_id = ids[0]
+            .filter(|&id| eog[id])
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|_| error("GGUF EOT ID exceeds u32; reduce its input vocabulary".into()))?;
+        Ok(result)
+    })();
+    Ok(ResolvedTokenAttributes {
+        kinds: attrs.into_iter().map(Attr::semantic).collect(),
+        primary_eos_token_id: eos
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|_| error("GGUF primary EOS exceeds u32; reduce input vocabulary".into()))?,
+        facts: token_facts,
+    })
+}
+
+#[cfg(test)]
+mod resolved_facts_tests {
+    use super::*;
+    use onnx_runtime_loader::GgufMetadataValue as Fact;
+    #[test]
+    fn resolved_eog_keeps_distinct_numeric_roles_registered_rules_and_original_kinds() {
+        let tokens: Vec<_> = [
+            "ordinary",
+            "not-EOS",
+            "numeric-EOT",
+            "numeric-EOM",
+            "<|im_end|>",
+            "<|fim_pad|>",
+            "<|channel|>",
+            "<rfl:parameter name=\"",
+            "</s>",
+            "<|call|>",
+            "<|return|>",
+            "<|end|>",
+        ]
+        .into_iter()
+        .map(Cow::Borrowed)
+        .collect();
+        let facts = Facts::from([
+            ("tokenizer.ggml.eos_token_id", Fact::Uint32(8)),
+            ("tokenizer.ggml.eot_token_id", Fact::Uint32(2)),
+            ("tokenizer.ggml.eom_token_id", Fact::Uint32(3)),
+            ("tokenizer.ggml.bos_token_id", Fact::Uint32(0)),
+            ("tokenizer.ggml.padding_token_id", Fact::Uint32(0)),
+            ("tokenizer.ggml.seperator_token_id", Fact::Uint32(0)),
+        ]);
+        let resolved =
+            resolve(&facts, &tokens, &vec![Kind::Normal; tokens.len()], Some(1)).unwrap();
+        assert_eq!(resolved.primary_eos_token_id, Some(8));
+        assert_eq!(
+            resolved.kinds,
+            vec![
+                Kind::Normal,
+                Kind::Normal,
+                Kind::Normal,
+                Kind::Normal,
+                Kind::Control,
+                Kind::Control,
+                Kind::UserDefined,
+                Kind::Normal,
+                Kind::Normal,
+                Kind::Control,
+                Kind::Control,
+                Kind::UserDefined
+            ]
+        );
+        let facts = resolved.facts.unwrap();
+        assert_eq!(facts.eos_token_id, vec![2, 3, 4, 5, 8, 9, 10]);
+        assert_eq!(facts.eot_token_id, Some(2));
+        assert_eq!(facts.bos_token_id, Some(0));
+        assert_eq!(facts.pad_token_id, Some(0));
+        assert_eq!(facts.sep_token_id, Some(0));
+    }
+    #[test]
+    fn ambiguous_control_aliases_keep_kinds_but_refuse_invented_generation_stops() {
+        let tokens: Vec<_> = ["<|fim_pad|>", "[PAD]", "ordinary"]
+            .into_iter()
+            .map(Cow::Borrowed)
+            .collect();
+        let kinds = vec![Kind::Control, Kind::Control, Kind::Normal];
+        let resolved = resolve(&Facts::new(), &tokens, &kinds, Some(2)).unwrap();
+        assert_eq!(resolved.kinds, kinds);
+        assert!(
+            resolved
+                .facts
+                .unwrap_err()
+                .to_string()
+                .contains("declare its numeric ID")
+        );
+        let explicit = Facts::from([("tokenizer.ggml.fim_pad_token_id", Fact::Uint32(0))]);
+        let resolved = resolve(&explicit, &tokens, &kinds, Some(2)).unwrap();
+        assert_eq!(resolved.kinds, kinds);
+        assert_eq!(resolved.facts.unwrap().eos_token_id, vec![0, 2]);
+    }
 }

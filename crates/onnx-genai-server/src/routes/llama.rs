@@ -3,6 +3,13 @@ use super::*;
 use axum::extract::Query;
 use serde_json::{Value, json};
 
+/// Read-only capability discovery; built-in tool execution is not provided.
+pub(crate) async fn disabled_tool_discovery() -> ApiError {
+    ApiError::forbidden(
+        "Built-in server tools are disabled; execute tools in your external harness instead",
+    )
+}
+
 fn managed_model_formats(state: &AppState) -> &'static [&'static str] {
     if state.model_manager.is_some() {
         &[

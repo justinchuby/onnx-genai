@@ -337,6 +337,12 @@ pub struct CompressedStatePathStats {
     pub environment_reads: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum NativeSnapshotPurpose {
+    Independent,
+    InstallationUndo,
+}
+
 /// Deep-copy of host-owned native state at a prefix or transaction boundary.
 ///
 /// Host-native state includes the `past` tensor map and optional in-place CPU
@@ -375,6 +381,7 @@ impl NativeSnapshotDescriptors {
 }
 
 pub(crate) struct NativeReadFunding {
+    publication: crate::native_file_publication::NativeFileReadLease,
     // This mandatory read-container allowance is not a replaceable capture quota.
     _container: Arc<onnx_runtime_memory_governor::MemoryLease>,
     _canonical_metadata: Option<Arc<onnx_runtime_memory_governor::MemoryLease>>,
@@ -1105,6 +1112,26 @@ impl NativeDecodeSession {
     }
 
     pub(crate) fn snapshot_past(&mut self) -> anyhow::Result<NativePastSnapshot> {
+        self.snapshot_past_with_purpose(NativeSnapshotPurpose::Independent)
+    }
+    /// Private installation retains immutable owners from this same borrowed
+    /// decoder. The existing descriptor admission funds the complete snapshot
+    /// header; no additional replay wrapper or unfunded capsule is created.
+    pub(crate) fn snapshot_installation_undo(&mut self) -> anyhow::Result<NativePastSnapshot> {
+        self.snapshot_past_with_purpose(NativeSnapshotPurpose::InstallationUndo)
+    }
+    pub(crate) fn installation_undo_reservation_bytes(&mut self) -> anyhow::Result<u64> {
+        let shared_past = self.past.values().try_fold(0u64, |sum, tensor| {
+            sum.checked_add(u64::try_from(tensor.as_bytes().len())?)
+                .context("private Native installation past payload count overflows")
+        })?;
+        self.snapshot_reservation_bytes()?.checked_sub(shared_past)
+            .context("shared Native installation past exceeds the legacy non-semantic snapshot inventory")
+    }
+    fn snapshot_past_with_purpose(
+        &mut self,
+        purpose: NativeSnapshotPurpose,
+    ) -> anyhow::Result<NativePastSnapshot> {
         if !self.supports_past_snapshots() {
             bail!(
                 "complete native state snapshots require host-owned state; this decoder keeps state on the device"
@@ -1129,12 +1156,15 @@ impl NativeDecodeSession {
         let cpu_kv = self
             .cpu_kv
             .as_mut()
-            .map(|cpu| cpu.snapshot(&allocator))
+            .map(|cpu| cpu.snapshot(&allocator, purpose))
             .transpose()?;
-        let past = self
-            .past
-            .clone_admitted(Some(self.semantic_payload_scope()?))?;
-        let node_states = self.capture_node_states()?;
+        let past = match purpose {
+            NativeSnapshotPurpose::Independent => self
+                .past
+                .clone_admitted(Some(self.semantic_payload_scope()?))?,
+            NativeSnapshotPurpose::InstallationUndo => self.past.clone(),
+        };
+        let node_states = self.capture_node_states(purpose)?;
         descriptors.audit_parts(&node_states, node_states.capacity(), cpu_kv.as_ref())?;
         let snapshot = NativePastSnapshot {
             node_states,

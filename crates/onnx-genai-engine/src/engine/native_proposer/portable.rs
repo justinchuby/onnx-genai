@@ -145,6 +145,7 @@ impl NativeDraftExecutor {
         reader: &mut impl Read,
         memory: &dyn MemoryGovernor,
         raw_metadata: Arc<MemoryLease>,
+        publication: crate::native_file_publication::NativeFileReadLease,
     ) -> anyhow::Result<NativeDraftState> {
         let mut physical = self.lock()?;
         anyhow::ensure!(
@@ -152,6 +153,7 @@ impl NativeDraftExecutor {
             "Native Draft portable validation belongs to another loaded executor; validate the complete outer inventory against this proposer before reading payload"
         );
         Self::validate_portable_header(&physical, &validated.layout, validated.limits)?;
+        publication.verify_scope(&physical.scope)?;
         let NativeDraftPortableLayout {
             artifact,
             vocabulary,
@@ -173,14 +175,17 @@ impl NativeDraftExecutor {
             )?,
             ProcessorAllocationRole::SemanticState,
         )?;
-        let mut prefix = physical
-            .scope
-            .allocate::<TokenId>(prefix_tokens, ProcessorAllocationRole::SemanticState)?;
+        let mut prefix = crate::processor_memory::PendingProcessorArray::new(
+            physical
+                .scope
+                .allocate::<TokenId>(prefix_tokens, ProcessorAllocationRole::SemanticState)?,
+        );
         let mut row = logits
             .map(|width| {
                 physical
                     .scope
                     .allocate::<f32>(width, ProcessorAllocationRole::SemanticState)
+                    .map(crate::processor_memory::PendingProcessorArray::new)
             })
             .transpose()?;
         // Keep the complete state/grant envelope alive while private scalar
@@ -190,6 +195,7 @@ impl NativeDraftExecutor {
             reader,
             memory,
             Arc::clone(&raw_metadata),
+            publication.clone(),
         )?;
         let mut scalar = [0u8; 4];
         for token in prefix.as_mut_slice() {
@@ -211,8 +217,20 @@ impl NativeDraftExecutor {
             artifact: Some(artifact),
             vocabulary,
             snapshot,
-            prefix: TokenIds::from_owned_array(prefix),
-            logits: row.map(Arc::new),
+            prefix: TokenIds::from_read_array(
+                prefix.publish(),
+                publication.clone(),
+                &physical.scope,
+            )?,
+            logits: row
+                .map(|row| {
+                    crate::native_file_publication::NativeFileShared::imported(
+                        row.publish(),
+                        publication.clone(),
+                        &physical.scope,
+                    )
+                })
+                .transpose()?,
             descriptors,
             portable_funding: Some(Arc::new(DraftPortableFunding {
                 _raw_metadata: raw_metadata,

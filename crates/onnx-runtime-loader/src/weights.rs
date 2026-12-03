@@ -31,8 +31,8 @@ impl<T: std::fmt::Debug + Send + Sync + 'static> ExternalMappingLease for T {
     }
 }
 
-/// Explicit admission before opening or touching external payload bytes.
-/// Metadata/path inspection may precede this call. Every successful map keeps
+/// Explicit admission before touching external payload bytes or creating a map.
+/// Metadata/path inspection and pinning a metadata-only file handle may precede this call. Every successful map keeps
 /// its returned grant, including unreferenced file prefixes/suffixes.
 pub trait ExternalMappingAdmission: std::fmt::Debug + Send + Sync {
     fn reserve(
@@ -95,6 +95,7 @@ impl TensorByteStorage for MappedTensorBytes {
 struct MappedFile {
     id: usize,
     mmap: Mmap,
+    _opened_source: Option<crate::OpenedWeightSource>,
     // Last: unmap the backing before returning its authority/process capacity.
     _lease: Option<Box<dyn ExternalMappingLease>>,
     // Last: a retained source must keep the policy/registration through grant drop.
@@ -102,7 +103,7 @@ struct MappedFile {
 }
 
 /// The original read-only mapping and its original admission receipt/policy.
-/// Only WeightStore can construct this handle. Clones retain one actual map;
+/// Only checked store/source admission constructs it. Clones retain one actual map;
 /// they never open files, reserve capacity, or retain unrelated model mappings.
 #[derive(Debug, Clone)]
 pub struct RetainedExternalMapping(Arc<MappedFile>);
@@ -116,6 +117,71 @@ impl RetainedExternalMapping {
     pub fn admission_lease(&self) -> Option<&dyn ExternalMappingLease> {
         self.0._lease.as_deref()
     }
+    pub fn admission(&self) -> Option<&Arc<dyn ExternalMappingAdmission>> {
+        self.0._admission.as_ref()
+    }
+    pub(crate) fn map_opened(
+        source: crate::OpenedWeightSource,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<Self, LoaderError> {
+        source.verify_unchanged()?;
+        let bytes = source.length();
+        let length=usize::try_from(bytes).ok().filter(|n|*n<=isize::MAX as usize).ok_or_else(||LoaderError::Mmap(format!("opened source {:?} exceeds addressable mapping capacity; select smaller backing",source.logical_label())))?;
+        let lease = admission
+            .reserve(source.path(), bytes)
+            .map_err(|source_error| LoaderError::ExternalMappingAdmission {
+                path: source.path().to_path_buf(),
+                bytes,
+                source: source_error,
+            })?;
+        source.verify_unchanged()?;
+        Ok(Self(map_file(
+            source.path(),
+            source.file(),
+            length,
+            Some(lease),
+            Some(admission),
+            Some(source.clone()),
+        )?))
+    }
+}
+
+fn map_file(
+    path: &Path,
+    file: &File,
+    length: usize,
+    lease: Option<Box<dyn ExternalMappingLease>>,
+    admission: Option<Arc<dyn ExternalMappingAdmission>>,
+    opened_source: Option<crate::OpenedWeightSource>,
+) -> Result<Arc<MappedFile>, LoaderError> {
+    // Later locals drop first on every early return: actual mmap before its
+    // original grant, and grant before its policy/registration.
+    let policy_owner = admission;
+    let mapping_lease = lease;
+    let source_owner = opened_source;
+    // SAFETY: artifacts must remain immutable while any mapping owner lives.
+    // Explicit length is the checked, pre-admitted original opened-file span.
+    let mmap = unsafe { MmapOptions::new().len(length).map(file) }.map_err(|source| {
+        LoaderError::ExternalMappingIo {
+            path: path.to_path_buf(),
+            operation: "map admitted payload",
+            source,
+        }
+    })?;
+    let id = NEXT_MAPPING_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| {
+            LoaderError::Mmap(
+                "external mmap identity space exhausted; restart after releasing mappings".into(),
+            )
+        })?;
+    Ok(Arc::new(MappedFile {
+        id,
+        mmap,
+        _opened_source: source_owner,
+        _lease: mapping_lease,
+        _admission: policy_owner,
+    }))
 }
 
 static NEXT_MAPPING_ID: AtomicUsize = AtomicUsize::new(1);
@@ -822,6 +888,41 @@ impl WeightStore {
     pub fn map_external(&mut self, path: impl AsRef<Path>) -> Result<(), LoaderError> {
         self.mmap_file(path.as_ref())
     }
+    /// Register the original map/grant without reopening a pathname or charging
+    /// a second mapping. A store with a bound policy requires that exact policy.
+    pub fn map_admitted_source(
+        &mut self,
+        source: &crate::AdmittedWeightSource,
+    ) -> Result<(), LoaderError> {
+        source.verify_unchanged()?;
+        if let Some(expected) = &self.mapping_admission
+            && !source
+                .mapping()
+                .admission()
+                .is_some_and(|actual| Arc::ptr_eq(expected, actual))
+        {
+            return Err(LoaderError::ExternalMappingAdmission {
+                    path:source.source().path().to_path_buf(),bytes:source.source().length(),
+                    source:std::io::Error::new(std::io::ErrorKind::PermissionDenied,format!("opened source {:?} belongs to another mapping admission; pass the same early Host mapping policy into the Native session",source.source().logical_label())).into(),
+                });
+        }
+        let path = source.source().path();
+        if let Some(existing) = self.mmaps.get(path) {
+            if existing.id != source.mapping().identity() {
+                return Err(source.source().validation_error(format!("source conflicts with another map at '{}'; bind the same prepared source before loading weights",path.display())));
+            }
+            return Ok(());
+        }
+        checked_mapping_capacity(
+            self.checked_mapped_external_bytes()?,
+            source.source().length(),
+        )?;
+        self.mmaps
+            .insert(path.to_path_buf(), Arc::clone(&source.mapping().0));
+        self.mapping_aliases
+            .insert(path.to_path_buf(), path.to_path_buf());
+        Ok(())
+    }
 
     pub(crate) fn mapped_file_bytes(&self, path: &Path) -> Option<&[u8]> {
         Some(&self.mapped_file(path)?.mmap)
@@ -945,27 +1046,15 @@ impl WeightStore {
                 opened.len()
             )));
         }
-        // SAFETY: read-only immutable file contract is unchanged. Explicit
-        // length prevents concurrent growth from exceeding the admitted span.
-        let mmap = unsafe { MmapOptions::new().len(length).map(&file) }
-            .map_err(|source| io("map admitted payload", source))?;
-        let id = NEXT_MAPPING_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| {
-                LoaderError::Mmap(
-                    "external mmap identity space exhausted; restart after releasing mappings"
-                        .into(),
-                )
-            })?;
-        self.mmaps.insert(
-            canonical.clone(),
-            Arc::new(MappedFile {
-                id,
-                mmap,
-                _lease: lease,
-                _admission: self.mapping_admission.clone(),
-            }),
-        );
+        let mapped = map_file(
+            path,
+            &file,
+            length,
+            lease,
+            self.mapping_admission.clone(),
+            None,
+        )?;
+        self.mmaps.insert(canonical.clone(), mapped);
         self.mapping_aliases.insert(path.to_path_buf(), canonical);
         Ok(())
     }

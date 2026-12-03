@@ -4,9 +4,10 @@ use std::path::Path;
 use onnx_genai::ort::ChatMessage;
 
 use super::execution::{
-    Backend, EXIT_INTERRUPTED, InputMode, TurnInput, apply_context_sized_max_new_tokens,
-    context_exhaustion_error, context_window_is_full, initial_show_stats, input_mode,
-    install_ctrlc_handler, is_interrupt_error, warn_missing_context_limit,
+    Backend, EXIT_INTERRUPTED, InputMode, PromptTemplateSource, TurnInput,
+    apply_context_sized_max_new_tokens, context_exhaustion_error, context_window_is_full,
+    initial_show_stats, input_mode, install_ctrlc_handler, is_interrupt_error,
+    warn_missing_context_limit,
 };
 use super::output::{
     bind_response_tokens, build_turn_prompt, detect_reasoning, emit_stats_line, load_chat_template,
@@ -22,7 +23,7 @@ pub(super) fn generate(
 ) -> anyhow::Result<()> {
     install_ctrlc_handler();
     args.cpu.apply().map_err(anyhow::Error::msg)?;
-    let model_dir = resolve_model_dir(&args.model);
+    let model_dir = resolve_model_dir(&args.model)?;
     let profile = RunProfile::new(model_dir.display().to_string());
     let output_kind = GenerateOutputKind::Text;
     let input_mode = input_mode(io::stdin().is_terminal(), io::stdout().is_terminal());
@@ -53,18 +54,6 @@ fn generate_text(
 ) -> anyhow::Result<()> {
     let options = args.sampling.to_options();
 
-    let template = load_chat_template(model_dir, args.sampling.raw);
-    let history = vec![ChatMessage::user(prompt)];
-    let prompt = build_turn_prompt(template.as_ref(), &history)?;
-    let mut turn = TurnInput {
-        prompt,
-        images: args.attachments.images.clone(),
-        audio: args.attachments.audio.clone(),
-        options,
-        prompt_tokens: None,
-        context_limit: None,
-    };
-
     let load_started = std::time::Instant::now();
     let mut engine_config = args.engine.to_config()?;
     engine_config.audio_decode_limits = onnx_genai::preprocess::audio::AudioDecodeLimits {
@@ -76,6 +65,25 @@ fn generate_text(
     profile.execution_provider = backend.execution_provider_status();
     profile.decode_backend = Some(decode_backend_name(backend.decode_backend()).to_string());
     profile.phase("model load", load_started.elapsed());
+    let template = if args.sampling.raw {
+        None
+    } else {
+        match backend.prompt_template_source() {
+            PromptTemplateSource::Package => load_chat_template(model_dir, false),
+            PromptTemplateSource::Prepared(template) => template.clone(),
+        }
+    };
+    let history = vec![ChatMessage::user(prompt)];
+    let prompt = build_turn_prompt(template.as_ref(), &history)?;
+    let mut turn = TurnInput {
+        prompt,
+        images: args.attachments.images.clone(),
+        audio: args.attachments.audio.clone(),
+        options,
+        prompt_tokens: None,
+        context_limit: None,
+    };
+
     // Honor the model's declared sampling regime (e.g. a reasoning model that
     // ships do_sample=true) now that metadata is loaded; explicit CLI flags
     // still win. Without this a model that degenerates under greedy would loop.

@@ -3,6 +3,22 @@ use std::path::PathBuf;
 /// Errors produced while loading an ONNX model.
 #[derive(Debug, thiserror::Error)]
 pub enum LoaderError {
+    #[error(
+        "opened weight source {label:?} validation failed: {source}; restore stable immutable source backing and retry whole preparation"
+    )]
+    OpenedSourceValidation {
+        label: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error(
+        "opened weight source {label:?} load-control checkpoint failed: {source}; retry preparation only while its load ticket is valid"
+    )]
+    OpenedSourceControl {
+        label: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     #[error("cannot encode ONNX {scope}: {detail}")]
     InvalidEncoding { scope: String, detail: String },
     #[error(

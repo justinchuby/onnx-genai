@@ -82,13 +82,31 @@ impl NativeRequestBindings {
         mut inputs: Vec<(String, Arc<Tensor>)>,
     ) -> anyhow::Result<Self> {
         inputs.sort_by(|a, b| a.0.cmp(&b.0));
+        let identity = Self::identity_for(
+            inputs
+                .iter()
+                .map(|(name, tensor)| (name.as_str(), tensor.as_ref())),
+        )?;
+        Ok(Self {
+            origin,
+            identity,
+            inputs,
+        })
+    }
+    fn identity_for<'a>(
+        inputs: impl IntoIterator<Item = (&'a str, &'a Tensor)>,
+    ) -> anyhow::Result<Option<NativeConditioningIdentity>> {
         let mut digest = Sha256::new();
         digest.update(b"nxrt.native.request-static.v1\0");
-        for (index, (name, tensor)) in inputs.iter().enumerate() {
+        let mut previous = None;
+        let mut any = false;
+        for (name, tensor) in inputs {
             anyhow::ensure!(
-                index == 0 || inputs[index - 1].0 != *name,
+                previous != Some(name),
                 "duplicate frozen Native input '{name}'; compose each exact public/private port once"
             );
+            previous = Some(name);
+            any = true;
             digest.update((name.len() as u64).to_le_bytes());
             digest.update(name.as_bytes());
             digest.update([tensor.dtype as u8]);
@@ -99,8 +117,27 @@ impl NativeRequestBindings {
             digest.update((tensor.as_bytes().len() as u64).to_le_bytes());
             digest.update(tensor.as_bytes());
         }
-        let identity =
-            (!inputs.is_empty()).then(|| NativeConditioningIdentity(digest.finalize().into()));
+        Ok(any.then(|| NativeConditioningIdentity(digest.finalize().into())))
+    }
+    pub(super) fn from_pending_inputs(
+        origin: Arc<()>,
+        mut pending: Vec<(String, onnx_runtime_session::PendingHostTensor)>,
+    ) -> anyhow::Result<Self> {
+        pending.sort_by(|a, b| a.0.cmp(&b.0));
+        let identity = Self::identity_for(
+            pending
+                .iter()
+                .map(|(name, tensor)| (name.as_str(), tensor.tensor())),
+        )?;
+        let mut inputs = Vec::new();
+        inputs.try_reserve_exact(pending.len()).context(
+            "reserve complete Native input descriptor storage before publishing any candidate",
+        )?;
+        // All validation/admission is complete. Existing shared inputs never
+        // enter this path and are not assigned a candidate retirement intent.
+        for (name, tensor) in pending {
+            inputs.push((name, Arc::new(tensor.publish())));
+        }
         Ok(Self {
             origin,
             identity,
@@ -252,9 +289,12 @@ impl NativeDecodeSession {
         for input in inputs {
             let name = &input.name;
             let tensor = allocator.from_raw(input.dtype, input.shape.clone(), input.bytes()?).with_context(|| format!("admit immutable request-static Native input '{name}'; release Host owners or increase the Host budget"))?;
-            frozen.push((name.clone(), Arc::new(tensor)));
+            frozen.push((
+                name.clone(),
+                onnx_runtime_session::PendingHostTensor::new(tensor),
+            ));
         }
-        NativeRequestBindings::from_frozen_inputs(Arc::clone(&self.physical_output_origin), frozen)
+        NativeRequestBindings::from_pending_inputs(Arc::clone(&self.physical_output_origin), frozen)
     }
 
     /// Enter before Engine prompt/KV preparation, including for an empty request.

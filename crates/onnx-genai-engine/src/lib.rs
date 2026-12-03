@@ -22,6 +22,9 @@ mod decoded_text_control;
 pub use decoded_text_control::decoded_text_resource_limit;
 pub mod embedding;
 pub mod engine;
+pub use engine::{GgufImportPolicy, ImportedKvStorage, PreparedModel};
+mod model_load_control;
+pub use model_load_control::{ModelLoadCancelled, ModelLoadControl, ModelLoadPhase};
 pub mod fim;
 pub mod gbnf;
 pub mod indentation;
@@ -44,6 +47,8 @@ pub use canonical_decode_bound::TokenTextFragments;
 mod generation_probabilities;
 pub use generation_probabilities::GenerationLogprobs;
 mod generation_payload;
+#[cfg(feature = "native-backend")]
+mod native_file_publication;
 mod processor_history;
 mod publication_decoder;
 pub use generation_payload::{

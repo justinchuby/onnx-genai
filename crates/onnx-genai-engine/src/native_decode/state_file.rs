@@ -280,6 +280,7 @@ impl NativeDecodeSession {
         reader: &mut impl Read,
         memory: &dyn MemoryGovernor,
         raw_metadata: Arc<MemoryLease>,
+        publication: crate::native_file_publication::NativeFileReadLease,
     ) -> anyhow::Result<NativePastSnapshot> {
         anyhow::ensure!(
             std::ptr::eq(self, validated.owner),
@@ -290,6 +291,7 @@ impl NativeDecodeSession {
                 == memory.authority_id(onnx_runtime_memory_api::Tier::Host),
             "Native read-container quota names a different Host authority; use this decoder's owning Engine governor"
         );
+        publication.verify_scope(self.semantic_payload_scope()?)?;
         let descriptor_scope = self.semantic_payload_scope()?.clone();
         // Bind the grant first: partially consumed proof backing must drop
         // before its canonical metadata admission on every read failure.
@@ -327,7 +329,7 @@ impl NativeDecodeSession {
                             .context("Native read-container header size overflows; reduce the imported state")?,
                         times(
                             layout.past.len() as u64,
-                            (std::mem::size_of::<(String, Tensor)>() as u64)
+                            (std::mem::size_of::<(String, onnx_runtime_session::PendingHostTensor)>() as u64)
                                 .checked_add(std::mem::size_of::<(String, Arc<super::past_state::NativePastTensor>)>() as u64)
                                 .and_then(|bytes| bytes.checked_mul(4))
                                 .and_then(|bytes| bytes.checked_add(std::mem::size_of::<super::past_state::NativePastTensor>() as u64 + 2 * std::mem::size_of::<usize>() as u64))
@@ -340,11 +342,11 @@ impl NativeDecodeSession {
         let mut past = HashMap::with_capacity(layout.past.len());
         for spec in layout.past {
             let mut read = Ok(());
-            let tensor=allocator.fill(dtype(spec.dtype)?,spec.shape,|bytes| {
+            let tensor=onnx_runtime_session::PendingHostTensor::new(allocator.fill(dtype(spec.dtype)?,spec.shape,|bytes| {
                 read=reader.read_exact(bytes);
 
                 Ok(())
-            }).with_context(||format!("admit imported Native state tensor '{}' before reading; release Host headroom or restore a smaller state",spec.name))?;
+            }).with_context(||format!("admit imported Native state tensor '{}' before reading; release Host headroom or restore a smaller state",spec.name))?);
             read.with_context(|| {
                 format!(
                     "read complete Native state tensor '{}'; restore an intact file",
@@ -359,10 +361,11 @@ impl NativeDecodeSession {
                 let mut decoded = Vec::with_capacity(entries.len());
                 for spec in entries {
                     let (blocks, row_size) = spec.rows()?;
-                    let mut rows = cpu::CpuKvSnapshotRows::new(
+                    let mut rows = cpu::CpuKvSnapshotRows::read_candidate(
                         &self.session.host_tensor_allocator()?,
                         blocks,
                         usize::try_from(row_size).context("Native CPU KV live row exceeds host address space; restore a smaller state")?,
+                        publication.clone(),
                     )?;
                     rows.fill(|row| {
                         reader.read_exact(row).context(
@@ -385,8 +388,8 @@ impl NativeDecodeSession {
             .transpose()?;
         let last_conditioning = layout.hidden.as_ref().map(|specs| -> anyhow::Result<_> {
             let len = specs.iter().try_fold(0usize, |n, spec| n.checked_add(spec.width).context("Native conditioning feature count overflows"))?;
-            let mut offsets = allocator.array::<u64>(specs.len().checked_add(1).context("Native conditioning offset count overflows")?)
-                .context("admit Native conditioning offsets before reading; release Host headroom")?;
+            let mut offsets = onnx_runtime_session::PendingHostArray::new(allocator.array::<u64>(specs.len().checked_add(1).context("Native conditioning offset count overflows")?)
+                .context("admit Native conditioning offsets before reading; release Host headroom")?);
             let mut expected = 0u64;
             for (index, offset) in offsets.as_mut_slice().iter_mut().enumerate() {
                 let mut bytes = [0; 8]; reader.read_exact(&mut bytes).context("read complete Native conditioning offsets; restore an intact file")?;
@@ -394,12 +397,12 @@ impl NativeDecodeSession {
                 anyhow::ensure!(*offset == expected, "Native conditioning offset {index} disagrees with declared output widths; restore an intact file");
                 if let Some(spec) = specs.get(index) { expected = expected.checked_add(u64::try_from(spec.width)?).context("Native conditioning offset overflows")?; }
             }
-            let mut values = allocator.array::<f32>(len).context("admit Native conditioning file payload before reading; release Host headroom")?;
+            let mut values = onnx_runtime_session::PendingHostArray::new(allocator.array::<f32>(len).context("admit Native conditioning file payload before reading; release Host headroom")?);
             for value in values.as_mut_slice() {
                 let mut bytes = [0; 4]; reader.read_exact(&mut bytes).context("read complete Native conditioning values; restore an intact file")?;
                 *value = f32::from_le_bytes(bytes);
             }
-            NativeConditioningOutputs::from_parts(self.conditioning_outputs.clone(), values, offsets)
+            Ok((values, offsets))
         }).transpose()?;
         let mut node_states = Vec::with_capacity(layout.node_states.len());
         for spec in validated_nodes {
@@ -407,13 +410,27 @@ impl NativeDecodeSession {
                 spec,
                 reader,
                 self.semantic_payload_scope()?,
+                Some(publication.clone()),
             )?;
             node_states.push(state);
         }
 
+        let last_conditioning = last_conditioning
+            .map(|(values, offsets)| {
+                NativeConditioningOutputs::from_read_parts(
+                    self.conditioning_outputs.clone(),
+                    values,
+                    offsets,
+                    publication.clone(),
+                    &descriptor_scope,
+                )
+            })
+            .transpose()?;
+
         // There are no fallible operations after moving grants into this
         // backing-first owner. Every caller receives a fully funded snapshot.
         let read_funding = Arc::new(NativeReadFunding {
+            publication,
             _container: Arc::new(lease),
             _canonical_metadata: Some(Arc::new(metadata_lease)),
             _generated_metadata: layout.metadata_lease.map(Arc::new),

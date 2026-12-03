@@ -4,7 +4,45 @@ use crate::{Result, TokenEventDecodePolicy, TokenEventKind, TokenEventPrependSch
 use onnx_runtime_loader::{GgufMetadataValue as Fact, GgufScalarType};
 use serde_json::{Map, Value, json};
 
-pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
+pub(super) fn declared_types(facts: &Facts<'_>, count: usize) -> Result<Vec<TokenEventKind>> {
+    let key = "tokenizer.ggml.token_type";
+    let Some(Fact::Array(array)) = facts.get(key) else {
+        return Err(error(format!(
+            "GGUF {key} must declare SentencePiece token attributes including BYTE fallback; restore the complete type array"
+        )));
+    };
+    if !matches!(
+        array.element_type(),
+        GgufScalarType::Int32 | GgufScalarType::Uint32
+    ) || array.len() != count
+    {
+        return Err(error(format!(
+            "GGUF {key} must contain {count} INT32/UINT32 attributes aligned with vocabulary IDs"
+        )));
+    }
+    let mut kinds = Vec::new();
+    kinds.try_reserve_exact(count).map_err(|e| {
+        error(format!(
+            "allocate SentencePiece type inventory: {e}; release Host memory"
+        ))
+    })?;
+    for value in array.iter() {
+        let code = match value.map_err(|e| read_error(key, e))? {
+            Fact::Int32(code) => u32::try_from(code).ok(),
+            Fact::Uint32(code) => Some(code),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            error(format!(
+                "GGUF {key} contains an invalid token kind; restore nonnegative integer codes"
+            ))
+        })?;
+        kinds.push(TokenEventKind::from_gguf(code).map_err(error)?);
+    }
+    Ok(kinds)
+}
+
+pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::super::LoadedGgufTokenizer> {
     let tokens = vocabulary(facts)?;
     let count = tokens.len();
     if count == 0 || u32::try_from(count).is_err() {
@@ -51,41 +89,11 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
             )));
         }
     }
-    let key = "tokenizer.ggml.token_type";
-    let Some(Fact::Array(array)) = facts.get(key) else {
-        return Err(error(format!(
-            "GGUF {key} must declare SentencePiece token attributes including BYTE fallback; restore the complete type array"
-        )));
-    };
-    if !matches!(
-        array.element_type(),
-        GgufScalarType::Int32 | GgufScalarType::Uint32
-    ) || array.len() != count
-    {
-        return Err(error(format!(
-            "GGUF {key} must contain {count} INT32/UINT32 attributes aligned with vocabulary IDs"
-        )));
-    }
-    let mut kinds = Vec::new();
-    kinds.try_reserve_exact(count).map_err(|e| {
-        error(format!(
-            "allocate SentencePiece type inventory: {e}; release Host memory"
-        ))
-    })?;
-    for value in array.iter() {
-        let code = match value.map_err(|e| read_error(key, e))? {
-            Fact::Int32(code) => u32::try_from(code).ok(),
-            Fact::Uint32(code) => Some(code),
-            _ => None,
-        }
-        .ok_or_else(|| {
-            error(format!(
-                "GGUF {key} contains an invalid token kind; restore nonnegative integer codes"
-            ))
-        })?;
-        kinds.push(TokenEventKind::from_gguf(code).map_err(error)?);
-    }
-    let kinds = super::attributes::resolve(facts, &tokens, &kinds, Some(2))?;
+    let kinds = declared_types(facts, count)?;
+    let resolved = super::attributes::resolve(facts, &tokens, &kinds, Some(2))?;
+    let primary_eos_token_id = resolved.primary_eos_token_id;
+    let kinds = resolved.kinds;
+    let token_facts = resolved.facts;
     let scheme = match facts.get("tokenizer.ggml.metaspace.prepend_scheme") {
         None => TokenEventPrependScheme::Always,
         Some(Fact::String("always")) => TokenEventPrependScheme::Always,
@@ -170,5 +178,10 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
     let decoder = json!({"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"▁"},"content":" "},{"type":"ByteFallback"}]});
     let document = json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":added,"normalizer":{"type":"Sequence","normalizers":normalizers},"pre_tokenizer":pre,"post_processor":processor,"decoder":decoder,"model":{"type":"SentencePieceBPE","tokens":tokens,"scores":scores,"decode_policy":policy}});
     let bytes=serde_json::to_vec(&document).map_err(|e|error(format!("construct SentencePiece tokenizer from {origin}: {e}; restore complete declared vocabulary facts")))?;
-    Tokenizer::from_json_bytes(&bytes, origin)
+    let tokenizer = Tokenizer::from_json_bytes(&bytes, origin)?;
+    Ok(super::super::LoadedGgufTokenizer {
+        tokenizer,
+        facts: token_facts,
+        primary_eos_token_id,
+    })
 }

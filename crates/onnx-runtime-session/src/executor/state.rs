@@ -171,6 +171,13 @@ impl Default for ProviderArtifactReadiness {
 }
 
 impl ProviderArtifactReadiness {
+    /// No execution has acquired an artifact epoch at this initial boundary.
+    /// Typed Pending/Failed and every later epoch must keep the normal gate.
+    pub(super) fn is_initial_unfinalized(&self) -> bool {
+        self.epoch == ExecutorArtifactReadinessEpoch::INITIAL
+            && matches!(self.outcome, ProviderArtifactOutcome::Unfinalized)
+    }
+
     pub(super) fn checked_next_epoch(&self) -> Result<ExecutorArtifactReadinessEpoch> {
         self.epoch
             .get()
@@ -2809,5 +2816,31 @@ mod workspace_dependency_patch_tests {
             &[0],
             false,
         );
+    }
+}
+
+#[cfg(test)]
+mod initial_artifact_boundary_tests {
+    use super::*;
+    #[test]
+    fn initial_host_storage_boundary_never_accepts_pending_failed_or_later_epochs() {
+        assert!(ProviderArtifactReadiness::default().is_initial_unfinalized());
+        assert!(!ProviderArtifactReadiness::at_epoch_for_test(1).is_initial_unfinalized());
+        for outcome in [
+            ProviderArtifactOutcome::Pending(ExecutorArtifactPending::ProviderReadiness {
+                reason: "actual provider readiness is pending".into(),
+            }),
+            ProviderArtifactOutcome::Failed("actual provider finalization failed".into()),
+            ProviderArtifactOutcome::Complete {
+                route_residency: ExecutorRouteResidency::Disabled,
+                requirement: None,
+            },
+        ] {
+            let state = ProviderArtifactReadiness {
+                epoch: ExecutorArtifactReadinessEpoch::INITIAL,
+                outcome,
+            };
+            assert!(!state.is_initial_unfinalized());
+        }
     }
 }

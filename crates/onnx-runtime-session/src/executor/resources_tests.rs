@@ -269,7 +269,7 @@ fn prepared_envelope_reaches_control_flow_shape_cache_native_graph_and_verify_si
             );
             assert_eq!(manager.snapshot().unwrap().external_capacities.len(), 1);
         }
-        let mut sibling = session.exec.build_verify_sibling().unwrap();
+        let mut sibling = session.exec.build_verify_sibling(None).unwrap();
         let x = Tensor::from_f32(&[2], &[4., 5.]).unwrap();
         let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
         let outputs = sibling

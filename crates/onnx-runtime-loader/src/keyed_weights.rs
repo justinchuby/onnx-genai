@@ -19,6 +19,7 @@ enum Format {
 #[derive(Clone, Debug)]
 pub struct KeyedWeightFile {
     path: PathBuf,
+    source: Option<crate::AdmittedWeightSource>,
     format: Format,
     renames: Vec<(String, String)>,
 }
@@ -27,6 +28,7 @@ impl KeyedWeightFile {
     pub fn gguf(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
+            source: None,
             format: Format::Gguf,
             renames: Vec::new(),
         }
@@ -35,9 +37,24 @@ impl KeyedWeightFile {
     pub fn safetensors(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
+            source: None,
             format: Format::SafeTensors,
             renames: Vec::new(),
         }
+    }
+
+    /// Bind the exact original admitted GGUF map used during preparation.
+    /// Root/member authority and content digest travel with this source.
+    pub fn gguf_source(source: crate::AdmittedWeightSource) -> Self {
+        Self {
+            path: source.source().path().to_path_buf(),
+            source: Some(source),
+            format: Format::Gguf,
+            renames: Vec::new(),
+        }
+    }
+    pub fn admitted_source(&self) -> Option<&crate::AdmittedWeightSource> {
+        self.source.as_ref()
     }
 
     /// Rename this file's tensor `key` to `initializer`. Repeated source keys
@@ -243,7 +260,10 @@ impl KeyedWeights {
         let mut index = Self::default();
         for file in files {
             let path = &file.path;
-            store.map_external(path)?;
+            match &file.source {
+                Some(source) => store.map_admitted_source(source)?,
+                None => store.map_external(path)?,
+            }
             let data = store
                 .mapped_file_bytes(path)
                 .ok_or_else(|| file_error(path, "mapped payload is unavailable"))?;

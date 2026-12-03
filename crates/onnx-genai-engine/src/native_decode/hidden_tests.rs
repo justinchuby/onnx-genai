@@ -14,6 +14,15 @@ fn decoder() -> (
     ProcessMemoryManager,
     Arc<LedgerGovernor>,
 ) {
+    let (native, manager, books, _) = decoder_with_memory();
+    (native, manager, books)
+}
+fn decoder_with_memory() -> (
+    NativeDecodeSession,
+    ProcessMemoryManager,
+    Arc<LedgerGovernor>,
+    CpuBufferMemory,
+) {
     let manager = ProcessMemoryManager::new().unwrap();
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
@@ -25,7 +34,7 @@ fn decoder() -> (
     let cpu = Arc::new(
         CpuExecutionProvider::initialized_with_resources(
             CpuMemoryResources::default()
-                .with_buffer_memory(memory)
+                .with_buffer_memory(memory.clone())
                 .unwrap(),
         )
         .unwrap(),
@@ -81,12 +90,12 @@ fn decoder() -> (
         )
         .unwrap();
     native.state_identity = Some([7; 32]);
-    (native, manager, books)
+    (native, manager, books, memory)
 }
 
 #[test]
 fn hidden_final_row_admits_before_copy_and_retries_with_independent_half_oracles() {
-    let (native, manager, books) = decoder();
+    let (native, manager, books, memory) = decoder_with_memory();
     let context = native.session.host_tensor_allocator().unwrap();
     for (dtype, bits) in [
         (
@@ -103,6 +112,8 @@ fn hidden_final_row_admits_before_copy_and_retries_with_independent_half_oracles
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>();
         let source = context.from_raw(dtype, vec![1, 2, 3], &bytes).unwrap();
+        memory.trim_idle(u64::MAX).unwrap();
+        assert_eq!(memory.retained_bytes(), 0);
         let blocker = context
             .array::<u8>(usize::try_from(books.available(Tier::Host) - 11).unwrap())
             .unwrap();
@@ -110,19 +121,26 @@ fn hidden_final_row_admits_before_copy_and_retries_with_independent_half_oracles
         let error = tensor::extract_owned_last_row(&source, &context).unwrap_err();
         assert!(format!("{error:#}").contains("admit Native hidden final row"));
         assert_eq!(books.used(Tier::Host), before);
+        assert_eq!(manager.process_used(Tier::Host), before);
+        assert_eq!(memory.retained_bytes(), 0);
         drop(blocker);
         let row = tensor::extract_owned_last_row(&source, &context).unwrap();
         assert_eq!(row.as_slice(), &[3., -4., 2.]);
     }
     drop(context);
     drop(native);
+    let idle = memory.retained_bytes();
+    assert_eq!(books.used(Tier::Host), idle);
+    assert_eq!(manager.process_used(Tier::Host), idle);
+    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), idle);
     assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
     assert!(manager.snapshot().unwrap().allocations.is_empty());
 }
 
 #[test]
 fn real_forward_hidden_snapshots_share_funding_and_survive_replacement_and_source_drop() {
-    let (mut native, manager, books) = decoder();
+    let (mut native, manager, books, memory) = decoder_with_memory();
     let first_logits = native.decode(&[2, 3], 0).unwrap();
     assert_eq!(first_logits[0], [2.]);
     assert_eq!(first_logits[1], [3.]);
@@ -141,6 +159,8 @@ fn real_forward_hidden_snapshots_share_funding_and_survive_replacement_and_sourc
             .as_ptr(),
         pointer
     );
+    memory.trim_idle(u64::MAX).unwrap();
+    assert_eq!(memory.retained_bytes(), 0);
     let blocker = context
         .array::<u8>(usize::try_from(books.available(Tier::Host)).unwrap())
         .unwrap();
@@ -158,6 +178,9 @@ fn real_forward_hidden_snapshots_share_funding_and_survive_replacement_and_sourc
     );
     assert_eq!(native.current_len(), 2);
     assert_eq!(native.primary_conditioning().unwrap(), expected);
+    assert_eq!(books.used(Tier::Host), before);
+    assert_eq!(manager.process_used(Tier::Host), before);
+    assert_eq!(memory.retained_bytes(), 0);
     drop(blocker);
     drop(native.decode(&[5], 2).unwrap());
     assert_eq!(native.primary_conditioning().unwrap(), &[5.]);
@@ -175,9 +198,21 @@ fn real_forward_hidden_snapshots_share_funding_and_survive_replacement_and_sourc
     drop(context);
     drop(native);
     assert_eq!(retained.get("hidden").unwrap(), expected);
-    assert_eq!(books.used(Tier::Host), (expected.len() * 4 + 16) as u64);
+    let live = (expected.len() * 4 + 16) as u64;
+    let idle = memory.retained_bytes();
+    assert_eq!(books.used(Tier::Host), live + idle);
+    assert_eq!(manager.process_used(Tier::Host), live + idle);
+    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), idle);
+    assert_eq!(retained.get("hidden").unwrap(), expected);
+    assert_eq!(books.used(Tier::Host), live);
+    assert_eq!(manager.process_used(Tier::Host), live);
     drop(retained);
+    assert_eq!(memory.retained_bytes(), live);
+    assert_eq!(books.used(Tier::Host), live);
+    assert_eq!(manager.process_used(Tier::Host), live);
+    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), live);
     assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
     assert!(manager.snapshot().unwrap().allocations.is_empty());
 }
 
@@ -186,12 +221,16 @@ struct PressureReader<'a> {
     trigger: u64,
     context: HostTensorAllocator,
     books: Arc<LedgerGovernor>,
+    memory: CpuBufferMemory,
     blocker: Arc<Mutex<Option<OwnedHostArray<u8>>>>,
 }
 impl Read for PressureReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let count = self.inner.read(buffer)?;
         if self.inner.position() == self.trigger && self.blocker.lock().unwrap().is_none() {
+            self.memory
+                .trim_idle(u64::MAX)
+                .map_err(std::io::Error::other)?;
             let blocker = self
                 .context
                 .array::<u8>(usize::try_from(self.books.available(Tier::Host)).unwrap())
@@ -204,7 +243,7 @@ impl Read for PressureReader<'_> {
 
 #[test]
 fn real_hidden_file_payload_denial_truncation_and_retry_keep_owned_values_and_source_state() {
-    let (mut native, manager, books) = decoder();
+    let (mut native, manager, books, memory) = decoder_with_memory();
     drop(native.decode(&[2, 3], 0).unwrap());
     let expected = vec![3.];
     assert_eq!(native.primary_conditioning().unwrap(), expected);
@@ -217,12 +256,16 @@ fn real_hidden_file_payload_denial_truncation_and_retry_keep_owned_values_and_so
     snapshot.write_portable_payload(&layout, &mut file).unwrap();
     drop(layout);
     let hidden_start = file.len() - expected.len() * 4;
+    memory.trim_idle(u64::MAX).unwrap();
+    let initial_used = books.used(Tier::Host);
+    let initial_process = manager.process_used(Tier::Host);
     let blocker = Arc::new(Mutex::new(None));
     let mut pressured = PressureReader {
         inner: Cursor::new(&file),
         trigger: hidden_start as u64,
         context: context.clone(),
         books: books.clone(),
+        memory: memory.clone(),
         blocker: blocker.clone(),
     };
     let error = read_target_payload(&native, &snapshot, &mut pressured, books.as_ref())
@@ -232,11 +275,28 @@ fn real_hidden_file_payload_denial_truncation_and_retry_keep_owned_values_and_so
         format!("{error:#}").contains("admit Native conditioning file payload"),
         "{error:#}"
     );
-    assert!(blocker.lock().unwrap().is_some());
+    let blocked = blocker
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("pressure must arm")
+        .len() as u64;
+    assert_eq!(books.used(Tier::Host), initial_used + blocked);
+    assert_eq!(manager.process_used(Tier::Host), initial_process + blocked);
+    assert_eq!(
+        memory.retained_bytes(),
+        0,
+        "failed file candidate never becomes idle"
+    );
     assert_eq!(native.current_len(), 2);
     assert_eq!(native.primary_conditioning().unwrap(), expected);
     drop(pressured);
-    drop(blocker.lock().unwrap().take());
+    if let Some(blocker) = blocker.lock().unwrap().take() {
+        blocker.require_backing_release();
+        drop(blocker);
+    }
+    assert_eq!(books.used(Tier::Host), initial_used);
+    assert_eq!(manager.process_used(Tier::Host), initial_process);
     assert!(
         read_target_payload(
             &native,
@@ -246,6 +306,13 @@ fn real_hidden_file_payload_denial_truncation_and_retry_keep_owned_values_and_so
         )
         .is_err()
     );
+    assert_eq!(
+        books.used(Tier::Host),
+        initial_used,
+        "truncated read must release every new candidate"
+    );
+    assert_eq!(manager.process_used(Tier::Host), initial_process);
+    assert_eq!(memory.retained_bytes(), 0);
     let decoded =
         read_target_payload(&native, &snapshot, &mut file.as_slice(), books.as_ref()).unwrap();
     let restored = decoded.state.last_conditioning.clone().unwrap();
@@ -255,16 +322,33 @@ fn real_hidden_file_payload_denial_truncation_and_retry_keep_owned_values_and_so
     drop(context);
     drop(native);
     assert_eq!(restored.get("hidden").unwrap(), expected);
-    assert_eq!(books.used(Tier::Host), (expected.len() * 4 + 16) as u64);
+    let live = (expected.len() * 4 + 16) as u64;
+    let metadata = restored.imported_owner_metadata_bytes().unwrap();
+    assert!(
+        metadata > 0,
+        "actual imported wrapper and shared publication admissions remain with the escaped alias"
+    );
+    let idle = memory.retained_bytes();
+    assert_eq!(books.used(Tier::Host), live + metadata + idle);
+    assert_eq!(manager.process_used(Tier::Host), live + metadata + idle);
+    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), idle);
+    assert_eq!(restored.get("hidden").unwrap(), expected);
+    assert_eq!(books.used(Tier::Host), live + metadata);
+    assert_eq!(manager.process_used(Tier::Host), live + metadata);
     drop(restored);
+    assert_eq!(memory.retained_bytes(), live);
+    assert_eq!(books.used(Tier::Host), live);
+    assert_eq!(manager.process_used(Tier::Host), live);
+    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), live);
     assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
     assert!(manager.snapshot().unwrap().allocations.is_empty());
 }
 
 #[test]
 fn named_conditioning_real_forward_snapshot_and_file_preserve_unequal_widths() -> anyhow::Result<()>
 {
-    let (mut native, manager, books) = decoder();
+    let (mut native, manager, books, memory) = decoder_with_memory();
     native.declare_conditioning_outputs(&["feature.extra".into(), "hidden".into()])?;
     drop(native.decode(&[2, 3], 0)?);
     assert_eq!(native.conditioning_output("hidden"), Some([3.].as_slice()));
@@ -305,11 +389,22 @@ fn named_conditioning_real_forward_snapshot_and_file_preserve_unequal_widths() -
     drop(snapshot);
     drop(native);
     drop(allocator);
-    assert_eq!(books.used(Tier::Host), retained.bytes()?);
+    let live = retained.bytes()?;
+    let idle = memory.retained_bytes();
+    assert_eq!(books.used(Tier::Host), live + idle);
+    assert_eq!(manager.process_used(Tier::Host), live + idle);
+    assert_eq!(memory.trim_idle(u64::MAX)?, idle);
+    assert_eq!(books.used(Tier::Host), live);
+    assert_eq!(manager.process_used(Tier::Host), live);
     assert_eq!(retained.get("hidden"), Some([3.].as_slice()));
     assert_eq!(retained.get("feature.extra"), Some([7., 8.].as_slice()));
     drop(retained);
+    assert_eq!(memory.retained_bytes(), live);
+    assert_eq!(books.used(Tier::Host), live);
+    assert_eq!(manager.process_used(Tier::Host), live);
+    assert_eq!(memory.trim_idle(u64::MAX)?, live);
     assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
     assert!(manager.snapshot()?.allocations.is_empty());
     Ok(())
 }
@@ -394,6 +489,16 @@ fn read_target_payload(
         crate::engine::Holder::NativeSessionSnapshot.role(),
         crate::engine::Holder::NativeSessionSnapshot.id(),
     )?);
-    let state = native.read_portable_payload(proof, reader, memory, raw_metadata)?;
+    let publication = crate::native_file_publication::NativeFilePublication::new(
+        native.semantic_payload_scope()?,
+    )?;
+    let state = native.read_portable_payload(
+        proof,
+        reader,
+        memory,
+        raw_metadata,
+        publication.read_lease(),
+    )?;
+    publication.commit();
     Ok(TargetPayload { state })
 }

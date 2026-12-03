@@ -11,8 +11,15 @@ trait PayloadBacking<T: ProcessorElement>: Send + Sync {
     fn capacity(&self) -> usize;
     fn is_array(&self) -> bool;
     fn array_mut(&mut self) -> Option<&mut ProcessorArray<T>>;
+    #[cfg(feature = "native-backend")]
+    fn require_backing_release(&self);
 }
 impl<T: ProcessorElement> PayloadBacking<T> for ProcessorArray<T> {
+    #[cfg(feature = "native-backend")]
+    fn require_backing_release(&self) {
+        ProcessorArray::require_backing_release(self);
+    }
+
     fn as_slice(&self) -> &[T] {
         ProcessorArray::as_slice(self)
     }
@@ -26,6 +33,27 @@ impl<T: ProcessorElement> PayloadBacking<T> for ProcessorArray<T> {
         Some(self)
     }
 }
+#[cfg(feature = "native-backend")]
+impl<T: ProcessorElement> PayloadBacking<T>
+    for crate::native_file_publication::NativeFilePayload<ProcessorArray<T>>
+{
+    fn as_slice(&self) -> &[T] {
+        self.get().as_slice()
+    }
+    fn capacity(&self) -> usize {
+        self.get().len()
+    }
+    // Imported views are immutable. A later builder creates its own new array.
+    fn is_array(&self) -> bool {
+        false
+    }
+    fn array_mut(&mut self) -> Option<&mut ProcessorArray<T>> {
+        None
+    }
+    fn require_backing_release(&self) {
+        self.get().require_backing_release();
+    }
+}
 /// An actual third-party String, not an unused allocation standing in for it.
 /// Payload drops before the real process/authority admission is refunded.
 struct AdmittedString {
@@ -33,6 +61,11 @@ struct AdmittedString {
     admission: Arc<crate::ProcessorExternalAdmission>,
 }
 impl PayloadBacking<u8> for AdmittedString {
+    #[cfg(feature = "native-backend")]
+    fn require_backing_release(&self) {
+        // Actual String backing and its admission already retire at last drop.
+    }
+
     fn as_slice(&self) -> &[u8] {
         self.data.as_bytes()
     }
@@ -49,6 +82,7 @@ impl PayloadBacking<u8> for AdmittedString {
 
 struct SharedPayload<T: ProcessorElement> {
     data: Option<Arc<dyn PayloadBacking<T>>>,
+    read_metadata: Option<Arc<crate::ProcessorExternalAdmission>>,
     start: usize,
     length: usize,
 }
@@ -56,6 +90,7 @@ impl<T: ProcessorElement> Clone for SharedPayload<T> {
     fn clone(&self) -> Self {
         Self {
             data: self.data.clone(),
+            read_metadata: self.read_metadata.clone(),
             start: self.start,
             length: self.length,
         }
@@ -65,6 +100,7 @@ impl<T: ProcessorElement> SharedPayload<T> {
     fn empty() -> Self {
         Self {
             data: None,
+            read_metadata: None,
             start: 0,
             length: 0,
         }
@@ -84,6 +120,7 @@ impl<T: ProcessorElement> SharedPayload<T> {
         );
         Ok(Self {
             data: self.data.clone(),
+            read_metadata: self.read_metadata.clone(),
             start: self.start + range.start,
             length: range.end - range.start,
         })
@@ -92,6 +129,7 @@ impl<T: ProcessorElement> SharedPayload<T> {
 
 struct PayloadBuilder<T: ProcessorElement> {
     data: Option<Arc<dyn PayloadBacking<T>>>,
+    read_metadata: Option<Arc<crate::ProcessorExternalAdmission>>,
     start: usize,
     revision: u64,
     identity: Arc<()>,
@@ -112,6 +150,7 @@ impl<T: ProcessorElement> PayloadBuilder<T> {
     fn new(scope: ProcessorAllocationScope, limit: usize, role: ProcessorAllocationRole) -> Self {
         Self {
             data: None,
+            read_metadata: None,
             start: 0,
             revision: 0,
             identity: Arc::new(()),
@@ -187,6 +226,7 @@ impl<T: ProcessorElement> PayloadBuilder<T> {
         if let Some(mut candidate) = prepared.replacement {
             candidate.as_mut_slice()[self.length..needed].copy_from_slice(values);
             self.data = Some(Arc::new(candidate));
+            self.read_metadata = None;
             self.start = 0;
         } else if !values.is_empty() {
             Arc::get_mut(self.data.as_mut().context("prepared generation payload lost its backing; report this invariant failure")?).context("generation payload acquired a shared view after write preparation; prepare after capturing snapshots and before native execution")?.array_mut().context("prepared output no longer has writable admitted array backing; prepare this owner again before native execution")?.as_mut_slice()[self.start+self.length..self.start+needed].copy_from_slice(values);
@@ -198,6 +238,7 @@ impl<T: ProcessorElement> PayloadBuilder<T> {
     fn snapshot(&self) -> SharedPayload<T> {
         SharedPayload {
             data: self.data.clone(),
+            read_metadata: self.read_metadata.clone(),
             start: self.start,
             length: self.length,
         }
@@ -215,6 +256,7 @@ impl<T: ProcessorElement> PayloadBuilder<T> {
         );
         Ok(Self {
             data: snapshot.data,
+            read_metadata: snapshot.read_metadata,
             start: snapshot.start,
             revision: 0,
             identity: Arc::new(()),
@@ -240,17 +282,63 @@ impl<T: ProcessorElement> PayloadBuilder<T> {
     fn freeze(self) -> SharedPayload<T> {
         SharedPayload {
             data: self.data,
+            read_metadata: self.read_metadata,
             start: self.start,
             length: self.length,
         }
     }
 }
 
+/// Private newly allocated token candidate, never an old shared capture.
+#[must_use = "keep new token candidates pending through aggregate validation"]
+#[cfg(feature = "native-backend")]
+pub(crate) struct PendingTokenIds(Option<TokenIds>);
+#[cfg(feature = "native-backend")]
+impl PendingTokenIds {
+    pub(crate) fn new(tokens: TokenIds) -> Self {
+        Self(Some(tokens))
+    }
+    pub(crate) fn publish(mut self) -> TokenIds {
+        self.0.take().expect("token candidate publishes once")
+    }
+}
+#[cfg(feature = "native-backend")]
+impl std::ops::Deref for PendingTokenIds {
+    type Target = TokenIds;
+    fn deref(&self) -> &TokenIds {
+        self.0
+            .as_ref()
+            .expect("pending token candidate remains owned")
+    }
+}
+#[cfg(feature = "native-backend")]
+impl Drop for PendingTokenIds {
+    fn drop(&mut self) {
+        if let Some(tokens) = &self.0 {
+            tokens.require_backing_release();
+        }
+    }
+}
 /// An immutable contiguous token-ID view. Cloning or slicing shares the actual
 /// allocation; a short view retains its full original capacity and funding.
 #[derive(Clone)]
 pub struct TokenIds(SharedPayload<TokenId>);
 impl TokenIds {
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn require_backing_release(&self) {
+        if let Some(data) = &self.0.data {
+            data.require_backing_release();
+        }
+    }
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn shares_backing(&self, other: &Self) -> bool {
+        match (&self.0.data, &other.0.data) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     #[cfg(any(feature = "native-backend", test))]
     pub(crate) fn retained_capacity_bytes(&self) -> usize {
         self.0
@@ -265,9 +353,34 @@ impl TokenIds {
         let length = data.len();
         Self(SharedPayload {
             data: Some(Arc::new(data)),
+            read_metadata: None,
             start: 0,
             length,
         })
+    }
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn from_read_array(
+        data: ProcessorArray<TokenId>,
+        publication: crate::native_file_publication::NativeFileReadLease,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<Self> {
+        let length = data.len();
+        let payload =
+            crate::native_file_publication::NativeFilePayload::new(data, Some(publication.clone()));
+        publication.verify_scope(scope)?;
+        if length == 0 {
+            return Ok(Self::empty());
+        }
+        let metadata = scope.reserve_external(
+            crate::native_file_publication::arc_allocation_bytes::<crate::native_file_publication::NativeFilePayload<ProcessorArray<TokenId>>>()?,
+            ProcessorAllocationRole::SemanticState,
+        ).context("admit actual Native file token-owner wrapper before its allocation; release Host/process metadata headroom")?;
+        Ok(Self(SharedPayload {
+            data: Some(Arc::new(payload)),
+            read_metadata: Some(Arc::new(metadata)),
+            start: 0,
+            length,
+        }))
     }
     pub fn empty() -> Self {
         Self(SharedPayload::empty())
@@ -305,6 +418,7 @@ impl TokenIds {
         data.as_mut_slice()[first.len()..].copy_from_slice(second);
         Ok(Self(SharedPayload {
             data: Some(Arc::new(data)),
+            read_metadata: None,
             start: 0,
             length,
         }))
@@ -346,6 +460,7 @@ impl TokenIds {
         }
         Ok(Self(SharedPayload {
             data: Some(Arc::new(data)),
+            read_metadata: None,
             start: 0,
             length,
         }))
@@ -578,6 +693,7 @@ impl OwnedBytesBuilder {
         };
         Ok(Self(PayloadBuilder {
             data,
+            read_metadata: None,
             start: 0,
             revision: 0,
             identity: Arc::new(()),
@@ -731,6 +847,7 @@ impl Utf8Text {
         let length = owner.data.len();
         Ok(Self(SharedPayload {
             data: Some(Arc::new(owner)),
+            read_metadata: None,
             start: 0,
             length,
         }))

@@ -75,6 +75,8 @@ pub(crate) struct ModelHandle {
     /// Set only after a warmup generation completes successfully.
     warmed: AtomicBool,
     warmup_lock: std::sync::Mutex<()>,
+    /// Last: the admitted source/cache outlives every serving consumer.
+    pub(crate) prepared_model: Option<Arc<onnx_genai_engine::PreparedModel>>,
 }
 
 /// Everything needed to construct a [`ModelHandle`].
@@ -125,6 +127,7 @@ impl ModelHandle {
             id,
             model_path,
             output_constraint: None,
+            prepared_model: None,
             engine,
             tokenizer,
             chat_template,
@@ -322,6 +325,91 @@ impl Registration {
 pub(crate) struct ModelDownloadPending {
     model: String,
 }
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct ModelLoadObserver(
+    pub(crate) Arc<dyn Fn(onnx_genai_engine::ModelLoadPhase) + Send + Sync>,
+);
+#[cfg(test)]
+impl std::fmt::Debug for ModelLoadObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ModelLoadObserver")
+    }
+}
+
+/// Mutation cannot forget to invalidate an in-progress model construction.
+/// Only immutable map access dereferences; every writable operation cancels
+/// the previous ticket before changing or borrowing its registration.
+#[derive(Default)]
+struct Registrations {
+    entries: HashMap<String, Registration>,
+    loading: HashMap<String, onnx_genai_engine::ModelLoadControl>,
+}
+impl std::ops::Deref for Registrations {
+    type Target = HashMap<String, Registration>;
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+impl Registrations {
+    fn cancel_load(&mut self, id: &str) {
+        if let Some(control) = self.loading.remove(id) {
+            control.cancel();
+        }
+    }
+    fn insert(&mut self, id: String, value: Registration) -> Option<Registration> {
+        self.cancel_load(&id);
+        self.entries.insert(id, value)
+    }
+    fn remove(&mut self, id: &str) -> Option<Registration> {
+        self.cancel_load(id);
+        self.entries.remove(id)
+    }
+    fn get_mut(&mut self, id: &str) -> Option<&mut Registration> {
+        self.cancel_load(id);
+        self.entries.get_mut(id)
+    }
+    fn begin_load(&mut self, id: &str) -> anyhow::Result<onnx_genai_engine::ModelLoadControl> {
+        anyhow::ensure!(
+            self.entries.contains_key(id),
+            "model '{id}' registration was removed before preparation; register its source and retry"
+        );
+        self.cancel_load(id);
+        let control = onnx_genai_engine::ModelLoadControl::uncancelled();
+        self.loading.insert(id.into(), control.clone());
+        Ok(control)
+    }
+    fn finish_load(
+        &mut self,
+        id: &str,
+        control: &onnx_genai_engine::ModelLoadControl,
+    ) -> anyhow::Result<()> {
+        control.check(onnx_genai_engine::ModelLoadPhase::RegistryPublication)?;
+        anyhow::ensure!(
+            self.loading
+                .get(id)
+                .is_some_and(|current| current.is_same_load(control))
+                && self.entries.contains_key(id),
+            "model '{id}' source registration changed during construction; the unregistered candidate was not published, retry against the current source"
+        );
+        self.loading.remove(id);
+        Ok(())
+    }
+}
+/// Dropping an async load waiter is an explicit cancellation policy. The
+/// blocking constructor retains the same ticket and observes its checkpoints.
+struct LoadWaiter {
+    control: onnx_genai_engine::ModelLoadControl,
+    published: bool,
+}
+impl Drop for LoadWaiter {
+    fn drop(&mut self) {
+        if !self.published {
+            self.control.cancel();
+        }
+    }
+}
+
 /// Mutable interior of the registry, guarded by a single `RwLock`.
 struct RegistryInner {
     startup_defaults: Option<crate::ModelPresetRuntime>,
@@ -336,7 +424,7 @@ struct RegistryInner {
     default_id: Option<String>,
     /// Every configured spec, whether currently loaded or not.  Populated fully
     /// at startup so that lazy / unloaded models can be (re)loaded on demand.
-    available: HashMap<String, Registration>,
+    available: Registrations,
 }
 
 #[derive(Debug)]
@@ -765,7 +853,10 @@ impl ModelRegistry {
             models: HashMap::new(),
             order: Vec::new(),
             default_id,
-            available,
+            available: Registrations {
+                entries: available,
+                loading: HashMap::new(),
+            },
         };
         let authority_provider = Arc::new(ServerMemoryAuthorities::new(
             config.engine_config.limits.vram_limit,
@@ -1109,11 +1200,26 @@ impl ModelRegistry {
         if let Some(handle) = self.get_loaded(id)? {
             return Ok(handle);
         }
-        let registration = self.registration_for(id)?.ok_or_else(|| {
-            anyhow::anyhow!(
-                "model '{id}' was removed while waiting to load; install or register the model again before retrying"
-            )
-        })?;
+        let _policy = self.policy_lock.read().await;
+        let (registration, control) = {
+            let mut inner = self.write()?;
+            let registration = inner.available.get(id).cloned().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "model '{id}' was removed while waiting to load; register its source and retry"
+                )
+            })?;
+            let control = inner.available.begin_load(id)?;
+            (registration, control)
+        };
+        #[cfg(test)]
+        let control = match &self.config.model_load_observer {
+            Some(observer) => control.with_phase_observer(Arc::clone(&observer.0)),
+            None => control,
+        };
+        let mut waiter = LoadWaiter {
+            control: control.clone(),
+            published: false,
+        };
         let mut spec = registration
             .spec()
             .with_context(|| format!("resolve executable source for model '{id}'"))?;
@@ -1126,17 +1232,20 @@ impl ModelRegistry {
                 .or_else(|| inner.startup_defaults.clone());
         }
 
-        let _policy = self.policy_lock.read().await;
         let config = self.config_for_load()?;
         let authority_provider = Arc::clone(&self.authority_provider);
         let spec_for_build = spec.clone();
         let package = registration.package();
         tracing::info!(id = %spec.id, path = %spec.path.display(), "lazy-loading model");
         let handle = tokio::task::spawn_blocking(move || {
-            // Construction retains the cache capability even if the request
-            // waiting for this blocking task is cancelled.
-            let handle =
-                build_handle_with_authorities(&spec_for_build, &config, authority_provider)?;
+            // The blocking task retains its backing; the waiter's Drop cancels
+            // this same ticket, so checkpoints prevent later publication.
+            let handle = crate::state::build_handle_with_authorities_and_control(
+                &spec_for_build,
+                &config,
+                authority_provider,
+                control,
+            )?;
             if let Some(package) = package {
                 handle.engine.workers.bind_cached_package(&package)?;
             }
@@ -1156,7 +1265,12 @@ impl ModelRegistry {
         // Insert + evict under the write lock (no await held).
         let evicted = {
             let mut inner = self.write()?;
+            if let Some(prepared) = &handle.prepared_model {
+                prepared.checkpoint(onnx_genai_engine::ModelLoadPhase::RegistryPublication)?;
+            }
+            inner.available.finish_load(id, &waiter.control)?;
             inner.insert_loaded(Arc::clone(&handle));
+            waiter.published = true;
             inner.enforce_eviction(self.config.max_loaded_models, id)
         };
         // Stopping an evicted engine waits for its worker, so it happens off the
@@ -1203,7 +1317,11 @@ impl ModelRegistry {
     pub(crate) fn unload(&self, id: &str) -> anyhow::Result<()> {
         // The write lock is released before the join: waiting for a generation
         // to finish while holding it would stall every other model's requests.
-        let unloaded = self.write()?.remove_loaded(id);
+        let unloaded = {
+            let mut inner = self.write()?;
+            inner.available.cancel_load(id);
+            inner.remove_loaded(id)
+        };
         match unloaded {
             Some(handle) => {
                 release_handle(handle);
@@ -1638,7 +1756,7 @@ impl ModelRegistry {
                 models: HashMap::new(),
                 order: Vec::new(),
                 default_id: None,
-                available: HashMap::new(),
+                available: Registrations::default(),
             })),
             config: Arc::new(ServerConfig::default()),
             load_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -1708,6 +1826,87 @@ mod tests {
 
     use super::*;
     use crate::driver::EngineDriver;
+
+    #[cfg(feature = "native-backend")]
+    #[tokio::test]
+    async fn bare_gguf_unload_and_waiter_cancellation_cannot_publish_stale_candidates() {
+        for disconnect in [false, true] {
+            let source = tempfile::tempdir().unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let path = source.path().join("model.gguf");
+            std::fs::write(&path, crate::tests::prepared_gguf::source_bytes()).unwrap();
+            let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+            let reached = Arc::new(std::sync::Mutex::new(Some(reached_tx)));
+            let released = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            let release = Arc::clone(&released);
+            let mut policy = crate::tests::prepared_gguf::config(cache.path());
+            policy.model_load_observer = Some(ModelLoadObserver(Arc::new(move |phase| {
+                if phase == onnx_genai_engine::ModelLoadPhase::BeforeCacheRename {
+                    if let Some(sender) = reached.lock().unwrap().take() {
+                        let _ = sender.send(());
+                    }
+                    let (lock, ready) = &*release;
+                    let mut open = lock.lock().unwrap();
+                    while !*open {
+                        open = ready.wait(open).unwrap();
+                    }
+                }
+            })));
+            let state = crate::AppState::load_from_specs(
+                vec![ModelSpec {
+                    preset: None,
+                    id: "bare".into(),
+                    path: path.into(),
+                    package_variant: None,
+                    eager: false,
+                    warmup: false,
+                }],
+                policy,
+            )
+            .unwrap();
+            let registry = state.registry.clone();
+            let loading = registry.clone();
+            let mut load = Some(tokio::spawn(async move { loading.load("bare").await }));
+            tokio::time::timeout(Duration::from_secs(30), reached_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            if disconnect {
+                let load = load.take().unwrap();
+                load.abort();
+                assert!(matches!(load.await, Err(error) if error.is_cancelled()));
+            } else {
+                assert!(
+                    registry.unload("bare").is_err(),
+                    "unloaded candidate has no routable handle yet"
+                );
+            }
+            let (lock, ready) = &*released;
+            *lock.lock().unwrap() = true;
+            ready.notify_all();
+            if !disconnect {
+                assert!(load.take().unwrap().await.unwrap().is_err());
+            }
+            let manager = onnx_genai_engine::MemoryAuthorityProvider::process_memory_manager(
+                &*registry.authority_provider,
+            );
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if manager.snapshot().unwrap().process_used == [0, 0, 0] {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(registry.lookup_loaded("bare").unwrap().is_none());
+            let handle = registry.load("bare").await.unwrap();
+            assert_eq!(handle.id, "bare");
+            registry.unload("bare").unwrap();
+            drop(handle);
+        }
+    }
 
     async fn cached_fixture() -> (
         tempfile::TempDir,
@@ -1913,6 +2112,7 @@ mod tests {
             last_request_at: AtomicU64::new(last_request_at),
             warmed: AtomicBool::new(false),
             warmup_lock: std::sync::Mutex::new(()),
+            prepared_model: None,
         })
     }
 

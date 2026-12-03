@@ -141,6 +141,18 @@ impl ResourceDomain {
             source: source.clone(),
         })
     }
+    /// Cold presence proof only. This neither issues capacity nor turns an
+    /// execution-device source into physical Host funding.
+    pub fn has_funding(&self, device: onnx_runtime_memory_api::DeviceKey) -> Result<bool> {
+        let sources = self.0.sources.lock().map_err(|_| {
+            EpError::KernelFailed(
+                "native funding lookup lock was poisoned; recreate the model domain".into(),
+            )
+        })?;
+        Ok(sources
+            .iter()
+            .any(|source| source.authority.device() == device))
+    }
     pub fn uses_registered_funding(
         &self,
         manager: &ProcessMemoryManager,

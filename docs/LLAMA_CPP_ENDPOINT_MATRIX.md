@@ -5,7 +5,7 @@ Run the same command with `--check` to detect stale registrations.
 
 Reference: llama.cpp `e89795bf78b5642f851d208c18e80de01eabbc3a`, `tools/server/server.cpp`;
 60 registrations / 55 distinct method-path contracts.
-Local registrations: 51 present, 0 disabled placeholders, 0 missing, 4 delegated to the external harness.
+Local registrations: 52 present, 0 disabled placeholders, 0 missing, 3 delegated to the external harness.
 
 **Registration presence is not behavioral conformance.** This source audit does not
 execute handlers, enable feature gates, compare schemas/results, or prove frontend
@@ -67,7 +67,7 @@ See [compatibility behavior and remaining gaps](LLAMA_CPP_COMPATIBILITY.md) and
 | DELETE | `/v1/stream` | present | `replay::delete` | [source](https://github.com/ggml-org/llama.cpp/blob/e89795bf78b5642f851d208c18e80de01eabbc3a/tools/server/server.cpp#L235) |
 | GET | `/cors-proxy` | external harness | `—` | [source](https://github.com/ggml-org/llama.cpp/blob/e89795bf78b5642f851d208c18e80de01eabbc3a/tools/server/server.cpp#L285) |
 | POST | `/cors-proxy` | external harness | `—` | [source](https://github.com/ggml-org/llama.cpp/blob/e89795bf78b5642f851d208c18e80de01eabbc3a/tools/server/server.cpp#L286) |
-| GET | `/tools` | external harness | `—` | [source](https://github.com/ggml-org/llama.cpp/blob/e89795bf78b5642f851d208c18e80de01eabbc3a/tools/server/server.cpp#L309) |
+| GET | `/tools` | present | `routes::llama::disabled_tool_discovery` | [source](https://github.com/ggml-org/llama.cpp/blob/e89795bf78b5642f851d208c18e80de01eabbc3a/tools/server/server.cpp#L309) |
 | POST | `/tools` | external harness | `—` | [source](https://github.com/ggml-org/llama.cpp/blob/e89795bf78b5642f851d208c18e80de01eabbc3a/tools/server/server.cpp#L310) |
 | POST | `/models` | present | `routes::model_management::download` | [source](https://github.com/ggml-org/llama.cpp/blob/e89795bf78b5642f851d208c18e80de01eabbc3a/tools/server/server.cpp#L552) |
 | POST | `/models/load` | present | `routes::llama::load_model` | [source](https://github.com/ggml-org/llama.cpp/blob/e89795bf78b5642f851d208c18e80de01eabbc3a/tools/server/server.cpp#L553) |

@@ -1470,6 +1470,19 @@ impl Drop for PendingHostTensor {
 }
 
 impl Tensor {
+    /// Identity carried directly by this tensor's managed buffer owner.
+    /// Borrowed/wrapped/unmanaged handles return None even when an external
+    /// guard keeps some other real allocation alive. This grants no ownership,
+    /// mutation, pointer access or resource-issuance capability.
+    pub fn managed_allocation_identity(
+        &self,
+    ) -> Option<onnx_runtime_memory_api::AllocationIdentity> {
+        self.storage
+            .raw()?
+            .managed_owner()
+            .map(|owner| owner.identity())
+    }
+
     // A monotonic retirement request, not completion or ownership of borrowed
     // bytes. The original provider still performs fences/quarantine/release.
     pub(crate) fn require_backing_release(&mut self) {

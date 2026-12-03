@@ -71,7 +71,8 @@ ctx_http.get("/real", handler); // end
             for method, path in sorted(audit.EXTERNAL_HARNESS)
         ]}
         rows = audit.contracts(fixture, 'router.route("/health", get(health))')
-        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(rows), 3)
+        self.assertNotIn(("GET", "/tools"), audit.EXTERNAL_HARNESS)
         self.assertTrue(all(row["status"] == "external harness" for row in rows))
         with self.assertRaisesRegex(ValueError, "must not execute"):
             audit.contracts(fixture, 'router.route("/tools", post(exec_tools))')

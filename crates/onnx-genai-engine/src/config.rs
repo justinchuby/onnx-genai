@@ -1073,6 +1073,8 @@ impl std::fmt::Debug for WorkflowProviderTestObserver {
 /// Engine configuration.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
+    /// Explicit cache/scratch policy for regular-file GGUF import. Disk authority remains in limits.
+    pub gguf_import: crate::GgufImportPolicy,
     /// Ordered explicit startup LoRA files; source admission precedes publication.
     pub startup_lora: Vec<crate::StartupLoraAdapter>,
     /// Register and load startup files while initially selecting only base weights.
@@ -1178,6 +1180,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            gguf_import: crate::GgufImportPolicy::default(),
             startup_lora: Vec::new(),
             startup_lora_init_without_apply: false,
             #[cfg(feature = "workflow-test-support")]

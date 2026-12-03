@@ -311,7 +311,7 @@ impl NativeDecodeSession {
             let columns = parameter.columns();
             let dtype = ports.factor_dtype();
             let width = dtype.byte_size();
-            let u = allocator.fill(dtype,vec![rows,rank],|bytes| {
+            let u = onnx_runtime_session::PendingHostTensor::new(allocator.fill(dtype,vec![rows,rank],|bytes| {
                 let mut offset=0;
                 for factor in factors.iter().filter(|f|f.scale != 0.0) {
                     for row in 0..rows { for r in 0..factor.rank {
@@ -321,8 +321,8 @@ impl NativeDecodeSession {
                     offset+=factor.rank;
                 }
                 Ok(())
-            }).with_context(||format!("admit/pack Native low-rank U for {:?}; release Host owners, reduce selected ranks or increase Host capacity",parameter.name()))?;
-            let v = allocator.fill(dtype,vec![rank,columns],|bytes| {
+            }).with_context(||format!("admit/pack Native low-rank U for {:?}; release Host owners, reduce selected ranks or increase Host capacity",parameter.name()))?);
+            let v = onnx_runtime_session::PendingHostTensor::new(allocator.fill(dtype,vec![rank,columns],|bytes| {
                 let mut offset=0;
                 for factor in factors.iter().filter(|f|f.scale != 0.0) {
                     for r in 0..factor.rank { for column in 0..columns {
@@ -332,18 +332,20 @@ impl NativeDecodeSession {
                     offset+=factor.rank;
                 }
                 Ok(())
-            }).with_context(||format!("admit/pack Native low-rank V for {:?}; release Host owners, reduce selected ranks or increase Host capacity",parameter.name()))?;
-            let active = allocator
-                .from_raw(DataType::Bool, vec![], &[1])
-                .context("admit Native parameter activation flag")?;
-            inputs.push((ports.active().to_owned(), Arc::new(active)));
-            inputs.push((ports.left_factor().to_owned(), Arc::new(u)));
-            inputs.push((ports.right_factor().to_owned(), Arc::new(v)));
+            }).with_context(||format!("admit/pack Native low-rank V for {:?}; release Host owners, reduce selected ranks or increase Host capacity",parameter.name()))?);
+            let active = onnx_runtime_session::PendingHostTensor::new(
+                allocator
+                    .from_raw(DataType::Bool, vec![], &[1])
+                    .context("admit Native parameter activation flag")?,
+            );
+            inputs.push((ports.active().to_owned(), active));
+            inputs.push((ports.left_factor().to_owned(), u));
+            inputs.push((ports.right_factor().to_owned(), v));
         }
         if inputs.is_empty() {
             return Ok(None);
         }
-        NativeRequestBindings::from_frozen_inputs(Arc::clone(&self.physical_output_origin), inputs)
+        NativeRequestBindings::from_pending_inputs(Arc::clone(&self.physical_output_origin), inputs)
             .map(Some)
     }
 }

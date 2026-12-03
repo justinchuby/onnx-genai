@@ -47,6 +47,7 @@ pub mod error;
 mod gguf_byte_bpe;
 mod gguf_sentencepiece;
 pub mod governed_allocator;
+pub mod graph_recipe;
 pub mod io_roles;
 pub mod loader;
 #[cfg(feature = "cuda")]
@@ -86,8 +87,8 @@ pub use gguf_byte_bpe::GgufByteBpe;
 pub use gguf_sentencepiece::ScoredSentencePiece;
 pub use loader::{
     ModelDirectory, ModelPackageMetadata, PipelineModelDirectory, PipelineModels,
-    PipelineTokenizerAssets, graph_io_from_model_path, graph_io_from_model_path_for_kv_pairs,
-    graph_io_from_model_path_for_names, model_weight_bytes,
+    PipelineTokenizerAssets, graph_io_from_model_bytes, graph_io_from_model_path,
+    graph_io_from_model_path_for_kv_pairs, graph_io_from_model_path_for_names, model_weight_bytes,
 };
 #[cfg(feature = "cuda")]
 pub use managed_cuda_allocator::{ManagedCudaAllocatorConfig, ManagedCudaAllocatorStats};
@@ -112,7 +113,7 @@ pub use token_event_decode::{
     TokenEventPrependScheme,
 };
 pub use tokenizer::{TokenIdInventory, TokenizationOptions, Tokenizer, TokenizerProgram};
-pub use tokenizer_asset::TokenizerAsset;
+pub use tokenizer_asset::{PreparedGgufTokenizer, TokenizerAsset};
 pub use tokenizer_model::{RuntimeModel, RuntimeTrainer};
 pub use value::{DataType, Value};
 

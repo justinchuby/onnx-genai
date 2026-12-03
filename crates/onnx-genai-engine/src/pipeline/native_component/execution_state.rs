@@ -137,6 +137,14 @@ impl NativeComponentSet {
 
     pub(super) fn require_execution_boundary(&self) -> anyhow::Result<()> {
         self.semantic_payload_scope()?;
+        // Semantic undo is not a substitute for failed working-storage
+        // cleanup. Refuse before any node/CPU write while a ticket still owns
+        // the original arena, including permanent cleanup poison.
+        for (name, component) in &self.components {
+            component.session.ensure_original_host_arena().with_context(|| format!(
+                "Native graph component '{name}' cannot capture, validate or restore semantic state until its original Host arena is restored; complete private cleanup or reload the invalid generation"
+            ))?;
+        }
         anyhow::ensure!(
             !self.semantic_owners.in_turn,
             "cannot access a standalone Native graph boundary during a workflow component turn; finish commit or abort first"
@@ -428,6 +436,7 @@ impl NativeProposerGraph {
         reader: &mut impl Read,
         _memory: &dyn MemoryGovernor,
         raw_metadata: Arc<MemoryLease>,
+        publication: crate::native_file_publication::NativeFileReadLease,
     ) -> anyhow::Result<NativeGraphExecutionState> {
         anyhow::ensure!(
             std::ptr::eq(self, validated.owner),
@@ -447,6 +456,7 @@ impl NativeProposerGraph {
         );
         let nodes = physical.validate_portable_layout(&layout.components)?;
         let scope = physical.semantic_payload_scope()?.clone();
+        publication.verify_scope(&scope)?;
         let descriptor_bound = physical
             .portable_metadata_bound()?
             .checked_mul(2)
@@ -463,7 +473,7 @@ impl NativeProposerGraph {
                 "reserve Native proposer graph decoded node inventory before payload reads",
             )?;
             for node in validated_nodes {
-                states.push(node_state::NativeNodeState::read_portable(node, reader, &scope)
+                states.push(node_state::NativeNodeState::read_portable(node, reader, &scope, Some(publication.clone()))
                     .with_context(|| format!("read complete Native proposer graph semantic payload of component '{}'; restore an intact frame", component.name))?);
             }
             entries.push((component.name, states));
@@ -544,8 +554,14 @@ graph {
         ["first", "second"]
             .into_iter()
             .map(|name| {
-                let outputs =
-                    set.run_component(name, &[], &BTreeMap::new(), &BTreeMap::new(), None)?;
+                let outputs = set.run_component(
+                    name,
+                    &[],
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    None,
+                    crate::pipeline::native_component::NativeHostInputLifetime::CompletedReusable,
+                )?;
                 outputs
                     .into_iter()
                     .find(|(name, _)| name == "draw")
@@ -555,6 +571,94 @@ graph {
                     .map_err(anyhow::Error::from)
             })
             .collect()
+    }
+
+    #[test]
+    fn native_graph_boundary_refuses_active_managed_host_arena_before_capture_or_restore()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = graph(root.path())?;
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            1024 * 1024,
+            0,
+        )));
+        let manager = ProcessMemoryManager::new()?;
+        let resources = onnx_runtime_ep_cpu::CpuMemoryResources::default().with_buffer_memory(
+            onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone())?,
+        )?;
+        let scope = ProcessorAllocationScope::external_host(books.clone(), &manager)?;
+        let mut set = NativeComponentSet::load(
+            &BTreeMap::from([("first".into(), path)]),
+            &crate::keyed_weights::GraphWeightFiles::default(),
+            &crate::native_decode::NativeDecodeDevice::Cpu,
+            resources.clone(),
+            None,
+        )?;
+        set.bind_semantic_payload_scope(scope)?;
+        let saved = set.capture_execution_state()?;
+        let original = saved.semantic_contents()?;
+        let funding = set.components["first"]
+            .private_host_funding
+            .clone()
+            .context("actual managed Host funding")?;
+        let ticket = set
+            .components
+            .get_mut("first")
+            .context("actual component")?
+            .session
+            .begin_temporary_host_arena(&funding, 1)?;
+        drop(
+            set.components
+                .get_mut("first")
+                .context("actual component")?
+                .session
+                .run_in_temporary_host_arena(&ticket, &[])?,
+        );
+        let active_charge = (books.used(Tier::Host), manager.process_used(Tier::Host));
+        let error = set
+            .capture_execution_state()
+            .err()
+            .context("capture must reject the actual active private arena")?;
+        assert!(
+            format!("{error:#}").contains("original Host arena"),
+            "{error:#}"
+        );
+        let error = set.validate_execution_state(&saved).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("original Host arena"),
+            "{error:#}"
+        );
+        let error = set.restore_execution_state(&saved).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("original Host arena"),
+            "{error:#}"
+        );
+        assert_eq!(
+            (books.used(Tier::Host), manager.process_used(Tier::Host)),
+            active_charge,
+            "refused semantic operations cannot create descriptors or refund the owning frame"
+        );
+        set.components
+            .get_mut("first")
+            .context("actual component")?
+            .session
+            .finish_temporary_host_arena(ticket)?;
+        let advanced = set.capture_execution_state()?;
+        assert_ne!(
+            advanced.semantic_contents()?,
+            original,
+            "the real private run advanced RNG and refused restoration did not write the old state"
+        );
+        set.validate_execution_state(&saved)?;
+        set.restore_execution_state(&saved)?;
+        let restored = set.capture_execution_state()?;
+        assert_eq!(restored.semantic_contents()?, original);
+        drop((restored, advanced, saved, set, funding, resources));
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        Ok(())
     }
 
     #[test]
@@ -711,6 +815,7 @@ graph {
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 None,
+                crate::pipeline::native_component::NativeHostInputLifetime::CompletedReusable,
             )?;
             outputs
                 .into_iter()
@@ -735,6 +840,7 @@ graph {
         let layout = serde_json::from_slice(&json)?;
         let proof =
             destination.validate_portable_layout(layout, limits, scope.memory_governor())?;
+        let publication = crate::native_file_publication::NativeFilePublication::new(&scope)?;
         let imported = destination.read_portable_payload(
             proof,
             &mut bytes.as_slice(),
@@ -743,7 +849,9 @@ graph {
                 scope.memory_governor(),
                 json.len() as u64 * 16,
             )?),
+            publication.read_lease(),
         )?;
+        publication.commit();
         destination.restore_execution_state(&imported)?;
         drop(imported);
         assert!(destination.locked_components()?.portable_funding.is_some());
@@ -791,12 +899,14 @@ graph {
                 panic!("invalid proof consumed payload")
             }
         }
+        let publication = crate::native_file_publication::NativeFilePublication::new(&scope)?;
         let error = foreign
             .read_portable_payload(
                 proof,
                 &mut NoRead,
                 scope.memory_governor(),
                 Arc::new(graph_reserve(scope.memory_governor(), 1)?),
+                publication.read_lease(),
             )
             .unwrap_err();
         assert!(format!("{error:#}").contains("another loaded head"));

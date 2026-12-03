@@ -19,11 +19,20 @@ pub(super) fn stage_host_prefix_rewind(
             .with_context(|| format!("native KV tensor '{name}' rank is below 2"))?;
         rewound.push((
             name.clone(),
-            prefix_slice(allocator, tensor, axis, target_len)
-                .with_context(|| format!("rewind native KV tensor '{name}'"))?,
+            onnx_runtime_session::PendingHostTensor::new(
+                prefix_slice(allocator, tensor, axis, target_len)
+                    .with_context(|| format!("rewind native KV tensor '{name}'"))?,
+            ),
         ));
     }
-    Ok(rewound)
+    let mut published = Vec::new();
+    published
+        .try_reserve_exact(rewound.len())
+        .context("reserve test prefix result descriptors before publishing")?;
+    for (name, tensor) in rewound {
+        published.push((name, tensor.publish()));
+    }
+    Ok(published)
 }
 
 impl DecodeBackend for NativeDecodeSession {

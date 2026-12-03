@@ -8,6 +8,12 @@ use crate::memory_authority::{
 };
 use crate::model_f32_weights::F32WeightAllocator;
 
+#[cfg(feature = "native-backend")]
+struct NativeLoadAuthority<'a> {
+    provider: Option<&'a SharedMemoryAuthorityProvider>,
+    domain: &'a DeviceCompatibilityDomain,
+}
+
 /// Typed refusal for an ORT session-worker configuration the loaded engine
 /// cannot execute safely.
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +59,7 @@ pub enum OrtSessionWorkerLoadError {
 /// state: each engine is constructed, used, and dropped on its owner thread.
 /// All allocations use the same server-supplied accounting authority.
 pub struct NativeCpuEngineWorkerFactory {
+    prepared: Option<Arc<PreparedModel>>,
     startup_sources: Option<[u8; 32]>,
     path: std::path::PathBuf,
     config: EngineConfig,
@@ -61,12 +68,19 @@ pub struct NativeCpuEngineWorkerFactory {
 
 impl NativeCpuEngineWorkerFactory {
     pub fn build_worker(&self) -> anyhow::Result<Engine> {
-        let engine = Engine::from_dir_with_memory_authority_provider(
-            &self.path,
-            self.config.clone(),
-            Arc::clone(&self.authorities),
-        )
-        .context("load an independently owned Native CPU worker")?;
+        let engine = match &self.prepared {
+            Some(prepared) => Engine::from_prepared_with_memory_authority_provider(
+                Arc::clone(prepared),
+                self.config.clone(),
+                Arc::clone(&self.authorities),
+            ),
+            None => Engine::from_dir_with_memory_authority_provider(
+                &self.path,
+                self.config.clone(),
+                Arc::clone(&self.authorities),
+            ),
+        }
+        .context("load an independently owned Native CPU worker from its shared prepared source")?;
         engine.validate_native_cpu_worker()?;
         let actual = engine.startup_source_fingerprint()?;
         anyhow::ensure!(
@@ -125,6 +139,7 @@ impl Engine {
         config.decode_backend = EngineDecodeBackend::Native;
         config.native_device = Some(crate::NativeDecodeDevice::Cpu);
         Ok(NativeCpuEngineWorkerFactory {
+            prepared: self._prepared_model.clone(),
             startup_sources: self.startup_source_fingerprint()?,
             path,
             config,
@@ -236,6 +251,7 @@ impl OrtEngineWorkerFactory {
             last_speculative_stats: SpeculativeStats::default(),
             connector: ConnectorBridge::null(),
             _shared_memory_plan: Some(Arc::clone(&self.shared_memory_plan)),
+            _prepared_model: None,
             _environment: Some(Arc::clone(&self.session_environment.environment)),
         })
     }
@@ -437,6 +453,11 @@ impl Engine {
         backend: EngineDecodeBackend,
         selection: &onnx_genai_ort::ModelPackageSelection,
     ) -> anyhow::Result<bool> {
+        // File framing/recipe admission belongs to the shared preparation
+        // front door, before ordinary package/workflow discovery.
+        if model_dir.is_file() {
+            return Ok(true);
+        }
         let selected = ModelDirectory::package_metadata(model_dir, selection)
             .context("resolve selected package metadata before workflow admission")?;
         // An authored package answers from its own metadata. Only a package
@@ -691,22 +712,157 @@ impl Engine {
         Ok(engine)
     }
 
+    /// Prepare once against the final Host/process authority. Returned opaque
+    /// capabilities can be shared by Server owner threads and worker factories.
+    pub fn prepare_model_source(
+        source: &Path,
+        config: &EngineConfig,
+        provider: Option<SharedMemoryAuthorityProvider>,
+        control: crate::ModelLoadControl,
+    ) -> anyhow::Result<Arc<PreparedModel>> {
+        let session_options = SessionOptions::default();
+        let selection = package_selection_from_session_options(
+            &session_options,
+            config.package_variant.as_deref(),
+        );
+        PreparedModel::resolve(
+            source,
+            config,
+            &session_options,
+            &selection,
+            provider.as_ref(),
+            control,
+        )
+    }
+
+    pub fn from_prepared(
+        prepared: Arc<PreparedModel>,
+        config: EngineConfig,
+    ) -> anyhow::Result<Self> {
+        Self::from_prepared_impl(prepared, config, SessionOptions::default(), false, None)
+    }
+
+    pub fn from_prepared_with_memory_authority_provider(
+        prepared: Arc<PreparedModel>,
+        config: EngineConfig,
+        provider: SharedMemoryAuthorityProvider,
+    ) -> anyhow::Result<Self> {
+        Self::from_prepared_impl(
+            prepared,
+            config,
+            SessionOptions::default(),
+            false,
+            Some(provider),
+        )
+    }
+
     fn from_dir_impl(
         model_dir: &Path,
+        config: EngineConfig,
+        session_options: SessionOptions,
+        session_options_are_programmatic: bool,
+        authority_provider: Option<SharedMemoryAuthorityProvider>,
+    ) -> anyhow::Result<Self> {
+        let selection = package_selection_from_session_options(
+            &session_options,
+            config.package_variant.as_deref(),
+        );
+        let prepared = PreparedModel::resolve(
+            model_dir,
+            &config,
+            &session_options,
+            &selection,
+            authority_provider.as_ref(),
+            crate::ModelLoadControl::uncancelled(),
+        )?;
+        Self::from_prepared_impl(
+            prepared,
+            config,
+            session_options,
+            session_options_are_programmatic,
+            authority_provider,
+        )
+    }
+
+    fn from_prepared_impl(
+        prepared: Arc<PreparedModel>,
+        config: EngineConfig,
+        session_options: SessionOptions,
+        session_options_are_programmatic: bool,
+        authority_provider: Option<SharedMemoryAuthorityProvider>,
+    ) -> anyhow::Result<Self> {
+        if let Err(cause) = prepared.validate_authority(&config, authority_provider.as_ref()) {
+            return Err(prepared.failed_load(cause));
+        }
+        #[cfg(feature = "native-backend")]
+        let config = {
+            let mut config = config;
+            if let Some(imported) = prepared.import() {
+                config.native_device = Some(imported.device.clone());
+            }
+            config
+        };
+        if let Err(cause) = prepared.checkpoint(crate::ModelLoadPhase::LoadSession) {
+            return Err(prepared.failed_load(cause));
+        }
+        let selection = package_selection_from_session_options(
+            &session_options,
+            config.package_variant.as_deref(),
+        );
+        let interpreted = if prepared.is_imported() {
+            false
+        } else {
+            match Self::decode_core_covers_declared_workflow(
+                prepared.original_source(),
+                config.decode_backend,
+                &selection,
+            ) {
+                Ok(covered) => !covered,
+                Err(cause) => return Err(prepared.failed_load(cause)),
+            }
+        };
+        // Keep the large Engine result in this frame. An enclosing fallible
+        // closure otherwise retains another set of Engine return-value slots
+        // throughout Native session construction on the actual owner thread.
+        let result = if interpreted {
+            Self::from_interpreted_dir(
+                prepared.original_source(),
+                config,
+                session_options,
+                authority_provider,
+            )
+        } else {
+            Self::from_prepared_inner(
+                Arc::clone(&prepared),
+                config,
+                session_options,
+                session_options_are_programmatic,
+                authority_provider,
+            )
+        };
+        match result {
+            Ok(mut engine) => {
+                if let Err(cause) = prepared.checkpoint(crate::ModelLoadPhase::PublishModel) {
+                    // Session consumers must retire before the final source /
+                    // cache owner can report a failed cleanup or release Disk.
+                    drop(engine);
+                    return Err(prepared.failed_load(cause));
+                }
+                engine._prepared_model = Some(prepared);
+                Ok(engine)
+            }
+            Err(cause) => Err(prepared.failed_load(cause)),
+        }
+    }
+
+    fn from_prepared_inner(
+        prepared: Arc<PreparedModel>,
         mut config: EngineConfig,
         mut session_options: SessionOptions,
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<Self> {
-        let model_directory = {
-            let _span = onnx_genai_ort::prof_span!("engine.resolve_model_directory");
-            let package_selection = package_selection_from_session_options(
-                &session_options,
-                config.package_variant.as_deref(),
-            );
-            ModelDirectory::load_with_package_selection(model_dir, &package_selection)
-                .map_err(|e| anyhow::anyhow!("Failed to resolve model directory: {e}"))?
-        };
+        let model_directory = prepared.model_directory().clone();
         let operator_vram_limit = config.limits.vram_limit;
         let metadata_hints = load_model_metadata_hints(&model_directory.model_path)?;
         report_metadata_hint_warnings(&metadata_hints);
@@ -728,7 +884,18 @@ impl Engine {
             &metadata_hints,
             session_options_are_programmatic,
         )?;
-        let metadata = load_inference_metadata(&model_directory)?;
+        let metadata = {
+            #[cfg(feature = "native-backend")]
+            if let Some(imported) = prepared.import() {
+                imported.metadata.clone()
+            } else {
+                load_inference_metadata(&model_directory)?
+            }
+            #[cfg(not(feature = "native-backend"))]
+            {
+                load_inference_metadata(&model_directory)?
+            }
+        };
         let decode_backend = {
             let _span = onnx_genai_ort::prof_span!("engine.resolve_decode_backend");
             resolve_decode_backend(
@@ -768,8 +935,11 @@ impl Engine {
                     metadata_hints,
                     metadata,
                     native_device,
-                    authority_provider.as_ref(),
-                    &domain,
+                    NativeLoadAuthority {
+                        provider: authority_provider.as_ref(),
+                        domain: &domain,
+                    },
+                    &prepared,
                 );
                 return if startup_lora {
                     result.context("load explicit startup LoRA files on the proved Native CPU decoder; repair the named source/target or memory policy before retrying")
@@ -790,6 +960,27 @@ impl Engine {
                 );
             }
         }
+        Self::from_ort_model_directory(
+            model_directory,
+            config,
+            session_options,
+            metadata_hints,
+            metadata,
+            authority_provider,
+        )
+    }
+
+    // Backend-specific construction lives in separate frames: Native owners
+    // must not reserve ORT session/Engine temporaries for a branch never run.
+    fn from_ort_model_directory(
+        model_directory: ModelDirectory,
+        config: EngineConfig,
+        mut session_options: SessionOptions,
+        metadata_hints: MetadataHints,
+        metadata: InferenceMetadata,
+        authority_provider: Option<SharedMemoryAuthorityProvider>,
+    ) -> anyhow::Result<Self> {
+        let decode_backend = EngineDecodeBackend::Ort;
         let domain = session_device_domain(&session_options)?;
         validate_shared_authority_limit(
             authority_provider.as_ref(),
@@ -1021,6 +1212,7 @@ impl Engine {
             sessions: HashMap::new(),
             workflow_sessions: HashMap::new(),
             workflow_session_ids: SharedSessionIds::new(),
+            _prepared_model: None,
             _environment: Some(environment),
             session: Some(session),
             #[cfg(feature = "native-backend")]
@@ -1071,9 +1263,13 @@ impl Engine {
         metadata_hints: MetadataHints,
         mut metadata: InferenceMetadata,
         native_device: crate::native_decode::NativeDecodeDevice,
-        authority_provider: Option<&SharedMemoryAuthorityProvider>,
-        authority_domain: &DeviceCompatibilityDomain,
+        authority: NativeLoadAuthority<'_>,
+        prepared: &Arc<PreparedModel>,
     ) -> anyhow::Result<Self> {
+        let NativeLoadAuthority {
+            provider: authority_provider,
+            domain: authority_domain,
+        } = authority;
         anyhow::ensure!(
             !matches!(config.speculative_mode, SpeculativeMode::DraftModel)
                 || config.draft_model.is_some(),
@@ -1131,13 +1327,9 @@ impl Engine {
         if let Some(seeded) = mtp_seeded_decoder_io(&metadata) {
             metadata.set_derived_decoder_io(seeded);
         }
-        let tokenizer = {
-            let _span = onnx_genai_ort::prof_span!("engine.tokenizer_load");
-            model_directory
-                .tokenizer_asset
-                .load()
-                .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?
-        };
+        let tokenizer = prepared
+            .tokenizer()
+            .context("load the shared prepared Native tokenizer")?;
         let fim_config =
             load_fim_config_from_model_dir(&model_directory.root, &metadata, &tokenizer)?;
         let kv_model = {
@@ -1173,31 +1365,49 @@ impl Engine {
             }
             None => governor_kv_config(None, &config)?,
         };
-        let graph_weights =
-            crate::keyed_weights::GraphWeightFiles::resolve(&model_directory.root, &metadata)?;
+        let graph_weights = match prepared.import() {
+            Some(imported) => crate::keyed_weights::GraphWeightFiles::from_prepared(imported)?,
+            None => {
+                crate::keyed_weights::GraphWeightFiles::resolve(&model_directory.root, &metadata)?
+            }
+        };
         let graph_files = graph_weights.for_graph(&model_directory.model_path)?;
         let keyed_weight_files = graph_files.map_or(&[][..], |files| files.containers.as_slice());
         // No external decoder payload may be opened by CPU planning before
         // its final Engine Host authority and process manager exist.
-        let host_planning =
-            if matches!(native_device, crate::native_decode::NativeDecodeDevice::Cpu) {
-                Some(
-                    super::governor::HostPlanningDomain::resolve(
-                        &config.limits,
-                        native_device.cuda_index(),
-                        authority_provider,
-                    )
-                    .context("resolve Native Host domain before decoder weight planning")?,
+        let host_planning = if let Some(imported) = prepared.import() {
+            Some(imported.planning.clone())
+        } else if matches!(native_device, crate::native_decode::NativeDecodeDevice::Cpu) {
+            Some(
+                super::governor::HostPlanningDomain::resolve(
+                    &config.limits,
+                    native_device.cuda_index(),
+                    authority_provider,
                 )
-            } else {
-                None
-            };
-        let fixed_mapping_admission = host_planning
-            .as_ref()
-            .map(|planning| planning.mapping_admission())
-            .transpose()
-            .context("register Native fixed Host mappings before decoder planning")?;
-        let model_weight_bytes = device_weight_package_bytes(&model_directory.model_path);
+                .context("resolve Native Host domain before decoder weight planning")?,
+            )
+        } else {
+            None
+        };
+        let fixed_mapping_admission = match prepared.import() {
+            Some(imported) => Some(Arc::clone(&imported.mapping)),
+            None => host_planning
+                .as_ref()
+                .map(|planning| planning.mapping_admission())
+                .transpose()
+                .context("register Native fixed Host mappings before decoder planning")?,
+        };
+        let model_weight_bytes = match prepared.import() {
+            // The original admitted file already includes every keyed region.
+            // The ordinary ONNX estimator adds declared external lengths, so
+            // adding that estimate would count GGUF payload storage twice.
+            Some(imported) => std::fs::metadata(&model_directory.model_path)
+                .context("measure actual prepared ONNX graph storage")?
+                .len()
+                .checked_add(imported.source.source().length())
+                .context("prepared graph plus physical GGUF storage size overflow")?,
+            None => device_weight_package_bytes(&model_directory.model_path),
+        };
         let cpu_planning = fixed_mapping_admission
             .as_ref()
             .map(|admission| {
@@ -2001,6 +2211,7 @@ impl Engine {
             last_speculative_stats: SpeculativeStats::default(),
             connector,
             _shared_memory_plan: None,
+            _prepared_model: None,
             _environment: None,
         })
     }

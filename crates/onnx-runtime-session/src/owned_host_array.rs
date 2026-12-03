@@ -536,4 +536,46 @@ mod tests {
         assert_eq!(memory.retained_bytes(), 0);
         assert!(manager.snapshot().unwrap().allocations.is_empty());
     }
+    #[test]
+    fn managed_tensor_identity_distinguishes_direct_owner_from_retained_borrowed_alias() {
+        let (allocator, manager, books, memory) = fixture(64);
+        let tensor = allocator.from_f32(&[2], &[1.25, -7.5]).unwrap();
+        let original = tensor
+            .managed_allocation_identity()
+            .expect("actual managed raw owner");
+        assert_eq!(
+            manager.snapshot().unwrap().allocations[0].identity,
+            original
+        );
+        let (owner, dtype, shape, layout) = tensor.into_shared_parts();
+        let buffer = owner.read_only_alias();
+        let borrowed = Tensor::from_borrowed_parts_with_guard(
+            owner.allocator().clone(),
+            dtype,
+            shape,
+            layout,
+            buffer,
+            Box::new(owner.clone()),
+        );
+        assert_eq!(
+            borrowed.managed_allocation_identity(),
+            None,
+            "a borrowed handle cannot claim the guard's ownership identity"
+        );
+        assert_eq!(borrowed.to_vec_f32(), [1.25, -7.5]);
+        drop(owner);
+        assert_eq!(books.used(Tier::Host), 8);
+        assert_eq!(manager.process_used(Tier::Host), 8);
+        assert_eq!(
+            manager.snapshot().unwrap().allocations[0].identity,
+            original
+        );
+        drop(borrowed);
+        assert_eq!(memory.retained_bytes(), 8);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 8);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        let unmanaged = Tensor::from_f32(&[1], &[3.]).unwrap();
+        assert_eq!(unmanaged.managed_allocation_identity(), None);
+    }
 }

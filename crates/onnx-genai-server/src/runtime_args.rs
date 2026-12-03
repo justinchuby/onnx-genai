@@ -107,6 +107,15 @@ pub struct EngineArgs {
     #[arg(long, value_name = "LIMIT", env = "ONNX_GENAI_HOST_RAM_LIMIT", value_parser = parse_limit)]
     pub host_ram_limit: Option<ResourceLimit>,
 
+    /// nxrt Disk capacity for offload and generated bare-GGUF graph/metadata
+    /// cache files. Disabled unless explicitly authorized; not a llama.cpp flag.
+    #[arg(long, value_name = "LIMIT", env = "ONNX_GENAI_DISK_SPILL_LIMIT", value_parser = parse_limit)]
+    pub disk_spill_limit: Option<ResourceLimit>,
+    /// Writable nxrt generated graph/metadata cache, independent of immutable
+    /// bare-GGUF source storage. Files still require --disk-spill-limit.
+    #[arg(long, value_name = "DIR", env = "ONNX_GENAI_GGUF_IMPORT_CACHE_DIR")]
+    pub gguf_import_cache_dir: Option<std::path::PathBuf>,
+
     /// Device the native decode backend runs on: `cpu`, `cuda`, `cuda:N`, or
     /// `auto`.
     ///
@@ -209,6 +218,12 @@ impl EngineArgs {
         }
         if let Some(limit) = self.host_ram_limit {
             config.limits.host_ram_limit = limit;
+        }
+        if let Some(limit) = self.disk_spill_limit {
+            config.limits.disk_spill_limit = Some(limit);
+        }
+        if let Some(root) = &self.gguf_import_cache_dir {
+            config.gguf_import.cache_root = root.clone();
         }
         self.apply_device(&mut config);
         // Upstream applies each scalar callback even for a currently unselected

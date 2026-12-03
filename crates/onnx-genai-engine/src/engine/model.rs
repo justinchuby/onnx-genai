@@ -156,6 +156,7 @@ pub struct Engine {
     ///
     /// Tests that exercise pre-session validation may set this to `None` so they
     /// stay model-free and do not touch the local ORT library.
+    pub(crate) _prepared_model: Option<Arc<PreparedModel>>,
     pub(crate) _environment: Option<Arc<Environment>>,
 }
 
@@ -236,6 +237,7 @@ impl Engine {
             last_speculative_stats: SpeculativeStats::default(),
             connector: ConnectorBridge::null(),
             _shared_memory_plan: None,
+            _prepared_model: None,
             _environment: None,
         })
     }

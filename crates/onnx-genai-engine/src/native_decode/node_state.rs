@@ -75,7 +75,8 @@ impl ValidatedNodeLayout {
 pub(crate) struct NativeNodeState {
     pub(super) path: NodeExecutionStatePath,
     pub(super) schema: String,
-    pub(super) payload: crate::ProcessorArray<u8>,
+    pub(super) payload:
+        crate::native_file_publication::NativeFilePayload<crate::ProcessorArray<u8>>,
 }
 impl NativeNodeState {
     pub(crate) fn descriptor_bytes(&self) -> anyhow::Result<u64> {
@@ -108,19 +109,23 @@ impl NativeNodeState {
         layout: ValidatedNodeLayout,
         reader: &mut impl Read,
         scope: &crate::ProcessorAllocationScope,
+        publication: Option<crate::native_file_publication::NativeFileReadLease>,
     ) -> anyhow::Result<Self> {
         let length = usize::try_from(layout.bytes).context(
             "Native semantic-state payload exceeds address space; restore a smaller file",
         )?;
-        let mut payload = scope.allocate::<u8>(length, crate::ProcessorAllocationRole::SemanticState)
-            .context("admit imported Native semantic-state payload against its Host/process owner before reading")?;
+        let mut payload = crate::processor_memory::PendingProcessorArray::new(scope.allocate::<u8>(length, crate::ProcessorAllocationRole::SemanticState)
+            .context("admit imported Native semantic-state payload against its Host/process owner before reading")?);
         reader
             .read_exact(payload.as_mut_slice())
             .context("read complete Native semantic-state payload; restore an intact file")?;
         Ok(Self {
             path: layout.path,
             schema: layout.schema,
-            payload,
+            payload: crate::native_file_publication::NativeFilePayload::new(
+                payload.publish(),
+                publication,
+            ),
         })
     }
 
@@ -137,7 +142,10 @@ impl NativeNodeState {
         Ok(Self {
             path: self.path.clone(),
             schema,
-            payload: self.payload.try_clone()?,
+            payload: crate::native_file_publication::NativeFilePayload::new(
+                self.payload.try_clone()?,
+                None,
+            ),
         })
     }
 }
@@ -248,6 +256,13 @@ pub(crate) fn capture(
     session: &mut InferenceSession,
     scope: &crate::ProcessorAllocationScope,
 ) -> anyhow::Result<Vec<NativeNodeState>> {
+    capture_with_purpose(session, scope, super::NativeSnapshotPurpose::Independent)
+}
+fn capture_with_purpose(
+    session: &mut InferenceSession,
+    scope: &crate::ProcessorAllocationScope,
+    purpose: super::NativeSnapshotPurpose,
+) -> anyhow::Result<Vec<NativeNodeState>> {
     let inventory = capture_inventory(session)?;
     let mut result = reserve_entries(inventory.count)?;
     session
@@ -256,11 +271,16 @@ pub(crate) fn capture(
                 state.portable_len(),
                 crate::ProcessorAllocationRole::SemanticState,
             )?;
+            if matches!(purpose, super::NativeSnapshotPurpose::InstallationUndo) {
+                // This is a newly allocated private serialized copy, never the
+                // old kernel/live owner. Preserve its strong retirement on success too.
+                payload.require_backing_release();
+            }
             state.write_portable(payload.as_mut_slice())?;
             result.push(NativeNodeState {
                 path: node.clone(),
                 schema: copy_schema(state.portable_schema())?,
-                payload,
+                payload: crate::native_file_publication::NativeFilePayload::new(payload, None),
             });
             Ok(())
         })
@@ -340,7 +360,7 @@ pub(crate) fn capture_initial(
             states.push(NativeNodeState {
                 path: node.clone(),
                 schema: copy_schema(state.portable_schema())?,
-                payload,
+                payload: crate::native_file_publication::NativeFilePayload::new(payload, None),
             });
             Ok(())
         })
@@ -384,9 +404,12 @@ impl NativeDecodeSession {
     pub(crate) fn node_state_payload_bytes(&mut self) -> anyhow::Result<u64> {
         payload_bytes(&mut self.session)
     }
-    pub(crate) fn capture_node_states(&mut self) -> anyhow::Result<Vec<NativeNodeState>> {
+    pub(crate) fn capture_node_states(
+        &mut self,
+        purpose: super::NativeSnapshotPurpose,
+    ) -> anyhow::Result<Vec<NativeNodeState>> {
         let scope = self.semantic_payload_scope()?.clone();
-        capture(&mut self.session, &scope)
+        capture_with_purpose(&mut self.session, &scope, purpose)
     }
     pub(crate) fn validate_node_states(&mut self, saved: &[NativeNodeState]) -> anyhow::Result<()> {
         validate(&mut self.session, saved)
@@ -482,7 +505,7 @@ mod tests {
             let layout = states[0].layout();
             let validated = ValidatedNodeLayout::new(&layout, &states[0].path, &states[0].schema)?;
             let imported =
-                NativeNodeState::read_portable(validated, &mut states[0].payload(), &scope)?;
+                NativeNodeState::read_portable(validated, &mut states[0].payload(), &scope, None)?;
             assert!(
                 Arc::ptr_eq(&imported.path.graphs, &states[0].path.graphs),
                 "portable import must retain the loaded immutable lexical path Arc"

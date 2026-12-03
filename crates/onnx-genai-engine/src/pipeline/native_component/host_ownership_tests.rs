@@ -12,6 +12,16 @@ fn loaded() -> anyhow::Result<(
     Arc<LedgerGovernor>,
     tempfile::TempDir,
 )> {
+    let (set, manager, books, root, _) = loaded_with_memory()?;
+    Ok((set, manager, books, root))
+}
+fn loaded_with_memory() -> anyhow::Result<(
+    NativeComponentSet,
+    ProcessMemoryManager,
+    Arc<LedgerGovernor>,
+    tempfile::TempDir,
+    CpuBufferMemory,
+)> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("opaque.onnx.textproto");
     std::fs::write(
@@ -35,7 +45,7 @@ graph {
         0,
     )));
     let memory = CpuBufferMemory::governed(&manager, books.clone())?;
-    let resources = CpuMemoryResources::default().with_buffer_memory(memory)?;
+    let resources = CpuMemoryResources::default().with_buffer_memory(memory.clone())?;
     let set = NativeComponentSet::load(
         &BTreeMap::from([("opaque".into(), path)]),
         &crate::keyed_weights::GraphWeightFiles::default(),
@@ -43,7 +53,7 @@ graph {
         resources,
         None,
     )?;
-    Ok((set, manager, books, root))
+    Ok((set, manager, books, root, memory))
 }
 fn run(set: &mut NativeComponentSet) -> anyhow::Result<Value> {
     let source = Value::from_f32_slice_as(&[3., 5., 7.], &[3], DataType::Float32)?;
@@ -53,6 +63,7 @@ fn run(set: &mut NativeComponentSet) -> anyhow::Result<Value> {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
+        NativeHostInputLifetime::CompletedReusable,
     )?;
     outputs
         .into_iter()
@@ -64,7 +75,7 @@ fn run(set: &mut NativeComponentSet) -> anyhow::Result<Value> {
 #[test]
 fn real_host_output_keeps_original_provider_funding_after_executor_and_alias_drop()
 -> anyhow::Result<()> {
-    let (mut set, manager, books, root) = loaded()?;
+    let (mut set, manager, books, root, memory) = loaded_with_memory()?;
     let output = run(&mut set)?;
     assert_eq!(output.to_vec_f32_lossy()?, [3., 5., 7.]);
     assert_eq!(set.run_count, 1);
@@ -78,13 +89,18 @@ fn real_host_output_keeps_original_provider_funding_after_executor_and_alias_dro
     drop(set);
     drop(root);
     assert_eq!(alias.to_vec_f32_lossy()?, [3., 5., 7.]);
-    assert_eq!(
-        books.used(Tier::Host),
-        12,
-        "only the actual retained tensor payload remains"
-    );
+    assert_eq!(books.used(Tier::Host), 36);
+    assert_eq!(manager.process_used(Tier::Host), 36);
+    assert_eq!(memory.retained_bytes(), 24);
+    assert_eq!(memory.trim_idle(u64::MAX)?, 24);
+    assert_eq!(alias.to_vec_f32_lossy()?, [3., 5., 7.]);
+    assert_eq!(books.used(Tier::Host), 12);
     assert_eq!(manager.process_used(Tier::Host), 12);
     drop(alias);
+    assert_eq!(books.used(Tier::Host), 12);
+    assert_eq!(manager.process_used(Tier::Host), 12);
+    assert_eq!(memory.retained_bytes(), 12);
+    assert_eq!(memory.trim_idle(u64::MAX)?, 12);
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
     assert!(manager.snapshot()?.allocations.is_empty());
@@ -123,7 +139,7 @@ fn actual_host_input_admission_denies_before_forward_and_retries_same_executor()
 #[test]
 fn host_strided_output_gathers_through_its_original_allocator_and_retains_it() -> anyhow::Result<()>
 {
-    let (set, manager, books, _root) = loaded()?;
+    let (set, manager, books, _root, memory) = loaded_with_memory()?;
     let allocator = set.components["opaque"].session.host_tensor_allocator()?;
     let mut tensor = allocator.from_f32(&[2, 3], &[1., 2., 3., 4., 5., 6.])?;
     tensor.layout = onnx_runtime_ir::TensorLayout::strided(vec![1, 2]);
@@ -131,9 +147,18 @@ fn host_strided_output_gathers_through_its_original_allocator_and_retains_it() -
     assert_eq!(output.to_vec_f32_lossy()?, [1., 3., 5., 2., 4., 6.]);
     drop(allocator);
     drop(set);
+    assert_eq!(books.used(Tier::Host), 48);
+    assert_eq!(manager.process_used(Tier::Host), 48);
+    assert_eq!(memory.retained_bytes(), 24);
+    assert_eq!(memory.trim_idle(u64::MAX)?, 24);
+    assert_eq!(output.to_vec_f32_lossy()?, [1., 3., 5., 2., 4., 6.]);
     assert_eq!(books.used(Tier::Host), 24);
     assert_eq!(manager.process_used(Tier::Host), 24);
     drop(output);
+    assert_eq!(books.used(Tier::Host), 24);
+    assert_eq!(manager.process_used(Tier::Host), 24);
+    assert_eq!(memory.retained_bytes(), 24);
+    assert_eq!(memory.trim_idle(u64::MAX)?, 24);
     assert_eq!(books.used(Tier::Host), 0);
     assert!(manager.snapshot()?.allocations.is_empty());
     Ok(())

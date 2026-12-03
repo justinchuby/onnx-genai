@@ -3812,6 +3812,7 @@ impl WorkflowRuntime {
                         selected_outputs,
                         output_shapes,
                         observation,
+                        super::native_component::NativeHostInputLifetime::CompletedReusable,
                     )
                 }
                 #[cfg(not(feature = "native-backend"))]

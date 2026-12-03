@@ -3392,7 +3392,7 @@
           "description": "Complete target prefix-equivalence, never inferred from an absent RNG\npayload or model identity. Absence chooses actual sequential verification."
         },
         "vocab_size": {
-          "description": "Vocabulary size (rows of the token-embedding / logits table).",
+          "description": "Output vocabulary width (rows of the logits projection).\nInput embedding capacity may be larger for input-only token IDs; it is\ndeclared by the actual graph, with the tokenizer inventory recorded in\npackage.tokenizer.vocab_size rather than forcing both tables to match.",
           "format": "uint",
           "minimum": 1,
           "type": [

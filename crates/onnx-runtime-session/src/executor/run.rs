@@ -163,14 +163,6 @@ impl Executor {
         }
         let _depth_guard = DepthGuard;
         let nested = depth > 0;
-        let mut validation_submission = if nested {
-            None
-        } else {
-            match validation_submission {
-                Some(submission) => Some(submission),
-                None => Some(self.begin_device_validation_submission()?),
-            }
-        };
         self.reset_run_state()?;
 
         // Keep the setup span around shape resolution, Stage-2 restoration,
@@ -182,6 +174,17 @@ impl Executor {
         });
         let bindings = self.bind_symbols(inputs, external)?;
         self.validate_required_inputs(inputs, external)?;
+        // Reject missing/invalid inputs before issuing a default validation
+        // receipt: no kernel work exists to validate on this early failure.
+        // Binding callers retain their already-issued submission unchanged.
+        let mut validation_submission = if nested {
+            None
+        } else {
+            match validation_submission {
+                Some(submission) => Some(submission),
+                None => Some(self.begin_device_validation_submission()?),
+            }
+        };
         // Resolve shapes, restore the memoized view plan, then size and populate
         // buffers before any eager, capture, or replay execution begins.
         let decode_memo_eligible = self.decode_memo_eligible(mode, nested)
@@ -329,6 +332,18 @@ impl Executor {
     }
 
     pub(crate) fn finish_device_validation_boundary(&mut self) -> Result<()> {
+        if self.supports_synchronous_host_storage()
+            && self.provider_artifact_readiness.is_initial_unfinalized()
+            && self.pending_device_validation.is_none()
+        {
+            // No execution acquired an artifact epoch or validation receipt.
+            // Complete initializer/Host work without inventing a Pending error
+            // that could hide an earlier missing-input failure. Actual runs
+            // still finalize their actual-shape artifact epoch before dispatch.
+            self.ep.sync()?;
+            self.workspace_completion = WorkspaceCompletion::Completed;
+            return self.release_workspaces();
+        }
         let route_residency = self
             .provider_artifact_readiness
             .route_residency(self.ep.name(), self.instance_id)?;

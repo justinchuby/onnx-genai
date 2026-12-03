@@ -255,6 +255,14 @@ def main() -> None:
             return run_command([CLI, *arguments], environment, success=success)
 
         run(["version"])
+        for removed_command in ("run", "repl", "tui", "chat"):
+            rejected = run([removed_command], success=False)
+            if rejected.returncode != 2:
+                raise RuntimeError(
+                    f"removed command {removed_command!r} returned "
+                    f"{rejected.returncode}, expected CLI usage error 2: "
+                    f"{rejected.stderr}"
+                )
         run(
             [
                 "--profile-json",

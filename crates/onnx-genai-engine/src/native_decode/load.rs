@@ -297,6 +297,16 @@ impl NativeDecodeSession {
             // `MAX_WEIGHT_FOLD_ELEMS` in
             // `onnx-runtime-optimizer::constant_folding` for the tradeoff.
             .option("optimization", "basic");
+        let header_funding = options
+            .state_scope
+            .host_resource_funding()
+            .context("prepare governed Host storage for Native sibling executor headers")?;
+        builder = builder.sibling_executor_storage(
+            onnx_runtime_session::SiblingStoragePolicy::HostFunding(
+                onnx_runtime_session::HostExecutorFunding::new(header_funding)
+                    .context("validate actual Host funding for Native sibling executor headers")?,
+            ),
+        );
         if let Some(admission) = options.external_mapping_admission {
             builder = builder.external_weight_mapping_admission(admission);
         }

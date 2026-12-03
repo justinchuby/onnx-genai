@@ -237,11 +237,21 @@ impl ChatTemplate {
     }
 
     pub fn from_source(template: impl Into<String>) -> Self {
+        Self::from_source_with_special_tokens(template, None, None)
+    }
+
+    /// Construct from an admitted container's actual template and resolved
+    /// boundary-token spellings, without discovering filesystem sidecars.
+    pub fn from_source_with_special_tokens(
+        template: impl Into<String>,
+        bos_token: Option<String>,
+        eos_token: Option<String>,
+    ) -> Self {
         Self {
             template: template.into(),
             tool_template: None,
-            bos_token: None,
-            eos_token: None,
+            bos_token,
+            eos_token,
         }
     }
 
