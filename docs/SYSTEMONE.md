@@ -251,11 +251,10 @@ The small native ONNX fixture proves actual input-dependent head execution,
 not compatibility with every upstream decision model. These remain part of the
 overall compatibility work; tool execution remains delegated to external harnesses.
 
-The native `audio-preprocess@2` adapter can now be invoked repeatedly with
-component-local outputs, so separate state and question clips can retain their
-own features and valid lengths. This prerequisite does not yet admit audio at
-`/v1/systemone`: ordered audio/spoken-question metadata, transport preparation
-and broader waveform/log-mel transform support remain required.
+The v3 path invokes the native `audio-preprocess@2` adapter with
+component-local outputs, so separate state and question clips retain their own
+features and valid lengths under the authored ordered audio/spoken-question
+contract. Broader waveform/log-mel transforms still require explicit support.
 
 Encoded audio support and decoder limitations are documented in
 [audio preprocessing](AUDIO_PREPROCESSING.md#encoded-audio-formats).
