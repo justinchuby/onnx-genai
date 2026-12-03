@@ -1,0 +1,186 @@
+{
+  "schema_version": "v1.14",
+  "package": {
+    "tokenizer": {
+      "algorithm": "word_level",
+      "vocab_size": 3,
+      "artifacts": [
+        {
+          "location": "tokenizer.json"
+        }
+      ],
+      "special_tokens": {
+        "eos_token_id": [
+          2
+        ]
+      }
+    }
+  },
+  "pipeline": {
+    "workflow": {
+      "publication_mode": "commit_only",
+      "manifest": {
+        "adapter_abis": {
+          "onnx-genai.text-assembly": "1"
+        }
+      },
+      "inputs": {
+        "request.prompt": {
+          "contract": {
+            "dtype": "int64",
+            "shape": [
+              1,
+              "prompt"
+            ]
+          },
+          "role": {
+            "kind": "runtime",
+            "version": "1.0",
+            "role": "prompt_tokens"
+          },
+          "source": {
+            "kind": "request"
+          }
+        }
+      },
+      "outputs": {
+        "tokens": {
+          "contract": {
+            "dtype": "int64",
+            "shape": [
+              1,
+              "tokens"
+            ]
+          },
+          "role": "tokens",
+          "stage": "pre_adapter",
+          "family": {
+            "kind": "materialized"
+          }
+        },
+        "audio": {
+          "contract": {
+            "dtype": "float32",
+            "shape": [
+              1,
+              1,
+              1
+            ]
+          },
+          "role": "audio",
+          "stage": "pre_adapter",
+          "media": {
+            "container": "wav",
+            "encoding": "pcm_s16_le",
+            "sample_rate_hz": 24000,
+            "source_sample_rate_hz": 24000,
+            "channels": 1,
+            "delivery": "buffered"
+          },
+          "family": {
+            "kind": "materialized"
+          }
+        }
+      },
+      "components": {
+        "logits": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "logits.onnx.textproto"
+          }
+        },
+        "select": {
+          "implementation": {
+            "kind": "binding"
+          },
+          "contract": {
+            "id": "onnx-genai.token-policy",
+            "version": "1.0"
+          },
+          "ports": {
+            "inputs": {
+              "logits": {
+                "dtype": "float32",
+                "shape": [
+                  1,
+                  3
+                ]
+              }
+            },
+            "outputs": {
+              "token": {
+                "dtype": "int64",
+                "shape": [
+                  1,
+                  1
+                ]
+              }
+            }
+          }
+        },
+        "codec": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "codec.onnx.textproto"
+          }
+        },
+        "speech_text_assembly": {
+          "implementation": {
+            "kind": "adapter",
+            "abi": "onnx-genai.text-assembly",
+            "version": "1",
+            "artifact": "speech_processor.json"
+          },
+          "contract": {
+            "id": "onnx-genai.text-assembly",
+            "version": "1"
+          }
+        }
+      },
+      "steps": [
+        {
+          "kind": "invoke",
+          "component": "logits",
+          "inputs": {
+            "prompt": "request.prompt"
+          },
+          "outputs": {
+            "logits": "actual.logits"
+          }
+        },
+        {
+          "kind": "invoke",
+          "component": "select",
+          "inputs": {
+            "logits": "actual.logits"
+          },
+          "outputs": {
+            "token": "selected.token"
+          }
+        },
+        {
+          "kind": "invoke",
+          "component": "codec",
+          "inputs": {
+            "token": "selected.token"
+          },
+          "outputs": {
+            "audio": "codec.audio"
+          }
+        },
+        {
+          "kind": "emit",
+          "value": "selected.token",
+          "output": "tokens",
+          "mode": "replace"
+        },
+        {
+          "kind": "emit",
+          "value": "codec.audio",
+          "output": "audio",
+          "mode": "replace"
+        }
+      ]
+    }
+  }
+}
