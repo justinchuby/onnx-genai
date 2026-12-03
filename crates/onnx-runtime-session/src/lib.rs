@@ -54,7 +54,7 @@ pub use onnx_runtime_loader::{
 pub use plugin_provider::{PluginExecutionProvider, is_plugin_fused_node};
 pub use tensor::{
     DeviceBindingTransferStats, DeviceIoBinding, ExternalMemorySpec, HostTensorAllocator,
-    PersistentInputBacking, Tensor, cpu_allocator,
+    PendingHostTensor, PersistentInputBacking, Tensor, cpu_allocator,
 };
 /// Device-bound graph outputs, stored inline for the common fixed-output case.
 pub type DeviceBindingOutputs = smallvec::SmallVec<[Option<Tensor>; 16]>;
@@ -3236,4 +3236,4 @@ mod option_tests {
 mod host_tensor_tests;
 
 mod owned_host_array;
-pub use owned_host_array::{HostElement, OwnedHostArray};
+pub use owned_host_array::{HostElement, OwnedHostArray, PendingHostArray};
