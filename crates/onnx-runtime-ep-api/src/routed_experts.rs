@@ -318,6 +318,12 @@ impl<'a> ExpertGroup<'a> {
     pub fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
+    /// Original contribution slots in this expert's stable bucket. Borrowing
+    /// these indices lets vectorized dots consume the same routed snapshot
+    /// without copying or rebuilding a per-expert occurrence list.
+    pub fn slots(&self) -> &'a [usize] {
+        self.order
+    }
     /// Borrow this group's tasks for a token-row tile without rescanning its
     /// other tasks, copying indices, or changing global expert/slot identity.
     /// Stable buckets are ordered by original slot, so two binary searches
@@ -706,6 +712,10 @@ mod tests {
                 if let Some(tile) = tile {
                     assert_eq!(tile.expert(), group.expert());
                     assert_eq!(tile.contribution_slots(), 8);
+                    assert_eq!(
+                        tile.slots(),
+                        expected.iter().map(|(_, slot)| *slot).collect::<Vec<_>>()
+                    );
                     assert_eq!(
                         tile.iter()
                             .map(|task| (task.row, task.slot))

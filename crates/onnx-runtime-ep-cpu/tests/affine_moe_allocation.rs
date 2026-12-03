@@ -65,10 +65,20 @@ fn observed(bytes: usize, body: impl FnOnce()) -> (usize, usize) {
 
 #[test]
 fn moe_payload_allocations_are_funded_by_one_workspace() {
+    check_allocations(onnx_runtime_ir::routed_moe::OP);
+}
+
+#[test]
+fn softmax_first_snapshot_and_projection_execution_stay_in_one_workspace() {
+    check_allocations(onnx_runtime_ir::routed_moe::softmax_first::OP);
+}
+
+fn check_allocations(op: &str) {
+    let softmax_first = op == onnx_runtime_ir::routed_moe::softmax_first::OP;
     let (t, e, h, i, k) = (2usize, 128usize, 64usize, 64usize, 32usize);
     let provider = CpuExecutionProvider::new();
     for packed in [[false, false], [true, true], [true, false], [false, true]] {
-        let mut node = Node::new(NodeId(0), onnx_runtime_ir::routed_moe::OP, vec![], vec![]);
+        let mut node = Node::new(NodeId(0), op, vec![], vec![]);
         node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();
         for key in ["first_format", "down_format"] {
             node.attributes
@@ -84,8 +94,10 @@ fn moe_payload_allocations_are_funded_by_one_workspace() {
             node.attributes
                 .insert(key.into(), Attribute::Int(value as i64));
         }
-        for (key, value) in [("alpha", 1.3), ("beta", 0.2), ("limit", 7.)] {
-            node.attributes.insert(key.into(), Attribute::Float(value));
+        if !softmax_first {
+            for (key, value) in [("alpha", 1.3), ("beta", 0.2), ("limit", 7.)] {
+                node.attributes.insert(key.into(), Attribute::Float(value));
+            }
         }
         for (p, &(n, d)) in [(2 * i, h), (h, i)].iter().enumerate() {
             if packed[p] {
@@ -103,8 +115,11 @@ fn moe_payload_allocations_are_funded_by_one_workspace() {
             }
         }
         let kernel = provider.get_kernel(&node, &[], 1).unwrap();
+        if softmax_first {
+            assert!(kernel.routed_program().is_some());
+        }
         let x = vec![0.25f32; t * h];
-        let router = vec![1f32; t * e];
+        let router = vec![if softmax_first { 1. / e as f32 } else { 1. }; t * e];
         let w1 = vec![0x88u8; e * 2 * i * h / 2];
         let s1 = vec![0.125f32; e * 2 * i * h / 2];
         let z1 = vec![0x77u8; e * 2 * i * (h / 2).div_ceil(2)];
@@ -225,7 +240,7 @@ fn moe_payload_allocations_are_funded_by_one_workspace() {
             );
         }
         for _ in 0..4 {
-            let (_, payloads) = observed(k * 4, || {
+            let (calls, payloads) = observed(k * 4, || {
                 kernel
                     .execute_in_context(
                         &inputs,
@@ -237,6 +252,12 @@ fn moe_payload_allocations_are_funded_by_one_workspace() {
                     )
                     .unwrap()
             });
+            if softmax_first {
+                assert_eq!(
+                    calls, 0,
+                    "route grouping must borrow all metadata and payloads"
+                );
+            }
             assert_eq!(
                 payloads, 0,
                 "no payload-sized heap allocation during execution"

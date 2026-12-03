@@ -179,6 +179,8 @@ impl<S: Semantics> RoutedMoe<S> {
         let actual = self.actual(inputs, &outputs[0], &g)?;
         S::execute(self, &g, actual, workspace, &mut outputs[0])
     }
+}
+impl RoutedMoe {
     fn run_serial(
         &self,
         g: &Geometry,
@@ -186,7 +188,7 @@ impl<S: Semantics> RoutedMoe<S> {
         workspace: Option<WorkspaceView>,
         output: &mut TensorMut,
     ) -> Result<()> {
-        let plan = S::plan(self, g, actual.x.scratch_len(), actual.router.scratch_len())?;
+        let plan = g.plan(self.k, actual.x.scratch_len(), actual.router.scratch_len())?;
         // SAFETY: execution owner supplies exclusive Host workspace disjoint
         // from tensors. Complete binding precedes every source value read.
         unsafe {
@@ -211,32 +213,28 @@ impl<S: Semantics> RoutedMoe<S> {
                         phase_c,
                     ];
                     match (first, down) {
-                        (Bank::Affine(first), Bank::Affine(down)) => S::compute(
-                            self,
+                        (Bank::Affine(first), Bank::Affine(down)) => self.compute(
                             g,
                             (&actual.x, &actual.router),
                             (&first, &down),
                             buffers,
                             indices,
                         )?,
-                        (Bank::Affine(first), Bank::Packed(down)) => S::compute(
-                            self,
+                        (Bank::Affine(first), Bank::Packed(down)) => self.compute(
                             g,
                             (&actual.x, &actual.router),
                             (&first, &down),
                             buffers,
                             indices,
                         )?,
-                        (Bank::Packed(first), Bank::Affine(down)) => S::compute(
-                            self,
+                        (Bank::Packed(first), Bank::Affine(down)) => self.compute(
                             g,
                             (&actual.x, &actual.router),
                             (&first, &down),
                             buffers,
                             indices,
                         )?,
-                        (Bank::Packed(first), Bank::Packed(down)) => S::compute(
-                            self,
+                        (Bank::Packed(first), Bank::Packed(down)) => self.compute(
                             g,
                             (&actual.x, &actual.router),
                             (&first, &down),
@@ -249,8 +247,6 @@ impl<S: Semantics> RoutedMoe<S> {
             )
         }
     }
-}
-impl RoutedMoe {
     fn route<'a>(
         &self,
         logits: &[f32],
@@ -368,6 +364,9 @@ impl RoutedMoe {
     }
 }
 impl<S: Semantics> Kernel for RoutedMoe<S> {
+    fn routed_program(&self) -> Option<&dyn onnx_runtime_ep_api::routed_execution::RoutedProgram> {
+        S::routed_program(self)
+    }
     fn supports_strided_input(&self, index: usize) -> bool {
         index < 8
             && match index {
@@ -385,7 +384,7 @@ impl<S: Semantics> Kernel for RoutedMoe<S> {
         if g.tokens == 0 {
             return Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE));
         }
-        S::plan(self, &g, g.hidden, g.experts)?;
+        S::metadata_requirement(self, &g, g.hidden, g.experts)?;
         Ok(WorkspacePreparation::Deferred)
     }
     fn workspace_requirement_for_execution(
@@ -433,7 +432,7 @@ impl<S: Semantics> Kernel for RoutedMoe<S> {
             ));
         }
         Ok(WorkspaceExecutionPreparation::Ready(
-            S::plan(self, &g, g.hidden, g.experts)?.requirement(),
+            S::metadata_requirement(self, &g, g.hidden, g.experts)?,
         ))
     }
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
@@ -461,19 +460,24 @@ fn error(message: impl std::fmt::Display) -> EpError {
 trait Semantics: Sized + Send + Sync + 'static {
     const OP: &'static str;
     const ACTIVATION_RANKS: &'static [usize];
-    fn plan(
+    fn routed_program(
+        _config: &RoutedMoe<Self>,
+    ) -> Option<&dyn onnx_runtime_ep_api::routed_execution::RoutedProgram> {
+        None
+    }
+    fn metadata_requirement(
         config: &RoutedMoe<Self>,
         g: &Geometry,
         x_row: usize,
         router_row: usize,
-    ) -> Result<super::typed_workspace::ValueIndexWorkspace<f32, 6>>;
+    ) -> Result<WorkspaceRequirement>;
     fn requirement(
         config: &RoutedMoe<Self>,
         g: &Geometry,
         x_row: usize,
         router_row: usize,
     ) -> Result<WorkspaceRequirement> {
-        Ok(Self::plan(config, g, x_row, router_row)?.requirement())
+        Self::metadata_requirement(config, g, x_row, router_row)
     }
     fn execute(
         config: &RoutedMoe<Self>,
@@ -482,25 +486,17 @@ trait Semantics: Sized + Send + Sync + 'static {
         workspace: Option<WorkspaceView>,
         output: &mut TensorMut,
     ) -> Result<()>;
-    fn compute<A: Dot, B: Dot>(
-        config: &RoutedMoe<Self>,
-        g: &Geometry,
-        rows: (&Rows<'_>, &Rows<'_>),
-        banks: (&A, &B),
-        buffers: [&mut [f32]; 6],
-        indices: &mut [usize],
-    ) -> Result<()>;
 }
 impl Semantics for SelectedLogits {
     const OP: &'static str = OP;
     const ACTIVATION_RANKS: &'static [usize] = &[2, 3];
-    fn plan(
+    fn metadata_requirement(
         config: &RoutedMoe<Self>,
         g: &Geometry,
         x_row: usize,
         router_row: usize,
-    ) -> Result<super::typed_workspace::ValueIndexWorkspace<f32, 6>> {
-        g.plan(config.k, x_row, router_row)
+    ) -> Result<WorkspaceRequirement> {
+        Ok(g.plan(config.k, x_row, router_row)?.requirement())
     }
     fn requirement(
         config: &RoutedMoe<Self>,
@@ -539,16 +535,6 @@ impl Semantics for SelectedLogits {
             return tile.run(config, g, actual, workspace, output);
         }
         config.run_serial(g, actual, workspace, output)
-    }
-    fn compute<A: Dot, B: Dot>(
-        config: &RoutedMoe<Self>,
-        g: &Geometry,
-        rows: (&Rows<'_>, &Rows<'_>),
-        banks: (&A, &B),
-        buffers: [&mut [f32]; 6],
-        indices: &mut [usize],
-    ) -> Result<()> {
-        config.compute(g, rows, banks, buffers, indices)
     }
 }
 pub(crate) mod softmax_first;

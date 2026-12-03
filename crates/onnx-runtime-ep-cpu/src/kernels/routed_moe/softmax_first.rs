@@ -1,9 +1,14 @@
 //! Full-axis rounded probabilities, contiguous gate/up, explicit SiLU and
-//! unmasked slot-ordered combine. Resource ownership is shared with routed MoE.
+//! unmasked slot-ordered combine. One consumed snapshot owns route identity.
 use super::*;
-use crate::kernels::host_rows::TileRows;
-use crate::kernels::typed_workspace::ValueIndexWorkspace;
+use crate::kernels::{host_rows::TileRows, typed_workspace::TypedWorkspace};
+use onnx_runtime_ep_api::{
+    WorkspaceLayout,
+    routed_execution::{ProviderLocalRoutedDriver, RoutedDriver, RoutedProgram, dispatch_routed},
+    routed_experts::{ExpertRoutes, ExpertSchedule, RouteDecision},
+};
 use onnx_runtime_ir::routed_moe::softmax_first::OP;
+use std::{alloc::Layout, mem::MaybeUninit, num::NonZeroUsize};
 
 pub(crate) struct Factory;
 impl KernelFactory for Factory {
@@ -33,18 +38,273 @@ impl RoutedMoe<SoftmaxFirst> {
             semantics: SoftmaxFirst,
         })
     }
+    fn run_routed_actual(
+        &self,
+        g: &Geometry,
+        actual: Actual<'_>,
+        workspace: Option<WorkspaceView>,
+        output: &mut TensorMut,
+        driver: &mut dyn RoutedDriver,
+    ) -> Result<()> {
+        let plan = phase_plan(
+            onnx_runtime_ir::routed_moe::softmax_first::DispatchGeometry {
+                tokens: g.tokens,
+                k: self.k,
+                experts: g.experts,
+                hidden: g.hidden,
+                intermediate: g.intermediate,
+            },
+            actual.x.scratch_len(),
+            actual.router.scratch_len(),
+        )?;
+        // SAFETY: the execution owner lends exclusive live Host workspace,
+        // disjoint from all tensors. Bind the complete typed plan before reads.
+        unsafe {
+            plan.with_buffers(workspace, |buffers| {
+                let first = actual
+                    .first
+                    .validate()
+                    .map_err(|e| Self::error(format!("first expert bank (inputs 2..4): {e}")))?;
+                let down = actual
+                    .down
+                    .validate()
+                    .map_err(|e| Self::error(format!("down expert bank (inputs 5..7): {e}")))?;
+                let y = match (first, down) {
+                    (Bank::Affine(first), Bank::Affine(down)) => self.compute_routes(
+                        g,
+                        (&actual.x, &actual.router),
+                        (&first, &down),
+                        buffers,
+                        driver,
+                    )?,
+                    (Bank::Affine(first), Bank::Packed(down)) => self.compute_routes(
+                        g,
+                        (&actual.x, &actual.router),
+                        (&first, &down),
+                        buffers,
+                        driver,
+                    )?,
+                    (Bank::Packed(first), Bank::Affine(down)) => self.compute_routes(
+                        g,
+                        (&actual.x, &actual.router),
+                        (&first, &down),
+                        buffers,
+                        driver,
+                    )?,
+                    (Bank::Packed(first), Bank::Packed(down)) => self.compute_routes(
+                        g,
+                        (&actual.x, &actual.router),
+                        (&first, &down),
+                        buffers,
+                        driver,
+                    )?,
+                };
+                // Driver failure, skip, invalid partitions and unwind never publish Y.
+                super::super::write_dense_f32(output, y)
+            })
+        }
+    }
+    fn compute_routes<'a, A: Dot, B: Dot>(
+        &self,
+        g: &Geometry,
+        rows: (&Rows<'_>, &Rows<'_>),
+        banks: (&A, &B),
+        buffers: Buffers<'a>,
+        driver: &mut dyn RoutedDriver,
+    ) -> Result<&'a [f32]> {
+        let Buffers {
+            values: [y, x_scratch, router_scratch, up, exponential, activated],
+            decisions,
+            order,
+            counts,
+            starts,
+            active,
+        } = buffers;
+        let (x, router) = rows;
+        // Candidate IDs are dead when TopK finishes; the same region becomes
+        // the grouping counts/cursors. No second selected/weight authority.
+        for (expert, candidate) in counts.iter_mut().enumerate() {
+            *candidate = expert;
+        }
+        for row in 0..g.tokens {
+            let probabilities = router.get(row, router_scratch)?;
+            let compare = |&a: &usize, &b: &usize| {
+                crate::kernels::selection::topk_order(
+                    probabilities[a],
+                    probabilities[b],
+                    a,
+                    b,
+                    true,
+                )
+            };
+            if self.k < g.experts {
+                counts.select_nth_unstable_by(self.k - 1, compare);
+            }
+            counts[..self.k].sort_unstable_by(compare);
+            for (rank, &expert) in counts[..self.k].iter().enumerate() {
+                decisions[row * self.k + rank].write(RouteDecision {
+                    expert,
+                    weight: probabilities[expert],
+                });
+            }
+        }
+        // SAFETY: complete k-wide rows initialized every decision above. On an
+        // earlier error this conversion is never reached; elements are Copy.
+        let decisions = unsafe {
+            std::slice::from_raw_parts(decisions.as_ptr().cast::<RouteDecision>(), decisions.len())
+        };
+        // SoftmaxFirst has no activity mask: zero and NaN weights remain tasks.
+        let routes = ExpertRoutes::group(
+            decisions,
+            order,
+            counts,
+            starts,
+            active,
+            NonZeroUsize::new(self.k).expect("parsed positive k"),
+        )?;
+        let (first, down) = banks;
+        let reuse_first = A::REUSES_DECODED_BLOCKS && g.tokens > 1 && x.scratch_len() == 0;
+        let reuse_down = B::REUSES_DECODED_BLOCKS && g.tokens > 1;
+        let mut execute = |schedule: ExpertSchedule<'_>| {
+            let mut decode = [0f32; 256];
+            for subset in schedule.subsets() {
+                for group in subset.groups() {
+                    let expert = group.expert();
+                    if reuse_first {
+                        let repeated = TileRows::Repeated {
+                            rows: x,
+                            repeat: self.k,
+                            width: g.hidden,
+                        };
+                        let sums = &mut exponential[..group.len()];
+                        for col in 0..g.intermediate {
+                            first.dot_many(
+                                expert * g.inter2 + col,
+                                &repeated,
+                                group.slots(),
+                                sums,
+                                &mut decode,
+                            )?;
+                            for (task, &sum) in group.iter().zip(sums.iter()) {
+                                activated[task.slot * g.intermediate + col] = -sum;
+                            }
+                            first.dot_many(
+                                expert * g.inter2 + g.intermediate + col,
+                                &repeated,
+                                group.slots(),
+                                sums,
+                                &mut decode,
+                            )?;
+                            for (task, &sum) in group.iter().zip(sums.iter()) {
+                                up[task.slot * g.intermediate + col] = sum;
+                            }
+                        }
+                    } else {
+                        for task in group.iter() {
+                            let token = x.get(task.row, x_scratch)?;
+                            for col in 0..g.intermediate {
+                                let offset = task.slot * g.intermediate + col;
+                                let gate = first.dot(expert * g.inter2 + col, token, &mut decode);
+                                activated[offset] = -gate;
+                                up[offset] = first.dot(
+                                    expert * g.inter2 + g.intermediate + col,
+                                    token,
+                                    &mut decode,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // One full-axis barrier: the complete length decides whether Exp
+            // uses SIMD_MIN_LEN or its scalar path. Preserve that choice across
+            // all partitions/groups; masked-tail handling is not the boundary.
+            crate::kernels::simd_activations::exp_f32_slice(activated, exponential);
+            for ((act, &exp), &up) in activated.iter_mut().zip(exponential.iter()).zip(up.iter()) {
+                *act = (-*act / (1.0 + exp)) * up;
+            }
+            // Up is dead. One R-entry column retains contribution-slot order,
+            // including cancellation, signed zero and 0 * NaN behavior.
+            let weighted = &mut up[..decisions.len()];
+            for col in 0..g.hidden {
+                for subset in schedule.subsets() {
+                    for group in subset.groups() {
+                        let expert = group.expert();
+                        if reuse_down {
+                            let rows = TileRows::Dense {
+                                values: activated,
+                                width: g.intermediate,
+                            };
+                            let sums = &mut exponential[..group.len()];
+                            down.dot_many(
+                                expert * g.hidden + col,
+                                &rows,
+                                group.slots(),
+                                sums,
+                                &mut decode,
+                            )?;
+                            for (task, &sum) in group.iter().zip(sums.iter()) {
+                                weighted[task.slot] = sum * task.weight;
+                            }
+                        } else {
+                            for task in group.iter() {
+                                let start = task.slot * g.intermediate;
+                                weighted[task.slot] = down.dot(
+                                    expert * g.hidden + col,
+                                    &activated[start..start + g.intermediate],
+                                    &mut decode,
+                                ) * task.weight;
+                            }
+                        }
+                    }
+                }
+                for (row, slots) in weighted.chunks_exact(self.k).enumerate() {
+                    y[row * g.hidden + col] = slots.iter().fold(0.0, |sum, &value| sum + value);
+                }
+            }
+            Ok(())
+        };
+        dispatch_routed(&routes, &mut execute, driver)?;
+        Ok(y)
+    }
 }
-
+impl RoutedProgram for RoutedMoe<SoftmaxFirst> {
+    fn execute_routed(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
+        driver: &mut dyn RoutedDriver,
+    ) -> Result<()> {
+        let metadata: smallvec::SmallVec<[_; 8]> = inputs
+            .iter()
+            .map(|v| TensorMetadata::new(v.dtype, v.shape, !v.is_absent()))
+            .collect();
+        let facts: smallvec::SmallVec<[_; 1]> =
+            outputs.iter().map(OutputMetadata::from_view).collect();
+        let g = Geometry::new(self, &metadata, &facts)?;
+        if g.tokens == 0 {
+            self.validate_empty(inputs, &outputs[0], &g)?;
+            let routes = ExpertRoutes::empty(self.k)?;
+            return dispatch_routed(&routes, &mut |_| Ok(()), driver);
+        }
+        let actual = self.actual(inputs, &outputs[0], &g)?;
+        self.run_routed_actual(&g, actual, context.workspace(), &mut outputs[0], driver)
+    }
+}
 impl Semantics for SoftmaxFirst {
     const OP: &'static str = OP;
     const ACTIVATION_RANKS: &'static [usize] = &[2];
-    fn plan(
+    fn routed_program(config: &RoutedMoe<Self>) -> Option<&dyn RoutedProgram> {
+        Some(config)
+    }
+    fn metadata_requirement(
         config: &RoutedMoe<Self>,
         g: &Geometry,
         x_row: usize,
         router_row: usize,
-    ) -> Result<ValueIndexWorkspace<f32, 6>> {
-        phase_plan(
+    ) -> Result<WorkspaceRequirement> {
+        Ok(phase_plan(
             onnx_runtime_ir::routed_moe::softmax_first::DispatchGeometry {
                 tokens: g.tokens,
                 k: config.k,
@@ -54,8 +314,8 @@ impl Semantics for SoftmaxFirst {
             },
             x_row,
             router_row,
-            [&config.first, &config.down],
-        )
+        )?
+        .requirement())
     }
     fn execute(
         config: &RoutedMoe<Self>,
@@ -64,221 +324,98 @@ impl Semantics for SoftmaxFirst {
         workspace: Option<WorkspaceView>,
         output: &mut TensorMut,
     ) -> Result<()> {
-        config.run_serial(g, actual, workspace, output)
+        config.run_routed_actual(g, actual, workspace, output, &mut ProviderLocalRoutedDriver)
     }
-    fn compute<A: Dot, B: Dot>(
-        config: &RoutedMoe<Self>,
-        g: &Geometry,
-        rows: (&Rows<'_>, &Rows<'_>),
-        banks: (&A, &B),
-        buffers: [&mut [f32]; 6],
-        indices: &mut [usize],
-    ) -> Result<()> {
-        let [
-            y,
-            x_scratch,
-            router_scratch,
-            up_and_weights,
-            exponential,
-            activated,
-        ] = buffers;
-        let routes = g.tokens * config.k;
-        let (up, weights) = up_and_weights.split_at_mut(activated.len());
-        let (candidates, rest) = indices.split_at_mut(g.experts);
-        let (selected, grouped) = rest.split_at_mut(routes);
-        for (id, index) in candidates.iter_mut().enumerate() {
-            *index = id;
-        }
-        let (x, router) = rows;
-        let (first, down) = banks;
-        let mut decode = [0f32; 256];
-        for row in 0..g.tokens {
-            let probabilities = router.get(row, router_scratch)?;
-            let order = |&a: &usize, &b: &usize| {
-                crate::kernels::selection::topk_order(
-                    probabilities[a],
-                    probabilities[b],
-                    a,
-                    b,
-                    true,
-                )
-            };
-            if config.k < g.experts {
-                candidates.select_nth_unstable_by(config.k - 1, order);
-            }
-            candidates[..config.k].sort_unstable_by(order);
+}
 
-            for (slot, &expert) in candidates[..config.k].iter().enumerate() {
-                let occurrence = row * config.k + slot;
-                selected[occurrence] = expert;
-                weights[occurrence] = probabilities[expert];
+struct Plan {
+    values: TypedWorkspace<f32, 6>,
+    layout: WorkspaceLayout<4>,
+    experts: usize,
+}
+struct Buffers<'a> {
+    values: [&'a mut [f32]; 6],
+    decisions: &'a mut [MaybeUninit<RouteDecision>],
+    order: &'a mut [MaybeUninit<usize>],
+    counts: &'a mut [usize],
+    starts: &'a mut [usize],
+    active: &'a mut [usize],
+}
+impl Plan {
+    fn requirement(&self) -> WorkspaceRequirement {
+        WorkspaceRequirement {
+            capacity: onnx_runtime_ep_api::CapacityRange::exact(self.layout.bytes() as u64),
+            alignment: self.layout.alignment(),
+            ..WorkspaceRequirement::NONE
+        }
+    }
+    /// # Safety
+    /// Caller proves exclusive live Host backing, disjoint from tensors, for
+    /// the entire callback. Complete layout binding precedes all initialization.
+    unsafe fn with_buffers<R>(
+        &self,
+        workspace: Option<WorkspaceView>,
+        body: impl for<'a> FnOnce(Buffers<'a>) -> Result<R>,
+    ) -> Result<R> {
+        let [values, decisions, order, indices] =
+            self.layout.bind(workspace).map_err(|e| error_for(OP, e))?;
+        unsafe fn uninitialized<'a, T>(view: WorkspaceView) -> &'a mut [MaybeUninit<T>] {
+            let pointer = if view.bytes() == 0 {
+                std::ptr::NonNull::<MaybeUninit<T>>::dangling().as_ptr()
+            } else {
+                view.ptr().0.cast::<MaybeUninit<T>>()
+            };
+            // SAFETY: outer typed layout proves size/alignment; the caller of
+            // with_buffers supplies lifetime and exclusive disjoint backing.
+            unsafe {
+                std::slice::from_raw_parts_mut(pointer, view.bytes() / std::mem::size_of::<T>())
             }
         }
-        let reuse_first = A::REUSES_DECODED_BLOCKS && g.tokens > 1 && x.scratch_len() == 0;
-        let reuse_down = B::REUSES_DECODED_BLOCKS && g.tokens > 1;
-        let grouped = if reuse_first || reuse_down {
-            grouped
-        } else {
-            &mut []
+        // SAFETY: every region has its exact typed Layout and is disjoint.
+        let (decisions, order, indices) = unsafe {
+            (
+                uninitialized(decisions),
+                uninitialized(order),
+                uninitialized::<usize>(indices),
+            )
         };
-        let groups = ExpertGroups::new(selected, grouped, candidates);
-        if reuse_first {
-            let repeated = TileRows::Repeated {
-                rows: x,
-                repeat: config.k,
-                width: g.hidden,
-            };
-            for (expert, occurrences) in groups.iter() {
-                let sums = &mut exponential[..occurrences.len()];
-                for col in 0..g.intermediate {
-                    first.dot_many(
-                        expert * g.inter2 + col,
-                        &repeated,
-                        occurrences,
-                        sums,
-                        &mut decode,
-                    )?;
-                    for (&occurrence, &sum) in occurrences.iter().zip(sums.iter()) {
-                        activated[occurrence * g.intermediate + col] = -sum;
-                    }
-                    first.dot_many(
-                        expert * g.inter2 + g.intermediate + col,
-                        &repeated,
-                        occurrences,
-                        sums,
-                        &mut decode,
-                    )?;
-                    for (&occurrence, &sum) in occurrences.iter().zip(sums.iter()) {
-                        up[occurrence * g.intermediate + col] = sum;
-                    }
-                }
-            }
-        } else {
-            for row in 0..g.tokens {
-                let token = x.get(row, x_scratch)?;
-                for slot in 0..config.k {
-                    let occurrence = row * config.k + slot;
-                    let expert = selected[occurrence];
-                    for col in 0..g.intermediate {
-                        let offset = occurrence * g.intermediate + col;
-                        let gate = first.dot(expert * g.inter2 + col, token, &mut decode);
-                        // Negation is exact, including signed zero; retain this as
-                        // the numerator's reversible representation across Exp.
-                        activated[offset] = -gate;
-                        up[offset] =
-                            first.dot(expert * g.inter2 + g.intermediate + col, token, &mut decode);
-                    }
-                }
-            }
+        for value in indices.iter_mut() {
+            value.write(0);
         }
-        // Use exactly the full source tensor's Exp length and SIMD tail. A
-        // per-expert scalar Exp would change arithmetic on AVX2 hosts.
-        crate::kernels::simd_activations::exp_f32_slice(activated, exponential);
-        for ((act, &exp), &up) in activated.iter_mut().zip(exponential.iter()).zip(up.iter()) {
-            *act = (-*act / (1.0 + exp)) * up;
+        // SAFETY: all index words were initialized above; no usize storage is
+        // reinterpreted as RouteDecision (its separate region remains uninit).
+        let indices = unsafe {
+            std::slice::from_raw_parts_mut(indices.as_mut_ptr().cast::<usize>(), indices.len())
+        };
+        let (counts, rest) = indices.split_at_mut(self.experts);
+        let (starts, active) = rest.split_at_mut(self.experts + 1);
+        // SAFETY: checked outer layout and original Host loan cover float region.
+        unsafe {
+            self.values.with_buffers(Some(values), |values| {
+                body(Buffers {
+                    values,
+                    decisions,
+                    order,
+                    counts,
+                    starts,
+                    active,
+                })
+            })
         }
-        if reuse_down {
-            let rows = TileRows::Dense {
-                values: activated,
-                width: g.intermediate,
-            };
-            // Up is dead after activation. Reuse its first R values for one
-            // output column, then reduce in the original selected-slot order.
-            let weighted = &mut up[..routes];
-            for col in 0..g.hidden {
-                for (expert, occurrences) in groups.iter() {
-                    let sums = &mut exponential[..occurrences.len()];
-                    down.dot_many(
-                        expert * g.hidden + col,
-                        &rows,
-                        occurrences,
-                        sums,
-                        &mut decode,
-                    )?;
-                    for (&occurrence, &sum) in occurrences.iter().zip(sums.iter()) {
-                        weighted[occurrence] = sum * weights[occurrence];
-                    }
-                }
-                for (row, slots) in weighted.chunks_exact(config.k).enumerate() {
-                    y[row * g.hidden + col] = slots.iter().fold(0.0, |sum, &value| sum + value);
-                }
-            }
-        } else {
-            for (row, output) in y.chunks_exact_mut(g.hidden).enumerate() {
-                for slot in 0..config.k {
-                    let occurrence = row * config.k + slot;
-                    let expert = selected[occurrence];
-                    let start = occurrence * g.intermediate;
-                    let act = &activated[start..start + g.intermediate];
-                    for (col, sum) in output.iter_mut().enumerate() {
-                        // No threshold/mask: zero probability must still multiply
-                        // NaN. ReduceSum starts at +0 and visits selected slots.
-                        *sum += down.dot(expert * g.hidden + col, act, &mut decode)
-                            * weights[occurrence];
-                    }
-                }
-            }
-        }
-        debug_assert_eq!(selected.len(), routes);
-        Ok(())
-    }
-}
-
-/// Sorted occurrence IDs retain selected-slot identity while sharing decoded
-/// weight blocks. Candidate storage becomes group ends after TopK completes.
-struct ExpertGroups<'a> {
-    selected: &'a [usize],
-    order: &'a [usize],
-    ends: &'a [usize],
-}
-impl<'a> ExpertGroups<'a> {
-    fn new(selected: &'a [usize], order: &'a mut [usize], ends: &'a mut [usize]) -> Self {
-        if order.is_empty() {
-            return Self {
-                selected,
-                order,
-                ends: &[],
-            };
-        }
-        for (occurrence, value) in order.iter_mut().enumerate() {
-            *value = occurrence;
-        }
-        order.sort_unstable_by_key(|&occurrence| (selected[occurrence], occurrence));
-        let mut groups = 0;
-        for position in 1..=order.len() {
-            if position == order.len() || selected[order[position]] != selected[order[position - 1]]
-            {
-                ends[groups] = position;
-                groups += 1;
-            }
-        }
-        Self {
-            selected,
-            order,
-            ends: &ends[..groups],
-        }
-    }
-    fn iter(&self) -> impl Iterator<Item = (usize, &[usize])> {
-        let mut start = 0;
-        self.ends.iter().map(move |&end| {
-            let occurrences = &self.order[start..end];
-            start = end;
-            (self.selected[occurrences[0]], occurrences)
-        })
     }
 }
 
 pub(crate) fn admits(
     g: onnx_runtime_ir::routed_moe::softmax_first::DispatchGeometry<onnx_runtime_ir::Dim>,
-    banks: [&BankFormat; 2],
+    _banks: [&BankFormat; 2],
 ) -> bool {
-    // Compile-time admission of dynamic tokens proves only row/bank geometry.
-    // Workspace preparation binds the full concrete phase before payload reads.
+    // The optimizer's shared admission callback includes bank encodings, but
+    // this complete phase layout is bank-independent. Dynamic tokens prove
+    // only logical geometry; live preparation binds the full phase before reads.
     phase_plan(
         g.with_tokens(g.tokens.as_static().unwrap_or(1)),
         g.hidden,
         g.experts,
-        banks,
     )
     .is_ok()
 }
@@ -286,8 +423,7 @@ fn phase_plan(
     g: onnx_runtime_ir::routed_moe::softmax_first::DispatchGeometry,
     x_row: usize,
     router_row: usize,
-    banks: [&BankFormat; 2],
-) -> Result<ValueIndexWorkspace<f32, 6>> {
+) -> Result<Plan> {
     let fail = || {
         error_for(
             OP,
@@ -296,31 +432,42 @@ fn phase_plan(
     };
     let routes = g.checked_routes().ok_or_else(fail)?;
     let activated = routes.checked_mul(g.intermediate).ok_or_else(fail)?;
-    let up_and_weights = activated.checked_add(routes).ok_or_else(fail)?;
-    let grouped = g.tokens > 1
-        && banks
-            .iter()
-            .any(|bank| matches!(bank, BankFormat::Packed(_)));
     let indices = g
         .experts
-        .checked_add(routes)
-        .and_then(|v| v.checked_add(if grouped { routes } else { 0 }))
+        .checked_mul(3)
+        .and_then(|v| v.checked_add(1))
         .ok_or_else(fail)?;
-    ValueIndexWorkspace::new(
+    let values = TypedWorkspace::new(
         OP,
         [
-            ("Y staging", g.tokens * g.hidden),
+            (
+                "Y staging",
+                g.tokens.checked_mul(g.hidden).ok_or_else(fail)?,
+            ),
             ("activation row", x_row),
             ("probability row", router_row),
-            ("up projection and selected weights", up_and_weights),
+            ("up projection", activated),
             ("gate exponential phase", activated),
             ("negated gate and activated projection phase", activated),
         ],
-        (
-            "TopK candidates, selected expert IDs and grouped occurrences",
-            indices,
-        ),
-    )
+    )?;
+    let requirement = values.requirement();
+    let layout = WorkspaceLayout::new([
+        Layout::from_size_align(
+            requirement.capacity.minimum() as usize,
+            requirement.alignment,
+        )
+        .map_err(|_| fail())?,
+        Layout::array::<MaybeUninit<RouteDecision>>(routes).map_err(|_| fail())?,
+        Layout::array::<MaybeUninit<usize>>(routes).map_err(|_| fail())?,
+        Layout::array::<usize>(indices).map_err(|_| fail())?,
+    ])
+    .map_err(|e| error_for(OP, e))?;
+    Ok(Plan {
+        values,
+        layout,
+        experts: g.experts,
+    })
 }
 
 #[cfg(test)]
@@ -852,3 +999,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "softmax_first/routed_tests.rs"]
+mod routed_tests;
