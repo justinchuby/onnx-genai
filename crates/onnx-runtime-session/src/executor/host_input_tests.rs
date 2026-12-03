@@ -740,6 +740,12 @@ impl ManagedArenaFixture {
         Self::build(true)
     }
     fn build(owned_intermediate: bool) -> Self {
+        Self::build_protocol(owned_intermediate, true)
+    }
+    fn cold_symbolic() -> Self {
+        Self::build_protocol(false, false)
+    }
+    fn build_protocol(owned_intermediate: bool, warm: bool) -> Self {
         use onnx_runtime_memory_api::DeviceKey;
         use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
         let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
@@ -802,16 +808,18 @@ impl ManagedArenaFixture {
         } else {
             dynamic_session(ep.clone(), false)
         };
-        let source = Tensor::from_f32(&[3], &[-1., 2., 3.]).unwrap();
-        let inputs = [(
-            "input",
-            HostTensorRef::new(DataType::Float32, &[3], source.as_bytes()).unwrap(),
-        )];
-        for tensor in session.run_host_inputs(&inputs).unwrap() {
-            if owned_intermediate {
-                assert_eq!(tensor.to_vec_f32(), [14.]);
+        if warm {
+            let source = Tensor::from_f32(&[3], &[-1., 2., 3.]).unwrap();
+            let inputs = [(
+                "input",
+                HostTensorRef::new(DataType::Float32, &[3], source.as_bytes()).unwrap(),
+            )];
+            for tensor in session.run_host_inputs(&inputs).unwrap() {
+                if owned_intermediate {
+                    assert_eq!(tensor.to_vec_f32(), [14.]);
+                }
+                drop(crate::PendingHostTensor::new(tensor));
             }
-            drop(crate::PendingHostTensor::new(tensor));
         }
         Self {
             session,
@@ -2116,4 +2124,86 @@ fn temporary_host_arena_returned_tensor_keeps_original_provider_and_payload_cred
         (books.used(Tier::Host), manager.process_used(Tier::Host)),
         (0, 0)
     );
+}
+
+#[test]
+fn temporary_host_arena_cold_symbolic_begin_has_no_execution_and_first_run_restores_owners() {
+    use onnx_runtime_memory_api::Tier;
+    use onnx_runtime_memory_governor::MemoryGovernor;
+    let ManagedArenaFixture {
+        mut session,
+        ep,
+        memory,
+        books,
+        manager,
+        funding,
+        ..
+    } = ManagedArenaFixture::cold_symbolic();
+    assert!(
+        session
+            .exec
+            .provider_artifact_readiness
+            .is_initial_unfinalized()
+    );
+    assert_eq!(ep.observed.load(Ordering::Relaxed), 0);
+    let allocator = crate::HostTensorAllocator::new(ep.clone()).unwrap();
+    let mut original = allocator.array::<f32>(2).unwrap();
+    original.as_mut_slice().copy_from_slice(&[13., 17.]);
+    let original_pointer = original.as_slice().as_ptr();
+    let baseline = (books.used(Tier::Host), manager.process_used(Tier::Host));
+    let old_ids = arena_owner_ids(&manager);
+    let missing = session.run(&[]).unwrap_err();
+    let cause = format!("{missing:#}");
+    assert!(
+        cause.contains("input"),
+        "actual missing input must survive cleanup: {cause}"
+    );
+    assert!(
+        !cause.contains("provider artifacts are pending"),
+        "cold cleanup must not replace the original input error: {cause}"
+    );
+    assert_eq!(ep.observed.load(Ordering::Relaxed), 0);
+    assert!(
+        session.exec.pending_device_validation.is_none(),
+        "invalid inputs cannot issue an execution validation receipt"
+    );
+    assert_eq!(arena_owner_ids(&manager), old_ids);
+    assert_eq!(
+        (books.used(Tier::Host), manager.process_used(Tier::Host)),
+        baseline
+    );
+    session.validate_temporary_host_arena(&funding).unwrap();
+    assert_eq!(
+        (books.used(Tier::Host), manager.process_used(Tier::Host)),
+        baseline
+    );
+    let ticket = session.begin_temporary_host_arena(&funding, 1).unwrap();
+    assert!(
+        session
+            .exec
+            .provider_artifact_readiness
+            .is_initial_unfinalized()
+    );
+    assert_eq!(
+        ep.observed.load(Ordering::Relaxed),
+        0,
+        "begin cannot warm up by executing the model"
+    );
+    run_small_private(&mut session, &ticket);
+    assert_ne!(ep.observed.load(Ordering::Relaxed), 0);
+    assert!(
+        !session
+            .exec
+            .provider_artifact_readiness
+            .is_initial_unfinalized()
+    );
+    session.finish_temporary_host_arena(ticket).unwrap();
+    assert_eq!(arena_owner_ids(&manager), old_ids);
+    assert_eq!(
+        (books.used(Tier::Host), manager.process_used(Tier::Host)),
+        baseline
+    );
+    assert_eq!(memory.retained_bytes(), 0);
+    assert_eq!(original.as_slice().as_ptr(), original_pointer);
+    assert_eq!(original.as_slice(), [13., 17.]);
 }

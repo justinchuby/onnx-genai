@@ -447,6 +447,8 @@ fn hex(bytes: &[u8]) -> String {
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    #[cfg(test)]
+    pub(crate) model_load_observer: Option<crate::registry::ModelLoadObserver>,
     /// Default output constraint, resolved before request validation.
     pub output_constraint: Option<crate::OutputConstraintDefault>,
     /// Runtime Prometheus endpoint switch, independent of the build feature.
@@ -558,6 +560,8 @@ impl Default for ServerConfig {
     fn default() -> Self {
         let decision = onnx_genai_engine::decision::DecisionLimits::default();
         Self {
+            #[cfg(test)]
+            model_load_observer: None,
             output_constraint: None,
             endpoint_metrics: true,
             execution_metrics: Arc::new(Default::default()),
@@ -989,6 +993,20 @@ pub(crate) fn build_handle_with_authorities(
     config: &ServerConfig,
     authorities: Arc<ServerMemoryAuthorities>,
 ) -> anyhow::Result<ModelHandle> {
+    build_handle_with_authorities_and_control(
+        spec,
+        config,
+        authorities,
+        onnx_genai_engine::ModelLoadControl::uncancelled(),
+    )
+}
+
+pub(crate) fn build_handle_with_authorities_and_control(
+    spec: &ModelSpec,
+    config: &ServerConfig,
+    authorities: Arc<ServerMemoryAuthorities>,
+    control: onnx_genai_engine::ModelLoadControl,
+) -> anyhow::Result<ModelHandle> {
     let mut selected_config = config.clone();
     if let Some(preset) = &spec.preset {
         tracing::debug!(model = %spec.id, origins = ?preset.origins, "apply startup model policy");
@@ -1019,7 +1037,7 @@ pub(crate) fn build_handle_with_authorities(
         .transpose()?
         .flatten()
         .or_else(|| config.output_constraint.clone());
-    let mut handle = build_selected_handle(spec, &selected_config, authorities)?;
+    let mut handle = build_selected_handle(spec, &selected_config, authorities, control.clone())?;
     handle.output_constraint = output_constraint;
     if let Some(preset) = &spec.preset {
         if let Some(context) = preset.context {
@@ -1035,6 +1053,7 @@ pub(crate) fn build_handle_with_authorities(
             }));
         }
     }
+    control.check(onnx_genai_engine::ModelLoadPhase::PublishModel)?;
     Ok(handle)
 }
 
@@ -1053,6 +1072,7 @@ fn build_selected_handle(
     spec: &ModelSpec,
     config: &ServerConfig,
     authorities: Arc<ServerMemoryAuthorities>,
+    control: onnx_genai_engine::ModelLoadControl,
 ) -> anyhow::Result<ModelHandle> {
     let mut selected_config = config.clone();
     if spec.package_variant.is_some() {
@@ -1065,7 +1085,19 @@ fn build_selected_handle(
     };
     let model_dir = spec.path.as_ref();
     let model_id = spec.id.clone();
-    let package = if onnx_genai_ort::is_model_package_directory(model_dir) {
+    let prepared = if model_dir.is_file() {
+        Some(Engine::prepare_model_source(
+            model_dir,
+            &config.engine_config,
+            Some(Arc::clone(&authorities) as Arc<dyn onnx_genai_engine::MemoryAuthorityProvider>),
+            control.clone(),
+        )?)
+    } else {
+        None
+    };
+    let package = if let Some(prepared) = &prepared {
+        Some(prepared.model_directory().clone())
+    } else if onnx_genai_ort::is_model_package_directory(model_dir) {
         Some(
             ModelDirectory::load_with_package_selection(model_dir, &selection)
                 .context("resolve model-package variant before loading its serving contracts")?,
@@ -1076,14 +1108,27 @@ fn build_selected_handle(
     let asset_root = package
         .as_ref()
         .map_or(model_dir, |directory| directory.root.as_path());
-    let tokenizer_root = package
-        .as_ref()
-        .and_then(|directory| directory.tokenizer_asset.path.parent())
-        .unwrap_or(asset_root);
-    let prompt_contracts = load_prompt_contracts(&[asset_root, tokenizer_root])?;
+    let tokenizer_root = if prepared.is_some() {
+        asset_root
+    } else {
+        package
+            .as_ref()
+            .and_then(|directory| directory.tokenizer_asset.path.parent())
+            .unwrap_or(asset_root)
+    };
+    let prompt_contracts = if let Some(prepared) = &prepared {
+        LoadedPromptContracts {
+            chat_template: prepared.chat_template().cloned(),
+            response_template: None,
+        }
+    } else {
+        load_prompt_contracts(&[asset_root, tokenizer_root])?
+    };
     // Executor topology and request media are independent declarations: one
     // decoder can consume public audio features without becoming a composite.
-    let declared_pipeline =
+    let declared_pipeline = if prepared.is_some() {
+        None
+    } else {
         PipelineModelDirectory::load_if_declared_with_selection(model_dir, &selection)
             .with_context(|| {
                 format!(
@@ -1091,7 +1136,8 @@ fn build_selected_handle(
                     spec.id,
                     model_dir.display()
                 )
-            })?;
+            })?
+    };
     let (multimodal, composite) = match declared_pipeline {
         Some(directory)
             if directory
@@ -1144,10 +1190,13 @@ fn build_selected_handle(
     validate_preset_context(spec, model_max_context)?;
     let (tool_protocol, tool_protocol_metadata_path) =
         load_tool_protocol(model_directory.metadata_path.as_deref())?;
-    let tokenizer = model_directory
-        .tokenizer_asset
-        .load()
-        .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?;
+    let tokenizer = match &prepared {
+        Some(prepared) => prepared.tokenizer()?,
+        None => model_directory
+            .tokenizer_asset
+            .load()
+            .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?,
+    };
     let generation_defaults = None;
     let requested_max_batch = config.max_batch.unwrap_or(DEFAULT_MAX_BATCH);
     let engine_model_dir = model_dir.to_path_buf();
@@ -1156,14 +1205,24 @@ fn build_selected_handle(
     let worker_policy = config.parallel;
     let worker_count = worker_policy.get();
     let engine_model_directory = model_directory.clone();
+    let publication_prepared = prepared.clone();
     let (engine_driver, fim_config) = if worker_count == 1 {
         EngineDriver::start(
             move || {
-                let engine = Engine::from_dir_with_memory_authority_provider(
-                    &engine_model_dir,
-                    engine_config,
-                    authorities,
-                )?;
+                control.check(onnx_genai_engine::ModelLoadPhase::LoadSession)?;
+                let engine = match prepared {
+                    Some(prepared) => Engine::from_prepared_with_memory_authority_provider(
+                        prepared,
+                        engine_config,
+                        authorities,
+                    )?,
+                    None => Engine::from_dir_with_memory_authority_provider(
+                        &engine_model_dir,
+                        engine_config,
+                        authorities,
+                    )?,
+                };
+                control.check(onnx_genai_engine::ModelLoadPhase::PublishModel)?;
                 // Refuse an explicit `--max-batch > 1` the decode path cannot honor,
                 // rather than accepting it and silently falling back to per-request
                 // decoding. This runs beside the engine before readiness is reported.
@@ -1178,11 +1237,22 @@ fn build_selected_handle(
     } else {
         EngineDriver::start_workers(
             move || {
-                let engine = Engine::from_dir_with_memory_authority_provider(
-                    &engine_model_dir,
-                    engine_config.clone(),
-                    Arc::clone(&authorities) as Arc<dyn onnx_genai_engine::MemoryAuthorityProvider>,
-                )?;
+                control.check(onnx_genai_engine::ModelLoadPhase::LoadSession)?;
+                let engine = match prepared {
+                    Some(prepared) => Engine::from_prepared_with_memory_authority_provider(
+                        prepared,
+                        engine_config.clone(),
+                        Arc::clone(&authorities)
+                            as Arc<dyn onnx_genai_engine::MemoryAuthorityProvider>,
+                    )?,
+                    None => Engine::from_dir_with_memory_authority_provider(
+                        &engine_model_dir,
+                        engine_config.clone(),
+                        Arc::clone(&authorities)
+                            as Arc<dyn onnx_genai_engine::MemoryAuthorityProvider>,
+                    )?,
+                };
+                control.check(onnx_genai_engine::ModelLoadPhase::PublishModel)?;
                 enforce_requested_max_batch(&engine, configured_max_batch)?;
                 let fim_config = engine.fim_config().cloned();
                 let proposed = match engine.decode_backend() {
@@ -1215,7 +1285,7 @@ fn build_selected_handle(
     if let Some(adapters) = &engine_driver.adapters {
         adapters.initialize(config.lora_init_without_apply)?;
     }
-    Ok(ModelHandle::new(ModelHandleParts {
+    let mut handle = ModelHandle::new(ModelHandleParts {
         id: model_id,
         model_path: Arc::clone(&spec.path),
         engine: engine_driver,
@@ -1230,7 +1300,12 @@ fn build_selected_handle(
         multimodal,
         speech: None,
         image_pipeline: None,
-    }))
+    });
+    if let Some(prepared) = &publication_prepared {
+        prepared.checkpoint(onnx_genai_engine::ModelLoadPhase::PublishModel)?;
+    }
+    handle.prepared_model = publication_prepared;
+    Ok(handle)
 }
 
 fn build_pipeline_handle(

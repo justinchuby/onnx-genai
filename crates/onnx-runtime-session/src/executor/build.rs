@@ -2072,7 +2072,10 @@ impl Executor {
     ///
     /// The returned sibling runs **eager** (capture is out of scope for PR-2);
     /// letting the inlined body fold into the captured graph is PR-3.
-    pub(crate) fn build_decode_inline_sibling(&self) -> Result<Option<Self>> {
+    pub(crate) fn build_decode_inline_sibling(
+        &self,
+        storage: Option<&crate::SiblingStoragePolicy>,
+    ) -> Result<Option<crate::sibling_storage::OwnedSibling>> {
         let scans_before = default_domain_scan_count(&self.graph);
         if scans_before == 0 {
             return Ok(None);
@@ -2091,6 +2094,12 @@ impl Executor {
         let opset_imports = graph.opset_imports.clone();
         registry.infer_graph(&mut graph, &opset_imports, MergePolicy::Permissive)?;
 
+        let policy = crate::SiblingStoragePolicy::resolve(
+            storage,
+            self.ep.as_ref(),
+            self.fallback_ep.as_deref(),
+        )?;
+        let header = policy.reserve()?;
         let sibling = Self::build(
             graph,
             Arc::clone(&self.weights),
@@ -2098,7 +2107,9 @@ impl Executor {
             self.fallback_ep.clone(),
             self.execution_resources.clone(),
         )?;
-        Ok(Some(sibling))
+        Ok(Some(crate::sibling_storage::OwnedSibling::new(
+            sibling, header,
+        )))
     }
 
     /// Build a verify-dedicated sibling executor for native MTP self-speculative
@@ -2120,13 +2131,22 @@ impl Executor {
     /// sibling this is a plain structural clone, so it is available for **any**
     /// model with recurrent state (including artifacts whose recurrent `Scan` is
     /// not single-trip-inlineable).
-    pub(crate) fn build_verify_sibling(&self) -> Result<Self> {
+    pub(crate) fn build_verify_sibling(
+        &self,
+        storage: Option<&crate::SiblingStoragePolicy>,
+    ) -> Result<crate::sibling_storage::OwnedSibling> {
         let mut graph = self.graph.clone();
         // Re-resolve interior shapes on the cloned (post-placement) graph before
         // build, mirroring `build_decode_inline_sibling`'s permissive re-inference.
         let registry = InferenceRegistry::native_runtime_registry();
         let opset_imports = graph.opset_imports.clone();
         registry.infer_graph(&mut graph, &opset_imports, MergePolicy::Permissive)?;
+        let policy = crate::SiblingStoragePolicy::resolve(
+            storage,
+            self.ep.as_ref(),
+            self.fallback_ep.as_deref(),
+        )?;
+        let header = policy.reserve()?;
         let mut sibling = Self::build(
             graph,
             Arc::clone(&self.weights),
@@ -2146,7 +2166,7 @@ impl Executor {
         // hazard). Pinning keeps the sibling's scratch pointer stable for every
         // replay.
         sibling.pin_workspace_lane = true;
-        Ok(sibling)
+        Ok(crate::sibling_storage::OwnedSibling::new(sibling, header))
     }
 
     /// Place the graph on execution providers: reject incompatible graphs, run

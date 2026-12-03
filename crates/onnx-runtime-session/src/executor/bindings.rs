@@ -1711,6 +1711,41 @@ impl Executor {
     }
 
     /// Sequential topological executor.
+    pub(crate) fn visit_primary_managed_buffers<'a>(
+        &'a self,
+        visitor: &mut impl FnMut(crate::SessionBufferAllocation<'a>),
+    ) {
+        for (&value, buffer) in &self.buffers {
+            if let Some(owner) = buffer.managed_owner() {
+                visitor(crate::SessionBufferAllocation {
+                    value,
+                    name: self
+                        .graph
+                        .try_value(value)
+                        .and_then(|meta| meta.name.as_deref()),
+                    allocation: owner.identity(),
+                    buffer_bytes: buffer.len(),
+                    storage: crate::SessionBufferStorage::Resident,
+                });
+            }
+        }
+        for (&value, owner) in &self.shared_buffers {
+            let buffer = owner.buffer();
+            if let Some(managed) = buffer.managed_owner() {
+                visitor(crate::SessionBufferAllocation {
+                    value,
+                    name: self
+                        .graph
+                        .try_value(value)
+                        .and_then(|meta| meta.name.as_deref()),
+                    allocation: managed.identity(),
+                    buffer_bytes: buffer.len(),
+                    storage: crate::SessionBufferStorage::Shared,
+                });
+            }
+        }
+    }
+
     pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
         self.run_outputs(inputs)?
             .into_iter()

@@ -51,6 +51,10 @@ pub mod epcontext;
 pub mod function_inline;
 pub(crate) mod graph_builder;
 mod keyed_weights;
+mod opened_source;
+pub use opened_source::{
+    AdmittedGgufIndex, AdmittedWeightSource, OpenedWeightSource, SourceCheckError,
+};
 pub mod proto;
 pub mod weights;
 pub mod writer;

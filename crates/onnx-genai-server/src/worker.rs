@@ -624,9 +624,21 @@ impl WorkerHandle {
         let thread_id = id;
         let join = thread::Builder::new()
             .name(thread_name)
-            .spawn(
-                move || match panic::catch_unwind(AssertUnwindSafe(initialize)) {
-                    Ok(Ok((state, ready))) => {
+            .spawn(move || {
+                // State is thread-affine and can be large. Keep its single
+                // initialized owner here instead of carrying (State, Ready)
+                // through every catch_unwind return-value frame while its
+                // constructor is still running. The panic fence itself only
+                // returns the small completion/error result.
+                let mut initialized = None;
+                let completion = panic::catch_unwind(AssertUnwindSafe(|| {
+                    initialized = Some(initialize()?);
+                    Ok::<(), Error>(())
+                }));
+                match completion {
+                    Ok(Ok(())) => {
+                        let (state, ready) = initialized
+                            .expect("successful worker initializer always transfers its state");
                         thread_state.mark_healthy();
                         if ready_tx.send(Ok(ready)).is_ok() {
                             match panic::catch_unwind(AssertUnwindSafe(|| run(state))) {
@@ -656,8 +668,8 @@ impl WorkerHandle {
                             panic_message(payload),
                         )));
                     }
-                },
-            )
+                }
+            })
             .map_err(WorkerStartError::ThreadSpawn)?;
         let (join, ready) = await_initialization(ready_rx, join)?;
         Ok((
@@ -1492,12 +1504,17 @@ mod tests {
 
     #[test]
     fn initialization_error_is_returned_after_the_worker_exits() {
+        let caller_thread = thread::current().id();
+        let (dropped_tx, dropped_rx) = std_mpsc::sync_channel(1);
         let (commands, _rx) = mpsc::channel(1);
         let error = WorkerHandle::spawn(
             WorkerId::PRIMARY,
             "worker-init-error".to_string(),
             commands,
-            || Err::<((), ()), _>("fixture initialization failed"),
+            move || {
+                let _partial_state = DropThread(dropped_tx);
+                Err::<((), ()), _>("fixture initialization failed")
+            },
             |()| panic!("a failed worker must not enter its run loop"),
         )
         .expect_err("initialization failure must be returned to the caller");
@@ -1510,6 +1527,13 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "engine worker initialization failed: fixture initialization failed"
+        );
+        assert_ne!(
+            dropped_rx
+                .recv()
+                .expect("failed initialization drops its partial owner"),
+            caller_thread,
+            "error cleanup must complete on the owner thread before spawn returns"
         );
     }
 

@@ -116,6 +116,10 @@ pub fn app(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/health", get(routes::health))
         .route("/v1/health", get(routes::health))
+        .route(
+            "/tools",
+            get(routes::llama::disabled_tool_discovery).fallback(webui::serve),
+        )
         .route("/v1/realtime", ws(realtime::websocket::upgrade))
         .route("/v1/responses", post(routes::transports::responses))
         .route("/responses", post(routes::transports::responses))

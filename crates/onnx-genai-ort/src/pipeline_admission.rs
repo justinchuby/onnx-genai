@@ -877,7 +877,7 @@ fn parse_dtype(value: &str) -> Option<DataType> {
     })
 }
 
-fn dtype_name(dtype: DataType) -> &'static str {
+pub(crate) fn dtype_name(dtype: DataType) -> &'static str {
     match dtype {
         DataType::Undefined => "undefined",
         DataType::Float32 => "float32",

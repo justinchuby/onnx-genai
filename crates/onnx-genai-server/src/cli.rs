@@ -474,6 +474,8 @@ fn server_config_from_args(args: &ServeArgs) -> anyhow::Result<ServerConfig> {
     }
 
     Ok(ServerConfig {
+        #[cfg(test)]
+        model_load_observer: None,
         // Preset/Hub declarations resolve the retained child callback keys
         // after cascading; a shadowed CLI grammar must not compile first.
         output_constraint: if matches!(
@@ -2502,6 +2504,56 @@ mod tests {
                 .engine_config
                 .native_decode_batch,
             None
+        );
+    }
+
+    #[test]
+    fn serve_disk_spill_limit_is_explicit_and_reaches_shared_engine_policy() {
+        let default = TestCli::parse_from(["test", "model.gguf"]);
+        assert_eq!(
+            server_config_from_args(&default.serve)
+                .unwrap()
+                .engine_config
+                .limits
+                .disk_spill_limit,
+            None
+        );
+        let parsed = TestCli::parse_from([
+            "test",
+            "model.gguf",
+            "--backend",
+            "native",
+            "--device",
+            "cpu",
+            "--disk-spill-limit",
+            "32MiB",
+            "--gguf-import-cache-dir",
+            "/tmp/explicit-gguf-cache",
+        ]);
+        assert_eq!(
+            server_config_from_args(&parsed.serve)
+                .unwrap()
+                .engine_config
+                .limits
+                .disk_spill_limit,
+            Some(ResourceLimit::Bytes(32 * 1024 * 1024))
+        );
+        assert_eq!(
+            server_config_from_args(&parsed.serve)
+                .unwrap()
+                .engine_config
+                .gguf_import
+                .cache_root,
+            std::path::Path::new("/tmp/explicit-gguf-cache")
+        );
+        let error =
+            TestCli::try_parse_from(["test", "model.gguf", "--disk-spill-limit", "not-a-budget"])
+                .err()
+                .unwrap()
+                .to_string();
+        assert!(
+            error.contains("disk-spill-limit") && error.contains("LIMIT"),
+            "{error}"
         );
     }
 

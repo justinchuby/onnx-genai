@@ -14,6 +14,8 @@ enum Fault {
     Copy,
     ClaimAfterUpload,
     Validation,
+    SiblingValidation,
+    SiblingPanicCopy,
     AbortAfterCopy,
     SyncAfterCopy,
     ReleaseAfterCopy,
@@ -26,6 +28,7 @@ struct FaultCpu {
     allocations: AtomicUsize,
     copies: AtomicUsize,
     releases: AtomicUsize,
+    registrations: AtomicUsize,
     events: std::sync::Mutex<Vec<&'static str>>,
 }
 impl FaultCpu {
@@ -115,7 +118,9 @@ impl ExecutionProvider for FaultCpu {
     ) -> onnx_runtime_ep_api::Result<()> {
         let count = self.copies.fetch_add(1, Ordering::Relaxed);
         self.event("copy");
-        if self.fault == Fault::PanicCopy && count == 1 {
+        if (self.fault == Fault::PanicCopy && count == 1)
+            || (self.fault == Fault::SiblingPanicCopy && count == 4)
+        {
             panic!("injected initializer upload panic");
         }
         if matches!(
@@ -140,7 +145,10 @@ impl ExecutionProvider for FaultCpu {
     fn register_device_validation_owner(
         &self,
     ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::DeviceValidationRegistration> {
-        if self.fault == Fault::Validation {
+        let registration = self.registrations.fetch_add(1, Ordering::Relaxed);
+        if self.fault == Fault::Validation
+            || (self.fault == Fault::SiblingValidation && registration == 1)
+        {
             return Err(EpError::KernelFailed(
                 "injected final validation registration failure".into(),
             ));
@@ -249,6 +257,7 @@ fn resources(
             allocations: AtomicUsize::new(0),
             copies: AtomicUsize::new(0),
             releases: AtomicUsize::new(0),
+            registrations: AtomicUsize::new(0),
             events: std::sync::Mutex::new(Vec::new()),
         }),
         manager,
@@ -431,4 +440,94 @@ fn initializer_build_single_release_failure_preserves_exact_retained_subset() {
         records[0].state,
         onnx_runtime_memory_governor::ManagedAllocationState::Quarantined
     );
+}
+
+#[test]
+fn sibling_header_error_and_unwind_release_real_candidate_payload_and_retry_without_double_admission()
+ {
+    for fault in [Fault::SiblingValidation, Fault::SiblingPanicCopy] {
+        let (ep, manager, books) = resources(fault, 1024 * 1024);
+        let mut session = build(ep.clone()).unwrap();
+        let baseline = manager.process_used(Tier::Host);
+        // Five declared two-element F32 values have actual owned CPU buffers.
+        assert_eq!(baseline, 5 * 2 * std::mem::size_of::<f32>() as u64);
+        let funding = ep
+            .cpu
+            .resource_domain()
+            .unwrap()
+            .funding(DeviceKey::HOST)
+            .unwrap();
+        session.sibling_storage = Some(crate::SiblingStoragePolicy::HostFunding(
+            crate::HostExecutorFunding::new(funding).unwrap(),
+        ));
+        let before_ids: std::collections::HashSet<_> = manager
+            .snapshot()
+            .unwrap()
+            .allocations
+            .into_iter()
+            .map(|a| a.identity)
+            .collect();
+        if fault == Fault::SiblingPanicCopy {
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                session.enable_verify_sibling()
+            }))
+            .unwrap_err();
+            assert_eq!(
+                panic.downcast_ref::<&str>().copied(),
+                Some("injected initializer upload panic")
+            );
+        } else {
+            let error = session.enable_verify_sibling().unwrap_err();
+            assert!(
+                format!("{error:#}").contains("injected final validation registration failure"),
+                "{error:#}"
+            );
+        }
+        assert!(!session.verify_sibling_ready());
+        assert_eq!(
+            manager.process_used(Tier::Host),
+            baseline,
+            "{:?}",
+            manager.snapshot().unwrap()
+        );
+        assert_eq!(books.used(Tier::Host), baseline);
+        let after_ids: std::collections::HashSet<_> = manager
+            .snapshot()
+            .unwrap()
+            .allocations
+            .into_iter()
+            .map(|a| a.identity)
+            .collect();
+        assert_eq!(
+            before_ids, after_ids,
+            "failed candidate must retain the exact original live buffers"
+        );
+        assert!(session.enable_verify_sibling().unwrap());
+        let expected = baseline * 2 + std::mem::size_of::<Executor>() as u64;
+        assert_eq!(manager.process_used(Tier::Host), expected);
+        assert_eq!(books.used(Tier::Host), expected);
+        let counts = (
+            ep.allocations.load(Ordering::Relaxed),
+            ep.releases.load(Ordering::Relaxed),
+        );
+        assert!(session.enable_verify_sibling().unwrap());
+        assert_eq!(manager.process_used(Tier::Host), expected);
+        assert_eq!(
+            counts,
+            (
+                ep.allocations.load(Ordering::Relaxed),
+                ep.releases.load(Ordering::Relaxed)
+            )
+        );
+        drop(session);
+        assert_eq!(manager.process_used(Tier::Host), baseline * 2);
+        assert_eq!(books.used(Tier::Host), baseline * 2);
+        assert_eq!(
+            ep.memory.retained_bytes(),
+            baseline * 2,
+            "only completed published executors may retain payloads; failed candidates were already proved absent above"
+        );
+        assert_eq!(ep.memory.trim_idle(u64::MAX).unwrap(), baseline * 2);
+        zero(&ep, &manager, &books);
+    }
 }

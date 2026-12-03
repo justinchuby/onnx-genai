@@ -74,6 +74,7 @@ impl CpuWorkerPlan {
             });
         }
         let provider = Arc::new(CpuExecutionProvider::initialized_with_resources(resources)?);
+        let sibling_storage = crate::SiblingStoragePolicy::from_host_provider(provider.as_ref())?;
         let worker = InferenceSession::from_parts(
             self.graph.as_ref().clone(),
             Arc::clone(&self.weights),
@@ -81,6 +82,7 @@ impl CpuWorkerPlan {
             EpContextDumpConfig::default(),
             self.model_metadata.clone(),
             crate::SessionExecutionConfig {
+                sibling_storage: Some(sibling_storage),
                 providers: ExecutionProviderOrder::new(provider),
                 fallback_provider: None,
                 execution_resources: self.execution_resources.clone(),
