@@ -136,7 +136,11 @@ impl Engine {
             !prompt.is_empty(),
             "Native streaming requires a nonempty prompt; send text or at least one token ID"
         );
-        let chain = self.build_governed_processor_chain(&options, false)?;
+        let chain = self.build_governed_processor_chain(
+            &mut options,
+            false,
+            crate::text_execution::TextExecutionDemand::IfProjected,
+        )?;
         let observer = self.tool_call_observer(&tool_call_policy, &options)?;
         // Legacy per-token callbacks retain their single-token durable boundary.
         let plan = if matches!(delivery, NativeStreamDelivery::Batches(_)) && observer.is_none() {
@@ -188,6 +192,7 @@ impl Engine {
                 .native_execution(width)?),
             None => None,
         };
+        let output_scope = chain.allocation_scope().clone();
         let mut next_version = self.next_native_commit_version(id)?;
         let scheduled = self.admit_generate_request_with_scheduler(
             id,
@@ -211,6 +216,13 @@ impl Engine {
         };
         self.last_speculative_stats = SpeculativeStats::default();
         let result = (|| -> anyhow::Result<GenerateResult> {
+            let mut output_binding = Some(
+                turn.as_mut()
+                    .context("Native stream lost its initial output participant")?
+                    .turn
+                    .output_preparation()
+                    .bind(&output_scope)?,
+            );
             {
                 let native = self
                     .native_session
@@ -308,6 +320,7 @@ impl Engine {
                 // Materialize the complete replacement while physical rollback
                 // remains possible. Previous immutable history stays funded.
                 let history = self.admit_native_token_history(
+                    output_scope.clone(),
                     pending.prompt_tokens(),
                     pending.generated_tokens(),
                 )?;
@@ -319,6 +332,7 @@ impl Engine {
                     .context("Native streaming lost its admitted physical quantum")?
                     .commit()
                     .context("commit Native streaming physical state")?;
+                drop(output_binding.take());
                 self.native_sessions
                     .get_mut(&id)
                     .expect("exclusive Native quantum retains its owner")
@@ -407,6 +421,13 @@ impl Engine {
                     NativeSessionTarget::Conversation(id),
                     &context,
                 )?);
+                output_binding = Some(
+                    turn.as_mut()
+                        .context("Native stream lost its next output participant")?
+                        .turn
+                        .output_preparation()
+                        .bind(&output_scope)?,
+                );
             }
         })();
         let result = match result {
@@ -521,7 +542,7 @@ mod tests {
                 )?;
                 let values = NativeRequestInputValues::new(inputs()?);
                 let actual = engine.with_native_request_inputs(&values, |engine| {
-                    let request = request(prompt.clone(), 1, route == 0 || route == 3);
+                    let mut request = request(prompt.clone(), 1, route == 0 || route == 3);
                     match route {
                         0 | 1 => engine.generate(request),
                         2 => engine.generate_in_session(named.unwrap(), request),
@@ -542,8 +563,11 @@ mod tests {
                             )
                         }
                         6 => {
-                            let chain =
-                                engine.build_governed_processor_chain(&request.options, false)?;
+                            let chain = engine.build_governed_processor_chain(
+                                &mut request.options,
+                                false,
+                                crate::text_execution::TextExecutionDemand::IfProjected,
+                            )?;
                             let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
                             engine.generate_native_from_token_ids(
                                 &prompt,
@@ -2245,8 +2269,12 @@ mod tests {
             &prompt,
         )?;
         let before = engine.native_session.as_mut().unwrap().snapshot_past()?;
-        let options = request(prompt.clone(), 4, true).options;
-        let chain = engine.build_governed_processor_chain(&options, false)?;
+        let mut options = request(prompt.clone(), 4, true).options;
+        let chain = engine.build_governed_processor_chain(
+            &mut options,
+            false,
+            crate::text_execution::TextExecutionDemand::IfProjected,
+        )?;
         let runtime = engine.workflow.iteration_runtime(
             onnx_genai_metadata::decoder_workflow::IterationPolicy::SpeculativeBlock,
         )?;
@@ -2276,7 +2304,11 @@ mod tests {
             engine.take_committed_workflow_publications().is_empty(),
             "physical commit has not yet authorized final output"
         );
-        let history = engine.admit_native_token_history(&prompt, &staged.result().token_ids)?;
+        let history = engine.admit_native_token_history(
+            engine.processor_allocation_scope()?,
+            &prompt,
+            &staged.result().token_ids,
+        )?;
         let staged = staged.prepare_history(&history)?;
         let unrelated = other.commit()?;
         let error = staged
@@ -2304,7 +2336,7 @@ mod tests {
         for kind in [crate::NgramMapKind::Key, crate::NgramMapKind::KeyFourValues] {
             let (root, cycle) = ngram_cycle_fixture()?;
             let prompt = cycle.iter().copied().cycle().take(6).collect::<Vec<_>>();
-            let generation = request(prompt.clone(), 4, false);
+            let mut generation = request(prompt.clone(), 4, false);
             let expected = ngram_engine(root.path(), false)?.generate(generation.clone())?;
             let mut engine = ngram_engine(root.path(), false)?;
             let id = engine.default_native_session()?;
@@ -2314,8 +2346,16 @@ mod tests {
                 &prompt,
             )?;
             let identity = turn.output_authority.logical_identity();
-            let chain = engine.build_governed_processor_chain(&generation.options, false)?;
-            let initial = engine.admit_native_token_history(&prompt, &[])?;
+            let chain = engine.build_governed_processor_chain(
+                &mut generation.options,
+                false,
+                crate::text_execution::TextExecutionDemand::IfProjected,
+            )?;
+            let initial = engine.admit_native_token_history(
+                engine.processor_allocation_scope()?,
+                &prompt,
+                &[],
+            )?;
             let execution = crate::native_speculative::NativeSpeculativeExecution::ngram_map(
                 crate::NgramMapConfig::new(
                     kind,
@@ -2354,8 +2394,11 @@ mod tests {
                 "{kind:?}: {stats:?}"
             );
             assert!(engine.take_committed_workflow_publications().is_empty());
-            let history =
-                engine.admit_native_token_history(&prompt, &pending.result().token_ids)?;
+            let history = engine.admit_native_token_history(
+                engine.processor_allocation_scope()?,
+                &prompt,
+                &pending.result().token_ids,
+            )?;
             let pointer = history.as_ptr();
             let prepared =
                 NativeBufferedExecution::Speculative(Box::new(pending)).prepare_history(history)?;
@@ -2392,7 +2435,7 @@ mod tests {
         {
             let (root, cycle) = ngram_cycle_fixture()?;
             let prompt = cycle.iter().copied().cycle().take(6).collect::<Vec<_>>();
-            let generation = request(prompt.clone(), 4, true);
+            let mut generation = request(prompt.clone(), 4, true);
             let mut engine = ngram_engine(root.path(), true)?;
             let id = engine.default_native_session()?;
             let turn = NativeDecoderTurnParticipant::admit_reset(
@@ -2401,12 +2444,20 @@ mod tests {
                 &prompt,
             )?;
             let before = engine.native_session.as_mut().unwrap().snapshot_past()?;
-            let chain = engine.build_governed_processor_chain(&generation.options, false)?;
+            let chain = engine.build_governed_processor_chain(
+                &mut generation.options,
+                false,
+                crate::text_execution::TextExecutionDemand::IfProjected,
+            )?;
             let runtime = engine.workflow.iteration_runtime(
                 onnx_genai_metadata::decoder_workflow::IterationPolicy::SpeculativeBlock,
             )?;
             let mut stats = SpeculativeStats::default();
-            let initial = engine.admit_native_token_history(&prompt, &[])?;
+            let initial = engine.admit_native_token_history(
+                engine.processor_allocation_scope()?,
+                &prompt,
+                &[],
+            )?;
             let execution = crate::native_speculative::NativeSpeculativeExecution::ngram_map(
                 crate::NgramMapConfig::new(
                     kind,
@@ -2455,7 +2506,11 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            let history = engine.admit_native_token_history(&history_prompt, &wrong)?;
+            let history = engine.admit_native_token_history(
+                engine.processor_allocation_scope()?,
+                &history_prompt,
+                &wrong,
+            )?;
             let error = pending
                 .prepare_history(&history)
                 .err()

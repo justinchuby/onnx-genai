@@ -3768,7 +3768,7 @@ mod tests {
         assert_eq!(manager.process_used(Tier::Host), bytes);
         drop(workspace);
         let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
-            &tokenizer, &options, &scope,
+            &tokenizer, &options, &scope, None,
         )?
         .context("literal fixture needs its admitted publication preparation")?;
         let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(
@@ -4239,7 +4239,7 @@ mod tests {
         assert_eq!(manager.process_used(Tier::Host), bytes);
         drop(workspace);
         let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
-            &tokenizer, &options, &scope,
+            &tokenizer, &options, &scope, None,
         )?
         .context("literal fixture needs its admitted publication preparation")?;
         let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(

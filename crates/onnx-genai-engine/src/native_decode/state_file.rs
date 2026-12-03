@@ -447,11 +447,7 @@ impl NativeDecodeSession {
             snapshot_descriptors: NativeSnapshotDescriptors::Imported {
                 _funding: Arc::clone(&read_funding),
             },
-            snapshot_funding: Some(Arc::new(NativeSnapshotFunding {
-                _legacy_snapshot_quota: None,
-                _read: Some(read_funding),
-                _metadata: None,
-            })),
+            snapshot_funding: Some(NativeSnapshotFundingOwner::imported(read_funding)),
             descriptor_scope,
             newly_admitted_funding_bytes: 0,
             conditioning_identity: layout.conditioning_identity,

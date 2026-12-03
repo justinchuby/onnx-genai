@@ -131,7 +131,7 @@ disconnect cancellation and worker shutdown bound cleanup. An ordinary GET does
 not reserve a worker or impersonate a WebSocket handshake. Transport/prompt
 budgets are configurable through `ServerConfig.realtime` / `RealtimeLimits`.
 
-The native session's immutable `RealtimeTextResources` supplies one output,
+The native session's immutable `TextResources` supplies one output,
 mutable decoder-workspace and immutable program policy to both publication and
 constraint preparation. `RealtimeLimits.text` carries that same value to the
 native worker; transport text limits also read `text.output_bytes`. Defaults

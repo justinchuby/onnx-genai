@@ -1670,6 +1670,17 @@ impl Engine {
         let startup_trace = onnx_genai_ort::profile::tracing_enabled()
             .then(crate::runtime_trace::context)
             .flatten();
+        let resolved_native_proposer =
+            resolve_native_mtp_proposer_config(&metadata, &model_directory, &config)?;
+        let requires_history_replay = resolved_native_proposer
+            .as_ref()
+            .is_some_and(ResolvedMtpConfig::needs_target_history_replay);
+        let target_cpu_resources = if requires_history_replay {
+            governor.managed_cpu_memory_resources(cache_retention.clone())
+                .context("bind original Host payload ownership required by the selected historical-replay contract before loading the target")?
+        } else {
+            governor.cpu_memory_resources(cache_retention.clone())
+        };
         let native_session = {
             let _span = onnx_genai_ort::prof_span!("engine.native_session_load");
             crate::native_decode::NativeDecodeSession::load_with_resources(
@@ -1685,7 +1696,7 @@ impl Engine {
                         .map_or(&[], |plan| plan.sources()),
                     keyed_weight_files,
                     external_mapping_admission: fixed_mapping_admission.clone(),
-                    cpu_resources: governor.cpu_memory_resources(cache_retention.clone()),
+                    cpu_resources: target_cpu_resources,
                     #[cfg(feature = "native-cuda")]
                     cuda_offload_policy,
                     #[cfg(feature = "native-cuda")]
@@ -1983,30 +1994,15 @@ impl Engine {
             | SpeculativeMode::NgramMod(_) => config.speculative_mode.clone(),
             _ => SpeculativeMode::None,
         };
-        if matches!(&config.speculative_mode, SpeculativeMode::Mtp(_))
-            && !metadata.speculative.as_ref().is_some_and(|contract| {
-                matches!(
-                    contract.proposal_execution,
-                    onnx_genai_metadata::SpeculativeProposalExecution::Mtp { .. }
-                )
-            })
-        {
-            anyhow::bail!(
-                "MTP was requested through runtime configuration, but this package declares no \
-                 canonical MTP proposal contract. Runtime configuration controls enablement and \
-                 width only; re-export `inference_metadata` with \
-                 speculative.proposal_execution.kind: mtp."
-            );
-        }
         // The declared MTP head executes through the same selected Native
         // component backend as ordinary workflow graphs.
         let mtp = load_native_mtp_proposer(
             NativeMtpPackage {
-                metadata: &metadata,
                 directory: &model_directory,
                 graph_weights: &graph_weights,
                 portable_files: native_session.state_identity.is_some(),
                 file_policy: config.native_state_files,
+                target: &native_session,
                 mapping_admission: fixed_mapping_admission,
                 target_initializers: Arc::clone(
                     native_session.inference_session().initializer_store(),
@@ -2020,30 +2016,11 @@ impl Engine {
                         None => crate::speculative::DraftProjectionDevice::Cpu,
                     },
                     cpu_resources: governor
-                        .auxiliary_cpu_memory_resources(cache_retention.clone())?,
+                        .managed_cpu_memory_resources(cache_retention.clone())?,
                 })
             },
-            config.num_speculative_tokens,
-            matches!(&config.speculative_mode, SpeculativeMode::Mtp(_))
-                || (config.auto_enable_mtp
-                    && config.draft_model.is_none()
-                    && matches!(&config.speculative_mode, SpeculativeMode::None)
-                    && metadata
-                        .speculative
-                        .as_ref()
-                        .is_some_and(|contract| contract.distribution_preserving)),
+            resolved_native_proposer,
         )?;
-        if let Some(MtpModel {
-            session: MtpHeadModel::Native(head),
-            ..
-        }) = &mtp
-        {
-            head.bind_semantic_payload_scope(crate::ProcessorAllocationScope::external_host(
-                Arc::new(governor.memory().clone()),
-                &governor.process_memory_manager(),
-            )?)
-            .context("admit the Native MTP head's complete initial semantic boundary")?;
-        }
         if config.native_state_files == crate::NativeStateFilePolicy::Required
             && let Some(model) = &mtp
         {
@@ -2077,7 +2054,7 @@ impl Engine {
                     vocabulary,
                     &config,
                     super::native_proposer::NativeDraftLoadResources {
-                        cpu: governor.auxiliary_cpu_memory_resources(cache_retention.clone())?,
+                        cpu: governor.managed_cpu_memory_resources(cache_retention.clone())?,
                         mapping: Some(crate::engine::fixed_weights::fixed_host_mapping_admission(
                             governor.process_memory_manager(),
                             Arc::new(governor.memory().clone()),
@@ -2108,7 +2085,7 @@ impl Engine {
                         portable_files: config.native_state_files
                             != crate::NativeStateFilePolicy::Disabled,
                         target_output_vocabulary,
-                        cpu: governor.auxiliary_cpu_memory_resources(cache_retention.clone())?,
+                        cpu: governor.managed_cpu_memory_resources(cache_retention.clone())?,
                         mapping: Some(crate::engine::fixed_weights::fixed_host_mapping_admission(
                             governor.process_memory_manager(),
                             Arc::new(governor.memory().clone()),
@@ -3404,9 +3381,12 @@ fn load_mtp_model(
 ) -> anyhow::Result<Option<MtpModel>> {
     let mtp = if let Some(mtp_config) = resolved_mtp_config {
         validate_resolved_mtp_config(&mtp_config)?;
-        if mtp_config.cache_scope == MtpCacheScope::AcceptedPrefix {
+        if mtp_config.cache_scope() == MtpCacheScope::AcceptedPrefix
+            || mtp_config.kernel_state_lifetime
+                == onnx_genai_metadata::MtpKernelStateLifetime::AcceptedPrefix
+        {
             anyhow::bail!(
-                "MTP kv_mode accepted_prefix is declared but not executable: the frozen Mobius contract does not define correction-token/cache alignment"
+                "MTP kv_mode accepted_prefix remains gated: this Engine backend has not admitted the complete target-history, KV/cursor, cancellation, correction-input replay and portable participant; preserve the declared contract and select a profile with complete validated alignment support"
             );
         }
         let hidden_output = session
@@ -3473,6 +3453,8 @@ fn load_mtp_model(
                     })
             },
             F32WeightAllocator::standalone(),
+            #[cfg(feature = "native-backend")]
+            None,
         )?)
     } else {
         None
@@ -3491,10 +3473,17 @@ fn build_mtp_model_from_resolved(
     draft_projection: Option<crate::speculative::DraftProjection>,
     target_initializers: impl FnOnce() -> anyhow::Result<Arc<onnx_runtime_loader::WeightStore>>,
     weight_allocator: F32WeightAllocator,
+    #[cfg(feature = "native-backend")] native_target: Option<
+        &crate::native_decode::NativeDecodeSession,
+    >,
 ) -> anyhow::Result<MtpModel> {
-    if mtp_config.cache_scope == MtpCacheScope::AcceptedPrefix {
+    if (mtp_config.cache_scope() == MtpCacheScope::AcceptedPrefix
+        || mtp_config.kernel_state_lifetime
+            == onnx_genai_metadata::MtpKernelStateLifetime::AcceptedPrefix)
+        && matches!(&head_session, MtpHeadModel::Ort(_))
+    {
         anyhow::bail!(
-            "MTP kv_mode accepted_prefix is declared but not executable: the frozen Mobius contract does not define correction-token/cache alignment"
+            "Reference MTP kv_mode accepted_prefix remains gated: this backend has not admitted the complete target-history, KV/cursor, cancellation, correction-input replay and portable participant; preserve the declared contract and select a profile with complete validated alignment support"
         );
     }
     let decode_options = onnx_genai_ort::MtpDecodeOptions {
@@ -3569,7 +3558,25 @@ fn build_mtp_model_from_resolved(
             "MTP embedding_weights and lm_head_weights must both use files or both use target initializers"
         ),
     };
+    #[cfg(feature = "native-backend")]
+    let native_portable_binding=match &head_session {
+        MtpHeadModel::Native(head)=>head.portable_artifact_identity().map(|identity|crate::speculative::mtp_execution_identity(&embedder,&lm_head,&mtp_config,identity)).transpose()
+            .context("fix complete Native MTP graph/projection/port/cell initialization identity from its actual immutable loaded owners")?,
+        MtpHeadModel::Ort(_)=>None,
+    };
+    #[cfg(feature = "native-backend")]
+    let native_owner = MtpModel::prepare_native_owner(
+        &head_session,
+        &mtp_config,
+        &embedder,
+        &lm_head,
+        native_target,
+    )?;
     Ok(MtpModel {
+        #[cfg(feature = "native-backend")]
+        native_portable_binding,
+        #[cfg(feature = "native-backend")]
+        native_owner,
         config: mtp_config.public_config.clone(),
         runtime_config: mtp_config.clone(),
         session: head_session,
@@ -3587,11 +3594,53 @@ fn build_mtp_model_from_resolved(
 struct NativeMtpPackage<'a> {
     target_initializers: Arc<onnx_runtime_loader::WeightStore>,
     mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
-    metadata: &'a InferenceMetadata,
     directory: &'a ModelDirectory,
     graph_weights: &'a crate::keyed_weights::GraphWeightFiles,
     portable_files: bool,
     file_policy: crate::NativeStateFilePolicy,
+    target: &'a crate::native_decode::NativeDecodeSession,
+}
+
+#[cfg(feature = "native-backend")]
+fn resolve_native_mtp_proposer_config(
+    metadata: &InferenceMetadata,
+    directory: &ModelDirectory,
+    config: &EngineConfig,
+) -> anyhow::Result<Option<ResolvedMtpConfig>> {
+    let explicitly_selected = matches!(&config.speculative_mode, SpeculativeMode::Mtp(_));
+    let selected = explicitly_selected
+        || (config.auto_enable_mtp
+            && config.draft_model.is_none()
+            && matches!(&config.speculative_mode, SpeculativeMode::None)
+            && metadata
+                .speculative
+                .as_ref()
+                .is_some_and(|contract| contract.distribution_preserving));
+    if !selected {
+        return Ok(None);
+    }
+    let contract = metadata.speculative.as_ref().filter(|contract| {
+        matches!(
+            contract.proposal_execution,
+            onnx_genai_metadata::SpeculativeProposalExecution::Mtp { .. }
+        )
+    });
+    if contract.is_none() {
+        anyhow::ensure!(
+            !explicitly_selected,
+            "MTP was requested but this package declares no canonical MTP proposal contract; declare speculative.proposal_execution.kind: mtp before selecting it"
+        );
+        return Ok(None);
+    }
+    let vocab = metadata.model.as_ref().and_then(|model| model.vocab_size).filter(|&value| value > 0).context("selected Native MTP contract needs its actual target vocabulary; declare model.vocab_size")?;
+    let resolved = ResolvedMtpConfig::from_canonical_metadata(
+        metadata,
+        &directory.root,
+        vocab,
+        config.num_speculative_tokens,
+    )?;
+    validate_resolved_mtp_config(&resolved)?;
+    Ok(Some(resolved))
 }
 
 #[cfg(feature = "native-backend")]
@@ -3599,62 +3648,35 @@ fn load_native_mtp_proposer(
     package: NativeMtpPackage<'_>,
     device: &crate::native_decode::NativeDecodeDevice,
     draft_projection: impl FnOnce() -> anyhow::Result<crate::speculative::DraftProjection>,
-    requested_drafts: usize,
-    enabled: bool,
+    resolved: Option<ResolvedMtpConfig>,
 ) -> anyhow::Result<Option<MtpModel>> {
     let NativeMtpPackage {
         target_initializers,
         mapping_admission,
-        metadata,
         directory: model_directory,
         graph_weights,
         portable_files,
         file_policy,
+        target,
     } = package;
-    if !enabled {
-        return Ok(None);
-    }
-    let Some(speculative) = metadata.speculative.as_ref() else {
+    let Some(resolved) = resolved else {
         return Ok(None);
     };
-    if !matches!(
-        speculative.proposal_execution,
-        onnx_genai_metadata::SpeculativeProposalExecution::Mtp { .. }
-    ) {
-        return Ok(None);
-    };
-    // The native target exposes no ORT `Session` to interrogate for the target
-    // vocabulary (that is the point of the native EP). The head borrows the
-    // target's own LM-head initializer, so the vocabulary that sizes it is the
-    // target's: read the package's declared capability rather than restating the
-    // same number in a second place that nothing forces to agree.
-    let vocab_size = metadata
-        .model
-        .as_ref()
-        .and_then(|model| model.vocab_size)
-        .filter(|&value| value > 0)
-        .context(
-            "native MTP speculation requires the target vocabulary size; declare \
-             `model.vocab_size` in the package metadata",
-        )?;
-    let resolved = ResolvedMtpConfig::from_canonical_metadata(
-        metadata,
-        &model_directory.root,
-        vocab_size,
-        requested_drafts,
+    resolved.require_native_target_replay(target).context(
+        "admit the actual Native target undo/replay authority before loading its MTP participant",
     )?;
-    validate_resolved_mtp_config(&resolved)?;
+    let state_scope = target.semantic_payload_scope()?;
     validate_native_mtp_hidden_output(&model_directory.model_path, &resolved)?;
     let portable_files = if portable_files {
         match file_policy {
             crate::NativeStateFilePolicy::Required => {
-                resolved.require_native_closed_state().context(
+                resolved.require_native_state_contract().context(
                     "native_state_files=Required needs the complete loaded MTP state participant",
                 )?;
                 true
             }
             crate::NativeStateFilePolicy::WhenSupported => {
-                resolved.require_native_closed_state().is_ok()
+                resolved.require_native_state_contract().is_ok()
             }
             crate::NativeStateFilePolicy::Disabled => false,
         }
@@ -3683,12 +3705,17 @@ fn load_native_mtp_proposer(
         })
         .context("load the metadata-declared Native MTP head")?,
     );
+    if let MtpHeadModel::Native(head) = &head {
+        head.bind_semantic_payload_scope(state_scope.clone())
+            .context("bind the target's actual Host/process scope before preparing the original Native MTP participant")?;
+    }
     let model = build_mtp_model_from_resolved(
         resolved,
         head,
         Some(draft_projection),
         || Ok(target_initializers),
         weight_allocator,
+        Some(target),
     )?;
     Ok(Some(model))
 }

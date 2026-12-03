@@ -372,7 +372,7 @@ impl Engine {
         );
         // Fail closed on the exact declared protocol before scheduler
         // admission, workflow session binding, or specialized driver state.
-        let _ = self.tool_call_observer(&request.tool_call_policy, &request.request.options)?;
+        let _ = self.resolve_tool_call_protocol(&request.tool_call_policy)?;
         // A request that binds no tensors is a prompt, and a prompt is served
         // by the ordinary entry point — which admits through the scheduler,
         // reuses a cached prefix, and routes the declared decode step to the
@@ -492,6 +492,17 @@ impl Engine {
                 .map_err(|error| anyhow::anyhow!("failed to encode the prompt: {error}"))?;
             request.request.prompt = crate::config::GeneratePrompt::TokenIds(encoded);
         }
+        let _decoded_text_control =
+            crate::decoded_text_control::bind(request.generation_control.as_ref());
+        let text_execution = request
+            .request
+            .options
+            .prepare_text_execution(
+                runtime.package_tokenizer(),
+                &allocation_scope,
+                crate::text_execution::TextExecutionDemand::IfProjected,
+            )
+            .map_err(crate::ProcessorConfigurationError::classify)?;
         let options = request.request.options.clone();
         let tokenizer = runtime.package_tokenizer();
         if !options.effective_preserved_tokens().is_empty() || options.response_projection.is_some()
@@ -509,6 +520,7 @@ impl Engine {
             request,
             observer,
             allocation_scope,
+            text_execution,
         )?;
         #[cfg(feature = "workflow-test-support")]
         let prepared = {

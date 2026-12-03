@@ -403,7 +403,11 @@ impl Engine {
             materialized_tokens: decoded.state.len(),
             bytes: decoded.encoded_bytes,
         };
-        let history = self.admit_native_token_history(&decoded.tokens, &[])?;
+        let history = self.admit_native_token_history(
+            self.processor_allocation_scope()?,
+            &decoded.tokens,
+            &[],
+        )?;
         let pending_history = crate::generation_payload::PendingTokenIds::new(history.clone());
         self.restore_native_session(
             target,

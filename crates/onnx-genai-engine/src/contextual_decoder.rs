@@ -77,8 +77,6 @@ pub(crate) fn check_output_capacity(bytes: usize, limit: usize) -> anyhow::Resul
 }
 
 const SPECIFICATION_BYTES: usize = 4 * 1024 * 1024;
-const DEFAULT_PROGRAM_BYTES: usize = 32 * 1024 * 1024;
-const DEFAULT_WORK: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DecoderLimits {
@@ -98,23 +96,9 @@ impl DecoderLimits {
             options.max_constraint_bytes > 0 && options.max_new_tokens > 0,
             "contextual decoding requires positive max_constraint_bytes and max_new_tokens; configure finite response and token budgets"
         );
-        let default_stage_cap = options.max_constraint_bytes.checked_mul(8).context(
-            "contextual mutable workspace policy overflows; configure a smaller response allowance",
-        )?;
-        let immutable_program_bytes = options
-            .max_decoder_program_bytes
-            .unwrap_or(DEFAULT_PROGRAM_BYTES);
-        ensure!(
-            immutable_program_bytes > 0,
-            "max_decoder_program_bytes must be positive; configure the immutable model-program policy independently of output length"
-        );
-        let configured_stage_cap = options
-            .max_decoder_workspace_bytes
-            .unwrap_or(default_stage_cap);
-        ensure!(
-            configured_stage_cap > 0,
-            "max_decoder_workspace_bytes must be positive; provide a funded capacity or leave the default policy"
-        );
+        let resources = options.text_resources()?;
+        let immutable_program_bytes = resources.program_bytes();
+        let configured_stage_cap = resources.workspace_bytes()?;
         // Unlimited receives a provisional one-token layout. The actual
         // capacity is solved after the real Regex workspace is known.
         let history_tokens = if options.max_new_tokens == usize::MAX {
@@ -148,6 +132,14 @@ impl DecoderLimits {
         };
         if let Some(decoder) = tokenizer.inner().get_decoder() {
             bound.apply(decoder, configured_stage_cap);
+        } else {
+            // The canonical tokenizer without a decoder joins visible token
+            // strings with one ASCII space, including explicit empty units.
+            bound.bytes = bound
+                .bytes
+                .saturating_add(history_tokens.saturating_sub(1))
+                .min(configured_stage_cap);
+            bound.maximum = bound.maximum.max(bound.bytes);
         }
         Ok(Self {
             output_bytes: options.max_constraint_bytes,
@@ -158,7 +150,7 @@ impl DecoderLimits {
             // a short response is possible. Text and matcher capacities are
             // deliberately separate authorities.
             immutable_program_bytes,
-            work: DEFAULT_WORK,
+            work: options.text_resources()?.work_units(),
         })
     }
 }
@@ -225,6 +217,7 @@ impl StageBound {
 }
 
 enum Stage {
+    JoinTokens,
     Replace {
         specification: Arc<crate::regex_replace::RegexReplacement>,
     },
@@ -246,7 +239,9 @@ pub(crate) struct ContextualDecoderPlan {
     preserved: BTreeSet<u32>,
     limits: DecoderLimits,
     _preparation: Arc<ProcessorExternalAdmission>,
-    _program_imports: crate::regex_program::ProgramImports,
+    _program_imports: Arc<crate::regex_program::ProgramImports>,
+    text_execution: Option<Arc<crate::text_execution::PreparedTextExecution>>,
+    terminal_publication: bool,
     streaming_contract: OnceLock<Arc<crate::byte_stream::ByteStreamContract>>,
 }
 
@@ -292,16 +287,35 @@ impl ContextualDecoderPlan {
         tokenizer: &Tokenizer,
         options: &crate::GenerateOptions,
         scope: &ProcessorAllocationScope,
+        execution: Option<Arc<crate::text_execution::PreparedTextExecution>>,
     ) -> anyhow::Result<Option<Arc<Self>>> {
-        Self::prepare_owned(tokenizer, options, scope)
+        Self::prepare_owned(tokenizer, options, scope, execution)
             .map_err(crate::decoded_text_control::classify)
     }
     fn prepare_owned(
         tokenizer: &Tokenizer,
         options: &crate::GenerateOptions,
         scope: &ProcessorAllocationScope,
+        execution: Option<Arc<crate::text_execution::PreparedTextExecution>>,
     ) -> anyhow::Result<Option<Arc<Self>>> {
-        if !Self::required(tokenizer)? {
+        let text_execution = execution.or_else(|| {
+            options
+                .response_projection
+                .as_ref()
+                .and_then(|projection| projection.prepared())
+                .cloned()
+        });
+        if let Some(execution) = &text_execution {
+            execution.validate_scope(scope)?;
+            execution.validate_resources(options.text_resources()?)?;
+        }
+        if text_execution.is_none()
+            && !Self::required(tokenizer)?
+            && !options
+                .response_projection
+                .as_ref()
+                .is_some_and(|projection| projection.template().needs_owned_prefix())
+        {
             return Ok(None);
         }
         let limits = DecoderLimits::request(tokenizer, options)?;
@@ -311,32 +325,41 @@ impl ContextualDecoderPlan {
         let preparation_bytes = Self::preparation_bytes(tokenizer)?;
         let preparation=Arc::new(scope.reserve_external(preparation_bytes,ProcessorAllocationRole::Scratch)
             .context("admit contextual decoder descriptors before allocating them; release host/process memory or reduce tokenizer/response size")?);
-        let preparation_budget = ExecutionBudget::owned_precompiled(
-            limits.work,
-            preparation_bytes,
-            crate::decoded_text_control::probe(),
-            crate::regex_memory::authority(scope),
-        );
+
+        if let Some(matcher) = &text_execution {
+            matcher.validate_scope(scope)?;
+        }
+        let preparation_budget = match &text_execution {
+            Some(matcher) => matcher.budget().clone(),
+            None => ExecutionBudget::owned_precompiled(
+                limits.work,
+                preparation_bytes,
+                None,
+                crate::decoded_text_control::probe(),
+                crate::regex_memory::authority(scope),
+            ),
+        };
         let _budget = preparation_budget.enter();
-        let program_imports = crate::regex_program::ProgramImports::prepare(
-            tokenizer
-                .inner()
-                .get_decoder()
-                .context("contextual Regex plan lost tokenizer.decoder")?,
-            limits.immutable_program_bytes,
-            scope,
-            &preparation_budget,
-        )?;
+        let program_imports = match &text_execution {
+            Some(matcher) => matcher.imports().clone(),
+            None => Arc::new(crate::regex_program::ProgramImports::prepare(
+                tokenizer
+                    .inner()
+                    .get_decoder()
+                    .context("contextual Regex plan lost tokenizer.decoder")?,
+                limits.immutable_program_bytes,
+                scope,
+                &preparation_budget,
+            )?),
+        };
         let mut source = Vec::new();
-        flatten(
-            tokenizer
-                .inner()
-                .get_decoder()
-                .context("contextual plan has no tokenizer.decoder")?,
-            "tokenizer.decoder".into(),
-            &mut source,
-        );
+        if let Some(decoder) = tokenizer.inner().get_decoder() {
+            flatten(decoder, "tokenizer.decoder".into(), &mut source);
+        }
         let mut stages = Vec::new();
+        if tokenizer.inner().get_decoder().is_none() {
+            stages.push(Stage::JoinTokens);
+        }
         let mut specification = 0usize;
         for (decoder, path) in source {
             match decoder {
@@ -379,6 +402,8 @@ impl ContextualDecoderPlan {
             limits,
             _preparation: preparation,
             _program_imports: program_imports,
+            text_execution,
+            terminal_publication: Self::required(tokenizer)?,
             streaming_contract: OnceLock::new(),
         };
         if options.max_new_tokens == usize::MAX {
@@ -446,6 +471,9 @@ impl ContextualDecoderPlan {
     pub(crate) fn preparation_funding(&self) -> &Arc<ProcessorExternalAdmission> {
         &self._preparation
     }
+    pub(crate) fn requires_terminal_publication(&self) -> bool {
+        self.terminal_publication
+    }
     pub(crate) fn streaming_shape(&self) -> bool {
         let mut boundary = false;
         let mut fused = false;
@@ -493,13 +521,22 @@ impl ContextualDecoderPlan {
     pub(crate) fn preserved(&self) -> &BTreeSet<u32> {
         &self.preserved
     }
+    pub(crate) fn text_execution(
+        &self,
+    ) -> Option<&Arc<crate::text_execution::PreparedTextExecution>> {
+        self.text_execution.as_ref()
+    }
     pub(crate) fn catalogue_budget(
         &self,
         scope: &ProcessorAllocationScope,
     ) -> Arc<ExecutionBudget> {
+        if let Some(matcher) = &self.text_execution {
+            return matcher.budget().clone();
+        }
         ExecutionBudget::owned_precompiled(
             self.limits.work,
             self.limits.work.saturating_mul(32),
+            None,
             crate::decoded_text_control::probe(),
             crate::regex_memory::authority(scope),
         )
@@ -509,12 +546,16 @@ impl ContextualDecoderPlan {
         cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
         scope: &ProcessorAllocationScope,
     ) -> Arc<ExecutionBudget> {
+        if let Some(matcher) = &self.text_execution {
+            return matcher.budget().clone();
+        }
         ExecutionBudget::owned_precompiled(
             self.limits.work,
             // This counter bounds cumulative allocation traffic, not live
             // bytes. Repeated vocabulary previews reuse a separately admitted
             // physical workspace and must not consume it as lifetime traffic.
             self.limits.work.saturating_mul(32),
+            None,
             cancelled,
             crate::regex_memory::authority(scope),
         )
@@ -566,7 +607,12 @@ impl ContextualDecoderPlan {
         tokenizer: &Tokenizer,
         options: &crate::GenerateOptions,
     ) -> anyhow::Result<u64> {
-        if !Self::required(tokenizer)? {
+        if !Self::required(tokenizer)?
+            && !options
+                .response_projection
+                .as_ref()
+                .is_some_and(|projection| projection.template().needs_owned_prefix())
+        {
             return Ok(0);
         }
         let limits = DecoderLimits::request(tokenizer, options)?;
@@ -783,6 +829,7 @@ impl ContextualDecoderPlan {
                         output.push(chars[begin..end].iter().collect());
                     } output
                 }
+                Stage::JoinTokens => vec![units.join(" ")],
                 Stage::Canonical {decoder,path}=>onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(||decoder.decode_chain(units).map_err(anyhow::Error::from_boxed)))
                     .with_context(||format!("execute {path} canonical string-list decoder; repair its declared input/boundary if decoding failed"))?,
             };
@@ -960,6 +1007,7 @@ mod tests {
             tokenizer,
             &options(),
             &ProcessorAllocationScope::standalone(128 * 1024 * 1024),
+            None,
         )?
         .context("actual Regex decoder requires shared plan")
     }
@@ -997,6 +1045,7 @@ mod tests {
                         &tokenizer,
                         &options(),
                         &scope,
+                        None,
                     )?
                     .context("Regex must prepare actual shared plan")?;
                     let plan = prepared
@@ -1181,6 +1230,7 @@ mod tests {
             &tokenizer,
             &options(),
             &scope,
+            None,
         )?
         .unwrap();
         assert!(
@@ -1250,7 +1300,7 @@ mod tests {
             max_decoder_workspace_bytes: Some(64 * 1024),
             ..Default::default()
         };
-        let plan = ContextualDecoderPlan::prepare(&tokenizer, &options, &scope)?.unwrap();
+        let plan = ContextualDecoderPlan::prepare(&tokenizer, &options, &scope, None)?.unwrap();
         assert!(
             !plan.streaming_shape(),
             "exercise actual retained numeric history rather than the streaming fast path"
@@ -1424,6 +1474,7 @@ mod tests {
             &tokenizer,
             &options(),
             &scope,
+            None,
         )?
         .unwrap();
         let mut decoder =

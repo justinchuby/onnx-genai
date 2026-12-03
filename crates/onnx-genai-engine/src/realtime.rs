@@ -1,4 +1,5 @@
 //! Native, session-owned realtime execution. Transport framing lives in server.
+use crate::TextResources;
 use crate::realtime_mask::RealtimeMask;
 use crate::{
     Engine, GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGenerateRequest, SessionId,
@@ -45,37 +46,6 @@ pub struct RealtimeOutput {
     pub output_tokens: usize,
 }
 
-/// Native realtime text-resource policy, shared by constraint preparation and
-/// canonical publication. This is an nxrt operator API, not a llama.cpp wire
-/// session.update extension. None keeps the existing finite decoder defaults.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RealtimeTextResources {
-    pub output_bytes: std::num::NonZeroUsize,
-    pub decoder_workspace_bytes: Option<std::num::NonZeroUsize>,
-    pub decoder_program_bytes: Option<std::num::NonZeroUsize>,
-}
-impl Default for RealtimeTextResources {
-    fn default() -> Self {
-        Self {
-            output_bytes: std::num::NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
-            decoder_workspace_bytes: None,
-            decoder_program_bytes: None,
-        }
-    }
-}
-impl RealtimeTextResources {
-    fn options(self) -> GenerateOptions {
-        GenerateOptions {
-            max_constraint_bytes: self.output_bytes.get(),
-            max_decoder_workspace_bytes: self
-                .decoder_workspace_bytes
-                .map(std::num::NonZeroUsize::get),
-            max_decoder_program_bytes: self.decoder_program_bytes.map(std::num::NonZeroUsize::get),
-            ..Default::default()
-        }
-    }
-}
-
 /// Exclusive engine borrow and native session lifetime are the same lifetime.
 /// Neither transport IDs nor clients can forge this session authority.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,7 +58,7 @@ pub struct RealtimeSession<'a> {
     id: SessionId,
     contract: RealtimeContract,
     health: SessionHealth,
-    text_resources: RealtimeTextResources,
+    text_resources: TextResources,
     grammar: Option<RealtimeGrammar>,
 }
 
@@ -222,7 +192,7 @@ impl Engine {
         &mut self,
         mode: RealtimeMode,
         initial_tokens: &[u32],
-        text_resources: RealtimeTextResources,
+        text_resources: TextResources,
         control: crate::GenerationControl,
     ) -> anyhow::Result<(RealtimeSession<'_>, RealtimeOutput)> {
         let contract = realtime_contract(self.metadata()).map_err(anyhow::Error::msg)?
@@ -278,7 +248,7 @@ impl RealtimeSession<'_> {
         };
         let scope = self.engine.processor_allocation_scope()?;
         let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
-            tokenizer, &options, &scope,
+            tokenizer, &options, &scope, None,
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
         let mut decoder =
@@ -354,6 +324,7 @@ impl RealtimeSession<'_> {
                 tokenizer,
                 &options,
                 &self.engine.processor_allocation_scope()?,
+                None,
             )
             .map_err(crate::ProcessorConfigurationError::classify)?;
             let text = |grammar: &crate::config::TextGrammar, prefix: &str| {
@@ -868,7 +839,8 @@ mod tests {
             .package_tokenizer()
             .unwrap()
             .clone();
-        let resources = RealtimeTextResources {
+        let resources = TextResources {
+            decoder_work_units: None,
             output_bytes: NonZeroUsize::new(4096).unwrap(),
             decoder_workspace_bytes: NonZeroUsize::new(128 * 1024),
             decoder_program_bytes: NonZeroUsize::new(4 * 1024 * 1024),
@@ -966,7 +938,8 @@ mod tests {
         assert!(cancelled.done);
         drop(publication);
         drop(session);
-        let larger = RealtimeTextResources {
+        let larger = TextResources {
+            decoder_work_units: None,
             decoder_workspace_bytes: NonZeroUsize::new(256 * 1024),
             ..resources
         };
@@ -1046,7 +1019,8 @@ mod tests {
             .unwrap()
             .clone();
         let memory = engine.governor.memory().clone();
-        let resources = RealtimeTextResources {
+        let resources = TextResources {
+            decoder_work_units: None,
             output_bytes: NonZeroUsize::new(4096).unwrap(),
             decoder_workspace_bytes: NonZeroUsize::new(1),
             decoder_program_bytes: None,
@@ -1119,7 +1093,8 @@ mod tests {
         assert_eq!(published, "a");
         drop(publication);
         drop(session);
-        let larger = RealtimeTextResources {
+        let larger = TextResources {
+            decoder_work_units: None,
             decoder_workspace_bytes: NonZeroUsize::new(1024 * 1024),
             ..resources
         };
@@ -1165,7 +1140,8 @@ mod tests {
         ]});
         std::fs::write(&path, serde_json::to_vec(&value)?)?;
         let mut engine = Engine::from_dir(package.path(), crate::fixture_engine_config())?;
-        let resources = RealtimeTextResources {
+        let resources = TextResources {
+            decoder_work_units: None,
             output_bytes: NonZeroUsize::new(2048).unwrap(),
             decoder_workspace_bytes: NonZeroUsize::new(16 * 1024),
             decoder_program_bytes: NonZeroUsize::new(1),
@@ -1182,7 +1158,8 @@ mod tests {
             .expect("one byte must not authorize the real immutable regex program");
         assert!(crate::decoded_text_resource_limit(&error), "{error:#}");
         drop(session);
-        let larger = RealtimeTextResources {
+        let larger = TextResources {
+            decoder_work_units: None,
             decoder_program_bytes: NonZeroUsize::new(4 * 1024 * 1024),
             ..resources
         };
@@ -1273,7 +1250,7 @@ mod tests {
             let (mut session, initial) = engine.open_realtime_session(
                 RealtimeMode::Duplex,
                 &[],
-                RealtimeTextResources::default(),
+                TextResources::default(),
                 crate::GenerationControl::new(),
             )?;
             assert!(!initial.done);
@@ -1529,7 +1506,7 @@ mod tests {
             let (mut session, _) = engine.open_realtime_session(
                 RealtimeMode::Realtime,
                 &[],
-                RealtimeTextResources::default(),
+                TextResources::default(),
                 crate::GenerationControl::new(),
             )?;
             session.set_constraint(Some(constraint))?;
@@ -1597,7 +1574,7 @@ mod tests {
             let (mut session, _) = engine.open_realtime_session(
                 RealtimeMode::Realtime,
                 &[],
-                RealtimeTextResources::default(),
+                TextResources::default(),
                 crate::GenerationControl::new(),
             )?;
             session.set_constraint(Some(crate::GenerateConstraint::Regex {
@@ -1649,7 +1626,7 @@ mod tests {
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
-            RealtimeTextResources::default(),
+            TextResources::default(),
             crate::GenerationControl::new(),
         )?;
         session.set_constraint(Some(crate::GenerateConstraint::Regex {
@@ -1696,7 +1673,7 @@ mod tests {
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
-            RealtimeTextResources::default(),
+            TextResources::default(),
             crate::GenerationControl::new(),
         )?;
         for (remaining, diagnostic) in [(0, "only 0 remaining"), (2, "underreports")] {
@@ -1746,7 +1723,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
-            RealtimeTextResources::default(),
+            TextResources::default(),
             crate::GenerationControl::new(),
         )?;
         session.set_constraint(Some(crate::GenerateConstraint::Regex {
@@ -1790,7 +1767,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
-            RealtimeTextResources::default(),
+            TextResources::default(),
             crate::GenerationControl::new(),
         )?;
         assert!(session.contract.ending_tokens().is_empty());
@@ -1859,7 +1836,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
-            RealtimeTextResources::default(),
+            TextResources::default(),
             crate::GenerationControl::new(),
         )?;
         session.set_constraint(Some(crate::GenerateConstraint::Regex {
@@ -1891,7 +1868,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
-            RealtimeTextResources::default(),
+            TextResources::default(),
             crate::GenerationControl::new(),
         )?;
         session.set_constraint(Some(crate::GenerateConstraint::Regex {
@@ -1929,7 +1906,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
-            RealtimeTextResources::default(),
+            TextResources::default(),
             crate::GenerationControl::new(),
         )?;
         session.set_constraint(Some(crate::GenerateConstraint::Regex {
@@ -1972,7 +1949,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
-            RealtimeTextResources::default(),
+            TextResources::default(),
             crate::GenerationControl::new(),
         )?;
         let baseline = session.step(
@@ -2012,7 +1989,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
             let (mut session, initial) = engine.open_realtime_session(
                 RealtimeMode::Duplex,
                 &[4, 5],
-                RealtimeTextResources::default(),
+                TextResources::default(),
                 crate::GenerationControl::new(),
             )?;
             closed_id = session.id;
@@ -2150,7 +2127,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         let (mut next, _) = engine.open_realtime_session(
             RealtimeMode::Transcription,
             &[],
-            RealtimeTextResources::default(),
+            TextResources::default(),
             crate::GenerationControl::new(),
         )?;
         assert_eq!(
@@ -2256,7 +2233,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
-            RealtimeTextResources::default(),
+            TextResources::default(),
             crate::GenerationControl::new(),
         )?;
         for _ in 0..2 {
@@ -2308,7 +2285,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
             let (mut session, _) = engine.open_realtime_session(
                 RealtimeMode::Realtime,
                 &[],
-                RealtimeTextResources::default(),
+                TextResources::default(),
                 crate::GenerationControl::new(),
             )?;
             session.set_constraint(Some(logical_hello_constraint()))?;

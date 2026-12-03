@@ -54,6 +54,65 @@ impl<T: ProcessorElement> PayloadBacking<T>
         self.get().require_backing_release();
     }
 }
+// A new output wrapper owns only a new candidate. Old snapshots retain their
+// original wrapper/decision; no read-only capture is relabelled provisional.
+#[cfg(feature = "native-backend")]
+struct OutputArray<T: ProcessorElement> {
+    array: ProcessorArray<T>,
+    lease: crate::output_transaction::OutputReadLease,
+}
+#[cfg(feature = "native-backend")]
+impl<T: ProcessorElement> Drop for OutputArray<T> {
+    fn drop(&mut self) {
+        if self.lease.is_pending() {
+            self.array.require_backing_release();
+        }
+    }
+}
+#[cfg(feature = "native-backend")]
+impl<T: ProcessorElement> PayloadBacking<T> for OutputArray<T> {
+    fn as_slice(&self) -> &[T] {
+        self.array.as_slice()
+    }
+    fn capacity(&self) -> usize {
+        self.array.len()
+    }
+    fn is_array(&self) -> bool {
+        true
+    }
+    fn array_mut(&mut self) -> Option<&mut ProcessorArray<T>> {
+        Some(&mut self.array)
+    }
+    fn require_backing_release(&self) {
+        self.array.require_backing_release();
+    }
+}
+type FreshPayload<T> = (
+    Arc<dyn PayloadBacking<T>>,
+    Option<Arc<crate::ProcessorExternalAdmission>>,
+);
+fn fresh_payload<T: ProcessorElement>(
+    candidate: crate::processor_memory::PendingProcessorArray<T>,
+    scope: &ProcessorAllocationScope,
+) -> anyhow::Result<FreshPayload<T>> {
+    #[cfg(feature = "native-backend")]
+    if let Some(lease) = crate::output_transaction::current(scope)? {
+        let metadata = scope.reserve_external(
+            crate::shared_owner::arc_allocation_bytes::<OutputArray<T>>()?,
+            ProcessorAllocationRole::SemanticState,
+        ).context("admit actual provisional output owner before allocating its Arc; release retained output or increase Host/process metadata headroom")?;
+        return Ok((
+            Arc::new(OutputArray {
+                array: candidate.publish(),
+                lease,
+            }),
+            Some(Arc::new(metadata)),
+        ));
+    }
+    #[cfg(not(feature = "native-backend"))]
+    let _ = scope;
+    Ok((Arc::new(candidate.publish()), None))
+}
 /// An actual third-party String, not an unused allocation standing in for it.
 /// Payload drops before the real process/authority admission is refunded.
 struct AdmittedString {
@@ -139,7 +198,7 @@ struct PayloadBuilder<T: ProcessorElement> {
     scope: ProcessorAllocationScope,
 }
 struct PreparedAppend<T: ProcessorElement> {
-    replacement: Option<ProcessorArray<T>>,
+    replacement: Option<crate::processor_memory::PendingProcessorArray<T>>,
     identity: Arc<()>,
     baseline_revision: u64,
     baseline_length: usize,
@@ -192,7 +251,9 @@ impl<T: ProcessorElement> PayloadBuilder<T> {
             };
             let mut candidate=self.scope.allocate(next,self.role).with_context(||format!("admit generation payload growth from {capacity} to {next} elements while keeping its old owner; release retained results or increase Host headroom"))?;
             candidate.as_mut_slice()[..self.length].copy_from_slice(self.as_slice());
-            Some(candidate)
+            Some(crate::processor_memory::PendingProcessorArray::new(
+                candidate,
+            ))
         } else {
             None
         };
@@ -225,8 +286,9 @@ impl<T: ProcessorElement> PayloadBuilder<T> {
         let needed = self.length + values.len();
         if let Some(mut candidate) = prepared.replacement {
             candidate.as_mut_slice()[self.length..needed].copy_from_slice(values);
-            self.data = Some(Arc::new(candidate));
-            self.read_metadata = None;
+            let backing = fresh_payload(candidate, &self.scope)?;
+            self.data = Some(backing.0);
+            self.read_metadata = backing.1;
             self.start = 0;
         } else if !values.is_empty() {
             Arc::get_mut(self.data.as_mut().context("prepared generation payload lost its backing; report this invariant failure")?).context("generation payload acquired a shared view after write preparation; prepare after capturing snapshots and before native execution")?.array_mut().context("prepared output no longer has writable admitted array backing; prepare this owner again before native execution")?.as_mut_slice()[self.start+self.length..self.start+needed].copy_from_slice(values);
@@ -372,7 +434,7 @@ impl TokenIds {
             return Ok(Self::empty());
         }
         let metadata = scope.reserve_external(
-            crate::native_file_publication::arc_allocation_bytes::<crate::native_file_publication::NativeFilePayload<ProcessorArray<TokenId>>>()?,
+            crate::shared_owner::arc_allocation_bytes::<crate::native_file_publication::NativeFilePayload<ProcessorArray<TokenId>>>()?,
             ProcessorAllocationRole::SemanticState,
         ).context("admit actual Native file token-owner wrapper before its allocation; release Host/process metadata headroom")?;
         Ok(Self(SharedPayload {
@@ -413,12 +475,13 @@ impl TokenIds {
         if length == 0 {
             return Ok(Self::empty());
         }
-        let mut data=scope.allocate::<TokenId>(length,role).context("admit the complete contiguous prompt/generated token owner before copying; release retained results or increase Host headroom")?;
+        let mut data=crate::processor_memory::PendingProcessorArray::new(scope.allocate::<TokenId>(length,role).context("admit the complete contiguous prompt/generated token owner before copying; release retained results or increase Host headroom")?);
         data.as_mut_slice()[..first.len()].copy_from_slice(first);
         data.as_mut_slice()[first.len()..].copy_from_slice(second);
+        let (data, metadata) = fresh_payload(data, &scope)?;
         Ok(Self(SharedPayload {
-            data: Some(Arc::new(data)),
-            read_metadata: None,
+            data: Some(data),
+            read_metadata: metadata,
             start: 0,
             length,
         }))
@@ -448,7 +511,7 @@ impl TokenIds {
         if length == 0 {
             return Ok(Self::empty());
         }
-        let mut data=scope.allocate::<TokenId>(length,role).with_context(||format!("admit output '{output}' token IDs before materialization; release retained results or increase Host headroom"))?;
+        let mut data=crate::processor_memory::PendingProcessorArray::new(scope.allocate::<TokenId>(length,role).with_context(||format!("admit output '{output}' token IDs before materialization; release retained results or increase Host headroom"))?);
         for (index, (destination, source)) in data
             .as_mut_slice()
             .iter_mut()
@@ -458,9 +521,10 @@ impl TokenIds {
             let raw=i64::from_ne_bytes(source.try_into().context("Int64 token output chunk lost its validated width; report this storage invariant failure")?);
             *destination=TokenId::try_from(raw).with_context(||format!("generation output '{output}' token {index} has out-of-range ID {raw}; emit representable uint32 tokenizer IDs"))?;
         }
+        let (data, metadata) = fresh_payload(data, &scope)?;
         Ok(Self(SharedPayload {
-            data: Some(Arc::new(data)),
-            read_metadata: None,
+            data: Some(data),
+            read_metadata: metadata,
             start: 0,
             length,
         }))
@@ -973,6 +1037,322 @@ impl Utf8TextBuilder {
 mod tests {
     use super::*;
     const ROLE: ProcessorAllocationRole = ProcessorAllocationRole::History;
+    #[test]
+    #[cfg(feature = "native-backend")]
+    fn output_wrapper_metadata_refusal_retires_unpublished_array_before_same_owner_retry()
+    -> anyhow::Result<()> {
+        use crate::pipeline::{TurnTransaction, TurnTransactionId};
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{
+            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+        };
+        let manager = ProcessMemoryManager::new()?;
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            1 << 20,
+            0,
+        )));
+        let memory = onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone())?;
+        let scope = ProcessorAllocationScope::host(
+            books.clone(),
+            &manager,
+            crate::processor_memory::tests::allocator_in_memory(memory.clone()),
+        )?;
+        let old = TokenIds::copy_from(scope.clone(), &[11, 13], ROLE)?;
+        let pointer = old.as_slice().as_ptr();
+        let original_ids = manager
+            .snapshot()?
+            .allocations
+            .iter()
+            .map(|a| a.identity)
+            .collect::<Vec<_>>();
+        {
+            let mut turn = TurnTransaction::admit_runtime_participant(TurnTransactionId(21));
+            let _binding = turn.output_preparation().bind(&scope)?;
+            // Leave exactly enough for the fresh numeric payload, not its
+            // real Arc owner. The refusal must precede candidate.publish().
+            let pressure = scope
+                .reserve_external(books.available(Tier::Host).checked_sub(8).unwrap(), ROLE)?;
+            let governor = books.used(Tier::Host);
+            let process = manager.process_used(Tier::Host);
+            let identities = manager
+                .snapshot()?
+                .allocations
+                .iter()
+                .map(|a| a.identity)
+                .collect::<Vec<_>>();
+            let error = TokenIds::copy_from(scope.clone(), &[3, 5], ROLE).unwrap_err();
+            assert!(format!("{error:#}").contains("provisional output owner"));
+            assert_eq!(books.used(Tier::Host), governor);
+            assert_eq!(manager.process_used(Tier::Host), process);
+            assert_eq!(memory.retained_bytes(), 0);
+            assert_eq!(
+                manager
+                    .snapshot()?
+                    .allocations
+                    .iter()
+                    .map(|a| a.identity)
+                    .collect::<Vec<_>>(),
+                identities
+            );
+            assert_eq!(old.as_slice().as_ptr(), pointer);
+            assert_eq!(old.as_slice(), &[11, 13]);
+            drop(pressure);
+            // Exact same scope/turn can retry once actual metadata is funded.
+            let retry = TokenIds::copy_from(scope.clone(), &[3, 5], ROLE)?;
+            assert_eq!(retry.as_slice(), &[3, 5]);
+            // Leave this turn uncommitted: even the successful retry is private.
+        }
+        assert_eq!(books.used(Tier::Host), 8);
+        assert_eq!(manager.process_used(Tier::Host), 8);
+        assert_eq!(memory.retained_bytes(), 0);
+        assert_eq!(
+            manager
+                .snapshot()?
+                .allocations
+                .iter()
+                .map(|a| a.identity)
+                .collect::<Vec<_>>(),
+            original_ids
+        );
+        assert_eq!(old.as_slice().as_ptr(), pointer);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "native-backend")]
+    fn output_epoch_nested_commit_and_closed_binding_preserve_real_quantum_ownership()
+    -> anyhow::Result<()> {
+        use crate::pipeline::{TurnTransaction, TurnTransactionId};
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{
+            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+        };
+        let manager = ProcessMemoryManager::new()?;
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            1 << 20,
+            0,
+        )));
+        let memory = onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone())?;
+        let scope = ProcessorAllocationScope::host(
+            books.clone(),
+            &manager,
+            crate::processor_memory::tests::allocator_in_memory(memory.clone()),
+        )?;
+        let old = TokenIds::copy_from(scope.clone(), &[11, 13], ROLE)?;
+        let pointer = old.as_slice().as_ptr();
+        let original_ids = manager
+            .snapshot()?
+            .allocations
+            .iter()
+            .map(|a| a.identity)
+            .collect::<Vec<_>>();
+        let baseline = || -> anyhow::Result<()> {
+            assert_eq!(old.as_slice(), &[11, 13]);
+            assert_eq!(old.as_slice().as_ptr(), pointer);
+            assert_eq!(books.used(Tier::Host), 8);
+            assert_eq!(manager.process_used(Tier::Host), 8);
+            assert_eq!(memory.retained_bytes(), 0);
+            assert_eq!(
+                manager
+                    .snapshot()?
+                    .allocations
+                    .iter()
+                    .map(|a| a.identity)
+                    .collect::<Vec<_>>(),
+                original_ids
+            );
+            Ok(())
+        };
+        {
+            let mut parent = TurnTransaction::admit_runtime_participant(TurnTransactionId(1));
+            let parent_binding = parent.output_preparation().bind(&scope)?;
+            let mut child = TurnTransaction::admit_runtime_participant(TurnTransactionId(2));
+            let child_binding = child.output_preparation().bind(&scope)?;
+            let candidate = TokenIds::copy_from(scope.clone(), &[3, 5, 7], ROLE)?;
+            let alias = candidate.clone();
+            child.commit_runtime_participant()?;
+            let error = TokenIds::copy_from(scope.clone(), &[17, 19], ROLE).unwrap_err();
+            assert!(format!("{error:#}").contains("already committed"));
+            drop(candidate);
+            drop(child_binding);
+            drop(child);
+            drop(parent_binding);
+            drop(parent); // No parent commit: child success cannot authorize its payload.
+            assert_eq!(alias.as_slice(), &[3, 5, 7]);
+            drop(alias);
+        }
+        baseline()?;
+        let published = {
+            let mut first = TurnTransaction::admit_runtime_participant(TurnTransactionId(3));
+            let binding = first.output_preparation().bind(&scope)?;
+            let published = TokenIds::copy_from(scope.clone(), &[23, 29], ROLE)?;
+            first.commit_runtime_participant()?;
+            let governor = books.used(Tier::Host);
+            let process = manager.process_used(Tier::Host);
+            let ids = manager
+                .snapshot()?
+                .allocations
+                .iter()
+                .map(|a| a.identity)
+                .collect::<Vec<_>>();
+            let error = TokenIds::copy_from(scope.clone(), &[31, 37], ROLE).unwrap_err();
+            assert!(format!("{error:#}").contains("already committed"));
+            assert_eq!(books.used(Tier::Host), governor);
+            assert_eq!(manager.process_used(Tier::Host), process);
+            assert_eq!(memory.retained_bytes(), 0);
+            assert_eq!(
+                manager
+                    .snapshot()?
+                    .allocations
+                    .iter()
+                    .map(|a| a.identity)
+                    .collect::<Vec<_>>(),
+                ids
+            );
+            drop(binding);
+            published
+        };
+        let published_pointer = published.as_slice().as_ptr();
+        let governor = books.used(Tier::Host);
+        let process = manager.process_used(Tier::Host);
+        let ids = manager
+            .snapshot()?
+            .allocations
+            .iter()
+            .map(|a| a.identity)
+            .collect::<Vec<_>>();
+        {
+            let mut later = TurnTransaction::admit_runtime_participant(TurnTransactionId(4));
+            let _binding = later.output_preparation().bind(&scope)?;
+            let candidate = Utf8Text::copy_from(scope.clone(), "later🙂", ROLE)?;
+            assert_eq!(candidate.as_str(), "later🙂");
+            // Simulate refusal before the later quantum's actual commit.
+        }
+        assert_eq!(published.as_slice(), &[23, 29]);
+        assert_eq!(published.as_slice().as_ptr(), published_pointer);
+        assert_eq!(books.used(Tier::Host), governor);
+        assert_eq!(manager.process_used(Tier::Host), process);
+        assert_eq!(memory.retained_bytes(), 0);
+        assert_eq!(
+            manager
+                .snapshot()?
+                .allocations
+                .iter()
+                .map(|a| a.identity)
+                .collect::<Vec<_>>(),
+            ids
+        );
+        drop(published);
+        assert!(
+            memory.retained_bytes() >= 8,
+            "previously committed quantum retains its ordinary idle policy"
+        );
+        memory.trim_idle(u64::MAX)?;
+        baseline()?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "native-backend")]
+    fn actual_turn_output_refusal_and_unwind_retire_only_fresh_shared_payloads_and_retry()
+    -> anyhow::Result<()> {
+        use crate::pipeline::{TurnTransaction, TurnTransactionId};
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{
+            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+        };
+        let manager = ProcessMemoryManager::new()?;
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            1 << 20,
+            0,
+        )));
+        let memory = onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone())?;
+        let scope = ProcessorAllocationScope::host(
+            books.clone(),
+            &manager,
+            crate::processor_memory::tests::allocator_in_memory(memory.clone()),
+        )?;
+        let old = TokenIds::copy_from(scope.clone(), &[11, 13], ROLE)?;
+        let pointer = old.as_slice().as_ptr();
+        let ids = manager
+            .snapshot()?
+            .allocations
+            .iter()
+            .map(|a| a.identity)
+            .collect::<Vec<_>>();
+        let baseline = || -> anyhow::Result<()> {
+            assert_eq!(old.as_slice(), &[11, 13]);
+            assert_eq!(old.as_slice().as_ptr(), pointer);
+            assert_eq!(books.used(Tier::Host), 8);
+            assert_eq!(manager.process_used(Tier::Host), 8);
+            assert_eq!(memory.retained_bytes(), 0);
+            assert_eq!(
+                manager
+                    .snapshot()?
+                    .allocations
+                    .iter()
+                    .map(|a| a.identity)
+                    .collect::<Vec<_>>(),
+                ids
+            );
+            Ok(())
+        };
+        for panic in [false, true] {
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<()> {
+                    let mut turn =
+                        TurnTransaction::admit_runtime_participant(TurnTransactionId(17));
+                    let _binding = turn.output_preparation().bind(&scope)?;
+                    let new = TokenIds::copy_from(scope.clone(), &[3, 5, 7], ROLE)?;
+                    let alias = new.slice(1..2)?;
+                    let bytes = Utf8Text::copy_from(scope.clone(), "é🙂", ROLE)?;
+                    assert_eq!(alias.as_slice(), &[5]);
+                    drop(new);
+                    assert_eq!(bytes.as_str(), "é🙂");
+                    if panic {
+                        panic!("actual late output publication panic");
+                    }
+                    anyhow::bail!("actual late output publication refusal")
+                }));
+            if panic {
+                assert!(outcome.is_err());
+            } else {
+                assert!(outcome.unwrap().is_err());
+            }
+            baseline()?;
+        }
+        // An abandoned fresh append proof must also retire before publication.
+        let builder = TokenIdsBuilder::from_snapshot(scope.clone(), old.clone(), 64, ROLE)?;
+        let candidate = builder.prepare_append(32)?;
+        drop(candidate);
+        baseline()?;
+        assert_eq!(builder.as_slice().as_ptr(), pointer);
+        drop(builder);
+        let mut turn = TurnTransaction::admit_runtime_participant(TurnTransactionId(18));
+        let binding = turn.output_preparation().bind(&scope)?;
+        let retry = TokenIds::copy_from(scope.clone(), &[3, 5, 7], ROLE)?;
+        let alias = retry.clone();
+        turn.commit_runtime_participant()?;
+        drop(binding);
+        drop(turn);
+        drop(retry);
+        assert_eq!(alias.as_slice(), &[3, 5, 7]);
+        drop(alias);
+        assert!(
+            memory.retained_bytes() >= 12,
+            "a truly committed payload retains ordinary funded idle policy"
+        );
+        memory.trim_idle(u64::MAX)?;
+        baseline()?;
+        Ok(())
+    }
+
     #[test]
     fn shared_ranges_retain_full_funding_and_utf8_boundaries_after_parent_drop()
     -> anyhow::Result<()> {

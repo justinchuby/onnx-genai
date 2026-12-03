@@ -277,8 +277,9 @@ pub struct MtpConfig {
     pub num_speculative_tokens: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ResolvedMtpConfig {
+    pub(crate) recurrent_cells: Vec<ResolvedMtpCell>,
     pub(crate) public_config: MtpConfig,
     pub(crate) target_hidden_layout: MtpHiddenLayout,
     pub(crate) embedding_weights: MtpWeightSource,
@@ -288,26 +289,246 @@ pub(crate) struct ResolvedMtpConfig {
     pub(crate) mtp_embedding_input: String,
     pub(crate) mtp_hidden_output: String,
     pub(crate) mtp_state_output: Option<String>,
-    pub(crate) cache_scope: MtpCacheScope,
+    pub(crate) proposal_state: onnx_genai_metadata::MtpProposalState,
     pub(crate) kernel_state_lifetime: onnx_genai_metadata::MtpKernelStateLifetime,
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct ResolvedMtpCell {
+    pub(crate) storage: ResolvedMtpCellStorage,
+    pub(crate) binding: onnx_genai_metadata::SpeculativeRecurrenceBinding,
+    pub(crate) state: onnx_genai_metadata::WorkflowStateCell,
+    pub(crate) initializer: onnx_genai_metadata::WorkflowInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ResolvedMtpCellStorage {
+    pub(crate) sequence_axis: Option<usize>,
+    pub(crate) update: Option<onnx_genai_metadata::StateUpdate>,
+}
+
 impl ResolvedMtpConfig {
+    pub(crate) fn cache_scope(&self) -> MtpCacheScope {
+        match &self.proposal_state {
+            onnx_genai_metadata::MtpProposalState::ProposalLocal => MtpCacheScope::ProposalLocal,
+            onnx_genai_metadata::MtpProposalState::AcceptedPrefix { .. } => {
+                MtpCacheScope::AcceptedPrefix
+            }
+        }
+    }
+
     #[cfg(feature = "native-backend")]
-    pub(crate) fn require_native_closed_state(&self) -> anyhow::Result<()> {
+    pub(crate) fn require_native_state_contract(&self) -> anyhow::Result<()> {
+        for cell in &self.recurrent_cells {
+            match (&cell.storage.update, cell.storage.sequence_axis) {
+                (None | Some(onnx_genai_metadata::StateUpdate::Append), Some(axis)) => {
+                    let compatible_recurrence = match &cell.state.recurrence {
+                        // Runtime-owned full-attention services keep their SSA
+                        // handle invariant while their loaded cache grows.
+                        onnx_genai_metadata::ShapeRecurrence::Invariant => true,
+                        onnx_genai_metadata::ShapeRecurrence::Growing {
+                            axis: declared, ..
+                        } => *declared == axis,
+                        onnx_genai_metadata::ShapeRecurrence::Bounded { .. } => false,
+                    };
+                    anyhow::ensure!(
+                        compatible_recurrence,
+                        "Native MTP cache state '{}' declares a bounded or different-axis recurrence; supply its actual bounded storage participant rather than treating it as append cache axis {axis}",
+                        cell.binding.state
+                    );
+                    anyhow::ensure!(
+                        matches!(
+                            cell.initializer.source,
+                            onnx_genai_metadata::WorkflowInputSource::Literal
+                        ),
+                        "Native MTP cache state '{}' needs an owned literal cold initializer; resolve nonliteral initial storage before admitting its cache participant",
+                        cell.binding.state
+                    );
+                }
+                (Some(onnx_genai_metadata::StateUpdate::Replace), None) => {
+                    anyhow::ensure!(
+                        matches!(
+                            cell.state.recurrence,
+                            onnx_genai_metadata::ShapeRecurrence::Invariant
+                        ),
+                        "Native MTP state '{}' requires a dynamic replacement participant; this constructor owns invariant replacement cells only",
+                        cell.binding.state
+                    );
+                    anyhow::ensure!(
+                        matches!(
+                            cell.initializer.source,
+                            onnx_genai_metadata::WorkflowInputSource::Literal
+                        ),
+                        "Native MTP state '{}' initializer is not literal; provide an owned resolved initializer before admitting this participant",
+                        cell.binding.state
+                    );
+                }
+                _ => anyhow::bail!(
+                    "Native MTP state '{}' requires an indexed/bounded/dynamic storage participant not yet implemented; preserve its declared update and supply the complete participant",
+                    cell.binding.state
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate the complete loaded head inventory, rather than accepting
+    /// only the declared-to-loaded half of a recurrence binding. No copies or
+    /// admissions are needed to inspect the actual immutable graph contract.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn require_native_head_contract(
+        &self,
+        session: &onnx_genai_ort::MtpDecodeSession<'_>,
+    ) -> anyhow::Result<()> {
+        for port in session.input_metadata() {
+            let bindings = self
+                .recurrent_cells
+                .iter()
+                .filter(|cell| cell.binding.input == port.name)
+                .count();
+            anyhow::ensure!(
+                bindings <= 1,
+                "Native MTP input '{}' has {bindings} recurrent writers; declare exactly one typed owner per recurrent input",
+                port.name
+            );
+            let cached = session
+                .cache_inputs()
+                .any(|(input, _, _, _)| input == port.name);
+            if self.cache_scope() == MtpCacheScope::AcceptedPrefix && cached {
+                anyhow::ensure!(
+                    bindings == 1,
+                    "Native MTP accepted-prefix cache input '{}' has no declared recurrent owner; include every loaded cache binding in state.recurrent",
+                    port.name
+                );
+            }
+            anyhow::ensure!(
+                session.supplies_invocation_input(&port.name) || cached || bindings == 1,
+                "Native MTP loaded input '{}' has no invocation source or typed recurrent owner; declare its state binding and initializer before enabling speculation",
+                port.name
+            );
+        }
+        for cell in &self.recurrent_cells {
+            if let Some((_, dtype, shape, axis)) = session
+                .cache_inputs()
+                .find(|(input, _, _, _)| *input == cell.binding.input)
+            {
+                let declared_dtype = crate::pipeline::workflow_value_dtype(
+                    &cell.binding.state,
+                    &cell.state.contract.dtype,
+                )?;
+                anyhow::ensure!(
+                    dtype == declared_dtype && shape.len() == cell.state.contract.shape.len(),
+                    "Native MTP cache state '{}' declared dtype/rank differs from actual loaded input '{}'; export the actual cache contract",
+                    cell.binding.state,
+                    cell.binding.input
+                );
+                for (dimension_axis, (actual, declared)) in
+                    shape.iter().zip(&cell.state.contract.shape).enumerate()
+                {
+                    if let onnx_genai_metadata::TensorDimension::Fixed(declared) = declared {
+                        anyhow::ensure!(
+                            *actual < 0 || *actual == *declared,
+                            "Native MTP cache state '{}' axis {dimension_axis} declares {declared} but loaded input has {actual}; correct its explicit cache geometry",
+                            cell.binding.state
+                        );
+                    }
+                }
+                anyhow::ensure!(
+                    cell.storage.sequence_axis == Some(axis)
+                        && matches!(
+                            &cell.storage.update,
+                            None | Some(onnx_genai_metadata::StateUpdate::Append)
+                        )
+                        && session.owns_cache_binding(
+                            &cell.binding.input,
+                            &cell.binding.output,
+                            axis
+                        ),
+                    "Native MTP state '{}' attempts a second fixed/update owner for loaded cache input '{}'; use its actual append pair and sequence axis {axis}",
+                    cell.binding.state,
+                    cell.binding.input
+                );
+            }
+            anyhow::ensure!(
+                !session.supplies_invocation_input(&cell.binding.input)
+                    || cell.binding.input == self.mtp_hidden_input,
+                "Native MTP state '{}' overlaps automatically supplied invocation input '{}'; retain only explicitly declared conditioning state or a separate recurrent port",
+                cell.binding.state,
+                cell.binding.input
+            );
+            anyhow::ensure!(
+                session
+                    .input_metadata()
+                    .iter()
+                    .any(|port| port.name == cell.binding.input),
+                "Native MTP state '{}' input '{}' is absent from the loaded head; correct its recurrence binding",
+                cell.binding.state,
+                cell.binding.input
+            );
+            anyhow::ensure!(
+                session
+                    .output_metadata()
+                    .iter()
+                    .any(|port| port.name == cell.binding.output),
+                "Native MTP state '{}' output '{}' is absent from the loaded head; correct its recurrence binding",
+                cell.binding.state,
+                cell.binding.output
+            );
+            if let Some(axis) = cell.storage.sequence_axis {
+                anyhow::ensure!(
+                    session.owns_cache_binding(&cell.binding.input, &cell.binding.output, axis),
+                    "Native MTP state '{}' does not own loaded cache pair '{}' -> '{}' on declared axis {axis}; supply the exact cache binding instead of inferring alignment from a cursor",
+                    cell.binding.state,
+                    cell.binding.input,
+                    cell.binding.output
+                );
+            }
+            let writers = self
+                .recurrent_cells
+                .iter()
+                .filter(|other| other.binding.output == cell.binding.output)
+                .count();
+            anyhow::ensure!(
+                writers == 1,
+                "Native MTP output '{}' is shared by {writers} recurrent states; give every retained state one unambiguous output owner",
+                cell.binding.output
+            );
+        }
+        Ok(())
+    }
+
+    /// Actual state semantics, independent of proposer/model identity.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn needs_target_history_replay(&self) -> bool {
+        self.cache_scope() == MtpCacheScope::AcceptedPrefix
+            || self.kernel_state_lifetime
+                == onnx_genai_metadata::MtpKernelStateLifetime::AcceptedPrefix
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn require_native_target_replay(
+        &self,
+        target: &crate::native_decode::NativeDecodeSession,
+    ) -> anyhow::Result<()> {
+        let needs_replay = self.needs_target_history_replay();
         anyhow::ensure!(
-            self.cache_scope == MtpCacheScope::ProposalLocal
-                && self.kernel_state_lifetime
-                    != onnx_genai_metadata::MtpKernelStateLifetime::AcceptedPrefix,
-            "Native MTP execution-state admission rejects cache_scope={:?}, kernel_state_lifetime={:?}: accepted-prefix tensors or kernels require their complete alignment participant; export state.kind=proposal_local with proposal_local or session_retained kernels until that participant is implemented",
-            self.cache_scope,
+            !needs_replay || target.supports_past_snapshots(),
+            "Native MTP cache_scope={:?}, kernel_state_lifetime={:?} requires complete target KV/cursor/kernel undo before accepted-input replay; select a target provider with complete past snapshots",
+            self.cache_scope(),
             self.kernel_state_lifetime
         );
+        // Use the original target's actual Host/process authority. A matching
+        // governor alone does not authorize constructing an independent owner.
+        target.semantic_payload_scope()?;
+        if needs_replay {
+            target.validate_historical_host_arena().context("admit the actual loaded target allocator/storage capability before publishing accepted-history replay")?;
+        }
         Ok(())
     }
 
     pub(crate) fn from_manual(config: MtpConfig) -> Self {
         Self {
+            recurrent_cells: Vec::new(),
             embedding_weights: MtpWeightSource::File(config.embedding_weights.clone()),
             lm_head_weights: MtpWeightSource::File(config.lm_head_weights.clone()),
             public_config: config,
@@ -317,7 +538,7 @@ impl ResolvedMtpConfig {
             mtp_embedding_input: "inputs_embeds".into(),
             mtp_hidden_output: "mtp_hidden".into(),
             mtp_state_output: None,
-            cache_scope: MtpCacheScope::ProposalLocal,
+            proposal_state: onnx_genai_metadata::MtpProposalState::ProposalLocal,
             kernel_state_lifetime: onnx_genai_metadata::MtpKernelStateLifetime::ProposalLocal,
         }
     }
@@ -388,15 +609,13 @@ impl ResolvedMtpConfig {
                  plus one draft)"
         );
         let num_speculative_tokens = requested_drafts.min(max_drafts).max(1);
-        let (target_hidden_layout, cache_scope, kv_mode) = match state {
+        let (target_hidden_layout, kv_mode) = match state {
             MtpProposalState::ProposalLocal => (
                 MtpHiddenLayout::from(*hidden_layout),
-                MtpCacheScope::ProposalLocal,
                 MtpDraftKvMode::HiddenThreaded,
             ),
             MtpProposalState::AcceptedPrefix { .. } => (
                 MtpHiddenLayout::from(*hidden_layout),
-                MtpCacheScope::AcceptedPrefix,
                 MtpDraftKvMode::GrowCache,
             ),
         };
@@ -410,7 +629,43 @@ impl ResolvedMtpConfig {
             kv_mode,
             num_speculative_tokens,
         };
+        let recurrent_cells = match state {
+            MtpProposalState::ProposalLocal => Vec::new(),
+            MtpProposalState::AcceptedPrefix { recurrent, .. } => recurrent
+                .iter()
+                .map(|binding| {
+                    let cell = workflow.state.get(&binding.state).with_context(|| {
+                        format!(
+                            "MTP recurrent binding '{}' has no declared workflow state cell",
+                            binding.state
+                        )
+                    })?;
+                    let initializer =
+                        workflow.inputs.get(&cell.initializer).with_context(|| {
+                            format!(
+                                "MTP state '{}' initializer '{}' is not a declared workflow input",
+                                binding.state, cell.initializer
+                            )
+                        })?;
+                    let groups = workflow.serving.as_ref().context("MTP recurrent storage requires its declared state service")?.state_service.groups.iter()
+                        .filter(|(name, group)| cell.service_group.as_ref().is_none_or(|declared| *name == declared)
+                            && group.ports.get(&speculative.proposer).and_then(|ports| ports.get(&binding.state)).is_some_and(|alias|
+                                alias.access == onnx_genai_metadata::StatePortAccess::ReadWrite && alias.input == binding.input && alias.output.as_ref() == Some(&binding.output)))
+                        .collect::<Vec<_>>();
+                    anyhow::ensure!(groups.len() == 1, "MTP state '{}' must have one actual declared read/write storage owner; found {}", binding.state, groups.len());
+                    let group = groups[0].1;
+                    let storage = ResolvedMtpCellStorage { sequence_axis: group.sequence_axis, update: group.update.clone() };
+                    Ok(ResolvedMtpCell {
+                        storage,
+                        binding: binding.clone(),
+                        state: cell.clone(),
+                        initializer: initializer.clone(),
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        };
         Ok(Self {
+            recurrent_cells,
             embedding_weights: MtpWeightSource::TargetInitializer(
                 weights.embedding.initializer.clone(),
             ),
@@ -424,7 +679,7 @@ impl ResolvedMtpConfig {
             mtp_embedding_input: token_embedding_input.clone(),
             mtp_hidden_output: hidden_output.clone(),
             mtp_state_output: state_output.clone(),
-            cache_scope,
+            proposal_state: state.clone(),
             kernel_state_lifetime: kernel_state_lifetime
                 .unwrap_or_else(|| state.default_kernel_state_lifetime()),
         })
@@ -1605,6 +1860,8 @@ pub struct GenerateOptions {
     /// programs, including cached profile storage. None uses 32 MiB independently
     /// of final output length and mutable decoder working space.
     pub max_decoder_program_bytes: Option<usize>,
+    /// Shared actual matcher instruction/byte-work allowance. None keeps 256 Mi units.
+    pub max_decoder_work_units: Option<u64>,
     /// Declared response framing shared by grammar constraints and tool observation.
     pub response_projection: Option<crate::response_template::ResponseProjection>,
     /// Temperature at its sampling stage. Zero creates a point mass there.
@@ -1709,6 +1966,7 @@ impl Default for GenerateOptions {
             max_constraint_bytes: 4 * 1024 * 1024,
             max_decoder_workspace_bytes: None,
             max_decoder_program_bytes: None,
+            max_decoder_work_units: None,
             response_projection: None,
             temperature: 1.0,
             dynamic_temperature: None,
@@ -1824,7 +2082,8 @@ impl GenerateOptions {
         tokenizer: &onnx_genai_ort::Tokenizer,
     ) -> anyhow::Result<ProcessorAdmissionRequirement> {
         Ok(
-            if self.constraint.is_some()
+            if self.response_projection.is_some()
+                || self.constraint.is_some()
                 || crate::byte_stream::ByteStreamContract::requests_literal_stream(tokenizer)?
             {
                 ProcessorAdmissionRequirement::DriverOwnedProcessors
@@ -2186,6 +2445,34 @@ pub enum GenerateConstraint {
 }
 
 impl GenerateOptions {
+    pub(crate) fn prepare_text_execution(
+        &mut self,
+        tokenizer: Option<&onnx_genai_ort::Tokenizer>,
+        scope: &crate::ProcessorAllocationScope,
+        demand: crate::text_execution::TextExecutionDemand,
+    ) -> anyhow::Result<Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>> {
+        if self.response_projection.is_none()
+            && matches!(
+                demand,
+                crate::text_execution::TextExecutionDemand::IfProjected
+            )
+        {
+            return Ok(None);
+        }
+        let resources = self.text_resources()?;
+        let template = self
+            .response_projection
+            .as_ref()
+            .map(|projection| projection.template().clone());
+        let execution = crate::text_execution::PreparedTextExecution::prepare(
+            template, tokenizer, resources, scope,
+        )?;
+        if let Some(projection) = &mut self.response_projection {
+            projection.prepare_request(tokenizer, resources, scope, execution.clone())?;
+        }
+        Ok(Some(execution))
+    }
+
     /// The request's selections plus the resolved model framing symbols.
     pub fn effective_preserved_tokens(&self) -> BTreeSet<TokenId> {
         let mut selected = self.preserved_tokens.clone();
@@ -2203,7 +2490,9 @@ impl GenerateOptions {
         &self,
         tokenizer: &onnx_genai_ort::Tokenizer,
     ) -> anyhow::Result<()> {
-        if let Some(projection) = &self.response_projection {
+        if let Some(projection) = &self.response_projection
+            && projection.prepared().is_some()
+        {
             projection.validate_tokenizer(tokenizer)?;
         }
         for id in self.effective_preserved_tokens() {
@@ -2225,6 +2514,10 @@ impl GenerateOptions {
         anyhow::ensure!(
             self.max_decoder_program_bytes != Some(0),
             "max_decoder_program_bytes must be positive when supplied; provide an independent immutable-program policy or leave its 32 MiB default"
+        );
+        anyhow::ensure!(
+            self.max_decoder_work_units != Some(0),
+            "max_decoder_work_units must be positive when supplied; increase the shared matcher work allowance or leave the default"
         );
         anyhow::ensure!(
             self.max_decoder_workspace_bytes != Some(0),
@@ -2456,13 +2749,14 @@ mod mtp_config_tests {
         assert_eq!(config.target_hidden_layout, MtpHiddenLayout::Bsh);
         assert_eq!(config.hc_mult, 1);
         assert_eq!(config.mtp_state_output, None);
-        assert_eq!(config.cache_scope, MtpCacheScope::ProposalLocal);
+        assert_eq!(config.cache_scope(), MtpCacheScope::ProposalLocal);
         validate_resolved_mtp_config(&config).expect("resolved config validates");
     }
 
     #[test]
     fn mtp_validation_enforces_hc_layout_and_state_contract() {
         let mut config = ResolvedMtpConfig {
+            recurrent_cells: Vec::new(),
             public_config: MtpConfig {
                 head_model: "mtp/model.onnx".into(),
                 target_hidden_output: "hidden_states".into(),
@@ -2481,7 +2775,7 @@ mod mtp_config_tests {
             mtp_embedding_input: "inputs_embeds".into(),
             mtp_hidden_output: "mtp_hidden".into(),
             mtp_state_output: Some("mtp_state".into()),
-            cache_scope: MtpCacheScope::ProposalLocal,
+            proposal_state: onnx_genai_metadata::MtpProposalState::ProposalLocal,
             kernel_state_lifetime: onnx_genai_metadata::MtpKernelStateLifetime::ProposalLocal,
         };
         assert!(
@@ -2743,6 +3037,21 @@ struct TokenProbabilityValues {
     ids: crate::ProcessorArray<TokenId>,
     scores: crate::ProcessorArray<f32>,
     top_len: usize,
+    #[cfg(feature = "native-backend")]
+    output: Option<crate::output_transaction::OutputReadLease>,
+}
+#[cfg(feature = "native-backend")]
+impl Drop for TokenProbabilityValues {
+    fn drop(&mut self) {
+        if self
+            .output
+            .as_ref()
+            .is_some_and(crate::output_transaction::OutputReadLease::is_pending)
+        {
+            self.ids.require_backing_release();
+            self.scores.require_backing_release();
+        }
+    }
 }
 impl PartialEq for TokenProbabilityValues {
     fn eq(&self, other: &Self) -> bool {
@@ -2754,10 +3063,17 @@ impl PartialEq for TokenProbabilityValues {
 
 /// Log probabilities for one generated token. Cloning shares the already-funded
 /// primitive numeric payload; no mutable Vec or unaccounted deep copy escapes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct TokenLogprob {
     numeric: std::sync::Arc<TokenProbabilityValues>,
     pub(crate) prepared_top: Option<crate::canonical_decode_bound::PreparedAlternativeText>,
+    // The actual numeric Arc deallocates before its original metadata credit.
+    _metadata: Option<std::sync::Arc<crate::ProcessorExternalAdmission>>,
+}
+impl PartialEq for TokenLogprob {
+    fn eq(&self, other: &Self) -> bool {
+        self.numeric == other.numeric && self.prepared_top == other.prepared_top
+    }
 }
 
 /// Borrowed view over the separately owned primitive ID and score arrays.
@@ -2809,8 +3125,18 @@ impl TokenLogprob {
         let length = top_len.checked_add(1).ok_or_else(|| anyhow::anyhow!(
             "probability record has too many alternatives; reduce top_logprobs to fit this platform"
         ))?;
-        let mut ids = scope.allocate(length, crate::ProcessorAllocationRole::Probabilities)?;
-        let mut scores = scope.allocate(length, crate::ProcessorAllocationRole::Probabilities)?;
+        let mut ids = crate::processor_memory::PendingProcessorArray::new(
+            scope
+                .allocate(length, crate::ProcessorAllocationRole::Probabilities)
+                .map_err(|error| {
+                    error.context(
+                        "admit probability token-ID array before publishing a scored record",
+                    )
+                })?,
+        );
+        let mut scores = crate::processor_memory::PendingProcessorArray::new(
+            scope.allocate(length, crate::ProcessorAllocationRole::Probabilities).map_err(|error|error.context("admit probability score array while preserving its pending token-ID candidate"))?,
+        );
         ids.as_mut_slice()[0] = token_id;
         scores.as_mut_slice()[0] = logprob;
         for index in 0..top_len {
@@ -2821,25 +3147,44 @@ impl TokenLogprob {
         Self::from_arrays(ids, scores, top_len)
     }
     pub(crate) fn from_arrays(
-        ids: crate::ProcessorArray<TokenId>,
-        scores: crate::ProcessorArray<f32>,
+        ids: crate::processor_memory::PendingProcessorArray<TokenId>,
+        scores: crate::processor_memory::PendingProcessorArray<f32>,
         top_len: usize,
     ) -> anyhow::Result<Self> {
-        let ids = crate::processor_memory::PendingProcessorArray::new(ids);
-        let scores = crate::processor_memory::PendingProcessorArray::new(scores);
         anyhow::ensure!(
             ids.len() == scores.len() && top_len < ids.len(),
             "probability arrays contain {} IDs and {} scores for {top_len} alternatives; preserve one selected slot and matching primitive storage before publication",
             ids.len(),
             scores.len()
         );
+        let scope = ids.allocation_scope();
+        anyhow::ensure!(
+            scope.same_scope(scores.allocation_scope()),
+            "probability IDs and scores belong to different request processor scopes; prepare both numeric arrays through the same original output authority"
+        );
+        #[cfg(feature = "native-backend")]
+        let output = crate::output_transaction::current(scope)?;
+        #[cfg(feature = "native-backend")]
+        let metadata = if output.is_some() {
+            Some(std::sync::Arc::new(scope.reserve_external(
+            crate::shared_owner::arc_allocation_bytes::<TokenProbabilityValues>()?,
+            crate::ProcessorAllocationRole::Probabilities,
+        ).map_err(|error| error.context("admit actual probability record owner before publishing numeric candidates; release retained results or increase Host/process metadata headroom"))?))
+        } else {
+            None
+        };
+        #[cfg(not(feature = "native-backend"))]
+        let metadata = None;
         Ok(Self {
             numeric: std::sync::Arc::new(TokenProbabilityValues {
                 ids: ids.publish(),
                 scores: scores.publish(),
                 top_len,
+                #[cfg(feature = "native-backend")]
+                output,
             }),
             prepared_top: None,
+            _metadata: metadata,
         })
     }
     pub fn token_id(&self) -> TokenId {
@@ -3231,6 +3576,228 @@ mod processor_admission_tests {
             options.validate_processors(&tokenizer).is_err(),
             "standalone callers retain actual grammar validation; only serving defers to its owned pre-SSE driver handshake"
         );
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "native-backend"))]
+mod probability_output_transaction_tests {
+    use super::*;
+    use crate::pipeline::{TurnTransaction, TurnTransactionId};
+    use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
+    use onnx_runtime_memory_api::{DeviceKey, Tier};
+    use onnx_runtime_memory_governor::{
+        LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    };
+    use std::sync::Arc;
+    const ROLE: ProcessorAllocationRole = ProcessorAllocationRole::Probabilities;
+    #[test]
+    fn probability_factory_second_array_refusal_keeps_original_ids_and_both_ledgers()
+    -> anyhow::Result<()> {
+        let manager = ProcessMemoryManager::new()?;
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            1 << 20,
+            0,
+        )));
+        let memory = onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone())?;
+        let scope = ProcessorAllocationScope::host(
+            books.clone(),
+            &manager,
+            crate::processor_memory::tests::allocator_in_memory(memory.clone()),
+        )?;
+        let mut old = scope.allocate::<u32>(1, ROLE)?;
+        old.as_mut_slice()[0] = 11;
+        let pointer = old.as_slice().as_ptr();
+        let original = manager
+            .snapshot()?
+            .allocations
+            .iter()
+            .map(|a| a.identity)
+            .collect::<Vec<_>>();
+        let pressure =
+            scope.reserve_external(books.available(Tier::Host).checked_sub(4).unwrap(), ROLE)?;
+        let governor = books.used(Tier::Host);
+        let process = manager.process_used(Tier::Host);
+        let identities = manager
+            .snapshot()?
+            .allocations
+            .iter()
+            .map(|a| a.identity)
+            .collect::<Vec<_>>();
+        let error = TokenLogprob::new(&scope, 7, -0.5, &[]).unwrap_err();
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>())
+        );
+        assert!(format!("{error:#}").contains("probability score array"));
+        assert_eq!(books.used(Tier::Host), governor);
+        assert_eq!(manager.process_used(Tier::Host), process);
+        assert_eq!(memory.retained_bytes(), 0);
+        assert_eq!(
+            manager
+                .snapshot()?
+                .allocations
+                .iter()
+                .map(|a| a.identity)
+                .collect::<Vec<_>>(),
+            identities
+        );
+        assert_eq!(old.as_slice(), [11]);
+        assert_eq!(old.as_slice().as_ptr(), pointer);
+        drop(pressure);
+        // Refusal before an aggregate record exists is still not published idle.
+        let retry = TokenLogprob::new(&scope, 7, -0.5, &[])?;
+        assert_eq!(retry.token_id(), 7);
+        assert_eq!(retry.logprob(), -0.5);
+        drop(retry);
+        assert!(memory.retained_bytes() >= 8);
+        memory.trim_idle(u64::MAX)?;
+        assert_eq!(books.used(Tier::Host), 4);
+        assert_eq!(manager.process_used(Tier::Host), 4);
+        assert_eq!(
+            manager
+                .snapshot()?
+                .allocations
+                .iter()
+                .map(|a| a.identity)
+                .collect::<Vec<_>>(),
+            original
+        );
+        Ok(())
+    }
+    #[test]
+    fn probability_numeric_aliases_follow_actual_turn_refusal_metadata_admission_and_commit()
+    -> anyhow::Result<()> {
+        let manager = ProcessMemoryManager::new()?;
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            1 << 20,
+            0,
+        )));
+        let memory = onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone())?;
+        let scope = ProcessorAllocationScope::host(
+            books.clone(),
+            &manager,
+            crate::processor_memory::tests::allocator_in_memory(memory.clone()),
+        )?;
+        let mut old = scope.allocate::<u32>(1, ROLE)?;
+        old.as_mut_slice()[0] = 11;
+        let pointer = old.as_slice().as_ptr();
+        let identities = manager
+            .snapshot()?
+            .allocations
+            .iter()
+            .map(|a| a.identity)
+            .collect::<Vec<_>>();
+        let baseline = || -> anyhow::Result<()> {
+            assert_eq!(old.as_slice(), [11]);
+            assert_eq!(old.as_slice().as_ptr(), pointer);
+            assert_eq!(books.used(Tier::Host), 4);
+            assert_eq!(manager.process_used(Tier::Host), 4);
+            assert_eq!(memory.retained_bytes(), 0);
+            assert_eq!(
+                manager
+                    .snapshot()?
+                    .allocations
+                    .iter()
+                    .map(|a| a.identity)
+                    .collect::<Vec<_>>(),
+                identities
+            );
+            Ok(())
+        };
+        for panic in [false, true] {
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<()> {
+                    let mut turn =
+                        TurnTransaction::admit_runtime_participant(TurnTransactionId(61));
+                    let _binding = turn.output_preparation().bind(&scope)?;
+                    let value = TokenLogprob::new(&scope, 7, -0.5, &[(9, -1.5)])?;
+                    let alias = value.clone();
+                    let address = value.numeric.ids.as_slice().as_ptr();
+                    drop(value);
+                    assert_eq!(alias.numeric.ids.as_slice().as_ptr(), address);
+                    assert_eq!(alias.top().get(0), Some((9, -1.5)));
+                    if panic {
+                        panic!("late scored-output refusal panic");
+                    }
+                    let requested = books.available(Tier::Host).checked_add(1).unwrap();
+                    let error = scope
+                        .reserve_external(requested, ROLE)
+                        .expect_err("real remaining Host capacity must reject the late allocation");
+                    assert!(
+                        error
+                            .chain()
+                            .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>())
+                    );
+                    Err(error.context("actual late scored-output materialization refused"))
+                }));
+            if panic {
+                assert!(result.is_err());
+            } else {
+                assert!(result.unwrap().is_err());
+            }
+            baseline()?;
+        }
+        {
+            let mut turn = TurnTransaction::admit_runtime_participant(TurnTransactionId(62));
+            let _binding = turn.output_preparation().bind(&scope)?;
+            let pressure = scope
+                .reserve_external(books.available(Tier::Host).checked_sub(16).unwrap(), ROLE)?;
+            let governor = books.used(Tier::Host);
+            let process = manager.process_used(Tier::Host);
+            let snapshot = manager
+                .snapshot()?
+                .allocations
+                .iter()
+                .map(|a| a.identity)
+                .collect::<Vec<_>>();
+            let error = TokenLogprob::new(&scope, 7, -0.5, &[(9, -1.5)]).unwrap_err();
+            assert!(format!("{error:#}").contains("probability record owner"));
+            assert_eq!(books.used(Tier::Host), governor);
+            assert_eq!(manager.process_used(Tier::Host), process);
+            assert_eq!(
+                manager
+                    .snapshot()?
+                    .allocations
+                    .iter()
+                    .map(|a| a.identity)
+                    .collect::<Vec<_>>(),
+                snapshot
+            );
+            assert_eq!(memory.retained_bytes(), 0);
+            drop(pressure);
+            let retry = TokenLogprob::new(&scope, 7, -0.5, &[(9, -1.5)])?;
+            assert_eq!(retry.top().get(0), Some((9, -1.5)));
+        }
+        baseline()?;
+        let mut turn = TurnTransaction::admit_runtime_participant(TurnTransactionId(63));
+        let binding = turn.output_preparation().bind(&scope)?;
+        let published = TokenLogprob::new(&scope, 7, -0.5, &[(9, -1.5)])?;
+        let alias = published.clone();
+        turn.commit_runtime_participant()?;
+        let governor = books.used(Tier::Host);
+        let process = manager.process_used(Tier::Host);
+        let error = TokenLogprob::new(&scope, 7, -0.5, &[]).unwrap_err();
+        assert!(format!("{error:#}").contains("already committed"));
+        assert_eq!(books.used(Tier::Host), governor);
+        assert_eq!(manager.process_used(Tier::Host), process);
+        assert_eq!(memory.retained_bytes(), 0);
+        drop(binding);
+        drop(turn);
+        drop(published);
+        assert_eq!(alias.top().get(0), Some((9, -1.5)));
+        drop(alias);
+        assert!(
+            memory.retained_bytes() >= 16,
+            "genuinely committed scores retain normal funded idle policy"
+        );
+        memory.trim_idle(u64::MAX)?;
+        baseline()?;
         Ok(())
     }
 }

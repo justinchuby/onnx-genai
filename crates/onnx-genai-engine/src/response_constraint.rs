@@ -4668,7 +4668,7 @@ mod tests {
         );
         let scope = crate::ProcessorAllocationScope::standalone(256 * 1024 * 1024);
         let prepared = crate::publication_decoder::PreparedPublicationDecoder::prepare(
-            &tokenizer, &options, &scope,
+            &tokenizer, &options, &scope, None,
         )
         .unwrap()
         .unwrap();
@@ -4785,7 +4785,7 @@ mod tests {
         let original = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
         let scope = crate::ProcessorAllocationScope::standalone(256 * 1024 * 1024);
         let publication = crate::publication_decoder::PreparedPublicationDecoder::prepare(
-            &tokenizer, &options, &scope,
+            &tokenizer, &options, &scope, None,
         )
         .unwrap()
         .unwrap();
@@ -5026,7 +5026,7 @@ mod tests {
             };
             let scope = crate::ProcessorAllocationScope::standalone(256 * 1024 * 1024);
             let publication = crate::publication_decoder::PreparedPublicationDecoder::prepare(
-                &tokenizer, &options, &scope,
+                &tokenizer, &options, &scope, None,
             )
             .unwrap()
             .unwrap();
@@ -5181,7 +5181,7 @@ mod tests {
         };
         let scope = crate::ProcessorAllocationScope::standalone(256 * 1024 * 1024);
         let publication = crate::publication_decoder::PreparedPublicationDecoder::prepare(
-            &tokenizer, &options, &scope,
+            &tokenizer, &options, &scope, None,
         )
         .unwrap()
         .unwrap();
@@ -5298,7 +5298,7 @@ mod tests {
                 "workspace retry must not change final output or grammar contract"
             );
             let publication = crate::publication_decoder::PreparedPublicationDecoder::prepare(
-                &tokenizer, &options, &scope,
+                &tokenizer, &options, &scope, None,
             )
             .unwrap()
             .unwrap();

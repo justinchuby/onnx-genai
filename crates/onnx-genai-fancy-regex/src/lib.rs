@@ -246,6 +246,18 @@ pub use crate::error::{CompileError, Error, ParseError, Result, RuntimeError};
 pub use crate::expand::Expander;
 pub use crate::replacer::{NoExpand, Replacer, ReplacerRef};
 
+/// A stable ordered match and the earliest still-suspended search origin.
+/// A suspended origin is not an accepted continuation witness. The caller must
+/// retain those bytes, prove a concrete continuation, or report resource unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixObservation {
+    /// Match proved independent of any later input; absent while an earlier
+    /// ordered branch still needs real bytes or actual EOF.
+    pub matched: Option<core::ops::Range<usize>>,
+    /// Earliest provisional execution that cannot yet be decided.
+    pub pending_start: Option<usize>,
+}
+
 const MAX_RECURSION: usize = 64;
 
 // the public API
@@ -288,6 +300,7 @@ impl CompiledNamedGroups {
 
 /// A compiled regular expression.
 pub struct Regex {
+    zero_consumption: bool,
     bounded_program: bool,
     continuation_horizon: Option<usize>,
     first_consumption: Option<first_consumption::FirstConsumption>,
@@ -300,6 +313,7 @@ pub struct Regex {
 impl Clone for Regex {
     fn clone(&self) -> Self {
         Self {
+            zero_consumption: self.zero_consumption,
             bounded_program: self.bounded_program,
             continuation_horizon: self.continuation_horizon,
             first_consumption: self.first_consumption,
@@ -905,6 +919,13 @@ impl Regex {
                         prog.body.capacity() * core::mem::size_of::<crate::vm::Insn>(),
                     );
                 }
+                if prog.lookarounds.capacity() > 0 {
+                    visitor(
+                        prog.lookarounds.as_ptr().cast(),
+                        prog.lookarounds.capacity()
+                            * core::mem::size_of::<crate::vm::LookAroundScope>(),
+                    );
+                }
                 for instruction in &prog.body {
                     match instruction {
                         crate::vm::Insn::Lit(literal) => string(literal, visitor),
@@ -959,6 +980,45 @@ impl Regex {
         program.prepare_immutable_profile()?;
         Ok(program)
     }
+    /// Compile a canonical regular-only program directly into the same prepared
+    /// ordered NFA used by prefix execution. This preserves regular syntax such
+    /// as byte-mode assertions that the nonregular character parser does not
+    /// accept. It does not introduce another runtime engine or cache pool.
+    pub fn new_reusable_regular(pattern: &str) -> Result<Arc<Self>> {
+        let _binding = crate::budget::bind_reusable_compile()?;
+        let options = RegexOptions {
+            pattern: pattern.to_owned(),
+            ..RegexOptions::default()
+        };
+        let inner = compile::compile_inner(pattern, &options)?;
+        let nfa = inner
+            .reusable_nfa()
+            .ok_or(Error::Budget(crate::budget::BudgetError::UnfundedProgram))?;
+        let zero_consumption = nfa.has_empty();
+        let names: NamedGroups = nfa
+            .group_info()
+            .pattern_names(regex_automata::PatternID::ZERO)
+            .enumerate()
+            .filter_map(|(index, name)| name.map(|name| (name.to_owned(), index)))
+            .collect();
+        let program = Arc::new(Self {
+            zero_consumption,
+            bounded_program: true,
+            continuation_horizon: None,
+            first_consumption: None,
+            regular_projection: None,
+            immutable_profile: std::sync::OnceLock::new(),
+            inner: RegexImpl::Wrap {
+                inner,
+                options,
+                explicit_capture_group_0: false,
+                debug_pattern: pattern.to_owned(),
+            },
+            named_groups: Arc::new(CompiledNamedGroups::from(names)),
+        });
+        program.prepare_immutable_profile()?;
+        Ok(program)
+    }
     /// Prepare once at model load; request execution only borrows this cache.
     pub fn prepare_immutable_profile(self: &Arc<Self>) -> Result<()> {
         if self.immutable_profile.get().is_some() {
@@ -976,6 +1036,12 @@ impl Regex {
         self.immutable_profile.get().ok_or(Error::Budget(
             crate::budget::BudgetError::ImmutableProfileUnavailable,
         ))
+    }
+    /// Whether the canonical compiler permits zero consumed input. This is a
+    /// lower-bound property, not a satisfiability proof; assertions consume no
+    /// input and KeepOut may move the match start after earlier consumption.
+    pub fn may_consume_no_input(&self) -> bool {
+        self.zero_consumption
     }
     /// Return a conservative byte horizon derived from this actual compiler AST, or None when unbounded.
     pub fn continuation_horizon(&self) -> Option<usize> {
@@ -1070,6 +1136,7 @@ impl Regex {
             let inner = compile::compile_inner(&re_cooked, &options)?;
             crate::budget::check()?;
             return Ok(Regex {
+                zero_consumption: info.min_size == 0,
                 continuation_horizon,
                 first_consumption,
                 regular_projection: None,
@@ -1097,6 +1164,7 @@ impl Regex {
         let prog = compile(&info, can_compile_as_anchored(&tree.expr))?;
         crate::budget::check()?;
         Ok(Regex {
+            zero_consumption: info.min_size == 0,
             continuation_horizon,
             first_consumption,
             regular_projection,
@@ -1109,6 +1177,74 @@ impl Regex {
                 options,
             },
             named_groups: Arc::new(CompiledNamedGroups::from(tree.named_groups)),
+        })
+    }
+
+    /// Observe a complete UTF8 prefix without manufacturing end-of-input.
+    /// Both ordinary and nonregular programs use their actual compiled ordered
+    /// paths and capture slots. Enter the caller's ExecutionBudget first.
+    pub fn find_prefix(
+        &self,
+        bytes: &[u8],
+        from: usize,
+        final_input: bool,
+    ) -> Result<PrefixObservation> {
+        crate::budget::requires_prefix_execution()?;
+        crate::budget::requires_bounded_program(self.bounded_program)?;
+        crate::budget::work(bytes.len())?;
+        let text = match core::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() && !final_input => {
+                // The standard validator proved the complete scalar prefix.
+                core::str::from_utf8(&bytes[..error.valid_up_to()]).expect("validated UTF8 prefix")
+            }
+            Err(error) => {
+                return Err(Error::RuntimeError(RuntimeError::InvalidPrefixUtf8 {
+                    valid_up_to: error.valid_up_to(),
+                    incomplete: error.error_len().is_none(),
+                }))
+            }
+        };
+        if !text.is_char_boundary(from) {
+            return Err(Error::RuntimeError(RuntimeError::InvalidSearchOrigin {
+                position: from,
+                text_bytes: text.len(),
+            }));
+        }
+        let observation = match &self.inner {
+            RegexImpl::Wrap { inner, .. } => vm::prefix::wrapped(
+                inner
+                    .reusable_nfa()
+                    .ok_or(Error::Budget(crate::budget::BudgetError::UnfundedProgram))?,
+                text,
+                bytes,
+                from,
+                final_input,
+            )?,
+            RegexImpl::Fancy { prog, .. } => vm::prefix::run(prog, text, bytes, from, final_input)?,
+        };
+        let offset = match &self.inner {
+            RegexImpl::Wrap {
+                explicit_capture_group_0: true,
+                ..
+            } => 2,
+            _ => 0,
+        };
+        let found = observation
+            .matched
+            .as_ref()
+            .map(|slots| slots[offset]..slots[offset + 1]);
+        let matched = found.filter(|range| {
+            observation
+                .pending_start
+                .is_none_or(|pending| pending > range.start)
+                && range.end <= text.len()
+                && text.is_char_boundary(range.start)
+                && text.is_char_boundary(range.end)
+        });
+        Ok(PrefixObservation {
+            matched,
+            pending_start: observation.pending_start,
         })
     }
 

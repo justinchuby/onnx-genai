@@ -185,6 +185,7 @@ fn precompiled_authority_reuses_loaded_program_and_rejects_new_compilers_before_
         let owner = ExecutionBudget::owned_precompiled(
             1_000_000_000,
             64 * 1024 * 1024,
+            None,
             Arc::new(|| false),
             authority.clone(),
         );
@@ -219,4 +220,388 @@ fn precompiled_authority_reuses_loaded_program_and_rejects_new_compilers_before_
         assert_eq!(authority.live.load(Ordering::SeqCst), 0);
         assert_eq!(owner.snapshot().live_owners, 0);
     }
+}
+
+#[test]
+fn prefix_frontiers_refund_actual_owners_on_refusal_cancel_and_larger_retry() {
+    for (pattern, partial, complete, expected) in [
+        (r"(ab)\1(?=終)", "abab", "abab終", 0..4),
+        (r"(?=(a+))\1!", "aaaa", "aaaa!", 0..5),
+        (r"(?i)(éa)\1", "éaÉ", "éaÉa", 0..6),
+    ] {
+        let program = Regex::new_reusable(pattern).unwrap();
+        let authority = Arc::new(Authority::default());
+        {
+            let tiny = ExecutionBudget::owned_precompiled(
+                complete.len() as u64,
+                64 * 1024 * 1024,
+                None,
+                Arc::new(|| false),
+                authority.clone(),
+            );
+            let _binding = tiny.enter();
+            assert!(matches!(
+                program.find_prefix(complete.as_bytes(), 0, false),
+                Err(Error::Budget(BudgetError::WorkExceeded { .. }))
+            ));
+            assert!(
+                authority.peak.load(Ordering::SeqCst) > 0,
+                "refusal must follow real admitted scratch backing"
+            );
+            assert_eq!(authority.live.load(Ordering::SeqCst), 0);
+            assert_eq!(authority.count.load(Ordering::SeqCst), 0);
+            assert_eq!(tiny.snapshot().live_owners, 0);
+        }
+        let operation = ExecutionBudget::owned_precompiled(
+            100_000_000,
+            64 * 1024 * 1024,
+            None,
+            Arc::new(|| false),
+            authority.clone(),
+        );
+        {
+            let _binding = operation.enter();
+            authority.refuse.store(true, Ordering::SeqCst);
+            assert!(matches!(
+                program.find_prefix(complete.as_bytes(), 0, false),
+                Err(Error::Budget(BudgetError::AdmissionRejected(_)))
+            ));
+            assert_eq!(authority.live.load(Ordering::SeqCst), 0);
+            assert_eq!(operation.snapshot().live_owners, 0);
+            authority.refuse.store(false, Ordering::SeqCst);
+            let pending = program.find_prefix(partial.as_bytes(), 0, false).unwrap();
+            assert_eq!(pending.matched, None);
+            assert_eq!(pending.pending_start, Some(0));
+            assert_eq!(authority.live.load(Ordering::SeqCst), 0);
+            assert_eq!(operation.snapshot().live_owners, 0);
+            assert_eq!(
+                program
+                    .find_prefix(complete.as_bytes(), 0, false)
+                    .unwrap()
+                    .matched,
+                Some(expected.clone())
+            );
+            assert_eq!(authority.live.load(Ordering::SeqCst), 0);
+            assert_eq!(authority.count.load(Ordering::SeqCst), 0);
+            assert_eq!(operation.snapshot().live_owners, 0);
+        }
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancelled = ExecutionBudget::owned_precompiled(
+            100_000_000,
+            64 * 1024 * 1024,
+            None,
+            {
+                let probes = probes.clone();
+                Arc::new(move || probes.fetch_add(1, Ordering::SeqCst) > 8)
+            },
+            authority.clone(),
+        );
+        {
+            let _binding = cancelled.enter();
+            assert!(matches!(
+                program.find_prefix(complete.as_bytes(), 0, false),
+                Err(Error::Budget(BudgetError::Cancelled))
+            ));
+            assert_eq!(authority.live.load(Ordering::SeqCst), 0);
+            assert_eq!(authority.count.load(Ordering::SeqCst), 0);
+            assert_eq!(cancelled.snapshot().live_owners, 0);
+        }
+        let _binding = operation.enter();
+        assert_eq!(
+            program
+                .find_prefix(complete.as_bytes(), 0, false)
+                .unwrap()
+                .matched,
+            Some(expected)
+        );
+        assert_eq!(authority.live.load(Ordering::SeqCst), 0);
+        assert_eq!(operation.snapshot().live_owners, 0);
+    }
+}
+
+struct CallerArray {
+    values: Box<[usize]>,
+    _original_grant: Box<dyn AllocationLease>,
+    _after_backing: Option<ArrayDropProbe>,
+}
+struct ArrayDropProbe {
+    budget: std::sync::Weak<ExecutionBudget>,
+    authority: Arc<Authority>,
+    observed: Arc<AtomicBool>,
+    bytes: u64,
+}
+impl Drop for ArrayDropProbe {
+    fn drop(&mut self) {
+        assert_eq!(self.authority.live.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            self.budget
+                .upgrade()
+                .unwrap()
+                .snapshot()
+                .reserved_live_bytes,
+            self.bytes,
+            "the live registration must outlive actual backing and its original provider grant"
+        );
+        self.observed.store(true, Ordering::SeqCst);
+    }
+}
+impl fancy_regex::budget::ExternalArray for CallerArray {
+    type Element = usize;
+    fn as_slice(&self) -> &[usize] {
+        &self.values
+    }
+    fn as_mut_slice(&mut self) -> &mut [usize] {
+        &mut self.values
+    }
+}
+#[test]
+fn live_workspace_is_not_cumulative_traffic_and_shared_views_cannot_mint_capacity() {
+    let loaded = Regex::new_reusable(r"(a+)\1!").unwrap();
+    let authority = Arc::new(Authority::default());
+    let shared = ExecutionBudget::owned_precompiled(
+        100_000_000,
+        100_000_000 * 32,
+        Some(64 * 1024),
+        Arc::new(|| false),
+        authority.clone(),
+    );
+    let tool_view = shared.clone();
+    let grammar_view = shared.clone();
+    assert!(Arc::ptr_eq(&shared, &tool_view) && Arc::ptr_eq(&shared, &grammar_view));
+    for index in 0..4096 {
+        let budget = if index % 2 == 0 {
+            &tool_view
+        } else {
+            &grammar_view
+        };
+        let _binding = budget.enter();
+        assert_eq!(
+            loaded.find_prefix(b"aaaa!", 0, false).unwrap().matched,
+            Some(0..5)
+        );
+        assert_eq!(authority.live.load(Ordering::SeqCst), 0);
+        assert_eq!(budget.snapshot().reserved_live_bytes, 0);
+        assert_eq!(budget.snapshot().pending_backing_bytes, 0);
+    }
+    let snapshot = shared.snapshot();
+    assert!(
+        snapshot.admitted_allocation_bytes > 64 * 1024,
+        "real cumulative allocation traffic may exceed a stable live workspace"
+    );
+    assert!(snapshot.peak_reserved_live_bytes <= 64 * 1024);
+    assert!(snapshot.charged_work > 0 && snapshot.vm_steps > 0);
+}
+#[test]
+fn tiny_live_workspace_refuses_before_provider_grant_and_same_language_larger_retry() {
+    let loaded = Regex::new_reusable(r"(ab)\1(?=終)").unwrap();
+    let authority = Arc::new(Authority::default());
+    {
+        let tiny = ExecutionBudget::owned_precompiled(
+            100_000_000,
+            100_000_000 * 32,
+            Some(1),
+            Arc::new(|| false),
+            authority.clone(),
+        );
+        let _binding = tiny.enter();
+        assert!(matches!(
+            loaded.find_prefix("abab終".as_bytes(), 0, false),
+            Err(Error::Budget(BudgetError::LiveCapacityExceeded { .. }))
+        ));
+        assert_eq!(authority.live.load(Ordering::SeqCst), 0);
+        assert_eq!(authority.count.load(Ordering::SeqCst), 0);
+        assert_eq!(tiny.snapshot().pending_backing_bytes, 0);
+        assert_eq!(tiny.snapshot().reserved_live_bytes, 0);
+        assert_eq!(
+            tiny.snapshot().peak_reserved_live_bytes,
+            0,
+            "an unissued provider grant is not a physical peak"
+        );
+    }
+    let larger = ExecutionBudget::owned_precompiled(
+        100_000_000,
+        100_000_000 * 32,
+        Some(64 * 1024),
+        Arc::new(|| false),
+        authority.clone(),
+    );
+    let _binding = larger.enter();
+    assert_eq!(
+        loaded
+            .find_prefix("abab終".as_bytes(), 0, false)
+            .unwrap()
+            .matched,
+        Some(0..4)
+    );
+    assert_eq!(authority.live.load(Ordering::SeqCst), 0);
+    assert_eq!(larger.snapshot().pending_backing_bytes, 0);
+}
+#[test]
+fn caller_array_registration_uses_original_grant_once_and_retires_counter_after_actual_backing() {
+    let authority = Arc::new(Authority::default());
+    let shared = ExecutionBudget::owned_precompiled(
+        10_000_000,
+        10_000_000 * 32,
+        Some(16),
+        Arc::new(|| false),
+        authority.clone(),
+    );
+    let observed = Arc::new(AtomicBool::new(false));
+    shared.admit_allocation(16).unwrap();
+    let mut registered = shared
+        .track_external_array(2, || {
+            let grant = authority.reserve(16)?;
+            Ok(CallerArray {
+                values: vec![11, 13].into_boxed_slice(),
+                _original_grant: grant,
+                _after_backing: Some(ArrayDropProbe {
+                    budget: Arc::downgrade(&shared),
+                    authority: authority.clone(),
+                    observed: observed.clone(),
+                    bytes: 16,
+                }),
+            })
+        })
+        .unwrap();
+    let pointer = registered.as_slice().as_ptr();
+    assert_eq!(authority.live.load(Ordering::SeqCst), 16);
+    assert_eq!(
+        authority.count.load(Ordering::SeqCst),
+        1,
+        "live registration must not issue a second real provider grant"
+    );
+    assert_eq!(shared.snapshot().reserved_live_bytes, 16);
+    assert_eq!(shared.snapshot().pending_backing_bytes, 0);
+    registered.as_mut_slice()[1] = 17;
+    assert!(matches!(
+        shared.reserve_backing(1),
+        Err(Error::Budget(BudgetError::LiveCapacityExceeded { .. }))
+    ));
+    assert_eq!(registered.as_slice(), &[11, 17]);
+    assert_eq!(registered.as_slice().as_ptr(), pointer);
+    assert_eq!(authority.count.load(Ordering::SeqCst), 1);
+    drop(registered);
+    assert!(observed.load(Ordering::SeqCst));
+    assert_eq!(authority.live.load(Ordering::SeqCst), 0);
+    assert_eq!(shared.snapshot().reserved_live_bytes, 0);
+    assert_eq!(shared.snapshot().live_owners, 0);
+}
+#[test]
+fn inflight_external_factory_is_unlocked_counted_and_refusal_or_unwind_rolls_back() {
+    let authority = Arc::new(Authority::default());
+    let shared = ExecutionBudget::owned_precompiled(
+        10_000_000,
+        10_000_000 * 32,
+        Some(16),
+        Arc::new(|| false),
+        authority.clone(),
+    );
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    shared.admit_allocation(16).unwrap();
+    let worker = {
+        let shared = shared.clone();
+        let authority = authority.clone();
+        std::thread::spawn(move || {
+            shared.track_external_array(2, || {
+                ready_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                let grant = authority.reserve(16)?;
+                Ok(CallerArray {
+                    values: vec![3, 5].into_boxed_slice(),
+                    _original_grant: grant,
+                    _after_backing: None,
+                })
+            })
+        })
+    };
+    ready_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(shared.snapshot().pending_backing_bytes, 16);
+    assert_eq!(shared.snapshot().reserved_live_bytes, 0);
+    assert_eq!(shared.snapshot().peak_reserved_live_bytes, 0);
+    assert_eq!(authority.live.load(Ordering::SeqCst), 0);
+    let called = AtomicBool::new(false);
+    let rejected = shared.track_external_array::<CallerArray>(1, || {
+        called.store(true, Ordering::SeqCst);
+        Err(Error::Budget(BudgetError::Cancelled))
+    });
+    assert!(matches!(
+        rejected,
+        Err(Error::Budget(BudgetError::LiveCapacityExceeded { .. }))
+    ));
+    assert!(
+        !called.load(Ordering::SeqCst),
+        "workspace denial precedes the actual factory"
+    );
+    release_tx.send(()).unwrap();
+    let registered = worker.join().unwrap().unwrap();
+    assert_eq!(shared.snapshot().pending_backing_bytes, 0);
+    assert_eq!(shared.snapshot().reserved_live_bytes, 16);
+    assert_eq!(authority.count.load(Ordering::SeqCst), 1);
+    drop(registered);
+    assert_eq!(authority.live.load(Ordering::SeqCst), 0);
+    assert_eq!(shared.snapshot().reserved_live_bytes, 0);
+    let refused = shared.track_external_array::<CallerArray>(2, || {
+        Err(Error::Budget(BudgetError::AdmissionRejected(Arc::new(
+            std::io::Error::other("original caller grant denied"),
+        ))))
+    });
+    assert!(refused.is_err());
+    assert_eq!(shared.snapshot().pending_backing_bytes, 0);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = shared.track_external_array::<CallerArray>(2, || {
+            panic!("factory unwound before publication")
+        });
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(shared.snapshot().pending_backing_bytes, 0);
+    assert_eq!(shared.snapshot().reserved_live_bytes, 0);
+    assert_eq!(authority.live.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn cancellation_during_external_factory_refunds_original_grant_before_returning_unknown() {
+    let authority = Arc::new(Authority::default());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let probe = cancelled.clone();
+    let shared = ExecutionBudget::owned_precompiled(
+        10_000,
+        10_000,
+        Some(16),
+        Arc::new(move || probe.load(Ordering::SeqCst)),
+        authority.clone(),
+    );
+    let result = shared.track_external_array(2, || {
+        let grant = authority.reserve(16)?;
+        let values = vec![7usize, 9].into_boxed_slice();
+        cancelled.store(true, Ordering::SeqCst);
+        Ok(CallerArray {
+            values,
+            _original_grant: grant,
+            _after_backing: None,
+        })
+    });
+    assert!(matches!(result, Err(Error::Budget(BudgetError::Cancelled))));
+    assert_eq!(authority.live.load(Ordering::SeqCst), 0);
+    assert_eq!(shared.snapshot().reserved_live_bytes, 0);
+    assert_eq!(shared.snapshot().pending_backing_bytes, 0);
+    cancelled.store(false, Ordering::SeqCst);
+    let retry = shared
+        .track_external_array(2, || {
+            let grant = authority.reserve(16)?;
+            Ok(CallerArray {
+                values: vec![7, 9].into_boxed_slice(),
+                _original_grant: grant,
+                _after_backing: None,
+            })
+        })
+        .unwrap();
+    assert_eq!(retry.as_slice(), &[7, 9]);
+    drop(retry);
+    assert_eq!(authority.live.load(Ordering::SeqCst), 0);
+    assert_eq!(shared.snapshot().reserved_live_bytes, 0);
 }

@@ -92,6 +92,13 @@ pub enum CompileError {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum RuntimeError {
+    /// Prefix input contains invalid UTF8, or a real EOF splits a scalar.
+    InvalidPrefixUtf8 {
+        /// Number of source bytes proved valid before the rejected scalar.
+        valid_up_to: usize,
+        /// Whether only a missing continuation at actual EOF caused refusal.
+        incomplete: bool,
+    },
     /// A caller supplied a search position outside the original text or inside
     /// a UTF8 scalar rather than a canonical scalar boundary.
     InvalidSearchOrigin {
@@ -198,6 +205,9 @@ impl fmt::Display for CompileError {
 impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            RuntimeError::InvalidPrefixUtf8 { valid_up_to, incomplete } => write!(f,
+                "Regex byte prefix is {} UTF8 after byte {}; pass valid scalar bytes and finish any pending scalar before declaring EOF",
+                if *incomplete { "incomplete" } else { "invalid" }, valid_up_to),
             RuntimeError::InvalidSearchOrigin { position, text_bytes } => write!(f,
                 "Regex search origin {position} is not a UTF8 boundary in {text_bytes} source bytes; retain the original source and pass a scalar boundary"),
             RuntimeError::StackOverflow => write!(f, "Max stack size exceeded for backtracking"),

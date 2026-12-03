@@ -339,7 +339,7 @@ pub(crate) fn decode(
             ..Default::default()
         };
         let prepared = crate::publication_decoder::PreparedPublicationDecoder::prepare(
-            tokenizer, &options, scope,
+            tokenizer, &options, scope, None,
         )?
         .context("canonical Regex terminal lost its prepared catalogue")?;
         let plan = prepared
@@ -501,7 +501,9 @@ pub(crate) fn generation_text(
     let owned = if context.prepared.is_none()
         && crate::contextual_decoder::ContextualDecoderPlan::required(tokenizer)?
     {
-        crate::publication_decoder::PreparedPublicationDecoder::prepare(tokenizer, options, scope)?
+        crate::publication_decoder::PreparedPublicationDecoder::prepare(
+            tokenizer, options, scope, None,
+        )?
     } else {
         None
     };
@@ -1346,7 +1348,7 @@ mod tests {
                 ..Default::default()
             };
             let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
-                &tokenizer, &options, &scope,
+                &tokenizer, &options, &scope, None,
             )?
             .context("fixture requires the actual prepared literal decoder")?;
             let mut decoder = crate::tokenization::TokenTextDecoder::default();

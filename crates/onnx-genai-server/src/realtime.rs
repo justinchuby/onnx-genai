@@ -31,7 +31,7 @@ pub struct RealtimeLimits {
     pub native_samples: std::num::NonZeroUsize,
     pub audio_event_samples: std::num::NonZeroUsize,
     /// nxrt operator extension; not a realtime session.update wire field.
-    pub text: onnx_genai_engine::realtime::RealtimeTextResources,
+    pub text: onnx_genai_engine::TextResources,
     pub prompt_bytes: std::num::NonZeroUsize,
     pub prompt_tokens: std::num::NonZeroUsize,
     pub template_operations: std::num::NonZeroU64,
@@ -45,7 +45,7 @@ impl Default for RealtimeLimits {
             source_bytes: NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
             native_samples: NonZeroUsize::new(1024 * 1024).unwrap(),
             audio_event_samples: NonZeroUsize::new(65536).unwrap(),
-            text: onnx_genai_engine::realtime::RealtimeTextResources::default(),
+            text: onnx_genai_engine::TextResources::default(),
             prompt_bytes: NonZeroUsize::new(1024 * 1024).unwrap(),
             prompt_tokens: NonZeroUsize::new(8192).unwrap(),
             template_operations: NonZeroU64::new(1_000_000).unwrap(),
@@ -176,7 +176,7 @@ impl RealtimeConnection {
 pub(crate) struct RealtimeCommand {
     mode: RealtimeMode,
     initial_tokens: Vec<u32>,
-    text_resources: onnx_genai_engine::realtime::RealtimeTextResources,
+    text_resources: onnx_genai_engine::TextResources,
     ready: oneshot::Sender<anyhow::Result<RealtimeOutput>>,
     steps: mpsc::Receiver<ConnectionRequest>,
     cancelled: Arc<AtomicBool>,
@@ -191,7 +191,7 @@ impl EngineDriver {
         &self,
         mode: RealtimeMode,
         initial_tokens: Vec<u32>,
-        text_resources: onnx_genai_engine::realtime::RealtimeTextResources,
+        text_resources: onnx_genai_engine::TextResources,
     ) -> anyhow::Result<(RealtimeConnection, RealtimeOutput)> {
         let contract = self.realtime.as_ref().context(
             "model does not declare a realtime quantum profile; choose a compatible model package",
@@ -362,7 +362,7 @@ mod tests {
             .open_realtime(
                 RealtimeMode::Duplex,
                 vec![],
-                onnx_genai_engine::realtime::RealtimeTextResources::default(),
+                onnx_genai_engine::TextResources::default(),
             )
             .await?;
         let (mut response, _) = super::events::ResponseEvents::new(
@@ -415,7 +415,7 @@ mod tests {
             .open_realtime(
                 RealtimeMode::Duplex,
                 vec![4],
-                onnx_genai_engine::realtime::RealtimeTextResources::default(),
+                onnx_genai_engine::TextResources::default(),
             )
             .await?;
         assert_eq!(initial.tokens, [4]);
@@ -425,7 +425,7 @@ mod tests {
                 .open_realtime(
                     RealtimeMode::Duplex,
                     vec![],
-                    onnx_genai_engine::realtime::RealtimeTextResources::default()
+                    onnx_genai_engine::TextResources::default()
                 )
                 .await
                 .is_err()
@@ -481,7 +481,7 @@ mod tests {
             .open_realtime(
                 RealtimeMode::Transcription,
                 vec![],
-                onnx_genai_engine::realtime::RealtimeTextResources::default(),
+                onnx_genai_engine::TextResources::default(),
             )
             .await?;
         assert_eq!(
@@ -504,7 +504,7 @@ mod tests {
             .open_realtime(
                 RealtimeMode::Duplex,
                 vec![],
-                onnx_genai_engine::realtime::RealtimeTextResources::default(),
+                onnx_genai_engine::TextResources::default(),
             )
             .await?;
         let shutdown_driver = driver.clone();

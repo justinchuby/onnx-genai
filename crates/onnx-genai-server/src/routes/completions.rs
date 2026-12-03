@@ -3092,6 +3092,7 @@ fn render_prompt(
             continue_rendered_prompt(request, rendered, context.image_placeholder, boundary)?;
         if let Some(spec) = context.response_template {
             response_template::ResponseParser::new(
+                None,
                 spec.clone(),
                 &prompt,
                 response_template::PrefixOutput::Exclude,
@@ -3283,6 +3284,7 @@ impl ChatProjection {
                 .as_ref()
                 .map(|template| {
                     response_template::ResponseParser::new(
+                        None,
                         template.clone(),
                         &self.prefix,
                         self.prefix_output,
@@ -3302,6 +3304,7 @@ impl ChatProjection {
             });
         };
         let mut parser = response_template::ResponseParser::new(
+            None,
             template.clone(),
             &self.prefix,
             self.prefix_output,
@@ -4658,6 +4661,7 @@ mod channel_gate_tests {
         }))
         .unwrap();
         let mut parser = response_template::ResponseParser::new(
+            None,
             template,
             "history<assistant><think>prior",
             response_template::PrefixOutput::Exclude,

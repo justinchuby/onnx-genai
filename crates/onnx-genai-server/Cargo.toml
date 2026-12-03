@@ -109,6 +109,7 @@ image = { workspace = true, features = ["png"] }
 libc = "0.2"
 
 [dev-dependencies]
+fancy-regex = { package = "onnx-genai-fancy-regex", path = "../onnx-genai-fancy-regex", version = "=0.1.0-dev.6" }
 half = { workspace = true }
 upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 onnx-runtime-loader = { workspace = true }

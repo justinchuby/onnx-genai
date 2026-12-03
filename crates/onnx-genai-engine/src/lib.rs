@@ -19,7 +19,7 @@ pub mod decision;
 pub(crate) mod decode;
 pub(crate) mod decode_loop;
 mod decoded_text_control;
-pub use decoded_text_control::decoded_text_resource_limit;
+pub use decoded_text_control::{TextResources, decoded_text_resource_limit};
 pub mod embedding;
 pub mod engine;
 pub use engine::{GgufImportPolicy, ImportedKvStorage, PreparedModel};
@@ -47,10 +47,16 @@ pub use canonical_decode_bound::TokenTextFragments;
 mod generation_probabilities;
 pub use generation_probabilities::GenerationLogprobs;
 mod generation_payload;
+mod response_channels;
+mod shared_owner;
+pub use response_channels::{ChannelTextFragments, ResponseChannels};
 #[cfg(feature = "native-backend")]
 mod native_file_publication;
+#[cfg(feature = "native-backend")]
+mod output_transaction;
 mod processor_history;
 mod publication_decoder;
+mod text_publication;
 pub use generation_payload::{
     OwnedBytes, OwnedBytesBuilder, PreparedBytesAppend, PreparedTextAppend, PreparedTokenAppend,
     TokenIds, TokenIdsBuilder, TokenIdsIntoIter, Utf8Text, Utf8TextBuilder,
@@ -86,6 +92,7 @@ pub mod sampling;
 pub(crate) mod session;
 pub mod speculative;
 mod task_inputs;
+pub mod text_execution;
 mod text_projection;
 pub mod tokenization;
 pub mod transcription;

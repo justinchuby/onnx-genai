@@ -77,7 +77,11 @@ impl Engine {
     ) -> anyhow::Result<NativeStateFileSummary> {
         self.require_native_slot()?;
         let decoded = self.read_native_file(reader, limits)?;
-        let history = self.admit_native_token_history(&decoded.tokens, &[])?;
+        let history = self.admit_native_token_history(
+            self.processor_allocation_scope()?,
+            &decoded.tokens,
+            &[],
+        )?;
         let pending_history = crate::generation_payload::PendingTokenIds::new(history.clone());
         let report = NativeStateFileSummary {
             logical_tokens: decoded.tokens.len(),

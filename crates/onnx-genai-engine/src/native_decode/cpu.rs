@@ -12,6 +12,13 @@ fn scoped_native_host_inputs<'input>(
     }).collect()
 }
 
+/// Explicit invocation lifetime, independent of model family or cache profile.
+#[derive(Clone, Copy)]
+pub(super) enum NativeCpuForwardPurpose<'a> {
+    Generation,
+    HistoricalReplay(&'a onnx_runtime_session::HostArenaTicket),
+}
+
 pub(crate) enum NativeCpuDecodeResult {
     Logits(LogitsBatch),
     Token(TokenId),
@@ -846,6 +853,23 @@ impl NativeDecodeSession {
         Ok(owned)
     }
 
+    fn pending_historical_token(
+        &self,
+        owned: &mut Vec<(String, Tensor)>,
+        purpose: NativeCpuForwardPurpose<'_>,
+    ) -> Option<(String, onnx_runtime_session::PendingHostTensor)> {
+        if !matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_)) {
+            return None;
+        }
+        let token = self
+            .step_inputs
+            .iter()
+            .find(|binding| binding.source == NativeStepInputSource::TokenIds)?;
+        let index = owned.iter().position(|(name, _)| name == &token.name)?;
+        let (name, tensor) = owned.swap_remove(index);
+        Some((name, onnx_runtime_session::PendingHostTensor::new(tensor)))
+    }
+
     /// Turn the raw logits / hidden outputs of a CPU forward pass into a decode
     /// result: greedy argmax or full-logits extraction plus recording the
     /// declared hidden state. Shared by both CPU decode paths; per-mode KV
@@ -855,6 +879,7 @@ impl NativeDecodeSession {
         logits: Option<Tensor>,
         mut hidden: std::collections::BTreeMap<String, Tensor>,
         greedy: bool,
+        purpose: NativeCpuForwardPurpose<'_>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
         let logits = logits
             .with_context(|| format!("native decoder omitted logits output '{}'", self.logits))?;
@@ -877,11 +902,21 @@ impl NativeDecodeSession {
             let tensors = self.conditioning_outputs.iter().map(|name| {
                 hidden.remove(name).with_context(|| format!("native decoder omitted declared conditioning output '{name}'; export all bound target feature outputs"))
             }).collect::<anyhow::Result<Vec<_>>>()?;
-            Some(NativeConditioningOutputs::from_cpu_tensors(
-                self.conditioning_outputs.clone(),
-                &tensors,
-                &self.session.host_tensor_allocator()?,
-            )?)
+            let allocator = self.session.host_tensor_allocator()?;
+            Some(match purpose {
+                NativeCpuForwardPurpose::Generation => NativeConditioningOutputs::from_cpu_tensors(
+                    self.conditioning_outputs.clone(),
+                    &tensors,
+                    &allocator,
+                )?,
+                NativeCpuForwardPurpose::HistoricalReplay(_) => {
+                    NativeConditioningOutputs::from_historical_cpu_tensors(
+                        self.conditioning_outputs.clone(),
+                        &tensors,
+                        &allocator,
+                    )?
+                }
+            })
         };
         Ok(result)
     }
@@ -956,12 +991,13 @@ impl NativeDecodeSession {
         ))
     }
 
-    pub(crate) fn decode_cpu(
+    pub(super) fn decode_cpu(
         &mut self,
         token_ids: &[TokenId],
         past_len: usize,
         greedy: bool,
         supplied_inputs: &[(String, Tensor)],
+        purpose: NativeCpuForwardPurpose<'_>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
         let total_len = past_len
             .checked_add(token_ids.len())
@@ -983,9 +1019,15 @@ impl NativeDecodeSession {
                 owned.push((name.clone(), self.make_empty_past(name)?));
             }
         }
+        let pending_token = self.pending_historical_token(&mut owned, purpose);
         let mut bindings = owned
             .iter()
             .map(|(name, tensor)| (name.as_str(), tensor))
+            .chain(
+                pending_token
+                    .iter()
+                    .map(|(name, tensor)| (name.as_str(), tensor.tensor())),
+            )
             .collect::<Vec<_>>();
         if let Some(frame) = &self.request_bindings {
             bindings.extend(
@@ -1008,18 +1050,27 @@ impl NativeDecodeSession {
             crate::execution_metrics::SequenceLength(total_len),
             crate::execution_metrics::ForwardRows(1),
         );
-        let scoped_inputs = self
-            .has_request_static_inputs()
-            .then(|| scoped_native_host_inputs(&bindings))
-            .transpose()?;
+        let scoped_inputs = (self.has_request_static_inputs()
+            || matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_)))
+        .then(|| scoped_native_host_inputs(&bindings))
+        .transpose()?;
         let run_result: anyhow::Result<_> = {
             let _run_span = onnx_genai_ort::prof_span!("native.session_run");
-            let mut run = || match &scoped_inputs {
-                Some(inputs) => self
+            let mut run = || match (purpose, &scoped_inputs) {
+                (NativeCpuForwardPurpose::HistoricalReplay(ticket), Some(inputs)) => self
+                    .session
+                    .run_in_temporary_host_arena(ticket, inputs)
+                    .map_err(anyhow::Error::from),
+                (NativeCpuForwardPurpose::HistoricalReplay(_), None) => anyhow::bail!(
+                    "historical Native target input has no complete Host loan set; abort its owning arena"
+                ),
+                (NativeCpuForwardPurpose::Generation, Some(inputs)) => self
                     .session
                     .run_host_inputs(inputs)
                     .map_err(anyhow::Error::from),
-                None => self.session.run(&bindings).map_err(anyhow::Error::from),
+                (NativeCpuForwardPurpose::Generation, None) => {
+                    self.session.run(&bindings).map_err(anyhow::Error::from)
+                }
             };
             if token_ids.len() == 1 && !self.has_plugin_fused {
                 let uses_decode_pool = self.uses_decode_pool;
@@ -1036,7 +1087,6 @@ impl NativeDecodeSession {
             }
         };
         execution.completed();
-
         let fetch_span = onnx_genai_ort::prof_span!("native.logits_fetch");
         if outputs.len() != self.session.outputs().len() {
             bail!(
@@ -1172,7 +1222,7 @@ impl NativeDecodeSession {
                 bail!("native decoder omitted present output '{present}'");
             }
         }
-        let result = self.finalize_cpu_logits_and_hidden(logits, hidden, greedy)?;
+        let result = self.finalize_cpu_logits_and_hidden(logits, hidden, greedy, purpose)?;
         drop(fetch_span);
 
         let _kv_span = onnx_genai_ort::prof_span!("native.kv_update");
@@ -1189,12 +1239,13 @@ impl NativeDecodeSession {
     /// as fresh host inputs, but the KV caches persist in host buffers that the
     /// GroupQueryAttention kernel appends to in place. Only bound (present) KV
     /// outputs are suppressed; `logits`/`hidden` materialize as usual.
-    pub(crate) fn decode_cpu_inplace(
+    pub(super) fn decode_cpu_inplace(
         &mut self,
         token_ids: &[TokenId],
         past_len: usize,
         greedy: bool,
         supplied_inputs: &[(String, Tensor)],
+        purpose: NativeCpuForwardPurpose<'_>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
         let total_len = past_len
             .checked_add(token_ids.len())
@@ -1220,11 +1271,17 @@ impl NativeDecodeSession {
         let prepare_span = onnx_genai_ort::prof_span!("native.prepare_inputs");
         // The KV ports are device-bound (present==past), so only the generated
         // and routed non-KV step inputs are fed as fresh host tensors here.
-        let owned =
+        let mut owned =
             self.prepare_cpu_step_inputs(token_ids, past_len, total_len, supplied_inputs)?;
+        let pending_token = self.pending_historical_token(&mut owned, purpose);
         let mut bindings = owned
             .iter()
             .map(|(name, tensor)| (name.as_str(), tensor))
+            .chain(
+                pending_token
+                    .iter()
+                    .map(|(name, tensor)| (name.as_str(), tensor.tensor())),
+            )
             .collect::<Vec<_>>();
         if let Some(frame) = &self.request_bindings {
             bindings.extend(
@@ -1240,10 +1297,10 @@ impl NativeDecodeSession {
         // Inc-1b PR-2: decide decode-inline routing before borrowing `cpu_kv`
         // mutably (the decision reads `self.session`/`self.decode_inline`).
         let route_inline = self.route_decode_inline(token_ids);
-        let scoped_inputs = self
-            .has_request_static_inputs()
-            .then(|| scoped_native_host_inputs(&bindings))
-            .transpose()?;
+        let scoped_inputs = (self.has_request_static_inputs()
+            || matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_)))
+        .then(|| scoped_native_host_inputs(&bindings))
+        .transpose()?;
         let state = self
             .cpu_kv
             .as_mut()
@@ -1255,7 +1312,22 @@ impl NativeDecodeSession {
         );
         let run_result: anyhow::Result<_> = {
             let _run_span = onnx_genai_ort::prof_span!("native.session_run");
-            if route_inline {
+            if let NativeCpuForwardPurpose::HistoricalReplay(ticket) = purpose {
+                let inputs = scoped_inputs.as_ref().context(
+                    "historical in-place Native decode needs its complete borrowed Host inputs",
+                )?;
+                anyhow::ensure!(
+                    !route_inline,
+                    "private historical arena does not yet cover the decode-inline sibling family; preserve the original target rather than execute another storage owner"
+                );
+                self.session
+                    .run_in_temporary_host_arena_with_device_bindings(
+                        ticket,
+                        inputs,
+                        &mut state.bindings,
+                    )
+                    .map_err(anyhow::Error::from)
+            } else if route_inline {
                 // Route this single-token decode step to the decode-specialized
                 // inlined-body sibling exec (eager), binding the identical
                 // persistent KV/state buffers so recurrent-state continuity is
@@ -1342,7 +1414,7 @@ impl NativeDecodeSession {
                 );
             }
         }
-        let result = self.finalize_cpu_logits_and_hidden(logits, hidden, greedy)?;
+        let result = self.finalize_cpu_logits_and_hidden(logits, hidden, greedy, purpose)?;
         drop(fetch_span);
 
         self.current_len = total_len;

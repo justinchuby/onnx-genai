@@ -126,6 +126,32 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(all(test, feature = "native-backend"))]
+type NativeOwnerAdmissionHook = Box<dyn FnOnce(u64) -> anyhow::Result<()>>;
+#[cfg(all(test, feature = "native-backend"))]
+thread_local! {
+    static TEST_NATIVE_OWNER_ADMISSION: std::cell::RefCell<Option<NativeOwnerAdmissionHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(all(test, feature = "native-backend"))]
+pub(super) fn with_native_owner_admission_hook<T>(
+    hook: impl FnOnce(u64) -> anyhow::Result<()> + 'static,
+    operation: impl FnOnce() -> T,
+) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            TEST_NATIVE_OWNER_ADMISSION.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    TEST_NATIVE_OWNER_ADMISSION.with(|slot| {
+        assert!(slot.borrow().is_none(), "owner admission hooks cannot nest");
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _clear = Clear;
+    operation()
+}
+
 #[cfg(feature = "native-backend")]
 fn native_output_stage_limit(admitted_limit: usize) -> usize {
     #[cfg(any(test, feature = "test-output-staging"))]
@@ -443,6 +469,29 @@ impl PreparedNativeBufferedExecution {
         Ok((result, self.history, map))
     }
 }
+/// Contain a Native state operation at a transaction boundary. Provider
+/// panics become ordinary rollback errors so every remaining participant and
+/// logical-owner poison/recovery path still runs.
+#[cfg(feature = "native-backend")]
+pub(crate) fn native_state_boundary<T>(
+    operation: &str,
+    work: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("non-string panic payload");
+            anyhow::bail!(
+                "Native {operation} panicked: {detail}; abort the complete owning turn and reload it if state restoration fails"
+            )
+        }
+    }
+}
+
 #[cfg(feature = "native-backend")]
 pub(crate) struct NativeDecoderTurnParticipant {
     output_authority: NativeTurnOutputAuthority,
@@ -713,7 +762,7 @@ impl NativeDecoderTurnParticipant {
         engine.last_speculative_stats = self.speculative_stats;
         engine.connector.restore_stats(self.connector_stats);
         let materialized_len = self.baseline.len();
-        let restored = {
+        let restored = native_state_boundary("target rollback", || {
             let native = engine.native_session.as_mut().context(
                 "cannot abort atomic native decoder turn: native decoder session is unavailable",
             )?;
@@ -748,14 +797,16 @@ impl NativeDecoderTurnParticipant {
                     Ok(())
                 }
             })
-        };
+        });
         // Attempt both rollbacks even if one fails. A proposer is separately
         // mutable physical execution state, not a cache of the target's tokens.
-        let proposer_restored = self.proposer_undo.as_ref().map_or(Ok(()), |state| {
-            state.rollback(
-                engine.native_proposer.as_ref(),
-                "Native turn proposer rollback failed",
-            )
+        let proposer_restored = native_state_boundary("proposer rollback", || {
+            self.proposer_undo.as_ref().map_or(Ok(()), |state| {
+                state.rollback(
+                    engine.native_proposer.as_ref(),
+                    "Native turn proposer rollback failed",
+                )
+            })
         });
         let restored = match (restored, proposer_restored) {
             (Ok(()), Ok(())) => Ok(()),
@@ -774,13 +825,14 @@ impl NativeDecoderTurnParticipant {
                     format!("{rollback:#}"),
                 );
             }
-            let recovery = engine
-                .native_session
-                .as_mut()
-                .context(
+            let recovery = native_state_boundary(
+                "physical decoder recovery after failed rollback",
+                || {
+                    engine.native_session.as_mut().context(
                     "cannot recover failed atomic native decoder turn: native decoder session is unavailable",
-                )?
-                .reset();
+                )?.reset()
+                },
+            );
             return match recovery {
                 Ok(()) if logical_baseline_lost => Err(rollback.context(format!(
                     "logical session {} generation {} was poisoned and detached; the shared \
@@ -1306,11 +1358,10 @@ impl Engine {
             .context("this package declares no tokenizer, so it cannot tokenize or decode text")
     }
 
-    pub(crate) fn tool_call_observer(
+    pub(crate) fn resolve_tool_call_protocol(
         &self,
         policy: &ToolCallPolicy,
-        options: &GenerateOptions,
-    ) -> anyhow::Result<Option<crate::pipeline::ToolCallStagedOutputObserver>> {
+    ) -> anyhow::Result<Option<onnx_genai_metadata::ToolProtocol>> {
         if !policy.observes_output() {
             return Ok(None);
         }
@@ -1331,6 +1382,17 @@ impl Engine {
             )?;
         let protocol = onnx_genai_metadata::ToolProtocol::from_declaration(declaration)
             .map_err(anyhow::Error::new)?;
+        Ok(Some(protocol))
+    }
+
+    pub(crate) fn tool_call_observer(
+        &self,
+        policy: &ToolCallPolicy,
+        options: &GenerateOptions,
+    ) -> anyhow::Result<Option<crate::pipeline::ToolCallStagedOutputObserver>> {
+        let Some(protocol) = self.resolve_tool_call_protocol(policy)? else {
+            return Ok(None);
+        };
         let observer = crate::pipeline::ToolCallStagedOutputObserver::new(
             protocol,
             policy.clone(),
@@ -1360,13 +1422,24 @@ impl Engine {
     }
     fn build_governed_processor_chain(
         &self,
-        options: &GenerateOptions,
+        options: &mut GenerateOptions,
         custom_sampler: bool,
+        demand: crate::text_execution::TextExecutionDemand,
     ) -> anyhow::Result<crate::ProcessorChain> {
         let tokenizer = self.require_tokenizer()?;
-        let scope = self.processor_allocation_scope()?;
+        let issued_scope = self.processor_allocation_scope()?;
+        let text_execution = options
+            .prepare_text_execution(Some(tokenizer), &issued_scope, demand)
+            .map_err(crate::ProcessorConfigurationError::classify)?;
+        let scope = match &options.response_projection {
+            Some(projection) => projection.prepared().context("actual Engine request response matcher was not issued before decoder preparation")?.scope().clone(),
+            None => issued_scope,
+        };
         let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
-            tokenizer, options, &scope,
+            tokenizer,
+            options,
+            &scope,
+            text_execution.clone(),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
         let mut chain = build_processor_chain(
@@ -1390,7 +1463,8 @@ impl Engine {
             ),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
-        chain.bind_publication_preparation(preparation);
+        chain.bind_publication_preparation(preparation)?;
+        chain.bind_text_execution(text_execution)?;
         Ok(chain)
     }
 
@@ -1424,7 +1498,7 @@ impl Engine {
             .ngram_checkpoint
             .as_ref()
             .and_then(|checkpoint| checkpoint.matching_checkpoint(identity, native));
-        let history = self.admit_native_token_history(prompt, &[])?;
+        let history = self.admit_native_token_history(scope.clone(), prompt, &[])?;
         match kind {
             NativeSpeculationKind::NgramMap(config) => {
                 let max_keys = self
@@ -1501,7 +1575,11 @@ impl Engine {
             anyhow::bail!("prompt must contain at least one token");
         }
         options.max_context = self.max_context_for_request(&options);
-        let chain = self.build_governed_processor_chain(&options, false)?;
+        let chain = self.build_governed_processor_chain(
+            &mut options,
+            false,
+            crate::text_execution::TextExecutionDemand::IfProjected,
+        )?;
         let mut tool_observer = self.tool_call_observer(&tool_call_policy, &options)?;
         // Speculation is an optimization. Until its accepted-token callback can
         // carry a normal host stop, tool-aware requests use the ordinary
@@ -1547,7 +1625,7 @@ impl Engine {
         options.max_new_tokens = scheduled.max_tokens;
         let mut staged_output =
             CommitOnlyTokenStager::new(native_output_stage_limit(options.max_new_tokens));
-        let turn = match NativeDecoderTurnParticipant::admit(
+        let mut turn = match NativeDecoderTurnParticipant::admit(
             self,
             NativeSessionTarget::CachedRequest(scheduler_session_id),
             &prompt_tokens,
@@ -1556,6 +1634,20 @@ impl Engine {
             Err(error) => {
                 self.scheduler.complete(scheduler_session_id);
                 return Err(error);
+            }
+        };
+        let output_binding = match turn
+            .turn
+            .output_preparation()
+            .bind(chain.allocation_scope())
+        {
+            Ok(binding) => binding,
+            Err(error) => {
+                self.scheduler.complete(scheduler_session_id);
+                return match turn.abort(self, crate::pipeline::TurnAbortReason::ExecutionFailure) {
+                    Ok(_) => Err(error),
+                    Err(rollback) => Err(error.context(format!("output publication admission refused and Native baseline restoration failed: {rollback:#}; reload this worker"))),
+                };
             }
         };
         // The prior cache remains active through read-only admission. Detach
@@ -1734,7 +1826,11 @@ impl Engine {
             if let Some(control) = control {
                 control.require_commit()?;
             }
-            let history = self.admit_native_token_history(&prompt_tokens, &result.token_ids)?;
+            let history = self.admit_native_token_history(
+                chain.allocation_scope().clone(),
+                &prompt_tokens,
+                &result.token_ids,
+            )?;
             result.prepare_history(history)
         });
         let result = match result {
@@ -1791,6 +1887,7 @@ impl Engine {
                 }
             }
         };
+        drop(output_binding);
         self.scheduler.complete(scheduler_session_id);
         result.and_then(|result| {
             staged_output.flush(callback)?;
@@ -2278,8 +2375,16 @@ impl Engine {
                     retained_cache_tokens: native.current_len(),
                 })
             })();
-            let result = result
-                .and_then(|result| Ok((result, self.admit_native_token_history(tokens, &[])?)));
+            let result = result.and_then(|result| {
+                Ok((
+                    result,
+                    self.admit_native_token_history(
+                        self.processor_allocation_scope()?,
+                        tokens,
+                        &[],
+                    )?,
+                ))
+            });
             match result {
                 Ok((result, history)) => {
                     turn.commit()?;
@@ -2851,7 +2956,7 @@ impl Engine {
         self.admit_stateful_ngram_request(&request.options)?;
         // Resolve the exact protocol and request policy before a cold path can
         // allocate its short-lived session or admit scheduler state.
-        let _ = self.tool_call_observer(&tool_call_policy, &request.options)?;
+        let _ = self.resolve_tool_call_protocol(&tool_call_policy)?;
         // One entry point, one interpreter, one declared loop. What varies is
         // whether this runtime holds the fused decode session that implements
         // the package's declared `autoregressive-decode` step. Without one, the
@@ -3137,7 +3242,7 @@ impl Engine {
                 callback,
             );
         }
-        let mut tool_observer = self.tool_call_observer(&tool_call_policy, &request.options)?;
+
         request.options.validate()?;
         let mut options = request.options.clone();
         self.apply_eos_defaults(&mut options)?;
@@ -3150,7 +3255,12 @@ impl Engine {
         }
 
         let max_context = self.max_context_for_request(&options);
-        let chain = self.build_governed_processor_chain(&options, custom_sampler.is_some())?;
+        let chain = self.build_governed_processor_chain(
+            &mut options,
+            custom_sampler.is_some(),
+            crate::text_execution::TextExecutionDemand::IfProjected,
+        )?;
+        let mut tool_observer = self.tool_call_observer(&tool_call_policy, &options)?;
 
         let scheduled = self.admit_generate_request_with_scheduler(
             session_id,
@@ -4342,7 +4452,11 @@ impl Engine {
         }
 
         let max_context = self.max_context_for_request(&options);
-        let chain = self.build_governed_processor_chain(&options, false)?;
+        let chain = self.build_governed_processor_chain(
+            &mut options,
+            false,
+            crate::text_execution::TextExecutionDemand::IfProjected,
+        )?;
         crate::pipeline::WorkflowGenerationCursor::validate_per_token_capability(&self.workflow)?;
         let mut state = self
             .sessions
@@ -5025,6 +5139,10 @@ impl Engine {
             || super::native_proposer_state::NativeProposerState::requires_owner_retention(
                 self.native_proposer.as_ref(),
             )?;
+        #[cfg(test)]
+        if let Some(hook) = TEST_NATIVE_OWNER_ADMISSION.with(|slot| slot.borrow_mut().take()) {
+            hook(bytes)?;
+        }
         let lease = match onnx_runtime_memory_governor::MemoryGovernor::reserve(
             self.governor.memory(), onnx_runtime_memory_api::Tier::Host, bytes,
             Holder::NativeSessionSnapshot.role(), Holder::NativeSessionSnapshot.id(),
@@ -5399,7 +5517,11 @@ impl Engine {
             anyhow::bail!("prompt must contain at least one token");
         }
         options.max_context = self.max_context_for_request(&options);
-        let chain = self.build_governed_processor_chain(&options, false)?;
+        let chain = self.build_governed_processor_chain(
+            &mut options,
+            false,
+            crate::text_execution::TextExecutionDemand::IfProjected,
+        )?;
         let mut tool_observer = self.tool_call_observer(&tool_call_policy, &options)?;
         let speculation = tool_observer
             .is_none()
@@ -5450,11 +5572,25 @@ impl Engine {
         options.max_new_tokens = scheduled.max_tokens;
         let mut staged_output =
             CommitOnlyTokenStager::new(native_output_stage_limit(options.max_new_tokens));
-        let turn = match NativeDecoderTurnParticipant::admit(self, target, &prompt_tokens) {
+        let mut turn = match NativeDecoderTurnParticipant::admit(self, target, &prompt_tokens) {
             Ok(turn) => turn,
             Err(error) => {
                 self.scheduler.complete(session_id);
                 return Err(error);
+            }
+        };
+        let output_binding = match turn
+            .turn
+            .output_preparation()
+            .bind(chain.allocation_scope())
+        {
+            Ok(binding) => binding,
+            Err(error) => {
+                self.scheduler.complete(session_id);
+                return match turn.abort(self, crate::pipeline::TurnAbortReason::ExecutionFailure) {
+                    Ok(_) => Err(error),
+                    Err(rollback) => Err(error.context(format!("output publication admission refused and Native baseline restoration failed: {rollback:#}; reload this worker"))),
+                };
             }
         };
         self.last_speculative_stats = SpeculativeStats::default();
@@ -5589,7 +5725,11 @@ impl Engine {
             if let Some(control) = control {
                 control.require_commit()?;
             }
-            let history = self.admit_native_token_history(&prompt_tokens, &result.token_ids)?;
+            let history = self.admit_native_token_history(
+                chain.allocation_scope().clone(),
+                &prompt_tokens,
+                &result.token_ids,
+            )?;
             result.prepare_history(history)
         });
         let result = match result {
@@ -5653,6 +5793,7 @@ impl Engine {
                 }
             }
         };
+        drop(output_binding);
         self.scheduler.complete(session_id);
         result.and_then(|result| {
             staged_output.flush(callback)?;
@@ -9585,6 +9726,153 @@ mod native_owner_pressure_tests {
     }
 
     #[test]
+    fn ordinary_native_load_does_not_silently_select_replay_payload_policy() -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor;
+        let engine = engine("tiny-native-engine")?;
+        let target = engine
+            .native_session
+            .as_ref()
+            .context("ordinary Native target")?;
+        assert!(
+            target
+                .inference_session()
+                .host_tensor_allocator()?
+                .host_payload_funding()
+                .is_none(),
+            "ordinary existing allocation policy must not opt in merely because the backend is Native"
+        );
+        let memory = engine.governor.memory();
+        let process = engine.governor.process_memory_manager();
+        let before = (memory.used(Tier::Host), process.process_used(Tier::Host));
+        let error = target.validate_historical_host_arena().expect_err("missing actual ordinary Host funding proof must refuse readiness, never mean unmanaged success");
+        assert!(
+            format!("{error:#}").contains("actual ordinary Host allocator funding proof"),
+            "{error:#}"
+        );
+        assert_eq!(target.current_len(), 0);
+        assert_eq!(
+            (memory.used(Tier::Host), process.process_used(Tier::Host)),
+            before
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_abort_restore_panic_attempts_proposer_undo_and_poisons_named_none()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor;
+        for (poison_head, recovery_fault) in [
+            (false, None),
+            (true, None),
+            (true, Some(false)),
+            (true, Some(true)),
+        ] {
+            let (_fixture, mut engine) =
+                crate::engine::native_proposer_state::seeded_native_mtp_test_engine()?;
+            let id = engine.create_session()?;
+            let mut plain = request([0, 1], 3);
+            plain.options.speculative_mode = Some(crate::config::SpeculativeMode::None);
+            engine.generate_in_session(id, plain)?;
+            let tokens = engine.native_sessions[&id].tokens.clone();
+            let generation = engine.native_sessions[&id].generation;
+            let version = engine.native_sessions[&id].commit_version;
+            let turn = NativeDecoderTurnParticipant::admit_reset(
+                &mut engine,
+                NativeSessionTarget::Conversation(id),
+                &tokens,
+            )?;
+            assert!(
+                matches!(&turn.baseline, NativeTurnBaseline::Complete { .. }),
+                "failure must exercise actual owned complete target rollback after materialization"
+            );
+            let native = engine.native_session.as_mut().context("actual target")?;
+            let cursor = native.current_len();
+            drop(native.decode(&[0], cursor)?);
+            native.panic_past_restores_for_test(2);
+            match recovery_fault {
+                None => {}
+                Some(false) => native.fail_next_reset_for_test(),
+                Some(true) => native.panic_next_reset_for_test(),
+            }
+            let model = engine
+                .native_proposer
+                .as_ref()
+                .and_then(super::super::NativeProposerModel::as_mtp)
+                .context("real separate MTP participant")?;
+            let head = match &model.session {
+                super::super::MtpHeadModel::Native(head) => head.clone(),
+                _ => anyhow::bail!("cleanup regression needs actual Native head"),
+            };
+            if poison_head {
+                head.poison_execution_state(
+                    "intentional pre-existing proposer rollback refusal".into(),
+                )?;
+            }
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                turn.abort(
+                    &mut engine,
+                    crate::pipeline::TurnAbortReason::ExecutionFailure,
+                )
+            }));
+            let error = match caught {
+                Ok(Err(error)) => error,
+                Ok(Ok(_)) => {
+                    anyhow::bail!("actual owned target rollback panic was swallowed as success")
+                }
+                Err(_) => {
+                    anyhow::bail!("target rollback panic bypassed other undo and logical poisoning")
+                }
+            };
+            let detail = format!("{error:#}");
+            assert!(
+                detail.contains("injected native state restore panic after CPU KV writes"),
+                "{detail}"
+            );
+            assert!(detail.contains("poisoned and detached"), "{detail}");
+            if poison_head {
+                assert!(
+                    detail.contains("Native proposer rollback also failed"),
+                    "persistent target panic must not skip the real separately failing proposer undo: {detail}"
+                );
+            }
+            if let Some(panic) = recovery_fault {
+                assert!(detail.contains("recovery also failed"), "{detail}");
+                assert!(
+                    detail.contains(if panic {
+                        "injected native decoder reset panic"
+                    } else {
+                        "injected native decoder reset failure"
+                    }),
+                    "{detail}"
+                );
+            }
+            drop(error);
+            assert!(engine.native_sessions[&id].poison.is_some());
+            assert_eq!(engine.native_active_session, None);
+            assert_eq!(engine.native_sessions[&id].tokens, tokens);
+            assert_eq!(engine.native_sessions[&id].generation, generation);
+            assert_eq!(engine.native_sessions[&id].commit_version, version);
+            let mut none = request(&tokens, 1);
+            none.options.speculative_mode = Some(crate::config::SpeculativeMode::None);
+            let rejected = engine.generate_in_session(id, none).unwrap_err();
+            assert!(format!("{rejected:#}").contains("poison"), "{rejected:#}");
+            drop(rejected);
+            let memory = engine.governor.memory().clone();
+            let process = engine.governor.process_memory_manager();
+            drop((head, tokens, engine));
+            assert_eq!(
+                memory.used(Tier::Host),
+                0,
+                "irrecoverable cleanup must keep real owners until final drop, not fake-refund or globally trim them"
+            );
+            assert_eq!(process.process_used(Tier::Host), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_core_fork_advisory_kv_pressure_preserves_ordinary_switch_and_prepared_capsule()
     -> anyhow::Result<()> {
         for fixture in ["tiny-native-engine", "tiny-native-random-state"] {
@@ -9777,6 +10065,132 @@ mod native_owner_pressure_tests {
                 "owner admission retries with restored headroom and the source continues independently"
             );
         }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "native-backend"))]
+mod catalog_text_execution_tests {
+    use super::*;
+    use crate::text_execution::TextExecutionDemand;
+    use std::sync::Arc;
+    fn engine() -> anyhow::Result<Engine> {
+        Engine::from_dir(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine"),
+            EngineConfig {
+                decode_backend: crate::EngineDecodeBackend::Native,
+                native_device: Some(crate::NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+        )
+    }
+    #[test]
+    fn engine_issued_catalog_only_text_owner_shares_one_work_counter_with_decoder_and_clones()
+    -> anyhow::Result<()> {
+        let engine = engine()?;
+        let mut options = GenerateOptions {
+            max_decoder_work_units: Some(1_000_000),
+            ..Default::default()
+        };
+        assert!(options.response_projection.is_none());
+        let chain = engine.build_governed_processor_chain(
+            &mut options,
+            false,
+            TextExecutionDemand::Required,
+        )?;
+        let execution = chain
+            .text_execution()
+            .context("catalog-only request must carry its real Engine-issued owner")?;
+        execution.validate_scope(chain.allocation_scope())?;
+        assert!(
+            execution
+                .validate_template(&crate::response_template::ResponseTemplate::compile(
+                    &serde_json::json!({"start_anchor":"A","fields":{"content":{}}})
+                )?)
+                .is_err()
+        );
+        let contextual = chain
+            .publication_preparation()
+            .and_then(|publication| publication.contextual())
+            .context("supported literal decoder participates in the same catalog request")?;
+        let catalogue = contextual.catalogue_budget(chain.allocation_scope());
+        let operation = contextual.operation_budget(Arc::new(|| false), chain.allocation_scope());
+        assert!(Arc::ptr_eq(execution.budget(), &catalogue));
+        assert!(Arc::ptr_eq(execution.budget(), &operation));
+        let clone = operation.clone();
+        let remaining = options
+            .text_resources()?
+            .work_units()
+            .checked_sub(operation.snapshot().charged_work)
+            .context("preparation exceeded the actual request allowance")?;
+        assert!(remaining > 1);
+        catalogue.charge_work(remaining - 1)?;
+        clone.charge_work(1)?;
+        let error = operation
+            .charge_work(1)
+            .expect_err("candidate/replay clones may not reset the actual shared counter");
+        assert!(matches!(
+            error,
+            fancy_regex::Error::Budget(fancy_regex::budget::BudgetError::WorkExceeded { .. })
+        ));
+        assert_eq!(
+            catalogue.snapshot().charged_work,
+            options.text_resources()?.work_units()
+        );
+        assert!(
+            options.response_projection.is_none(),
+            "no fabricated response template is attached for catalog-only work"
+        );
+        Ok(())
+    }
+    #[test]
+    fn catalog_only_decoder_keeps_original_request_cancel_probe_and_fresh_larger_retry()
+    -> anyhow::Result<()> {
+        let engine = engine()?;
+        let control = crate::GenerationControl::new();
+        let binding = crate::decoded_text_control::bind(Some(&control));
+        let mut options = GenerateOptions {
+            max_decoder_work_units: Some(1_000_000),
+            ..Default::default()
+        };
+        let chain = engine.build_governed_processor_chain(
+            &mut options,
+            false,
+            TextExecutionDemand::Required,
+        )?;
+        let execution = chain.text_execution().unwrap();
+        let contextual = chain
+            .publication_preparation()
+            .and_then(|publication| publication.contextual())
+            .unwrap();
+        control.cancel();
+        let operation = contextual.operation_budget(Arc::new(|| false), chain.allocation_scope());
+        assert!(Arc::ptr_eq(execution.budget(), &operation));
+        assert!(matches!(
+            operation.charge_work(0),
+            Err(fancy_regex::Error::Budget(
+                fancy_regex::budget::BudgetError::Cancelled
+            ))
+        ));
+        drop(binding);
+        let mut larger = GenerateOptions {
+            max_decoder_work_units: Some(2_000_000),
+            ..Default::default()
+        };
+        let retried = engine.build_governed_processor_chain(
+            &mut larger,
+            false,
+            TextExecutionDemand::Required,
+        )?;
+        let renewed = retried.text_execution().unwrap();
+        assert!(!Arc::ptr_eq(execution, renewed));
+        assert!(
+            execution
+                .validate_scope(retried.allocation_scope())
+                .is_err()
+        );
+        renewed.budget().charge_work(0)?;
+        assert!(larger.response_projection.is_none());
         Ok(())
     }
 }

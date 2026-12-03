@@ -829,7 +829,7 @@ impl ProbabilityWorkspace {
             self.ids.as_mut_slice()[1] = token;
             self.scores.as_mut_slice()[0] = 0.;
             self.scores.as_mut_slice()[1] = 0.;
-            return TokenLogprob::from_arrays(self.ids.publish(), self.scores.publish(), 1);
+            return TokenLogprob::from_arrays(self.ids, self.scores, 1);
         };
         anyhow::ensure!(
             ranked.len().checked_sub(1) == Some(logits.len()),
@@ -877,7 +877,7 @@ impl ProbabilityWorkspace {
             self.ids.as_mut_slice()[index + 1] = id;
             self.scores.as_mut_slice()[index + 1] = score(id);
         }
-        TokenLogprob::from_arrays(self.ids.publish(), self.scores.publish(), count)
+        TokenLogprob::from_arrays(self.ids, self.scores, count)
     }
 }
 impl ProbabilitySnapshot {
@@ -1025,8 +1025,12 @@ mod tests {
                 scope.allocate::<u32>(2, crate::ProcessorAllocationRole::Probabilities)?;
             let invalid_scores =
                 scope.allocate::<f32>(1, crate::ProcessorAllocationRole::Probabilities)?;
-            let error = crate::TokenLogprob::from_arrays(invalid_ids, invalid_scores, 1)
-                .expect_err("mismatched numeric geometry must refuse");
+            let error = crate::TokenLogprob::from_arrays(
+                crate::processor_memory::PendingProcessorArray::new(invalid_ids),
+                crate::processor_memory::PendingProcessorArray::new(invalid_scores),
+                1,
+            )
+            .expect_err("mismatched numeric geometry must refuse");
             assert!(
                 error.to_string().contains("probability arrays"),
                 "{error:#}"

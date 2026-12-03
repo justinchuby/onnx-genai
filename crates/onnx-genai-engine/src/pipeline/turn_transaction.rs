@@ -241,6 +241,32 @@ pub(crate) struct TurnTransaction {
     publication_mode: TurnPublicationMode,
     resolution: Option<TurnTransactionResolution>,
     workflow_scope: Option<ProcessorAllocationScope>,
+    #[cfg(feature = "native-backend")]
+    output_transaction: Option<crate::output_transaction::PendingOutputTransaction>,
+}
+/// Borrowed permission to prepare output for one real turn. Materializers
+/// receive no commit/abort access to the enclosing transaction.
+pub(crate) struct TurnOutputPreparation<'a> {
+    turn: &'a mut TurnTransaction,
+}
+pub(crate) struct TurnOutputBinding {
+    #[cfg(feature = "native-backend")]
+    _native: crate::output_transaction::OutputPreparationBinding,
+    _synchronous: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+impl TurnOutputPreparation<'_> {
+    pub(crate) fn bind(
+        self,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<TurnOutputBinding> {
+        #[cfg(not(feature = "native-backend"))]
+        let _ = (self.turn, scope);
+        Ok(TurnOutputBinding {
+            #[cfg(feature = "native-backend")]
+            _native: self.turn.prepare_output_scope(scope)?,
+            _synchronous: std::marker::PhantomData,
+        })
+    }
 }
 impl std::fmt::Debug for TurnTransaction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -278,6 +304,8 @@ impl TurnTransaction {
             publication_mode: TurnPublicationMode::CommitOnly,
             resolution: None,
             workflow_scope: None,
+            #[cfg(feature = "native-backend")]
+            output_transaction: None,
         }
     }
 
@@ -401,6 +429,8 @@ impl TurnTransaction {
             publication_mode,
             resolution: None,
             workflow_scope: Some(scope.clone()),
+            #[cfg(feature = "native-backend")]
+            output_transaction: None,
         })
     }
 
@@ -489,12 +519,38 @@ impl TurnTransaction {
         Ok(())
     }
 
+    pub(crate) fn output_preparation(&mut self) -> TurnOutputPreparation<'_> {
+        TurnOutputPreparation { turn: self }
+    }
+    #[cfg(feature = "native-backend")]
+    fn prepare_output_scope(
+        &mut self,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<crate::output_transaction::OutputPreparationBinding> {
+        self.ensure_open("prepare output publication")?;
+        if self.output_transaction.is_none() {
+            self.output_transaction = Some(
+                crate::output_transaction::PendingOutputTransaction::new(scope)?,
+            );
+        }
+        self.output_transaction
+            .as_ref()
+            .expect("prepared above")
+            .enter(scope)
+    }
+    fn commit_output_publication(&self) {
+        #[cfg(feature = "native-backend")]
+        if let Some(output) = &self.output_transaction {
+            output.commit();
+        }
+    }
     /// Resolve a runtime-owned participant whose durable state is committed by
     /// its enclosing owner rather than the workflow maps below.
     pub(crate) fn commit_runtime_participant(
         &mut self,
     ) -> Result<TurnTransactionOutcome, TurnTransactionResolutionError> {
         self.ensure_open("commit runtime participant")?;
+        self.commit_output_publication();
         self.resolution = Some(TurnTransactionResolution::Committed);
         Ok(TurnTransactionOutcome::Committed {
             transaction: self.baseline.transaction,
@@ -515,6 +571,7 @@ impl TurnTransaction {
     ) -> Result<TurnTransactionOutcome, TurnTransactionCommitError> {
         self.ensure_open("commit durable state")?;
         let Some(session) = &self.session else {
+            self.commit_output_publication();
             self.resolution = Some(TurnTransactionResolution::Committed);
             return Ok(TurnTransactionOutcome::Committed {
                 transaction: self.baseline.transaction,
@@ -554,6 +611,7 @@ impl TurnTransaction {
         );
         effects.publish();
         outputs.publish();
+        self.commit_output_publication();
         self.resolution = Some(TurnTransactionResolution::Committed);
         Ok(TurnTransactionOutcome::Committed {
             transaction: self.baseline.transaction,

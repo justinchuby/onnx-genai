@@ -41,6 +41,14 @@ pub enum BudgetError {
         /// Bytes still available; failures leave them unchanged.
         remaining: u64,
     },
+    /// The shared simultaneous backing capacity cannot admit this operation.
+    /// This is distinct from cumulative allocation traffic and not no-match.
+    LiveCapacityExceeded {
+        /// Simultaneous backing requested by the next operation.
+        requested: u64,
+        /// Unreserved bytes left in this shared live workspace.
+        remaining: u64,
+    },
     /// A provider's configured program-representation limit refused a valid
     /// compilation attempt. This is not invalid regex syntax or no-match.
     ProgramSizeExceeded {
@@ -53,6 +61,8 @@ pub enum BudgetError {
     SizeOverflow,
     /// The compiled program has no bounded delegated-engine capacity policy.
     UnfundedProgram,
+    /// Prefix execution has no bounded request authority on this thread.
+    UnfundedExecution,
     /// Builder source was copied without a prior request-allocation admission.
     UnfundedSource,
     /// The actual caller's Host/process allocation authority refused capacity.
@@ -73,9 +83,11 @@ impl fmt::Display for BudgetError {
             Self::Cancelled => f.write_str("regex request was cancelled; stop candidate evaluation and roll back its unpublished state"),
             Self::WorkExceeded{requested,remaining} => write!(f,"regex work admission needs {requested} units with {remaining} remaining; increase the explicit matcher work budget or simplify the pattern/input"),
             Self::AllocationExceeded{requested,remaining} => write!(f,"regex allocation admission needs {requested} bytes with {remaining} remaining; fund a larger matcher workspace before retrying"),
+            Self::LiveCapacityExceeded { requested, remaining } => write!(f, "regex simultaneous backing needs {requested} bytes with {remaining} workspace bytes remaining; increase max_decoder_workspace_bytes with matching Host/process headroom and retry the same language"),
             Self::ProgramSizeExceeded{limit,source} => write!(f,"regex provider program exceeded its configured {limit}-byte representation limit ({source}); prepare a larger matcher program capacity with Host/process headroom and retry; syntax/language validity was not rejected"),
             Self::SizeOverflow => f.write_str("regex resource bound overflows; reduce the pattern, input or capture count"),
             Self::UnfundedProgram => f.write_str("regex was compiled without a bounded matcher authority; compile it inside ExecutionBudget::enter before budgeted candidate evaluation"),
+            Self::UnfundedExecution => f.write_str("prefix matching needs an explicit request ExecutionBudget; prepare the Engine response matcher or enter the caller's bounded work/allocation authority before evaluation"),
             Self::UnfundedSource => f.write_str("regex builder source has no prior allocation admission; enter the owning ExecutionBudget and construct it with RegexBuilder::new_bounded before copying the pattern"),
             Self::AdmissionRejected(error) => write!(f,"regex caller allocation authority rejected backing: {error}; release live Host/process allocations or increase the configured capacity before retrying"),
             Self::AllocationBoundExceeded {admitted,observed} => write!(f,"regex provider backing exceeded its proved payload bound ({observed} observed, {admitted} admitted); stop matching and report the pinned provider/source mismatch"),
@@ -178,6 +190,9 @@ pub struct BudgetSnapshot {
     pub maximum_delegated_work: u64,
     /// Current uniquely reserved backing capacity; not an allocator reading.
     pub reserved_live_bytes: u64,
+    /// Room held across in-flight provider/factory callbacks. It is not a
+    /// physical grant and contributes neither a physical peak nor an owner.
+    pub pending_backing_bytes: u64,
     /// Peak uniquely reserved backing capacity, independently of traffic.
     pub peak_reserved_live_bytes: u64,
     /// Current physical-capacity owners. Accounting-only mode creates none.
@@ -192,6 +207,7 @@ enum CompilePolicy {
 pub struct ExecutionBudget {
     work_limit: u64,
     allocation_limit: u64,
+    workspace_limit: Option<u64>,
     delegate_limit: usize,
     cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
     state: Mutex<BudgetSnapshot>,
@@ -203,6 +219,7 @@ impl fmt::Debug for ExecutionBudget {
         f.debug_struct("ExecutionBudget")
             .field("work_limit", &self.work_limit)
             .field("allocation_limit", &self.allocation_limit)
+            .field("workspace_limit", &self.workspace_limit)
             .field("compile_policy", &self.compile_policy)
             .field("snapshot", &self.snapshot())
             .finish()
@@ -296,6 +313,7 @@ impl ExecutionBudget {
             cancelled,
             MemoryMode::AccountingOnly,
             CompilePolicy::BoundedCompiler,
+            None,
         )
     }
     /// Construct an enabled physical owner. Missing authority cannot silently
@@ -314,6 +332,7 @@ impl ExecutionBudget {
             cancelled,
             MemoryMode::Owned(authority),
             CompilePolicy::BoundedCompiler,
+            None,
         )
     }
     /// Runtime authority for actual model-load programs. New matching-program
@@ -321,6 +340,7 @@ impl ExecutionBudget {
     pub fn owned_precompiled(
         work_limit: u64,
         allocation_limit: u64,
+        workspace_limit: Option<u64>,
         cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
         authority: Arc<dyn AllocationAuthority>,
     ) -> Arc<Self> {
@@ -331,6 +351,7 @@ impl ExecutionBudget {
             cancelled,
             MemoryMode::Owned(authority),
             CompilePolicy::PreparedOnly,
+            workspace_limit,
         )
     }
     fn from_parts(
@@ -340,10 +361,12 @@ impl ExecutionBudget {
         cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
         memory: MemoryMode,
         compile_policy: CompilePolicy,
+        workspace_limit: Option<u64>,
     ) -> Arc<Self> {
         Arc::new(Self {
             work_limit,
             allocation_limit,
+            workspace_limit,
             delegate_limit,
             cancelled,
             state: Mutex::new(BudgetSnapshot::default()),
@@ -425,6 +448,12 @@ impl ExecutionBudget {
         Ok(())
     }
 }
+/// Retain the exact authority currently bound to this synchronous operation.
+/// This only clones an existing capability; it never creates or resets a budget.
+pub fn current_execution_budget() -> Option<Arc<ExecutionBudget>> {
+    CURRENT.with(|slot| slot.borrow().clone())
+}
+
 fn current<T>(run: impl FnOnce(Option<&ExecutionBudget>) -> Result<T>) -> Result<T> {
     let authority = CURRENT.with(|slot| slot.borrow().clone());
     run(authority.as_deref())
@@ -490,31 +519,31 @@ pub(crate) fn reserve_live(bytes: usize) -> Result<AllocationOwner> {
     };
     budget.check_cancelled()?;
     let bytes = u64::try_from(bytes).map_err(|_| overflow())?;
-    let lease = match &budget.memory {
-        MemoryMode::AccountingOnly => None,
-        MemoryMode::Owned(authority) => Some(authority.reserve(bytes)?),
-    };
-    budget.admit_allocation(bytes)?;
-    let accounting = if lease.is_some() {
-        {
-            let mut state = budget
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.reserved_live_bytes = state
-                .reserved_live_bytes
-                .checked_add(bytes)
-                .ok_or_else(overflow)?;
-            state.peak_reserved_live_bytes = state
-                .peak_reserved_live_bytes
-                .max(state.reserved_live_bytes);
-            state.live_owners += 1;
+    if bytes == 0 {
+        return Ok(AllocationOwner {
+            lease: None,
+            accounting: None,
+        });
+    }
+    match &budget.memory {
+        MemoryMode::AccountingOnly => {
+            budget.admit_allocation(bytes)?;
+            Ok(AllocationOwner {
+                lease: None,
+                accounting: None,
+            })
         }
-        Some((budget, bytes))
-    } else {
-        None
-    };
-    Ok(AllocationOwner { lease, accounting })
+        MemoryMode::Owned(authority) => {
+            let pending = budget.prepare_live_capacity(bytes)?;
+            let lease = authority.reserve(bytes)?;
+            // Actual provider funding succeeded. Promote before the traffic
+            // check, whose error drops this original grant before its counter.
+            let mut owner = pending.commit()?;
+            owner.lease = Some(lease);
+            budget.admit_allocation(bytes)?;
+            Ok(owner)
+        }
+    }
 }
 
 /// Grow uniquely owned backing while both old and new allocations remain funded.
@@ -660,5 +689,176 @@ pub(crate) fn bind_reusable_compile() -> Result<ReusableCompileGuard> {
     Ok(ReusableCompileGuard {
         previous: REUSABLE_COMPILE.with(|slot| slot.replace(true)),
         _thread: core::marker::PhantomData,
+    })
+}
+
+/// A uniquely owned, already funded caller array. Its slice spans its complete
+/// requested scalar payload; it must not retain aliases that outlive this owner.
+/// Dropping it destroys backing before releasing its original provider grant.
+/// The provider remains responsible for its real allocation authority, just as
+/// an AllocationAuthority implementation is responsible for its returned lease.
+pub trait ExternalArray: Send + Sync {
+    /// Payload scalar stored by this complete uniquely owned array.
+    type Element: Copy + Send + Sync;
+    /// Borrow its complete scalar payload without detaching the owner.
+    fn as_slice(&self) -> &[Self::Element];
+    /// Mutate payload values without replacing or resizing its backing.
+    fn as_mut_slice(&mut self) -> &mut [Self::Element];
+}
+/// A live-capacity registration, not a second physical/provider grant. Only
+/// bounded slice access escapes; neither the complete owner nor its funding can
+/// be replaced or detached. Field order retires backing before its counter.
+pub struct TrackedExternalArray<T: ExternalArray> {
+    backing: T,
+    _capacity: Option<AllocationOwner>,
+}
+impl<T: ExternalArray> TrackedExternalArray<T> {
+    /// Return the registered scalar count.
+    pub fn len(&self) -> usize {
+        self.backing.as_slice().len()
+    }
+    /// Whether this registration has an empty scalar payload.
+    pub fn is_empty(&self) -> bool {
+        self.backing.as_slice().is_empty()
+    }
+    /// Borrow values while retaining original backing and registration.
+    pub fn as_slice(&self) -> &[T::Element] {
+        self.backing.as_slice()
+    }
+    /// Mutate values without allowing backing replacement or resize.
+    pub fn as_mut_slice(&mut self) -> &mut [T::Element] {
+        self.backing.as_mut_slice()
+    }
+}
+impl<T: ExternalArray> fmt::Debug for TrackedExternalArray<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrackedExternalArray")
+            .field("length", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+// An in-flight admission reserves room across an external provider callback,
+// without holding a Budget mutex or claiming the provider already funded it.
+struct PendingCapacity {
+    budget: Arc<ExecutionBudget>,
+    bytes: u64,
+    active: bool,
+}
+impl PendingCapacity {
+    fn commit(mut self) -> Result<AllocationOwner> {
+        {
+            let mut state = self
+                .budget
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let live = state
+                .reserved_live_bytes
+                .checked_add(self.bytes)
+                .ok_or_else(overflow)?;
+            let owners = state.live_owners.checked_add(1).ok_or_else(overflow)?;
+            state.pending_backing_bytes -= self.bytes;
+            state.reserved_live_bytes = live;
+            state.peak_reserved_live_bytes = state.peak_reserved_live_bytes.max(live);
+            state.live_owners = owners;
+        }
+        self.active = false;
+        Ok(AllocationOwner {
+            lease: None,
+            accounting: Some((self.budget.clone(), self.bytes)),
+        })
+    }
+}
+impl Drop for PendingCapacity {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self
+                .budget
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.pending_backing_bytes -= self.bytes;
+        }
+    }
+}
+impl ExecutionBudget {
+    fn prepare_live_capacity(self: &Arc<Self>, bytes: u64) -> Result<PendingCapacity> {
+        self.check_cancelled()?;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = state
+            .reserved_live_bytes
+            .checked_add(state.pending_backing_bytes)
+            .ok_or_else(overflow)?;
+        if let Some(limit) = self.workspace_limit {
+            let remaining = limit.saturating_sub(current);
+            if bytes > remaining {
+                return Err(Error::Budget(BudgetError::LiveCapacityExceeded {
+                    requested: bytes,
+                    remaining,
+                }));
+            }
+        }
+        state.pending_backing_bytes = state
+            .pending_backing_bytes
+            .checked_add(bytes)
+            .ok_or_else(overflow)?;
+        // Check total arithmetic before external callbacks too, including an
+        // unlimited soft workspace whose physical provider is still bounded.
+        if current.checked_add(bytes).is_none() {
+            state.pending_backing_bytes -= bytes;
+            return Err(overflow());
+        }
+        Ok(PendingCapacity {
+            budget: self.clone(),
+            bytes,
+            active: true,
+        })
+    }
+    /// Register one caller-funded array under this same live workspace. This
+    /// issues no provider grant and does not debit allocation traffic: the caller
+    /// separately admits its traffic envelope before invoking the factory.
+    /// The factory runs only after live capacity is available and without a
+    /// Budget lock; errors/unwind cancel its uncommitted capacity reservation.
+    pub fn track_external_array<T: ExternalArray>(
+        self: &Arc<Self>,
+        length: usize,
+        make: impl FnOnce() -> Result<T>,
+    ) -> Result<TrackedExternalArray<T>> {
+        let bytes = length
+            .checked_mul(core::mem::size_of::<T::Element>())
+            .ok_or_else(overflow)?;
+        let reservation = if bytes == 0 {
+            None
+        } else {
+            Some(self.prepare_live_capacity(u64::try_from(bytes).map_err(|_| overflow())?)?)
+        };
+        let backing = make()?;
+        self.check_cancelled()?;
+        let observed = backing
+            .as_slice()
+            .len()
+            .checked_mul(core::mem::size_of::<T::Element>())
+            .ok_or_else(overflow)?;
+        if backing.as_slice().len() != length {
+            return Err(Error::Budget(BudgetError::AllocationBoundExceeded {
+                admitted: bytes,
+                observed,
+            }));
+        }
+        let capacity = reservation.map(PendingCapacity::commit).transpose()?;
+        Ok(TrackedExternalArray {
+            backing,
+            _capacity: capacity,
+        })
+    }
+}
+
+pub(crate) fn requires_prefix_execution() -> Result<()> {
+    current(|budget| match budget {
+        Some(budget) => budget.check_cancelled(),
+        None => Err(Error::Budget(BudgetError::UnfundedExecution)),
     })
 }

@@ -222,30 +222,36 @@ Upstream comparison, inspected at fixed revisions:
 |---|---|---|
 | Reuse an expert across a token batch | CPU `BlockQuantizedMoE`, fused routed MoE and standard `PackedGroupedMatMul` reuse canonical decoded blocks across repeated expert occurrences. Fused MoE and snapshot-requiring packed grouped rows use bounded operation tiles | Preserve per-output arithmetic and one operation loan. Quantized-domain dots and asynchronous CPU/GPU overlap remain separate capabilities; the older [borrowed-row measurements](../benchmarks/2026-11-28-m1-packed-grouped-reuse/README.md) apply only to their recorded revision |
 | Compute cold experts from compressed weights | CPU `BlockQuantizedMoE` decodes rows when a complete expert f32 projection set exceeds the existing dense-cache budget; fitting sets retain dense GEMM/cache | All 15 formats reuse canonical decoders; this bounds decoded-weight scratch per call. Quantized-domain dots and GPU overlap remain separate work |
-| Use CPU and GPU experts within one layer | Static tensor multi-EP execution exists; CPU QMoE now exposes consumed routes and real CPU subsets, while GPU fused kernels still route internally | Requires deferred expert sources, independently compiled device bodies, coarse per-device ownership/fences and real-device numerical/failure tests |
-| Overlap expert loading and compute | CPU QMoE has a guarded route-first prefetch path; CUDA has separate stream/fence and residency authorities | Reuse their ownership and budget guards; do not copy callbacks into a second unaccounted scheduler |
-| Choose a memory tier | Governor owns capacity; placement chooses residency within its grant | Keep byte budgets and explainable eligibility canonical; use measured cost-model rates rather than model or GPU identity guesses |
+| Use CPU and GPU experts within one layer | The SelectedLogits pattern from standard ONNX-29 GroupedMatMul exports complete expert bodies with FLOAT activations and affine-UINT4 banks. Explicit global expert IDs can run on MLX while CPU retains routing, other experts and ordered reduction; real MLX tests cover this synchronous static placement | Extend other proved source contracts through the same factory/body boundary. Persistent device residency, selective paging and asynchronous CPU/GPU overlap remain separate work |
+| Overlap expert loading and compute | CPU QMoE has a guarded route-first Host prefetch path. Placed MLX expert bodies currently execute synchronously; CUDA has separate stream/fence and residency authorities | Reuse their ownership and budget guards for actual device transfers and completion; Host prefetch and GPU body execution alone do not establish GPU load/compute overlap |
+| Choose a memory tier | Governor owns capacity. Expert placement uses explicitly configured IDs, not dynamic tier selection | Add measured cost-model decisions within existing grants; preserve complete expert groups, consumed routes and ordered contribution slots |
 
-The remaining PolyStrata integration boundary is runtime expert placement inside
-one layer, not basic multi-EP session support. The current
+The remaining PolyStrata integration boundary is dynamic tier placement and
+asynchronous expert loading/compute, beyond the existing synchronous static
+CPU/MLX partition. The current
 [provider residency contract](../../crates/onnx-runtime-ep-api/src/provider.rs)
 uses `HostKnownExperts` for native scoped CPU QMoE tensor-view execution,
 borrowing the same immutable snapshot consumed by expert bodies. Shipped fused
 GPU kernels still select and consume experts within their launch and retain
 `FusedRoutingUnknown`. The
 [shared weight contract](../../crates/onnx-runtime-ep-api/src/weight.rs)
-normalizes an owning proof only when requested by a provider. Same-layer
-heterogeneous execution must continue from this consumed snapshot and reuse
-existing transfer/compute fences. It cannot acquire an exact-set guard and then launch
-an unrelated kernel that recomputes routing.
+normalizes an owning proof only when requested by a provider. The
+[placed expert-body driver](../architecture/ROUTED_EXPERT_BODIES.md) consumes
+one routing snapshot, keeps contributions in their original slots and publishes
+Y only after all bodies succeed. Its gathered inputs, tile outputs, contributions
+and target Host scratch share one operation loan; the expert loop adds no Host
+quota checkout. This does not govern a plugin's internal device allocator.
 
-The next executable boundary should group complete first/activation/down expert
-programs by provider, admit each layer's physical Host/device storage coarsely,
-and keep contributions in their original slots until ordered reduction. Failure
-must settle outstanding work before releasing owners and must not publish Y.
-CPU/mock execution can validate this contract, budget refusal and fence ordering;
-it does not establish real CUDA overlap, numerical parity or throughput. CUDA
-graph capture must be declined until that lifecycle has a proven implementation.
+Softmax-first routed MoE already fuses GroupedMatMul and reuses decoded expert
+blocks, but its private grouping path does not yet expose the shared consumed
+route snapshot or an expert-program exporter. Generalize those boundaries while
+preserving that source pattern's probabilities, Exp/SIMD tail and slot order.
+Dynamic placement must reuse complete provider-local bodies and existing
+transfer/compute fences, rather than acquire an exact-set guard and then reroute
+inside an unrelated kernel. Admit physical Host/device storage coarsely and
+settle outstanding work before releasing owners or reporting failure. CPU/mock
+evidence does not establish real CUDA overlap or throughput; CUDA graph capture
+must be declined until that lifecycle has a proven implementation.
 
 This comparison adds no upstream code dependency and makes no throughput claim.
 The real-CUDA validation requirements above still apply to changes in mapping,
@@ -4720,11 +4726,13 @@ output requests/results preserve the same explicit ordering.
 Real MLX validation on M1 Max runs FLOAT MatMul gate/up -> standard SwiGLU -> down
 with changing runtime weights and row counts 1/3/2, reversed input slots and two
 outputs in reversed order. Results match CPU within the declared tolerance, and
-partial MLX claims are rejected. This validates a synchronous GPU body. Factory
-export of recognized GroupedMatMul bodies, routed-layer driver integration,
-operation-wide Host/device scratch, staging and overlap remain outstanding.
-MLX's internal GPU allocation is still managed by MLX; this change does not
-claim governor coverage for plugin payloads.
+partial MLX claims are rejected. This validates a synchronous GPU body. The
+subsequent [placed expert-body integration](../architecture/ROUTED_EXPERT_BODIES.md)
+adds factory export and routed-layer execution for SelectedLogits with FLOAT
+activations and affine-UINT4 banks, with bounded staging and target Host scratch in the same operation loan.
+Other source-pattern exporters, persistent device expert residency, selective
+paging and asynchronous overlap remain outstanding. The placed driver alone
+does not establish governor coverage for a plugin's internal GPU payloads.
 
 The MLX probe exposed missing native Graph_GetModelMetadata ABI support. Model
 custom properties now survive load/default encoding/extraction and share one

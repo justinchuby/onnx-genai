@@ -66,6 +66,7 @@ pub(crate) fn build_processor_chain(
             tokenizer.context("contextual decoder requires its tokenizer")?,
             options,
             &scope,
+            None,
         )?
     } else {
         decoder
@@ -85,7 +86,7 @@ pub(crate) fn build_processor_chain(
         vocabulary,
         vocabulary.and_then(|_| tokenizer.map(|tokenizer| tokenizer.token_id_inventory().clone())),
     )?;
-    chain.bind_publication_preparation(decoder.clone());
+    chain.bind_publication_preparation(decoder.clone())?;
     // A temperature-zero stage still runs at its requested position. Only an
     // explicit greedy policy bypasses stochastic warpers before terminal selection.
     let samples = !options.greedy || has_custom_sampler;
@@ -245,7 +246,10 @@ pub(crate) fn build_constraint(
         projection.as_ref().map_or(
             crate::text_projection::ProjectionKind::Plain,
             |projection| {
-                crate::text_projection::ProjectionKind::Declared(projection.template().clone())
+                crate::text_projection::ProjectionKind::Declared(
+                    projection.template().clone(),
+                    projection.prepared().cloned(),
+                )
             },
         )
     };
@@ -396,7 +400,10 @@ pub(crate) fn build_constraint(
         } => {
             let (kind, prefix) = if let Some(projection) = projection {
                 (
-                    crate::text_projection::ProjectionKind::Declared(projection.template().clone()),
+                    crate::text_projection::ProjectionKind::Declared(
+                        projection.template().clone(),
+                        projection.prepared().cloned(),
+                    ),
                     projection.prefix(),
                 )
             } else {

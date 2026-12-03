@@ -857,6 +857,7 @@ impl GenerationOutputObserver {
                     ..options.clone()
                 },
                 &scope,
+                None,
             )
             .map_err(crate::ProcessorConfigurationError::classify)?;
             let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(
@@ -1119,8 +1120,19 @@ pub(crate) fn run_declared_generation(
             crate::RuntimeSamplingUnavailableReason::GraphOwnedSampler,
         )?;
         if hostable {
+            let text_execution = request
+                .request
+                .options
+                .response_projection
+                .as_ref()
+                .and_then(|projection| projection.prepared())
+                .cloned();
             let prepared = super::token_policy::prepare_interpreted_generation(
-                runtime, tokenizer, request, scope,
+                runtime,
+                tokenizer,
+                request,
+                scope,
+                text_execution,
             )?;
             return super::token_policy::run_prepared_interpreted_generation(
                 runtime,
@@ -1193,6 +1205,7 @@ pub(crate) fn run_declared_generation(
             tokenizer,
             &request.request.options,
             &scope,
+            None,
         )?;
     }
     let prepare_probability_text = core
@@ -1240,7 +1253,8 @@ pub(crate) fn run_declared_generation(
         };
         let (values, row_outputs) = plan.execute_retained_with_host_before_commit(
             &mut host,
-            |values, row_outputs, _ended_by_predicate, host| {
+            |values, row_outputs, _ended_by_predicate, host, output| {
+                let output_binding = output.bind(&scope)?;
                 let tokens = prepare_generation_token_output(runtime, values, row_outputs, &scope)?;
                 if let Some(host) = host {
                     host.validate_generation_tokens(output_name, &tokens)?;
@@ -1279,7 +1293,7 @@ pub(crate) fn run_declared_generation(
                     )?);
                 }
                 prepared_token_ids = Some(tokens);
-                Ok(())
+                Ok(Some(output_binding))
             },
         )?;
         let host_stop_reason = match host.as_deref().map(WorkflowNodeHost::loop_host_outcome) {

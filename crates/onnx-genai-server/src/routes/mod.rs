@@ -986,6 +986,34 @@ mod overload_tests {
     }
 
     #[tokio::test]
+    async fn boxed_and_direct_matcher_live_workspace_refusals_are_retryable_http_resources() {
+        for boxed in [false, true] {
+            let source = fancy_regex::Error::Budget(
+                fancy_regex::budget::BudgetError::LiveCapacityExceeded {
+                    requested: 257,
+                    remaining: 16,
+                },
+            );
+            let error = if boxed {
+                anyhow::Error::from_boxed(Box::new(source))
+            } else {
+                anyhow::Error::new(source)
+            }
+            .context("response_template request-scoped matcher workspace");
+            assert!(onnx_genai_engine::decoded_text_resource_limit(&error));
+            let response =
+                generation_failure(DriverFailure::from_engine_error(&error)).into_response();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error"]["type"], "resource_limit_error");
+            assert!(!body["error"]["type"].as_str().unwrap().contains("invalid"));
+        }
+    }
+
+    #[tokio::test]
     async fn unreclaimable_mapped_capacity_is_a_pre_header_overload() {
         let error: anyhow::Error = onnx_runtime_memory_api::MemoryError::CapacityUnavailable {
             tier: "device",

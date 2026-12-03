@@ -40,9 +40,7 @@ mod host_ownership_tests;
 mod identity;
 pub(super) mod portable;
 mod state;
-pub(crate) use execution_state::{
-    NativeGraphExecutionState, NativeGraphPortableLayout, ValidatedNativeGraphPortableLayout,
-};
+pub(crate) use execution_state::{NativeGraphExecutionState, NativeGraphPortableLayout};
 pub(crate) use fork::NativeComponentSnapshot;
 pub(crate) use state::ComponentTurn;
 
@@ -273,7 +271,7 @@ fn native_tensor_to_value_inner(
             .with_context(|| format!("retain Native component '{component}' output '{port}' with its original Host allocation owner")),
         Some((publication, scope)) => {
             type Imported = crate::native_file_publication::NativeFilePayload<Tensor>;
-            let final_bytes = crate::native_file_publication::arc_allocation_bytes::<Imported>()?;
+            let final_bytes = crate::shared_owner::arc_allocation_bytes::<Imported>()?;
             // Box-to-Arc conversion temporarily owns both real allocations.
             let peak = final_bytes.checked_add(u64::try_from(std::mem::size_of::<Imported>())?)
                 .context("Native imported cache owner conversion peak overflows")?;
@@ -291,6 +289,12 @@ fn native_tensor_to_value_inner(
     }
 }
 
+/// The scoped variant carries its actual Host/process authority; it is not a
+/// boolean exemption from input admission or a promise of persistent backing.
+enum NativeHostInputBinding {
+    Owned,
+    Scoped(crate::ProcessorAllocationScope),
+}
 /// One native component graph plus the output port names it publishes.
 struct NativeComponent {
     session: InferenceSession,
@@ -299,13 +303,14 @@ struct NativeComponent {
     // Explicit unmanaged low-level graphs retain their existing SystemHost path.
     private_host_funding: Option<onnx_runtime_ep_api::resources::ResourceFunding>,
     output_names: Vec<String>,
+    host_input_lifetime: NativeHostInputBinding,
 }
 
 /// CPU bridge ownership is selected by the actual invocation protocol.
 /// Ordinary completed workflows may reuse their copied input storage; proposer
 /// copies are private scratch and never become a published proposal payload.
 #[derive(Clone, Copy)]
-pub(super) enum NativeHostInputLifetime {
+pub(super) enum NativeHostInvocationStorage {
     CompletedReusable,
     PrivateScratch,
 }
@@ -470,7 +475,7 @@ impl NativeComponentSet {
         _selected_outputs: &BTreeMap<String, String>,
         output_shapes: &BTreeMap<String, Vec<usize>>,
         observation: Option<&super::execution_observation::ProviderObservation>,
-        input_lifetime: NativeHostInputLifetime,
+        input_lifetime: NativeHostInvocationStorage,
     ) -> anyhow::Result<Vec<(String, Value)>> {
         let cuda_ordinal = self.cuda_ordinal;
         let (produced, device_inputs, device_outputs) = {
@@ -505,10 +510,10 @@ impl NativeComponentSet {
                 None => {
                     let _ = output_shapes;
                     let private_host_funding = match input_lifetime {
-                        NativeHostInputLifetime::PrivateScratch => {
+                        NativeHostInvocationStorage::PrivateScratch => {
                             native.private_host_funding.clone()
                         }
-                        NativeHostInputLifetime::CompletedReusable => None,
+                        NativeHostInvocationStorage::CompletedReusable => None,
                     };
                     (
                         run_native_component_host(
@@ -539,7 +544,7 @@ fn run_native_component_host(
     native: &mut NativeComponent,
     resolved: &[(&str, &Value)],
     observation: Option<&super::execution_observation::ProviderObservation>,
-    input_lifetime: NativeHostInputLifetime,
+    input_lifetime: NativeHostInvocationStorage,
     private_host_funding: Option<&onnx_runtime_ep_api::resources::ResourceFunding>,
 ) -> anyhow::Result<Vec<(String, Value)>> {
     let allocator = &native.host_allocator;
@@ -554,23 +559,55 @@ fn run_native_component_host(
             }))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let input_refs: Vec<(&str, &Tensor)> = inputs
-        .iter()
-        .map(|(port, tensor)| (port.as_str(), tensor.tensor()))
-        .collect();
-
     let active = observation.map(super::execution_observation::ProviderObservation::start);
     let outputs = match private_host_funding {
-        None => native.session.run(&input_refs).map_err(anyhow::Error::new),
+        None => (match &native.host_input_lifetime {
+        NativeHostInputBinding::Owned => {
+            let input_refs: Vec<(&str,&Tensor)> = inputs.iter().map(|(port,tensor)|(port.as_str(),tensor.tensor())).collect();
+            native.session.run(&input_refs)
+        }
+        NativeHostInputBinding::Scoped(scope) => {
+            let bytes=inputs.len().checked_mul(std::mem::size_of::<(&str,onnx_runtime_session::HostTensorRef<'_>)>())
+                .context("Native proposer scoped Host input descriptor count overflows; reduce its declared ports")?;
+            let mut admission=scope.reserve_external(u64::try_from(bytes)?,crate::ProcessorAllocationRole::Scratch)
+                .context("admit invocation-scoped Native proposer Host input references before lending any backing")?;
+            let mut loans=Vec::new();loans.try_reserve_exact(inputs.len())?;
+            for (name,tensor) in &inputs {
+                let tensor = tensor.tensor();
+                loans.push((name.as_str(),onnx_runtime_session::HostTensorRef::new(tensor.dtype,&tensor.shape,tensor.as_bytes())?));
+            }
+            let actual=loans.capacity().checked_mul(std::mem::size_of::<(&str,onnx_runtime_session::HostTensorRef<'_>)>()).context("Native proposer Host input capacity overflows")?;
+            anyhow::ensure!(u64::try_from(actual)?<=admission.bytes(),"Native proposer scoped Host input capacity exceeds its original admission");
+            admission.shrink_to(u64::try_from(actual)?);
+            // inputs retains the actual allocator-owned copies until all output
+            // Values have detached below. The session ends every loan on error
+            // and unwind. Eligible loans exclude owned input staging; graph
+            // input/output or misaligned fallbacks keep their owned policy.
+            native.session.run_scoped_host_inputs(&loans)
+        }
+    }).map_err(anyhow::Error::new),
         Some(funding) => {
             // Only this invocation's working storage is private. The complete
             // original arena stays parked; semantic graph state is still owned
             // by the proposal's existing capture/restore protocol.
-            let borrowed = input_refs.iter().map(|(name, tensor)| -> anyhow::Result<_> {
-                Ok((*name, onnx_runtime_session::HostTensorRef::new(
+            let loan_bytes = inputs.len().checked_mul(std::mem::size_of::<(&str, onnx_runtime_session::HostTensorRef<'_>)>())
+                .context("private Native Host input descriptor count overflows; reduce declared ports")?;
+            // This new call-site Vec is not part of Session's own arena. Its
+            // actual ordinary Host authority admits it before any allocation.
+            let loan_credit = funding.reserve(onnx_runtime_ep_api::resources::ResourceClass::StepWorkspace, u64::try_from(loan_bytes)?)
+                .with_context(|| format!("admit private Host input loan descriptors for Native component '{component}'"))?;
+            let mut borrowed = Vec::new();
+            borrowed.try_reserve_exact(inputs.len()).context("reserve admitted private Native input descriptors")?;
+            for (name, tensor) in &inputs {
+                let tensor = tensor.tensor();
+                borrowed.push((name.as_str(), onnx_runtime_session::HostTensorRef::new(
                     tensor.dtype, &tensor.shape, tensor.as_bytes(),
-                )?))
-            }).collect::<anyhow::Result<Vec<_>>>()?;
+                )?));
+            }
+            let actual = borrowed.capacity().checked_mul(std::mem::size_of::<(&str, onnx_runtime_session::HostTensorRef<'_>)>())
+                .context("private Native input descriptor capacity overflows")?;
+            anyhow::ensure!(u64::try_from(actual)? <= loan_credit.bytes(),
+                "private Native input descriptor capacity exceeds its original Host admission; preserve the original session and correct its inventory");
             let ticket = native.session.begin_temporary_host_arena(funding, 1)
                 .with_context(|| format!("admit private working storage for Native proposer component '{component}'"))?;
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -619,7 +656,7 @@ fn run_native_component_host(
             ))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    if let NativeHostInputLifetime::CompletedReusable = input_lifetime {
+    if let NativeHostInvocationStorage::CompletedReusable = input_lifetime {
         for (_, tensor) in inputs {
             drop(tensor.publish());
         }
@@ -1120,6 +1157,7 @@ fn load_native_component(
     })?;
     let output_names = session.outputs().iter().map(|io| io.name.clone()).collect();
     Ok(NativeComponent {
+        host_input_lifetime: NativeHostInputBinding::Owned,
         session,
         host_allocator,
         private_host_funding,
@@ -1168,6 +1206,28 @@ impl std::ops::DerefMut for NativeProposerPhysical {
     }
 }
 impl NativeProposerGraph {
+    /// MTP proposals own immutable cache/carry boundaries. Lending the already
+    /// copied Host inputs for one synchronous invocation avoids retaining a
+    /// failed branch's unrelated owned input-slot growth in the executor.
+    pub(crate) fn bind_scoped_host_inputs(&self) -> anyhow::Result<()> {
+        let mut physical = self.locked_components()?;
+        if physical.cuda_ordinal().is_some() {
+            return Ok(());
+        }
+        let scope = physical.semantic_payload_scope()?.clone();
+        for component in physical.components.components.values_mut() {
+            match &component.host_input_lifetime {
+                NativeHostInputBinding::Owned => {
+                    component.host_input_lifetime = NativeHostInputBinding::Scoped(scope.clone())
+                }
+                NativeHostInputBinding::Scoped(existing) => anyhow::ensure!(
+                    existing.same_scope(&scope),
+                    "Native proposer input lifetime has a different Host/process authority; retain its original bound scope instead of rebinding"
+                ),
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn require_cpu_snapshot_outputs(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.cuda_ordinal.is_none(),
@@ -1372,6 +1432,12 @@ impl NativeProposerGraph {
         Ok(self.locked_components()?.completed_executions)
     }
 
+    pub(crate) fn semantic_allocation_scope(
+        &self,
+    ) -> anyhow::Result<crate::ProcessorAllocationScope> {
+        Ok(self.locked_components()?.semantic_payload_scope()?.clone())
+    }
+
     pub(crate) fn executor(self: &Arc<Self>) -> Box<dyn onnx_genai_ort::ProposerGraphExecution> {
         Box::new(NativeProposerExecution {
             head: Arc::clone(self),
@@ -1430,7 +1496,7 @@ impl onnx_genai_ort::ProposerGraphExecution for NativeProposerExecution {
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 None,
-                NativeHostInputLifetime::PrivateScratch,
+                NativeHostInvocationStorage::PrivateScratch,
             )
             .map_err(|error| proposer_backend_error(component, "execute graph", error))?;
         components.completed_executions = next_execution;

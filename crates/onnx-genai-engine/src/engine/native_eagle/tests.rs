@@ -1498,9 +1498,9 @@ fn eagle_complete_file_binds_all_loaded_embedding_map_feature_and_mode_assets_be
                 1,
             )?);
             let mut reader = NoRead(0);
-            let publication = crate::native_file_publication::NativeFilePublication::new(
-                &model(&foreign)?.lock()?.scope,
-            )?;
+            let publication_scope = model(&foreign)?.lock()?.scope.clone();
+            let publication =
+                crate::native_file_publication::NativeFilePublication::new(&publication_scope)?;
             let error = model(&foreign)?
                 .read_portable_payload(
                     proof,
@@ -1670,8 +1670,9 @@ fn eagle_actual_per_cache_sequence_axes_and_mixed_dtypes_roundtrip_without_rank_
         fixture.books.as_ref(),
     )?;
     let mut reader = std::io::Cursor::new(body);
+    let publication_scope = destination.lock()?.scope.clone();
     let publication =
-        crate::native_file_publication::NativeFilePublication::new(&destination.lock()?.scope)?;
+        crate::native_file_publication::NativeFilePublication::new(&publication_scope)?;
     let imported = destination.read_portable_payload(
         proof,
         &mut reader,
@@ -1679,8 +1680,8 @@ fn eagle_actual_per_cache_sequence_axes_and_mixed_dtypes_roundtrip_without_rank_
         raw,
         publication.read_lease(),
     )?;
-    publication.commit();
     assert_eq!(reader.position(), layout.payload_bytes()?);
+    publication.commit();
     same(&saved, &imported)?;
     destination.restore_state(&imported)?;
     drop(target.decode(&[1], 4)?);

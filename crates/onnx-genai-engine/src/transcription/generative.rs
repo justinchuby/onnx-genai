@@ -225,7 +225,13 @@ impl TranscriptRenderer {
         Ok(Self {
             parser: response
                 .map(|response| {
-                    ResponseParser::new(response, prefix, PrefixOutput::Exclude, maximum.get())
+                    ResponseParser::new(
+                        None,
+                        response,
+                        prefix,
+                        PrefixOutput::Exclude,
+                        maximum.get(),
+                    )
                 })
                 .transpose()?,
             ..Self::plain(maximum)

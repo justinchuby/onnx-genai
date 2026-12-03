@@ -11,7 +11,8 @@ const REGEX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug)]
 struct Boundary {
-    regex: meta::Regex,
+    regex: Option<meta::Regex>,
+    prefix: std::sync::Arc<fancy_regex::Regex>,
     partial: PartialBoundary,
     minimum_bytes: Option<usize>,
 }
@@ -50,6 +51,7 @@ enum PartialBoundary {
     Literal(Vec<String>),
     Exact(Box<ByteBoundary>),
     Buffered(std::sync::Arc<anyhow::Error>),
+    Prefix,
 }
 
 impl ByteBoundary {
@@ -223,7 +225,8 @@ impl Boundary {
             .join("|");
         let minimum_bytes = literals.iter().map(String::len).min();
         Ok(Self {
-            regex: Self::regex(&pattern, field)?,
+            regex: Some(Self::regex(&pattern, field)?),
+            prefix: Self::prefix(&pattern, field, true)?,
             partial: PartialBoundary::Literal(literals),
             minimum_bytes,
         })
@@ -239,36 +242,47 @@ impl Boundary {
             .with_context(|| format!("{field} regex is unsupported; repair the pattern using Unicode-aware regular expressions without lookaround or backreferences"))
     }
 
+    fn prefix(
+        pattern: &str,
+        field: &str,
+        regular: bool,
+    ) -> anyhow::Result<std::sync::Arc<fancy_regex::Regex>> {
+        let pattern = format!("(?s:{pattern})");
+        if regular { fancy_regex::Regex::new_reusable_regular(&pattern) }
+        else { fancy_regex::Regex::new_reusable(&pattern) }
+            .with_context(||format!("compile {field} canonical response boundary program; repair the declared regex syntax"))
+    }
     pub fn pattern(pattern: &str, field: &str) -> anyhow::Result<Self> {
-        let regex = Self::regex(pattern, field)?;
-        let hir = regex_syntax::ParserBuilder::new()
-            .dot_matches_new_line(true)
-            .multi_line(false)
-            .build()
-            .parse(pattern)
-            .with_context(|| format!("parse {field} regex structure"))?;
-        let partial = dense::Builder::new()
-            .configure(
-                dense::Config::new()
-                    .start_kind(StartKind::Anchored)
-                    .dfa_size_limit(Some(REGEX_BYTES)),
-            )
-            .syntax(
-                regex_automata::util::syntax::Config::new()
-                    .dot_matches_new_line(true)
-                    .multi_line(false),
-            )
-            .build(pattern)
-            .map_err(anyhow::Error::new)
-            .and_then(ByteBoundary::new);
-        let partial = match partial {
-            Ok(matcher) => PartialBoundary::Exact(Box::new(matcher)),
-            Err(error) => PartialBoundary::Buffered(std::sync::Arc::new(error)),
+        let regex = Self::regex(pattern, field).ok();
+        let prefix = Self::prefix(pattern, field, regex.is_some())?;
+        let minimum_bytes = Some(if prefix.may_consume_no_input() { 0 } else { 1 });
+        let partial = if regex.is_none() {
+            PartialBoundary::Prefix
+        } else {
+            match dense::Builder::new()
+                .configure(
+                    dense::Config::new()
+                        .start_kind(StartKind::Anchored)
+                        .dfa_size_limit(Some(REGEX_BYTES)),
+                )
+                .syntax(
+                    regex_automata::util::syntax::Config::new()
+                        .dot_matches_new_line(true)
+                        .multi_line(false),
+                )
+                .build(pattern)
+                .map_err(anyhow::Error::new)
+                .and_then(ByteBoundary::new)
+            {
+                Ok(matcher) => PartialBoundary::Exact(Box::new(matcher)),
+                Err(error) => PartialBoundary::Buffered(std::sync::Arc::new(error)),
+            }
         };
         Ok(Self {
             regex,
+            prefix,
             partial,
-            minimum_bytes: hir.properties().minimum_len(),
+            minimum_bytes,
         })
     }
 
@@ -285,7 +299,7 @@ impl Boundary {
         ensure!(
             !literal.is_empty()
                 && self
-                    .regex
+                    .regex.as_ref().context("nonregular reasoning delimiters need the prepared request matcher before literal validation")?
                     .find(literal)
                     .is_some_and(|matched| matched.range() == (0..literal.len())),
             "reasoning delimiter {literal:?} does not fully match its declared response_template boundary; use one declared delimiter or repair the template"
@@ -328,6 +342,9 @@ impl Boundary {
             }
             PartialBoundary::Exact(matcher) => matcher.holds(input, pending, from),
             PartialBoundary::Buffered(_) => Ok(Some(from)),
+            PartialBoundary::Prefix => anyhow::bail!(
+                "nonregular response boundary needs this Engine request's prepared matcher; bind TextResources and the actual processor scope before parsing"
+            ),
         }
     }
 
@@ -350,7 +367,7 @@ impl Boundary {
         // EOF/look assertions must see pending bytes too, even though those
         // bytes cannot yet be published as a complete Unicode scalar.
         let found = self
-            .regex
+            .regex.as_ref().context("nonregular response boundary needs the actual prepared request matcher; do not use terminal-only framing")?
             .find(Input::new(bytes.as_ref()).span(from..bytes.len()))
             .map(|matched| matched.range())
             .filter(|range| {
@@ -371,6 +388,47 @@ impl Boundary {
         })
     }
 
+    fn scan_owned(
+        &self,
+        input: &str,
+        pending: &[u8],
+        from: usize,
+        final_chunk: bool,
+        budget: &std::sync::Arc<fancy_regex::budget::ExecutionBudget>,
+    ) -> anyhow::Result<Scan> {
+        let _binding = budget.enter();
+        let length = input
+            .len()
+            .checked_add(pending.len())
+            .context("response boundary input length overflow")?;
+        let _backing = if pending.is_empty() {
+            None
+        } else {
+            Some(budget.reserve_backing(length)?)
+        };
+        let bytes = if pending.is_empty() {
+            std::borrow::Cow::Borrowed(input.as_bytes())
+        } else {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(length)?;
+            bytes.extend_from_slice(input.as_bytes());
+            bytes.extend_from_slice(pending);
+            std::borrow::Cow::Owned(bytes)
+        };
+        let observation = self.prefix.find_prefix(&bytes, from, final_chunk)?;
+        Ok(Scan {
+            matched: observation.matched,
+            hold_from: observation.pending_start.unwrap_or(length),
+        })
+    }
+    fn terminal_owned(
+        &self,
+        input: &str,
+        from: usize,
+        budget: &std::sync::Arc<fancy_regex::budget::ExecutionBudget>,
+    ) -> anyhow::Result<Option<Range<usize>>> {
+        Ok(self.scan_owned(input, &[], from, true, budget)?.matched)
+    }
     #[cfg(test)]
     fn scan_text(&self, input: &str, from: usize, final_chunk: bool) -> anyhow::Result<Scan> {
         self.scan_pending(input, &[], from, final_chunk)
@@ -417,15 +475,32 @@ pub(crate) struct ResponseBufferExceeded {
 enum TokenFraming {
     Text,
     Model(std::collections::BTreeSet<u32>),
+    PendingModel,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ResponseProjection {
     template: std::sync::Arc<ResponseTemplate>,
     prefix: String,
     max_bytes: usize,
     framing: TokenFraming,
+    prefix_output: PrefixOutput,
+    expected_prefix: Option<String>,
+    required_channel: Option<String>,
+    prepared: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
 }
+impl PartialEq for ResponseProjection {
+    fn eq(&self, other: &Self) -> bool {
+        self.template == other.template
+            && self.prefix == other.prefix
+            && self.max_bytes == other.max_bytes
+            && self.framing == other.framing
+            && self.prefix_output == other.prefix_output
+            && self.expected_prefix == other.expected_prefix
+            && self.required_channel == other.required_channel
+    }
+}
+impl Eq for ResponseProjection {}
 impl ResponseProjection {
     pub fn resolve(
         template: std::sync::Arc<ResponseTemplate>,
@@ -434,32 +509,112 @@ impl ResponseProjection {
         tokenizer: Option<&onnx_genai_ort::Tokenizer>,
     ) -> anyhow::Result<Self> {
         let framing = match tokenizer {
-            Some(tokenizer) => TokenFraming::Model(template.framing_tokens(tokenizer)?),
+            Some(_) => TokenFraming::PendingModel,
             None => TokenFraming::Text,
         };
         ensure!(
             max_bytes > 0,
             "response projection max_bytes must be positive; configure a nonzero response buffer"
         );
-        ResponseParser::new(template.clone(), &prefix, PrefixOutput::Include, max_bytes).context(
-            "resolve response projection from the declared template and assistant prefix",
-        )?;
         Ok(Self {
             template,
             prefix,
             max_bytes,
             framing,
+            prefix_output: PrefixOutput::Include,
+            expected_prefix: None,
+            required_channel: None,
+            prepared: None,
         })
     }
+    /// Select whether rendered assistant prefill belongs to this publication.
+    pub fn with_prefix_output(mut self, output: PrefixOutput) -> Self {
+        self.prefix_output = output;
+        self
+    }
+    /// Require the actual request matcher to validate this assistant suffix.
+    pub fn with_expected_generation_prefix(mut self, prefix: String) -> Self {
+        self.expected_prefix = Some(prefix);
+        self
+    }
+    /// Require continuation to begin in the named declared channel. Validation
+    /// runs inside the Engine request authority, never the transport renderer.
+    pub fn with_required_open_channel(mut self, name: String) -> Self {
+        self.required_channel = Some(name);
+        self
+    }
+    pub(crate) fn prefix_output(&self) -> PrefixOutput {
+        self.prefix_output
+    }
+    pub(crate) fn prepare_request(
+        &mut self,
+        tokenizer: Option<&onnx_genai_ort::Tokenizer>,
+        resources: crate::TextResources,
+        scope: &crate::ProcessorAllocationScope,
+        prepared: std::sync::Arc<crate::text_execution::PreparedTextExecution>,
+    ) -> anyhow::Result<()> {
+        prepared.validate_scope(scope)?;
+        prepared.validate_resources(resources)?;
+        prepared.validate_template(&self.template)?;
+        let _binding = prepared.enter();
+        let framing = match tokenizer {
+            Some(tokenizer) => TokenFraming::Model(
+                self.template
+                    .framing_tokens_owned(tokenizer, prepared.budget())?,
+            ),
+            None => TokenFraming::Text,
+        };
+        let parser = ResponseParser::new(
+            Some(prepared.clone()),
+            self.template.clone(),
+            &self.prefix,
+            PrefixOutput::Include,
+            self.max_bytes.min(resources.output_bytes.get()),
+        )
+        .context(
+            "validate the actual request response prefix under its own shared matcher authority",
+        )?;
+        if let Some(expected) = &self.expected_prefix {
+            ensure!(
+                parser.anchor_seen && parser.buffer == *expected,
+                "generation_prompt conflicts with the declared final assistant prefill; omit it or supply the exact rendered suffix after response_template.start_anchor"
+            );
+        }
+        if let Some(name) = &self.required_channel {
+            parser.require_open_text_channel(name)?;
+        }
+        self.framing = framing;
+        self.prepared = Some(prepared);
+        Ok(())
+    }
+    pub(crate) fn prepared(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::text_execution::PreparedTextExecution>> {
+        self.prepared.as_ref()
+    }
     /// Token consumers must use the model binding resolved for their tokenizer.
-    pub fn validate_tokenizer(&self, tokenizer: &onnx_genai_ort::Tokenizer) -> anyhow::Result<()> {
+    pub(crate) fn validate_tokenizer(
+        &self,
+        tokenizer: &onnx_genai_ort::Tokenizer,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            !matches!(self.framing, TokenFraming::PendingModel),
+            "response tokenizer binding is pending actual Engine request admission; prepare its current scope before consuming model framing"
+        );
+        let _binding = self.prepared.as_ref().map(|prepared| prepared.enter());
         let TokenFraming::Model(preserved) = &self.framing else {
             anyhow::bail!(
                 "response_projection has a text-only binding; resolve it with Some(model_tokenizer) before token generation"
             );
         };
         ensure!(
-            *preserved == self.template.framing_tokens(tokenizer)?,
+            *preserved
+                == match &self.prepared {
+                    Some(prepared) => self
+                        .template
+                        .framing_tokens_owned(tokenizer, prepared.budget())?,
+                    None => self.template.framing_tokens(tokenizer)?,
+                },
             "response_projection was resolved for another tokenizer; resolve it using the selected model tokenizer before generation"
         );
         Ok(())
@@ -467,7 +622,7 @@ impl ResponseProjection {
     /// Model-declared framing symbols; text hosts do not interpret token flags.
     pub fn preserved_tokens(&self) -> Option<&std::collections::BTreeSet<u32>> {
         match &self.framing {
-            TokenFraming::Text => None,
+            TokenFraming::Text | TokenFraming::PendingModel => None,
             TokenFraming::Model(ids) => Some(ids),
         }
     }
@@ -482,10 +637,14 @@ impl ResponseProjection {
     }
     pub(crate) fn project(&self, bytes: &[u8], terminal: bool) -> anyhow::Result<String> {
         let mut parser = ResponseParser::new(
+            self.prepared.clone(),
             self.template.clone(),
             &self.prefix,
             PrefixOutput::Include,
-            self.max_bytes,
+            self.max_bytes
+                .min(self.prepared.as_ref().map_or(self.max_bytes, |matcher| {
+                    matcher.resources().output_bytes.get()
+                })),
         )?;
         parser.commit_unpublished(bytes)?;
         parser.with_preview(b"", terminal, |parser| Ok(parser.content_text(terminal)))
@@ -595,6 +754,20 @@ impl ResponseTemplate {
         &self,
         tokenizer: &onnx_genai_ort::Tokenizer,
     ) -> anyhow::Result<std::collections::BTreeSet<u32>> {
+        self.framing_tokens_with_budget(tokenizer, None)
+    }
+    fn framing_tokens_owned(
+        &self,
+        tokenizer: &onnx_genai_ort::Tokenizer,
+        budget: &std::sync::Arc<fancy_regex::budget::ExecutionBudget>,
+    ) -> anyhow::Result<std::collections::BTreeSet<u32>> {
+        self.framing_tokens_with_budget(tokenizer, Some(budget))
+    }
+    fn framing_tokens_with_budget(
+        &self,
+        tokenizer: &onnx_genai_ort::Tokenizer,
+        budget: Option<&std::sync::Arc<fancy_regex::budget::ExecutionBudget>>,
+    ) -> anyhow::Result<std::collections::BTreeSet<u32>> {
         let encode = |text: &str| {
             tokenizer.encode_with_options(
                 text,
@@ -651,9 +824,13 @@ impl ResponseTemplate {
                         continue;
                     }
                     let piece = decode(&[id])?;
-                    if let Some(found) = boundary.regex.find(piece.as_bytes())
-                        && found.start() == 0
-                        && found.end() == piece.len()
+                    let found = match budget {
+                        Some(budget) => boundary.terminal_owned(&piece,0,budget)?,
+                        None => boundary.regex.as_ref().context("nonregular model framing needs the Engine request matcher before resolving special tokens")?.find(piece.as_bytes()).map(|found| found.range()),
+                    };
+                    if let Some(found) = found
+                        && found.start == 0
+                        && found.end == piece.len()
                     {
                         ids.insert(id);
                     }
@@ -684,9 +861,45 @@ impl ResponseTemplate {
         watch
     }
 
+    pub(crate) fn needs_owned_prefix(&self) -> bool {
+        self.boundaries().any(|boundary| {
+            matches!(
+                boundary.partial,
+                PartialBoundary::Prefix | PartialBoundary::Buffered(_)
+            )
+        })
+    }
+    fn requires_request_capability(&self) -> bool {
+        self.boundaries().any(|boundary| boundary.regex.is_none())
+    }
+    fn generation_start_owned(
+        &self,
+        prompt: &str,
+        budget: &std::sync::Arc<fancy_regex::budget::ExecutionBudget>,
+    ) -> anyhow::Result<Option<usize>> {
+        let mut from = 0;
+        let mut last = None;
+        while let Some(range) = self.anchor.terminal_owned(prompt, from, budget)? {
+            last = Some(range.end);
+            if range.end == prompt.len() {
+                break;
+            }
+            from = if range.end > from {
+                range.end
+            } else {
+                from + prompt[from..]
+                    .chars()
+                    .next()
+                    .context("empty response anchor at an invalid cursor")?
+                    .len_utf8()
+            };
+        }
+        Ok(last)
+    }
     fn generation_start(&self, prompt: &str) -> Option<usize> {
         self.anchor
             .regex
+            .as_ref()?
             .find_iter(prompt)
             .last()
             .map(|matched| matched.end())
@@ -720,6 +933,19 @@ impl ResponseTemplate {
         })
     }
 
+    fn boundaries(&self) -> impl Iterator<Item = &Boundary> {
+        std::iter::once(&self.anchor).chain(
+            self.fields
+                .iter()
+                .flat_map(|field| [field.open.as_ref(), field.close.as_ref()])
+                .flatten(),
+        )
+    }
+    pub(crate) fn matcher_programs(
+        &self,
+    ) -> impl Iterator<Item = &std::sync::Arc<fancy_regex::Regex>> {
+        self.boundaries().map(|boundary| &boundary.prefix)
+    }
     pub(crate) fn require_constraint_boundaries(&self) -> anyhow::Result<()> {
         for field in &self.fields {
             for boundary in [&field.open, &field.close].into_iter().flatten() {
@@ -1008,7 +1234,7 @@ pub struct ChatText {
 }
 
 /// Whether assistant text already rendered by the template belongs to this output.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefixOutput {
     /// Emit template-rendered assistant text along with generated text.
     Include,
@@ -1050,7 +1276,9 @@ impl Utf8Tail {
 /// Request-local response classification and append-only text publication.
 /// Matching and field visibility are shared by engine and transport consumers.
 pub struct ResponseParser {
+    matcher: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
     spec: std::sync::Arc<ResponseTemplate>,
+    anchor_seen: bool,
     buffer: String,
     utf8_tail: Utf8Tail,
     omitted_prefix_end: usize,
@@ -1093,12 +1321,26 @@ pub(crate) fn projection_extension<'a>(
 
 impl ResponseParser {
     pub fn new(
+        matcher: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
         spec: std::sync::Arc<ResponseTemplate>,
         prefix: &str,
         prefix_output: PrefixOutput,
         max_bytes: usize,
     ) -> anyhow::Result<Self> {
-        let at = spec.generation_start(prefix).unwrap_or(0);
+        if let Some(matcher) = &matcher {
+            matcher.validate_template(&spec)?;
+        }
+        ensure!(
+            matcher.is_some() || !spec.requires_request_capability(),
+            "nonregular response parsing needs the Engine-issued request matcher; use Engine generation with TextResources instead of an unowned terminal parser"
+        );
+        let _binding = matcher.as_ref().map(|matcher| matcher.enter());
+        let start = match &matcher {
+            Some(matcher) => spec.generation_start_owned(prefix, matcher.budget())?,
+            None => spec.generation_start(prefix),
+        };
+        let anchor_seen = start.is_some();
+        let at = start.unwrap_or(0);
         let prefix = &prefix[at..];
         ensure!(
             max_bytes > 0,
@@ -1109,6 +1351,8 @@ impl ResponseParser {
             "response parser prefix exceeds the {max_bytes}-byte buffer budget; shorten the assistant prefix"
         );
         let mut parser = Self {
+            matcher,
+            anchor_seen,
             closed: (0..spec.fields.len())
                 .map(|_| std::sync::Arc::new(Vec::new()))
                 .collect(),
@@ -1172,12 +1416,21 @@ impl ResponseParser {
             let mut hold = self.buffer.len();
             let mut best: Option<(usize, bool, Range<usize>)> = None;
             for (field, opening, boundary) in watch {
-                let scan = boundary.scan_pending(
-                    &self.buffer,
-                    self.utf8_tail.bytes(),
-                    self.pos,
-                    final_chunk,
-                )?;
+                let scan = match &self.matcher {
+                    Some(matcher) => boundary.scan_owned(
+                        &self.buffer,
+                        self.utf8_tail.bytes(),
+                        self.pos,
+                        final_chunk,
+                        matcher.budget(),
+                    )?,
+                    None => boundary.scan_pending(
+                        &self.buffer,
+                        self.utf8_tail.bytes(),
+                        self.pos,
+                        final_chunk,
+                    )?,
+                };
                 hold = hold.min(scan.hold_from);
                 if let Some(range) = scan.matched {
                     let key = (range.start, std::cmp::Reverse(range.len()), !opening, field);
@@ -1276,6 +1529,48 @@ impl ResponseParser {
         }
     }
 
+    pub(crate) fn snapshot_owned(
+        &self,
+        terminal: bool,
+        scope: &crate::ProcessorAllocationScope,
+        limit: usize,
+    ) -> anyhow::Result<crate::ResponseChannels> {
+        let length = |name| {
+            self.field_chunks(name,terminal).try_fold(0usize,|sum,piece|sum.checked_add(piece.len()).context("projected response channel length overflows; reduce generated regions or their join strings"))
+        };
+        let content = length("content")?;
+        let reasoning = length("reasoning_content")?;
+        crate::contextual_decoder::check_output_capacity(
+            content
+                .checked_add(reasoning)
+                .context("combined projected channel length overflows")?,
+            limit,
+        )?;
+        let produce = |name, bytes| {
+            if bytes == 0 {
+                return Ok(crate::Utf8Text::empty());
+            }
+            crate::Utf8Text::produce(
+                scope,
+                u64::try_from(bytes)?,
+                crate::ProcessorAllocationRole::Output,
+                || {
+                    let mut output = String::new();
+                    output
+                        .try_reserve_exact(bytes)
+                        .context("allocate admitted projected channel payload")?;
+                    for piece in self.field_chunks(name, terminal) {
+                        output.push_str(piece);
+                    }
+                    Ok(output)
+                },
+            )
+        };
+        Ok(crate::ResponseChannels {
+            content: produce("content", content)?,
+            reasoning: produce("reasoning_content", reasoning)?,
+        })
+    }
     fn snapshot(&self, final_chunk: bool) -> ChatText {
         ChatText {
             content: self.field_chunks("content", final_chunk).collect(),
@@ -1398,9 +1693,27 @@ impl ResponseParser {
         inspect(trial.parser)
     }
 
+    pub(crate) fn commit_observed<T>(
+        &mut self,
+        bytes: &[u8],
+        terminal: bool,
+        observe: impl FnOnce(&mut Self) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let trial = ResponseTrial::new(self);
+        trial.parser.append_bytes(bytes)?;
+        if terminal {
+            trial.parser.require_complete_utf8()?;
+        }
+        trial.parser.process(terminal)?;
+        if terminal {
+            trial.parser.validate_required()?;
+        }
+        let result = observe(trial.parser)?;
+        trial.commit();
+        Ok(result)
+    }
     pub(crate) fn commit_unpublished(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
-        self.append_bytes(bytes)?;
-        self.process(false)
+        self.commit_observed(bytes, false, |_| Ok(()))
     }
 
     pub(crate) fn content_text(&self, final_chunk: bool) -> String {
@@ -1443,7 +1756,16 @@ impl ResponseParser {
             return Ok(None);
         }
         for (_, _, boundary) in self.spec.watched(self.current) {
-            if boundary.hold(&self.buffer, pending, self.pos)?.is_some() {
+            let held = match &self.matcher {
+                Some(matcher) => {
+                    boundary
+                        .scan_owned(&self.buffer, pending, self.pos, false, matcher.budget())?
+                        .hold_from
+                        < self.buffer.len() + pending.len()
+                }
+                None => boundary.hold(&self.buffer, pending, self.pos)?.is_some(),
+            };
+            if held {
                 return Ok(None);
             }
         }
@@ -1457,9 +1779,7 @@ impl ResponseParser {
     /// Consume strict UTF-8 byte pieces, retaining incomplete scalars between calls.
     /// Invalid sequences fail without appending any bytes from the rejected piece.
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> anyhow::Result<ChatText> {
-        self.append_bytes(bytes)?;
-        self.process(false)?;
-        self.delta(false)
+        self.commit_observed(bytes, false, |parser| parser.delta(false))
     }
 
     fn validate_required(&self) -> anyhow::Result<()> {
@@ -1497,10 +1817,13 @@ struct ResponseCheckpoint {
 
 struct ResponseTrial<'a> {
     parser: &'a mut ResponseParser,
-    checkpoint: ResponseCheckpoint,
+    checkpoint: Option<ResponseCheckpoint>,
 }
 
 impl<'a> ResponseTrial<'a> {
+    fn commit(mut self) {
+        self.checkpoint = None;
+    }
     fn new(parser: &'a mut ResponseParser) -> Self {
         let checkpoint = ResponseCheckpoint {
             buffer_len: parser.buffer.len(),
@@ -1511,13 +1834,18 @@ impl<'a> ResponseTrial<'a> {
             closed: parser.closed.clone(),
             seen: parser.seen.clone(),
         };
-        Self { parser, checkpoint }
+        Self {
+            parser,
+            checkpoint: Some(checkpoint),
+        }
     }
 }
 
 impl Drop for ResponseTrial<'_> {
     fn drop(&mut self) {
-        let saved = &mut self.checkpoint;
+        let Some(saved) = self.checkpoint.as_mut() else {
+            return;
+        };
         self.parser.buffer.truncate(saved.buffer_len);
         self.parser.utf8_tail = saved.utf8_tail;
         self.parser.pos = saved.pos;
@@ -1531,6 +1859,157 @@ impl Drop for ResponseTrial<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn owned_nonregular_spec(close: &str) -> std::sync::Arc<ResponseTemplate> {
+        ResponseTemplate::compile(&serde_json::json!({"start_anchor":"A","fields":{
+            "reasoning_content":{"open":"<r>","close_pattern":close},"content":{"optional":true}
+        }}))
+        .unwrap()
+    }
+    fn owned_resources(work: u64) -> crate::TextResources {
+        crate::TextResources {
+            output_bytes: std::num::NonZeroUsize::new(1024).unwrap(),
+            decoder_workspace_bytes: std::num::NonZeroUsize::new(256 * 1024),
+            decoder_program_bytes: std::num::NonZeroUsize::new(4 * 1024 * 1024),
+            decoder_work_units: std::num::NonZeroU64::new(work),
+        }
+    }
+    #[test]
+    fn owned_nonregular_response_emits_before_eof_and_keeps_real_unicode_future_and_eof_controls()
+    -> anyhow::Result<()> {
+        let scope = crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024);
+        let spec = owned_nonregular_spec(r"</(tag)>\1(?=終)");
+        assert!(
+            ResponseParser::new(None, spec.clone(), "A<r>", PrefixOutput::Include, 1024).is_err()
+        );
+        let plan = crate::text_execution::PreparedTextExecution::prepare(
+            Some(spec.clone()),
+            None,
+            owned_resources(20_000_000),
+            &scope,
+        )?;
+        let initial = plan.budget().snapshot().charged_work;
+        let mut parser = ResponseParser::new(
+            Some(plan.clone()),
+            spec,
+            "A<r>",
+            PrefixOutput::Include,
+            1024,
+        )?;
+        assert_eq!(
+            parser.feed("hidden</tag>tag")?,
+            ChatText {
+                reasoning: "hidden".into(),
+                content: String::new()
+            }
+        );
+        assert_eq!(parser.feed_bytes(&[0xe7])?, ChatText::default());
+        assert_eq!(
+            parser.feed_bytes(&[0xb5, 0x82, b'a', b'n', b's', b'w', b'e', b'r'])?,
+            ChatText {
+                reasoning: String::new(),
+                content: "終answer".into()
+            }
+        );
+        assert!(plan.budget().snapshot().charged_work > initial);
+        assert_eq!(parser.finish()?, ChatText::default());
+        for suffix in ["", "X"] {
+            let spec = owned_nonregular_spec(r"</(tag)>\1\z");
+            let plan = crate::text_execution::PreparedTextExecution::prepare(
+                Some(spec.clone()),
+                None,
+                owned_resources(20_000_000),
+                &scope,
+            )?;
+            let mut parser =
+                ResponseParser::new(Some(plan), spec, "A<r>", PrefixOutput::Include, 1024)?;
+            assert_eq!(parser.feed("hidden</tag>tag")?.reasoning, "hidden");
+            let delta = parser.feed(suffix)?;
+            let final_delta = parser.finish()?;
+            if suffix.is_empty() {
+                assert!(delta.reasoning.is_empty() && final_delta.reasoning.is_empty());
+            } else {
+                assert_eq!(delta.reasoning + &final_delta.reasoning, "</tag>tagX");
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn owned_response_work_refusal_restores_prior_prefix_and_same_scope_larger_request_retries()
+    -> anyhow::Result<()> {
+        let scope = crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024);
+        let spec = owned_nonregular_spec(r"</(tag)>\1(?=終)");
+        let probe = crate::text_execution::PreparedTextExecution::prepare(
+            Some(spec.clone()),
+            None,
+            owned_resources(20_000_000),
+            &scope,
+        )?;
+        let mut observed = ResponseParser::new(
+            Some(probe.clone()),
+            spec.clone(),
+            "A<r>",
+            PrefixOutput::Include,
+            1024,
+        )?;
+        let body = "hidden</tag>tag終answer";
+        let expected = observed.feed(body)?;
+        let sufficient = probe.budget().snapshot().charged_work;
+        assert!(sufficient > 1);
+        let tight = crate::text_execution::PreparedTextExecution::prepare(
+            Some(spec.clone()),
+            None,
+            owned_resources(sufficient - 1),
+            &scope,
+        )?;
+        let mut parser = ResponseParser::new(
+            Some(tight.clone()),
+            spec.clone(),
+            "A<r>",
+            PrefixOutput::Include,
+            1024,
+        )?;
+        let before = (
+            parser.buffer.clone(),
+            parser.pos,
+            parser.current,
+            parser.sent.clone(),
+        );
+        let live = tight.budget().snapshot().reserved_live_bytes;
+        let error = parser.feed(body).unwrap_err();
+        assert!(crate::decoded_text_resource_limit(&error));
+        assert_eq!(
+            (
+                parser.buffer.clone(),
+                parser.pos,
+                parser.current,
+                parser.sent.clone()
+            ),
+            before
+        );
+        assert_eq!(tight.budget().snapshot().reserved_live_bytes, live);
+        assert_eq!(tight.budget().snapshot().pending_backing_bytes, 0);
+        let larger = crate::text_execution::PreparedTextExecution::prepare(
+            Some(spec.clone()),
+            None,
+            owned_resources(sufficient * 4),
+            &scope,
+        )?;
+        let mut retry =
+            ResponseParser::new(Some(larger), spec, "A<r>", PrefixOutput::Include, 1024)?;
+        assert_eq!(retry.feed(body)?, expected);
+        assert_eq!(retry.finish()?, ChatText::default());
+        assert_eq!(
+            (
+                parser.buffer.clone(),
+                parser.pos,
+                parser.current,
+                parser.sent.clone()
+            ),
+            before
+        );
+        Ok(())
+    }
+
     fn template(repeats: bool) -> std::sync::Arc<ResponseTemplate> {
         ResponseTemplate::compile(&serde_json::json!({
             "start_anchor":"[assistant]",
@@ -1547,7 +2026,7 @@ mod tests {
         prefix: &str,
         chunks: &[&str],
     ) -> anyhow::Result<ChatText> {
-        let mut parser = ResponseParser::new(spec, prefix, PrefixOutput::Exclude, 16384)?;
+        let mut parser = ResponseParser::new(None, spec, prefix, PrefixOutput::Exclude, 16384)?;
         let mut output = ChatText::default();
         for chunk in chunks {
             let delta = parser.feed(chunk)?;
@@ -1567,7 +2046,7 @@ mod tests {
             "private":{"open":"<tool>","close":"</tool>","content":"json"}
         }}))
         .unwrap();
-        let mut parser = ResponseParser::new(spec, "A", PrefixOutput::Include, 1024).unwrap();
+        let mut parser = ResponseParser::new(None, spec, "A", PrefixOutput::Include, 1024).unwrap();
         let candidate = b"<c></c><r>secret</r><c>visible</c><tool>{}</tool>";
         let selected = parser
             .with_preview(candidate, true, |view| {
@@ -1599,7 +2078,7 @@ mod tests {
         },"required":["n"]});
         let mut byte_grammar = GrammarByteCursor::json_schema(&schema, 4096).unwrap();
         let mut parser =
-            ResponseParser::new(spec, "A[r]existing", PrefixOutput::Exclude, 4096).unwrap();
+            ResponseParser::new(None, spec, "A[r]existing", PrefixOutput::Exclude, 4096).unwrap();
         for (candidate, expected) in [
             ("new[/r]{\"n\":1}", true),
             ("new[/r]{\"n\":2}", false),
@@ -1657,7 +2136,8 @@ mod tests {
         assert_eq!(expected.reasoning, "新🙂");
         for split in 0..=suffix.len() {
             let mut parser =
-                ResponseParser::new(spec.clone(), "A[r]既存", PrefixOutput::Exclude, 1024).unwrap();
+                ResponseParser::new(None, spec.clone(), "A[r]既存", PrefixOutput::Exclude, 1024)
+                    .unwrap();
             let mut output = parser.feed_bytes(&suffix.as_bytes()[..split]).unwrap();
             for delta in [
                 parser.feed_bytes(&suffix.as_bytes()[split..]).unwrap(),
@@ -1676,7 +2156,8 @@ mod tests {
             &serde_json::json!({"start_anchor":"A","fields":{"content":{}}}),
         )
         .unwrap();
-        let mut parser = ResponseParser::new(spec.clone(), "A", PrefixOutput::Include, 4).unwrap();
+        let mut parser =
+            ResponseParser::new(None, spec.clone(), "A", PrefixOutput::Include, 4).unwrap();
         assert_eq!(parser.feed_bytes(&[0xf0]).unwrap(), ChatText::default());
         assert_eq!(
             parser.preview_bytes(&[0x9f, 0x92], false).unwrap(),
@@ -1708,7 +2189,7 @@ mod tests {
         );
         assert_eq!(parser.feed_bytes(&[0xa9]).unwrap().content, "💩");
         assert_eq!(parser.finish().unwrap(), ChatText::default());
-        let mut parser = ResponseParser::new(spec, "A", PrefixOutput::Include, 4).unwrap();
+        let mut parser = ResponseParser::new(None, spec, "A", PrefixOutput::Include, 4).unwrap();
         parser.feed_bytes(&[0xe7, 0xb5]).unwrap();
         assert!(
             parser
@@ -1734,7 +2215,7 @@ mod tests {
             &[0xff],
         ] {
             let mut parser =
-                ResponseParser::new(spec.clone(), "A", PrefixOutput::Include, 1024).unwrap();
+                ResponseParser::new(None, spec.clone(), "A", PrefixOutput::Include, 1024).unwrap();
             parser.feed("先").unwrap();
             let bytes = [b"ok".as_slice(), invalid].concat();
             let error = parser.feed_bytes(&bytes).unwrap_err();
@@ -1777,7 +2258,7 @@ mod tests {
         }}))
         .unwrap();
         let mut parser =
-            ResponseParser::new(spec, "A[r]既存", PrefixOutput::Exclude, 1024).unwrap();
+            ResponseParser::new(None, spec, "A[r]既存", PrefixOutput::Exclude, 1024).unwrap();
         assert_eq!(parser.feed("新").unwrap().reasoning, "新");
         let mut output = ChatText::default();
         for piece in pieces {
@@ -1796,11 +2277,17 @@ mod tests {
     fn preview_restores_replaced_repeated_regions_and_the_published_baseline() {
         for repeats in [false, true] {
             let spec = template(repeats);
-            let mut parser =
-                ResponseParser::new(spec.clone(), "[assistant]", PrefixOutput::Exclude, 16384)
-                    .unwrap();
+            let mut parser = ResponseParser::new(
+                None,
+                spec.clone(),
+                "[assistant]",
+                PrefixOutput::Exclude,
+                16384,
+            )
+            .unwrap();
             let mut fresh =
-                ResponseParser::new(spec, "[assistant]", PrefixOutput::Exclude, 16384).unwrap();
+                ResponseParser::new(None, spec, "[assistant]", PrefixOutput::Exclude, 16384)
+                    .unwrap();
             assert_eq!(
                 parser.feed("<r>one</r>x").unwrap(),
                 fresh.feed("<r>one</r>x").unwrap()
@@ -1832,7 +2319,7 @@ mod tests {
             "start_anchor":"[a]", "fields":{"content":{"open":"<c>","close":"</c>","optional":false}},
             "defaults":{"reasoning_content":"default"}
         })).unwrap();
-        let mut parser = ResponseParser::new(spec, "[a]", PrefixOutput::Include, 32).unwrap();
+        let mut parser = ResponseParser::new(None, spec, "[a]", PrefixOutput::Include, 32).unwrap();
         assert!(
             parser
                 .preview("discard", true)
@@ -1877,7 +2364,7 @@ mod tests {
         }))
         .unwrap();
         let mut parser =
-            ResponseParser::new(spec, "[a]<c>old", PrefixOutput::Include, 1024).unwrap();
+            ResponseParser::new(None, spec, "[a]<c>old", PrefixOutput::Include, 1024).unwrap();
         assert_eq!(parser.preview("</c><c>", false).unwrap().content, "old");
         assert_eq!(parser.preview("</c><c>", true).unwrap().content, "");
         assert_eq!(parser.feed("</c><c>").unwrap().content, "old");
@@ -1914,7 +2401,7 @@ mod tests {
                 .chain(std::iter::once(suffix.len()))
             {
                 let mut parser =
-                    ResponseParser::new(spec.clone(), prefix, PrefixOutput::Include, 16384)
+                    ResponseParser::new(None, spec.clone(), prefix, PrefixOutput::Include, 16384)
                         .unwrap();
                 let mut out = parser.feed(&suffix[..split]).unwrap();
                 for delta in [
@@ -1986,21 +2473,33 @@ mod tests {
     #[test]
     fn response_template_reopened_field_can_rebuild_a_published_prefix_without_echo() {
         let spec = template(false);
-        let mut parser =
-            ResponseParser::new(spec.clone(), "[assistant]", PrefixOutput::Exclude, 1024).unwrap();
+        let mut parser = ResponseParser::new(
+            None,
+            spec.clone(),
+            "[assistant]",
+            PrefixOutput::Exclude,
+            1024,
+        )
+        .unwrap();
         assert_eq!(parser.feed("<r>one").unwrap().reasoning, "one");
         for chunk in ["</r><r>", "o", "n", "e"] {
             assert!(parser.feed(chunk).unwrap().reasoning.is_empty());
         }
         assert_eq!(parser.feed(" more</r>").unwrap().reasoning, " more");
         assert!(parser.finish().unwrap().reasoning.is_empty());
-        let mut parser =
-            ResponseParser::new(spec.clone(), "[assistant]", PrefixOutput::Exclude, 1024).unwrap();
+        let mut parser = ResponseParser::new(
+            None,
+            spec.clone(),
+            "[assistant]",
+            PrefixOutput::Exclude,
+            1024,
+        )
+        .unwrap();
         parser.feed("<r>one</r><r>on").unwrap();
         // The whole first feed projects only the most recent value.
         assert_eq!(parser.finish().unwrap().reasoning, "");
         let mut parser =
-            ResponseParser::new(spec, "[assistant]", PrefixOutput::Exclude, 1024).unwrap();
+            ResponseParser::new(None, spec, "[assistant]", PrefixOutput::Exclude, 1024).unwrap();
         parser.feed("<r>one").unwrap();
         assert!(parser.feed("</r><r>on").unwrap().reasoning.is_empty());
         assert!(
@@ -2022,7 +2521,7 @@ mod tests {
             "two"
         );
         let mut parser =
-            ResponseParser::new(spec, "[assistant]", PrefixOutput::Exclude, 1024).unwrap();
+            ResponseParser::new(None, spec, "[assistant]", PrefixOutput::Exclude, 1024).unwrap();
         assert_eq!(parser.feed("<r>one").unwrap().reasoning, "one");
         let error = parser.feed("</r><r>two").unwrap_err().to_string();
         assert!(error.contains("buffered output"), "{error}");
@@ -2043,7 +2542,8 @@ mod tests {
             );
         }
         let spec=ResponseTemplate::compile(&serde_json::json!({"start_anchor":"a","fields":{"content":{"open":"<c>","optional":false}}})).unwrap();
-        let mut parser = ResponseParser::new(spec.clone(), "a", PrefixOutput::Exclude, 8).unwrap();
+        let mut parser =
+            ResponseParser::new(None, spec.clone(), "a", PrefixOutput::Exclude, 8).unwrap();
         assert!(
             parser
                 .feed("123456789")
@@ -2161,7 +2661,7 @@ mod tests {
         }}))
         .unwrap();
         let project = |spec| {
-            ResponseParser::new(spec, "A", PrefixOutput::Include, 1024)
+            ResponseParser::new(None, spec, "A", PrefixOutput::Include, 1024)
                 .unwrap()
                 .preview("XhelloEND", true)
                 .unwrap()
@@ -2244,7 +2744,7 @@ mod tests {
             .expect("typed capability refusal");
         assert_eq!(refusal.field, "content");
         assert!(std::error::Error::source(refusal).is_some());
-        let mut parser = ResponseParser::new(spec, "A", PrefixOutput::Include, 1024).unwrap();
+        let mut parser = ResponseParser::new(None, spec, "A", PrefixOutput::Include, 1024).unwrap();
         assert!(parser.feed("éEND").unwrap().content.is_empty());
         assert_eq!(parser.finish().unwrap().content, "éEND");
     }
@@ -2382,7 +2882,7 @@ mod tests {
                 .contains("start_anchor")
         );
         let mut parser =
-            ResponseParser::new(template, "A[r]", PrefixOutput::Exclude, 4096).unwrap();
+            ResponseParser::new(None, template, "A[r]", PrefixOutput::Exclude, 4096).unwrap();
         let mut output = parser.feed("valueX").unwrap();
         output
             .content

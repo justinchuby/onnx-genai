@@ -3288,7 +3288,7 @@ node { input: "starting" input: "operation""#);
             .open_realtime(
                 RealtimeMode::Duplex,
                 vec![4],
-                onnx_genai_engine::realtime::RealtimeTextResources::default(),
+                onnx_genai_engine::TextResources::default(),
             )
             .await
             .unwrap();
@@ -3465,7 +3465,8 @@ node { input: "starting" input: "operation""#);
         assert_eq!(oracle.decode(&[16], true).unwrap(), "policy_resource_value");
         for program_bytes in [1, 4 * 1024 * 1024] {
             let mut config = native_constraint_config();
-            config.realtime.text = onnx_genai_engine::realtime::RealtimeTextResources {
+            config.realtime.text = onnx_genai_engine::TextResources {
+                decoder_work_units: None,
                 output_bytes: NonZeroUsize::new(2048).unwrap(),
                 decoder_workspace_bytes: NonZeroUsize::new(16 * 1024),
                 decoder_program_bytes: NonZeroUsize::new(program_bytes),

@@ -39,6 +39,7 @@ use crate::{CompileError, Error, Expr, LookAround, RegexOptions, Result};
 // I'm thinking it probably doesn't make a lot of sense having this split
 // out from Compiler.
 struct VMBuilder {
+    lookarounds: Vec<crate::vm::LookAroundScope>,
     prog: Vec<Insn>,
     n_saves: usize,
 }
@@ -46,13 +47,16 @@ struct VMBuilder {
 impl VMBuilder {
     fn new(max_group: usize) -> VMBuilder {
         VMBuilder {
+            lookarounds: Vec::new(),
             prog: Vec::new(),
             n_saves: max_group * 2,
         }
     }
 
     fn build(self) -> Prog {
-        Prog::new(self.prog, self.n_saves)
+        let mut program = Prog::new(self.prog, self.n_saves);
+        program.lookarounds = self.lookarounds;
+        program
     }
 
     fn newsave(&mut self) -> usize {
@@ -97,6 +101,22 @@ impl VMBuilder {
             _ => panic!("mutating instruction other than Repeat"),
         }
     }
+}
+
+// Boolean lookaround shortcuts are sound only when the assertion cannot
+// export a capture or alter overall group0 (\K). Observable assertions retain
+// their canonical inlined backtrack choices across the outer continuation.
+fn writes_observable_saves(info: &Info<'_>) -> Result<bool> {
+    crate::budget::work(1)?;
+    if info.start_group() != info.end_group() || matches!(info.expr, Expr::KeepOut) {
+        return Ok(true);
+    }
+    for child in &info.children {
+        if writes_observable_saves(child)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 struct Compiler {
@@ -442,10 +462,26 @@ impl Compiler {
     }
 
     fn compile_positive_lookaround(&mut self, inner: &Info<'_>, la: LookAround) -> Result<()> {
+        let entry = self.b.pc();
         let save = self.b.newsave();
         self.b.add(Insn::Save(save))?;
+        let body = self.b.pc();
         self.compile_lookaround_inner(inner, la)?;
+        let end = self.b.pc();
         self.b.add(Insn::Restore(save))?;
+        crate::budget::growth::<crate::vm::LookAroundScope>(
+            self.b.lookarounds.capacity(),
+            self.b.lookarounds.len(),
+            1,
+        )?;
+        self.b.lookarounds.push(crate::vm::LookAroundScope {
+            entry,
+            body,
+            end,
+            after: self.b.pc(),
+            negative: false,
+            writes_saves: writes_observable_saves(inner)?,
+        });
         Ok(())
     }
 
@@ -453,9 +489,23 @@ impl Compiler {
         let pc = self.b.pc();
         self.b.add(Insn::Split(pc + 1, usize::MAX))?;
         self.compile_lookaround_inner(inner, la)?;
+        let end = self.b.pc();
         self.b.add(Insn::FailNegativeLookAround)?;
         let next_pc = self.b.pc();
         self.b.set_split_target(pc, next_pc, true);
+        crate::budget::growth::<crate::vm::LookAroundScope>(
+            self.b.lookarounds.capacity(),
+            self.b.lookarounds.len(),
+            1,
+        )?;
+        self.b.lookarounds.push(crate::vm::LookAroundScope {
+            entry: pc,
+            body: pc + 1,
+            end,
+            after: next_pc,
+            negative: true,
+            writes_saves: writes_observable_saves(inner)?,
+        });
         Ok(())
     }
 

@@ -351,6 +351,7 @@ pub struct ProcessorChain {
     selection_feedback: bool,
     publication_preparation:
         Option<std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
+    text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
 }
 
 impl ProcessorChain {
@@ -390,6 +391,29 @@ impl ProcessorChain {
     pub fn allocation_scope(&self) -> &ProcessorAllocationScope {
         &self.allocation_scope
     }
+    pub(crate) fn text_execution(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::text_execution::PreparedTextExecution>> {
+        self.text_execution.as_ref()
+    }
+    pub(crate) fn bind_text_execution(
+        &mut self,
+        execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
+    ) -> anyhow::Result<()> {
+        if let Some(execution) = &execution {
+            execution.validate_scope(&self.allocation_scope)?;
+        }
+        if let Some(actual) = &self.text_execution {
+            anyhow::ensure!(
+                execution
+                    .as_ref()
+                    .is_some_and(|next| std::sync::Arc::ptr_eq(actual, next)),
+                "processor chain already carries another request text authority; share its actual admitted owner instead of resetting/removing the budget"
+            );
+        }
+        self.text_execution = execution;
+        Ok(())
+    }
     pub(crate) fn publication_preparation(
         &self,
     ) -> Option<&std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>> {
@@ -405,8 +429,15 @@ impl ProcessorChain {
     pub(crate) fn bind_publication_preparation(
         &mut self,
         decoder: Option<std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
-    ) {
+    ) -> anyhow::Result<()> {
+        if let Some(execution) = decoder
+            .as_ref()
+            .and_then(|decoder| decoder.text_execution())
+        {
+            self.bind_text_execution(Some(execution.clone()))?;
+        }
         self.publication_preparation = decoder;
+        Ok(())
     }
     pub fn new(allocation_scope: ProcessorAllocationScope) -> Self {
         Self {
@@ -415,6 +446,7 @@ impl ProcessorChain {
             defined_token_ids: None,
             allocation_scope,
             publication_preparation: None,
+            text_execution: None,
             processors: Vec::new(),
             device_transforms: Some(Vec::new()),
             track_candidates: false,

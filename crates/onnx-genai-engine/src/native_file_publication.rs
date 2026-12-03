@@ -1,5 +1,6 @@
 //! Publication of newly decoded complete Native state-file payloads.
 //! This token belongs to one read/install operation, never to an old capture.
+use crate::shared_owner::arc_allocation_bytes;
 use crate::{
     ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, ProcessorElement,
     ProcessorExternalAdmission,
@@ -8,7 +9,7 @@ use anyhow::Context as _;
 use onnx_runtime_session::{HostElement, OwnedHostArray, PendingHostTensor, Tensor};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 
 pub(crate) struct NativeFilePublication {
@@ -24,14 +25,7 @@ pub(crate) struct NativeFileReadLease {
 }
 impl NativeFilePublication {
     pub(crate) fn new(scope: &ProcessorAllocationScope) -> anyhow::Result<Self> {
-        // Pinned Rust Arc storage is its two atomic reference counters followed
-        // by T at the required alignment. Include trailing allocation padding.
-        let header = std::alloc::Layout::array::<AtomicUsize>(2)
-            .context("Native file publication reference-count header layout overflows")?;
-        let (layout, _) = header
-            .extend(std::alloc::Layout::new::<AtomicBool>())
-            .context("Native file publication flag layout overflows")?;
-        let bytes = layout.pad_to_align().size();
+        let bytes = arc_allocation_bytes::<AtomicBool>()?;
         let admission = scope.reserve_external(u64::try_from(bytes)?, ProcessorAllocationRole::SemanticState)
             .map_err(|error| error.context("admit Native state-file publication metadata against the original Host/process scope before reading payloads; release retained state or increase Host capacity"))?;
         Ok(Self {
@@ -76,14 +70,6 @@ impl std::fmt::Debug for NativeFileReadLease {
             .field("pending", &self.is_pending())
             .finish_non_exhaustive()
     }
-}
-/// Actual pinned Arc allocation layout, including both counters and padding.
-pub(crate) fn arc_allocation_bytes<T>() -> anyhow::Result<u64> {
-    let (layout, _) = std::alloc::Layout::array::<AtomicUsize>(2)
-        .context("Native file owner reference-count layout overflows")?
-        .extend(std::alloc::Layout::new::<T>())
-        .context("Native file owner backing layout overflows")?;
-    Ok(u64::try_from(layout.pad_to_align().size())?)
 }
 
 mod sealed {
@@ -147,6 +133,14 @@ impl<T: sealed::Backing> Drop for NativeFilePayload<T> {
     }
 }
 
+impl<T: ProcessorElement> NativeFilePayload<ProcessorArray<T>> {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        self.value
+            .as_mut()
+            .expect("file payload remains owned")
+            .as_mut_slice()
+    }
+}
 impl<T: HostElement> NativeFilePayload<OwnedHostArray<T>> {
     pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
         self.value

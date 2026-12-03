@@ -1638,7 +1638,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
         &mut self,
         host: &mut Option<&mut dyn WorkflowNodeHost>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
-        self.execute_retained_with_host_before_commit(host, |_, _, _, _| Ok(()))
+        self.execute_retained_with_host_before_commit(host, |_, _, _, _, _| Ok(None))
     }
 
     /// Execute a pass and run its fallible consumer validation while its
@@ -1653,7 +1653,9 @@ impl<'a> WorkflowExecutionPlan<'a> {
             &BTreeMap<String, Vec<String>>,
             bool,
             Option<&dyn WorkflowNodeHost>,
-        ) -> anyhow::Result<()>,
+            super::turn_transaction::TurnOutputPreparation<'_>,
+        )
+            -> anyhow::Result<Option<super::turn_transaction::TurnOutputBinding>>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
         let control = self.generation_control.clone();
         let _decoded_text_control = crate::decoded_text_control::bind(control.as_ref());
@@ -1676,7 +1678,9 @@ impl<'a> WorkflowExecutionPlan<'a> {
             &BTreeMap<String, Vec<String>>,
             bool,
             Option<&dyn WorkflowNodeHost>,
-        ) -> anyhow::Result<()>,
+            super::turn_transaction::TurnOutputPreparation<'_>,
+        )
+            -> anyhow::Result<Option<super::turn_transaction::TurnOutputBinding>>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
         #[cfg(not(feature = "native-backend"))]
         {
@@ -1707,7 +1711,9 @@ impl<'a> WorkflowExecutionPlan<'a> {
             &BTreeMap<String, Vec<String>>,
             bool,
             Option<&dyn WorkflowNodeHost>,
-        ) -> anyhow::Result<()>,
+            super::turn_transaction::TurnOutputPreparation<'_>,
+        )
+            -> anyhow::Result<Option<super::turn_transaction::TurnOutputBinding>>,
         #[cfg(feature = "native-backend")] component_turn: &mut Option<
             super::native_component::ComponentTurn<'a>,
         >,
@@ -2051,11 +2057,12 @@ impl<'a> WorkflowExecutionPlan<'a> {
                     engine.materialize_workflow_value(&mut values, &name)?;
                 }
             }
-            before_commit(
+            let _output_binding = before_commit(
                 &values,
                 &pass.telemetry.row_outputs,
                 pass.telemetry.loop_ended_by_predicate,
                 host.as_deref(),
+                transaction.output_preparation(),
             )?;
             if let Some(host) = host.as_deref_mut() {
                 host.before_turn_commit(&transaction)?;
@@ -3812,7 +3819,7 @@ impl WorkflowRuntime {
                         selected_outputs,
                         output_shapes,
                         observation,
-                        super::native_component::NativeHostInputLifetime::CompletedReusable,
+                        super::native_component::NativeHostInvocationStorage::CompletedReusable,
                     )
                 }
                 #[cfg(not(feature = "native-backend"))]
@@ -5338,7 +5345,7 @@ fn workflow_literal_value(
 /// Split out from [`workflow_literal_value`] so a literal whose contract has
 /// symbolic axes can be re-materialized once request inputs have bound those
 /// symbols, instead of being frozen at the singleton `literal_shape` guess.
-fn workflow_literal_value_with_shape(
+pub(crate) fn workflow_literal_value_with_shape(
     literal: &LiteralValue,
     contract: &TensorContract,
     shape: &[i64],
@@ -5715,7 +5722,7 @@ pub(super) fn validate_workflow_value(
 
 /// Resolve the actual numeric Value carrier independently of tensor geometry.
 /// Shared by runtime validation and opt-in portable participant admission.
-pub(super) fn workflow_value_dtype(name: &str, dtype: &str) -> anyhow::Result<DataType> {
+pub(crate) fn workflow_value_dtype(name: &str, dtype: &str) -> anyhow::Result<DataType> {
     Ok(match dtype {
         "float32" | "fp32" => DataType::Float32,
         "float16" | "fp16" => DataType::Float16,

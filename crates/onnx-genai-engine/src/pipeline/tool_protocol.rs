@@ -63,6 +63,13 @@ pub enum StagedOutputObservationError {
         #[source]
         source: anyhow::Error,
     },
+    #[error("validate staged tool arguments for {identity}@{version}: {source:#}")]
+    Arguments {
+        identity: &'static str,
+        version: &'static str,
+        #[source]
+        source: anyhow::Error,
+    },
     #[error(
         "declared tool protocol {identity}@{version} produced malformed staged output: {reason}"
     )]
@@ -240,9 +247,7 @@ impl ToolCallStagedOutputObserver {
                 max_argument_bytes,
             )
             .map_err(|error| {
-                anyhow::anyhow!(
-                    "compile offered tool parameter catalog before generation: {error:#}"
-                )
+                error.context("compile offered tool parameter catalog before generation")
             })?;
             anyhow::ensure!(
                 statuses.len() == schemas.len(),
@@ -586,14 +591,15 @@ impl ToolCallStagedOutputObserver {
             self.validate_call_count(fragments.len(), "provisional argument publication")?;
             if let Some(cursors) = &self.argument_cursors {
                 for fragment in &fragments {
-                    let admitted = cursors
-                        .preview(&fragment.name, &fragment.arguments)
-                        .map_err(|error| {
-                            self.argument_error(format!(
-                                "function {:?} argument prefix: {error:#}",
-                                fragment.name
-                            ))
-                        })?;
+                    let admitted =
+                        cursors
+                            .preview(&fragment.name, &fragment.arguments)
+                            .map_err(|error| {
+                                self.argument_validation_error(error.context(format!(
+                                    "function {:?} argument prefix",
+                                    fragment.name
+                                )))
+                            })?;
                     if !matches!(admitted, Some(crate::byte_grammar::GrammarCandidate::Viable {complete}) if !fragment.envelope_complete || complete)
                     {
                         return Err(self.argument_error(format!("function {:?} arguments do not satisfy its offered schema prefix, or function was not offered", fragment.name)));
@@ -646,6 +652,15 @@ impl ToolCallStagedOutputObserver {
         Ok(())
     }
 
+    fn argument_validation_error(&self, source: anyhow::Error) -> StagedOutputObservationError {
+        let (identity, version) = self.protocol.declaration();
+        StagedOutputObservationError::Arguments {
+            identity,
+            version,
+            source,
+        }
+    }
+
     fn argument_error(&self, reason: String) -> StagedOutputObservationError {
         let (identity, version) = self.protocol.declaration();
         StagedOutputObservationError::Policy {
@@ -691,10 +706,10 @@ impl ToolCallStagedOutputObserver {
                         cursors
                             .preview(&call.name, &call.arguments)
                             .map_err(|error| {
-                                self.argument_error(format!(
-                                    "function {:?} complete arguments: {error:#}",
+                                self.argument_validation_error(error.context(format!(
+                                    "function {:?} complete arguments",
                                     call.name
-                                ))
+                                )))
                             })?;
                     if !matches!(
                         admitted,
@@ -1472,6 +1487,30 @@ mod tests {
                 Ok(StagedOutputObservation::CompleteSoFar(_))
             ));
         }
+    }
+
+    #[test]
+    fn cold_argument_catalog_retains_typed_generation_capability_error() {
+        let schemas = std::collections::BTreeMap::from([(
+            "read".into(),
+            serde_json::json!({
+                "const":{"":1},
+                "x-guidance":{"root_object_key_policy":{"min":1,"max":256}}
+            }),
+        )]);
+        let error = ToolCallStagedOutputObserver::new(
+            ToolProtocol::FunctionKeyJsonV1,
+            ToolCallPolicy::Required.with_parameter_schemas(schemas),
+            Default::default(),
+        )
+        .compile_parameter_schemas(128)
+        .unwrap_err();
+        assert!(
+            error.is::<onnx_genai_llguidance::RootObjectKeyPolicyError>(),
+            "{error:#}"
+        );
+        assert!(!error.is::<onnx_genai_llguidance::UnsatisfiableSchemaError>());
+        assert!(error.to_string().contains("before generation"));
     }
 
     #[test]

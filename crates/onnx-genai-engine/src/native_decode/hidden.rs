@@ -151,6 +151,29 @@ impl NativeConditioningOutputs {
         }
         Self::from_parts(names, values, offsets)
     }
+    /// These arrays are freshly allocated by the complete CPU constructor
+    /// below, never cloned from old committed conditioning. Historical replay
+    /// retains their real owner until its final alias is gone, then asks that
+    /// same provider to retire backing instead of keeping a private candidate
+    /// in the ordinary published-activation idle cache.
+    pub(super) fn from_historical_cpu_tensors(
+        names: Arc<[String]>,
+        tensors: &[onnx_runtime_session::Tensor],
+        allocator: &onnx_runtime_session::HostTensorAllocator,
+    ) -> anyhow::Result<Self> {
+        let outputs = Self::from_cpu_tensors(names, tensors, allocator)?;
+        match (&outputs.values, &outputs.offsets) {
+            (NativeHidden::Cpu(values), NativeConditioningOffsets::Cpu(offsets)) => {
+                values.require_backing_release();
+                offsets.require_backing_release();
+            }
+            _ => anyhow::bail!(
+                "fresh historical CPU conditioning did not retain its original managed CPU arrays; preserve the complete constructor ownership contract"
+            ),
+        }
+        Ok(outputs)
+    }
+
     pub(super) fn from_parts(
         names: Arc<[String]>,
         values: PendingHostArray<f32>,
