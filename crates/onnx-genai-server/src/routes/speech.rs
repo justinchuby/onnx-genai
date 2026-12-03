@@ -5,13 +5,17 @@ use axum::{
 };
 use onnx_genai::{GenerateOptions, GeneratePrompt, GenerateRequest};
 
-use super::{ApiError, ApiJson, map_generate_submit_error, resolve_model};
+use super::{ApiError, map_generate_submit_error, resolve_model};
 use crate::{state::AppState, types::AudioSpeechRequest};
 
 pub(crate) async fn audio_speech(
     State(state): State<AppState>,
-    ApiJson(request): ApiJson<AudioSpeechRequest>,
+    super::speech_request::SpeechRequestBody(mut body): super::speech_request::SpeechRequestBody,
 ) -> Result<Response, ApiError> {
+    let sampling = super::speech_sampling::SpeechSampling::extract(&mut body)?;
+    let request: AudioSpeechRequest =
+        serde_path_to_error::deserialize(serde_json::Value::Object(body))
+            .map_err(|e| ApiError::invalid_request(format!("invalid speech request: {e}")))?;
     let format = match request.response_format.to_ascii_lowercase().as_str() {
         "wav" => onnx_genai_engine::AudioOutputFormat::Wav,
         "pcm" => onnx_genai_engine::AudioOutputFormat::PcmS16Le,
@@ -21,13 +25,14 @@ pub(crate) async fn audio_speech(
             ));
         }
     };
-    synthesize(state, request, format).await
+    synthesize(state, request, format, sampling).await
 }
 
 pub(super) async fn synthesize(
     state: AppState,
     request: AudioSpeechRequest,
     format: onnx_genai_engine::AudioOutputFormat,
+    sampling: super::speech_sampling::SpeechSampling,
 ) -> Result<Response, ApiError> {
     if request.stream {
         return Err(ApiError::invalid_request(
@@ -78,7 +83,7 @@ pub(super) async fn synthesize(
             processor.max_output_units
         )));
     }
-    let generation = GenerateRequest {
+    let mut generation = GenerateRequest {
         prompt: GeneratePrompt::TokenRows(token_rows),
         options: GenerateOptions {
             max_new_tokens: output_units.saturating_add(processor.state_advance_units),
@@ -86,6 +91,7 @@ pub(super) async fn synthesize(
             ..GenerateOptions::default()
         },
     };
+    sampling.apply(&mut generation.options);
     let audio = handle
         .engine
         .synthesize_speech(generation, capability.audio_output.clone(), format)

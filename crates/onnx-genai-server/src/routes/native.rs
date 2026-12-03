@@ -1247,7 +1247,7 @@ fn normalize_embedding(vector: &mut [f32], norm: i64) {
 /// Native speech shares the package-declared text assembly and PCM contract.
 pub(crate) async fn tts(
     State(state): State<AppState>,
-    ApiJson(mut body): ApiJson<Map<String, Value>>,
+    super::speech_request::SpeechRequestBody(mut body): super::speech_request::SpeechRequestBody,
 ) -> Result<Response, ApiError> {
     if let Some(prompt) = body.remove("prompt")
         && body.insert("input".into(), prompt).is_some()
@@ -1259,9 +1259,6 @@ pub(crate) async fn tts(
     body.entry("model").or_insert(json!(""));
     for (key, neutral) in [
         ("speed", json!(1.0)),
-        ("top_k", json!(0)),
-        ("top_p", json!(0)),
-        ("seed", json!(-1)),
         ("loudness", json!(0)),
         ("cfg_scale", json!(0)),
         ("flow_steps", json!(0)),
@@ -1279,7 +1276,8 @@ pub(crate) async fn tts(
             }
         }
     }
-    let request = serde_json::from_value(Value::Object(body)).map_err(|err| ApiError::invalid_request(format!("invalid native speech request: {err}; send input/prompt and optional model; voice cloning and undeclared synthesis controls require a capable package contract")))?;
+    let sampling = super::speech_sampling::SpeechSampling::extract(&mut body)?;
+    let request = serde_path_to_error::deserialize(Value::Object(body)).map_err(|err| ApiError::invalid_request(format!("invalid native speech request: {err}; send input/prompt and optional model; voice cloning and undeclared synthesis controls require a capable package contract")))?;
     let request: crate::types::AudioSpeechRequest = request;
     let format = match request.response_format.to_ascii_lowercase().as_str() {
         "wav" => onnx_genai_engine::AudioOutputFormat::Wav,
@@ -1291,7 +1289,7 @@ pub(crate) async fn tts(
             ));
         }
     };
-    super::speech::synthesize(state, request, format).await
+    super::speech::synthesize(state, request, format, sampling).await
 }
 
 #[cfg(test)]

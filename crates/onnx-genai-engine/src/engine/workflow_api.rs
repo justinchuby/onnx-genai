@@ -291,6 +291,24 @@ impl Engine {
         self.workflow_runtime_mut().run_pipeline_outputs(request)
     }
 
+    /// Execute an authored generation workflow and preserve its structured
+    /// outputs (for example codec PCM), using the canonical request-local host.
+    /// Independent policy streams require an explicit per-policy contract.
+    pub fn run_generation_outputs(
+        &mut self,
+        request: PipelineGenerateRequest,
+    ) -> anyhow::Result<PipelineOutputs> {
+        self.reject_candidate_tree_raw_workflow_api("Engine::run_generation_outputs")?;
+        self.reject_dflash_raw_workflow_api("Engine::run_generation_outputs")?;
+        let request = self.apply_pipeline_request_defaults(request)?;
+        let scope = self.processor_allocation_scope()?;
+        crate::pipeline::token_policy::run_structured_generation(
+            self.workflow_runtime(),
+            request,
+            scope,
+        )
+    }
+
     /// Take the ordered workflow publications produced by the most recently
     /// committed generation on this engine worker.
     ///

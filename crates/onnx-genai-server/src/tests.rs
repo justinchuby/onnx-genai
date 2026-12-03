@@ -1,3 +1,13 @@
+#[cfg(feature = "native-backend")]
+mod speech_sampling {
+    include!("tests_speech_sampling.rs");
+}
+
+#[cfg(feature = "native-backend")]
+mod speech_multipart {
+    include!("tests_speech_multipart.rs");
+}
+
 use crate::{
     AppState, ChatCompletionRequest, CompletionRequest, EmbeddingEncodingFormat, EmbeddingInput,
     EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingVector, ParallelWorkerCount,

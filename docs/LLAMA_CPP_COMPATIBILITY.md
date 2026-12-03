@@ -825,8 +825,28 @@ runtime receipts before they establish acceptance.
 Native `/tts` accepts `input` or `prompt`, optional model, and the package's
 bounded WAV workflow. `raw_prompt=true` bypasses text assembly and requires empty
 `instructions`; token and output-unit limits still apply. Voice cloning,
-undeclared voices/languages, and active synthesis controls are rejected rather
-than ignored. The OpenAI speech request also rejects unknown controls.
+undeclared voices/languages, speed changes, and undeclared codec/flow controls
+are rejected. The OpenAI speech request also rejects unknown controls.
+
+Speech JSON and multipart text requests share scalar decoding. Temperature
+(non-negative), top_k (non-negative integer), top_p (0 through 1), seed (-1 for
+the runtime default or a u64), and repeat_penalty (positive) enter the canonical
+request-local processor/sampler chain when the workflow explicitly delegates
+its actual selection to an invoked `onnx-genai.token-policy` binding. The
+canonical non-null repeat_penalty shadows repetition_penalty; null falls through
+to the alias. Invalid shadowed aliases are not parsed. Prompt history participates
+in repetition penalties. Requested stochastic selectors use categorical sampling;
+temperature zero produces a point mass, and top_k=1 retains one candidate.
+
+The selected token stream must feed the declared media path through authored
+SSA edges, including the downstream codec; component names do not identify a
+backbone. This declaration is not a proof of mathematical dependence inside an
+opaque graph. Independent delegated policies are refused because one request
+has one RNG/history, and no per-policy control mapping is declared. Graph-owned
+samplers reject active runtime controls instead of accepting and ignoring them.
+Buffered workflow output-unit limits are not token budgets: max_tokens/n_predict
+are not aliases for max_output_units. Voice/reference audio, CFG/flow-step
+conditioning and streaming synthesis remain separate capabilities.
 
 Buffered speech supports native `/tts` `response_format=wav` (default), `pcm`
 (float32 little-endian), and `pcm16` (signed 16-bit little-endian). OpenAI

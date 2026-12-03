@@ -3138,7 +3138,7 @@ fn handle_driver_command(
         } => {
             let _permit = permit;
             let result = engine
-                .run_pipeline_outputs(PipelineGenerateRequest::new(*request))
+                .run_generation_outputs(PipelineGenerateRequest::new(*request))
                 .and_then(|outputs| engine.encode_audio_output(&outputs, &audio_output, format));
             complete_driver_reply(engine, completion, reply, result, _permit);
         }
