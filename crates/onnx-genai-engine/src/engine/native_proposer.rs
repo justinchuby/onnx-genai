@@ -148,7 +148,7 @@ struct DraftPhysical {
     decoder: NativeDecodeSession,
     scope: ProcessorAllocationScope,
     prefix: TokenIds,
-    logits: Option<Arc<ProcessorArray<f32>>>,
+    logits: Option<crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>>,
     vocabulary: NativeDraftVocabulary,
     poisoned: Option<String>,
     completed_decodes: u64,
@@ -165,7 +165,7 @@ struct DraftBoundary {
     vocabulary: [u8; 32],
     snapshot: NativePastSnapshot,
     prefix: TokenIds,
-    logits: Option<Arc<ProcessorArray<f32>>>,
+    logits: Option<crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>>,
     // Last: backing is released before its descriptor capacity is refunded.
     descriptors: ProcessorExternalAdmission,
     portable_funding: Option<Arc<DraftPortableFunding>>,
@@ -216,7 +216,7 @@ struct DraftPortableFunding {
 struct DraftUndo {
     snapshot: NativePastSnapshot,
     prefix: TokenIds,
-    logits: Option<Arc<ProcessorArray<f32>>>,
+    logits: Option<crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>>,
     _descriptors: ProcessorExternalAdmission,
     portable_funding: Option<Arc<DraftPortableFunding>>,
 }
@@ -311,7 +311,9 @@ impl DraftPhysical {
         );
         row.as_mut_slice().copy_from_slice(last);
         self.prefix = prefix;
-        self.logits = Some(Arc::new(row));
+        self.logits = Some(crate::native_file_publication::NativeFileShared::completed(
+            row,
+        ));
         Ok(())
     }
     fn sync_context(

@@ -7,7 +7,7 @@ use onnx_genai_server::from_models_dir;
 use super::resolve_model_dir;
 
 pub(super) fn show(model: &Path) -> anyhow::Result<()> {
-    let model_dir = resolve_model_dir(model);
+    let model_dir = resolve_model_dir(model)?;
     // Every package declares a workflow, so "declares a workflow" no longer means
     // "is a composed pipeline". Asking the one shared recognizer keeps what this
     // command *prints* consistent with what the engine actually loads — a report

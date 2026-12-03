@@ -8,7 +8,8 @@
 //! - `version`  — print version and available execution providers
 //!
 //! `generate` and `show` accept either a model directory or a config
-//! file inside it (a file resolves to its parent directory).
+//! file inside it (a non-GGUF file resolves to its parent directory). A bare
+//! GGUF file remains an explicit source for Native CPU generation.
 //!
 //! `generate` accepts image and audio input on any package whose
 //! metadata declares the corresponding contract, reusing the same preprocessing
@@ -19,12 +20,14 @@
 //! - as the `onnx-genai` binary (`src/main.rs`) for local development, and
 //! - as the `onnx-genai-server` wheel's private `_onnx_genai_server` extension
 //!   module (behind the `python` feature). The wheel ships a Python console
-//!   entry point (`onnx_genai_server:main`) that loads the ONNX Runtime shared
-//!   library from the installed `onnxruntime` wheel and then calls
-//!   [`run`] through `_run_cli`. A raw binary cannot run that loader shim, so
-//!   the Python entry point is how the wheel finds ONNX Runtime at exec time.
+//!   entry point (`onnx_genai_server:main`) that calls [`run`] through `_run_cli`.
+//!   Native execution is the default and needs no ONNX Runtime installation.
+//!   The launcher provides optional library-path hints without importing ORT;
+//!   only explicit reference execution selects and loads that support library.
+//!   The standalone binary uses the same Native-default execution policy.
 
-use std::io::{self, Write};
+use anyhow::Context as _;
+use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -487,16 +490,36 @@ struct ListArgs {
     models_dir: PathBuf,
 }
 
-/// Accept either a model directory or a config file inside it. A file resolves
-/// to its parent directory so `show ./model/genai_config.json` and
-/// `show ./model` behave identically.
-fn resolve_model_dir(path: &Path) -> PathBuf {
+/// Preserve an explicit GGUF source; retain config-file package references.
+/// The four-byte discriminator only chooses the front door. The canonical
+/// prepared loader validates the complete admitted source and owns its identity.
+fn resolve_model_dir(path: &Path) -> anyhow::Result<PathBuf> {
     if path.is_file() {
-        path.parent()
+        let mut source = std::fs::File::open(path).with_context(|| format!(
+            "open CLI model source '{}' for bounded format detection; repair its read permission or select an accessible source", path.display()
+        ))?;
+        let gguf = probe_gguf_signature(&mut source, path)?;
+        if gguf {
+            return Ok(path.to_path_buf());
+        }
+        Ok(path
+            .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| path.to_path_buf())
+            .unwrap_or_else(|| path.to_path_buf()))
     } else {
-        path.to_path_buf()
+        Ok(path.to_path_buf())
+    }
+}
+
+/// Routing metadata only: a signature never replaces canonical source validation.
+fn probe_gguf_signature(source: &mut impl Read, path: &Path) -> anyhow::Result<bool> {
+    let mut signature = [0u8; 4];
+    match source.read_exact(&mut signature) {
+        Ok(()) => Ok(signature == *b"GGUF"),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error).with_context(|| format!(
+            "read four-byte format signature from CLI model source '{}'; repair the source or select an accessible package", path.display()
+        )),
     }
 }
 
@@ -644,6 +667,47 @@ fn run_command(args: Vec<String>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_source_format_routing_preserves_gguf_and_package_references() {
+        let root = tempfile::tempdir().unwrap();
+        let gguf = root.path().join("arbitrary-source.data");
+        std::fs::write(&gguf, b"GGUFdamaged-header").unwrap();
+        assert_eq!(super::resolve_model_dir(&gguf).unwrap(), gguf);
+        let config = root.path().join("looks-like-a-model.gguf");
+        std::fs::write(&config, b"{}").unwrap();
+        assert_eq!(super::resolve_model_dir(&config).unwrap(), root.path());
+        let full_config = root.path().join("genai_config.json");
+        std::fs::write(&full_config, b"{\"model\":{}}").unwrap();
+        assert_eq!(super::resolve_model_dir(&full_config).unwrap(), root.path());
+        assert_eq!(super::resolve_model_dir(root.path()).unwrap(), root.path());
+    }
+    #[test]
+    fn model_source_format_read_refusal_keeps_the_named_path_and_cause() {
+        struct Denied;
+        impl std::io::Read for Denied {
+            fn read(&mut self, destination: &mut [u8]) -> std::io::Result<usize> {
+                assert!(destination.len() <= 4, "format probing stays bounded");
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected signature read refusal",
+                ))
+            }
+        }
+        let path = std::path::Path::new("named-private-source");
+        let error = super::probe_gguf_signature(&mut Denied, path).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("named-private-source")
+                && message.contains("four-byte format signature"),
+            "{message}"
+        );
+        assert!(
+            error.chain().any(|cause| cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)),
+            "{message}"
+        );
+    }
     use super::*;
     use std::fs;
 

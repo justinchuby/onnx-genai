@@ -72,7 +72,13 @@ mod execution_error;
 pub(crate) mod fixed_weights;
 mod governor;
 mod ids;
+mod import_policy;
 mod load;
+pub use import_policy::{GgufImportPolicy, ImportedKvStorage};
+pub(crate) mod prepared_import;
+pub use prepared_import::PreparedModel;
+#[cfg(feature = "native-backend")]
+mod import_cache;
 pub(crate) mod memory_plan;
 mod memory_strategy;
 mod metadata;
@@ -283,6 +289,7 @@ mod tests {
             last_speculative_stats: SpeculativeStats::default(),
             connector: ConnectorBridge::null(),
             _shared_memory_plan: None,
+            _prepared_model: None,
             _environment: None,
         })
     }

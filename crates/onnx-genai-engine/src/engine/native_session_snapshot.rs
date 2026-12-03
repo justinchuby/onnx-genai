@@ -65,6 +65,44 @@ impl NativeSessionSnapshot {
     }
 }
 
+#[cfg(test)]
+type InstallationObserver = Box<dyn Fn(&'static str)>;
+#[cfg(test)]
+thread_local! {
+    static INSTALLATION_OBSERVER: std::cell::RefCell<Option<InstallationObserver>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(super) struct InstallationObserverGuard(std::marker::PhantomData<std::rc::Rc<()>>);
+#[cfg(test)]
+impl Drop for InstallationObserverGuard {
+    fn drop(&mut self) {
+        INSTALLATION_OBSERVER.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+#[cfg(test)]
+pub(super) fn observe_installation(
+    callback: impl Fn(&'static str) + 'static,
+) -> anyhow::Result<InstallationObserverGuard> {
+    INSTALLATION_OBSERVER.with(|slot| {
+        anyhow::ensure!(
+            slot.borrow().is_none(),
+            "Native installation observer is already active on this test thread"
+        );
+        *slot.borrow_mut() = Some(Box::new(callback));
+        Ok(InstallationObserverGuard(std::marker::PhantomData))
+    })
+}
+#[cfg(test)]
+fn installation_phase(phase: &'static str) {
+    INSTALLATION_OBSERVER.with(|slot| {
+        if let Some(callback) = slot.borrow().as_ref() {
+            callback(phase);
+        }
+    });
+}
+
 impl Engine {
     /// Copy the committed executable state of the currently materialized
     /// Native conversation. Inactive histories cannot masquerade as KV state:
@@ -170,9 +208,14 @@ impl Engine {
         proposer: super::native_proposer_state::NativeProposerState,
     ) -> anyhow::Result<()> {
         proposer.validate(self.native_proposer.as_ref())?;
-        let proposer_undo = super::native_proposer_state::NativeProposerState::capture(
-            self.native_proposer.as_ref(),
-        )?;
+        #[cfg(test)]
+        installation_phase("before-proposer-undo-capture");
+        let proposer_undo =
+            super::native_proposer_state::NativeProposerState::capture_install_boundary(
+                self.native_proposer.as_ref(),
+            )?;
+        #[cfg(test)]
+        installation_phase("after-proposer-undo-capture");
         let previous_owner = self.native_active_session;
         let native = self.native_session.as_mut().context(
             "cannot restore native session: native decoder is unavailable; reload the model",
@@ -197,21 +240,32 @@ impl Engine {
         {
             None
         } else {
-            let lease = reserve(self.governor.memory(), native.snapshot_reservation_bytes()?)
-                .with_context(|| {
-                    format!("reserve rollback state before restoring native session {target}")
-                })?;
+            let lease = reserve(
+                self.governor.memory(),
+                native.installation_undo_reservation_bytes()?,
+            )
+            .with_context(|| {
+                format!("reserve rollback state before restoring native session {target}")
+            })?;
             Some((
-                native.snapshot_past().with_context(|| {
-                    format!("capture rollback state before restoring native session {target}")
+                native.snapshot_installation_undo().with_context(|| {
+                    format!("reserve rollback state descriptors and capture the complete boundary before restoring native session {target}")
                 })?,
                 lease,
             ))
         };
-        let undo_funding_credit = undo
-            .as_ref()
-            .map(|(snapshot, _)| snapshot.prepare_snapshot_funding_credit())
-            .transpose()?;
+        #[cfg(test)]
+        installation_phase("after-target-undo-capture");
+        // A new funding/lease wrapper is needed only when successful owner
+        // switching retains this private snapshot. Failed installation restores
+        // the original funding owner, never a newly reconciled public quota.
+        let undo_funding_credit = if retain_previous_owner {
+            undo.as_ref()
+                .map(|(snapshot, _)| snapshot.prepare_snapshot_funding_credit())
+                .transpose()?
+        } else {
+            None
+        };
         let previous_boundary_credit = if retain_previous_owner {
             undo.as_ref()
                 .map(|(snapshot, _)| {
@@ -221,22 +275,32 @@ impl Engine {
         } else {
             None
         };
+        #[cfg(test)]
+        installation_phase("after-target-undo-funding-admission");
         if let Err(error) = native
             .restore_owned_past_snapshot(state)
             .and_then(|()| proposer.restore(self.native_proposer.as_ref()))
         {
+            #[cfg(test)]
+            installation_phase("installation-failed-before-rollback");
             let main_rollback = match undo {
-                Some((mut state, lease)) => {
-                    let credit = undo_funding_credit.context("prepared Native undo funding credit is missing; restore using the admitted undo boundary")?;
-                    state.retain_snapshot_lease(credit, lease);
-                    native.restore_owned_past_snapshot(state)
+                Some((state, lease)) => {
+                    let result = native.restore_owned_past_snapshot(state);
+                    // The private copied rows/codecs are consumed; preserve the
+                    // original live funding and release their temporary quota.
+                    drop(lease);
+                    result
                 }
                 None => native.reset(),
             };
+            #[cfg(test)]
+            installation_phase("after-target-rollback");
             let proposer_rollback = proposer_undo.rollback(
                 self.native_proposer.as_ref(),
                 "Native state installation proposer rollback failed",
             );
+            #[cfg(test)]
+            installation_phase("after-proposer-rollback");
             let rollback = match (main_rollback, proposer_rollback) {
                 (Ok(()), Ok(())) => Ok(()),
                 (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -339,16 +403,20 @@ impl Engine {
             materialized_tokens: decoded.state.len(),
             bytes: decoded.encoded_bytes,
         };
+        let history = self.admit_native_token_history(&decoded.tokens, &[])?;
+        let pending_history = crate::generation_payload::PendingTokenIds::new(history.clone());
         self.restore_native_session(
             target,
             NativeSessionSnapshot {
                 origin: self.session_fork_origin,
                 source: target,
-                tokens: self.admit_native_token_history(&decoded.tokens, &[])?,
+                tokens: history,
                 state: decoded.state,
                 proposer: decoded.proposer,
             },
         )?;
+        decoded.publication.commit();
+        drop(pending_history.publish());
         Ok(report)
     }
 

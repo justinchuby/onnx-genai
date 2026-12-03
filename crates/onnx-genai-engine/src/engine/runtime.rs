@@ -649,7 +649,12 @@ impl NativeDecoderTurnParticipant {
                     Holder::DecoderTurnSnapshot.id(),
                 )
                 .context("admit semantic kernel undo before executing a Native turn")?;
-                Some((native.capture_node_states()?, lease))
+                Some((
+                    native.capture_node_states(
+                        crate::native_decode::NativeSnapshotPurpose::Independent,
+                    )?,
+                    lease,
+                ))
             }
         } else {
             None
@@ -8616,6 +8621,7 @@ mod tests {
             last_speculative_stats: SpeculativeStats::default(),
             connector: ConnectorBridge::null(),
             _shared_memory_plan: None,
+            _prepared_model: None,
             _environment: None,
         };
         // This fixture's actual hosted workflow is ORT reference and owns no
@@ -9242,6 +9248,7 @@ mod tests {
             last_speculative_stats: SpeculativeStats::default(),
             connector: ConnectorBridge::null(),
             _shared_memory_plan: None,
+            _prepared_model: None,
             _environment: None,
         };
 

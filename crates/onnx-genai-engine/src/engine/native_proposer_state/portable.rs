@@ -164,6 +164,7 @@ impl NativeProposerState {
         reader: &mut impl Read,
         memory: &dyn MemoryGovernor,
         raw_metadata: Arc<MemoryLease>,
+        publication: crate::native_file_publication::NativeFileReadLease,
     ) -> anyhow::Result<Self> {
         match (model, proof) {
             (
@@ -174,6 +175,7 @@ impl NativeProposerState {
                 reader,
                 memory,
                 raw_metadata,
+                publication,
             )?)),
             (None, ValidatedNativeProposerPortableLayout::None) => Ok(Self::None),
             (
@@ -184,6 +186,7 @@ impl NativeProposerState {
                 reader,
                 memory,
                 raw_metadata,
+                publication,
             )?)),
             (
                 Some(NativeProposerModel::Draft(model)),
@@ -193,6 +196,7 @@ impl NativeProposerState {
                 reader,
                 memory,
                 raw_metadata,
+                publication,
             )?)),
             _ => anyhow::bail!(
                 "Native portable read proof belongs to a different loaded proposer; validate every complete participant before reading payloads"

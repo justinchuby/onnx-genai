@@ -283,6 +283,11 @@ fn draft_postforward_failure_and_dropped_proposal_restore_real_rng_and_kv_before
 fn draft_whole_entry_pressure_denies_before_forward_and_retained_state_owns_last_grant()
 -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
+    let memory = fixture
+        .resources
+        .buffer_memory()
+        .context("managed draft fixture Host memory")?
+        .clone();
     let executor = fixture.executor()?;
     let mut target = fixture.decoder("target.onnx.textproto", 1)?;
     let context = [0, 1];
@@ -314,10 +319,22 @@ fn draft_whole_entry_pressure_denies_before_forward_and_retained_state_owns_last
     drop(before);
     drop(executor);
     drop(target);
-    assert_eq!(fixture.books.used(Tier::Host), alias.bytes()?);
-    assert_eq!(fixture.manager.process_used(Tier::Host), alias.bytes()?);
+    let live = alias.bytes()?;
+    let tokens = alias.materialized_tokens().to_vec();
+    let idle = memory.retained_bytes();
+    assert_eq!(fixture.books.used(Tier::Host), live + idle);
+    assert_eq!(fixture.manager.process_used(Tier::Host), live + idle);
+    assert_eq!(memory.trim_idle(u64::MAX)?, idle);
+    assert_eq!(alias.materialized_tokens(), tokens);
+    assert_eq!(fixture.books.used(Tier::Host), live);
+    assert_eq!(fixture.manager.process_used(Tier::Host), live);
     drop(alias);
+    let idle = memory.retained_bytes();
+    assert_eq!(fixture.books.used(Tier::Host), idle);
+    assert_eq!(fixture.manager.process_used(Tier::Host), idle);
+    assert_eq!(memory.trim_idle(u64::MAX)?, idle);
     assert_eq!(fixture.books.used(Tier::Host), 0);
+    assert_eq!(fixture.manager.process_used(Tier::Host), 0);
     assert!(fixture.manager.snapshot()?.allocations.is_empty());
     Ok(())
 }
@@ -1264,12 +1281,16 @@ fn draft_portable_actual_payload_restart_and_imported_funding_survive_capsule_dr
         destination_fixture.books.as_ref(),
     )?;
     let mut input = payload.as_slice();
+    let publication =
+        crate::native_file_publication::NativeFilePublication::new(&destination.lock()?.scope)?;
     let imported = destination.read_portable_payload(
         proof,
         &mut input,
         destination_fixture.books.as_ref(),
         raw.clone(),
+        publication.read_lease(),
     )?;
+    publication.commit();
     assert!(input.is_empty());
     same_state(&captured, &imported);
     assert!(source.validate_state(&imported).is_err());
@@ -1327,8 +1348,16 @@ fn draft_portable_foreign_proof_and_invalid_inventory_refuse_before_any_payload_
             .reserve(Tier::Host, 1, holder.role(), holder.id())?,
     );
     let mut input = std::io::Cursor::new(vec![99; 64]);
+    let publication =
+        crate::native_file_publication::NativeFilePublication::new(&foreign.lock()?.scope)?;
     let error = foreign
-        .read_portable_payload(proof, &mut input, fixture.books.as_ref(), raw)
+        .read_portable_payload(
+            proof,
+            &mut input,
+            fixture.books.as_ref(),
+            raw,
+            publication.read_lease(),
+        )
         .unwrap_err();
     assert!(format!("{error:#}").contains("another loaded executor"));
     assert_eq!(input.position(), 0);

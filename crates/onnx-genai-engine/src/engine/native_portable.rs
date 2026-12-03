@@ -25,6 +25,7 @@ pub(super) struct DecodedNativeBoundary {
     pub(super) state: NativePastSnapshot,
     pub(super) proposer: NativeProposerState,
     pub(super) encoded_bytes: u64,
+    pub(super) publication: crate::native_file_publication::NativeFilePublication,
 }
 
 fn add(a: u64, b: u64) -> anyhow::Result<u64> {
@@ -272,12 +273,16 @@ impl Engine {
             input: reader,
             hash,
         };
+        let publication = crate::native_file_publication::NativeFilePublication::new(
+            &self.processor_allocation_scope()?,
+        )?;
         let mut target_reader = (&mut stream).take(target_bytes);
         let state = native.read_portable_payload(
             target_proof,
             &mut target_reader,
             self.governor.memory(),
             Arc::clone(&raw),
+            publication.read_lease(),
         )?;
         anyhow::ensure!(
             target_reader.limit() == 0,
@@ -290,6 +295,7 @@ impl Engine {
             &mut proposer_reader,
             self.governor.memory(),
             Arc::clone(&raw),
+            publication.read_lease(),
         )?;
         anyhow::ensure!(
             proposer_reader.limit() == 0,
@@ -318,6 +324,7 @@ impl Engine {
             state,
             proposer,
             encoded_bytes: total,
+            publication,
         })
     }
 }

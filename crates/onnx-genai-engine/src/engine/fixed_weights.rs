@@ -37,9 +37,11 @@ impl CpuPlanningGraph {
             )
         });
         match loaded {
-            Err(error @ onnx_runtime_loader::LoaderError::ExternalMappingAdmission { .. }) => {
-                Err(error)
-            }
+            Err(
+                error @ (onnx_runtime_loader::LoaderError::ExternalMappingAdmission { .. }
+                | onnx_runtime_loader::LoaderError::OpenedSourceValidation { .. }
+                | onnx_runtime_loader::LoaderError::OpenedSourceControl { .. }),
+            ) => Err(error),
             loaded => Ok(Self { loaded }),
         }
     }

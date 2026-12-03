@@ -11,6 +11,7 @@ use std::{
 #[derive(Default)]
 pub(crate) struct GraphWeightFiles {
     graphs: BTreeMap<PathBuf, GraphFiles>,
+    prepared_identity: Option<([u8; 32], [u8; 32], u64)>,
 }
 
 pub(crate) struct GraphFiles {
@@ -69,7 +70,64 @@ impl GraphWeightFiles {
                 "graph_weights[{graph:?}] aliases another declared graph artifact; bind each canonical graph once instead of choosing an ambiguous container set"
             );
         }
-        Ok(Self { graphs })
+        Ok(Self {
+            graphs,
+            prepared_identity: None,
+        })
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn from_prepared(
+        imported: &crate::engine::prepared_import::PreparedImport,
+    ) -> Result<Self> {
+        let declarations = &imported.metadata().graph_weights;
+        ensure!(
+            declarations.len() == 1,
+            "prepared GGUF product must declare its exact single decoder graph; repair the authored recipe"
+        );
+        let files = declarations
+            .get("decoder.onnx")
+            .context("prepared GGUF graph_weights must bind decoder.onnx")?;
+        ensure!(
+            files.len() == 1
+                && files[0].path == "source.gguf"
+                && files[0].format == KeyedWeightFormat::Gguf,
+            "prepared GGUF product must bind only its sealed source.gguf GGUF capability; arbitrary external paths are not authorized"
+        );
+        let graph = imported
+            .directory()
+            .model_path
+            .canonicalize()
+            .context("resolve prepared graph beneath its generated cache root")?;
+        let root = imported.directory().root.canonicalize()?;
+        ensure!(
+            graph.parent() == Some(root.as_path()),
+            "prepared graph escaped its generated root; repair cache ownership before loading"
+        );
+        let mut file = KeyedWeightFile::gguf_source(imported.source.clone());
+        for (key, initializer) in &files[0].renames {
+            file = file.rename(key, initializer);
+        }
+        let mut graphs = BTreeMap::new();
+        graphs.insert(
+            graph,
+            GraphFiles {
+                containers: vec![file],
+                sources: BTreeSet::new(),
+            },
+        );
+        Ok(Self {
+            graphs,
+            prepared_identity: Some((
+                imported.identity,
+                imported.source.digest(),
+                imported.source.source().length(),
+            )),
+        })
+    }
+
+    pub(crate) fn prepared_identity(&self) -> Option<([u8; 32], [u8; 32], u64)> {
+        self.prepared_identity
     }
 
     pub(crate) fn sources(&self) -> BTreeSet<&Path> {

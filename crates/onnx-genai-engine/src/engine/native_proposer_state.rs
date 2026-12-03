@@ -28,6 +28,16 @@ impl NativeProposerState {
             Some(NativeProposerModel::Draft(model)) => Ok(Self::Draft(model.capture_state().context("capture complete Native draft KV, conditioning, cached logits and kernel state before the first state write")?)),
         }
     }
+    pub(crate) fn capture_install_boundary(
+        model: Option<&NativeProposerModel>,
+    ) -> anyhow::Result<Self> {
+        match model {
+            Some(NativeProposerModel::Eagle(model)) => {
+                Ok(Self::Eagle(model.retain_sealed_boundary()?))
+            }
+            _ => Self::capture(model),
+        }
+    }
     pub(crate) fn initial(model: Option<&NativeProposerModel>) -> anyhow::Result<Self> {
         match model {
             None => Ok(Self::None),

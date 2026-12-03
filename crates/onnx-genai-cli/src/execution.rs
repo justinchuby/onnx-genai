@@ -3,7 +3,7 @@ use super::profile;
 use anyhow::Context as _;
 use onnx_genai::engine::{EngineDecodeBackend, PipelineGenerateRequest, is_missing_required_input};
 use onnx_genai::metadata::GenerationDefaults;
-use onnx_genai::ort::{SessionOptions, Tokenizer};
+use onnx_genai::ort::{ChatTemplate, SessionOptions, Tokenizer};
 use onnx_genai::{
     Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest, GenerateResult,
     GenerateTokenCallback,
@@ -81,6 +81,13 @@ pub(super) struct TurnInput {
     pub(super) context_limit: Option<usize>,
 }
 
+/// Prepared(None) intentionally has no template; never reopen its pathname as
+/// a package or replace that declared absence with another source's template.
+pub(super) enum PromptTemplateSource {
+    Package,
+    Prepared(Option<ChatTemplate>),
+}
+
 /// The loaded model, and the contracts needed to feed it.
 ///
 /// One backend, because there is one runtime. What varies between packages is
@@ -93,11 +100,31 @@ pub(super) struct Backend {
     tokenizer: Option<Tokenizer>,
     multimodal: Option<MultimodalSpecs>,
     generation_defaults: Option<GenerationDefaults>,
+    prompt_template_source: PromptTemplateSource,
 }
 
 impl Backend {
     /// Load `model_dir`, preferring its declared pipeline when it has one.
     pub(super) fn load(model_dir: &Path, config: EngineConfig) -> anyhow::Result<Self> {
+        if model_dir.is_file() {
+            let audio_decode_limits = config.audio_decode_limits;
+            let prepared = Engine::prepare_model_source(
+                model_dir,
+                &config,
+                None,
+                onnx_genai_engine::ModelLoadControl::uncancelled(),
+            )?;
+            let template = prepared.chat_template().cloned();
+            let engine = Engine::from_prepared(prepared, config)?;
+            return Ok(Self {
+                engine,
+                audio_decode_limits,
+                tokenizer: None,
+                multimodal: None,
+                generation_defaults: None,
+                prompt_template_source: PromptTemplateSource::Prepared(template),
+            });
+        }
         Self::load_with_options(model_dir, config, SessionOptions::default())
     }
 
@@ -125,6 +152,7 @@ impl Backend {
                     tokenizer: Some(tokenizer),
                     multimodal: Some(setup.multimodal),
                     generation_defaults: setup.generation_defaults,
+                    prompt_template_source: PromptTemplateSource::Package,
                 })
             }
             None => Ok(Self {
@@ -133,8 +161,13 @@ impl Backend {
                 tokenizer: None,
                 multimodal: None,
                 generation_defaults: None,
+                prompt_template_source: PromptTemplateSource::Package,
             }),
         }
+    }
+
+    pub(super) fn prompt_template_source(&self) -> &PromptTemplateSource {
+        &self.prompt_template_source
     }
 
     /// Declared non-text input contracts, when the package declares any.

@@ -70,7 +70,37 @@ pub(super) struct CpuKvSnapshotEntry {
 pub(super) struct CpuKvSnapshotRows {
     blocks: usize,
     row_bytes: usize,
-    backing: Option<onnx_runtime_session::OwnedHostArray<u8>>,
+    backing: Option<
+        crate::native_file_publication::NativeFilePayload<onnx_runtime_session::OwnedHostArray<u8>>,
+    >,
+}
+/// Rows copied for an incomplete snapshot or a private binding-growth step.
+struct PendingCpuKvRows(Option<CpuKvSnapshotRows>);
+impl PendingCpuKvRows {
+    fn new(rows: CpuKvSnapshotRows) -> Self {
+        Self(Some(rows))
+    }
+    fn rows_mut(&mut self) -> &mut CpuKvSnapshotRows {
+        self.0.as_mut().expect("row candidate remains owned")
+    }
+    fn publish(mut self) -> CpuKvSnapshotRows {
+        self.0.take().expect("row candidate publishes once")
+    }
+}
+impl std::ops::Deref for PendingCpuKvRows {
+    type Target = CpuKvSnapshotRows;
+    fn deref(&self) -> &CpuKvSnapshotRows {
+        self.0.as_ref().expect("row candidate remains owned")
+    }
+}
+impl Drop for PendingCpuKvRows {
+    fn drop(&mut self) {
+        if let Some(rows) = &self.0
+            && let Some(backing) = &rows.backing
+        {
+            backing.require_backing_release();
+        }
+    }
 }
 impl PartialEq for CpuKvSnapshotRows {
     fn eq(&self, other: &Self) -> bool {
@@ -90,11 +120,27 @@ impl CpuKvSnapshotRows {
         blocks: usize,
         row_bytes: usize,
     ) -> anyhow::Result<Self> {
+        Self::new_with_publication(allocator, blocks, row_bytes, None)
+    }
+    pub(super) fn read_candidate(
+        allocator: &onnx_runtime_session::HostTensorAllocator,
+        blocks: usize,
+        row_bytes: usize,
+        publication: crate::native_file_publication::NativeFileReadLease,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_publication(allocator, blocks, row_bytes, Some(publication))
+    }
+    fn new_with_publication(
+        allocator: &onnx_runtime_session::HostTensorAllocator,
+        blocks: usize,
+        row_bytes: usize,
+        publication: Option<crate::native_file_publication::NativeFileReadLease>,
+    ) -> anyhow::Result<Self> {
         let bytes=blocks.checked_mul(row_bytes).context("CPU KV snapshot row allocation overflows; reduce live context or restore intact geometry")?;
         let backing = if bytes == 0 {
             None
         } else {
-            Some(allocator.array(bytes).context("admit contiguous CPU KV snapshot rows before copying; release snapshots or increase Host headroom")?)
+            Some(crate::native_file_publication::NativeFilePayload::new(allocator.array(bytes).context("admit contiguous CPU KV snapshot rows before copying; release snapshots or increase Host headroom")?, publication))
         };
         Ok(Self {
             blocks,
@@ -127,21 +173,28 @@ impl CpuKvSnapshotRows {
         allocator: &onnx_runtime_session::HostTensorAllocator,
         binding: &mut DeviceIoBinding,
         live: usize,
+        purpose: super::NativeSnapshotPurpose,
     ) -> anyhow::Result<Self> {
         let (blocks, capacity, row_bytes) = live_kv_geometry(binding, live)?;
-        let mut rows = Self::new(
+        let mut rows = PendingCpuKvRows::new(Self::new(
             allocator,
             blocks,
             live.checked_mul(row_bytes)
                 .context("CPU KV live row byte size overflow")?,
-        )?;
+        )?);
+        if matches!(purpose, super::NativeSnapshotPurpose::InstallationUndo)
+            && let Some(backing) = &rows.backing
+        {
+            // Only this fresh serialized row copy; the live binding is untouched.
+            backing.require_backing_release();
+        }
         let mut block = 0;
-        rows.fill(|row| {
+        rows.rows_mut().fill(|row| {
             binding.read_bytes_range_into(block_offset(block, capacity, row_bytes), row)?;
             block += 1;
             Ok(())
         })?;
-        Ok(rows)
+        Ok(rows.publish())
     }
 }
 
@@ -256,13 +309,14 @@ impl DecodeCpuKvState {
     pub(super) fn snapshot(
         &mut self,
         allocator: &onnx_runtime_session::HostTensorAllocator,
+        purpose: super::NativeSnapshotPurpose,
     ) -> anyhow::Result<CpuKvSnapshot> {
         let mut entries = Vec::new();
         entries
             .try_reserve_exact(self.bindings.len())
             .context("reserve admitted Native CPU KV snapshot entry descriptors before copying")?;
         for (binding, pair) in self.bindings.iter_mut().zip(&self.pairs) {
-            let rows = CpuKvSnapshotRows::capture(allocator, binding, self.logical_len)
+            let rows = CpuKvSnapshotRows::capture(allocator, binding, self.logical_len, purpose)
                 .with_context(|| format!("snapshot live CPU KV input '{}'", pair.1))?;
             entries.push(CpuKvSnapshotEntry {
                 pair: pair.clone(),
@@ -523,7 +577,12 @@ impl DecodeCpuKvState {
         let row_bytes = head_dim * dtype.byte_size();
         // Both the old binding and owned live-row staging remain funded
         // while the replacement is admitted and filled.
-        let carried = CpuKvSnapshotRows::capture(&session.host_tensor_allocator()?, binding, live)?;
+        let carried = PendingCpuKvRows::new(CpuKvSnapshotRows::capture(
+            &session.host_tensor_allocator()?,
+            binding,
+            live,
+            super::NativeSnapshotPurpose::Independent,
+        )?);
         let mut grown_physical = physical;
         grown_physical[2] = capacity;
         let mut logical = grown_physical.clone();

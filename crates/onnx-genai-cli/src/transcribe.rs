@@ -271,7 +271,7 @@ impl Transcriber {
 pub(super) fn transcribe(args: TranscribeArgs, profiling: &ProfileArgs) -> anyhow::Result<()> {
     args.cpu.apply().map_err(anyhow::Error::msg)?;
     install_ctrlc_handler();
-    let model_dir = resolve_model_dir(&args.model);
+    let model_dir = resolve_model_dir(&args.model)?;
     let mut profile = RunProfile::new(model_dir.display().to_string());
     let load_started = std::time::Instant::now();
     let mut transcriber = Transcriber::load(&model_dir, &args)?;

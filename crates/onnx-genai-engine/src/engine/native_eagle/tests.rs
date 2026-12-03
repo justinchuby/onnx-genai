@@ -15,6 +15,7 @@ struct Fixture {
     books: Arc<LedgerGovernor>,
     manager: ProcessMemoryManager,
     resources: CpuMemoryResources,
+    memory: CpuBufferMemory,
     scope: ProcessorAllocationScope,
 }
 fn hidden_names() -> Vec<String> {
@@ -44,14 +45,15 @@ impl Fixture {
             0,
         )));
         let manager = ProcessMemoryManager::new()?;
-        let resources = CpuMemoryResources::default()
-            .with_buffer_memory(CpuBufferMemory::governed(&manager, books.clone())?)?;
+        let memory = CpuBufferMemory::governed(&manager, books.clone())?;
+        let resources = CpuMemoryResources::default().with_buffer_memory(memory.clone())?;
         let scope = ProcessorAllocationScope::external_host(books.clone(), &manager)?;
         Ok(Self {
             root,
             books,
             manager,
             resources,
+            memory,
             scope,
         })
     }
@@ -404,6 +406,31 @@ fn eagle_actual_forward_cancellation_and_real_host_pressure_restore_all_private_
     let context = [0, 1];
     let seed = selected(&target.decode(&context, 0)?)?;
     let before = executor.capture_state()?;
+    let bridge_events = Arc::new(Mutex::new(Vec::new()));
+    let _observer = crate::pipeline::observe_host_allocations({
+        let events = bridge_events.clone();
+        move |event| {
+            events.lock().unwrap().push(format!(
+                "phase={} component={} port={} allocation={:?} buffer_bytes={:?}",
+                event.phase, event.component, event.port, event.allocation, event.buffer_bytes
+            ))
+        }
+    })?;
+    // Establish the physical failure baseline after completed target setup,
+    // before any new proposal allocation or cancellation is armed.
+    let setup_idle = fixture.memory.retained_bytes();
+    assert_eq!(fixture.memory.trim_idle(u64::MAX)?, setup_idle);
+    let funding_before = (
+        fixture.books.used(Tier::Host),
+        fixture.manager.process_used(Tier::Host),
+    );
+    let records_before: std::collections::HashSet<_> = fixture
+        .manager
+        .snapshot()?
+        .allocations
+        .into_iter()
+        .map(|a| a.identity)
+        .collect();
     let base = GenerationControl::new();
     let signal = base.clone();
     let control = base.with_checkpoint(move |boundary| {
@@ -424,6 +451,32 @@ fn eagle_actual_forward_cancellation_and_real_host_pressure_restore_all_private_
     );
     assert_eq!(executor.lock()?.completed_forwards, 1);
     same(&executor.capture_state()?, &before)?;
+    let mut resident = Vec::new();
+    executor.lock()?.head.visit_primary_managed_buffers(|component, row| {
+        resident.push(format!("component={component} value={:?} name={:?} allocation={:?} buffer_bytes={} storage={:?}", row.value, row.name, row.allocation, row.buffer_bytes, row.storage));
+    })?;
+    eprintln!(
+        "ACTUAL_EAGLE_BRIDGE_EVENTS={:#?}",
+        bridge_events.lock().unwrap()
+    );
+    eprintln!("ACTUAL_EAGLE_PRIMARY_MANAGED_BUFFERS={resident:#?}");
+    let remaining_new = fixture
+        .manager
+        .snapshot()?
+        .allocations
+        .into_iter()
+        .filter(|a| !records_before.contains(&a.identity))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        (
+            fixture.books.used(Tier::Host),
+            fixture.manager.process_used(Tier::Host)
+        ),
+        funding_before,
+        "cancelled actual proposal must retire only its new owners; new records={remaining_new:#?}, retained_idle={}",
+        fixture.memory.retained_bytes()
+    );
+    assert!(remaining_new.is_empty());
     let available = fixture.books.available(Tier::Host);
     let blocker = fixture.scope.allocate::<u8>(
         usize::try_from(available)?,
@@ -448,6 +501,14 @@ fn eagle_actual_forward_cancellation_and_real_host_pressure_restore_all_private_
     drop(target);
     assert!(fixture.books.used(Tier::Host) > 0);
     drop(alias);
+    let idle = fixture.memory.retained_bytes();
+    assert!(
+        idle > 0,
+        "completed successful execution retains ordinary funded cache"
+    );
+    assert_eq!(fixture.books.used(Tier::Host), idle);
+    assert_eq!(fixture.manager.process_used(Tier::Host), idle);
+    assert_eq!(fixture.memory.trim_idle(u64::MAX)?, idle);
     assert_eq!(fixture.books.used(Tier::Host), 0);
     assert!(fixture.manager.snapshot()?.allocations.is_empty());
     Ok(())
@@ -868,6 +929,11 @@ fn eagle_capture_restore_share_the_original_cache_map_grant_until_last_owned_bac
     assert!(fixture.books.used(Tier::Host) > 0);
     drop(second);
     assert!(map_owner.upgrade().is_none());
+    let idle = fixture.memory.retained_bytes();
+    assert!(idle > 0);
+    assert_eq!(fixture.books.used(Tier::Host), idle);
+    assert_eq!(fixture.manager.process_used(Tier::Host), idle);
+    assert_eq!(fixture.memory.trim_idle(u64::MAX)?, idle);
     assert_eq!(fixture.books.used(Tier::Host), 0);
     assert_eq!(fixture.manager.process_used(Tier::Host), 0);
     Ok(())
@@ -1153,6 +1219,16 @@ fn eagle_complete_file_preflight_truncation_pressure_and_last_alias_preserve_act
             u64::try_from(end)?,
             "all proposer schema/identity checks precede any target payload: {error:#}"
         );
+        assert_eq!(
+            memory.used(Tier::Host),
+            used,
+            "rejected complete file must release its actual new owners before any observation capture"
+        );
+        assert_eq!(
+            process.process_used(Tier::Host),
+            process_used,
+            "rejected complete file must restore process capacity before observation"
+        );
         same(&saved, &model(&destination)?.capture_state()?)?;
         target_same(&mut source, &mut destination)?;
         assert_eq!(memory.used(Tier::Host), used);
@@ -1164,6 +1240,16 @@ fn eagle_complete_file_preflight_truncation_pressure_and_last_alias_preserve_act
             destination
                 .restore_native_session_state(did, &mut &bytes[..end], limits)
                 .is_err()
+        );
+        assert_eq!(
+            memory.used(Tier::Host),
+            used,
+            "rejected complete file must release its actual new owners before any observation capture"
+        );
+        assert_eq!(
+            process.process_used(Tier::Host),
+            process_used,
+            "rejected complete file must restore process capacity before observation"
         );
         same(&saved, &model(&destination)?.capture_state()?)?;
         target_same(&mut source, &mut destination)?;
@@ -1208,6 +1294,100 @@ fn eagle_complete_file_preflight_truncation_pressure_and_last_alias_preserve_act
     }
     assert_eq!(memory.used(Tier::Host), 0);
     assert_eq!(process.process_used(Tier::Host), 0);
+    Ok(())
+}
+
+#[test]
+fn eagle_complete_file_late_target_install_failure_retires_import_and_history_before_retry()
+-> anyhow::Result<()> {
+    let target_fixture = Fixture::new()?;
+    let head_fixture = Fixture::new()?;
+    let target = package(&target_fixture)?;
+    let mut source = engine_files(
+        &target,
+        Some(&head_fixture),
+        crate::NativeStateFilePolicy::Required,
+    )?;
+    let mut destination = engine_files(
+        &target,
+        Some(&head_fixture),
+        crate::NativeStateFilePolicy::Required,
+    )?;
+    let sid = source.create_session()?;
+    let did = destination.create_session()?;
+    source.generate_in_session(sid, request(&[0, 1], 4))?;
+    let mut bytes = Vec::new();
+    let limits = crate::native_decode::NativeStateFileLimits::default();
+    source.write_native_session_state(sid, &mut bytes, limits)?;
+    destination.restore_native_session_state(did, &mut bytes.as_slice(), limits)?;
+    let saved = model(&destination)?.capture_state()?;
+    let memory = destination.governor.memory().clone();
+    let manager = destination.governor.process_memory_manager();
+    if let Some(registry) = memory.pressure_registry(Tier::Host) {
+        registry.reclaim(u64::MAX)?;
+    }
+    let baseline = (memory.used(Tier::Host), manager.process_used(Tier::Host));
+    let before_records = manager.snapshot()?;
+    let phases = Arc::new(Mutex::new(Vec::new()));
+    let _installation_observer = crate::engine::native_session_snapshot::observe_installation({
+        let phases = phases.clone();
+        let manager = manager.clone();
+        move |phase| {
+            phases.lock().unwrap().push((
+                phase,
+                manager
+                    .snapshot()
+                    .expect("read actual installation owner phase"),
+            ));
+        }
+    })?;
+    destination
+        .native_session
+        .as_mut()
+        .context("actual target")?
+        .fail_past_restores_for_test(1);
+    let error = destination
+        .restore_native_session_state(did, &mut bytes.as_slice(), limits)
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("injected native state restore failure after CPU KV writes"),
+        "{error:#}"
+    );
+    let after_records = manager.snapshot()?;
+    let mut captured_phases = phases.lock().unwrap();
+    captured_phases.insert(0, ("before-read", before_records));
+    captured_phases.push(("after-return", after_records));
+    for (phase, snapshot) in captured_phases.iter() {
+        let rows = serde_json::json!({
+            "process_used": snapshot.process_used,
+            "allocations": snapshot.allocations.iter().map(|row| serde_json::json!({
+                "identity": format!("{:?}", row.identity), "bytes": row.charged_bytes,
+                "process_reserved": row.process_reserved_bytes, "physical": row.physical_bytes,
+                "role": format!("{:?}", row.role), "state": format!("{:?}", row.state),
+                "holder": row.holder_label.as_ref(),
+            })).collect::<Vec<_>>(),
+            "external_capacities": snapshot.external_capacities.iter().map(|row| serde_json::json!({
+                "id": row.id, "bytes": row.bytes, "process_reserved": row.process_reserved_bytes,
+                "authority": format!("{:?}", row.authority), "holder": format!("{:?}", row.holder),
+                "role": format!("{:?}", row.role),
+            })).collect::<Vec<_>>(),
+        });
+        eprintln!(
+            "ACTUAL_INSTALL_OWNER_PHASE {phase} {}",
+            serde_json::to_string(&rows)?
+        );
+    }
+    drop(captured_phases);
+    assert_eq!(
+        (memory.used(Tier::Host), manager.process_used(Tier::Host)),
+        baseline,
+        "a complete read followed by real target installation refusal must retire only imported candidates, including the new logical history"
+    );
+    same(&saved, &model(&destination)?.capture_state()?)?;
+    target_same(&mut source, &mut destination)?;
+    destination.restore_native_session_state(did, &mut bytes.as_slice(), limits)?;
+    same(&saved, &model(&destination)?.capture_state()?)?;
+    target_same(&mut source, &mut destination)?;
     Ok(())
 }
 
@@ -1313,8 +1493,17 @@ fn eagle_complete_file_binds_all_loaded_embedding_map_feature_and_mode_assets_be
                 1,
             )?);
             let mut reader = NoRead(0);
+            let publication = crate::native_file_publication::NativeFilePublication::new(
+                &model(&foreign)?.lock()?.scope,
+            )?;
             let error = model(&foreign)?
-                .read_portable_payload(proof, &mut reader, &foreign_memory, raw)
+                .read_portable_payload(
+                    proof,
+                    &mut reader,
+                    &foreign_memory,
+                    raw,
+                    publication.read_lease(),
+                )
                 .unwrap_err();
             assert!(format!("{error:#}").contains("another actual provider"));
             assert_eq!(reader.0, 0);
@@ -1476,8 +1665,16 @@ fn eagle_actual_per_cache_sequence_axes_and_mixed_dtypes_roundtrip_without_rank_
         fixture.books.as_ref(),
     )?;
     let mut reader = std::io::Cursor::new(body);
-    let imported =
-        destination.read_portable_payload(proof, &mut reader, fixture.books.as_ref(), raw)?;
+    let publication =
+        crate::native_file_publication::NativeFilePublication::new(&destination.lock()?.scope)?;
+    let imported = destination.read_portable_payload(
+        proof,
+        &mut reader,
+        fixture.books.as_ref(),
+        raw,
+        publication.read_lease(),
+    )?;
+    publication.commit();
     assert_eq!(reader.position(), layout.payload_bytes()?);
     same(&saved, &imported)?;
     destination.restore_state(&imported)?;

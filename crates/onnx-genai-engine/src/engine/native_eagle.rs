@@ -1,10 +1,12 @@
 //! Independently owned Native EAGLE graph, draft KV and accepted-input replay.
 //! Rc/RefCell keep the actual thread-affine Value owner and its capsules local;
 //! a portable import must construct a new provider-bound owner explicitly.
+use crate::generation_payload::PendingTokenIds;
 use crate::native_decode::NativeDecodeSession;
 use crate::pipeline::{
     GenerationBoundary, GenerationControl, NativeGraphExecutionState, NativeProposerGraph,
 };
+use crate::processor_memory::PendingProcessorArray;
 use crate::speculative::{LinearEmbedder, TokenEmbedder};
 use crate::{
     ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, ProcessorExternalAdmission,
@@ -52,12 +54,41 @@ struct EagleBoundary {
     cache: OwnedEagleCache,
     history: TokenIds,
     anchor: TokenIds,
-    fused: Option<Arc<ProcessorArray<f32>>>,
-    recycled: Option<Arc<ProcessorArray<f32>>>,
-    logits: Option<Arc<ProcessorArray<f32>>>,
+    fused: Option<crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>>,
+    recycled: Option<crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>>,
+    logits: Option<crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>>,
     // All actual backing precedes its metadata grant.
     _descriptors: ProcessorExternalAdmission,
     _portable_metadata: Option<Rc<EaglePortableMetadata>>,
+}
+struct PendingEagleBoundary {
+    candidate: Option<NativeEagleState>,
+    baseline: NativeEagleState,
+}
+impl PendingEagleBoundary {
+    fn new(candidate: NativeEagleState, baseline: NativeEagleState) -> Self {
+        Self {
+            candidate: Some(candidate),
+            baseline,
+        }
+    }
+    fn state(&self) -> &NativeEagleState {
+        self.candidate
+            .as_ref()
+            .expect("candidate boundary is unpublished")
+    }
+    fn publish(mut self) -> NativeEagleState {
+        self.candidate
+            .take()
+            .expect("candidate boundary publishes once")
+    }
+}
+impl Drop for PendingEagleBoundary {
+    fn drop(&mut self) {
+        if let Some(candidate) = &self.candidate {
+            candidate.retire_new_payloads(&self.baseline);
+        }
+    }
 }
 impl std::fmt::Debug for NativeEagleState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -68,6 +99,30 @@ impl std::fmt::Debug for NativeEagleState {
     }
 }
 impl NativeEagleState {
+    // This is called only for a new private boundary created by this proposal,
+    // never for an independently captured/published state. Exact shared-owner
+    // provenance excludes every array/token owner present in the undo boundary.
+    fn retire_new_payloads(&self, baseline: &Self) {
+        for tokens in [&self.0.history, &self.0.anchor] {
+            if !tokens.shares_backing(&baseline.0.history)
+                && !tokens.shares_backing(&baseline.0.anchor)
+            {
+                tokens.require_backing_release();
+            }
+        }
+        for values in [&self.0.fused, &self.0.recycled, &self.0.logits]
+            .into_iter()
+            .flatten()
+        {
+            if ![&baseline.0.fused, &baseline.0.recycled, &baseline.0.logits]
+                .into_iter()
+                .flatten()
+                .any(|old| values.shares_backing(old))
+            {
+                values.require_backing_release();
+            }
+        }
+    }
     pub(crate) fn materialized_tokens(&self) -> &[TokenId] {
         &self.0.history
     }
@@ -200,6 +255,32 @@ impl EaglePhysical {
         self.poisoned = None;
         Ok(())
     }
+    /// Private undo retains the exact already sealed boundary, rather than
+    /// replacing its owner with a fresh public capture on rollback. Every
+    /// allowed mutation is sealed here: constructor -> initial graph/cache;
+    /// begin_anchor -> reset cache + captured graph; forward -> completed graph
+    /// and new cache/history; restore -> validated graph/cache then exact state.
+    /// The independently loaded head is private to this driver; no execution
+    /// handle is exposed by NativeEagleExecutor. Public capture still funds its
+    /// own new boundary header and keeps its existing snapshot semantics.
+    fn sealed_current_boundary(&self) -> anyhow::Result<NativeEagleState> {
+        anyhow::ensure!(
+            self.poisoned.is_none(),
+            "Native EAGLE private undo cannot capture a poisoned owner; restore a complete admitted boundary before retrying"
+        );
+        self.validate(&self.current)?;
+        let runner = self.session.snapshot_past();
+        anyhow::ensure!(
+            runner.shares_cache_storage(&self.current.0.cache.snapshot)
+                && runner.len() == self.current.0.cache.len()
+                && self
+                    .live_cache
+                    .snapshot
+                    .shares_cache_storage(&self.current.0.cache.snapshot),
+            "Native EAGLE runner/cache escaped its sealed current boundary; complete or roll back the active transition before starting another proposal"
+        );
+        Ok(self.current.clone())
+    }
     fn capture(&self) -> anyhow::Result<NativeEagleState> {
         anyhow::ensure!(
             self.poisoned.is_none(),
@@ -259,27 +340,28 @@ impl EaglePhysical {
             control.check(GenerationBoundary::BeforeWorkflowNode)?;
         }
         let signature = self.session.signature().clone();
-        let mut embedding = self
-            .scope
-            .allocate::<f32>(signature.hidden_size, ProcessorAllocationRole::Scratch)?;
+        let mut embedding = PendingProcessorArray::new(
+            self.scope
+                .allocate::<f32>(signature.hidden_size, ProcessorAllocationRole::Scratch)?,
+        );
         self.embedder.embed(token, embedding.as_mut_slice())?;
         let current = self.current.clone();
         let fused=current.0.fused.as_ref().context("Native EAGLE forward has no declared ordered feature anchor; prepare its target hidden ports first")?;
         let recycled=current.0.recycled.as_ref().context("Native EAGLE forward has no recycled hidden anchor; prepare its target hidden ports first")?;
-        let history = TokenIds::copy_from_slices(
+        let history = PendingTokenIds::new(TokenIds::copy_from_slices(
             self.scope.clone(),
             &current.0.history,
             &[token],
             ProcessorAllocationRole::SemanticState,
-        )?;
-        let mut next_logits = self.scope.allocate::<f32>(
+        )?);
+        let mut next_logits = PendingProcessorArray::new(self.scope.allocate::<f32>(
             signature.draft_vocab_size,
             ProcessorAllocationRole::SemanticState,
-        )?;
-        let mut next_hidden = self.scope.allocate::<f32>(
+        )?);
+        let mut next_hidden = PendingProcessorArray::new(self.scope.allocate::<f32>(
             signature.hidden_size,
             ProcessorAllocationRole::SemanticState,
-        )?;
+        )?);
         let descriptors = self.scope.reserve_external(
             self.cache_descriptors,
             ProcessorAllocationRole::SemanticState,
@@ -319,20 +401,26 @@ impl EaglePhysical {
         next_logits.as_mut_slice().copy_from_slice(&output.logits);
         next_hidden.as_mut_slice().copy_from_slice(&output.hidden);
         self.own_live_cache()?;
-        self.current = NativeEagleState(Rc::new(EagleBoundary {
+        let candidate = NativeEagleState(Rc::new(EagleBoundary {
             artifact: self.artifact,
             origin: self.origin.clone(),
             graph: self.head.capture_execution_state()?,
             cache: self.live_cache.clone(),
-            history,
+            history: history.publish(),
             anchor: current.0.anchor.clone(),
             fused: current.0.fused.clone(),
-            recycled: Some(Arc::new(next_hidden)),
-            logits: Some(Arc::new(next_logits)),
+            recycled: Some(crate::native_file_publication::NativeFileShared::completed(
+                next_hidden.publish(),
+            )),
+            logits: Some(crate::native_file_publication::NativeFileShared::completed(
+                next_logits.publish(),
+            )),
             _descriptors: boundary_descriptors,
             _portable_metadata: current.0._portable_metadata.clone(),
         }));
-        self.validate(&self.current)?;
+        let candidate = PendingEagleBoundary::new(candidate, current);
+        self.validate(candidate.state())?;
+        self.current = candidate.publish();
         Ok(())
     }
 }
@@ -448,6 +536,12 @@ impl NativeEagleExecutor {
     pub(crate) fn capture_state(&self) -> anyhow::Result<NativeEagleState> {
         self.lock()?.capture()
     }
+    /// Private installation retains the already funded immutable current owner.
+    /// All executor/cache mutations are sealed by the same proof used by proposal
+    /// undo; public capture still creates an independently funded capsule.
+    pub(crate) fn retain_sealed_boundary(&self) -> anyhow::Result<NativeEagleState> {
+        self.lock()?.sealed_current_boundary()
+    }
     pub(crate) fn validate_state(&self, state: &NativeEagleState) -> anyhow::Result<()> {
         self.lock()?.validate(state)
     }
@@ -482,12 +576,12 @@ impl NativeEagleExecutor {
             "Native EAGLE requires a nonempty context matching the actual target cursor and a positive bounded width; fold pending inputs first"
         );
         let physical = self.lock()?;
-        let undo = physical.capture()?;
+        let undo = physical.sealed_current_boundary()?;
         let mut proposal = NativeEagleProposal {
             physical,
             undo: Some(undo),
             replay_start: self.initial.clone(),
-            tokens: TokenIds::empty(),
+            tokens: PendingTokenIds::new(TokenIds::empty()),
             target_origin: target.physical_output_origin().clone(),
             target_identity: target.state_identity,
             base: EagleTargetCursor(context.len()),
@@ -498,13 +592,13 @@ impl NativeEagleExecutor {
         if !context.starts_with(proposal.physical.current.materialized_tokens()) {
             proposal.physical.restore(&self.initial)?;
         }
-        proposal.replay_start = proposal.physical.capture()?;
+        proposal.replay_start = proposal.physical.sealed_current_boundary()?;
         let scope = proposal.physical.scope.clone();
         let signature = proposal.physical.session.signature().clone();
-        let mut fused = scope.allocate::<f32>(
+        let mut fused = PendingProcessorArray::new(scope.allocate::<f32>(
             signature.fused_hidden_size,
             ProcessorAllocationRole::SemanticState,
-        )?;
+        )?);
         for (index, name) in proposal.physical.hidden_outputs.iter().enumerate() {
             let hidden=target.conditioning_output(name).with_context(||format!("Native EAGLE target omitted declared hidden port '{name}'; declare and execute every configured target hidden output"))?;
             anyhow::ensure!(
@@ -526,19 +620,25 @@ impl NativeEagleExecutor {
             primary.len(),
             signature.hidden_size
         );
-        let mut recycled = scope.allocate::<f32>(
+        let mut recycled = PendingProcessorArray::new(scope.allocate::<f32>(
             signature.hidden_size,
             ProcessorAllocationRole::SemanticState,
-        )?;
+        )?);
         recycled.as_mut_slice().copy_from_slice(primary);
-        let anchor = TokenIds::copy_from_slices(
+        let anchor = PendingTokenIds::new(TokenIds::copy_from_slices(
             scope.clone(),
             &[],
             context,
             ProcessorAllocationRole::SemanticState,
-        )?;
-        proposal.begin_anchor(anchor, Arc::new(fused), Arc::new(recycled))?;
-        let mut tokens = scope.allocate::<TokenId>(width, ProcessorAllocationRole::Scratch)?;
+        )?);
+        proposal.begin_anchor(NewEagleAnchorInputs {
+            anchor,
+            fused,
+            recycled,
+        })?;
+        let mut tokens = PendingProcessorArray::new(
+            scope.allocate::<TokenId>(width, ProcessorAllocationRole::Scratch)?,
+        );
         tokens.as_mut_slice()[0] = seed;
         for step in 0..width - 1 {
             proposal.physical.forward(
@@ -563,7 +663,7 @@ impl NativeEagleExecutor {
                 None=>TokenId::try_from(id).context("Native EAGLE predicted token ID exceeds u32; export a supported target vocabulary")?,
             };
         }
-        proposal.tokens = TokenIds::from_owned_array(tokens);
+        proposal.tokens = PendingTokenIds::new(TokenIds::from_owned_array(tokens.publish()));
         Ok(proposal)
     }
 }
@@ -571,21 +671,64 @@ pub(crate) struct NativeEagleProposal<'e, 'c> {
     physical: RefMut<'e, EaglePhysical>,
     undo: Option<NativeEagleState>,
     replay_start: NativeEagleState,
-    tokens: TokenIds,
+    tokens: PendingTokenIds,
     target_origin: Arc<()>,
     target_identity: Option<[u8; 32]>,
     base: EagleTargetCursor,
     control: Option<&'c GenerationControl>,
     done: bool,
-    anchor_recycled: Option<Arc<ProcessorArray<f32>>>,
+    anchor_recycled: Option<crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>>,
+}
+struct NewEagleAnchorInputs {
+    anchor: PendingTokenIds,
+    fused: PendingProcessorArray<f32>,
+    recycled: PendingProcessorArray<f32>,
+}
+struct RetainedEagleAnchorInputs {
+    anchor: TokenIds,
+    fused: crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>,
+    recycled: crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>,
+}
+struct EagleAnchorParts {
+    anchor: TokenIds,
+    fused: crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>,
+    recycled: crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>,
+}
+// Private input types seal backing provenance without adding heap storage.
+trait EagleAnchorInputs {
+    const OWNERSHIP: EagleAnchorOwnership;
+    fn into_parts(self) -> EagleAnchorParts;
+}
+impl EagleAnchorInputs for NewEagleAnchorInputs {
+    const OWNERSHIP: EagleAnchorOwnership = EagleAnchorOwnership::New;
+    fn into_parts(self) -> EagleAnchorParts {
+        EagleAnchorParts {
+            anchor: self.anchor.publish(),
+            fused: crate::native_file_publication::NativeFileShared::completed(
+                self.fused.publish(),
+            ),
+            recycled: crate::native_file_publication::NativeFileShared::completed(
+                self.recycled.publish(),
+            ),
+        }
+    }
+}
+impl EagleAnchorInputs for RetainedEagleAnchorInputs {
+    const OWNERSHIP: EagleAnchorOwnership = EagleAnchorOwnership::Retained;
+    fn into_parts(self) -> EagleAnchorParts {
+        EagleAnchorParts {
+            anchor: self.anchor,
+            fused: self.fused,
+            recycled: self.recycled,
+        }
+    }
+}
+enum EagleAnchorOwnership {
+    New,
+    Retained,
 }
 impl NativeEagleProposal<'_, '_> {
-    fn begin_anchor(
-        &mut self,
-        anchor: TokenIds,
-        fused: Arc<ProcessorArray<f32>>,
-        recycled: Arc<ProcessorArray<f32>>,
-    ) -> anyhow::Result<()> {
+    fn begin_anchor<I: EagleAnchorInputs>(&mut self, inputs: I) -> anyhow::Result<()> {
         let descriptors = self.physical.scope.reserve_external(
             self.physical.cache_descriptors,
             ProcessorAllocationRole::SemanticState,
@@ -594,14 +737,19 @@ impl NativeEagleProposal<'_, '_> {
             self.physical.boundary_descriptors,
             ProcessorAllocationRole::SemanticState,
         )?;
-        self.anchor_recycled = Some(recycled.clone());
         self.physical.pending_cache_descriptors = Some(descriptors);
         self.physical.session.reset();
         self.physical.own_live_cache()?;
-        self.physical.current = NativeEagleState(Rc::new(EagleBoundary {
+        let graph = self.physical.head.capture_execution_state()?;
+        let EagleAnchorParts {
+            anchor,
+            fused,
+            recycled,
+        } = inputs.into_parts();
+        let candidate = NativeEagleState(Rc::new(EagleBoundary {
             artifact: self.physical.artifact,
             origin: self.physical.origin.clone(),
-            graph: self.physical.head.capture_execution_state()?,
+            graph,
             cache: self.physical.live_cache.clone(),
             history: anchor.clone(),
             anchor,
@@ -611,6 +759,22 @@ impl NativeEagleProposal<'_, '_> {
             _descriptors: boundary_descriptors,
             _portable_metadata: self.physical.current.0._portable_metadata.clone(),
         }));
+        let candidate = match I::OWNERSHIP {
+            EagleAnchorOwnership::New => {
+                let candidate = PendingEagleBoundary::new(candidate, self.physical.current.clone());
+                self.physical.validate(candidate.state())?;
+                candidate.publish()
+            }
+            EagleAnchorOwnership::Retained => {
+                // Accepted-prefix replay borrows previously created anchors;
+                // it creates no array/token backing and cannot retire them as
+                // fresh candidates merely because a later metadata check errs.
+                self.physical.validate(&candidate)?;
+                candidate
+            }
+        };
+        self.anchor_recycled = candidate.0.recycled.clone();
+        self.physical.current = candidate;
         Ok(())
     }
     pub(crate) fn tokens(&self) -> &TokenIds {
@@ -618,6 +782,7 @@ impl NativeEagleProposal<'_, '_> {
     }
     fn rollback(&mut self) -> anyhow::Result<()> {
         if let Some(undo) = self.undo.take() {
+            self.physical.current.retire_new_payloads(&undo);
             self.physical.restore(&undo)?;
         }
         self.done = true;
@@ -664,7 +829,11 @@ impl NativeEagleProposal<'_, '_> {
                 self.done = true;
                 return Ok(());
             }
-            self.begin_anchor(anchor, fused, recycled)?;
+            self.begin_anchor(RetainedEagleAnchorInputs {
+                anchor,
+                fused,
+                recycled,
+            })?;
             for step in 0..steps.0 {
                 let token = self.tokens[step];
                 self.physical.forward(
@@ -679,7 +848,9 @@ impl NativeEagleProposal<'_, '_> {
         self.done = true;
         Ok(())
     }
-    fn start_recycled(&self) -> anyhow::Result<Arc<ProcessorArray<f32>>> {
+    fn start_recycled(
+        &self,
+    ) -> anyhow::Result<crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>> {
         self.anchor_recycled.clone().context("Native EAGLE proposal lost its original target recycled anchor; abort and retry from a complete boundary")
     }
 }

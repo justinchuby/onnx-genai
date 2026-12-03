@@ -78,6 +78,7 @@ impl Engine {
         self.require_native_slot()?;
         let decoded = self.read_native_file(reader, limits)?;
         let history = self.admit_native_token_history(&decoded.tokens, &[])?;
+        let pending_history = crate::generation_payload::PendingTokenIds::new(history.clone());
         let report = NativeStateFileSummary {
             logical_tokens: decoded.tokens.len(),
             materialized_tokens: decoded.state.len(),
@@ -122,6 +123,8 @@ impl Engine {
             self.native_active_session = Some(id);
             self.evict_native_sessions(id);
         }
+        decoded.publication.commit();
+        drop(pending_history.publish());
         Ok(report)
     }
 
