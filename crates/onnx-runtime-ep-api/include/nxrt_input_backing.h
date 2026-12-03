@@ -6,8 +6,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define NXRT_INPUT_BACKING_API_VERSION 1u
-/* Obtain with OrtApi.GetExecutionProviderApi("nxrt.input_backing", 1, &api).
+#define NXRT_INPUT_BACKING_API_VERSION 2u
+/* Obtain with OrtApi.GetExecutionProviderApi("nxrt.input_backing", 2, &api).
  * Version 0 is namespace discovery: it returns the current table with a stable
  * readable uint32_t struct_size/version prefix. Read only that prefix until the
  * version and complete size are supported. An unknown version is an error in
@@ -62,6 +62,12 @@ typedef struct NxrtInputBackingApi {
   OrtStatus* (*retain_context_input)(const OrtKernelContext*, size_t, NxrtOwnedInputBacking**);
   OrtStatus* (*owned_info)(const NxrtOwnedInputBacking*, NxrtInputBackingInfo*);
   OrtStatus* (*same_context_input)(const OrtKernelContext*, size_t, const NxrtOwnedInputBacking*, uint32_t*);
+  /* On unproven device completion, revoke every possibly used registered
+   * original input before Compute returns. Idempotent, permanent, no quota
+   * request. An invocation-only input has no registered owner and is a no-op.
+   * Validates the positional owner, not the failed view geometry.
+   * All info/retain/same queries then fail; never retry by copying its bytes. */
+  OrtStatus* (*invalidate_context_input)(const OrtKernelContext*, size_t);
   OrtStatus* (*release)(NxrtOwnedInputBacking*);
 } NxrtInputBackingApi;
 #ifdef __cplusplus

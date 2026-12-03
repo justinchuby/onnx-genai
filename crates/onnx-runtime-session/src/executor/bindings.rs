@@ -2373,6 +2373,9 @@ impl Executor {
                 }
             }
         }
+        for binding in bindings.iter() {
+            binding.require_usable()?;
+        }
         for (binding_index, binding) in bindings.iter_mut().enumerate() {
             let ptr = binding.buffer_mut().as_mut_ptr();
             let input_name = binding.input_name();

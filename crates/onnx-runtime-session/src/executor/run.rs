@@ -61,6 +61,9 @@ impl Executor {
         &mut self,
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceValidationSubmission> {
+        for binding in bindings.iter() {
+            binding.require_usable()?;
+        }
         self.resolve_awaiting_validation()?;
         self.workspace_completion = WorkspaceCompletion::Pending;
         let registration = self

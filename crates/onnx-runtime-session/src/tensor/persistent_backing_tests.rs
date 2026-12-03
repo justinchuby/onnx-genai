@@ -524,3 +524,100 @@ fn borrowed_views_follow_permutation_without_cloning_until_native_retain() {
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
 }
+
+#[test]
+fn completion_invalidation_is_shared_permanent_and_refuses_safe_access() {
+    let Fixture {
+        mut binding,
+        memory,
+        manager,
+        books,
+        observed,
+    } = fixture();
+    let owner = binding.retain_input_backing().unwrap();
+    let clone = owner.clone();
+    let identity = owner.identity();
+    assert!(owner.completion_is_valid());
+    clone.invalidate_completion();
+    assert!(!owner.completion_is_valid());
+    assert_eq!(clone.identity(), identity);
+    let assert_quarantined = |error: SessionError| {
+        let message = error.to_string();
+        assert!(message.contains("quarantined"), "{message}");
+        assert!(message.contains("replacement binding"), "{message}");
+    };
+    assert_quarantined(binding.write_bytes(0, &[1]).unwrap_err());
+    assert_quarantined(binding.read_bytes().unwrap_err());
+    assert_quarantined(binding.read_bytes_into(&mut [0]).unwrap_err());
+    assert_quarantined(binding.retain_input_backing().unwrap_err());
+    let mut scratch = binding.allocator.allocate(16, 64).unwrap();
+    assert_quarantined(binding.snapshot_device_into(&mut scratch, 1).unwrap_err());
+    assert_quarantined(binding.restore_device_from(&scratch, 1).unwrap_err());
+    binding.allocator.deallocate(scratch).unwrap();
+    memory.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 64);
+    drop(binding);
+    drop(clone);
+    drop(owner);
+    assert_eq!(
+        books.used(Tier::Host),
+        64,
+        "unproven completion must not refund the original grant"
+    );
+    assert_eq!(manager.process_used(Tier::Host), 64);
+    assert_eq!(
+        observed.deallocations.load(Ordering::SeqCst),
+        1,
+        "only unrelated scratch was deallocated"
+    );
+}
+
+#[test]
+fn device_producers_reject_quarantined_destination_before_dispatch() {
+    let Fixture {
+        mut binding,
+        memory,
+        manager,
+        books,
+        ..
+    } = fixture();
+    let owner = binding.retain_input_backing().unwrap();
+    owner.invalidate_completion();
+    let mut producer_spec = spec();
+    producer_spec.input_name = "producer".into();
+    producer_spec.dtype = DataType::Uint32;
+    producer_spec.physical_shape = vec![16];
+    producer_spec.logical_shape = vec![16];
+    let producer =
+        DeviceIoBinding::allocate(Arc::clone(&binding.allocator), producer_spec).unwrap();
+    let assert_quarantined = |error: SessionError| {
+        assert!(error.to_string().contains("quarantined"), "{error}");
+    };
+    assert_quarantined(producer.device_argmax(1, 1, &mut binding).unwrap_err());
+    assert_quarantined(
+        producer
+            .device_token_writer(&binding, None, &producer, &producer, 1, 0, 1, 0)
+            .unwrap_err(),
+    );
+    assert_quarantined(
+        producer
+            .device_token_writer(&producer, Some(&binding), &producer, &producer, 1, 0, 1, 0)
+            .unwrap_err(),
+    );
+    assert_quarantined(
+        producer
+            .device_token_writer(&producer, None, &binding, &producer, 1, 0, 1, 0)
+            .unwrap_err(),
+    );
+    assert_quarantined(
+        producer
+            .device_token_writer(&producer, None, &producer, &binding, 1, 0, 1, 0)
+            .unwrap_err(),
+    );
+    drop(producer);
+    drop(binding);
+    drop(owner);
+    memory.trim_idle(u64::MAX).unwrap();
+    assert_eq!(books.used(Tier::Host), 64);
+    assert_eq!(manager.process_used(Tier::Host), 64);
+}
