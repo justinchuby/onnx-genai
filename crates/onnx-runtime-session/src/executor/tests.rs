@@ -6294,6 +6294,7 @@ fn inference_session_fallback_workspace_grows_retries_and_reuses() {
         model_metadata: crate::ModelMetadata::default(),
         exec,
         decode_inline_exec: None,
+        sibling_storage: None,
         verify_exec: None,
         ep_context_config: crate::EpContextDumpConfig::default(),
     };
@@ -6426,6 +6427,7 @@ fn prepared_session_reprepares_workspace_when_execution_rebuckets() {
         model_metadata: crate::ModelMetadata::default(),
         exec,
         decode_inline_exec: None,
+        sibling_storage: None,
         verify_exec: None,
         ep_context_config: crate::EpContextDumpConfig::default(),
     };
@@ -13646,7 +13648,7 @@ fn decode_inline_sibling_is_byte_exact_with_scan_and_preserves_state() {
     const W: usize = 3;
     let mut main = build_main_exec(recurrent_state_graph());
     let mut sib = main
-        .build_decode_inline_sibling()
+        .build_decode_inline_sibling(None)
         .unwrap()
         .expect("recurrent single-trip Scan must yield a decode-inline sibling");
 
@@ -13729,7 +13731,7 @@ fn decode_inline_sibling_preserves_persistent_state_across_prefill_handoff() {
 
     // Handoff: prefill on main, decode on the sibling — same persistent buffer.
     let mut main = build_main_exec(recurrent_state_graph());
-    let mut sib = main.build_decode_inline_sibling().unwrap().unwrap();
+    let mut sib = main.build_decode_inline_sibling(None).unwrap().unwrap();
     let mut binding = main
         .allocate_device_binding(
             "past_state".into(),
@@ -13769,7 +13771,7 @@ fn decode_inline_sibling_preserves_persistent_state_across_prefill_handoff() {
 #[test]
 fn decode_inline_sibling_preserves_state_output_order_and_resolves_shapes() {
     let main = build_main_exec(recurrent_state_graph());
-    let sib = main.build_decode_inline_sibling().unwrap().unwrap();
+    let sib = main.build_decode_inline_sibling(None).unwrap().unwrap();
 
     let main_out_names: Vec<_> = main
         .graph
@@ -13824,7 +13826,7 @@ fn decode_inline_sibling_none_for_dense_graph() {
 
     let main = build_main_exec(g);
     assert!(
-        main.build_decode_inline_sibling().unwrap().is_none(),
+        main.build_decode_inline_sibling(None).unwrap().is_none(),
         "a dense decoder must not build a decode-inline sibling"
     );
 }

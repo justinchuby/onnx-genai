@@ -35,14 +35,14 @@ citations below retain the source revisions where each implementation was
 reviewed; a refreshed route inventory does not itself prove complete behavioral
 parity. The patch and its hash are recorded with asset provenance.
 
-Start `nxrt serve MODEL` and open `http://127.0.0.1:8080/`.
+Start `onnx-genai serve MODEL` and open `http://127.0.0.1:8080/`.
 Node/npm and network access are not needed to build the Rust server or use its UI.
 The removed `run` REPL has no alias or migration shim. `generate`, `transcribe`,
 model inspection, profiling and command-line streaming remain available.
 
 ## API keys
 
-Authentication is optional. Start with `nxrt serve MODEL --api-key-file keys.txt`;
+Authentication is optional. Start with `onnx-genai serve MODEL --api-key-file keys.txt`;
 the UTF-8 file contains one key per line, with blank lines and lines starting
 with `#` ignored. `--api-key` accepts comma-separated CSV and may be repeated.
 The upstream environment variables `LLAMA_API_KEY` and `LLAMA_ARG_API_KEY_FILE`
@@ -88,7 +88,8 @@ the configured key count; it does not contain credentials or their digests.
 | GET | `/models/sse` | Model status, actual per-file download progress, pause/failure and removal events |
 | POST | `/models/load`, `/models/unload` | Configured and cached model IDs; cache mode also supports pausing downloads |
 | POST, DELETE | `/models` | Opt-in bounded Hugging Face nxrt-package download, resume and deletion |
-| GET, POST | `/tools`, `/cors-proxy` | Outside scope: execution and MCP transport belong to an external harness |
+| GET | `/tools` | Read-only disabled-capability discovery returns 403 for the official UI; API-key admission applies and no tools execute |
+| POST; GET, POST | `/tools`; `/cors-proxy` | Outside scope: execution and MCP transport belong to an external harness |
 | GET, POST | `/lora-adapters` | Model-bound declared catalog and atomic default scale replacement; request `lora` overrides execute actual adapter weights |
 | GET | `/slots` | Actual serial Native slot status; model/autoload selection and fail-on-busy polling |
 | POST | `/slots/{id_slot}?action=save\|restore\|erase` | Owner-thread state actions under opt-in bounded `--slot-save-path`; nxrt state file encoding |
@@ -928,7 +929,12 @@ parity. These upstream capabilities remain incomplete:
 - Video decision inputs, broader audio codecs and additional DSP operations/conventions,
   joint/packed decision heads and shared generation/decision entry points.
 - Device-state/multi-sequence slot persistence; arbitrary GGUF/PEFT LoRA imports and device-fused LoRA.
-- Bare GGUF executable graph import remains incomplete. Cache-only filename quant/shard
+- Bare GGUF executable import supports the explicitly declared dense causal RMS/SwiGLU
+  Native CPU recipe and admitted tensor/tokenizer products. See [bare GGUF import](BARE_GGUF_IMPORT.md)
+  for immutable source preparation, required Host/Disk authority, cache ownership and
+  cancellation/publication boundaries. Additional architectures/tensor roles, GPU, MoE,
+  sliding/rotary modes, combined LoRA and actual cross-filesystem acceptance remain open.
+  Cache-only filename quant/shard
   selection and selective sidecar management are implemented separately; see
   [managed models](MODEL_MANAGEMENT.md#gguf-filename-selection-and-sidecars) for
   their execution boundary, quotas and durable transaction scope.
@@ -938,8 +944,9 @@ parity. These upstream capabilities remain incomplete:
   See [inference metadata](genai/MODEL_METADATA.md#components-and-graph).
   Hugging Face nxrt-package download, resume and deletion are supported. Explicit
   `repository:variant` selection supports authored model-package variants,
-  including selective installation and shared tokenizer assets; this does not
-  infer an executable graph from a bare GGUF repository.
+  including selective installation and shared tokenizer assets. That package-variant
+  selector does not itself infer a graph; bare-file execution uses the separately
+  admitted recipe/source preparation path described above.
   The canonical loader retains all GGUF metadata wire types through
   `GgufIndex.metadata` and `GgufViews.metadata`, including bounded borrowed
   scalar/string arrays. Keeping the admitted header alive keeps its strings
@@ -953,15 +960,16 @@ parity. These upstream capabilities remain incomplete:
   reads. It owns the parsed immutable model and cached facts after the input
   bytes are dropped. Memory construction does not infer legacy EOS spellings;
   new packages declare their numeric special-token facts separately. This
-  input API is a prerequisite; GGML vocabulary conversion and raw GGUF graph
-  admission remain separate work.
+  input API remains distinct from the raw GGML vocabulary and graph-recipe
+  admission products used by the supported bare-file import path.
   Schema `v1.23` additionally resolves an explicitly declared
   `gguf_hugging_face_json` tokenizer artifact through the real Native/ORT,
   server and CLI asset paths. It scans the canonical GGUF header and loads
   `tokenizer.huggingface.json` without creating a temporary file. Native CPU
   generation and HTTP tokenization/completion match standalone JSON after
-  source removal. This format does not implement `tokenizer.ggml.*` profiles
-  or bare GGUF graph import; header/third-party construction allocation
+  source removal. This embedded-JSON format does not itself implement
+  `tokenizer.ggml.*` conversion or graph import; the supported bare-file path
+  admits those products separately. Header/third-party construction allocation
   accounting remains qualified. See [tokenizer sources](genai/MODEL_METADATA.md#tokenizer-source-representations).
 
 `/v1/systemone` executes text/structured-state decision profiles, with explicit

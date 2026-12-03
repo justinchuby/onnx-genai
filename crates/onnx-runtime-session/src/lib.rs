@@ -43,6 +43,8 @@ pub use onnx_runtime_ep_api::DeviceBuffer;
 pub use onnx_runtime_ep_api::DeviceGraphSlot;
 pub use onnx_runtime_ep_api::WorkspaceRequirement;
 pub use workspace::{WorkspaceBounds, WorkspacePreparationReport};
+mod sibling_storage;
+pub use sibling_storage::{HostExecutorFunding, SiblingStoragePolicy};
 mod cpu_workers;
 mod node_execution_state;
 pub use node_execution_state::{NodeExecutionStateGraphStep, NodeExecutionStatePath};
@@ -58,6 +60,24 @@ pub use tensor::{
 };
 /// Device-bound graph outputs, stored inline for the common fixed-output case.
 pub type DeviceBindingOutputs = smallvec::SmallVec<[Option<Tensor>; 16]>;
+
+/// Which primary-executor container currently retains a managed buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionBufferStorage {
+    Resident,
+    Shared,
+}
+/// A partial, borrowed observation of one primary-executor buffer handle.
+/// Aliases may report the same identity. Buffer bytes are capacity, not a quota
+/// charge; only the process manager can report actual accounting/lifecycle.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionBufferAllocation<'a> {
+    pub value: onnx_runtime_ir::ValueId,
+    pub name: Option<&'a str>,
+    pub allocation: onnx_runtime_memory_api::AllocationIdentity,
+    pub buffer_bytes: usize,
+    pub storage: SessionBufferStorage,
+}
 
 mod epcontext;
 mod executor;
@@ -621,6 +641,7 @@ impl ExecutionProviderOrder {
 }
 
 struct SessionExecutionConfig {
+    sibling_storage: Option<SiblingStoragePolicy>,
     providers: ExecutionProviderOrder,
     fallback_provider: Option<Provider>,
     execution_resources: Option<std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
@@ -629,6 +650,7 @@ struct SessionExecutionConfig {
 /// Builder for advanced session configuration (§20.6).
 #[derive(Default)]
 pub struct SessionBuilder {
+    sibling_storage: Option<SiblingStoragePolicy>,
     model_path: Option<PathBuf>,
     model_bytes: Option<Vec<u8>>,
     model_graph: Option<(
@@ -650,6 +672,13 @@ pub struct SessionBuilder {
 }
 
 impl SessionBuilder {
+    /// Select actual Host funding for optional executor header backing. Managed
+    /// Engine callers must supply their existing Host/process capability.
+    pub fn sibling_executor_storage(mut self, policy: SiblingStoragePolicy) -> Self {
+        self.sibling_storage = Some(policy);
+        self
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -1029,6 +1058,7 @@ impl SessionBuilder {
             ep_context_config,
             model_metadata,
             SessionExecutionConfig {
+                sibling_storage: self.sibling_storage,
                 providers,
                 fallback_provider: self.fallback_execution_provider,
                 execution_resources: self.execution_resources,
@@ -1366,10 +1396,11 @@ pub struct InferenceSession {
     /// bodies are inlined into the parent graph (Inc-1b PR-2). Built lazily and
     /// only when [`InferenceSession::enable_decode_inline`] is called on a model
     /// that is on the hybrid single-trip Scan path; `None` otherwise (the
-    /// default), so an ordinary session is byte-identical and pays nothing. It
+    /// default), so no sibling heap backing or header grant exists until an
+    /// eligible plan is actually built. It
     /// shares `exec`'s `Arc<WeightStore>` and `Arc<dyn ExecutionProvider>`, so a
     /// decode step routed to it binds the identical persistent state buffers.
-    decode_inline_exec: Option<executor::Executor>,
+    decode_inline_exec: Option<sibling_storage::OwnedSibling>,
     /// Verify-dedicated sibling executor for native MTP self-speculative decode
     /// (built lazily by [`InferenceSession::enable_verify_sibling`]). Runs the
     /// fixed M=k+1 verify forward with its OWN interior device-buffer arena so
@@ -1380,12 +1411,13 @@ pub struct InferenceSession {
     /// identical persistent external KV/recurrent-state buffers; it drives the
     /// EP's [`DeviceGraphSlot::Verify`] slot, independent of `exec`'s `Primary`
     /// M=1 decode graph. `None` (the default) for every non-MTP session, so an
-    /// ordinary session is byte-identical and pays nothing.
-    verify_exec: Option<executor::Executor>,
+    /// ordinary session has no sibling heap backing or header grant.
+    verify_exec: Option<sibling_storage::OwnedSibling>,
     /// EPContext dump config parsed from the `ep.context_*` session options
     /// (§21.4). Drives [`InferenceSession::export_ep_context`]; disabled by
     /// default so an ordinary session never touches the dump path.
     ep_context_config: EpContextDumpConfig,
+    sibling_storage: Option<SiblingStoragePolicy>,
 }
 
 fn io_meta(graph: &onnx_runtime_ir::Graph, values: &[onnx_runtime_ir::ValueId]) -> Vec<IoMeta> {
@@ -1474,6 +1506,7 @@ impl InferenceSession {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                sibling_storage: None,
                 providers: ExecutionProviderOrder::new(executor::auto_detect_cpu_ep()?),
                 fallback_provider: None,
                 execution_resources: None,
@@ -1526,6 +1559,7 @@ impl InferenceSession {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                sibling_storage: None,
                 providers,
                 fallback_provider: fallback,
                 execution_resources: None,
@@ -1542,6 +1576,7 @@ impl InferenceSession {
         execution: SessionExecutionConfig,
     ) -> Result<Self> {
         let SessionExecutionConfig {
+            sibling_storage,
             providers,
             fallback_provider,
             execution_resources,
@@ -1622,6 +1657,7 @@ impl InferenceSession {
             model_metadata,
             exec,
             decode_inline_exec: None,
+            sibling_storage,
             verify_exec: None,
             ep_context_config,
         })
@@ -1630,6 +1666,17 @@ impl InferenceSession {
     /// Start a configuration builder.
     pub fn builder() -> SessionBuilder {
         SessionBuilder::new()
+    }
+
+    /// Visit directly managed resident/shared primary-executor handles without
+    /// allocating a collection. This is not a complete arena/kernel/provider or
+    /// sibling-executor inventory. Borrowed/unmanaged handles are omitted; do
+    /// not infer an allocation's absence or residency solely from this view.
+    pub fn visit_primary_managed_buffers<'a>(
+        &'a self,
+        mut visitor: impl FnMut(SessionBufferAllocation<'a>),
+    ) {
+        self.exec.visit_primary_managed_buffers(&mut visitor);
     }
 
     /// Run inference with named inputs, returning the graph outputs in order.
@@ -1846,7 +1893,9 @@ impl InferenceSession {
     /// (an inlineable single-trip recurrent `Scan`) is the only gate.
     pub fn enable_decode_inline(&mut self) -> Result<bool> {
         if self.decode_inline_exec.is_none() {
-            self.decode_inline_exec = self.exec.build_decode_inline_sibling()?;
+            self.decode_inline_exec = self
+                .exec
+                .build_decode_inline_sibling(self.sibling_storage.as_ref())?;
         }
         Ok(self.decode_inline_exec.is_some())
     }
@@ -1871,7 +1920,7 @@ impl InferenceSession {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
-        let exec = self.decode_inline_exec.as_mut().ok_or_else(|| {
+        let exec = self.decode_inline_exec.as_deref_mut().ok_or_else(|| {
             SessionError::Internal(
                 "decode-inline executor requested but not built; call enable_decode_inline first"
                     .into(),
@@ -1888,7 +1937,7 @@ impl InferenceSession {
         inputs: &[(&str, HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
-        let exec = self.decode_inline_exec.as_mut().ok_or_else(|| SessionError::Internal("decode-inline scoped Host executor is not built; call enable_decode_inline before selecting this entry point".into()))?;
+        let exec = self.decode_inline_exec.as_deref_mut().ok_or_else(|| SessionError::Internal("decode-inline scoped Host executor is not built; call enable_decode_inline before selecting this entry point".into()))?;
         exec.run_scoped_host_inputs_with_device_bindings(inputs, bindings)
     }
 
@@ -1908,7 +1957,7 @@ impl InferenceSession {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceGraphCaptureResult> {
-        let exec = self.decode_inline_exec.as_mut().ok_or_else(|| {
+        let exec = self.decode_inline_exec.as_deref_mut().ok_or_else(|| {
             SessionError::Internal(
                 "decode-inline capture requested but no sibling built; call enable_decode_inline first"
                     .into(),
@@ -1927,7 +1976,7 @@ impl InferenceSession {
         &mut self,
         bindings: &mut [DeviceIoBinding],
     ) -> Result<bool> {
-        let exec = self.decode_inline_exec.as_mut().ok_or_else(|| {
+        let exec = self.decode_inline_exec.as_deref_mut().ok_or_else(|| {
             SessionError::Internal(
                 "decode-inline replay requested but no sibling built; call enable_decode_inline first"
                     .into(),
@@ -1944,7 +1993,7 @@ impl InferenceSession {
     /// clears the sibling executor's host-side capture schedule so it re-warms
     /// rather than replaying a stale graph.
     pub fn reset_decode_inline_device_graph(&mut self) -> Result<bool> {
-        match self.decode_inline_exec.as_mut() {
+        match self.decode_inline_exec.as_deref_mut() {
             Some(exec) => exec.reset_device_graph(),
             None => Ok(false),
         }
@@ -1957,7 +2006,7 @@ impl InferenceSession {
     /// capture-engagement test.
     pub fn decode_inline_captured_graph_segment_count(&self) -> usize {
         self.decode_inline_exec
-            .as_ref()
+            .as_deref()
             .map(executor::Executor::captured_segment_count)
             .unwrap_or(0)
     }
@@ -1968,7 +2017,7 @@ impl InferenceSession {
     /// sibling.
     pub fn decode_inline_capture_segmentation(&self) -> &[CaptureDecline] {
         self.decode_inline_exec
-            .as_ref()
+            .as_deref()
             .map(executor::Executor::capture_segmentation)
             .unwrap_or(&[])
     }
@@ -1984,7 +2033,9 @@ impl InferenceSession {
     /// executor is left byte-identical.
     pub fn enable_verify_sibling(&mut self) -> Result<bool> {
         if self.verify_exec.is_none() {
-            let mut sibling = self.exec.build_verify_sibling()?;
+            let mut sibling = self
+                .exec
+                .build_verify_sibling(self.sibling_storage.as_ref())?;
             sibling.pin_fixed_capacity_kv_capture_symbols();
             self.verify_exec = Some(sibling);
         }
@@ -2006,7 +2057,7 @@ impl InferenceSession {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
-        let exec = self.verify_exec.as_mut().ok_or_else(|| {
+        let exec = self.verify_exec.as_deref_mut().ok_or_else(|| {
             SessionError::Internal(
                 "verify sibling requested but not built; call enable_verify_sibling first".into(),
             )
@@ -2025,7 +2076,7 @@ impl InferenceSession {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceGraphCaptureResult> {
-        let exec = self.verify_exec.as_mut().ok_or_else(|| {
+        let exec = self.verify_exec.as_deref_mut().ok_or_else(|| {
             SessionError::Internal(
                 "verify sibling capture requested but no sibling built; call enable_verify_sibling first".into(),
             )
@@ -2041,7 +2092,7 @@ impl InferenceSession {
         &mut self,
         bindings: &mut [DeviceIoBinding],
     ) -> Result<bool> {
-        let exec = self.verify_exec.as_mut().ok_or_else(|| {
+        let exec = self.verify_exec.as_deref_mut().ok_or_else(|| {
             SessionError::Internal(
                 "verify sibling replay requested but no sibling built; call enable_verify_sibling first".into(),
             )
@@ -2052,7 +2103,7 @@ impl InferenceSession {
     /// Invalidate the verify-dedicated sibling's installed device graph. A no-op
     /// returning `false` when no sibling has been built.
     pub fn reset_verify_sibling_device_graph(&mut self) -> Result<bool> {
-        match self.verify_exec.as_mut() {
+        match self.verify_exec.as_deref_mut() {
             Some(exec) => exec.reset_device_graph(),
             None => Ok(false),
         }
@@ -2062,7 +2113,7 @@ impl InferenceSession {
     /// verify-sibling capture (`0` when no sibling or nothing captured).
     pub fn verify_sibling_captured_graph_segment_count(&self) -> usize {
         self.verify_exec
-            .as_ref()
+            .as_deref()
             .map(executor::Executor::captured_segment_count)
             .unwrap_or(0)
     }
@@ -2255,10 +2306,10 @@ impl InferenceSession {
     /// correctness argument. A growing/paged KV decoder must NOT call this.
     pub fn pin_fixed_capacity_kv_capture_symbols(&mut self) -> usize {
         let mut pinned = self.exec.pin_fixed_capacity_kv_capture_symbols();
-        if let Some(inline) = self.decode_inline_exec.as_mut() {
+        if let Some(inline) = self.decode_inline_exec.as_deref_mut() {
             pinned += inline.pin_fixed_capacity_kv_capture_symbols();
         }
-        if let Some(verify) = self.verify_exec.as_mut() {
+        if let Some(verify) = self.verify_exec.as_deref_mut() {
             pinned += verify.pin_fixed_capacity_kv_capture_symbols();
         }
         pinned
@@ -2604,6 +2655,7 @@ mod device_binding_tests {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
                 fallback_provider: None,
                 execution_resources: None,
@@ -2687,6 +2739,7 @@ mod device_binding_tests {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
                 fallback_provider: None,
                 execution_resources: None,
@@ -2800,6 +2853,7 @@ mod device_binding_tests {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
                 fallback_provider: None,
                 execution_resources: None,
@@ -2962,6 +3016,7 @@ mod device_binding_tests {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
                 fallback_provider: None,
                 execution_resources: None,
