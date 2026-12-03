@@ -60,6 +60,8 @@ pub(crate) mod ranking;
 mod sessions;
 pub(crate) mod slots;
 mod speech;
+mod speech_request;
+mod speech_sampling;
 pub(crate) mod transports;
 
 pub(crate) use admin::prometheus_metrics;

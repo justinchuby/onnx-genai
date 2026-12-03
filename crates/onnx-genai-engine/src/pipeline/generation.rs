@@ -1307,43 +1307,6 @@ pub(crate) fn run_declared_generation(
         assert_streams_agree(output_name, &token_ids, core.committed_tokens())?;
     }
 
-    /// Materialize exactly once while rollback remains possible. This owner is
-    /// carried through semantic commit into the returned result.
-    fn prepare_generation_token_output(
-        runtime: &WorkflowRuntime,
-        values: &super::PipelineTensors,
-        row_outputs: &std::collections::BTreeMap<String, Vec<String>>,
-        scope: &crate::ProcessorAllocationScope,
-    ) -> anyhow::Result<crate::TokenIds> {
-        let output = runtime
-            .workflow_spec()
-            .outputs
-            .iter()
-            .find(|(_, output)| output.role == onnx_genai_metadata::WorkflowOutputRole::Tokens)
-            .map(|(name, _)| name)
-            .context("generation requires one package output with role: tokens")?;
-        let mut rows = row_outputs
-            .get(output)
-            .into_iter()
-            .flatten()
-            .filter_map(|name| values.get(name));
-        let first = rows.next();
-        anyhow::ensure!(
-            rows.next().is_none(),
-            "generation cannot flatten multi-row ragged output '{output}'; consume semantic row streams with the tensor workflow API instead"
-        );
-        let value = values
-            .get(output)
-            .or(first)
-            .with_context(|| format!("the workflow did not emit tokens output '{output}'"))?;
-        crate::TokenIds::from_i64_value(
-            scope.clone(),
-            value,
-            output,
-            crate::ProcessorAllocationRole::Output,
-        )
-    }
-
     // Why the loop stopped, from whatever knows: a decode core that reached a
     // stop, or the interpreter's own record of whether the liveness predicate
     // ended the loop. Reporting `MaxTokens` unconditionally would tell a caller
@@ -1425,6 +1388,43 @@ pub(crate) fn run_declared_generation(
         logprobs,
         budget_cap: None,
     })
+}
+
+/// Materialize exactly once while rollback remains possible. This owner is
+/// carried through semantic commit into the returned result.
+pub(super) fn prepare_generation_token_output(
+    runtime: &WorkflowRuntime,
+    values: &super::PipelineTensors,
+    row_outputs: &std::collections::BTreeMap<String, Vec<String>>,
+    scope: &crate::ProcessorAllocationScope,
+) -> anyhow::Result<crate::TokenIds> {
+    let output = runtime
+        .workflow_spec()
+        .outputs
+        .iter()
+        .find(|(_, output)| output.role == onnx_genai_metadata::WorkflowOutputRole::Tokens)
+        .map(|(name, _)| name)
+        .context("generation requires one package output with role: tokens")?;
+    let mut rows = row_outputs
+        .get(output)
+        .into_iter()
+        .flatten()
+        .filter_map(|name| values.get(name));
+    let first = rows.next();
+    anyhow::ensure!(
+        rows.next().is_none(),
+        "generation cannot flatten multi-row ragged output '{output}'; consume semantic row streams with the tensor workflow API instead"
+    );
+    let value = values
+        .get(output)
+        .or(first)
+        .with_context(|| format!("the workflow did not emit tokens output '{output}'"))?;
+    crate::TokenIds::from_i64_value(
+        scope.clone(),
+        value,
+        output,
+        crate::ProcessorAllocationRole::Output,
+    )
 }
 
 /// Generate through a decode core executing the package's declared loop.

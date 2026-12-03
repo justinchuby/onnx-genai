@@ -128,9 +128,23 @@ fn invoked_components(
 
 /// Only SSA aliases of an actual delegated selection may feed generation.
 /// Graph operators are opaque: their names/topology never prove token identity.
+#[derive(Debug, Clone, Copy)]
+enum SelectionEdgeMode {
+    TokenIdentity,
+    MediaDependency,
+}
+
 fn validate_selection_outputs(
     workflow: &WorkflowSpec,
     policies: &std::collections::BTreeSet<String>,
+) -> anyhow::Result<()> {
+    validate_selection_edges(workflow, policies, SelectionEdgeMode::TokenIdentity)
+}
+
+fn validate_selection_edges(
+    workflow: &WorkflowSpec,
+    policies: &std::collections::BTreeSet<String>,
+    mode: SelectionEdgeMode,
 ) -> anyhow::Result<()> {
     use onnx_genai_metadata::{WorkflowOutputRole, WorkflowStep};
     type Owned = std::collections::BTreeSet<String>;
@@ -141,14 +155,20 @@ fn validate_selection_outputs(
         policies: &Owned,
         validate: bool,
         emits: &mut usize,
+        mode: SelectionEdgeMode,
     ) -> anyhow::Result<Owned> {
         for step in steps {
             match step {
                 WorkflowStep::Invoke {
-                    component, outputs, ..
+                    component,
+                    inputs,
+                    outputs,
+                    ..
                 } => {
+                    let transformed = matches!(mode, SelectionEdgeMode::MediaDependency)
+                        && inputs.values().any(|value| owned.contains(value));
                     for (port, value) in outputs {
-                        if policies.contains(component) && port == "token" {
+                        if (policies.contains(component) && port == "token") || transformed {
                             owned.insert(value.clone());
                         } else {
                             owned.remove(value);
@@ -156,7 +176,7 @@ fn validate_selection_outputs(
                     }
                 }
                 WorkflowStep::Sequence { steps } => {
-                    owned = walk(steps, owned, workflow, policies, validate, emits)?
+                    owned = walk(steps, owned, workflow, policies, validate, emits, mode)?
                 }
                 WorkflowStep::Loop {
                     setup,
@@ -164,7 +184,7 @@ fn validate_selection_outputs(
                     carried,
                     ..
                 } => {
-                    owned = walk(setup, owned, workflow, policies, validate, emits)?;
+                    owned = walk(setup, owned, workflow, policies, validate, emits, mode)?;
                     let initial = carried
                         .iter()
                         .map(|carry| {
@@ -190,7 +210,7 @@ fn validate_selection_outputs(
                                 body.remove(cell);
                             }
                         }
-                        let next = walk(steps, body, workflow, policies, false, emits)?;
+                        let next = walk(steps, body, workflow, policies, false, emits, mode)?;
                         let refined = carried
                             .iter()
                             .map(|carry| {
@@ -213,7 +233,7 @@ fn validate_selection_outputs(
                             body.remove(cell);
                         }
                     }
-                    walk(steps, body, workflow, policies, validate, emits)?;
+                    walk(steps, body, workflow, policies, validate, emits, mode)?;
                     for (cell, belongs) in invariant {
                         if belongs {
                             owned.insert(cell);
@@ -239,6 +259,7 @@ fn validate_selection_outputs(
                                 policies,
                                 validate,
                                 emits,
+                                mode,
                             )?,
                         );
                     }
@@ -252,6 +273,7 @@ fn validate_selection_outputs(
                                 policies,
                                 validate,
                                 emits,
+                                mode,
                             )
                         })
                         .transpose()?;
@@ -279,14 +301,17 @@ fn validate_selection_outputs(
                 } => {}
                 WorkflowStep::Emit { value, output, .. }
                     if validate
-                        && workflow
-                            .outputs
-                            .get(output)
-                            .is_some_and(|o| o.role == WorkflowOutputRole::Tokens) =>
+                        && workflow.outputs.get(output).is_some_and(|o| {
+                            o.role
+                                == match mode {
+                                    SelectionEdgeMode::TokenIdentity => WorkflowOutputRole::Tokens,
+                                    SelectionEdgeMode::MediaDependency => WorkflowOutputRole::Audio,
+                                }
+                        }) =>
                 {
                     anyhow::ensure!(
                         owned.contains(value),
-                        "runtime token-policy cannot own generation output '{output}' from value '{value}': a graph-owned or mixed-branch selection reaches this emit; delegate every final selection edge explicitly instead of inferring graph operator identity"
+                        "runtime token-policy cannot own {mode:?} output '{output}' from value '{value}': a graph-owned or mixed-branch selection reaches this emit; author the actual selected-token edge and every downstream media transformation explicitly"
                     );
                     *emits = emits
                         .checked_add(1)
@@ -305,9 +330,10 @@ fn validate_selection_outputs(
         policies,
         true,
         &mut emits,
+        mode,
     )?;
     anyhow::ensure!(
-        emits > 0,
+        !matches!(mode, SelectionEdgeMode::TokenIdentity) || emits > 0,
         "runtime token-policy has no generation-token emit supplied by its invoked selections; declare the final token output boundary"
     );
     Ok(())
@@ -2992,6 +3018,352 @@ graph {{name: "explicit_other_vocabulary"
                 );
                 assert!(format!("{error:#}").contains("mixed-branch"), "{error:#}");
             }
+        }
+    }
+}
+
+/// Run the same admitted token-policy host while retaining all authored media
+/// outputs. Selection and output validation stay inside the interpreter turn.
+pub(crate) fn run_structured_generation(
+    runtime: &super::WorkflowRuntime,
+    request: PipelineGenerateRequest,
+    scope: ProcessorAllocationScope,
+) -> anyhow::Result<super::PipelineOutputs> {
+    let options = &request.request.options;
+    options
+        .validate()
+        .map_err(crate::ProcessorConfigurationError::classify)?;
+    if options.top_logprobs.is_some()
+        || options.num_speculative_tokens.is_some()
+        || options.speculative_mode.is_some()
+    {
+        return Err(crate::ProcessorConfigurationError::classify(
+            anyhow::anyhow!(
+                "structured generation returns declared workflow outputs, not a probability report or speculative execution product; omit top_logprobs/num_speculative_tokens/speculative_mode or use the corresponding declared generation API"
+            ),
+        ));
+    }
+    let tokenizer = runtime.package_tokenizer();
+    let policies = declared_policies(runtime.workflow_spec())?;
+    if policies.len() > 1 {
+        return Err(crate::ProcessorConfigurationError::classify(
+            anyhow::anyhow!(
+                "structured generation has {} delegated token policies; this request supplies one sampling/history policy, so author one causal selection stream or an explicit per-policy control contract instead of sharing its RNG and history across independent samplers",
+                policies.len()
+            ),
+        ));
+    }
+    if policies.is_empty() {
+        require_hostable_controls(
+            &request.request.options,
+            false,
+            crate::RuntimeSamplingUnavailableReason::GraphOwnedSampler,
+        )?;
+        let o = &request.request.options;
+        let defaults = GenerateOptions::default();
+        let unsupported = [
+            ("temperature", o.temperature != defaults.temperature),
+            ("top_k", o.top_k != defaults.top_k),
+            ("top_p", o.top_p != defaults.top_p),
+            ("seed", o.seed.is_some()),
+            (
+                "repetition_penalty",
+                o.repetition_penalty != defaults.repetition_penalty,
+            ),
+            (
+                "frequency_penalty",
+                o.frequency_penalty != defaults.frequency_penalty,
+            ),
+            (
+                "presence_penalty",
+                o.presence_penalty != defaults.presence_penalty,
+            ),
+            ("penalty_window", o.penalty_window.is_some()),
+            ("dry", o.dry.is_some()),
+            ("mirostat", o.mirostat.is_some()),
+            ("xtc", o.xtc.is_some()),
+            ("min_p", o.min_p != defaults.min_p),
+            ("top_a", o.top_a != defaults.top_a),
+            ("typical_p", o.typical_p != defaults.typical_p),
+            ("top_n_sigma", o.top_n_sigma > 0.0),
+            (
+                "dynamic_temperature",
+                o.dynamic_temperature.is_some_and(|v| v.range > 0.0),
+            ),
+            ("stop_sequences", !o.stop_sequences.is_empty()),
+            (
+                "max_prediction_time",
+                o.max_prediction_time.is_some_and(|v| !v.is_zero()),
+            ),
+            ("minimum_indent", o.minimum_indent > 0),
+            ("preserved_tokens", !o.preserved_tokens.is_empty()),
+            ("response_projection", o.response_projection.is_some()),
+            ("greedy", o.greedy != defaults.greedy),
+        ]
+        .into_iter()
+        .find_map(|(field, changed)| changed.then_some(field));
+        if let Some(field) = unsupported {
+            return Err(crate::PackageExecutionError::RuntimeSamplingUnavailable {
+                field: field.into(),
+                reason: crate::RuntimeSamplingUnavailableReason::GraphOwnedSampler,
+            }
+            .into());
+        }
+        return runtime.run_workflow_outputs(request);
+    }
+    validate_structured_selection_edges(runtime.workflow_spec(), &policies)
+        .map_err(crate::ProcessorConfigurationError::classify)?;
+    let PreparedInterpretedGeneration {
+        request,
+        policy,
+        scope,
+    } = prepare_interpreted_generation(runtime, tokenizer, request, scope)?;
+    let mut host = policy
+        .context("declared token-policy preparation returned no host")?
+        .bind(
+            tokenizer.context("runtime token-policy requires the package tokenizer")?,
+            None,
+        );
+    let mut plan = super::workflow::WorkflowExecutionPlan::new_hosted(runtime, request, &[])?;
+    plan.ensure_single_stream_generation()?;
+    let output_name = runtime
+        .workflow_spec()
+        .outputs
+        .iter()
+        .find(|(_, output)| output.role == onnx_genai_metadata::WorkflowOutputRole::Tokens)
+        .map(|(name, _)| name)
+        .context("structured generation requires a declared tokens output")?;
+    let (values, rows) = plan.execute_retained_with_host_before_commit(
+        &mut Some(&mut host),
+        |values, rows, _, host| {
+            let tokens =
+                super::generation::prepare_generation_token_output(runtime, values, rows, &scope)?;
+            host.context("structured token-policy lost its execution host")?
+                .validate_generation_tokens(output_name, &tokens)
+        },
+    )?;
+    let publications = std::mem::take(&mut *runtime.worker.last_output_publications.borrow_mut());
+    Ok(runtime.package_outputs(values, rows, publications))
+}
+
+/// Media follows authored SSA transformation edges; this is not a proof of
+/// numerical dependence inside an opaque ONNX component.
+fn validate_structured_selection_edges(
+    workflow: &WorkflowSpec,
+    policies: &std::collections::BTreeSet<String>,
+) -> anyhow::Result<()> {
+    validate_selection_edges(workflow, policies, SelectionEdgeMode::MediaDependency)
+}
+
+#[cfg(all(test, feature = "native-backend"))]
+mod structured_tests {
+    use super::*;
+    fn fixture() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/speech_sampled")
+    }
+    fn engine(path: &std::path::Path) -> crate::Engine {
+        crate::Engine::from_dir(
+            path,
+            crate::EngineConfig {
+                decode_backend: crate::EngineDecodeBackend::Native,
+                native_device: Some(crate::NativeDecodeDevice::Cpu),
+                limits: crate::ResourceLimits {
+                    host_ram_limit: crate::ResourceLimit::Bytes(16 * 1024 * 1024),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+    fn request() -> PipelineGenerateRequest {
+        PipelineGenerateRequest::new(crate::GenerateRequest {
+            prompt: crate::GeneratePrompt::TokenIds(vec![0]),
+            options: GenerateOptions {
+                max_new_tokens: 1,
+                temperature: 0.0,
+                repetition_penalty: 2.0,
+                ..Default::default()
+            },
+        })
+    }
+    #[test]
+    fn structured_policy_native_cancel_after_real_logits_then_retry_returns_actual_pcm() {
+        let mut engine = engine(&fixture());
+        let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fired = observed.clone();
+        let control = super::super::GenerationControl::new().with_checkpoint(move |boundary| {
+            if boundary == super::super::GenerationBoundary::AfterDecoderForward {
+                fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("cancel after actual speech logits before selection");
+            }
+            Ok(())
+        });
+        let error = engine
+            .run_generation_outputs(request().with_generation_control(control))
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("cancel after actual speech logits"));
+        assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(engine.take_committed_workflow_publications().is_empty());
+        let outputs = engine.run_generation_outputs(request()).unwrap();
+        let audio = engine
+            .structured_output_for_role(&outputs, onnx_genai_metadata::WorkflowOutputRole::Audio)
+            .unwrap();
+        assert_eq!(audio.to_vec_f32_lossy().unwrap(), [0.5]);
+        let tokens = engine
+            .structured_output_for_role(&outputs, onnx_genai_metadata::WorkflowOutputRole::Tokens)
+            .unwrap();
+        assert_eq!(tokens.to_vec_i64().unwrap(), [1]);
+    }
+    #[test]
+    fn structured_graph_owned_controls_report_actual_field_before_execution() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/speech_wav");
+        for package in [path.as_path(), fixture().as_path()] {
+            let mut invalid_engine = engine(package);
+            for field in ["max_new_tokens", "top_n_sigma", "frequency_penalty"] {
+                let mut req = request();
+                req.request.options = GenerateOptions::default();
+                match field {
+                    "max_new_tokens" => req.request.options.max_new_tokens = 0,
+                    "top_n_sigma" => req.request.options.top_n_sigma = f32::NAN,
+                    "frequency_penalty" => req.request.options.frequency_penalty = f32::INFINITY,
+                    _ => unreachable!(),
+                }
+                let error = invalid_engine.run_generation_outputs(req).err().unwrap();
+                assert!(
+                    error
+                        .chain()
+                        .any(|cause| cause.is::<crate::ProcessorConfigurationError>()),
+                    "{error:#}"
+                );
+                assert!(format!("{error:#}").contains(field), "{error:#}");
+                assert!(invalid_engine.component_invocations().is_empty());
+                assert!(
+                    invalid_engine
+                        .take_committed_workflow_publications()
+                        .is_empty()
+                );
+            }
+        }
+        let mut engine = engine(&path);
+        for field in [
+            "frequency_penalty",
+            "presence_penalty",
+            "min_p",
+            "max_prediction_time",
+            "minimum_indent",
+            "stop_sequences",
+        ] {
+            let mut req = request();
+            req.request.options = GenerateOptions::default();
+            match field {
+                "frequency_penalty" => req.request.options.frequency_penalty = 1.0,
+                "presence_penalty" => req.request.options.presence_penalty = 1.0,
+                "min_p" => req.request.options.min_p = 0.5,
+                "max_prediction_time" => {
+                    req.request.options.max_prediction_time =
+                        Some(std::time::Duration::from_secs(1))
+                }
+                "minimum_indent" => req.request.options.minimum_indent = 1,
+                "stop_sequences" => {
+                    req.request.options.stop_sequences = vec![crate::StopSequence::Tokens(vec![1])]
+                }
+                _ => unreachable!(),
+            }
+            let error = engine.run_generation_outputs(req).err().unwrap();
+            let capability = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<crate::PackageExecutionError>())
+                .unwrap();
+            assert!(
+                matches!(capability,crate::PackageExecutionError::RuntimeSamplingUnavailable{field:actual,..} if actual==field),
+                "{error:#}"
+            );
+            assert!(engine.component_invocations().is_empty());
+        }
+    }
+
+    #[test]
+    fn structured_policy_full_host_admission_refusal_preserves_ledger_and_retry() {
+        use onnx_runtime_memory_api::Tier;
+        let mut engine = engine(&fixture());
+        let scope = engine.processor_allocation_scope().unwrap();
+        let memory = scope.memory_governor();
+        let before = memory.used(Tier::Host);
+        let pressure = scope
+            .reserve_external(
+                memory.available(Tier::Host),
+                crate::ProcessorAllocationRole::Scratch,
+            )
+            .unwrap();
+        let full = memory.used(Tier::Host);
+        let error = engine.run_generation_outputs(request()).err().unwrap();
+        assert_eq!(
+            memory.used(Tier::Host),
+            full,
+            "failed preparation must refund all partial numeric owners while its error remains alive: {error:#}"
+        );
+        assert!(engine.take_committed_workflow_publications().is_empty());
+        drop(pressure);
+        assert_eq!(memory.used(Tier::Host), before);
+        let outputs = engine.run_generation_outputs(request()).unwrap();
+        assert_eq!(
+            engine
+                .structured_output_for_role(
+                    &outputs,
+                    onnx_genai_metadata::WorkflowOutputRole::Audio
+                )
+                .unwrap()
+                .to_vec_f32_lossy()
+                .unwrap(),
+            [0.5]
+        );
+    }
+
+    #[test]
+    fn structured_policy_rejects_independent_policies_and_disconnected_audio_before_publication() {
+        for independent in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            for item in std::fs::read_dir(fixture()).unwrap() {
+                let item = item.unwrap();
+                std::fs::copy(item.path(), dir.path().join(item.file_name())).unwrap();
+            }
+            let p = dir.path().join("inference_metadata.yaml");
+            let mut m: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+            if independent {
+                m["pipeline"]["workflow"]["components"]["select_aux"] =
+                    m["pipeline"]["workflow"]["components"]["select"].clone();
+                m["pipeline"]["workflow"]["steps"].as_array_mut().unwrap().insert(1,serde_json::json!({"kind":"invoke","component":"select_aux","inputs":{"logits":"actual.logits"},"outputs":{"token":"aux.token"}}));
+            } else {
+                // Same valid dtype/rank as selected.token, but an unrelated
+                // declared literal is now the codec's actual input edge.
+                m["pipeline"]["workflow"]["inputs"]["unrelated"] = serde_json::json!({"contract":{"dtype":"int64","shape":[1,1]},"role":{"kind":"opaque"},"source":{"kind":"literal"},"required":false,"default":0});
+                m["pipeline"]["workflow"]["steps"][2]["inputs"]["token"] =
+                    serde_json::json!("unrelated");
+            }
+            std::fs::write(&p, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+            let mut engine = engine(dir.path());
+            let error = engine.run_generation_outputs(request()).err().unwrap();
+            assert!(
+                error
+                    .chain()
+                    .any(|cause| cause.is::<crate::ProcessorConfigurationError>()),
+                "{error:#}"
+            );
+            assert!(engine.take_committed_workflow_publications().is_empty());
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(if independent {
+                    "delegated token policies"
+                } else {
+                    "MediaDependency"
+                }),
+                "{message}"
+            );
         }
     }
 }

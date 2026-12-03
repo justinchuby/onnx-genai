@@ -1,0 +1,10 @@
+{
+  "max_input_tokens": 16,
+  "max_output_units": 1,
+  "state_advance_units": 0,
+  "segments": [
+    {
+      "field": "input"
+    }
+  ]
+}
