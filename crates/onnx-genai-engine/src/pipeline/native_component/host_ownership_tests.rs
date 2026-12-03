@@ -63,7 +63,7 @@ fn run(set: &mut NativeComponentSet) -> anyhow::Result<Value> {
         &BTreeMap::new(),
         &BTreeMap::new(),
         None,
-        NativeHostInputLifetime::CompletedReusable,
+        NativeHostInvocationStorage::CompletedReusable,
     )?;
     outputs
         .into_iter()

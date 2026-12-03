@@ -560,7 +560,7 @@ graph {
                     &BTreeMap::new(),
                     &BTreeMap::new(),
                     None,
-                    crate::pipeline::native_component::NativeHostInputLifetime::CompletedReusable,
+                    crate::pipeline::native_component::NativeHostInvocationStorage::CompletedReusable,
                 )?;
                 outputs
                     .into_iter()
@@ -815,7 +815,7 @@ graph {
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 None,
-                crate::pipeline::native_component::NativeHostInputLifetime::CompletedReusable,
+                crate::pipeline::native_component::NativeHostInvocationStorage::CompletedReusable,
             )?;
             outputs
                 .into_iter()
