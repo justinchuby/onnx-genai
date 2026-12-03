@@ -1,6 +1,6 @@
 //! Shared token-generation loop used by direct, session, priority, pipeline, and speculative paths.
 
-use crate::logits_batch::LogitsRow;
+use crate::logits_batch::{LogitsRow, WorkingLogitsRow};
 
 use anyhow::Context as _;
 
@@ -224,6 +224,8 @@ impl DecodeLoopState {
 pub(crate) trait DecodeLoopBackend {
     fn context_len(&self) -> usize;
     fn processor_prompt_tokens(&self) -> &[TokenId];
+    /// Produce a fresh working row, never an alias of a retained published capture.
+    /// Selection owns this private scratch through every fallible boundary.
     fn next_logits(&mut self) -> anyhow::Result<LogitsRow>;
     fn commit_token(&mut self, token_id: TokenId) -> anyhow::Result<()>;
     /// Whether the backend can select the greedy (argmax) token internally,
@@ -276,7 +278,7 @@ pub(crate) struct ForwardOutcome {
     /// Token the device picked, when a fast path applied.
     pub(crate) device_token: Option<TokenId>,
     /// Host logits, when no fast path applied. Moved into the caller.
-    pub(crate) logits: Option<LogitsRow>,
+    pub(crate) logits: Option<WorkingLogitsRow>,
     /// RNG draw already consumed by an attempted device sample, reused by the
     /// host fallback so a seeded run samples identically either way.
     pub(crate) rng_value: Option<f32>,
@@ -296,7 +298,7 @@ impl ForwardOutcome {
             rate,
             processor_preparation,
             device_token: None,
-            logits: Some(logits),
+            logits: Some(WorkingLogitsRow::from_fresh_forward(logits)),
             rng_value: None,
             rng_after: None,
         }
@@ -401,7 +403,7 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
         rate: None,
         processor_preparation: None,
         device_token: None,
-        logits: Some(logits),
+        logits: Some(WorkingLogitsRow::from_fresh_forward(logits)),
         rng_value: sampled_params.as_ref().map(|params| params.rng_value),
         rng_after: sampled_params.is_some().then_some(preview_rng),
     })
@@ -755,9 +757,9 @@ pub(crate) struct ProbabilitySnapshot {
 /// Admit every numeric output and ranking byte before processors/samplers can
 /// mutate state or consume RNG. Scoring after selection performs no allocation.
 struct ProbabilityWorkspace {
-    ranked: Option<crate::ProcessorArray<TokenId>>,
-    ids: crate::ProcessorArray<TokenId>,
-    scores: crate::ProcessorArray<f32>,
+    ranked: Option<crate::processor_memory::PendingProcessorArray<TokenId>>,
+    ids: crate::processor_memory::PendingProcessorArray<TokenId>,
+    scores: crate::processor_memory::PendingProcessorArray<f32>,
     top: usize,
 }
 impl ProbabilityWorkspace {
@@ -780,19 +782,23 @@ impl ProbabilityWorkspace {
             top.checked_add(2)
                 .context("probability output size overflows; reduce top_logprobs")?
         };
-        let ids = scope.allocate(capacity, crate::ProcessorAllocationRole::Probabilities)?;
-        let scores = scope.allocate(capacity, crate::ProcessorAllocationRole::Probabilities)?;
+        let ids = crate::processor_memory::PendingProcessorArray::new(
+            scope.allocate(capacity, crate::ProcessorAllocationRole::Probabilities)?,
+        );
+        let scores = crate::processor_memory::PendingProcessorArray::new(
+            scope.allocate(capacity, crate::ProcessorAllocationRole::Probabilities)?,
+        );
         let ranked = if greedy {
             None
         } else {
-            Some(
+            Some(crate::processor_memory::PendingProcessorArray::new(
                 scope.allocate(
                     vocab
                         .checked_add(1)
                         .context("probability ranking size overflows; reduce the vocabulary")?,
                     crate::ProcessorAllocationRole::Scratch,
                 )?,
-            )
+            ))
         };
         Ok(Self {
             ranked,
@@ -807,7 +813,7 @@ impl ProbabilityWorkspace {
             self.ids.as_mut_slice()[1] = token;
             self.scores.as_mut_slice()[0] = 0.;
             self.scores.as_mut_slice()[1] = 0.;
-            return TokenLogprob::from_arrays(self.ids, self.scores, 1);
+            return TokenLogprob::from_arrays(self.ids.publish(), self.scores.publish(), 1);
         };
         anyhow::ensure!(
             ranked.len().checked_sub(1) == Some(logits.len()),
@@ -853,7 +859,7 @@ impl ProbabilityWorkspace {
             self.ids.as_mut_slice()[index + 1] = id;
             self.scores.as_mut_slice()[index + 1] = score(id);
         }
-        TokenLogprob::from_arrays(self.ids, self.scores, count)
+        TokenLogprob::from_arrays(self.ids.publish(), self.scores.publish(), count)
     }
 }
 impl ProbabilitySnapshot {
@@ -909,6 +915,137 @@ pub(crate) fn exceeded_context_limit(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn managed_probability_partial_admission_retires_candidates_and_preserves_old_owners()
+    -> anyhow::Result<()> {
+        use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+        use onnx_runtime_ir::{DataType, Graph, static_shape};
+        use onnx_runtime_memory_api::{DeviceKey, Tier};
+        use onnx_runtime_memory_governor::{
+            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+        };
+        use std::sync::Arc;
+        for available in [11, 23, 39] {
+            let manager = ProcessMemoryManager::new()?;
+            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                DeviceKey::HOST,
+                0,
+                64,
+                0,
+            )));
+            let memory = CpuBufferMemory::governed(&manager, books.clone())?;
+            let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+                CpuMemoryResources::default().with_buffer_memory(memory.clone())?,
+            )?);
+            let mut graph = Graph::new();
+            graph.opset_imports.insert(String::new(), 17);
+            let input = graph.create_named_value("input", DataType::Uint8, static_shape([0]));
+            graph.add_input(input);
+            graph.add_output(input);
+            let session = onnx_runtime_session::InferenceSession::from_graph_with_provider(
+                graph,
+                Arc::new(onnx_runtime_loader::WeightStore::new()),
+                std::path::Path::new("."),
+                cpu,
+                None,
+            )?;
+            let scope = crate::ProcessorAllocationScope::host(
+                books.clone(),
+                &manager,
+                session.host_tensor_allocator()?,
+            )?;
+            let mut old = scope.allocate::<u32>(1, crate::ProcessorAllocationRole::History)?;
+            old.as_mut_slice()[0] = 7;
+            let blocker = scope
+                .allocate::<u8>(64 - 4 - available, crate::ProcessorAllocationRole::Scratch)?;
+            let baseline = books.used(Tier::Host);
+            let before: std::collections::HashSet<_> = manager
+                .snapshot()?
+                .allocations
+                .into_iter()
+                .map(|a| a.identity)
+                .collect();
+            let logits = crate::LogitsRow::from_host_row(vec![1., 2., 3.]);
+            let options = crate::GenerateOptions {
+                top_logprobs: Some(1),
+                ..Default::default()
+            };
+            let error = super::ProbabilitySnapshot::capture(&options, &logits, &scope)
+                .err()
+                .expect("IDs, scores, or ranking must refuse at the actual selected boundary");
+            assert!(
+                format!("{error:#}").contains("before sampling"),
+                "{error:#}"
+            );
+            assert_eq!(books.used(Tier::Host), baseline);
+            assert_eq!(manager.process_used(Tier::Host), baseline);
+            assert_eq!(
+                memory.retained_bytes(),
+                0,
+                "failed local candidates never become idle"
+            );
+            let after: std::collections::HashSet<_> = manager
+                .snapshot()?
+                .allocations
+                .into_iter()
+                .map(|a| a.identity)
+                .collect();
+            assert_eq!(before, after);
+            assert_eq!(old.as_slice(), &[7]);
+            blocker.require_backing_release();
+            drop(blocker);
+            let invalid_ids =
+                scope.allocate::<u32>(2, crate::ProcessorAllocationRole::Probabilities)?;
+            let invalid_scores =
+                scope.allocate::<f32>(1, crate::ProcessorAllocationRole::Probabilities)?;
+            let error = crate::TokenLogprob::from_arrays(invalid_ids, invalid_scores, 1)
+                .expect_err("mismatched numeric geometry must refuse");
+            assert!(
+                error.to_string().contains("probability arrays"),
+                "{error:#}"
+            );
+            assert_eq!(books.used(Tier::Host), 4);
+            assert_eq!(manager.process_used(Tier::Host), 4);
+            assert_eq!(memory.retained_bytes(), 0);
+            assert_eq!(old.as_slice(), &[7]);
+            let prepared = super::ProbabilitySnapshot::capture(&options, &logits, &scope)?
+                .expect("retry fits");
+            assert_eq!(books.used(Tier::Host), 44);
+            let record = prepared.for_token(&logits, 0)?;
+            assert_eq!(
+                books.used(Tier::Host),
+                28,
+                "private ranking scratch retires after scoring"
+            );
+            assert_eq!(manager.process_used(Tier::Host), 28);
+            assert_eq!(memory.retained_bytes(), 0);
+            assert_eq!(
+                record.top().iter().map(|(id, _)| id).collect::<Vec<_>>(),
+                [2, 0]
+            );
+            let alias = record.clone();
+            drop(record);
+            assert_eq!(books.used(Tier::Host), 28);
+            assert_eq!(alias.token_id(), 0);
+            drop(alias);
+            assert_eq!(
+                memory.retained_bytes(),
+                24,
+                "successful output alone follows normal reuse policy"
+            );
+            assert_eq!(memory.trim_idle(u64::MAX)?, 24);
+            assert_eq!(books.used(Tier::Host), 4);
+            assert_eq!(manager.process_used(Tier::Host), 4);
+            assert_eq!(old.as_slice(), &[7]);
+            drop(old);
+            assert_eq!(memory.trim_idle(u64::MAX)?, 4);
+            assert_eq!(books.used(Tier::Host), 0);
+            assert_eq!(manager.process_used(Tier::Host), 0);
+            assert!(manager.snapshot()?.allocations.is_empty());
+        }
+        Ok(())
+    }
     #[test]
     fn numeric_probability_workspace_refunds_failed_admission_and_retains_cloned_payload()
     -> anyhow::Result<()> {
@@ -1121,7 +1258,7 @@ mod tests {
                     )));
                     let domain = CpuBufferMemory::governed(&manager, books.clone())?;
                     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
-                        CpuMemoryResources::default().with_buffer_memory(domain)?,
+                        CpuMemoryResources::default().with_buffer_memory(domain.clone())?,
                     )?);
                     let mut graph = Graph::new();
                     graph.opset_imports.insert(String::new(), 17);
@@ -1189,7 +1326,7 @@ mod tests {
                         rate: None,
                         processor_preparation: None,
                         device_token: None,
-                        logits: Some(logits),
+                        logits: Some(WorkingLogitsRow::from_fresh_forward(logits)),
                         rng_value: preview.then_some(preview_value),
                         rng_after: preview.then_some(preview_rng),
                     };
@@ -1247,6 +1384,11 @@ mod tests {
                     drop(session);
                     assert_eq!(manager.process_used(Tier::Host), 0);
                     assert_eq!(books.used(Tier::Host), 0);
+                    assert_eq!(
+                        domain.retained_bytes(),
+                        0,
+                        "the consumed fresh forward row is private selection scratch, not a published product"
+                    );
                 }
             }
         }

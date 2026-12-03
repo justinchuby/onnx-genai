@@ -3,7 +3,7 @@
 use anyhow::Context as _;
 
 #[cfg(feature = "native-backend")]
-use onnx_runtime_session::OwnedHostArray;
+use onnx_runtime_session::{OwnedHostArray, PendingHostArray};
 use std::ops::{Deref, Index};
 #[cfg(feature = "native-backend")]
 use std::{ops::Range, sync::Arc};
@@ -26,6 +26,30 @@ enum BatchStorage {
 /// ownership transition succeeds. No mutable Arc alias or uncharged copy exists.
 pub struct LogitsRow {
     storage: RowStorage,
+}
+/// Fresh output consumed only by one working selection. It is private scratch,
+/// not a published logits product: even successful selection publishes numeric
+/// scores/token events rather than this backing. Never wrap a retained capture.
+pub(crate) struct WorkingLogitsRow {
+    row: LogitsRow,
+}
+impl WorkingLogitsRow {
+    pub(crate) fn from_fresh_forward(row: LogitsRow) -> Self {
+        #[cfg(feature = "native-backend")]
+        if let RowStorage::Array { owner, .. } = &row.storage {
+            owner.require_backing_release();
+        }
+        Self { row }
+    }
+    pub(crate) fn try_mut(&mut self) -> anyhow::Result<&mut [f32]> {
+        self.row.try_mut_with_private_scratch(true)
+    }
+}
+impl Deref for WorkingLogitsRow {
+    type Target = LogitsRow;
+    fn deref(&self) -> &Self::Target {
+        &self.row
+    }
 }
 enum RowStorage {
     Host(Vec<f32>),
@@ -55,6 +79,7 @@ impl LogitsBatch {
         rows: usize,
         width: usize,
     ) -> anyhow::Result<Self> {
+        let owner = PendingHostArray::new(owner);
         let required = rows.checked_mul(width).ok_or_else(|| anyhow::anyhow!("logits rows {rows} times vocabulary width {width} overflows; use addressable output geometry"))?;
         anyhow::ensure!(
             rows == 0 || width > 0,
@@ -67,7 +92,7 @@ impl LogitsBatch {
         );
         Ok(Self {
             storage: BatchStorage::Array {
-                owner: Arc::new(owner),
+                owner: Arc::new(owner.publish()),
                 rows,
                 width,
             },
@@ -329,12 +354,23 @@ impl LogitsRow {
         }
     }
     pub fn try_mut(&mut self) -> anyhow::Result<&mut [f32]> {
+        self.try_mut_with_private_scratch(false)
+    }
+    fn try_mut_with_private_scratch(
+        &mut self,
+        private_scratch: bool,
+    ) -> anyhow::Result<&mut [f32]> {
+        #[cfg(not(feature = "native-backend"))]
+        let _ = private_scratch;
         match &mut self.storage {
             RowStorage::Host(row) => Ok(row),
             #[cfg(feature = "native-backend")]
             RowStorage::Array { owner, range } => {
                 if Arc::get_mut(owner).is_none() {
                     let copy = owner.try_clone_range(range.clone()).with_context(|| format!("admit mutable Native logits row {range:?} while retaining its immutable source"))?;
+                    if private_scratch {
+                        copy.require_backing_release();
+                    }
                     let length = copy.len();
                     *owner = Arc::new(copy);
                     *range = 0..length;
@@ -562,6 +598,7 @@ mod tests {
         HostTensorAllocator,
         ProcessMemoryManager,
         Arc<LedgerGovernor>,
+        CpuBufferMemory,
     ) {
         let manager = ProcessMemoryManager::new().unwrap();
         let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
@@ -574,7 +611,7 @@ mod tests {
         let cpu = Arc::new(
             CpuExecutionProvider::initialized_with_resources(
                 CpuMemoryResources::default()
-                    .with_buffer_memory(domain)
+                    .with_buffer_memory(domain.clone())
                     .unwrap(),
             )
             .unwrap(),
@@ -595,7 +632,7 @@ mod tests {
         let allocator = session.host_tensor_allocator().unwrap();
         drop(session);
         assert_eq!(books.used(Tier::Host), 0);
-        (allocator, manager, books)
+        (allocator, manager, books, domain)
     }
     fn batch(context: &HostTensorAllocator) -> LogitsBatch {
         let tensor = context
@@ -604,8 +641,42 @@ mod tests {
         LogitsBatch::from_array(OwnedHostArray::from_tensor(tensor).unwrap(), 2, 3).unwrap()
     }
     #[test]
+    fn fresh_working_row_retires_original_and_cow_scratch_without_marking_published_controls() {
+        let (context, manager, books, memory) = context(72);
+        let mut working =
+            WorkingLogitsRow::from_fresh_forward(batch(&context).into_iter().last().unwrap());
+        let model = working.try_clone().unwrap();
+        assert_eq!(books.used(Tier::Host), 24);
+        working.try_mut().unwrap()[0] = 44.;
+        assert_eq!(working.as_slice(), &[44., 5., 6.]);
+        assert_eq!(model.as_slice(), &[4., 5., 6.]);
+        assert_eq!(books.used(Tier::Host), 36);
+        assert_eq!(manager.process_used(Tier::Host), 36);
+        drop(working);
+        assert_eq!(books.used(Tier::Host), 24);
+        assert_eq!(manager.process_used(Tier::Host), 24);
+        assert_eq!(memory.retained_bytes(), 0);
+        assert_eq!(model.as_slice(), &[4., 5., 6.]);
+        drop(model);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert_eq!(memory.retained_bytes(), 0);
+        // Ordinary public products retain their existing successful lifecycle.
+        let published = batch(&context).into_iter().last().unwrap();
+        let alias = published.try_clone().unwrap();
+        drop(published);
+        assert_eq!(alias.as_slice(), &[4., 5., 6.]);
+        drop(alias);
+        assert_eq!(books.used(Tier::Host), 24);
+        assert_eq!(manager.process_used(Tier::Host), 24);
+        assert_eq!(memory.retained_bytes(), 24);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 24);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+    #[test]
     fn last_consumed_row_takes_final_owner_and_retains_unused_capacity() {
-        let (context, manager, books) = context(24);
+        let (context, manager, books, memory) = context(24);
         let mut row = batch(&context).into_iter().last().unwrap();
         assert_eq!(row.as_slice(), &[4., 5., 6.]);
         row.try_mut().unwrap()[0] = 44.;
@@ -616,18 +687,25 @@ mod tests {
         );
         assert_eq!(row.as_slice(), &[44., 5., 6.]);
         drop(row);
+        assert_eq!(books.used(Tier::Host), 24);
+        assert_eq!(manager.process_used(Tier::Host), 24);
+        assert_eq!(memory.retained_bytes(), 24);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 24);
         assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
         assert!(manager.snapshot().unwrap().allocations.is_empty());
     }
     #[test]
     fn queued_shared_row_copy_denial_is_retryable_and_last_row_needs_no_new_grant() {
-        let (context, manager, books) = context(36);
+        let (context, manager, books, memory) = context(36);
         let mut iterator = batch(&context).into_iter();
         let mut first = iterator.next().unwrap();
         let blocker = context.array::<u8>(8).unwrap();
         assert!(first.try_mut().is_err());
         assert_eq!(first.as_slice(), &[1., 2., 3.]);
         assert_eq!(books.used(Tier::Host), 32);
+        assert_eq!(manager.process_used(Tier::Host), 32);
+        assert_eq!(memory.retained_bytes(), 0);
         drop(blocker);
         first.try_mut().unwrap()[0] = 11.;
         assert_eq!(books.used(Tier::Host), 36);
@@ -641,13 +719,25 @@ mod tests {
             "iterator must transfer its final Arc even while first row owns a separate charged copy"
         );
         drop(first);
+        assert_eq!(books.used(Tier::Host), 36);
+        assert_eq!(manager.process_used(Tier::Host), 36);
+        assert_eq!(memory.retained_bytes(), 12);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 12);
+        assert_eq!(second.as_slice(), &[44., 5., 6.]);
         assert_eq!(books.used(Tier::Host), 24);
+        assert_eq!(manager.process_used(Tier::Host), 24);
         drop(second);
+        assert_eq!(books.used(Tier::Host), 24);
+        assert_eq!(manager.process_used(Tier::Host), 24);
+        assert_eq!(memory.retained_bytes(), 24);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 24);
+        assert_eq!(books.used(Tier::Host), 0);
         assert_eq!(manager.process_used(Tier::Host), 0);
+        assert!(manager.snapshot().unwrap().allocations.is_empty());
     }
     #[test]
     fn retained_immutable_view_forces_real_batch_copy_before_mutation() {
-        let (context, manager, books) = context(48);
+        let (context, manager, books, memory) = context(48);
         let mut original = batch(&context);
         let escaped = original.row_owned(0).unwrap();
         let blocker = context.array::<u8>(8).unwrap();
@@ -659,23 +749,39 @@ mod tests {
         assert_eq!(escaped.as_slice(), &[1., 2., 3.]);
         assert_eq!(books.used(Tier::Host), 48);
         drop(original);
+        assert_eq!(books.used(Tier::Host), 48);
+        assert_eq!(manager.process_used(Tier::Host), 48);
+        assert_eq!(memory.retained_bytes(), 24);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 24);
+        assert_eq!(escaped.as_slice(), &[1., 2., 3.]);
         assert_eq!(books.used(Tier::Host), 24);
+        assert_eq!(manager.process_used(Tier::Host), 24);
         drop(escaped);
+        assert_eq!(books.used(Tier::Host), 24);
+        assert_eq!(manager.process_used(Tier::Host), 24);
+        assert_eq!(memory.retained_bytes(), 24);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 24);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
         assert!(manager.snapshot().unwrap().allocations.is_empty());
     }
     #[test]
     fn rejected_row_geometry_releases_transferred_owner() {
-        let (context, manager, books) = context(24);
+        let (context, manager, books, memory) = context(24);
         let array = context.array::<f32>(6).unwrap();
         assert!(LogitsBatch::from_array(array, 3, 3).is_err());
         assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert_eq!(memory.retained_bytes(), 0);
         let array = context.array::<f32>(0).unwrap();
         assert!(LogitsBatch::from_array(array, usize::MAX, 2).is_err());
         assert_eq!(manager.process_used(Tier::Host), 0);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(memory.retained_bytes(), 0);
     }
     #[test]
     fn owner_backed_rows_serialize_with_the_same_wire_matrix_shape() {
-        let (context, manager, books) = context(24);
+        let (context, manager, books, memory) = context(24);
         let batch = batch(&context);
         assert_eq!(
             serde_json::to_value(&batch).unwrap(),
@@ -688,6 +794,12 @@ mod tests {
         );
         assert_eq!(books.used(Tier::Host), 24);
         drop(row);
+        assert_eq!(books.used(Tier::Host), 24);
+        assert_eq!(manager.process_used(Tier::Host), 24);
+        assert_eq!(memory.retained_bytes(), 24);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 24);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
         assert!(manager.snapshot().unwrap().allocations.is_empty());
     }
 }

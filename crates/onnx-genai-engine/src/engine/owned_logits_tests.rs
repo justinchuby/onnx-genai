@@ -10,6 +10,10 @@ use std::sync::{
 };
 
 fn managed_engine() -> anyhow::Result<(Engine, HostTensorAllocator)> {
+    let (engine, allocator, _) = managed_engine_with_memory()?;
+    Ok((engine, allocator))
+}
+fn managed_engine_with_memory() -> anyhow::Result<(Engine, HostTensorAllocator, CpuBufferMemory)> {
     let mut engine =
         super::tests::model_free_rewind_test_engine(PagedKvCache::new(1, 1), HashMap::new())?;
     let limits = ResourceLimits {
@@ -28,7 +32,7 @@ fn managed_engine() -> anyhow::Result<(Engine, HostTensorAllocator)> {
     )?;
     let resources = governor
         .cpu_memory_resources(CpuCacheRetention::default())
-        .with_buffer_memory(memory)?;
+        .with_buffer_memory(memory.clone())?;
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(resources)?);
     let original = super::tests::tiny_dense_native_decoder();
     let graph = original.graph().clone();
@@ -55,12 +59,17 @@ fn managed_engine() -> anyhow::Result<(Engine, HostTensorAllocator)> {
         .as_mut()
         .unwrap()
         .bind_semantic_payload_scope(scope)?;
-    Ok((engine, context))
+    Ok((engine, context, memory))
 }
 /// Measure the actual admitted numeric workspace in this fixture's real Host
 /// domain. This only sizes pressure so older COW/sampler failure sites remain
 /// reachable; it is not a substitute for their independent failure assertions.
-fn numeric_admission_bytes(engine: &Engine, options: &GenerateOptions) -> anyhow::Result<u64> {
+fn numeric_admission_bytes(
+    engine: &Engine,
+    options: &GenerateOptions,
+    pool: &CpuBufferMemory,
+) -> anyhow::Result<u64> {
+    pool.trim_idle(u64::MAX)?;
     let native = engine
         .native_session
         .as_ref()
@@ -91,6 +100,8 @@ fn numeric_admission_bytes(engine: &Engine, options: &GenerateOptions) -> anyhow
         .context("fixture scoring row")?;
     let scope = engine.processor_allocation_scope()?;
     let before = scope.memory_governor().used(Tier::Host);
+    let manager = engine.governor.process_memory_manager();
+    let process_before = manager.process_used(Tier::Host);
     let probe = crate::decode_loop::ProbabilitySnapshot::capture(options, &row, &scope)?
         .context("fixture must request numeric probabilities")?;
     let bytes = scope
@@ -100,7 +111,15 @@ fn numeric_admission_bytes(engine: &Engine, options: &GenerateOptions) -> anyhow
         .context("numeric workspace must retain its actual Host allocation")?;
     assert!(bytes > 0);
     drop(probe);
+    // Unscored workspace has not published numeric outputs. Its pending
+    // aggregate guard physically retires all three private arrays.
+    assert_eq!(pool.retained_bytes(), 0);
     assert_eq!(scope.memory_governor().used(Tier::Host), before);
+    assert_eq!(manager.process_used(Tier::Host), process_before);
+    drop(row);
+    let row_bytes = u64::try_from(vocab * std::mem::size_of::<f32>())?;
+    assert_eq!(pool.retained_bytes(), row_bytes);
+    assert_eq!(pool.trim_idle(u64::MAX)?, row_bytes);
     Ok(bytes)
 }
 
@@ -127,10 +146,14 @@ fn request(source: crate::LogprobSource) -> GenerateRequest {
 fn actual_native_row_copy_denial_after_forward_rolls_back_and_same_engine_retry_preserves_model_probabilities()
 -> anyhow::Result<()> {
     for reserve_numeric in [false, true] {
-        let (mut engine, context) = managed_engine()?;
+        let (mut engine, context, pool) = managed_engine_with_memory()?;
         let session = engine.create_session()?;
         let numeric_bytes = if reserve_numeric {
-            numeric_admission_bytes(&engine, &request(crate::LogprobSource::Model).options)?
+            numeric_admission_bytes(
+                &engine,
+                &request(crate::LogprobSource::Model).options,
+                &pool,
+            )?
         } else {
             0
         };
@@ -145,6 +168,7 @@ fn actual_native_row_copy_denial_after_forward_rolls_back_and_same_engine_retry_
                 let fired = Arc::clone(&fired);
                 let blocker = Arc::clone(&blocker);
                 let context = context.clone();
+                let pool = pool.clone();
                 let forwarded_used = Arc::clone(&forwarded_used);
                 move |boundary| {
                     if boundary == crate::GenerationBoundary::AfterDecoderForward
@@ -154,6 +178,7 @@ fn actual_native_row_copy_denial_after_forward_rolls_back_and_same_engine_retry_
                         // advanced KV. Leave the measured numeric workspace in the
                         // COW branch, or no headroom in the numeric-denial branch.
                         forwarded_used.store(memory.used(Tier::Host), Ordering::Relaxed);
+                        pool.trim_idle(u64::MAX)?;
                         let available = memory.available(Tier::Host);
                         anyhow::ensure!(
                             available > numeric_bytes + 8,
@@ -244,7 +269,7 @@ fn actual_native_row_copy_denial_after_forward_rolls_back_and_same_engine_retry_
 #[test]
 fn native_token_history_matching_managed_domain_funds_exactly_one_owner_and_aliases()
 -> anyhow::Result<()> {
-    let (engine, context) = managed_engine()?;
+    let (engine, context, pool) = managed_engine_with_memory()?;
     let memory = engine.governor.memory().clone();
     let manager = engine.governor.process_memory_manager();
     let funding = context
@@ -272,9 +297,14 @@ fn native_token_history_matching_managed_domain_funds_exactly_one_owner_and_alia
     let alias = history.clone();
     assert_eq!(memory.used(Tier::Host) - before, 12);
     drop(history);
+    assert_eq!(pool.trim_idle(u64::MAX)?, 0);
     assert_eq!(alias.as_slice(), [1, 2, 3]);
     assert_eq!(memory.used(Tier::Host) - before, 12);
     drop(alias);
+    assert_eq!(memory.used(Tier::Host), before + 12);
+    assert_eq!(manager.process_used(Tier::Host), physical + 12);
+    assert_eq!(pool.retained_bytes(), 12);
+    assert_eq!(pool.trim_idle(u64::MAX)?, 12);
     assert_eq!(memory.used(Tier::Host), before);
     assert_eq!(manager.process_used(Tier::Host), physical);
     Ok(())
@@ -352,7 +382,7 @@ fn native_token_history_foreign_allocator_uses_own_shared_process_capacity() -> 
 #[test]
 fn actual_native_sampler_preflight_denial_after_forward_rolls_back_and_retry_keeps_seed_and_probability_sources()
 -> anyhow::Result<()> {
-    let (mut engine, context) = managed_engine()?;
+    let (mut engine, context, pool) = managed_engine_with_memory()?;
     let session = engine.create_session()?;
     let memory = engine.governor.memory().clone();
     let blocker = Arc::new(Mutex::new(None::<OwnedHostArray<u8>>));
@@ -363,15 +393,17 @@ fn actual_native_sampler_preflight_denial_after_forward_rolls_back_and_retry_kee
         eta: 0.1,
         version: crate::MirostatVersion::V2,
     });
-    let numeric_bytes = numeric_admission_bytes(&engine, &configured.options)?;
+    let numeric_bytes = numeric_admission_bytes(&engine, &configured.options, &pool)?;
     let control = crate::GenerationControl::new().with_checkpoint({
         let blocker = blocker.clone();
         let context = context.clone();
+        let pool = pool.clone();
         let forwards = forwards.clone();
         move |boundary| {
             if boundary == crate::GenerationBoundary::AfterDecoderForward
                 && forwards.fetch_add(1, Ordering::Relaxed) == 0
             {
+                pool.trim_idle(u64::MAX)?;
                 let available = memory.available(Tier::Host);
                 anyhow::ensure!(
                     available > numeric_bytes + 4,
@@ -496,7 +528,7 @@ fn actual_native_result_and_callback_text_keep_their_process_owned_payloads_afte
 #[test]
 fn actual_native_late_commit_denial_releases_prepared_result_and_callback_owners_and_same_engine_retries()
 -> anyhow::Result<()> {
-    let (mut engine, context) = managed_engine()?;
+    let (mut engine, context, pool) = managed_engine_with_memory()?;
     let session = engine.create_session()?;
     let memory = engine.governor.memory().clone();
     let blocker = Arc::new(Mutex::new(None::<OwnedHostArray<u8>>));
@@ -505,10 +537,12 @@ fn actual_native_late_commit_denial_releases_prepared_result_and_callback_owners
         let blocker = blocker.clone();
         let reached = reached.clone();
         let context = context.clone();
+        let pool = pool.clone();
         move |boundary| {
             if boundary == crate::GenerationBoundary::BeforeSemanticCommit
                 && !reached.swap(true, Ordering::Relaxed)
             {
+                pool.trim_idle(u64::MAX)?;
                 let available = memory.available(Tier::Host);
                 anyhow::ensure!(
                     available > 0,
@@ -604,7 +638,7 @@ fn actual_native_probability_result_without_callback_retains_prepared_text_capab
 #[test]
 fn actual_native_numeric_probability_owner_survives_without_text_and_refunds_last_clone()
 -> anyhow::Result<()> {
-    let (mut engine, context) = managed_engine()?;
+    let (mut engine, context, pool) = managed_engine_with_memory()?;
     let manager = engine.governor.process_memory_manager();
     let scope = engine.processor_allocation_scope()?;
     let session = engine.create_session()?;
@@ -628,6 +662,10 @@ fn actual_native_numeric_probability_owner_survives_without_text_and_refunds_las
     drop(result);
     drop(engine);
     drop(context);
+    // Close only normal completed idle from the successful generation. The
+    // retained numeric aliases remain live, charged and readable.
+    let idle = pool.retained_bytes();
+    assert_eq!(pool.trim_idle(u64::MAX)?, idle);
     let held = manager.process_used(Tier::Host);
     assert!(
         held >= minimum_numeric_bytes && minimum_numeric_bytes > 0,
@@ -656,6 +694,9 @@ fn actual_native_numeric_probability_owner_survives_without_text_and_refunds_las
     assert_eq!(last.logprob(), score);
     assert_eq!(last.top().iter().collect::<Vec<_>>(), alternatives);
     drop(last);
+    assert_eq!(manager.process_used(Tier::Host), held);
+    assert_eq!(pool.retained_bytes(), held);
+    assert_eq!(pool.trim_idle(u64::MAX)?, held);
     let retry = scope.reserve_external(1, crate::ProcessorAllocationRole::Scratch)?;
     drop(retry);
     drop(scope);

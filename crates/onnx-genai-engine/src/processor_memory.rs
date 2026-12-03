@@ -462,7 +462,55 @@ enum ArrayStorage<T: ProcessorElement> {
     #[cfg(feature = "native-backend")]
     Host(onnx_runtime_session::OwnedHostArray<T>),
 }
+/// A local numeric candidate that must not enter the published idle cache
+/// until every fallible step in its aggregate has succeeded.
+pub(crate) struct PendingProcessorArray<T: ProcessorElement> {
+    array: Option<ProcessorArray<T>>,
+}
+impl<T: ProcessorElement> PendingProcessorArray<T> {
+    pub(crate) fn new(array: ProcessorArray<T>) -> Self {
+        Self { array: Some(array) }
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.array
+            .as_ref()
+            .expect("pending processor array is owned")
+            .len()
+    }
+    pub(crate) fn as_slice(&self) -> &[T] {
+        self.array
+            .as_ref()
+            .expect("pending processor array is owned")
+            .as_slice()
+    }
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        self.array
+            .as_mut()
+            .expect("pending processor array is owned")
+            .as_mut_slice()
+    }
+    pub(crate) fn publish(mut self) -> ProcessorArray<T> {
+        self.array
+            .take()
+            .expect("pending processor array publishes once")
+    }
+}
+impl<T: ProcessorElement> Drop for PendingProcessorArray<T> {
+    fn drop(&mut self) {
+        if let Some(array) = &self.array {
+            array.require_backing_release();
+        }
+    }
+}
 impl<T: ProcessorElement> ProcessorArray<T> {
+    /// Ask the original Host provider to retire this backing at its final drop.
+    /// Reference storage already releases its backing and grant on drop.
+    pub(crate) fn require_backing_release(&self) {
+        #[cfg(feature = "native-backend")]
+        if let ArrayStorage::Host(array) = &self.data {
+            array.require_backing_release();
+        }
+    }
     pub fn as_slice(&self) -> &[T] {
         match &self.data {
             ArrayStorage::Empty => &[],
