@@ -399,7 +399,60 @@ impl MtpHeadModel {
     }
 }
 
+/// Sealed evidence from the actual target, not a metadata promise or a token
+/// counter. Cloning only shares existing authority/origin owners; no execution
+/// or allocation is performed while creating an execution driver/import proof.
+#[cfg(feature = "native-backend")]
+#[derive(Clone)]
+pub(crate) struct ValidatedNativeMtpTarget {
+    origin: Arc<()>,
+    identity: Option<[u8; 32]>,
+    scope: crate::ProcessorAllocationScope,
+}
+#[cfg(feature = "native-backend")]
+impl ValidatedNativeMtpTarget {
+    pub(crate) fn admit(
+        target: &crate::native_decode::NativeDecodeSession,
+        config: &ResolvedMtpConfig,
+    ) -> anyhow::Result<Self> {
+        config.require_native_state_contract()?;
+        config.require_native_target_replay(target)?;
+        Ok(Self {
+            origin: Arc::clone(target.physical_output_origin()),
+            identity: target.state_identity,
+            scope: target.semantic_payload_scope()?.clone(),
+        })
+    }
+    pub(crate) fn validate(
+        &self,
+        target: &crate::native_decode::NativeDecodeSession,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Arc::ptr_eq(&self.origin, target.physical_output_origin())
+                && self.identity == target.state_identity
+                && self.scope.same_scope(target.semantic_payload_scope()?),
+            "Native MTP participant belongs to another loaded target or Host/process scope; use the original Engine participant rather than rebinding a driver or portable proof"
+        );
+        Ok(())
+    }
+}
+
+/// A Prepared owner is published only after actual target admission, complete
+/// loaded-head inventory validation and successful funded physical construction.
+#[cfg(feature = "native-backend")]
+pub(crate) enum NativeMtpModelOwner {
+    ReferenceBackend,
+    Prepared {
+        owner: crate::native_speculative::NativeScopedMtpProposer,
+        target: ValidatedNativeMtpTarget,
+    },
+}
+
 pub(crate) struct MtpModel {
+    #[cfg(feature = "native-backend")]
+    pub(crate) native_portable_binding: Option<[u8; 32]>,
+    #[cfg(feature = "native-backend")]
+    pub(crate) native_owner: NativeMtpModelOwner,
     pub(crate) config: MtpConfig,
     pub(crate) runtime_config: ResolvedMtpConfig,
     pub(crate) session: MtpHeadModel,
@@ -419,8 +472,97 @@ impl MtpModel {
     }
 
     #[cfg(feature = "native-backend")]
+    pub(crate) fn portable_binding_identity(&self) -> anyhow::Result<[u8; 32]> {
+        self.native_portable_binding.context("Native MTP portable state needs its complete head/projection/state-binding identity fixed at load; enable native_state_files when loading the original package")
+    }
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn native_graph(&self) -> anyhow::Result<&crate::pipeline::NativeProposerGraph> {
+        super::native_proposer_state::mtp_head(self)
+    }
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn prepare_native_owner(
+        session: &MtpHeadModel,
+        config: &ResolvedMtpConfig,
+        embedder: &MtpEmbedder,
+        lm_head: &MtpLmHead,
+        target: Option<&crate::native_decode::NativeDecodeSession>,
+    ) -> anyhow::Result<NativeMtpModelOwner> {
+        match session {
+            MtpHeadModel::Ort(_) => Ok(NativeMtpModelOwner::ReferenceBackend),
+            MtpHeadModel::Native(head) => {
+                let target = ValidatedNativeMtpTarget::admit(
+                    target.context("Native MTP publication requires its actual loaded target; the reference constructor cannot mint a Native participant")?, config,
+                )?;
+                anyhow::ensure!(
+                    target.scope.same_scope(&head.semantic_allocation_scope()?),
+                    "Native MTP head and actual target have different Host/process scopes; bind the original target scope before publishing the participant"
+                );
+                let mut proposer = Self::proposer_from_parts(
+                    session,
+                    config,
+                    config.public_config.kv_mode,
+                    embedder.clone(),
+                    lm_head.clone(),
+                )?;
+                proposer.with_native_decode(|session, _, _| {
+                    config.require_native_head_contract(session)
+                }).context("admit every loaded Native MTP head input before publishing its original participant")?;
+                Ok(NativeMtpModelOwner::Prepared {
+                    owner: crate::native_speculative::NativeScopedMtpProposer::new(
+                        proposer, Arc::clone(head), config,
+                    ).context("prepare the funded original complete Native MTP participant before Model publication; no head forward or target seed is executed")?,
+                    target,
+                })
+            }
+        }
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn native_physical_owner(
+        &self,
+    ) -> anyhow::Result<crate::native_speculative::NativeScopedMtpProposer> {
+        match &self.native_owner {
+            NativeMtpModelOwner::Prepared { owner, .. } => Ok(owner.clone()),
+            NativeMtpModelOwner::ReferenceBackend => anyhow::bail!(
+                "Native MTP state requires its funded original Native participant prepared before Model publication; reload through the Native backend instead of initializing an owner during import"
+            ),
+        }
+    }
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn native_target_contract(&self) -> anyhow::Result<ValidatedNativeMtpTarget> {
+        match &self.native_owner {
+            NativeMtpModelOwner::Prepared { target, .. } => Ok(target.clone()),
+            NativeMtpModelOwner::ReferenceBackend => anyhow::bail!(
+                "Reference MTP has no validated Native target participant; select the Native backend"
+            ),
+        }
+    }
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn capture_native_state(
+        &self,
+    ) -> anyhow::Result<crate::native_speculative::NativeMtpState> {
+        self.native_physical_owner()?.capture_state()
+    }
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn validate_native_state(
+        &self,
+        state: &crate::native_speculative::NativeMtpState,
+    ) -> anyhow::Result<()> {
+        let owner = self.native_physical_owner()?;
+        state.validate(super::native_proposer_state::mtp_head(self)?, &owner)
+    }
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn restore_native_state(
+        &self,
+        state: &crate::native_speculative::NativeMtpState,
+    ) -> anyhow::Result<()> {
+        let owner = self.native_physical_owner()?;
+        state.restore(super::native_proposer_state::mtp_head(self)?, &owner)
+    }
+    #[cfg(feature = "native-backend")]
     pub(crate) fn require_native_execution_state(&self) -> anyhow::Result<()> {
-        self.runtime_config.require_native_closed_state()?;
+        self.native_physical_owner()?;
+        self.native_target_contract()?;
         let head = super::native_proposer_state::mtp_head(self)?;
         anyhow::ensure!(
             head.supports_execution_state(),
@@ -436,16 +578,8 @@ impl MtpModel {
     ) -> anyhow::Result<crate::native_speculative::NativeSpeculativeExecution> {
         self.require_native_execution_state()?;
         crate::native_speculative::NativeSpeculativeExecution::mtp(
-            crate::native_speculative::NativeScopedMtpProposer::new(
-                self.proposer()?,
-                match &self.session {
-                    MtpHeadModel::Native(head) => Arc::clone(head),
-                    MtpHeadModel::Ort(_) => anyhow::bail!(
-                        "Native MTP execution requires the actual Native head provider; reload this package with Native enabled"
-                    ),
-                },
-                &self.runtime_config,
-            )?,
+            self.native_physical_owner()?,
+            self.native_target_contract()?,
             self.hidden_width()?,
             width,
         )
@@ -454,21 +588,35 @@ impl MtpModel {
     pub(crate) fn proposer(
         &self,
     ) -> anyhow::Result<crate::speculative::MtpProposer<'static, MtpEmbedder, MtpLmHead>> {
-        crate::speculative::MtpProposer::from_decode_session(
-            self.session.decode(onnx_genai_ort::MtpDecodeOptions {
-                kv_mode: self.kv_mode,
-                batch_size: 1,
-                hc_mult: self.runtime_config.hc_mult,
-                hidden_state_rank4: self.runtime_config.target_hidden_layout
-                    == MtpHiddenLayout::Bshc,
-                embedding_input: self.runtime_config.mtp_embedding_input.clone(),
-                hidden_input: self.runtime_config.mtp_hidden_input.clone(),
-                hidden_output: self.runtime_config.mtp_hidden_output.clone(),
-                state_output: self.runtime_config.mtp_state_output.clone(),
-            })?,
+        Self::proposer_from_parts(
+            &self.session,
+            &self.runtime_config,
+            self.kv_mode,
             self.embedder.clone(),
             self.lm_head.clone(),
-            self.runtime_config.cache_scope,
+        )
+    }
+    fn proposer_from_parts(
+        session: &MtpHeadModel,
+        config: &ResolvedMtpConfig,
+        kv_mode: onnx_genai_ort::MtpDraftKvMode,
+        embedder: MtpEmbedder,
+        lm_head: MtpLmHead,
+    ) -> anyhow::Result<crate::speculative::MtpProposer<'static, MtpEmbedder, MtpLmHead>> {
+        crate::speculative::MtpProposer::from_decode_session(
+            session.decode(onnx_genai_ort::MtpDecodeOptions {
+                kv_mode,
+                batch_size: 1,
+                hc_mult: config.hc_mult,
+                hidden_state_rank4: config.target_hidden_layout == MtpHiddenLayout::Bshc,
+                embedding_input: config.mtp_embedding_input.clone(),
+                hidden_input: config.mtp_hidden_input.clone(),
+                hidden_output: config.mtp_hidden_output.clone(),
+                state_output: config.mtp_state_output.clone(),
+            })?,
+            embedder,
+            lm_head,
+            config.cache_scope(),
         )
     }
 }

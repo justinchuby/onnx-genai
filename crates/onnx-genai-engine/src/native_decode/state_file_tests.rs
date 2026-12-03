@@ -964,3 +964,48 @@ fn complete_file_capture_restore_replaces_legacy_quota_and_keeps_imported_metada
     assert_eq!(MemoryGovernor::used(&books, Tier::Host), 0);
     Ok(())
 }
+
+#[test]
+fn snapshot_funding_alias_keeps_original_credit_until_actual_backing_is_released()
+-> anyhow::Result<()> {
+    let mut engine = load(&path("tiny-native-engine"))?;
+    let id = engine.create_session()?;
+    engine.generate_in_session(id, request([0], 3))?;
+    let capsule = engine.capture_native_session(id)?;
+    engine.restore_native_session(id, capsule)?;
+    let books = engine.governor.memory().clone();
+    let owner = engine
+        .native_session
+        .as_ref()
+        .unwrap()
+        .snapshot_funding
+        .as_ref()
+        .unwrap()
+        .clone();
+    let alias = owner.clone();
+    assert!(Arc::ptr_eq(&owner.backing, &alias.backing));
+    let NativeSnapshotFundingOwnerCredit::Capture { _credit: credit } = &owner._credit else {
+        panic!("a fresh capture must carry its own original wrapper credit");
+    };
+    let credit_witness = credit.clone();
+    let credit_bytes = credit_witness.0.bytes();
+    let backing_observer = Arc::downgrade(&owner.backing);
+    let credit_observer = Arc::downgrade(&credit_witness);
+    drop(engine);
+    let with_alias = MemoryGovernor::used(&books, Tier::Host);
+    drop(owner);
+    assert_eq!(MemoryGovernor::used(&books, Tier::Host), with_alias);
+    assert!(backing_observer.upgrade().is_some());
+    drop(alias);
+    assert!(backing_observer.upgrade().is_none());
+    // This test's raw Weak intentionally retains the allocation after its value
+    // was destroyed. Keep the original credit witness until that allocation is
+    // also deallocated; production exposes only the complete inline handle.
+    assert_eq!(MemoryGovernor::used(&books, Tier::Host), credit_bytes);
+    drop(backing_observer);
+    assert_eq!(MemoryGovernor::used(&books, Tier::Host), credit_bytes);
+    drop(credit_witness);
+    assert!(credit_observer.upgrade().is_none());
+    assert_eq!(MemoryGovernor::used(&books, Tier::Host), 0);
+    Ok(())
+}

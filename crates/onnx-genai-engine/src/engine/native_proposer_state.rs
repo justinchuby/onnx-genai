@@ -5,7 +5,7 @@ use anyhow::Context;
 #[derive(Clone)]
 pub(crate) enum NativeProposerState {
     None,
-    Mtp(crate::pipeline::NativeGraphExecutionState),
+    Mtp(crate::native_speculative::NativeMtpState),
     Draft(super::native_proposer::NativeDraftState),
     Eagle(super::native_eagle::NativeEagleState),
 }
@@ -23,7 +23,7 @@ impl NativeProposerState {
     pub(crate) fn capture(model: Option<&NativeProposerModel>) -> anyhow::Result<Self> {
         match model {
             None => Ok(Self::None),
-            Some(NativeProposerModel::Mtp(model)) => Ok(Self::Mtp(mtp_head(model)?.capture_execution_state().context("capture the actual Native MTP semantic owner before the first state write")?)),
+            Some(NativeProposerModel::Mtp(model)) => Ok(Self::Mtp(model.capture_native_state()?)),
             Some(NativeProposerModel::Eagle(model)) => Ok(Self::Eagle(model.capture_state()?)),
             Some(NativeProposerModel::Draft(model)) => Ok(Self::Draft(model.capture_state().context("capture complete Native draft KV, conditioning, cached logits and kernel state before the first state write")?)),
         }
@@ -41,7 +41,7 @@ impl NativeProposerState {
     pub(crate) fn initial(model: Option<&NativeProposerModel>) -> anyhow::Result<Self> {
         match model {
             None => Ok(Self::None),
-            Some(NativeProposerModel::Mtp(model)) => Ok(Self::Mtp(mtp_head(model)?.initial_execution_state().context("resolve the declared initial Native MTP state without rewinding another logical owner")?)),
+            Some(NativeProposerModel::Mtp(model)) => Ok(Self::Mtp(crate::native_speculative::NativeMtpState::private_initial(mtp_head(model)?.initial_execution_state().context("resolve the declared initial Native MTP state without rewinding another logical owner")?))),
             Some(NativeProposerModel::Eagle(model)) => Ok(Self::Eagle(model.initial_state()?)),
             Some(NativeProposerModel::Draft(model)) => Ok(Self::Draft(model.initial_state().context("resolve the complete declared initial Native draft state without changing its current owner")?)),
         }
@@ -52,7 +52,13 @@ impl NativeProposerState {
         match model {
             None => Ok(false),
             Some(NativeProposerModel::Mtp(model)) => {
-                mtp_head(model)?.has_semantic_execution_state()
+                let kernels = mtp_head(model)?.has_semantic_execution_state()?;
+                // KV/fixed cells and alignment cursors require a retained owner
+                // even when the actual loaded graph kernels are stateless.
+                Ok(kernels
+                    || model.runtime_config.cache_scope() == crate::MtpCacheScope::AcceptedPrefix
+                    || model.runtime_config.kernel_state_lifetime
+                        == onnx_genai_metadata::MtpKernelStateLifetime::AcceptedPrefix)
             }
             Some(NativeProposerModel::Eagle(model)) => {
                 model.has_semantic_execution_state().map(|_| true)
@@ -76,7 +82,7 @@ impl NativeProposerState {
         match (self, model) {
             (Self::None, None) => Ok(()),
             (Self::Mtp(state), Some(NativeProposerModel::Mtp(model))) => {
-                mtp_head(model)?.validate_execution_state(state)
+                model.validate_native_state(state)
             }
             (Self::Eagle(state), Some(NativeProposerModel::Eagle(model))) => {
                 model.validate_state(state)
@@ -94,7 +100,7 @@ impl NativeProposerState {
         match (self, model) {
             (Self::None, None) => Ok(()),
             (Self::Mtp(state), Some(NativeProposerModel::Mtp(model))) => {
-                mtp_head(model)?.restore_execution_state(state)
+                model.restore_native_state(state)
             }
             (Self::Eagle(state), Some(NativeProposerModel::Eagle(model))) => {
                 model.restore_state(state)
@@ -110,9 +116,11 @@ impl NativeProposerState {
         model: Option<&NativeProposerModel>,
         operation: &str,
     ) -> anyhow::Result<()> {
-        match self.restore(model) {
+        match super::native_state_boundary("proposer state restoration", || self.restore(model)) {
             Ok(()) => Ok(()),
-            Err(error) => match Self::poison(model, format!("{operation}: {error:#}")) {
+            Err(error) => match super::native_state_boundary("proposer poison recording", || {
+                Self::poison(model, format!("{operation}: {error:#}"))
+            }) {
                 Ok(()) => Err(error),
                 Err(poison) => Err(error.context(format!(
                     "could not record Native proposer poison: {poison:#}; reload this model"
@@ -155,3 +163,14 @@ mod tests;
 
 mod portable;
 pub(crate) use portable::NativeProposerPortableLayout;
+
+/// A real separately mutable Native MTP participant for cross-participant
+/// failure tests. Share the declared seeded fixture and its admission checks;
+/// a request-level `None` still runs only the ordinary target.
+#[cfg(test)]
+pub(super) fn seeded_native_mtp_test_engine() -> anyhow::Result<(tempfile::TempDir, super::Engine)>
+{
+    let root = tests::fixture()?;
+    let engine = tests::engine(root.path())?;
+    Ok((root, engine))
+}

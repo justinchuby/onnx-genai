@@ -36,6 +36,14 @@ fn add(a: u64, b: u64) -> anyhow::Result<u64> {
 fn reserve(memory: &dyn MemoryGovernor, bytes: u64) -> anyhow::Result<MemoryLease> {
     super::native_session_snapshot::reserve(memory, bytes).context("admit complete Native state metadata before allocating; release Host/process headroom or reduce explicit file limits")
 }
+// Reuse the existing fixed allowance, rather than charging a second grant for
+// the MTP runtime Box. Both the outer value and its fixed boxed body fit here;
+// variable names/shapes/collections remain covered by the JSON expansion bound.
+const _: () = assert!(
+    std::mem::size_of::<NativeManifest<'static>>()
+        + crate::native_speculative::NativeMtpPortableLayout::runtime_storage_bytes()
+        <= 4096
+);
 fn raw_metadata_bound(bytes: u64) -> anyhow::Result<u64> {
     bytes
         .checked_mul(16)
@@ -261,6 +269,7 @@ impl Engine {
             native.validate_portable_layout(manifest.target, limits, self.governor.memory())?;
         let proposer_proof = NativeProposerState::validate_portable_layout(
             self.native_proposer.as_ref(),
+            native,
             manifest.proposer,
             limits,
             self.governor.memory(),
@@ -291,6 +300,7 @@ impl Engine {
         let mut proposer_reader = (&mut stream).take(proposer_bytes);
         let proposer = NativeProposerState::read_portable_payload(
             self.native_proposer.as_ref(),
+            native,
             proposer_proof,
             &mut proposer_reader,
             self.governor.memory(),

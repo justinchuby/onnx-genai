@@ -277,8 +277,9 @@ pub struct MtpConfig {
     pub num_speculative_tokens: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ResolvedMtpConfig {
+    pub(crate) recurrent_cells: Vec<ResolvedMtpCell>,
     pub(crate) public_config: MtpConfig,
     pub(crate) target_hidden_layout: MtpHiddenLayout,
     pub(crate) embedding_weights: MtpWeightSource,
@@ -288,26 +289,246 @@ pub(crate) struct ResolvedMtpConfig {
     pub(crate) mtp_embedding_input: String,
     pub(crate) mtp_hidden_output: String,
     pub(crate) mtp_state_output: Option<String>,
-    pub(crate) cache_scope: MtpCacheScope,
+    pub(crate) proposal_state: onnx_genai_metadata::MtpProposalState,
     pub(crate) kernel_state_lifetime: onnx_genai_metadata::MtpKernelStateLifetime,
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct ResolvedMtpCell {
+    pub(crate) storage: ResolvedMtpCellStorage,
+    pub(crate) binding: onnx_genai_metadata::SpeculativeRecurrenceBinding,
+    pub(crate) state: onnx_genai_metadata::WorkflowStateCell,
+    pub(crate) initializer: onnx_genai_metadata::WorkflowInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ResolvedMtpCellStorage {
+    pub(crate) sequence_axis: Option<usize>,
+    pub(crate) update: Option<onnx_genai_metadata::StateUpdate>,
+}
+
 impl ResolvedMtpConfig {
+    pub(crate) fn cache_scope(&self) -> MtpCacheScope {
+        match &self.proposal_state {
+            onnx_genai_metadata::MtpProposalState::ProposalLocal => MtpCacheScope::ProposalLocal,
+            onnx_genai_metadata::MtpProposalState::AcceptedPrefix { .. } => {
+                MtpCacheScope::AcceptedPrefix
+            }
+        }
+    }
+
     #[cfg(feature = "native-backend")]
-    pub(crate) fn require_native_closed_state(&self) -> anyhow::Result<()> {
+    pub(crate) fn require_native_state_contract(&self) -> anyhow::Result<()> {
+        for cell in &self.recurrent_cells {
+            match (&cell.storage.update, cell.storage.sequence_axis) {
+                (None | Some(onnx_genai_metadata::StateUpdate::Append), Some(axis)) => {
+                    let compatible_recurrence = match &cell.state.recurrence {
+                        // Runtime-owned full-attention services keep their SSA
+                        // handle invariant while their loaded cache grows.
+                        onnx_genai_metadata::ShapeRecurrence::Invariant => true,
+                        onnx_genai_metadata::ShapeRecurrence::Growing {
+                            axis: declared, ..
+                        } => *declared == axis,
+                        onnx_genai_metadata::ShapeRecurrence::Bounded { .. } => false,
+                    };
+                    anyhow::ensure!(
+                        compatible_recurrence,
+                        "Native MTP cache state '{}' declares a bounded or different-axis recurrence; supply its actual bounded storage participant rather than treating it as append cache axis {axis}",
+                        cell.binding.state
+                    );
+                    anyhow::ensure!(
+                        matches!(
+                            cell.initializer.source,
+                            onnx_genai_metadata::WorkflowInputSource::Literal
+                        ),
+                        "Native MTP cache state '{}' needs an owned literal cold initializer; resolve nonliteral initial storage before admitting its cache participant",
+                        cell.binding.state
+                    );
+                }
+                (Some(onnx_genai_metadata::StateUpdate::Replace), None) => {
+                    anyhow::ensure!(
+                        matches!(
+                            cell.state.recurrence,
+                            onnx_genai_metadata::ShapeRecurrence::Invariant
+                        ),
+                        "Native MTP state '{}' requires a dynamic replacement participant; this constructor owns invariant replacement cells only",
+                        cell.binding.state
+                    );
+                    anyhow::ensure!(
+                        matches!(
+                            cell.initializer.source,
+                            onnx_genai_metadata::WorkflowInputSource::Literal
+                        ),
+                        "Native MTP state '{}' initializer is not literal; provide an owned resolved initializer before admitting this participant",
+                        cell.binding.state
+                    );
+                }
+                _ => anyhow::bail!(
+                    "Native MTP state '{}' requires an indexed/bounded/dynamic storage participant not yet implemented; preserve its declared update and supply the complete participant",
+                    cell.binding.state
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate the complete loaded head inventory, rather than accepting
+    /// only the declared-to-loaded half of a recurrence binding. No copies or
+    /// admissions are needed to inspect the actual immutable graph contract.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn require_native_head_contract(
+        &self,
+        session: &onnx_genai_ort::MtpDecodeSession<'_>,
+    ) -> anyhow::Result<()> {
+        for port in session.input_metadata() {
+            let bindings = self
+                .recurrent_cells
+                .iter()
+                .filter(|cell| cell.binding.input == port.name)
+                .count();
+            anyhow::ensure!(
+                bindings <= 1,
+                "Native MTP input '{}' has {bindings} recurrent writers; declare exactly one typed owner per recurrent input",
+                port.name
+            );
+            let cached = session
+                .cache_inputs()
+                .any(|(input, _, _, _)| input == port.name);
+            if self.cache_scope() == MtpCacheScope::AcceptedPrefix && cached {
+                anyhow::ensure!(
+                    bindings == 1,
+                    "Native MTP accepted-prefix cache input '{}' has no declared recurrent owner; include every loaded cache binding in state.recurrent",
+                    port.name
+                );
+            }
+            anyhow::ensure!(
+                session.supplies_invocation_input(&port.name) || cached || bindings == 1,
+                "Native MTP loaded input '{}' has no invocation source or typed recurrent owner; declare its state binding and initializer before enabling speculation",
+                port.name
+            );
+        }
+        for cell in &self.recurrent_cells {
+            if let Some((_, dtype, shape, axis)) = session
+                .cache_inputs()
+                .find(|(input, _, _, _)| *input == cell.binding.input)
+            {
+                let declared_dtype = crate::pipeline::workflow_value_dtype(
+                    &cell.binding.state,
+                    &cell.state.contract.dtype,
+                )?;
+                anyhow::ensure!(
+                    dtype == declared_dtype && shape.len() == cell.state.contract.shape.len(),
+                    "Native MTP cache state '{}' declared dtype/rank differs from actual loaded input '{}'; export the actual cache contract",
+                    cell.binding.state,
+                    cell.binding.input
+                );
+                for (dimension_axis, (actual, declared)) in
+                    shape.iter().zip(&cell.state.contract.shape).enumerate()
+                {
+                    if let onnx_genai_metadata::TensorDimension::Fixed(declared) = declared {
+                        anyhow::ensure!(
+                            *actual < 0 || *actual == *declared,
+                            "Native MTP cache state '{}' axis {dimension_axis} declares {declared} but loaded input has {actual}; correct its explicit cache geometry",
+                            cell.binding.state
+                        );
+                    }
+                }
+                anyhow::ensure!(
+                    cell.storage.sequence_axis == Some(axis)
+                        && matches!(
+                            &cell.storage.update,
+                            None | Some(onnx_genai_metadata::StateUpdate::Append)
+                        )
+                        && session.owns_cache_binding(
+                            &cell.binding.input,
+                            &cell.binding.output,
+                            axis
+                        ),
+                    "Native MTP state '{}' attempts a second fixed/update owner for loaded cache input '{}'; use its actual append pair and sequence axis {axis}",
+                    cell.binding.state,
+                    cell.binding.input
+                );
+            }
+            anyhow::ensure!(
+                !session.supplies_invocation_input(&cell.binding.input)
+                    || cell.binding.input == self.mtp_hidden_input,
+                "Native MTP state '{}' overlaps automatically supplied invocation input '{}'; retain only explicitly declared conditioning state or a separate recurrent port",
+                cell.binding.state,
+                cell.binding.input
+            );
+            anyhow::ensure!(
+                session
+                    .input_metadata()
+                    .iter()
+                    .any(|port| port.name == cell.binding.input),
+                "Native MTP state '{}' input '{}' is absent from the loaded head; correct its recurrence binding",
+                cell.binding.state,
+                cell.binding.input
+            );
+            anyhow::ensure!(
+                session
+                    .output_metadata()
+                    .iter()
+                    .any(|port| port.name == cell.binding.output),
+                "Native MTP state '{}' output '{}' is absent from the loaded head; correct its recurrence binding",
+                cell.binding.state,
+                cell.binding.output
+            );
+            if let Some(axis) = cell.storage.sequence_axis {
+                anyhow::ensure!(
+                    session.owns_cache_binding(&cell.binding.input, &cell.binding.output, axis),
+                    "Native MTP state '{}' does not own loaded cache pair '{}' -> '{}' on declared axis {axis}; supply the exact cache binding instead of inferring alignment from a cursor",
+                    cell.binding.state,
+                    cell.binding.input,
+                    cell.binding.output
+                );
+            }
+            let writers = self
+                .recurrent_cells
+                .iter()
+                .filter(|other| other.binding.output == cell.binding.output)
+                .count();
+            anyhow::ensure!(
+                writers == 1,
+                "Native MTP output '{}' is shared by {writers} recurrent states; give every retained state one unambiguous output owner",
+                cell.binding.output
+            );
+        }
+        Ok(())
+    }
+
+    /// Actual state semantics, independent of proposer/model identity.
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn needs_target_history_replay(&self) -> bool {
+        self.cache_scope() == MtpCacheScope::AcceptedPrefix
+            || self.kernel_state_lifetime
+                == onnx_genai_metadata::MtpKernelStateLifetime::AcceptedPrefix
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn require_native_target_replay(
+        &self,
+        target: &crate::native_decode::NativeDecodeSession,
+    ) -> anyhow::Result<()> {
+        let needs_replay = self.needs_target_history_replay();
         anyhow::ensure!(
-            self.cache_scope == MtpCacheScope::ProposalLocal
-                && self.kernel_state_lifetime
-                    != onnx_genai_metadata::MtpKernelStateLifetime::AcceptedPrefix,
-            "Native MTP execution-state admission rejects cache_scope={:?}, kernel_state_lifetime={:?}: accepted-prefix tensors or kernels require their complete alignment participant; export state.kind=proposal_local with proposal_local or session_retained kernels until that participant is implemented",
-            self.cache_scope,
+            !needs_replay || target.supports_past_snapshots(),
+            "Native MTP cache_scope={:?}, kernel_state_lifetime={:?} requires complete target KV/cursor/kernel undo before accepted-input replay; select a target provider with complete past snapshots",
+            self.cache_scope(),
             self.kernel_state_lifetime
         );
+        // Use the original target's actual Host/process authority. A matching
+        // governor alone does not authorize constructing an independent owner.
+        target.semantic_payload_scope()?;
+        if needs_replay {
+            target.validate_historical_host_arena().context("admit the actual loaded target allocator/storage capability before publishing accepted-history replay")?;
+        }
         Ok(())
     }
 
     pub(crate) fn from_manual(config: MtpConfig) -> Self {
         Self {
+            recurrent_cells: Vec::new(),
             embedding_weights: MtpWeightSource::File(config.embedding_weights.clone()),
             lm_head_weights: MtpWeightSource::File(config.lm_head_weights.clone()),
             public_config: config,
@@ -317,7 +538,7 @@ impl ResolvedMtpConfig {
             mtp_embedding_input: "inputs_embeds".into(),
             mtp_hidden_output: "mtp_hidden".into(),
             mtp_state_output: None,
-            cache_scope: MtpCacheScope::ProposalLocal,
+            proposal_state: onnx_genai_metadata::MtpProposalState::ProposalLocal,
             kernel_state_lifetime: onnx_genai_metadata::MtpKernelStateLifetime::ProposalLocal,
         }
     }
@@ -388,15 +609,13 @@ impl ResolvedMtpConfig {
                  plus one draft)"
         );
         let num_speculative_tokens = requested_drafts.min(max_drafts).max(1);
-        let (target_hidden_layout, cache_scope, kv_mode) = match state {
+        let (target_hidden_layout, kv_mode) = match state {
             MtpProposalState::ProposalLocal => (
                 MtpHiddenLayout::from(*hidden_layout),
-                MtpCacheScope::ProposalLocal,
                 MtpDraftKvMode::HiddenThreaded,
             ),
             MtpProposalState::AcceptedPrefix { .. } => (
                 MtpHiddenLayout::from(*hidden_layout),
-                MtpCacheScope::AcceptedPrefix,
                 MtpDraftKvMode::GrowCache,
             ),
         };
@@ -410,7 +629,43 @@ impl ResolvedMtpConfig {
             kv_mode,
             num_speculative_tokens,
         };
+        let recurrent_cells = match state {
+            MtpProposalState::ProposalLocal => Vec::new(),
+            MtpProposalState::AcceptedPrefix { recurrent, .. } => recurrent
+                .iter()
+                .map(|binding| {
+                    let cell = workflow.state.get(&binding.state).with_context(|| {
+                        format!(
+                            "MTP recurrent binding '{}' has no declared workflow state cell",
+                            binding.state
+                        )
+                    })?;
+                    let initializer =
+                        workflow.inputs.get(&cell.initializer).with_context(|| {
+                            format!(
+                                "MTP state '{}' initializer '{}' is not a declared workflow input",
+                                binding.state, cell.initializer
+                            )
+                        })?;
+                    let groups = workflow.serving.as_ref().context("MTP recurrent storage requires its declared state service")?.state_service.groups.iter()
+                        .filter(|(name, group)| cell.service_group.as_ref().is_none_or(|declared| *name == declared)
+                            && group.ports.get(&speculative.proposer).and_then(|ports| ports.get(&binding.state)).is_some_and(|alias|
+                                alias.access == onnx_genai_metadata::StatePortAccess::ReadWrite && alias.input == binding.input && alias.output.as_ref() == Some(&binding.output)))
+                        .collect::<Vec<_>>();
+                    anyhow::ensure!(groups.len() == 1, "MTP state '{}' must have one actual declared read/write storage owner; found {}", binding.state, groups.len());
+                    let group = groups[0].1;
+                    let storage = ResolvedMtpCellStorage { sequence_axis: group.sequence_axis, update: group.update.clone() };
+                    Ok(ResolvedMtpCell {
+                        storage,
+                        binding: binding.clone(),
+                        state: cell.clone(),
+                        initializer: initializer.clone(),
+                    })
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?,
+        };
         Ok(Self {
+            recurrent_cells,
             embedding_weights: MtpWeightSource::TargetInitializer(
                 weights.embedding.initializer.clone(),
             ),
@@ -424,7 +679,7 @@ impl ResolvedMtpConfig {
             mtp_embedding_input: token_embedding_input.clone(),
             mtp_hidden_output: hidden_output.clone(),
             mtp_state_output: state_output.clone(),
-            cache_scope,
+            proposal_state: state.clone(),
             kernel_state_lifetime: kernel_state_lifetime
                 .unwrap_or_else(|| state.default_kernel_state_lifetime()),
         })
@@ -2456,13 +2711,14 @@ mod mtp_config_tests {
         assert_eq!(config.target_hidden_layout, MtpHiddenLayout::Bsh);
         assert_eq!(config.hc_mult, 1);
         assert_eq!(config.mtp_state_output, None);
-        assert_eq!(config.cache_scope, MtpCacheScope::ProposalLocal);
+        assert_eq!(config.cache_scope(), MtpCacheScope::ProposalLocal);
         validate_resolved_mtp_config(&config).expect("resolved config validates");
     }
 
     #[test]
     fn mtp_validation_enforces_hc_layout_and_state_contract() {
         let mut config = ResolvedMtpConfig {
+            recurrent_cells: Vec::new(),
             public_config: MtpConfig {
                 head_model: "mtp/model.onnx".into(),
                 target_hidden_output: "hidden_states".into(),
@@ -2481,7 +2737,7 @@ mod mtp_config_tests {
             mtp_embedding_input: "inputs_embeds".into(),
             mtp_hidden_output: "mtp_hidden".into(),
             mtp_state_output: Some("mtp_state".into()),
-            cache_scope: MtpCacheScope::ProposalLocal,
+            proposal_state: onnx_genai_metadata::MtpProposalState::ProposalLocal,
             kernel_state_lifetime: onnx_genai_metadata::MtpKernelStateLifetime::ProposalLocal,
         };
         assert!(

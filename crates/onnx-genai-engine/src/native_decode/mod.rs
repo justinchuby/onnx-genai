@@ -220,11 +220,15 @@ pub struct NativeDecodeSession {
     #[cfg(test)]
     fail_next_reset: bool,
     #[cfg(test)]
+    panic_next_reset: bool,
+    #[cfg(test)]
     fail_past_restores: usize,
+    #[cfg(test)]
+    panic_past_restores: bool,
     #[cfg(test)]
     fail_rewind_after: Option<usize>,
     // Last: imported maps/conditioning and executor backing release before grants.
-    snapshot_funding: Option<Arc<NativeSnapshotFunding>>,
+    snapshot_funding: Option<NativeSnapshotFundingOwner>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,14 +366,54 @@ pub(crate) struct NativePastSnapshot {
     conditioning_identity: Option<NativeConditioningIdentity>,
     snapshot_descriptors: NativeSnapshotDescriptors,
     // Last: every parsed descriptor and payload owner precedes its grants.
-    snapshot_funding: Option<Arc<NativeSnapshotFunding>>,
+    snapshot_funding: Option<NativeSnapshotFundingOwner>,
     descriptor_scope: crate::ProcessorAllocationScope,
     newly_admitted_funding_bytes: u64,
 }
 
+/// Complete same-decoder historical boundary. Its immutable Host past shares
+/// the original map, tensor and funding owners; mutable CPU bindings and typed
+/// kernel/RNG state remain independently captured. Only this factory can select
+/// shared capture, and restoration still validates the complete state contract.
+pub(crate) struct NativeReplayBoundary {
+    state: NativePastSnapshot,
+    // Inline references are funded by the complete enclosing anchor's actual
+    // sizeof difference; both retain their original owner, not a new payload.
+    physical_origin: Arc<()>,
+    loaded_identity: Option<[u8; 32]>,
+}
+impl NativeReplayBoundary {
+    pub(crate) fn state(&self) -> &NativePastSnapshot {
+        &self.state
+    }
+    pub(crate) fn copied_reservation_bytes(&self) -> anyhow::Result<u64> {
+        let shared = self.state.past.values().try_fold(0_u64, |sum, tensor| {
+            sum.checked_add(u64::try_from(tensor.as_bytes().len())?)
+                .context("Native replay shared past byte count overflows")
+        })?;
+        self.state
+            .reservation_bytes()?
+            .checked_sub(shared)
+            .context("Native replay shared past exceeds its complete legacy payload inventory")
+    }
+}
+
+#[derive(Clone)]
 enum NativeSnapshotDescriptors {
     Intrinsic(Arc<crate::ProcessorExternalAdmission>),
     Imported { _funding: Arc<NativeReadFunding> },
+}
+/// Sealed credit for this one already-funded inline snapshot header. Cloning
+/// its original admission keeps it alive when the snapshot moves into a larger
+/// heap owner; it is never an authorization for another copied header.
+#[derive(Clone)]
+pub(crate) struct NativeSnapshotHeaderCredit {
+    _owner: NativeSnapshotDescriptors,
+}
+impl NativeSnapshotHeaderCredit {
+    pub(crate) fn bytes(&self) -> usize {
+        NativePastSnapshot::descriptor_header_bytes()
+    }
 }
 impl NativeSnapshotDescriptors {
     fn bytes(&self) -> u64 {
@@ -393,13 +437,56 @@ pub(crate) struct NativeSnapshotFunding {
     // Shared imported backing keeps this single original read owner, never an
     // operation-history chain. Further read-quota reconciliation is explicit.
     _read: Option<Arc<NativeReadFunding>>,
-    _metadata: Option<SnapshotFundingCredit>,
+}
+
+/// An inline shared handle: the actual Funding/lease Arc allocations are
+/// destroyed before their original allowance. Clones share that same allowance;
+/// they do not create a funding-history chain. The allowance Arc itself is
+/// runtime accounting bookkeeping, not a claim of whole-Host/RSS accounting.
+#[derive(Clone)]
+pub(crate) struct NativeSnapshotFundingOwner {
+    backing: Arc<NativeSnapshotFunding>,
+    _credit: NativeSnapshotFundingOwnerCredit,
+}
+#[derive(Clone)]
+enum NativeSnapshotFundingOwnerCredit {
+    Capture {
+        _credit: Arc<SnapshotFundingCredit>,
+    },
+    Imported {
+        _container: Arc<onnx_runtime_memory_governor::MemoryLease>,
+    },
+}
+impl std::ops::Deref for NativeSnapshotFundingOwner {
+    type Target = NativeSnapshotFunding;
+    fn deref(&self) -> &Self::Target {
+        &self.backing
+    }
+}
+impl NativeSnapshotFundingOwner {
+    fn imported(read: Arc<NativeReadFunding>) -> Self {
+        let container = read._container.clone();
+        Self {
+            backing: Arc::new(NativeSnapshotFunding {
+                _legacy_snapshot_quota: None,
+                _read: Some(read),
+            }),
+            _credit: NativeSnapshotFundingOwnerCredit::Imported {
+                _container: container,
+            },
+        }
+    }
 }
 
 /// Non-clone proof for exactly one new Funding Arc and one new lease Arc.
 pub(crate) struct SnapshotFundingCredit(crate::ProcessorExternalAdmission);
 
 impl NativePastSnapshot {
+    pub(crate) fn retain_inline_header_credit(&self) -> NativeSnapshotHeaderCredit {
+        NativeSnapshotHeaderCredit {
+            _owner: self.snapshot_descriptors.clone(),
+        }
+    }
     /// Every sealed capture/read factory funds this complete value header.
     pub(crate) const fn descriptor_header_bytes() -> usize {
         std::mem::size_of::<Self>()
@@ -427,11 +514,15 @@ impl NativePastSnapshot {
             .as_ref()
             .and_then(|funding| funding._read.clone());
         self.newly_admitted_funding_bytes = credit.0.bytes();
-        self.snapshot_funding = Some(Arc::new(NativeSnapshotFunding {
-            _legacy_snapshot_quota: Some(Arc::new(lease)),
-            _read: read,
-            _metadata: Some(credit),
-        }));
+        self.snapshot_funding = Some(NativeSnapshotFundingOwner {
+            backing: Arc::new(NativeSnapshotFunding {
+                _legacy_snapshot_quota: Some(Arc::new(lease)),
+                _read: read,
+            }),
+            _credit: NativeSnapshotFundingOwnerCredit::Capture {
+                _credit: Arc::new(credit),
+            },
+        });
     }
 
     pub(crate) fn tensor_state_entries(&self) -> usize {
@@ -725,11 +816,25 @@ impl NativeDecodeSession {
     #[cfg(test)]
     pub(crate) fn fail_past_restores_for_test(&mut self, count: usize) {
         self.fail_past_restores = count;
+        self.panic_past_restores = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn panic_past_restores_for_test(&mut self, count: usize) {
+        self.fail_past_restores = count;
+        self.panic_past_restores = true;
     }
 
     #[cfg(test)]
     pub(crate) fn fail_next_reset_for_test(&mut self) {
         self.fail_next_reset = true;
+        self.panic_next_reset = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn panic_next_reset_for_test(&mut self) {
+        self.fail_next_reset = true;
+        self.panic_next_reset = true;
     }
 
     #[cfg(test)]
@@ -1114,6 +1219,14 @@ impl NativeDecodeSession {
     pub(crate) fn snapshot_past(&mut self) -> anyhow::Result<NativePastSnapshot> {
         self.snapshot_past_with_purpose(NativeSnapshotPurpose::Independent)
     }
+    pub(crate) fn capture_replay_boundary(&mut self) -> anyhow::Result<NativeReplayBoundary> {
+        Ok(NativeReplayBoundary {
+            state: self.snapshot_past_with_purpose(NativeSnapshotPurpose::InstallationUndo)?,
+            physical_origin: Arc::clone(self.physical_output_origin()),
+            loaded_identity: self.state_identity,
+        })
+    }
+
     /// Private installation retains immutable owners from this same borrowed
     /// decoder. The existing descriptor admission funds the complete snapshot
     /// header; no additional replay wrapper or unfunded capsule is created.
@@ -1218,6 +1331,9 @@ impl NativeDecodeSession {
         &mut self,
         snapshot: &NativePastSnapshot,
     ) -> anyhow::Result<()> {
+        self.session.ensure_original_host_arena().context(
+            "restore complete Native state only after its original Host arena has returned",
+        )?;
         self.validate_past_snapshot(snapshot)?;
         let restored = snapshot
             .past
@@ -1225,6 +1341,30 @@ impl NativeDecodeSession {
         self.restore_cpu_snapshot(snapshot.cpu_kv.as_ref())?;
         self.restore_node_states(&snapshot.node_states)?;
         self.past = restored;
+        self.current_len = snapshot.len;
+        self.last_conditioning = snapshot.last_conditioning.clone();
+        self.conditioning_identity = snapshot.conditioning_identity;
+        self.snapshot_funding = snapshot.snapshot_funding.clone();
+        Ok(())
+    }
+
+    pub(crate) fn restore_replay_boundary(
+        &mut self,
+        boundary: &NativeReplayBoundary,
+    ) -> anyhow::Result<()> {
+        self.session.ensure_original_host_arena().context(
+            "restore complete Native state only after its original Host arena has returned",
+        )?;
+        anyhow::ensure!(
+            Arc::ptr_eq(&boundary.physical_origin, self.physical_output_origin())
+                && boundary.loaded_identity == self.state_identity,
+            "Native complete replay boundary belongs to another loaded decoder/provider; restore the original target owner before any CPU or kernel state writes"
+        );
+        let snapshot = boundary.state();
+        self.validate_past_snapshot(snapshot)?;
+        self.restore_cpu_snapshot(snapshot.cpu_kv.as_ref())?;
+        self.restore_node_states(&snapshot.node_states)?;
+        self.past = snapshot.past.clone();
         self.current_len = snapshot.len;
         self.last_conditioning = snapshot.last_conditioning.clone();
         self.conditioning_identity = snapshot.conditioning_identity;
@@ -1255,12 +1395,19 @@ impl NativeDecodeSession {
         &mut self,
         snapshot: NativePastSnapshot,
     ) -> anyhow::Result<()> {
+        self.session.ensure_original_host_arena().context(
+            "restore complete Native state only after its original Host arena has returned",
+        )?;
         self.validate_past_snapshot_payload(&snapshot)?;
         self.restore_cpu_snapshot(snapshot.cpu_kv.as_ref())?;
         self.restore_node_states(&snapshot.node_states)?;
         #[cfg(test)]
         if self.fail_past_restores > 0 {
             self.fail_past_restores -= 1;
+            assert!(
+                !self.panic_past_restores,
+                "injected native state restore panic after CPU KV writes"
+            );
             bail!("injected native state restore failure after CPU KV writes");
         }
         self.past = snapshot.past;
@@ -2313,6 +2460,82 @@ impl NativeDecodeSession {
         past_len: usize,
         step_inputs: &[(String, Tensor)],
     ) -> anyhow::Result<LogitsBatch> {
+        self.decode_with_cpu_purpose(
+            token_ids,
+            past_len,
+            step_inputs,
+            cpu::NativeCpuForwardPurpose::Generation,
+        )
+    }
+
+    pub(crate) fn validate_historical_host_arena(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !(self.cpu_kv.is_some()
+                && route_decode_inline_decision(
+                    self.decode_inline,
+                    self.session.decode_inline_ready(),
+                    1,
+                    self.has_eager_step_inputs()
+                )),
+            "historical storage isolation for the loaded decode-inline sibling family is not implemented yet; preserve the original target owner"
+        );
+        let funding = self.semantic_payload_scope()?.host_resource_funding()?;
+        self.session.validate_temporary_host_arena(&funding).context("validate actual target Host arena and allocation authority before Model publication")
+    }
+    /// Prepare only storage: no model input or seed executes here. The complete
+    /// anchor continues to own CPU/KV/node/RNG/cursor/conditioning semantics.
+    pub(crate) fn begin_historical_host_arena(
+        &mut self,
+        maximum_runs: usize,
+    ) -> anyhow::Result<onnx_runtime_session::HostArenaTicket> {
+        anyhow::ensure!(
+            !(self.cpu_kv.is_some()
+                && route_decode_inline_decision(
+                    self.decode_inline,
+                    self.session.decode_inline_ready(),
+                    1,
+                    self.has_eager_step_inputs()
+                )),
+            "historical storage isolation for the loaded decode-inline sibling family is not implemented yet; keep this target's original owner and do not advertise complete replay support"
+        );
+        let funding = self.semantic_payload_scope()?.host_resource_funding().context("obtain the original target Host books/process authority before historical arena admission")?;
+        self.session.begin_temporary_host_arena(&funding, maximum_runs).context("admit and move-preserve original target Host activation storage before historical replay")
+    }
+    pub(crate) fn finish_historical_host_arena(
+        &mut self,
+        ticket: onnx_runtime_session::HostArenaTicket,
+    ) -> anyhow::Result<()> {
+        self.session.finish_temporary_host_arena(ticket).context("retire only temporary historical target storage and return the original arena; failure invalidates this generation")
+    }
+
+    /// Execute an actual historical input. Fresh invocation-only inputs and
+    /// conditioning keep their original provider's retirement authority; old
+    /// committed state is never assigned a candidate's retirement intent.
+    pub(crate) fn decode_historical_replay_input(
+        &mut self,
+        token_ids: &[TokenId],
+        past_len: usize,
+        arena: &onnx_runtime_session::HostArenaTicket,
+    ) -> anyhow::Result<LogitsBatch> {
+        anyhow::ensure!(
+            self.supports_past_snapshots(),
+            "historical Native replay requires complete Host-owned decoder state; use the admitted original target"
+        );
+        self.decode_with_cpu_purpose(
+            token_ids,
+            past_len,
+            &[],
+            cpu::NativeCpuForwardPurpose::HistoricalReplay(arena),
+        )
+    }
+
+    fn decode_with_cpu_purpose(
+        &mut self,
+        token_ids: &[TokenId],
+        past_len: usize,
+        step_inputs: &[(String, Tensor)],
+        purpose: cpu::NativeCpuForwardPurpose<'_>,
+    ) -> anyhow::Result<LogitsBatch> {
         if let Some(cuda) = &self.cuda {
             cuda.ensure_state_restore_healthy()?;
         }
@@ -2338,7 +2561,7 @@ impl NativeDecodeSession {
             .map(NonZeroUsize::get)
             .filter(|&chunk| chunkable_step_inputs && token_ids.len() > chunk)
         else {
-            return self.decode_forward(token_ids, past_len, step_inputs);
+            return self.decode_forward(token_ids, past_len, step_inputs, purpose);
         };
         // Only the final chunk's logits continue the prompt; the earlier
         // forwards exist to populate KV.
@@ -2352,7 +2575,7 @@ impl NativeDecodeSession {
                 slice.len(),
                 &tensor::host_tensors_for_session(&self.session)?,
             )?;
-            logits = self.decode_forward(slice, past_len, &sliced)?;
+            logits = self.decode_forward(slice, past_len, &sliced, purpose)?;
             offset += slice.len();
         }
         Ok(logits)
@@ -2364,6 +2587,7 @@ impl NativeDecodeSession {
         token_ids: &[TokenId],
         past_len: usize,
         step_inputs: &[(String, Tensor)],
+        purpose: cpu::NativeCpuForwardPurpose<'_>,
     ) -> anyhow::Result<LogitsBatch> {
         self.maybe_enable_decode_inline(token_ids);
         if self.cuda.is_some() {
@@ -2372,12 +2596,18 @@ impl NativeDecodeSession {
                 .map(LogitsBatch::from_host_rows);
         }
         if self.cpu_kv.is_some() {
-            return match self.decode_cpu_inplace(token_ids, past_len, false, step_inputs)? {
+            return match self.decode_cpu_inplace(
+                token_ids,
+                past_len,
+                false,
+                step_inputs,
+                purpose,
+            )? {
                 NativeCpuDecodeResult::Logits(logits) => Ok(logits),
                 NativeCpuDecodeResult::Token(_) => unreachable!("logits decode requested"),
             };
         }
-        match self.decode_cpu(token_ids, past_len, false, step_inputs)? {
+        match self.decode_cpu(token_ids, past_len, false, step_inputs, purpose)? {
             NativeCpuDecodeResult::Logits(logits) => Ok(logits),
             NativeCpuDecodeResult::Token(_) => unreachable!("logits decode requested"),
         }
@@ -2461,6 +2691,7 @@ impl NativeDecodeSession {
     /// teardown via [`Self::reset`]) always clears it. Snapshot and rollback
     /// likewise refuse unless the declared group capabilities can support them.
     pub fn rewind(&mut self, target_len: usize) -> anyhow::Result<()> {
+        self.session.ensure_original_host_arena().context("reset/rewind cannot reuse an active or poisoned historical storage owner; complete its original cleanup or reload the decoder")?;
         if target_len > 0
             && let Some(error) =
                 self.compressed_state_refusal(NativeStateOperation::Rewind, Some(target_len))
@@ -2471,8 +2702,13 @@ impl NativeDecodeSession {
     }
 
     pub fn reset(&mut self) -> anyhow::Result<()> {
+        self.session.ensure_original_host_arena().context("reset/rewind cannot reuse an active or poisoned historical storage owner; complete its original cleanup or reload the decoder")?;
         #[cfg(test)]
         if std::mem::take(&mut self.fail_next_reset) {
+            assert!(
+                !std::mem::take(&mut self.panic_next_reset),
+                "injected native decoder reset panic"
+            );
             bail!("injected native decoder reset failure");
         }
         if let Some(state) = &mut self.cuda {

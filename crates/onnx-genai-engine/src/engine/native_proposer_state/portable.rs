@@ -16,13 +16,13 @@ use std::sync::Arc;
 pub(crate) enum NativeProposerPortableLayout {
     None,
     Eagle(crate::engine::native_eagle::NativeEaglePortableLayout),
-    Mtp(crate::pipeline::NativeGraphPortableLayout),
+    Mtp(crate::native_speculative::NativeMtpPortableLayout),
     Draft(crate::engine::native_proposer::NativeDraftPortableLayout),
 }
 pub(crate) enum ValidatedNativeProposerPortableLayout<'a> {
     None,
     Eagle(crate::engine::native_eagle::ValidatedNativeEaglePortableLayout),
-    Mtp(crate::pipeline::ValidatedNativeGraphPortableLayout<'a>),
+    Mtp(crate::native_speculative::ValidatedNativeMtpPortableLayout<'a>),
     Draft(crate::engine::native_proposer::ValidatedNativeDraftPortableLayout),
 }
 impl NativeProposerPortableLayout {
@@ -35,6 +35,9 @@ impl NativeProposerPortableLayout {
         }
     }
     pub(crate) fn validate_history(&self, history: &[crate::TokenId]) -> anyhow::Result<()> {
+        if let Self::Mtp(layout) = self {
+            layout.validate_history(history)?;
+        }
         if let Self::Eagle(layout) = self {
             anyhow::ensure!(
                 layout.materialized_tokens() <= history.len(),
@@ -64,6 +67,9 @@ impl NativeProposerState {
     }
 
     pub(crate) fn validate_history(&self, history: &[crate::TokenId]) -> anyhow::Result<()> {
+        if let Self::Mtp(state) = self {
+            state.validate_history(history)?;
+        }
         if let Self::Eagle(state) = self {
             anyhow::ensure!(
                 history.starts_with(state.materialized_tokens()),
@@ -90,13 +96,9 @@ impl NativeProposerState {
             (Self::Eagle(state), Some(NativeProposerModel::Eagle(model))) => Ok(
                 NativeProposerPortableLayout::Eagle(state.portable_layout(model, limits, memory)?),
             ),
-            (Self::Mtp(state), Some(NativeProposerModel::Mtp(model))) => {
-                Ok(NativeProposerPortableLayout::Mtp(state.portable_layout(
-                    mtp_head(model)?,
-                    limits,
-                    memory,
-                )?))
-            }
+            (Self::Mtp(state), Some(NativeProposerModel::Mtp(model))) => Ok(
+                NativeProposerPortableLayout::Mtp(state.portable_layout(model, limits, memory)?),
+            ),
             (Self::Draft(state), Some(NativeProposerModel::Draft(_))) => Ok(
                 NativeProposerPortableLayout::Draft(state.portable_layout(limits, memory)?),
             ),
@@ -128,6 +130,7 @@ impl NativeProposerState {
     }
     pub(crate) fn validate_portable_layout<'a>(
         model: Option<&'a NativeProposerModel>,
+        target: &'a crate::native_decode::NativeDecodeSession,
         layout: NativeProposerPortableLayout,
         limits: NativeStateFileLimits,
         memory: &dyn MemoryGovernor,
@@ -144,7 +147,9 @@ impl NativeProposerState {
             }
             (Some(NativeProposerModel::Mtp(model)), NativeProposerPortableLayout::Mtp(layout)) => {
                 Ok(ValidatedNativeProposerPortableLayout::Mtp(
-                    mtp_head(model)?.validate_portable_layout(layout, limits, memory)?,
+                    crate::native_speculative::validate_mtp_portable(
+                        model, target, layout, limits, memory,
+                    )?,
                 ))
             }
             (
@@ -160,6 +165,7 @@ impl NativeProposerState {
     }
     pub(crate) fn read_portable_payload(
         model: Option<&NativeProposerModel>,
+        target: &crate::native_decode::NativeDecodeSession,
         proof: ValidatedNativeProposerPortableLayout<'_>,
         reader: &mut impl Read,
         memory: &dyn MemoryGovernor,
@@ -181,7 +187,9 @@ impl NativeProposerState {
             (
                 Some(NativeProposerModel::Mtp(model)),
                 ValidatedNativeProposerPortableLayout::Mtp(proof),
-            ) => Ok(Self::Mtp(mtp_head(model)?.read_portable_payload(
+            ) => Ok(Self::Mtp(crate::native_speculative::read_mtp_portable(
+                model,
+                target,
                 proof,
                 reader,
                 memory,
