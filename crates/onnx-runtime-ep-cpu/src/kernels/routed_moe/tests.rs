@@ -392,6 +392,23 @@ fn one_retained_moe_workspace_has_no_warm_issuer_callbacks_and_trims_exactly() {
         HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
     };
     use std::sync::Arc;
+    // Independent layout witness for this contiguous fixture: T=2, K=2,
+    // E=3, H=4, I=4. X/router need no snapshot; six float regions contain
+    // Y plus up/Exp/activation (56 values). The consumed snapshot owns four
+    // decisions, four occurrence indices and counts/starts/active (10 words).
+    let (tokens, k, experts, hidden, intermediate) = (2usize, 2, 3, 4, 4);
+    let routes = tokens * k;
+    let floats = tokens * hidden + 3 * routes * intermediate;
+    let snapshot_words = experts + (experts + 1) + experts;
+    let softmax_workspace = onnx_runtime_ep_api::WorkspaceLayout::new([
+        std::alloc::Layout::array::<f32>(floats).unwrap(),
+        std::alloc::Layout::array::<onnx_runtime_ep_api::routed_experts::RouteDecision>(routes)
+            .unwrap(),
+        std::alloc::Layout::array::<usize>(routes).unwrap(),
+        std::alloc::Layout::array::<usize>(snapshot_words).unwrap(),
+    ])
+    .unwrap()
+    .bytes();
     let kernels: [(Box<dyn Kernel>, usize); 2] = [
         (Box::new(kernel(2)), workspace_bytes(16, 3)),
         (
@@ -401,7 +418,7 @@ fn one_retained_moe_workspace_has_no_warm_issuer_callbacks_and_trims_exactly() {
                 first: BankFormat::Affine { block: 2, zero: 7 },
                 down: BankFormat::Affine { block: 2, zero: 7 },
             }),
-            workspace_bytes(60, 7),
+            softmax_workspace,
         ),
     ];
     for (k, expected) in kernels {
