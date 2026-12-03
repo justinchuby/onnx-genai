@@ -183,28 +183,40 @@ impl HostOrtValue {
 /// the configured Host provider's existing lane pool, retaining all loans until
 /// Compute returns. The observed high-water mark coalesces warm calls into one
 /// loan; cold growth keeps old pointers live and funds every spill separately.
-struct HostScratch {
-    provider: Arc<dyn crate::ExecutionProvider>,
-    peak: Arc<AtomicUsize>,
-    borrowed: Option<crate::WorkspaceView>,
-    primary: Option<crate::WorkspaceAllocation>,
-    spills: Vec<crate::WorkspaceAllocation>,
+enum ScratchBacking<'a> {
+    Borrowed(crate::WorkspaceView),
+    Pooled {
+        provider: &'a dyn crate::ExecutionProvider,
+        primary: Option<crate::WorkspaceAllocation>,
+        spills: Vec<crate::WorkspaceAllocation>,
+    },
+}
+/// Provider and hint are borrowed from the compiled kernel for this Compute.
+/// Only pooled backing owns loans; borrowed backing can never acquire a spill.
+struct HostScratch<'a> {
+    backing: ScratchBacking<'a>,
+    peak: &'a AtomicUsize,
     cursor: usize,
     total: usize,
 }
-impl HostScratch {
+impl<'a> HostScratch<'a> {
     const ALIGNMENT: usize = 16;
     fn new(
-        provider: Arc<dyn crate::ExecutionProvider>,
-        peak: Arc<AtomicUsize>,
+        provider: &'a dyn crate::ExecutionProvider,
+        peak: &'a AtomicUsize,
         borrowed: Option<crate::WorkspaceView>,
     ) -> Self {
+        let backing = match borrowed {
+            Some(view) => ScratchBacking::Borrowed(view),
+            None => ScratchBacking::Pooled {
+                provider,
+                primary: None,
+                spills: Vec::new(),
+            },
+        };
         Self {
-            provider,
+            backing,
             peak,
-            borrowed,
-            primary: None,
-            spills: Vec::new(),
             cursor: 0,
             total: 0,
         }
@@ -251,101 +263,115 @@ impl HostScratch {
         let bytes = layout.size();
         let total = self.total.checked_add(bytes).filter(|&total| total <= isize::MAX as usize)
             .ok_or_else(|| EpError::KernelFailed("plugin Host scratch requests exceed addressable aggregate capacity; reduce simultaneous scratch demand".into()))?;
-        if let Some(view) = self.borrowed {
-            let end = self.cursor.checked_add(bytes).ok_or_else(|| {
-                EpError::KernelFailed(
-                    "plugin borrowed scratch offset overflows; reduce scratch demand".into(),
-                )
-            })?;
-            let address = view.ptr().0 as usize;
-            if end > view.bytes()
-                || address == 0
-                || !address.is_multiple_of(Self::ALIGNMENT)
-                || address.checked_add(end).is_none()
-            {
-                return Err(EpError::KernelFailed(format!(
-                    "plugin needs {end} bytes of aligned Host scratch but the enclosing workspace has {} bytes at {address:#x}; prepare sufficient {}-byte-aligned backing before Compute",
-                    view.bytes(),
-                    Self::ALIGNMENT
-                )));
+        let ptr = match &mut self.backing {
+            ScratchBacking::Borrowed(view) => {
+                let end = self.cursor.checked_add(bytes).ok_or_else(|| {
+                    EpError::KernelFailed(
+                        "plugin borrowed scratch offset overflows; reduce scratch demand".into(),
+                    )
+                })?;
+                let address = view.ptr().0 as usize;
+                if end > view.bytes()
+                    || address == 0
+                    || !address.is_multiple_of(Self::ALIGNMENT)
+                    || address.checked_add(end).is_none()
+                {
+                    return Err(EpError::KernelFailed(format!(
+                        "plugin needs {end} bytes of aligned Host scratch but the enclosing workspace has {} bytes at {address:#x}; prepare sufficient {}-byte-aligned backing before Compute",
+                        view.bytes(),
+                        Self::ALIGNMENT
+                    )));
+                }
+                self.cursor = end;
+                view.ptr().0.cast::<u8>().wrapping_add(end - bytes).cast()
             }
-            self.cursor = end;
-            self.total = total;
-            return Ok(view.ptr().0.cast::<u8>().wrapping_add(end - bytes).cast());
-        }
-        if self.primary.is_none() {
-            // The hint is optional, never an admission requirement. Borrow only
-            // on the first nonempty callback, so a scratch-free branch stays
-            // free even after a larger previous Compute.
-            let hint = self.peak.load(Ordering::Relaxed);
-            let capacity = hint.max(bytes);
-            let role = onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: true };
-            self.primary = Some(
-                match self.provider.allocate_workspace(
-                    crate::CapacityRange::exact((capacity) as u64),
-                    Self::ALIGNMENT,
-                    role,
-                ) {
-                    Ok(loan) => loan,
-                    Err(error) if capacity > bytes && Self::capacity_refusal(&error) => {
-                        // Explicit capacity refusal can discard an old large hint;
-                        // ownership/context/reclaim failures must propagate intact.
-                        let _ = self.peak.compare_exchange(
-                            hint,
-                            bytes,
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        );
-                        self.provider.allocate_workspace(
-                            crate::CapacityRange::exact((bytes) as u64),
+            ScratchBacking::Pooled {
+                provider,
+                primary,
+                spills,
+            } => {
+                if primary.is_none() {
+                    // The hint is optional, never an admission requirement. Borrow only
+                    // on the first nonempty callback, so a scratch-free branch stays
+                    // free even after a larger previous Compute.
+                    let hint = self.peak.load(Ordering::Relaxed);
+                    let capacity = hint.max(bytes);
+                    let role = onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: true };
+                    *primary = Some(
+                        match provider.allocate_workspace(
+                            crate::CapacityRange::exact((capacity) as u64),
                             Self::ALIGNMENT,
                             role,
-                        )?
-                    }
-                    Err(error) => return Err(error),
-                },
-            );
-        }
-        let primary = self
-            .primary
-            .as_mut()
-            .expect("primary scratch loan initialized");
-        let end = self.cursor.checked_add(bytes).ok_or_else(|| {
-            EpError::KernelFailed("plugin scratch offset overflows; reduce scratch demand".into())
-        })?;
-        let ptr = if end <= primary.len() {
-            let ptr = primary
-                .as_mut_ptr()
-                .cast::<u8>()
-                .wrapping_add(self.cursor)
-                .cast();
-            self.cursor = end;
-            ptr
-        } else {
-            // Never resize a live loan: earlier callbacks may still use its
-            // address. The next Compute borrows one larger lane instead.
-            self.spills.try_reserve(1).map_err(|error| EpError::KernelFailed(format!("plugin scratch spill bookkeeping allocation failed: {error}; reduce concurrent scratch requests")))?;
-            let mut spill = self.provider.allocate_workspace(
-                crate::CapacityRange::exact((bytes) as u64),
-                Self::ALIGNMENT,
-                onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: true },
-            )?;
-            let ptr = spill.as_mut_ptr();
-            self.spills.push(spill);
-            ptr
+                        ) {
+                            Ok(loan) => loan,
+                            Err(error) if capacity > bytes && Self::capacity_refusal(&error) => {
+                                // Explicit capacity refusal can discard an old large hint;
+                                // ownership/context/reclaim failures must propagate intact.
+                                let _ = self.peak.compare_exchange(
+                                    hint,
+                                    bytes,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                );
+                                provider.allocate_workspace(
+                                    crate::CapacityRange::exact((bytes) as u64),
+                                    Self::ALIGNMENT,
+                                    role,
+                                )?
+                            }
+                            Err(error) => return Err(error),
+                        },
+                    );
+                }
+                let primary = primary.as_mut().expect("primary scratch loan initialized");
+                let end = self.cursor.checked_add(bytes).ok_or_else(|| {
+                    EpError::KernelFailed(
+                        "plugin scratch offset overflows; reduce scratch demand".into(),
+                    )
+                })?;
+                if end <= primary.len() {
+                    let ptr = primary
+                        .as_mut_ptr()
+                        .cast::<u8>()
+                        .wrapping_add(self.cursor)
+                        .cast();
+                    self.cursor = end;
+                    ptr
+                } else {
+                    // Never resize a live loan: earlier callbacks may still use its
+                    // address. The next Compute borrows one larger lane instead.
+                    spills.try_reserve(1).map_err(|error| EpError::KernelFailed(format!("plugin scratch spill bookkeeping allocation failed: {error}; reduce concurrent scratch requests")))?;
+                    let mut spill = provider.allocate_workspace(
+                        crate::CapacityRange::exact((bytes) as u64),
+                        Self::ALIGNMENT,
+                        onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: true },
+                    )?;
+                    let ptr = spill.as_mut_ptr();
+                    spills.push(spill);
+                    ptr
+                }
+            }
         };
         self.total = total;
         Ok(ptr)
     }
 }
-impl HostScratch {
+impl HostScratch<'_> {
     fn finish(&mut self, successful_compute: bool) -> Result<()> {
         if successful_compute {
             self.peak.fetch_max(self.total, Ordering::Relaxed);
         }
+        let ScratchBacking::Pooled {
+            provider,
+            primary,
+            spills,
+        } = &mut self.backing
+        else {
+            return Ok(());
+        };
         let mut failure = None;
-        for loan in self.primary.take().into_iter().chain(self.spills.drain(..)) {
-            if let Err(error) = self.provider.deallocate_workspace(loan) {
+        for loan in primary.take().into_iter().chain(spills.drain(..)) {
+            if let Err(error) = provider.deallocate_workspace(loan) {
                 failure.get_or_insert(error);
             }
         }
@@ -358,7 +384,7 @@ impl HostScratch {
         Ok(())
     }
 }
-impl Drop for HostScratch {
+impl Drop for HostScratch<'_> {
     fn drop(&mut self) {
         if let Err(error) = self.finish(false) {
             eprintln!(
@@ -378,7 +404,7 @@ pub(super) struct HostKernelContext<'a> {
     inputs: Vec<Option<HostOrtValue>>,
     outputs: Vec<HostOrtValue>,
     requested_outputs: Option<Vec<bool>>,
-    scratch: Option<Mutex<HostScratch>>,
+    scratch: Option<Mutex<HostScratch<'a>>>,
 }
 
 impl<'a> HostKernelContext<'a> {
@@ -490,8 +516,8 @@ impl<'a> HostKernelContext<'a> {
 
     pub(super) fn prepare_scratch(
         &mut self,
-        provider: Arc<dyn crate::ExecutionProvider>,
-        peak: Arc<AtomicUsize>,
+        provider: &'a dyn crate::ExecutionProvider,
+        peak: &'a AtomicUsize,
         borrowed: Option<crate::WorkspaceView>,
     ) {
         self.scratch = Some(Mutex::new(HostScratch::new(provider, peak, borrowed)));
@@ -3918,13 +3944,12 @@ mod tests {
             ))
         }
         fn deallocate_workspace(&self, allocation: crate::WorkspaceAllocation) -> Result<()> {
-            self.returns.fetch_add(1, Ordering::Relaxed);
+            let call = self.returns.fetch_add(1, Ordering::Relaxed) + 1;
             if self.reject_return.load(Ordering::Relaxed) {
                 self.quarantined.lock().unwrap().push(allocation);
-                return Err(EpError::KernelFailed(
-                    "test Host workspace return refused; owner quarantined with funding intact"
-                        .into(),
-                ));
+                return Err(EpError::KernelFailed(format!(
+                    "test Host workspace return refused (call #{call}); owner quarantined with funding intact"
+                )));
             }
             let buffer = allocation.into_buffer();
             let crate::BoundBufferOwnership::Managed(owner) =
@@ -3968,7 +3993,11 @@ mod tests {
         use onnx_runtime_memory_governor::MemoryGovernor;
         let (provider, books) = scratch_provider(256);
         let peak = Arc::new(AtomicUsize::new(0));
-        let mut cold = HostScratch::new(provider.clone(), peak.clone(), None);
+        let provider_owners = Arc::strong_count(&provider);
+        let hint_owners = Arc::strong_count(&peak);
+        let mut cold = HostScratch::new(provider.as_ref(), peak.as_ref(), None);
+        assert_eq!(Arc::strong_count(&provider), provider_owners);
+        assert_eq!(Arc::strong_count(&peak), hint_owners);
         let first = cold.allocate(8).unwrap().cast::<u64>();
         unsafe {
             first.write(0x0123456789abcdef);
@@ -3991,7 +4020,9 @@ mod tests {
             "high water includes each callback's alignment padding"
         );
         assert_eq!(books.used(onnx_runtime_memory_api::Tier::Host), 48);
-        let mut warm = HostScratch::new(provider.clone(), peak.clone(), None);
+        let mut warm = HostScratch::new(provider.as_ref(), peak.as_ref(), None);
+        assert_eq!(Arc::strong_count(&provider), provider_owners);
+        assert_eq!(Arc::strong_count(&peak), hint_owners);
         let before = provider.loans.load(Ordering::Relaxed);
         let first = warm.allocate(8).unwrap();
         let second = warm.allocate(24).unwrap();
@@ -4014,7 +4045,7 @@ mod tests {
     fn host_scratch_zero_requests_and_external_backing_do_not_borrow_from_provider() {
         let (provider, _) = scratch_provider(256);
         let peak = Arc::new(AtomicUsize::new(0));
-        let mut empty = HostScratch::new(provider.clone(), peak.clone(), None);
+        let mut empty = HostScratch::new(provider.as_ref(), peak.as_ref(), None);
         assert!(!empty.allocate(0).unwrap().is_null());
         empty.finish(true).unwrap();
         assert_eq!(peak.load(Ordering::Relaxed), 0);
@@ -4022,7 +4053,7 @@ mod tests {
         assert_eq!(provider.returns.load(Ordering::Relaxed), 0);
         let mut backing = [0u128; 4];
         let view = crate::WorkspaceView::new(crate::DevicePtrMut(backing.as_mut_ptr().cast()), 64);
-        let mut borrowed = HostScratch::new(provider.clone(), peak.clone(), Some(view));
+        let mut borrowed = HostScratch::new(provider.as_ref(), peak.as_ref(), Some(view));
         let a = borrowed.allocate(17).unwrap();
         let b = borrowed.allocate(17).unwrap();
         assert_eq!(b as usize - a as usize, 32);
@@ -4040,6 +4071,17 @@ mod tests {
             0,
             "failed Compute must not publish a capacity hint"
         );
+        let provider_owners = Arc::strong_count(&provider);
+        let hint_owners = Arc::strong_count(&peak);
+        let mut successful = HostScratch::new(provider.as_ref(), peak.as_ref(), Some(view));
+        assert_eq!(Arc::strong_count(&provider), provider_owners);
+        assert_eq!(Arc::strong_count(&peak), hint_owners);
+        successful.allocate(17).unwrap();
+        successful.allocate(17).unwrap();
+        successful.finish(true).unwrap();
+        assert_eq!(peak.load(Ordering::Relaxed), 64);
+        assert_eq!(provider.loans.load(Ordering::Relaxed), 0);
+        assert_eq!(provider.returns.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -4047,13 +4089,13 @@ mod tests {
         use onnx_runtime_memory_governor::MemoryGovernor;
         let (provider, books) = scratch_provider(64);
         let peak = Arc::new(AtomicUsize::new(0));
-        let mut scratch = HostScratch::new(provider.clone(), peak.clone(), None);
+        let mut scratch = HostScratch::new(provider.as_ref(), peak.as_ref(), None);
         scratch.allocate(8).unwrap();
         assert!(scratch.allocate(1024).is_err());
         assert_eq!(books.used(onnx_runtime_memory_api::Tier::Host), 16);
         scratch.finish(false).unwrap();
         assert_eq!(peak.load(Ordering::Relaxed), 0);
-        let mut scratch = HostScratch::new(provider.clone(), peak.clone(), None);
+        let mut scratch = HostScratch::new(provider.as_ref(), peak.as_ref(), None);
         scratch.allocate(8).unwrap();
         provider.reject_return.store(true, Ordering::Relaxed);
         assert!(
@@ -4077,6 +4119,58 @@ mod tests {
     }
 
     #[test]
+    fn host_scratch_returns_every_spill_and_preserves_the_first_return_error() {
+        use onnx_runtime_memory_governor::MemoryGovernor;
+        let (provider, books) = scratch_provider(256);
+        let peak = AtomicUsize::new(0);
+        let mut scratch = HostScratch::new(provider.as_ref(), &peak, None);
+        scratch.allocate(8).unwrap();
+        scratch.allocate(24).unwrap();
+        scratch.allocate(40).unwrap();
+        assert_eq!(provider.loans.load(Ordering::Relaxed), 3);
+        provider.reject_return.store(true, Ordering::Relaxed);
+        let error = scratch.finish(true).unwrap_err().to_string();
+        assert!(error.contains("call #1"), "{error}");
+        assert_eq!(provider.returns.load(Ordering::Relaxed), 3);
+        assert_eq!(provider.quarantined.lock().unwrap().len(), 3);
+        assert_eq!(peak.load(Ordering::Relaxed), 96);
+        assert_eq!(books.used(onnx_runtime_memory_api::Tier::Host), 96);
+        drop(scratch);
+        assert_eq!(provider.returns.load(Ordering::Relaxed), 3);
+        provider.reject_return.store(false, Ordering::Relaxed);
+        let loans = std::mem::take(&mut *provider.quarantined.lock().unwrap());
+        for loan in loans {
+            crate::ExecutionProvider::deallocate_workspace(provider.as_ref(), loan).unwrap();
+        }
+        provider.pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(onnx_runtime_memory_api::Tier::Host), 0);
+    }
+
+    #[test]
+    fn poisoned_host_scratch_retires_its_loans_without_publishing_a_hint() {
+        use onnx_runtime_memory_governor::MemoryGovernor;
+        let (provider, books) = scratch_provider(256);
+        let peak = AtomicUsize::new(0);
+        let mut context = HostKernelContext::new(&[], &mut []).unwrap();
+        context.prepare_scratch(provider.as_ref(), &peak, None);
+        let scratch = context.scratch.as_ref().unwrap();
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut scratch = scratch.lock().unwrap();
+            scratch.allocate(8).unwrap();
+            panic!("injected scratch callback unwind");
+        }));
+        assert!(unwind.is_err());
+        let error = context.finish_scratch(true).unwrap_err().to_string();
+        assert!(error.contains("scratch lock was poisoned"), "{error}");
+        assert_eq!(provider.returns.load(Ordering::Relaxed), 1);
+        assert_eq!(peak.load(Ordering::Relaxed), 0);
+        context.finish_scratch(true).unwrap();
+        assert_eq!(provider.returns.load(Ordering::Relaxed), 1);
+        provider.pool.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(onnx_runtime_memory_api::Tier::Host), 0);
+    }
+
+    #[test]
     fn concurrent_host_scratch_computes_have_disjoint_primary_loans() {
         let (provider, _) = scratch_provider(256);
         let peak = Arc::new(AtomicUsize::new(32));
@@ -4085,7 +4179,7 @@ mod tests {
             let tasks = (0..2)
                 .map(|_| {
                     scope.spawn(|| {
-                        let mut scratch = HostScratch::new(provider.clone(), peak.clone(), None);
+                        let mut scratch = HostScratch::new(provider.as_ref(), peak.as_ref(), None);
                         let address = scratch.allocate(16).unwrap() as usize;
                         barrier.wait();
                         scratch.finish(true).unwrap();
@@ -4106,7 +4200,7 @@ mod tests {
         let (provider, _) = scratch_provider(256);
         let peak = Arc::new(AtomicUsize::new(0));
         let mut context = HostKernelContext::new(&[], &mut []).unwrap();
-        context.prepare_scratch(provider.clone(), peak, None);
+        context.prepare_scratch(provider.as_ref(), peak.as_ref(), None);
         let cpu = (&HOST_CPU_MEMORY_INFO as *const u8).cast();
         let foreign = (&9u8 as *const u8).cast();
         let api = unsafe { &*ort_api() };
@@ -4135,11 +4229,11 @@ mod tests {
         use onnx_runtime_memory_governor::MemoryGovernor;
         let (provider, books) = scratch_provider(64);
         let peak = Arc::new(AtomicUsize::new(1024));
-        let mut zero = HostScratch::new(provider.clone(), peak.clone(), None);
+        let mut zero = HostScratch::new(provider.as_ref(), peak.as_ref(), None);
         zero.allocate(0).unwrap();
         zero.finish(true).unwrap();
         assert_eq!(provider.loans.load(Ordering::Relaxed), 0);
-        let mut small = HostScratch::new(provider.clone(), peak.clone(), None);
+        let mut small = HostScratch::new(provider.as_ref(), peak.as_ref(), None);
         small.allocate(8).unwrap();
         small.finish(true).unwrap();
         assert_eq!(
@@ -4149,7 +4243,7 @@ mod tests {
         );
         assert_eq!(peak.load(Ordering::Relaxed), 16);
         assert_eq!(books.used(onnx_runtime_memory_api::Tier::Host), 16);
-        let mut warm = HostScratch::new(provider.clone(), peak, None);
+        let mut warm = HostScratch::new(provider.as_ref(), peak.as_ref(), None);
         warm.allocate(8).unwrap();
         warm.finish(true).unwrap();
         assert_eq!(
