@@ -7,9 +7,7 @@ use onnx_runtime_ir::DeviceId;
 // A scale 4, B zeros/scales 8+8 and epilogue 8. MLAS adds two byte
 // zero points; the final region needs no trailing alignment padding.
 fn unsigned_direct_bytes() -> u64 {
-    if cfg!(feature = "mlas") {
-        return 54;
-    }
+    {}
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if std::arch::is_x86_feature_detected!("avx2") {
         return 68;
@@ -573,7 +571,6 @@ fn promoted_vector_and_zero_k_results_use_the_live_parameter_lanes() {
             ];
             let k = QLinearMatMulKernel {
                 scale_support: ScaleSupport::FloatAndHalf,
-                ..QLinearMatMulKernel::default()
             };
             let mut out = Owned::zeros(DataType::Uint8, &y_shape);
             k.execute_prepared(&data.each_ref().map(Owned::view), &mut [out.view_mut()])
@@ -584,80 +581,5 @@ fn promoted_vector_and_zero_k_results_use_the_live_parameter_lanes() {
                 data[1].dtype
             );
         }
-    }
-}
-
-#[cfg(feature = "mlas")]
-#[test]
-fn warm_immutable_pack_leaves_the_reserved_strided_b_snapshot_untouched() {
-    let mut physical_b = vec![0xa5; 64 * 96 * 2];
-    physical_b.iter_mut().step_by(2).for_each(|x| *x = 1);
-    let data = [
-        Owned::u8(&[3, 64], &[1; 3 * 64]),
-        Owned::f32(&[], &[1.]),
-        Owned::u8(&[], &[0]),
-        Owned::u8(&[64, 192], &physical_b),
-        Owned::f32(&[], &[1.]),
-        Owned::u8(&[], &[0]),
-        Owned::f32(&[], &[1.]),
-        Owned::u8(&[], &[0]),
-    ];
-    let mut inputs = data.each_ref().map(Owned::view);
-    inputs[3].shape = &[64, 96];
-    inputs[3].strides = &[192, 2];
-    let mut k = QLinearMatMulKernel::default();
-    k.set_constant_inputs(&[false, false, false, true, false, false, false, false]);
-    let mut out = Owned::zeros(DataType::Uint8, &[3, 96]);
-    let g = Geometry::new(inputs[0].shape, inputs[3].shape).unwrap();
-    let plan =
-        workspace::Plan::new(&g, &inputs, &out.view_mut(), ScaleSupport::FloatAndHalf).unwrap();
-    let required = plan.requirement().capacity.minimum() as usize;
-    let mut scratch = vec![u128::MAX; required.div_ceil(16)];
-    let workspace = lane(&mut scratch, required);
-    let b_lane = plan.bind(Some(workspace)).unwrap()[3];
-    assert_eq!(b_lane.bytes(), 64 * 96);
-    k.execute_in_context(
-        &inputs,
-        &mut [out.view_mut()],
-        onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
-    )
-    .unwrap();
-    assert_eq!(out.bytes, vec![64; 3 * 96]);
-    let packed = k
-        .packed_b
-        .state()
-        .unwrap()
-        .as_ref()
-        .and_then(|slot| slot.packed.clone())
-        .expect("this fixture must exercise a real retained MLAS pack");
-    for _ in 0..8 {
-        // SAFETY: layout binding proved this disjoint byte region belongs to
-        // scratch; no kernel call or other region borrow is active here.
-        unsafe { std::slice::from_raw_parts_mut(b_lane.ptr().0.cast::<u8>(), b_lane.bytes()) }
-            .fill(0x6d);
-        out.bytes.fill(0xa5);
-        k.execute_in_context(
-            &inputs,
-            &mut [out.view_mut()],
-            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(workspace), None),
-        )
-        .unwrap();
-        assert_eq!(out.bytes, vec![64; 3 * 96]);
-        assert!(
-            unsafe {
-                std::slice::from_raw_parts(b_lane.ptr().0.cast::<u8>().cast_const(), b_lane.bytes())
-            }
-            .iter()
-            .all(|&x| x == 0x6d)
-        );
-        let current = k
-            .packed_b
-            .state()
-            .unwrap()
-            .as_ref()
-            .and_then(|slot| slot.packed.clone())
-            .unwrap();
-        assert!(Arc::ptr_eq(&packed, &current));
-        assert_eq!(data[3].bytes, physical_b);
     }
 }

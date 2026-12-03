@@ -15,10 +15,6 @@
 //!   `6×16` AVX2/FMA register microkernel + K/N cache blocking, parallelized
 //!   over column strips. Selected automatically with no cargo feature; falls
 //!   back to Generic when AVX2/FMA is absent.
-//! * **`Mlas`** (opt-in `mlas` feature on x86-64): vendored MLAS f32 SGEMM,
-//!   selected only with `NXRT_CPU_GEMM_BACKEND=mlas`. Multi-threaded — MLAS
-//!   partitions the GEMM and runs the tiles across the process Rayon pool — but
-//!   kept opt-in (not an automatic default) pending a later slice.
 //!
 //! The batched / broadcast / 1-D-vector handling in [`matmul_dense_into`] is
 //! backend-agnostic; only the inner 2-D tile GEMM changes. The session also
@@ -52,8 +48,7 @@ use super::check_arity;
 use super::half_gemm::{self, HalfFormat};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use super::half_gemv;
-#[cfg(feature = "mlas")]
-use super::weight_cache::WeightIdentity;
+
 use super::weight_cache::{GrantedWeight, WeightCache, WeightCacheKey, WeightLoad, WeightSpec};
 use super::weight_transpose;
 use crate::CpuMemoryResources;
@@ -432,45 +427,9 @@ impl WeightCacheKey for HalfTransposeKey {
     }
 }
 
-#[cfg(feature = "mlas")]
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct SgemmPackKey {
-    source: SgemmPackSource,
-    k: usize,
-    n: usize,
-}
-#[cfg(feature = "mlas")]
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum SgemmPackSource {
-    // Borrowed initializer storage lives until the node owner is dropped.
-    Original(MatMulCopyKey<4>),
-    // Owned conversion buffers can retire/recycle independently of the panel.
-    Materialized(WeightIdentity),
-}
-#[cfg(feature = "mlas")]
-impl WeightCacheKey for SgemmPackKey {
-    fn weight_bytes(&self) -> Result<usize> {
-        sgemm_pack_plan(self.k, self.n).map(|plan| plan.owned_heap_bytes())
-    }
-}
-#[cfg(feature = "mlas")]
-fn sgemm_pack_plan(k: usize, n: usize) -> Result<mlas_sys::PackedBPlan> {
-    mlas_sys::PackedBPlan::new(n, k).map_err(|source| EpError::Backend {
-        operation: "MatMul MLAS B packing plan",
-        source: Box::new(source),
-    })
-}
-
 /// A converted constant carries its Host grant through the executing reader;
 /// removing cache membership or dropping the kernel cannot revoke this payload.
 pub(super) struct DenseOperand<'a>(DenseOperandStorage<'a>);
-
-#[cfg(feature = "mlas")]
-impl<'a> From<Cow<'a, [f32]>> for DenseOperand<'a> {
-    fn from(values: Cow<'a, [f32]>) -> Self {
-        Self(DenseOperandStorage::Direct(values))
-    }
-}
 
 impl<'a> DenseOperand<'a> {
     pub(super) fn scratch_bytes(&self) -> Option<usize> {
@@ -617,15 +576,7 @@ struct MatMulWeights {
     /// its own held bytes via the caches' actual retained payload bytes. Only populated
     /// when the operand is not already contiguous f32 (see [`MatMulPrepack::dense`]).
     dense: [WeightCache<MatMulCopyKey<4>>; 2],
-    #[cfg(feature = "mlas")]
-    packed_b: WeightCache<SgemmPackKey, mlas_sys::PackedB>,
-    /// Reclaimable MLAS-packed f32 panels derived from a constant **f16** B weight.
-    ///
-    /// The widened f32 copy is a temporary: it is consumed by `PackedBPlan::pack`
-    /// and dropped, so this costs one packed panel rather than the packed panel
-    /// plus a permanent 4*K*N dense copy the way `dense[1]` + `packed_b` would.
-    #[cfg(feature = "mlas")]
-    packed_b_from_half: WeightCache<SgemmPackKey, mlas_sys::PackedB>,
+
     /// Lazily-computed transpose of the B weight matrix for the Accelerate
     /// column-parallel GEMV path, with the key it was computed for. Only
     /// populated for constant (model weight) inputs.
@@ -763,10 +714,7 @@ impl MatMulPrepack {
                     WeightCache::new(resources.weight_memory().clone(), limit),
                     WeightCache::new(resources.weight_memory().clone(), limit),
                 ],
-                #[cfg(feature = "mlas")]
-                packed_b: WeightCache::new(resources.weight_memory().clone(), limit),
-                #[cfg(feature = "mlas")]
-                packed_b_from_half: WeightCache::new(resources.weight_memory().clone(), limit),
+
                 transposed_b: WeightCache::new(resources.weight_memory().clone(), limit),
                 f32_transpose_hint: std::sync::Mutex::new(None),
                 half_transposes: WeightCache::new(resources.weight_memory().clone(), limit),
@@ -1187,148 +1135,6 @@ impl MatMulPrepack {
             }),
         }
     }
-
-    /// MLAS-packed B built by widening a constant f16 weight to f32 once.
-    ///
-    /// Returns `None` when retention is declined or B is non-constant.
-    /// Packing retains a derived weight, so it follows the same immutable
-    /// retention verdict as densification. An activation would have to be
-    /// re-widened and re-packed on every call, which is the cost this exists to
-    /// remove, and caching it would be wrong the moment the activation changed.
-    #[cfg(feature = "mlas")]
-    fn packed_b_from_half(
-        &self,
-        view: &TensorView<'_>,
-        k: usize,
-        n: usize,
-    ) -> Result<Option<Arc<GrantedWeight<mlas_sys::PackedB>>>> {
-        if !self.retain_caches || !self.constant_inputs[1] {
-            return Ok(None);
-        }
-        validate_f32_widen_input("MatMul MLAS half-weight packing", view)?;
-        let elements = view.shape.iter().try_fold(1usize, |a, &b| a.checked_mul(b)).ok_or_else(|| EpError::KernelFailed("MatMul MLAS half-weight shape element count overflow; use addressable B dimensions".into()))?;
-        if Some(elements) != k.checked_mul(n) {
-            return Err(EpError::KernelFailed(format!(
-                "MatMul MLAS half-weight packing: shape {:?} does not describe K={k} N={n}; supply one complete B matrix",
-                view.shape
-            )));
-        }
-        let key = SgemmPackKey {
-            source: SgemmPackSource::Original(MatMulCopyKey::from_view(view)),
-            k,
-            n,
-        };
-        if let Some(packed) = self.weights.packed_b_from_half.get(&key) {
-            return Ok(Some(packed));
-        }
-        let plan = sgemm_pack_plan(k, n)?;
-        let bytes = elements.checked_mul(4).ok_or_else(|| EpError::KernelFailed(
-            "MatMul MLAS half-weight conversion byte count overflow; use addressable B dimensions".into()
-        ))?;
-        let peak = plan.owned_heap_bytes().checked_add(bytes).ok_or_else(|| EpError::KernelFailed(
-            "MatMul MLAS half-weight packed-plus-conversion peak overflows usize; reduce B dimensions".into()
-        ))?;
-        let spec = WeightSpec::cached(&key)?.with_build_peak(peak);
-        match self
-            .weights
-            .packed_b_from_half
-            .load_group_owned(&[spec], |_| {
-                let mut widened = super::decoded_projection::zeroed_f32(
-                    "MatMul MLAS half-weight packing",
-                    "admitted conversion payload",
-                    elements,
-                )?;
-                to_dense_f32_widen_into("MatMul MLAS half-weight packing", view, &mut widened)?;
-                let packed = plan.pack(&widened).map_err(|source| EpError::Backend {
-                    operation: "MatMul MLAS half-weight packing",
-                    source: Box::new(source),
-                })?;
-                drop(widened);
-                Ok(packed)
-            })? {
-            WeightLoad::Ready(mut loaded) => Ok(Some(loaded.weights.remove(0))),
-            // Packing is optional. The existing unpacked route remains valid;
-            // a declined build never allocates conversion or panel payloads.
-            WeightLoad::Declined(_) => Ok(None),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn half_pack_is_built(&self) -> bool {
-        #[cfg(feature = "mlas")]
-        {
-            self.weights.packed_b_from_half.stats().0 != 0
-        }
-        #[cfg(not(feature = "mlas"))]
-        {
-            false
-        }
-    }
-
-    #[cfg(feature = "mlas")]
-    fn packed_b(
-        &self,
-        b: &DenseOperand<'_>,
-        k: usize,
-        n: usize,
-    ) -> Result<Option<Arc<GrantedWeight<mlas_sys::PackedB>>>> {
-        if !self.retain_caches || !self.constant_inputs[1] {
-            return Ok(None);
-        }
-        let expected = n.checked_mul(k).ok_or_else(|| EpError::Backend {
-            operation: "MatMul MLAS constant B packing",
-            source: Box::new(mlas_sys::SgemmPackError::Geometry {
-                n,
-                k,
-                reason: "logical element count overflows usize",
-            }),
-        })?;
-        if b.len() != expected {
-            return Err(EpError::Backend {
-                operation: "MatMul MLAS constant B packing",
-                source: Box::new(mlas_sys::SgemmPackError::Length {
-                    expected,
-                    actual: b.len(),
-                }),
-            });
-        }
-        let source = match &b.0 {
-            DenseOperandStorage::Funded(owner) => {
-                SgemmPackSource::Materialized(WeightIdentity::of(owner))
-            }
-            DenseOperandStorage::Direct(Cow::Borrowed(values)) => {
-                let stride = i64::try_from(n).map_err(|_| EpError::KernelFailed(format!(
-                    "MatMul MLAS constant B packing: N={n} cannot be represented as a logical row stride; use addressable B dimensions"
-                )))?;
-                SgemmPackSource::Original(MatMulCopyKey {
-                    source: values.as_ptr() as usize,
-                    dtype: DataType::Float32,
-                    shape: SmallVec::from_slice(&[k, n]),
-                    strides: SmallVec::from_slice(&[stride, 1]),
-                })
-            }
-            // A call-owned, ungoverned conversion has no immutable lifetime
-            // identity. Optional packing must use the unpacked route instead.
-            DenseOperandStorage::Direct(Cow::Owned(_)) => return Ok(None),
-        };
-        let key = SgemmPackKey { source, k, n };
-        if let Some(packed) = self.weights.packed_b.get(&key) {
-            return Ok(Some(packed));
-        }
-        let plan = sgemm_pack_plan(k, n)?;
-        match self
-            .weights
-            .packed_b
-            .load_group_owned(&[WeightSpec::cached(&key)?], |_| {
-                plan.pack(b).map_err(|source| EpError::Backend {
-                    operation: "MatMul MLAS constant B packing",
-                    source: Box::new(source),
-                })
-            })? {
-            WeightLoad::Ready(mut loaded) => Ok(Some(loaded.weights.remove(0))),
-            WeightLoad::Declined(_) => Ok(None),
-        }
-    }
 }
 
 /// f32 MatMul kernel with initializer-only operand prepacking.
@@ -1392,125 +1198,6 @@ pub(crate) fn gemm(
     gemm_with_backend(CpuBackend::auto_detect(), a, b, c, m, k, n)
 }
 
-#[cfg(feature = "mlas")]
-fn gemm_packed(
-    a: &[f32],
-    packed: &mlas_sys::PackedB,
-    c: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) -> Result<()> {
-    assert_eq!(packed.dimensions(), (k, n));
-    mlas_sys::sgemm_nn_packed(m, a, packed, c);
-    Ok(())
-}
-
-/// f16 prefill through MLAS SGEMM on a once-widened, once-packed B.
-///
-/// The portable blocked half GEMM re-packs B into cache-sized panels on *every*
-/// call and drives them from a 4x8 microkernel on the global rayon pool. For a
-/// constant weight all of that is avoidable: ORT widens f16 to f32 and runs the
-/// same tuned SGEMM it uses for float, and the difference is not small.
-/// `128x3584x3584` MatMul measured 2.44x slower than ORT at one thread and
-/// 8.24x at eight, because our scaling was 2.2x where ORT's was 7.5x.
-///
-/// Widening B is paid once and the f32 copy is dropped immediately, so the
-/// steady-state footprint is one MLAS panel rather than a panel plus a
-/// permanent dense copy. Only A is widened per call: `M*K` against B's `K*N`.
-///
-/// Returns `None` — leaving the caller's existing path untouched — for a
-/// non-MLAS backend, a non-f16 operand, a non-contiguous or wrongly-sized B, an
-/// activation B, or `M <= 1`. `M = 1` is excluded because packing needs row
-/// reuse to pay for itself and the decode GEMV is already at parity with ORT.
-#[cfg(feature = "mlas")]
-pub(crate) struct PackedHalfPrefill<'a> {
-    activation: DenseOperand<'a>,
-    packed: Arc<GrantedWeight<mlas_sys::PackedB>>,
-    m: usize,
-    k: usize,
-    n: usize,
-    elements: usize,
-}
-#[cfg(feature = "mlas")]
-impl PackedHalfPrefill<'_> {
-    pub(crate) fn run(self, output: &mut [f32]) -> Result<()> {
-        if output.len() != self.elements {
-            return Err(EpError::KernelFailed(format!(
-                "packed half prefill M={} K={} N={} requires {} f32 output values, received {}; bind the complete staged result",
-                self.m,
-                self.k,
-                self.n,
-                self.elements,
-                output.len()
-            )));
-        }
-        gemm_packed(
-            &self.activation,
-            self.packed.payload(),
-            output,
-            self.m,
-            self.k,
-            self.n,
-        )
-    }
-}
-#[cfg(feature = "mlas")]
-pub(crate) fn prepare_packed_half_prefill<'a>(
-    prepack: &MatMulPrepack,
-    backend: CpuBackend,
-    a: &'a TensorView,
-    b: &TensorView,
-    m: usize,
-    k: usize,
-    n: usize,
-) -> Result<Option<PackedHalfPrefill<'a>>> {
-    if backend != CpuBackend::Mlas
-        || m <= 1
-        || a.dtype != onnx_runtime_ir::DataType::Float16
-        || b.dtype != onnx_runtime_ir::DataType::Float16
-        || !b.is_contiguous()
-        || Some(b.numel()) != k.checked_mul(n)
-    {
-        return Ok(None);
-    }
-    let elements = m.checked_mul(n).filter(|&count| std::alloc::Layout::array::<f32>(count).is_ok()).ok_or_else(|| EpError::KernelFailed(format!("packed half prefill output [{m}, {n}] exceeds addressable f32 storage; reduce matrix dimensions")))?;
-    b.validate()?;
-    let Some(packed) = prepack.packed_b_from_half(b, k, n)? else {
-        return Ok(None);
-    };
-    let activation = prepack.dense(0, a)?;
-    if Some(activation.len()) != m.checked_mul(k) {
-        return Ok(None);
-    }
-    Ok(Some(PackedHalfPrefill {
-        activation,
-        packed,
-        m,
-        k,
-        n,
-        elements,
-    }))
-}
-
-#[cfg(all(test, feature = "mlas"))]
-fn packed_half_fixture_result(
-    prepack: &MatMulPrepack,
-    backend: CpuBackend,
-    a: &TensorView,
-    b: &TensorView,
-    m: usize,
-    k: usize,
-    n: usize,
-) -> Result<Option<Vec<f32>>> {
-    let Some(plan) = prepare_packed_half_prefill(prepack, backend, a, b, m, k, n)? else {
-        return Ok(None);
-    };
-    let mut result = vec![0.; plan.elements];
-    plan.run(&mut result)?;
-    Ok(Some(result))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_with_backend(
     backend: CpuBackend,
@@ -1523,11 +1210,6 @@ pub(crate) fn gemm_with_backend(
 ) -> Result<()> {
     record_gemm(backend, m, k, n);
     match backend {
-        #[cfg(feature = "mlas")]
-        CpuBackend::Mlas => {
-            mlas_sys::sgemm_nn(m, n, k, a, b, c);
-            Ok(())
-        }
         // Built-in MLAS-style packed SIMD backend for AVX2/FMA x86-64 hosts.
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         CpuBackend::SimdX86 => {
@@ -1550,28 +1232,34 @@ pub(crate) fn gemm_with_backend(
     }
 }
 
+/// Observe the selected native implementation without consulting the host's
+/// maximum ISA. Library internals remain unknown; only the checked AVX2/FMA
+/// backend establishes an ISA claim. Disabled recording performs no ISA probe.
 fn record_gemm(backend: CpuBackend, m: usize, k: usize, n: usize) {
     dispatch_ledger::record_with(|| {
-        let mut observation = dispatch_ledger::Observation::gemm(
-            dispatch_ledger::KernelFamily::MatMulF32,
-            ledger_backend(backend),
-            "f32",
-            m,
-            n,
-            k,
-        );
-        observation.isa = match backend {
+        let isa = match backend {
             CpuBackend::Generic => dispatch_ledger::Isa::Scalar,
             #[cfg(target_os = "android")]
             CpuBackend::Xnnpack => dispatch_ledger::Isa::Scalar,
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            CpuBackend::SimdX86 => dispatch_ledger::Isa::Avx2Fma,
-            #[cfg(feature = "mlas")]
-            CpuBackend::Mlas => observation.isa,
+            CpuBackend::SimdX86 => {
+                if m > 0 && k > 0 && n > 0 && crate::backend::has_simd_x86() {
+                    dispatch_ledger::Isa::Avx2Fma
+                } else {
+                    dispatch_ledger::Isa::Unknown
+                }
+            }
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            CpuBackend::Accelerate => observation.isa,
+            CpuBackend::Accelerate => dispatch_ledger::Isa::Unknown,
         };
-        observation
+        dispatch_ledger::Observation::gemm(
+            dispatch_ledger::KernelFamily::MatMulF32,
+            "f32",
+            m,
+            n,
+            k,
+            isa,
+        )
     });
 }
 
@@ -1590,8 +1278,7 @@ impl NtGemm {
             // show no uniform transient benefit, including slower wall cells.
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             CpuBackend::Accelerate => Some(true),
-            #[cfg(feature = "mlas")]
-            CpuBackend::Mlas => Some(false),
+
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             CpuBackend::SimdX86 if crate::backend::has_simd_x86() => Some(false),
             _ => None,
@@ -1622,11 +1309,7 @@ impl NtGemm {
         match self.backend {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             CpuBackend::Accelerate => accelerate_gemm::sgemm_nt(a, b_nk, c, m, k, n),
-            #[cfg(feature = "mlas")]
-            CpuBackend::Mlas => {
-                mlas_sys::sgemm(false, true, m, n, k, 1.0, a, k, b_nk, k, 0.0, c, n, true);
-                Ok(())
-            }
+
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             CpuBackend::SimdX86 => {
                 x86_sgemm::sgemm_simd_nt(a, b_nk, c, m, k, n);
@@ -1640,16 +1323,6 @@ impl NtGemm {
                 )))
             }
         }
-    }
-}
-
-/// How a [`CpuBackend`] reads in the dispatch ledger: MLAS is the only variant
-/// whose arithmetic is not ours, and it only exists in a research build.
-pub(crate) fn ledger_backend(backend: CpuBackend) -> dispatch_ledger::Backend {
-    match backend {
-        #[cfg(feature = "mlas")]
-        CpuBackend::Mlas => dispatch_ledger::Backend::Mlas,
-        _ => dispatch_ledger::Backend::Native,
     }
 }
 
@@ -1882,11 +1555,6 @@ std::thread_local! {
 /// Decode tiling uses this once outside the feature loop; reference and AVX2
 /// routes keep their existing operand geometry and numerical reduction.
 pub(super) fn serial_projection_is_portable() -> bool {
-    #[cfg(feature = "mlas")]
-    {
-        false
-    }
-    #[cfg(not(feature = "mlas"))]
     {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
@@ -1910,16 +1578,13 @@ pub(crate) fn gemm_bt_serial(
     k: usize,
     n: usize,
 ) -> Result<()> {
-    #[cfg(feature = "mlas")]
-    let backend = CpuBackend::Mlas;
-    #[cfg(not(feature = "mlas"))]
     let backend = CpuBackend::Generic;
     gemm_bt_serial_with_backend(a, bt, c, rows, k, n, backend)
 }
 
 /// Explicit serial native/reference boundary for projection controls.
-/// Native backends use the runtime-detected built-in NT kernel; Mlas is the
-/// optional research reference. Resolve the backend outside a column loop:
+/// Native backends use the runtime-detected built-in NT kernel; this is the
+/// native serial boundary. Resolve the backend outside a column loop:
 /// this entry does not read environment variables or enter a scheduler.
 /// Accelerate/XNNPACK require a separate whole-matrix dispatch and are rejected
 /// here rather than silently creating nested library parallelism.
@@ -1934,16 +1599,15 @@ pub fn gemm_bt_serial_with_backend(
     n: usize,
     backend: CpuBackend,
 ) -> Result<()> {
-    let native = match backend {
-        CpuBackend::Generic => true,
+    match backend {
+        CpuBackend::Generic => (),
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        CpuBackend::SimdX86 => true,
-        #[cfg(feature = "mlas")]
-        CpuBackend::Mlas => false,
+        CpuBackend::SimdX86 => (),
+
         #[allow(unreachable_patterns)]
         other => {
             return Err(EpError::KernelFailed(format!(
-                "serial transposed GEMM backend {other:?} cannot guarantee caller-owned serial execution here; select Generic native compute or the compiled Mlas research reference"
+                "serial transposed GEMM backend {other:?} cannot guarantee caller-owned serial execution here; select Generic native compute "
             )));
         }
     };
@@ -1965,19 +1629,7 @@ pub fn gemm_bt_serial_with_backend(
         c.fill(0.0);
         return Ok(());
     }
-    if native {
-        gemm_bt_block(a, bt, c, rows, k, n);
-    } else {
-        #[cfg(feature = "mlas")]
-        {
-            #[cfg(test)]
-            SERIAL_PROJECTION_ROUTES.with(|routes| {
-                let (native, reference) = routes.get();
-                routes.set((native, reference + 1));
-            });
-            mlas_sys::sgemm(false, true, rows, n, k, 1.0, a, k, bt, k, 0.0, c, n, false);
-        }
-    }
+    gemm_bt_block(a, bt, c, rows, k, n);
     Ok(())
 }
 
@@ -1996,7 +1648,6 @@ pub fn gemm_bt_serial_with_backend(
 /// per-block inner kernel dispatches to an AVX2+FMA path at runtime (with a
 /// portable scalar fallback), mirroring the softmax kernel's structure. Result
 /// is bit-plausible against a scalar reference within f32 tolerance.
-#[cfg(not(feature = "mlas"))]
 pub(crate) fn gemm_bt(
     a: &[f32],
     bt: &[f32],
@@ -2058,7 +1709,6 @@ pub(crate) fn gemm_bt(
 /// columns `[j0, j0+strip)` is exactly the contiguous `bt` rows
 /// `bt[j0*k .. (j0+strip)*k]`, so each task borrows its slice directly and only
 /// the small result scatter is serial.
-#[cfg(not(feature = "mlas"))]
 fn gemm_bt_col_parallel(
     a: &[f32],
     bt: &[f32],
@@ -2095,17 +1745,17 @@ fn gemm_bt_col_parallel(
 /// no two tasks touch the same element — the `Send`/`Sync` impls are sound
 /// given that invariant, which [`gemm_bt_panel_parallel`] upholds. Same pattern
 /// and same argument as `x86_sgemm::CPtr`.
-#[cfg(not(feature = "mlas"))]
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
 struct PanelCPtr(*mut f32);
-#[cfg(not(feature = "mlas"))]
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 unsafe impl Send for PanelCPtr {}
-#[cfg(not(feature = "mlas"))]
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 unsafe impl Sync for PanelCPtr {}
-#[cfg(not(feature = "mlas"))]
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 impl PanelCPtr {
     /// Take `self` by value so a closure captures the whole wrapper rather than
@@ -2145,7 +1795,7 @@ impl PanelCPtr {
 ///
 /// Both remainders (`n % PNR` columns, `m % PMR` rows) are swept after the
 /// panels, in one parallel pass over output rows.
-#[cfg(not(feature = "mlas"))]
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn gemm_bt_panel_parallel(
     a: &[f32],
@@ -2232,7 +1882,7 @@ fn gemm_bt_panel_parallel(
 /// of parallelism, so a `b` that would be two L2-sized panels cannot occupy
 /// eight threads. Splitting `n16` evenly across the pool and taking whichever
 /// is narrower keeps both properties.
-#[cfg(not(feature = "mlas"))]
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn gemm_bt_panel_width(k: usize, n16: usize, threads: usize) -> usize {
     let pnr = gemm_bt_avx2::panel_stride();
@@ -2245,7 +1895,6 @@ fn gemm_bt_panel_width(k: usize, n16: usize, threads: usize) -> usize {
 /// [`gemm_bt_block`]. Used by [`gemm_bt`] to widen the single-threaded row block
 /// so the pack is amortized once over the whole row extent; always `false` where
 /// the packed kernel does not exist (non-x86, or x86 without AVX2+FMA).
-#[cfg(not(feature = "mlas"))]
 fn gemm_bt_prefers_packed(rows: usize, k: usize, n: usize) -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
@@ -2280,7 +1929,7 @@ fn gemm_bt_prefers_packed(rows: usize, k: usize, n: usize) -> bool {
 ///   grid geomean (1.194 vs 1.177) but turned `mixtral`'s first GEMM into a
 ///   consistent small loss, which is the wrong trade for a shape that is always
 ///   on the critical path.
-#[cfg(not(feature = "mlas"))]
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn gemm_bt_packed_mt_fits(m: usize, k: usize, threads: usize) -> bool {
     k >= gemm_bt_avx2::PANEL_BYTES / (gemm_bt_avx2::panel_stride() * 16)
@@ -2648,14 +2297,14 @@ mod gemm_bt_avx2 {
     /// Rows per micro-tile band, exposed so drivers can cut row blocks on a
     /// band boundary.
     #[inline]
-    #[cfg(not(feature = "mlas"))]
+
     pub fn band_rows() -> usize {
         PMR
     }
 
     /// Columns per packed micro-panel, exposed for the same reason.
     #[inline]
-    #[cfg(not(feature = "mlas"))]
+
     pub fn panel_stride() -> usize {
         PNR
     }
@@ -2704,9 +2353,9 @@ mod gemm_bt_avx2 {
     /// # Safety
     /// AVX2+FMA available. `a_row` is valid for `k` reads, `bt` for `n*k`
     /// reads, and `c_row` for `n` writes.
-    #[cfg(not(feature = "mlas"))]
+
     #[target_feature(enable = "avx2,fma")]
-    #[cfg(not(feature = "mlas"))]
+
     pub unsafe fn dot_row_tail(
         a_row: *const f32,
         bt: *const f32,
@@ -3108,9 +2757,7 @@ impl MatMulKernel {
         }
         let geometry = matmul_geometry_from_shapes(a_shape, b_shape)?;
         std::alloc::Layout::array::<f32>(geometry.result_len).map_err(|_| EpError::KernelFailed(format!("MatMul prepared output needs {} f32 elements, exceeding addressable storage; reduce the broadcast dimensions",geometry.result_len)))?;
-        #[cfg(feature = "mlas")]
-        let right = b;
-        #[cfg(not(feature = "mlas"))]
+
         let right = b.as_ref();
         matmul_dense_into_with_backend(
             a.as_ref(),
@@ -3415,37 +3062,13 @@ impl MatMulKernel {
             return Ok(());
         }
 
-        // f16 prefill through MLAS SGEMM on a once-widened, once-packed B.
         // Shared with `Gemm`; see `prepare_packed_half_prefill`.
-        #[cfg(feature = "mlas")]
-        if numel(&geom.batch_shape) <= 1
-            && geom.b_promoted_rank == 2
-            && let Some(plan) = prepare_packed_half_prefill(
-                &self.prepack,
-                backend,
-                &inputs[0],
-                &inputs[1],
-                geom.m,
-                geom.k,
-                geom.n,
-            )?
-        {
-            plan.run(out)?;
-            return Ok(());
-        }
 
         // Dedicated half-precision path: contiguous f16/bf16 operands stay in
         // 16-bit storage and are packed in cache-sized panels for f32
         // accumulation. Bf16 may use the runtime-gated AVX-512 BF16 kernel;
         // every other host uses the portable blocked implementation.
-        if try_matmul_half_into(
-            &inputs[0],
-            &inputs[1],
-            geom,
-            backend,
-            execution.half_tile(),
-            out,
-        )? {
+        if try_matmul_half_into(&inputs[0], &inputs[1], geom, execution.half_tile(), out)? {
             return Ok(());
         }
 
@@ -3625,145 +3248,6 @@ fn output_overlaps_input(
     })
 }
 
-/// Minimum `M` at which widening a contiguous `f16` GEMM to `f32` and running
-/// the tuned SGEMM beats the portable blocked half GEMM.
-///
-/// ORT reaches its `f16` MatMul time by widening to `f32` and reusing the same
-/// tuned SGEMM it uses for `f32`: measured on this host at `M=128, K=N=2048`,
-/// ORT spends 14.27 ms on `f16` and 14.39 ms on `f32` -- the same kernel. Our
-/// blocked half GEMM keeps operands in 16-bit storage to save bandwidth, which
-/// wins while the operands dominate, but it has no tuned microkernel, so once
-/// `M` grows enough for the GEMM to become compute-bound it loses badly.
-///
-/// `bench_f16_half_vs_widen`, pinned to 16 physical cores, `K=N=2048`, median
-/// of 5, two independent runs. Ratio is `half / widen`, so > 1 means widening
-/// wins:
-///
-/// | M | T=1 | T=16 |
-/// |---|---|---|
-/// | 2 | 0.67x, 0.61x (half wins) | 0.93x, 0.83x (half wins) |
-/// | 8 | 1.01x, 1.05x (tie) | 1.26x, 1.38x |
-/// | **16** | **1.33x, 1.30x** | **2.14x, 1.85x** |
-/// | 32 | 1.56x, 1.63x | 3.14x, 3.32x |
-/// | 128 | 1.90x, 2.00x | 3.47x, 3.30x |
-/// | 256 | 1.94x, 2.03x | 2.88x, 2.67x |
-///
-/// `M=16` is the first row that wins repeatably at *both* thread counts, so it
-/// is the threshold. `M=8` is a tie at `T=1` (1.01x/1.05x, inside noise) and is
-/// left on the half path rather than claimed. Below the threshold the blocked
-/// half GEMM is kept, so decode (`M=1`) is bit-for-bit unchanged.
-#[cfg(feature = "mlas")]
-const HALF_WIDEN_MIN_M: usize = 16;
-
-/// Minimum `B` size, in **elements** (`K * N`, not bytes), before widening is
-/// considered.
-///
-/// Widening `B` costs a `4 * K * N` byte transient on every call when `B` is
-/// not a session constant, so the intuition is that a small `B` cannot repay
-/// it. The sweep says otherwise: at `M = 16`, `half/widen` (>1 means widening
-/// wins) is
-///
-/// | K x N | elements | T=1 | T=16 |
-/// |---|---|---|---|
-/// | 8 x 8 | 64 | 0.88x (half wins) | 275x |
-/// | 16 x 16 | 256 | 1.16x | 229x |
-/// | 32 x 32 | 1024 | 1.21x | 35.9x |
-/// | 64 x 64 | 4096 | 1.42x | 33.2x |
-/// | 128 x 128 | 16384 | 1.48x | 16.3x |
-/// | 256 x 256 | 65536 | 1.52x | 7.8x |
-///
-/// so this is set to 256 elements: the smallest size that wins repeatably at
-/// *both* thread counts. Only the 64-element case loses, and only at `T=1`.
-///
-/// The three-digit `T=16` ratios are noise-dominated in magnitude -- an
-/// independent run of the same sweep put the two smallest at 47x and 28x --
-/// but the direction is robust across runs. They are also not a widening win:
-/// they are the blocked half GEMM dispatching parallel work for a problem far
-/// too small to repay a fork/join (`gemm_impl` splits with `par_chunks_mut`
-/// whenever threads > 1, with no small-work guard). Widening sidesteps that;
-/// fixing the half path's own threshold is separate work.
-#[cfg(feature = "mlas")]
-const HALF_WIDEN_MIN_WEIGHT: usize = 256;
-
-#[cfg(test)]
-thread_local! {
-    /// Test-only count of calls where [`try_matmul_half_into`] declined in favour of
-    /// the widened-`f32` SGEMM. Lets a test assert *which route* ran rather
-    /// than only that the numbers came out right.
-    static HALF_YIELDED_TO_WIDENED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-#[inline]
-fn count_half_yielded_to_widened() {
-    #[cfg(test)]
-    HALF_YIELDED_TO_WIDENED.with(|c| c.set(c.get() + 1));
-}
-
-/// Number of times the current thread took the widened-`f32` SGEMM instead of
-/// the blocked half GEMM.
-#[cfg(all(test, feature = "mlas", target_arch = "x86_64"))]
-pub(crate) fn half_yielded_to_widened_calls() -> u64 {
-    HALF_YIELDED_TO_WIDENED.with(|c| c.get())
-}
-
-#[cfg(all(test, feature = "mlas", target_arch = "x86_64"))]
-pub(crate) fn reset_half_yielded_to_widened_calls() {
-    HALF_YIELDED_TO_WIDENED.with(|c| c.set(0));
-}
-
-/// Whether a contiguous half GEMM is better served by widening to dense `f32`
-/// and using the tuned SGEMM (see [`HALF_WIDEN_MIN_M`]).
-///
-/// Restricted to `f16`. `bf16` is left on the blocked half GEMM: it has a
-/// native AVX512-BF16 kernel whose crossover has not been measured, and
-/// widening it is a different (cheaper, shift-only) operation, so the `f16`
-/// measurement does not transfer.
-///
-/// Restricted to [`CpuBackend::Mlas`] because that is the only backend whose
-/// SGEMM was measured to beat the half path; every other backend keeps
-/// today's behaviour. `auto_detect` returns `Mlas` on x86-64 whenever the
-/// feature is compiled in, so this is the default path there.
-///
-/// End to end through the plugin (`bench_matmul_f16_m128`, `M=128, K=N=2048`,
-/// non-constant `B`, 5 interleaved rounds of before/after/ORT in one process,
-/// p50 ms, pinned to 16 physical cores), as `ours/ORT` so >1 means we lose.
-/// Ranges span three independent measurements, one of them by a reviewer on a
-/// separate build:
-///
-/// | threads | before | after | gain |
-/// |---|---|---|---|
-/// | 1 | 1.97x--1.99x | **1.05x--1.08x** | 1.85x--1.87x |
-/// | 16 | 3.27x--3.29x | **2.03x--2.28x** | 1.44x--1.63x |
-///
-/// `M=1` decode cannot reach this gate and measured unchanged (0.356 vs 0.353
-/// ms at `T=1`, inside run-to-run noise).
-///
-/// `T=16` is still ~2x off ORT and is **not** claimed as competitive. The
-/// residual is the per-call widen of a non-constant `B`: serial here, parallel
-/// in ORT. Evidence: our `f16` costs ~2.2 ms more than our own `f32` at `T=16`
-/// but only ~1.6 ms more at `T=1`, so the conversion gets *worse* with threads.
-/// That is a separate change and this gate does not address it.
-fn widened_sgemm_beats_half_gemm(
-    format: HalfFormat,
-    geom: &MatMulGeometry,
-    backend: CpuBackend,
-) -> bool {
-    // `CpuBackend::Mlas` only exists with the feature compiled in; without it
-    // there is no measured-faster SGEMM to yield to, so keep the half GEMM.
-    #[cfg(feature = "mlas")]
-    {
-        format == HalfFormat::F16
-            && backend == CpuBackend::Mlas
-            && geom.m >= HALF_WIDEN_MIN_M
-            && geom.k.saturating_mul(geom.n) >= HALF_WIDEN_MIN_WEIGHT
-    }
-    #[cfg(not(feature = "mlas"))]
-    {
-        let _ = (format, geom, backend);
-        false
-    }
-}
-
 /// Whether the `M == 1` decode GEMV is used. On by default;
 /// `ONNX_GENAI_CPU_MM_HALF_GEMV=0` (or `off`) sends decode back through the
 /// blocking path for the whole process, so a regression can be bisected in the
@@ -3875,13 +3359,13 @@ pub(crate) fn half_storage_format(
 /// and the caller narrows once into the requested output dtype.
 ///
 /// Declines for a large-`M` `f16` GEMM, where widening to `f32` and using the
-/// tuned SGEMM is measurably faster -- see [`widened_sgemm_beats_half_gemm`].
+/// the operands are not eligible for the native half path.
 /// Every caller already falls through to that widened path.
 fn try_matmul_half_into(
     a: &TensorView,
     b: &TensorView,
     geom: &MatMulGeometry,
-    backend: CpuBackend,
+
     tile: Option<&mut half_workspace::BoundTile<'_, '_>>,
     out: &mut [f32],
 ) -> Result<bool> {
@@ -3892,12 +3376,8 @@ fn try_matmul_half_into(
             out.len()
         )));
     }
-    let format = match operation::select_dense(a, b, geom, backend) {
+    let format = match operation::select_dense(a, b, geom) {
         operation::DenseSelection::NotHalf => return Ok(false),
-        operation::DenseSelection::Widened => {
-            count_half_yielded_to_widened();
-            return Ok(false);
-        }
         operation::DenseSelection::Half(format) => format,
     };
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -4364,20 +3844,12 @@ pub(crate) fn matmul_dense_into(
         validate_f32_widen_input("MatMul empty B", b)?;
         return Ok(());
     }
-    if try_matmul_half_into(
-        a,
-        b,
-        &geom,
-        CpuBackend::auto_detect(),
-        execution.half_tile(),
-        out,
-    )? {
+    if try_matmul_half_into(a, b, &geom, execution.half_tile(), out)? {
         return Ok(());
     }
     let a_dense = to_dense_f32_widen("MatMul", a)?;
     let b_dense = to_dense_f32_widen("MatMul", b)?;
-    #[cfg(feature = "mlas")]
-    let b_dense: DenseOperand<'_> = b_dense.into();
+
     matmul_dense_into_with_backend(
         &a_dense,
         &b_dense,
@@ -4397,14 +3869,7 @@ pub(crate) fn matmul_projection_into(
     execution: &mut operation::BoundOperation<'_, '_>,
 ) -> Result<()> {
     let geom = matmul_geometry(a, b)?;
-    if try_matmul_half_into(
-        a,
-        b,
-        &geom,
-        CpuBackend::auto_detect(),
-        execution.half_tile(),
-        out,
-    )? {
+    if try_matmul_half_into(a, b, &geom, execution.half_tile(), out)? {
         return Ok(());
     }
     matmul_prepacked_into(
@@ -4520,17 +3985,15 @@ fn matmul_prepacked_into(
 #[cfg(all(test, target_arch = "x86_64"))]
 fn matmul_result_fixture_with_geom(
     a_dense: impl AsRef<[f32]>,
-    #[cfg(feature = "mlas")] b_dense: DenseOperand<'_>,
-    #[cfg(not(feature = "mlas"))] b_dense: impl AsRef<[f32]>,
+
+    b_dense: impl AsRef<[f32]>,
     geom: &MatMulGeometry,
     backend: CpuBackend,
     prepack: Option<&MatMulPrepack>,
     execution: &mut operation::BoundOperation<'_, '_>,
 ) -> Result<Vec<f32>> {
     let mut out = vec![0.0f32; geom.result_len];
-    #[cfg(feature = "mlas")]
-    let b = &b_dense;
-    #[cfg(not(feature = "mlas"))]
+
     let b = b_dense.as_ref();
     matmul_dense_into_with_backend(
         a_dense.as_ref(),
@@ -4559,8 +4022,8 @@ pub(crate) struct MatMulGeometry {
     a_batch_strides: Vec<i64>,
     b_batch_strides: Vec<i64>,
     batch_shape: Vec<usize>,
-    /// Promoted rank of B; the MLAS PackedB path applies only to a 2-D B.
-    #[cfg_attr(not(feature = "mlas"), allow(dead_code))]
+    /// Promoted rank of B; native decode paths require a matrix weight.
+    #[allow(dead_code)]
     b_promoted_rank: usize,
     /// Total elements in the result: `batch_count * c_mat`.
     result_len: usize,
@@ -4684,16 +4147,14 @@ fn matmul_geometry_from_shapes(a_raw: &[usize], b_raw: &[usize]) -> Result<MatMu
 /// the owned-vector wrapper and the direct-output fast path.
 fn matmul_dense_into_with_backend(
     a_dense: &[f32],
-    #[cfg(feature = "mlas")] b_operand: &DenseOperand<'_>,
-    #[cfg(not(feature = "mlas"))] b_dense: &[f32],
+
+    b_dense: &[f32],
     geom: &MatMulGeometry,
     backend: CpuBackend,
     prepack: Option<&MatMulPrepack>,
     out: &mut [f32],
     execution: &mut operation::BoundOperation<'_, '_>,
 ) -> Result<()> {
-    #[cfg(feature = "mlas")]
-    let b_dense = b_operand.as_ref();
     if out.len() != geom.result_len {
         return Err(EpError::KernelFailed(format!(
             "MatMul: output buffer length {} does not match result length {}; supply the complete result buffer",
@@ -4715,26 +4176,13 @@ fn matmul_dense_into_with_backend(
         return Ok(());
     }
 
-    #[cfg(any(feature = "mlas", target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     let (m, k, n) = (geom.m, geom.k, geom.n);
-    #[cfg(not(any(feature = "mlas", target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let _ = backend;
     let (a_mat, b_mat, c_mat) = (geom.a_mat, geom.b_mat, geom.c_mat);
 
-    // Original-view preparation runs before this dense compute function.
-    // Only optional MLAS packing consumes the prepack here.
-    #[cfg(not(feature = "mlas"))]
     let _ = &prepack;
-
-    #[cfg(feature = "mlas")]
-    let packed_b = if backend == CpuBackend::Mlas && geom.b_promoted_rank == 2 {
-        prepack
-            .map(|prepack| prepack.packed_b(b_operand, k, n))
-            .transpose()?
-            .flatten()
-    } else {
-        None
-    };
 
     // Accelerate hybrid M=1 fast path (macOS/iOS):
     //
@@ -4765,13 +4213,7 @@ fn matmul_dense_into_with_backend(
     // stay consistent with the Accelerate M=1 fast path above.
     if numel(&geom.batch_shape) <= 1 {
         // No effective batch dims: a single matmul.
-        #[cfg(feature = "mlas")]
-        if let Some(packed_b) = &packed_b {
-            gemm_packed(a_dense, packed_b.payload(), out, m, k, n)?;
-        } else {
-            execution.run_f32(a_dense, b_dense, out)?;
-        }
-        #[cfg(not(feature = "mlas"))]
+
         execution.run_f32(a_dense, b_dense, out)?;
     } else {
         let mut bidx = vec![0usize; geom.batch_shape.len()];
@@ -4781,13 +4223,7 @@ fn matmul_dense_into_with_backend(
             let b_off = broadcast_offset(&bidx, &geom.b_batch, &geom.b_batch_strides) * b_mat;
             let a_tile = &a_dense[a_off..a_off + a_mat];
             let c_tile = &mut out[b_out * c_mat..b_out * c_mat + c_mat];
-            #[cfg(feature = "mlas")]
-            if let Some(packed_b) = &packed_b {
-                gemm_packed(a_tile, packed_b.payload(), c_tile, m, k, n)?;
-            } else {
-                execution.run_f32(a_tile, &b_dense[b_off..b_off + b_mat], c_tile)?;
-            }
-            #[cfg(not(feature = "mlas"))]
+
             execution.run_f32(a_tile, &b_dense[b_off..b_off + b_mat], c_tile)?;
             b_out += 1;
             if !next_index(&geom.batch_shape, &mut bidx) {
@@ -4851,10 +4287,7 @@ fn try_matmul_half_fixture(
     let plan = operation::OperationPlan::dense(a, b, geom, backend)?;
     with_operation_fixture(&plan, |tile| {
         let mut result = vec![0.; geom.result_len];
-        Ok(
-            try_matmul_half_into(a, b, geom, backend, tile.half_tile(), &mut result)?
-                .then_some(result),
-        )
+        Ok(try_matmul_half_into(a, b, geom, tile.half_tile(), &mut result)?.then_some(result))
     })
 }
 #[cfg(test)]
@@ -5086,10 +4519,8 @@ mod tests {
 
     #[test]
     fn serial_projection_explicit_backends_match_f64_and_reject_bad_geometry() {
-        #[cfg(not(feature = "mlas"))]
         let backends = [CpuBackend::Generic];
-        #[cfg(feature = "mlas")]
-        let backends = [CpuBackend::Generic, CpuBackend::Mlas];
+
         for backend in backends {
             for (m, k, n) in [
                 (1, 0, 3),
@@ -5166,178 +4597,6 @@ mod tests {
             "{e}"
         );
         assert_eq!(output, [73.]);
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn packed_sgemm_distinguishes_recycled_conversion_storage_without_pinning_it() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let panel_bytes = sgemm_pack_plan(3, 2).unwrap().owned_heap_bytes() as u64;
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 3 * panel_bytes + 72, 0));
-        let resources = CpuMemoryResources::new(
-            crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
-            Default::default(),
-        )
-        .unwrap();
-        let mut prepack = MatMulPrepack::new(resources.clone());
-        prepack.set_constant_inputs(&[false, true]);
-        // A bounded cache retires the source while the panel remains resident.
-        Arc::get_mut(&mut prepack.weights).unwrap().dense[1] =
-            WeightCache::new(resources.weight_memory().clone(), 24);
-        let original = Owned::f64(&[3, 2], &[0.5; 6]);
-        let original_view = original.view();
-        let first = prepack.dense(1, &original_view).unwrap();
-        let address = first.as_ptr();
-        let first_panel = prepack.packed_b(&first, 3, 2).unwrap().unwrap();
-        let dummy = Owned::f64(&[3, 2], &[0.75; 6]);
-        drop(prepack.dense(1, &dummy.view()).unwrap());
-        let DenseOperandStorage::Funded(owner) = first.0 else {
-            panic!("f64 must own a conversion");
-        };
-        assert_eq!(
-            Arc::strong_count(&owner),
-            1,
-            "panel identity must not pin the source payload or its grant"
-        );
-        let (recycled, old_grant) = Arc::try_unwrap(owner)
-            .unwrap_or_else(|_| panic!("retired conversion has no other payload owners"))
-            .test_into_parts();
-        // Move the allocation into a new conversion, establishing address reuse
-        // without depending on the system allocator returning the same address.
-        let next = Owned::f64(&[3, 2], &[1.5; 6]);
-        let next_view = next.view();
-        let key = MatMulCopyKey::<4>::from_view(&next_view);
-        let mut recycled = Some(recycled);
-        let loaded = prepack.weights.dense[1]
-            .load_group_owned(&[WeightSpec::cached(&key).unwrap()], |_| {
-                let mut values = recycled.take().expect("one conversion");
-                to_dense_f32_widen_into("recycled constant conversion", &next_view, &mut values)?;
-                Ok(values)
-            })
-            .unwrap();
-        let WeightLoad::Ready(mut loaded) = loaded else {
-            panic!("complete construction peak fits");
-        };
-        let second = DenseOperand(DenseOperandStorage::Funded(loaded.weights.remove(0)));
-        drop(old_grant); // The new owner now funds the reused allocation.
-        assert_eq!(
-            second.as_ptr(),
-            address,
-            "the recycled-address precondition must hold on every allocator"
-        );
-        assert_eq!(books.used(Tier::Host), 24 + panel_bytes);
-        let second_panel = prepack.packed_b(&second, 3, 2).unwrap().unwrap();
-        let mut output = [0.; 4];
-        gemm_packed(&[0.25; 6], second_panel.payload(), &mut output, 2, 3, 2).unwrap();
-        assert_eq!(
-            output, [1.125; 4],
-            "a recycled conversion address must not serve the previous weight's panel"
-        );
-        assert!(!Arc::ptr_eq(&first_panel, &second_panel));
-        let warm = prepack.packed_b(&second, 3, 2).unwrap().unwrap();
-        assert!(Arc::ptr_eq(&warm, &second_panel));
-        assert_eq!(prepack.weights.packed_b.activity().1, 2);
-        assert_eq!(books.used(Tier::Host), 24 + 2 * panel_bytes);
-        drop(warm);
-        let kernel = MatMulKernel {
-            prepack,
-            flops: None,
-        };
-        let mut integrated = [73.; 4];
-        kernel
-            .execute_prepared_fixture_with_backend(
-                &DenseOperand::borrowed(&[0.25; 6]),
-                &[2, 3],
-                &second,
-                &[3, 2],
-                &mut integrated,
-                CpuBackend::Mlas,
-            )
-            .unwrap();
-        assert_eq!(integrated, [1.125; 4]);
-        assert_eq!(
-            kernel.prepack.weights.packed_b.activity().1,
-            2,
-            "typed compute must preserve the funded identity and reuse its existing panel"
-        );
-        assert_eq!(books.used(Tier::Host), 24 + 2 * panel_bytes);
-        drop(kernel);
-        assert_eq!(books.used(Tier::Host), 24 + 2 * panel_bytes);
-        drop(second);
-        assert_eq!(
-            books.used(Tier::Host),
-            2 * panel_bytes,
-            "active panels do not keep retired conversion bytes charged"
-        );
-        gemm_packed(&[0.25; 6], first_panel.payload(), &mut output, 2, 3, 2).unwrap();
-        assert_eq!(
-            output, [0.375; 4],
-            "an old executing panel remains independently valid"
-        );
-        drop(first_panel);
-        drop(second_panel);
-        assert_eq!(books.used(Tier::Host), 0);
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn packed_half_sgemm_keys_the_complete_original_view() {
-        let source = Owned::f16(&[24], &(1..=24).map(|n| n as f32).collect::<Vec<_>>());
-        let shape = [3, 2];
-        let first_strides = [4, 1];
-        let next_strides = [1, 3];
-        let mut first = source.view();
-        first.shape = &shape;
-        first.strides = &first_strides;
-        let mut next = first;
-        next.strides = &next_strides;
-        let mut prepack = MatMulPrepack::default();
-        prepack.set_constant_inputs(&[false, true]);
-        let original_panel = prepack.packed_b_from_half(&first, 3, 2).unwrap().unwrap();
-        let next_panel = prepack.packed_b_from_half(&next, 3, 2).unwrap().unwrap();
-        let mut output = [0.; 2];
-        gemm_packed(&[1.; 3], next_panel.payload(), &mut output, 1, 3, 2).unwrap();
-        assert_eq!(
-            output,
-            [6., 15.],
-            "different strides over one immutable source need different packed values"
-        );
-        assert!(!Arc::ptr_eq(&original_panel, &next_panel));
-        let warm = prepack.packed_b_from_half(&first, 3, 2).unwrap().unwrap();
-        assert!(Arc::ptr_eq(&original_panel, &warm));
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn call_owned_conversion_uses_unpacked_sgemm_without_retaining_an_address_key() {
-        let mut prepack = MatMulPrepack::default();
-        prepack.set_constant_inputs(&[false, true]);
-        let b: DenseOperand<'_> = Cow::<[f32]>::Owned(vec![0.5; 6]).into();
-        assert!(
-            prepack.packed_b(&b, 3, 2).unwrap().is_none(),
-            "a call-owned conversion has no stable immutable source identity"
-        );
-        assert_eq!(prepack.weights.packed_b.stats(), (0, 0));
-        let a = Owned::f32(&[2, 3], &[0.25; 6]);
-        let weight = Owned::f32(&[3, 2], &[0.5; 6]);
-        let geometry = matmul_geometry(&a.view(), &weight.view()).unwrap();
-        let mut output = [0.; 4];
-        let plan = operation::OperationPlan::f32(&geometry, CpuBackend::Mlas).unwrap();
-        with_operation_fixture(&plan, |execution| {
-            matmul_dense_into_with_backend(
-                &[0.25; 6],
-                &b,
-                &geometry,
-                CpuBackend::Mlas,
-                Some(&prepack),
-                &mut output,
-                execution,
-            )
-        })
-        .unwrap();
-        assert_eq!(output, [0.375; 4]);
-        assert_eq!(prepack.weights.packed_b.stats(), (0, 0));
     }
 
     #[test]
@@ -6093,15 +5352,7 @@ mod tests {
         use onnx_runtime_memory_governor::{HolderId, MemoryGovernor};
         for retained in [true, false] {
             let books = RecordingGovernor::new(1024 * 1024);
-            // Research MLAS can also retain a native panel. Admit its checked
-            // size so repeated optional refusals cannot pollute a warm-hit test.
-            #[cfg(feature = "mlas")]
-            let panel_bytes = if retained && CpuBackend::auto_detect() == CpuBackend::Mlas {
-                sgemm_pack_plan(3, 2).unwrap().owned_heap_bytes() as u64
-            } else {
-                0
-            };
-            #[cfg(not(feature = "mlas"))]
+
             let panel_bytes = 0u64;
             let cold_claims = 1 + usize::from(panel_bytes != 0);
             let source = books.weight_memory(HolderId::new(13));
@@ -6532,12 +5783,7 @@ mod tests {
         use onnx_runtime_memory_api::{MemoryRole, Tier};
         use onnx_runtime_memory_governor::{HolderId, MemoryGovernor};
         let backends = vec![CpuBackend::Generic, CpuBackend::auto_detect()];
-        #[cfg(feature = "mlas")]
-        let backends = {
-            let mut values = backends;
-            values.push(CpuBackend::Mlas);
-            values
-        };
+
         for backend in backends {
             const CAP: u64 = 1 << 20;
             let books = RecordingGovernor::new_host(CAP);
@@ -6589,14 +5835,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(output, [expected; 45]);
             }
-            #[cfg(feature = "mlas")]
-            if backend == CpuBackend::Mlas {
-                assert_eq!(
-                    kernel.prepack.weights.packed_b.stats().0,
-                    2,
-                    "forced MLAS must retain two distinct funded identities"
-                );
-            }
+
             let held = books.used(Tier::Host);
             let calls = (books.claims(), books.releases());
             let entered = std::sync::Barrier::new(3);
@@ -6871,84 +6110,6 @@ mod tests {
         assert_eq!(transpose.as_slice(), [1., 3., 5., 2., 4., 6.]);
         drop(transpose);
         assert_eq!(books.used(Tier::Host), 0);
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn matmul_shared_node_reuses_native_panels_between_activation_shapes() {
-        if retention_control_in_child(
-            "kernels::matmul::tests::matmul_shared_node_reuses_native_panels_between_activation_shapes",
-            None,
-        ) {
-            return;
-        }
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let (k, n) = (5, 3);
-        let payload = mlas_sys::PackedBPlan::new(n, k).unwrap().owned_heap_bytes() as u64;
-        for half in [false, true] {
-            let books =
-                LedgerGovernor::new(LeaseLedger::new(0, payload + if half { 60 } else { 0 }, 0));
-            let resources = CpuMemoryResources::new(
-                crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
-                Default::default(),
-            )
-            .unwrap();
-            let b = if half {
-                Owned::f16(&[k, n], &[0.5; 15])
-            } else {
-                Owned::f32(&[k, n], &[0.5; 15])
-            };
-            let mut shared = None;
-            let mut variants = Vec::new();
-            for m in [3, 7, 4] {
-                let a = if half {
-                    Owned::f16(&[m, k], &vec![0.25; m * k])
-                } else {
-                    Owned::f32(&[m, k], &vec![0.25; m * k])
-                };
-                let mut kernel = MatMulKernel {
-                    prepack: MatMulPrepack::new(resources.clone()),
-                    flops: None,
-                };
-                kernel.set_constant_inputs(&[false, true]);
-                if let Some(state) = &shared {
-                    assert!(
-                        kernel
-                            .adopt_shareable_constant_state(Arc::clone(state))
-                            .unwrap()
-                    );
-                }
-                let mut output = Owned::zeros_f32(&[m, n]);
-                kernel
-                    .execute_with_backend(
-                        &[a.view(), b.view()],
-                        &mut [output.view_mut()],
-                        CpuBackend::Mlas,
-                    )
-                    .unwrap();
-                assert_eq!(output.to_f32(), vec![0.625; m * n]);
-                assert_eq!(books.used(Tier::Host), payload);
-                let cache = if half {
-                    &kernel.prepack.weights.packed_b_from_half
-                } else {
-                    &kernel.prepack.weights.packed_b
-                };
-                assert_eq!(
-                    cache.activity().1,
-                    1,
-                    "all activation shapes use the same native panel"
-                );
-                if shared.is_none() {
-                    shared = kernel.shareable_constant_state();
-                }
-                variants.push(kernel);
-            }
-            drop(variants);
-            assert_eq!(books.used(Tier::Host), payload);
-            drop(shared);
-            assert_eq!(books.used(Tier::Host), 0);
-        }
     }
 
     #[test]
@@ -8214,188 +7375,6 @@ mod tests {
         assert_eq!(out.to_f16_as_f32(), vec![58., 64., 139., 154.]);
     }
 
-    /// Falsifier for the [`HALF_WIDEN_MIN_M`] gate: asserts *which route* each
-    /// shape takes, not merely that the numbers are right. Both routes produce
-    /// near-identical results, so a value-only test cannot detect the gate
-    /// being mis-wired, inverted, or silently dead.
-    #[cfg(all(target_arch = "x86_64", feature = "mlas"))]
-    #[test]
-    fn f16_prefill_yields_to_widened_sgemm_only_above_the_measured_crossover() {
-        let backend = CpuBackend::auto_detect();
-        assert_eq!(
-            backend,
-            CpuBackend::Mlas,
-            "x86_64 + mlas must auto-detect Mlas, else this gate is dead code"
-        );
-
-        // Pin the constants to the numbers their doc tables were measured at.
-        // Everything else here follows the constants, so without this a silent
-        // retune would move the dispatch boundary while every test still
-        // passed. If this fails, re-run `bench_f16_half_vs_widen` and update
-        // the tables rather than just bumping the expectation.
-        assert_eq!(
-            HALF_WIDEN_MIN_M, 16,
-            "M threshold moved off its measurement"
-        );
-        assert_eq!(
-            HALF_WIDEN_MIN_WEIGHT, 256,
-            "weight threshold moved off its measurement"
-        );
-
-        // Big enough that HALF_WIDEN_MIN_WEIGHT is satisfied, so M alone decides.
-        let (k, n) = (512usize, 512usize);
-        assert!(k * n >= HALF_WIDEN_MIN_WEIGHT);
-
-        for (m, expect_widen) in [
-            (1usize, false),
-            (HALF_WIDEN_MIN_M - 1, false),
-            (HALF_WIDEN_MIN_M, true),
-            (HALF_WIDEN_MIN_M + 1, true),
-        ] {
-            let a_src: Vec<f32> = (0..m * k).map(|i| (i % 7) as f32 * 0.01).collect();
-            let b_src: Vec<f32> = (0..k * n).map(|i| (i % 5) as f32 * 0.01).collect();
-            let a = Owned::f16(&[m, k], &a_src);
-            let b = Owned::f16(&[k, n], &b_src);
-            let geom = matmul_geometry(&a.view(), &b.view()).unwrap();
-
-            reset_half_yielded_to_widened_calls();
-            let took_half = try_matmul_half_fixture(&a.view(), &b.view(), &geom, backend)
-                .unwrap()
-                .is_some();
-            assert_eq!(
-                took_half, !expect_widen,
-                "M={m}: expected widen={expect_widen}, but half GEMM ran={took_half}"
-            );
-            assert_eq!(
-                half_yielded_to_widened_calls(),
-                u64::from(expect_widen),
-                "M={m}: yield counter disagrees with the taken route"
-            );
-        }
-
-        // bf16 is deliberately excluded: its crossover was never measured.
-        let m = HALF_WIDEN_MIN_M + 8;
-        let a_src: Vec<f32> = (0..m * k).map(|i| (i % 7) as f32 * 0.01).collect();
-        let b_src: Vec<f32> = (0..k * n).map(|i| (i % 5) as f32 * 0.01).collect();
-        let a = Owned::bf16(&[m, k], &a_src);
-        let b = Owned::bf16(&[k, n], &b_src);
-        let geom = matmul_geometry(&a.view(), &b.view()).unwrap();
-        reset_half_yielded_to_widened_calls();
-        assert!(
-            try_matmul_half_fixture(&a.view(), &b.view(), &geom, backend)
-                .unwrap()
-                .is_some(),
-            "bf16 must stay on the blocked half GEMM"
-        );
-        assert_eq!(half_yielded_to_widened_calls(), 0);
-
-        // A non-Mlas backend keeps today's behaviour at every M.
-        let a = Owned::f16(&[m, k], &a_src);
-        let b = Owned::f16(&[k, n], &b_src);
-        let geom = matmul_geometry(&a.view(), &b.view()).unwrap();
-        reset_half_yielded_to_widened_calls();
-        assert!(
-            try_matmul_half_fixture(&a.view(), &b.view(), &geom, CpuBackend::Generic)
-                .unwrap()
-                .is_some(),
-            "a backend with no tuned SGEMM must keep the half GEMM"
-        );
-        assert_eq!(half_yielded_to_widened_calls(), 0);
-
-        // A small weight stays on the half path however large M is: the tuned
-        // SGEMM has too little work to repay widening B.
-        let (k, n) = (8usize, 8usize);
-        assert!(k * n < HALF_WIDEN_MIN_WEIGHT);
-        let a_src: Vec<f32> = (0..m * k).map(|i| (i % 7) as f32 * 0.01).collect();
-        let b_src: Vec<f32> = (0..k * n).map(|i| (i % 5) as f32 * 0.01).collect();
-        let a = Owned::f16(&[m, k], &a_src);
-        let b = Owned::f16(&[k, n], &b_src);
-        let geom = matmul_geometry(&a.view(), &b.view()).unwrap();
-        reset_half_yielded_to_widened_calls();
-        assert!(
-            try_matmul_half_fixture(&a.view(), &b.view(), &geom, backend)
-                .unwrap()
-                .is_some(),
-            "a small B must keep the half GEMM"
-        );
-        assert_eq!(half_yielded_to_widened_calls(), 0);
-    }
-
-    /// The widened route must stay numerically sound across the crossover.
-    /// Widening `f16` to `f32` is exact, so both routes see identical inputs
-    /// and differ only in `f32` summation order; each is compared against an
-    /// `f64` oracle so neither route can drift without being caught.
-    #[cfg(all(target_arch = "x86_64", feature = "mlas"))]
-    #[test]
-    fn f16_widened_route_matches_an_f64_oracle_across_the_crossover() {
-        let backend = CpuBackend::auto_detect();
-        let (k, n) = (521usize, 517usize);
-        assert!(k * n >= HALF_WIDEN_MIN_WEIGHT, "shape must cross the gate");
-
-        let mut state = 0x0F16_51DEu32;
-        let mut next = || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            ((state >> 8) as f32 / 16_777_216.0 - 0.5) * 0.5
-        };
-
-        // Straddle the threshold, including odd M and a tail-heavy K/N.
-        for m in [HALF_WIDEN_MIN_M - 1, HALF_WIDEN_MIN_M, HALF_WIDEN_MIN_M + 3] {
-            let a_src: Vec<f32> = (0..m * k).map(|_| next()).collect();
-            let b_src: Vec<f32> = (0..k * n).map(|_| next()).collect();
-            let a = Owned::f16(&[m, k], &a_src);
-            let b = Owned::f16(&[k, n], &b_src);
-
-            // Oracle over the *rounded* f16 values, accumulated in f64.
-            let a_w: Vec<f64> = a_src
-                .iter()
-                .map(|&v| half::f16::from_f32(v).to_f32() as f64)
-                .collect();
-            let b_w: Vec<f64> = b_src
-                .iter()
-                .map(|&v| half::f16::from_f32(v).to_f32() as f64)
-                .collect();
-            let mut oracle = vec![0.0f64; m * n];
-            for row in 0..m {
-                for depth in 0..k {
-                    let av = a_w[row * k + depth];
-                    for column in 0..n {
-                        oracle[row * n + column] += av * b_w[depth * n + column];
-                    }
-                }
-            }
-
-            let geom = matmul_geometry(&a.view(), &b.view()).unwrap();
-            let got = matmul_dense_fixture(&a.view(), &b.view()).unwrap();
-            assert_eq!(got.len(), m * n);
-            // Confirm this shape really exercised the widened route.
-            reset_half_yielded_to_widened_calls();
-            assert_eq!(
-                try_matmul_half_fixture(&a.view(), &b.view(), &geom, backend)
-                    .unwrap()
-                    .is_some(),
-                m < HALF_WIDEN_MIN_M
-            );
-
-            let max_error = got
-                .iter()
-                .zip(oracle.iter())
-                .map(|(&actual, &expected)| (actual - expected as f32).abs())
-                .fold(0.0f32, f32::max);
-            // Measured max error here is 5.4e-7 / 1.2e-6 / 1.8e-6 for
-            // M=15/16/19, i.e. pure f32 accumulation noise over K=521 terms.
-            // 1e-4 leaves ~55x headroom for a different SGEMM tile order while
-            // staying far below the ~1e-2 a genuine defect would produce (f16
-            // accumulation, a dropped tail, a wrong tile) -- f16 inputs are
-            // only granular to ~1e-3, so anything real is orders of magnitude
-            // above this bound.
-            const MAX_ACCUMULATION_ERROR: f32 = 1e-4;
-            assert!(
-                max_error <= MAX_ACCUMULATION_ERROR,
-                "M={m}: max error {max_error:e} exceeds {MAX_ACCUMULATION_ERROR:e}"
-            );
-        }
-    }
-
     #[test]
     fn matmul_half_dispatch_matches_widened_reference_across_irregular_shapes() {
         use onnx_runtime_ir::DataType;
@@ -8450,11 +7429,7 @@ mod tests {
                 )
                 .unwrap()
                 .is_some();
-                #[cfg(all(target_arch = "x86_64", feature = "mlas"))]
-                let expect_widen = dtype == DataType::Float16
-                    && m >= HALF_WIDEN_MIN_M
-                    && k * n >= HALF_WIDEN_MIN_WEIGHT;
-                #[cfg(not(all(target_arch = "x86_64", feature = "mlas")))]
+
                 let expect_widen = false;
                 assert_eq!(
                     took_half, !expect_widen,
@@ -8866,8 +7841,7 @@ mod tests {
             let widen = median5(|| {
                 let a_dense = to_dense_f32_widen("MatMul", &av).unwrap();
                 let b_dense = to_dense_f32_widen("MatMul", &bv).unwrap();
-                #[cfg(feature = "mlas")]
-                let b_dense = b_dense.into();
+
                 let plan = operation::OperationPlan::f32(&geom, CpuBackend::auto_detect()).unwrap();
                 let out = with_operation_fixture(&plan, |execution| {
                     matmul_result_fixture_with_geom(
@@ -9071,126 +8045,6 @@ mod tests {
         println!("generic MatMul max abs error: {overall_max_abs_error}");
     }
 
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn default_gemm_backend_matches_generic_reference() {
-        // The actual default (including Apple Accelerate) must agree with
-        // the portable reference. Linking MLAS does not select it on every OS;
-        // explicit MLAS arithmetic is exercised by the backend A/B suite.
-        const SHAPES: &[(usize, usize, usize)] = &[
-            (1, 2048, 2048), // decode GEMV (m=1), the dense hot path
-            (1, 2304, 9216), // GeGLU up/gate projection tile
-            (1, 9216, 2304), // GeGLU down projection tile
-            (5, 128, 256),
-            (32, 512, 512),
-        ];
-        let mut state = 0x1234_abcd_u32;
-        let mut next_f32 = || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            ((state >> 8) as f32 / 16_777_216.0 - 0.5) * 0.25
-        };
-        for &(m, k, n) in SHAPES {
-            let a: Vec<f32> = (0..m * k).map(|_| next_f32()).collect();
-            let b: Vec<f32> = (0..k * n).map(|_| next_f32()).collect();
-            let mut expected = vec![0.0; m * n];
-            let mut actual = vec![0.0; m * n];
-            gemm_generic(&a, &b, &mut expected, m, k, n);
-            gemm(&a, &b, &mut actual, m, k, n).unwrap();
-            let max_error = actual
-                .iter()
-                .zip(&expected)
-                .map(|(actual, expected)| (actual - expected).abs())
-                .fold(0.0f32, f32::max);
-            assert!(
-                max_error <= 1e-3,
-                "{m}x{k} @ {k}x{n}: default-backend max error {max_error} exceeds tolerance"
-            );
-        }
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_gemm_matches_generic_for_matrix_and_batched_vector_tiles() {
-        const SHAPES: &[(usize, usize, usize)] = &[
-            (1, 1, 1),
-            (7, 13, 5),
-            (32, 512, 512),
-            (97, 11, 3),
-            // Each tile below is how batched and vector MatMul route through gemm.
-            (1, 13, 5),
-            (3, 13, 1),
-        ];
-        let mut state = 0x5eed_1234_u32;
-        let mut next_f32 = || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            ((state >> 8) as f32 / 16_777_216.0 - 0.5) * 0.25
-        };
-
-        for &(m, k, n) in SHAPES {
-            let a: Vec<f32> = (0..m * k).map(|_| next_f32()).collect();
-            let b: Vec<f32> = (0..k * n).map(|_| next_f32()).collect();
-            let mut expected = vec![0.0; m * n];
-            let mut actual = vec![0.0; m * n];
-            gemm_generic(&a, &b, &mut expected, m, k, n);
-            gemm_with_backend(CpuBackend::Mlas, &a, &b, &mut actual, m, k, n).unwrap();
-            let max_error = actual
-                .iter()
-                .zip(&expected)
-                .map(|(actual, expected)| (actual - expected).abs())
-                .fold(0.0f32, f32::max);
-            assert!(
-                max_error <= 1e-3,
-                "{m}x{k} @ {k}x{n}: MLAS max error {max_error} exceeds tolerance"
-            );
-        }
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_constant_b_packed_kernel_matches_unpacked_and_generic() {
-        for (m, k, n) in [(5usize, 17usize, 9usize), (33, 64, 48)] {
-            let a_data: Vec<f32> = (0..m * k)
-                .map(|i| ((i as f32 * 0.037).sin()) * 0.25)
-                .collect();
-            let b_data: Vec<f32> = (0..k * n)
-                .map(|i| ((i as f32 * 0.021 + 0.3).cos()) * 0.25)
-                .collect();
-            let a = Owned::f32(&[m, k], &a_data);
-            let b = Owned::f32(&[k, n], &b_data);
-            let mut out = Owned::zeros_f32(&[m, n]);
-            let mut kernel = MatMulKernel::default();
-            kernel.set_constant_inputs(&[false, true]);
-            kernel
-                .execute_with_backend(
-                    &[a.view(), b.view()],
-                    &mut [out.view_mut()],
-                    CpuBackend::Mlas,
-                )
-                .unwrap();
-
-            let mut unpacked = vec![0.0; m * n];
-            let mut generic = vec![0.0; m * n];
-            gemm_with_backend(CpuBackend::Mlas, &a_data, &b_data, &mut unpacked, m, k, n).unwrap();
-            gemm_with_backend(CpuBackend::Generic, &a_data, &b_data, &mut generic, m, k, n)
-                .unwrap();
-
-            let packed = out.to_f32();
-            for (index, ((packed, unpacked), generic)) in
-                packed.iter().zip(&unpacked).zip(&generic).enumerate()
-            {
-                assert!(
-                    (packed - unpacked).abs() <= 1e-4,
-                    "{m}x{k}x{n} packed/unpacked mismatch at {index}: {packed} vs {unpacked}"
-                );
-                assert!(
-                    (packed - generic).abs() <= 1e-3,
-                    "{m}x{k}x{n} packed/generic mismatch at {index}: {packed} vs {generic}"
-                );
-            }
-            assert!(kernel.prepack.weights.packed_b.test_first().is_some());
-        }
-    }
-
     /// Run real-kernel controls alone: platform dispatch counters are shared
     /// by the existing libtest process and negative guards observe their deltas.
     fn retention_control_in_child(name: &str, backend: Option<&str>) -> bool {
@@ -9318,536 +8172,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn sgemm_half_panel_requires_the_complete_conversion_peak_before_building() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let weight = Owned::f16(&[5, 3], &[0.5; 15]);
-        let payload = mlas_sys::PackedBPlan::new(3, 5).unwrap().owned_heap_bytes() as u64;
-        let peak = payload + 15 * 4;
-        for capacity in [payload, peak - 1, peak] {
-            let books = LedgerGovernor::new(LeaseLedger::new(0, capacity, 0));
-            let resources = CpuMemoryResources::new(
-                crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
-                Default::default(),
-            )
-            .unwrap();
-            let mut prepack = MatMulPrepack::new(resources);
-            prepack.set_constant_inputs(&[false, true]);
-            let reader = prepack.packed_b_from_half(&weight.view(), 5, 3).unwrap();
-            assert_eq!(
-                reader.is_some(),
-                capacity == peak,
-                "panel-only funding is insufficient while the f32 conversion is live"
-            );
-            assert_eq!(
-                prepack.weights.packed_b_from_half.activity().1,
-                usize::from(capacity == peak)
-            );
-            assert_eq!(
-                books.used(Tier::Host),
-                if capacity == peak { payload } else { 0 }
-            );
-            assert_eq!(
-                prepack.dense_live_bytes(),
-                0,
-                "packing conversion must not become a permanent dense copy"
-            );
-            drop(prepack);
-            drop(reader);
-            assert_eq!(books.used(Tier::Host), 0);
-        }
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn sgemm_panel_grants_follow_readers_idle_pressure_and_retry() {
-        use onnx_runtime_memory_api::{MemoryRole, Tier};
-        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let (k, n) = (5, 3);
-        let bits = Owned::f16(&[k, n], &[0.5; 15]);
-        let floats = [0.5; 15];
-        let packed_bytes = mlas_sys::PackedBPlan::new(n, k).unwrap().owned_heap_bytes() as u64;
-        for half in [false, true] {
-            let capacity = packed_bytes + if half { 15 * 4 } else { 0 };
-            let books = LedgerGovernor::new(LeaseLedger::new(0, capacity, 0));
-            let resources = CpuMemoryResources::new(
-                crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
-                Default::default(),
-            )
-            .unwrap();
-            let mut prepack = MatMulPrepack::new(resources);
-            prepack.set_constant_inputs(&[false, true]);
-            let build = |prepack: &MatMulPrepack| {
-                if half {
-                    prepack.packed_b_from_half(&bits.view(), k, n)
-                } else {
-                    prepack.packed_b(&Cow::Borrowed(floats.as_slice()).into(), k, n)
-                }
-            };
-            let reader = build(&prepack).unwrap().unwrap();
-            assert_eq!(reader.payload().owned_heap_bytes() as u64, packed_bytes);
-            assert_eq!(
-                books.used(Tier::Host),
-                packed_bytes,
-                "packing scratch must refund after construction"
-            );
-            let warm = build(&prepack).unwrap().unwrap();
-            assert!(Arc::ptr_eq(&reader, &warm));
-            drop(warm);
-            assert!(
-                books
-                    .reserve(Tier::Host, capacity, MemoryRole::KvCache, HolderId::new(7))
-                    .is_err(),
-                "pressure cannot revoke an executing panel reader"
-            );
-            let mut output = [0.; 6];
-            gemm_packed(&[0.25; 10], reader.payload(), &mut output, 2, k, n).unwrap();
-            assert_eq!(output, [0.625; 6]);
-            drop(reader);
-            let kv = books
-                .reserve(Tier::Host, capacity, MemoryRole::KvCache, HolderId::new(7))
-                .unwrap();
-            let cache = if half {
-                &prepack.weights.packed_b_from_half
-            } else {
-                &prepack.weights.packed_b
-            };
-            assert_eq!(
-                cache.stats(),
-                (0, 0),
-                "KV pressure must reclaim an idle panel"
-            );
-            let before = cache.activity().1;
-            assert!(build(&prepack).unwrap().is_none());
-            assert_eq!(
-                cache.activity().1,
-                before,
-                "refusal must precede any native pack or half conversion"
-            );
-            drop(kv);
-            let reader = build(&prepack).unwrap().unwrap();
-            drop(prepack);
-            assert_eq!(books.used(Tier::Host), packed_bytes);
-            gemm_packed(&[0.25; 10], reader.payload(), &mut output, 2, k, n).unwrap();
-            assert_eq!(output, [0.625; 6]);
-            drop(reader);
-            assert_eq!(books.used(Tier::Host), 0);
-        }
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn sgemm_panel_concurrent_builders_share_one_funded_payload() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        let bits = Owned::f16(&[5, 3], &[0.5; 15]);
-        let floats = [0.5; 15];
-        let packed_bytes = mlas_sys::PackedBPlan::new(3, 5).unwrap().owned_heap_bytes() as u64;
-        for half in [false, true] {
-            let capacity = packed_bytes + if half { 60 } else { 0 };
-            let books = LedgerGovernor::new(LeaseLedger::new(0, capacity, 0));
-            let resources = CpuMemoryResources::new(
-                crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
-                Default::default(),
-            )
-            .unwrap();
-            let mut prepack = MatMulPrepack::new(resources);
-            prepack.set_constant_inputs(&[false, true]);
-            let barrier = std::sync::Barrier::new(8);
-            let readers = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..8)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            barrier.wait();
-                            if half {
-                                prepack.packed_b_from_half(&bits.view(), 5, 3)
-                            } else {
-                                prepack.packed_b(&Cow::Borrowed(floats.as_slice()).into(), 5, 3)
-                            }
-                            .unwrap()
-                            .unwrap()
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|thread| thread.join().unwrap())
-                    .collect::<Vec<_>>()
-            });
-            assert!(
-                readers
-                    .iter()
-                    .all(|reader| Arc::ptr_eq(reader, &readers[0]))
-            );
-            let cache = if half {
-                &prepack.weights.packed_b_from_half
-            } else {
-                &prepack.weights.packed_b
-            };
-            assert_eq!(cache.activity().1, 1);
-            assert_eq!(books.used(Tier::Host), packed_bytes);
-            drop(prepack);
-            assert_eq!(books.used(Tier::Host), packed_bytes);
-            drop(readers);
-            assert_eq!(books.used(Tier::Host), 0);
-        }
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn provider_sgemm_panel_admission_preserves_packed_and_unpacked_execution() {
-        if retention_control_in_child(
-            "kernels::matmul::tests::provider_sgemm_panel_admission_preserves_packed_and_unpacked_execution",
-            Some("mlas"),
-        ) {
-            return;
-        }
-        use onnx_runtime_ep_api::ExecutionProvider;
-        use onnx_runtime_ir::NodeId;
-        use onnx_runtime_memory_api::{MemoryRole, Tier};
-        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
-        assert_eq!(CpuBackend::auto_detect(), CpuBackend::Mlas);
-        let (m, k, n) = (3, 5, 3);
-        let bytes = mlas_sys::PackedBPlan::new(n, k).unwrap().owned_heap_bytes() as u64;
-        for dtype in [DataType::Float32, DataType::Float16] {
-            let a = if dtype == DataType::Float32 {
-                Owned::f32(&[m, k], &[0.25; 15])
-            } else {
-                Owned::f16(&[m, k], &[0.25; 15])
-            };
-            let b = if dtype == DataType::Float32 {
-                Owned::f32(&[k, n], &[0.5; 15])
-            } else {
-                Owned::f16(&[k, n], &[0.5; 15])
-            };
-            let peak = bytes + if dtype == DataType::Float16 { 60 } else { 0 };
-            for retained in [true, false] {
-                for capacity in [peak, 0] {
-                    let books = LedgerGovernor::new(LeaseLedger::new(0, capacity, 0));
-                    let resources = CpuMemoryResources::new(
-                        crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
-                        Default::default(),
-                    )
-                    .unwrap()
-                    .with_cache_retention(crate::CpuCacheRetention::new(retained));
-                    let provider = crate::CpuExecutionProvider::with_resources(resources);
-                    let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
-                    let mut kernel = provider
-                        .get_kernel(&node, &[vec![m, k], vec![k, n]], 17)
-                        .unwrap();
-                    kernel.set_constant_inputs(&[false, true]);
-                    let run = || {
-                        let mut out = Owned::zeros_f32(&[m, n]);
-                        kernel
-                            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
-                            .unwrap();
-                        assert_eq!(out.to_f32(), vec![0.625; m * n]);
-                    };
-                    run();
-                    assert_eq!(
-                        books.used(Tier::Host),
-                        if retained && capacity != 0 { bytes } else { 0 },
-                        "{dtype:?}: panel ownership must use the provider's Host ledger"
-                    );
-                    if capacity != 0 {
-                        let kv = books
-                            .reserve(Tier::Host, capacity, MemoryRole::KvCache, HolderId::new(7))
-                            .unwrap();
-                        run();
-                        assert_eq!(
-                            books.used(Tier::Host),
-                            capacity,
-                            "declined optional packing must use the existing unpacked route"
-                        );
-                        drop(kv);
-                        run();
-                    }
-                    drop(kernel);
-                    drop(provider);
-                    assert_eq!(books.used(Tier::Host), 0);
-                }
-            }
-        }
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_pack_failure_preserves_context_and_can_retry_before_warm_validation() {
-        let mut prepack = MatMulPrepack::new(CpuMemoryResources::default());
-        prepack.set_constant_inputs(&[false, true]);
-        let error = prepack
-            .packed_b(&Cow::Borrowed([].as_slice()).into(), 5, 3)
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("MatMul MLAS constant B packing"));
-        assert!(error.to_string().contains("expected 15"));
-        assert!(prepack.weights.packed_b.test_first().is_none());
-        let weight = [0.25; 15];
-        let first = prepack
-            .packed_b(&Cow::Borrowed(weight.as_slice()).into(), 5, 3)
-            .unwrap()
-            .unwrap()
-            .payload() as *const _;
-        let second = prepack
-            .packed_b(&Cow::Borrowed(weight.as_slice()).into(), 5, 3)
-            .unwrap()
-            .unwrap()
-            .payload() as *const _;
-        assert_eq!(first, second);
-        assert!(
-            prepack
-                .packed_b(&Cow::Borrowed([].as_slice()).into(), 5, 3)
-                .is_err(),
-            "warm hits still validate source extent"
-        );
-        let changed = prepack
-            .packed_b(&Cow::Borrowed(weight.as_slice()).into(), 3, 5)
-            .unwrap()
-            .unwrap();
-        assert_eq!(changed.payload().dimensions(), (3, 5));
-        assert_ne!(first, changed.payload() as *const _);
-    }
-
-    #[cfg(feature = "mlas")]
-    fn assert_mlas_pack_retention(dtype: DataType) {
-        let (m, k, n) = (3usize, 17usize, 9usize);
-        let weights: Vec<f32> = (0..k * n).map(|i| (i % 5) as f32 / 32.).collect();
-        let b = match dtype {
-            DataType::Float32 => Owned::f32(&[k, n], &weights),
-            DataType::Float16 => Owned::f16(&[k, n], &weights),
-            _ => unreachable!("this fixture exercises the two MLAS packing sources"),
-        };
-        for admitted in [false, true] {
-            let mut kernel = MatMulKernel::new(
-                CpuMemoryResources::default()
-                    .with_cache_retention(crate::CpuCacheRetention::new(admitted)),
-                None,
-            );
-            kernel.set_constant_inputs(&[false, true]);
-            for step in 0..3 {
-                let values: Vec<f32> = (0..m * k).map(|i| ((i + step) % 7) as f32 / 16.).collect();
-                let a = match dtype {
-                    DataType::Float32 => Owned::f32(&[m, k], &values),
-                    _ => Owned::f16(&[m, k], &values),
-                };
-                let mut output = Owned::zeros_f32(&[m, n]);
-                kernel
-                    .execute_with_backend(
-                        &[a.view(), b.view()],
-                        &mut [output.view_mut()],
-                        CpuBackend::Mlas,
-                    )
-                    .unwrap();
-                // All products and their short sums are exactly representable
-                // dyadics. Exact equality here makes no broad NN/packed promise.
-                let expected: Vec<f32> = (0..m * n)
-                    .map(|i| {
-                        (0..k)
-                            .map(|j| values[i / n * k + j] * weights[j * n + i % n])
-                            .sum()
-                    })
-                    .collect();
-                assert_eq!(
-                    output.to_f32(),
-                    expected,
-                    "dtype={dtype:?}, admitted={admitted}, step={step}"
-                );
-                assert_eq!(
-                    kernel.prepack.weights.packed_b.test_first().is_some(),
-                    admitted && dtype == DataType::Float32,
-                    "dtype={dtype:?}: f32 packed allocation must follow retention permission"
-                );
-                assert_eq!(
-                    kernel
-                        .prepack
-                        .weights
-                        .packed_b_from_half
-                        .test_first()
-                        .is_some(),
-                    admitted && dtype == DataType::Float16,
-                    "dtype={dtype:?}: once-widened packed allocation must follow retention permission"
-                );
-                if !admitted {
-                    assert_eq!(kernel.prepack.dense_live_bytes(), 0);
-                }
-            }
-        }
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_f32_packing_honors_retention() {
-        if retention_control_in_child(
-            "kernels::matmul::tests::mlas_f32_packing_honors_retention",
-            None,
-        ) {
-            return;
-        }
-        assert_mlas_pack_retention(DataType::Float32);
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_f16_packing_honors_retention() {
-        if retention_control_in_child(
-            "kernels::matmul::tests::mlas_f16_packing_honors_retention",
-            None,
-        ) {
-            return;
-        }
-        assert_mlas_pack_retention(DataType::Float16);
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_constant_b_packed_buffer_is_reused() {
-        let mut kernel = MatMulKernel::default();
-        kernel.set_constant_inputs(&[false, true]);
-        let weight_data: Vec<f32> = (0..17 * 9)
-            .map(|i| ((i as f32 * 0.031).sin()) * 0.5)
-            .collect();
-        let weight = Owned::f16(&[17, 9], &weight_data);
-
-        let a1_data: Vec<f32> = (0..5 * 17).map(|i| i as f32 * 0.01).collect();
-        let a1 = Owned::f32(&[5, 17], &a1_data);
-        let mut out1 = Owned::zeros_f32(&[5, 9]);
-        kernel
-            .execute_with_backend(
-                &[a1.view(), weight.view()],
-                &mut [out1.view_mut()],
-                CpuBackend::Mlas,
-            )
-            .unwrap();
-        let packed_ptr = kernel
-            .prepack
-            .weights
-            .packed_b
-            .test_first()
-            .unwrap()
-            .payload() as *const mlas_sys::PackedB;
-        let dense_ptr = kernel.prepack.dense_payload(1).unwrap().as_slice().as_ptr();
-
-        let a2_data: Vec<f32> = (0..5 * 17)
-            .map(|i| ((i as f32 * 0.07).cos()) * 0.2)
-            .collect();
-        let a2 = Owned::f32(&[5, 17], &a2_data);
-        let mut out2 = Owned::zeros_f32(&[5, 9]);
-        kernel
-            .execute_with_backend(
-                &[a2.view(), weight.view()],
-                &mut [out2.view_mut()],
-                CpuBackend::Mlas,
-            )
-            .unwrap();
-
-        assert_eq!(
-            kernel
-                .prepack
-                .weights
-                .packed_b
-                .test_first()
-                .unwrap()
-                .payload() as *const mlas_sys::PackedB,
-            packed_ptr
-        );
-        assert_eq!(
-            kernel.prepack.dense_payload(1).unwrap().as_slice().as_ptr(),
-            dense_ptr
-        );
-        assert!(!kernel.prepack.dense_is_filled(0));
-        assert_ne!(out1.to_f32(), out2.to_f32());
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_packed_cache_requires_mlas_constant_unbatched_b() {
-        let (m, k, n) = (5usize, 17usize, 9usize);
-        let a_data: Vec<f32> = (0..m * k).map(|i| i as f32 * 0.01).collect();
-        let b_data: Vec<f32> = (0..k * n)
-            .map(|i| ((i as f32 * 0.02).sin()) * 0.1)
-            .collect();
-        let a = Owned::f32(&[m, k], &a_data);
-        let b = Owned::f32(&[k, n], &b_data);
-        let mut out = Owned::zeros_f32(&[m, n]);
-        let mut kernel = MatMulKernel::default();
-        kernel.set_constant_inputs(&[false, false]);
-        kernel
-            .execute_with_backend(
-                &[a.view(), b.view()],
-                &mut [out.view_mut()],
-                CpuBackend::Mlas,
-            )
-            .unwrap();
-
-        let mut expected = vec![0.0; m * n];
-        gemm_generic(&a_data, &b_data, &mut expected, m, k, n);
-        assert!(kernel.prepack.weights.packed_b.test_first().is_none());
-        for (actual, expected) in out.to_f32().iter().zip(&expected) {
-            assert!((actual - expected).abs() <= 1e-3);
-        }
-
-        let mut generic_kernel = MatMulKernel::default();
-        generic_kernel.set_constant_inputs(&[false, true]);
-        let mut generic_out = Owned::zeros_f32(&[m, n]);
-        generic_kernel
-            .execute_with_backend(
-                &[a.view(), b.view()],
-                &mut [generic_out.view_mut()],
-                CpuBackend::Generic,
-            )
-            .unwrap();
-        assert!(
-            generic_kernel
-                .prepack
-                .weights
-                .packed_b
-                .test_first()
-                .is_none()
-        );
-        assert_eq!(generic_out.to_f32(), expected);
-
-        let batched_b_data = [b_data.clone(), b_data].concat();
-        let batched_a_data = [a_data.clone(), a_data].concat();
-        let batched_a = Owned::f32(&[2, m, k], &batched_a_data);
-        let batched_b = Owned::f32(&[2, k, n], &batched_b_data);
-        let mut batched_out = Owned::zeros_f32(&[2, m, n]);
-        let mut batched_kernel = MatMulKernel::default();
-        batched_kernel.set_constant_inputs(&[false, true]);
-        batched_kernel
-            .execute_with_backend(
-                &[batched_a.view(), batched_b.view()],
-                &mut [batched_out.view_mut()],
-                CpuBackend::Mlas,
-            )
-            .unwrap();
-        assert!(
-            batched_kernel
-                .prepack
-                .weights
-                .packed_b
-                .test_first()
-                .is_none()
-        );
-        for (actual, expected) in batched_out.to_f32().iter().zip(expected.iter().cycle()) {
-            assert!((actual - expected).abs() <= 1e-3);
-        }
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_float_kernel_report_matches_target() {
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        assert_ne!(mlas_sys::selected_float_kernel(), 0);
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        assert_eq!(
-            mlas_sys::selected_float_kernel(),
-            0,
-            "the reference kernel ID is x86 instrumentation; arithmetic is checked independently"
-        );
-    }
-
     #[test]
     fn constant_weight_prepack_reuses_weight_and_keeps_activation_live() {
         let mut kernel = MatMulKernel::default();
@@ -9920,291 +8244,6 @@ mod tests {
         );
     }
 
-    /// The f16 prefill route through MLAS SGEMM must agree with the widened
-    /// reference on shapes whose edges the packed kernel has to handle: `K` and
-    /// `N` are both odd and `N` is below a SIMD step, so the tails dominate.
-    ///
-    /// Also proves the route is actually taken. Without the `packed_b_from_half`
-    /// assertion this test would keep passing if the optimisation silently
-    /// stopped applying and the slow blocked path served the call instead.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn f16_prefill_through_mlas_matches_the_widened_reference() {
-        let (m, k, n) = (6usize, 37usize, 5usize);
-        // Multiples of 1/16 are exact in f16, so any mismatch is the kernel's
-        // arithmetic rather than the operands' rounding.
-        let a_data: Vec<f32> = (0..m * k)
-            .map(|i| ((i * 7 % 23) as f32 - 11.0) / 16.0)
-            .collect();
-        let b_data: Vec<f32> = (0..k * n)
-            .map(|i| ((i * 13 % 31) as f32 - 15.0) / 16.0)
-            .collect();
-        let expected = naive_matmul(&a_data, &b_data, m, k, n);
-
-        let a = Owned::f16(&[m, k], &a_data);
-        let b = Owned::f16(&[k, n], &b_data);
-        let mut out = Owned::zeros_f32(&[m, n]);
-        let mut kernel = MatMulKernel::default();
-        kernel.set_constant_inputs(&[false, true]);
-        kernel
-            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
-            .unwrap();
-
-        // `execute` resolves its backend by auto-detection, and only MLAS has a
-        // pack to build; elsewhere the blocked path serves the call correctly.
-        assert_eq!(
-            kernel
-                .prepack
-                .weights
-                .packed_b_from_half
-                .test_first()
-                .is_some(),
-            crate::backend::CpuBackend::auto_detect() == crate::backend::CpuBackend::Mlas,
-            "a constant f16 B at M>1 must be widened and packed once on MLAS, \
-             not repacked per call"
-        );
-        for (actual, want) in out.to_f32().iter().zip(expected.iter()) {
-            assert!(
-                (actual - want).abs() <= 1e-3,
-                "f16 prefill disagreed: got {actual}, want {want}"
-            );
-        }
-    }
-
-    /// The pack is built once and reused. A `OnceLock` that were re-initialised
-    /// per call would still be correct but would reintroduce the entire cost
-    /// this path exists to remove, and no numerical test would notice.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn f16_prefill_pack_is_built_once_across_calls() {
-        let (m, k, n) = (4usize, 16usize, 8usize);
-        let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 9) as f32 - 4.0) / 8.0).collect();
-        let b_data: Vec<f32> = (0..k * n).map(|i| ((i % 7) as f32 - 3.0) / 8.0).collect();
-        let a = Owned::f16(&[m, k], &a_data);
-        let b = Owned::f16(&[k, n], &b_data);
-        let mut prepack = MatMulPrepack::default();
-        prepack.set_constant_inputs(&[false, true]);
-        // Forced dispatch: whether the pack is reused is a property of the
-        // memo, not of which backend auto-detection happens to pick here.
-        let backend = crate::backend::CpuBackend::Mlas;
-
-        let first = packed_half_fixture_result(&prepack, backend, &a.view(), &b.view(), m, k, n)
-            .unwrap()
-            .expect("a constant f16 B at M>1 must take the packed route");
-        let packed_before = prepack
-            .weights
-            .packed_b_from_half
-            .test_first()
-            .expect("the first call must populate the pack")
-            .payload() as *const _;
-
-        let second = packed_half_fixture_result(&prepack, backend, &a.view(), &b.view(), m, k, n)
-            .unwrap()
-            .expect("the second call must also take the packed route");
-        let packed_after = prepack
-            .weights
-            .packed_b_from_half
-            .test_first()
-            .unwrap()
-            .payload() as *const _;
-
-        assert_eq!(
-            packed_before, packed_after,
-            "the MLAS pack was rebuilt on the second call"
-        );
-        assert_eq!(first, second, "repeated calls diverged");
-    }
-
-    /// An activation B must never be packed: the pack is only valid because a
-    /// constant weight never changes, and caching an activation would return a
-    /// stale product the moment the upstream op produced new values.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn f16_prefill_with_a_non_constant_b_is_correct_and_unpacked() {
-        let (m, k, n) = (3usize, 12usize, 6usize);
-        let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 9) as f32 - 4.0) / 8.0).collect();
-        let b1: Vec<f32> = (0..k * n).map(|i| ((i % 7) as f32 - 3.0) / 8.0).collect();
-        let b2: Vec<f32> = b1.iter().map(|v| v + 0.25).collect();
-
-        let a = Owned::f16(&[m, k], &a_data);
-        let mut kernel = MatMulKernel::default();
-        kernel.set_constant_inputs(&[false, false]);
-
-        for b_data in [&b1, &b2] {
-            let b = Owned::f16(&[k, n], b_data);
-            let mut out = Owned::zeros_f32(&[m, n]);
-            kernel
-                .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
-                .unwrap();
-            let expected = naive_matmul(&a_data, b_data, m, k, n);
-            for (actual, want) in out.to_f32().iter().zip(expected.iter()) {
-                assert!(
-                    (actual - want).abs() <= 1e-3,
-                    "non-constant f16 B disagreed: got {actual}, want {want}"
-                );
-            }
-            assert!(
-                kernel
-                    .prepack
-                    .weights
-                    .packed_b_from_half
-                    .test_first()
-                    .is_none(),
-                "an activation B must never be packed as a weight"
-            );
-        }
-    }
-
-    /// M=1 keeps the GEMV. Packing needs row reuse to pay for itself, and the
-    /// decode GEMV is memory-bound and already at parity with ORT, so building
-    /// a pack there would add cost and win nothing.
-    /// A second, different weight at the same `[k, n]` must never be served
-    /// the first weight's pack.
-    ///
-    /// The executor keys its kernel cache on node and input shapes and a
-    /// constant input is a graph initializer with a stable address, so this
-    /// cannot happen today. Source, dtype and geometry still bind each panel:
-    /// a different source must fund its own preparation, never reuse another
-    /// tensor's packed values.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn a_different_weight_is_never_served_the_cached_pack() {
-        let (m, k, n) = (3usize, 12usize, 4usize);
-        let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 5) as f32 - 2.0) / 8.0).collect();
-        let first: Vec<f32> = (0..k * n).map(|i| ((i % 7) as f32 - 3.0) / 8.0).collect();
-        let second: Vec<f32> = first.iter().map(|value| value + 1.0).collect();
-        let a = Owned::f16(&[m, k], &a_data);
-        let b_first = Owned::f16(&[k, n], &first);
-        let b_second = Owned::f16(&[k, n], &second);
-        let mut prepack = MatMulPrepack::default();
-        prepack.set_constant_inputs(&[false, true]);
-
-        // Forced dispatch: the guard is hardware-independent, so assert it on
-        // every target rather than only where auto-detection picks MLAS.
-        let backend = crate::backend::CpuBackend::Mlas;
-        let served =
-            packed_half_fixture_result(&prepack, backend, &a.view(), &b_first.view(), m, k, n)
-                .unwrap()
-                .expect("the first weight builds and uses the pack");
-        let want_first = naive_matmul(&a_data, &first, m, k, n);
-        for (actual, want) in served.iter().zip(want_first.iter()) {
-            assert!((actual - want).abs() <= 1e-3, "first weight disagreed");
-        }
-
-        let changed =
-            packed_half_fixture_result(&prepack, backend, &a.view(), &b_second.view(), m, k, n)
-                .unwrap()
-                .expect("a different weight must obtain its own preparation");
-        let want_second = naive_matmul(&a_data, &second, m, k, n);
-        for (actual, want) in changed.iter().zip(&want_second) {
-            assert!(
-                (actual - want).abs() <= 1e-3,
-                "second weight received stale packed values"
-            );
-        }
-        assert_ne!(changed, served);
-        assert_eq!(prepack.weights.packed_b_from_half.activity().1, 2);
-        let again =
-            packed_half_fixture_result(&prepack, backend, &a.view(), &b_first.view(), m, k, n)
-                .unwrap()
-                .unwrap();
-        assert_eq!(again, served);
-        assert_eq!(
-            prepack.weights.packed_b_from_half.activity().1,
-            2,
-            "the original source must still reuse its own panel"
-        );
-    }
-
-    /// Calls the shared helper directly at `M = 1`, bypassing the decode GEMV
-    /// that both kernels try first.
-    ///
-    /// `f16_decode_does_not_build_the_prefill_pack` and its `Gemm` twin only
-    /// fail under a compound injection, because at `M = 1` the GEMV returns
-    /// before the helper is ever reached. This one falsifies the `m <= 1` gate
-    /// on its own: remove it and the assertion below sees `Some`.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn the_packed_prefill_helper_declines_a_single_row() {
-        let (k, n) = (24usize, 8usize);
-        let a = Owned::f16(
-            &[1, k],
-            &(0..k).map(|i| (i % 5) as f32 / 8.0).collect::<Vec<_>>(),
-        );
-        let b = Owned::f16(
-            &[k, n],
-            &(0..k * n).map(|i| (i % 7) as f32 / 8.0).collect::<Vec<_>>(),
-        );
-        let mut prepack = MatMulPrepack::default();
-        prepack.set_constant_inputs(&[false, true]);
-        let single_row = packed_half_fixture_result(
-            &prepack,
-            crate::backend::CpuBackend::Mlas,
-            &a.view(),
-            &b.view(),
-            1,
-            k,
-            n,
-        )
-        .unwrap();
-        assert!(
-            single_row.is_none(),
-            "packing needs row reuse to pay for itself, so M=1 must be declined"
-        );
-        assert!(
-            !prepack.half_pack_is_built(),
-            "a declined call must not leave a pack behind"
-        );
-
-        // The same weight at M=2 is accepted, so the decline above is the row
-        // count and not some unrelated rejection.
-        let a2 = Owned::f16(
-            &[2, k],
-            &(0..2 * k).map(|i| (i % 5) as f32 / 8.0).collect::<Vec<_>>(),
-        );
-        let two_rows = packed_half_fixture_result(
-            &prepack,
-            crate::backend::CpuBackend::Mlas,
-            &a2.view(),
-            &b.view(),
-            2,
-            k,
-            n,
-        )
-        .unwrap();
-        assert!(two_rows.is_some(), "M=2 must take the packed route");
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn f16_decode_does_not_build_the_prefill_pack() {
-        let (k, n) = (24usize, 8usize);
-        let a_data: Vec<f32> = (0..k).map(|i| ((i % 9) as f32 - 4.0) / 8.0).collect();
-        let b_data: Vec<f32> = (0..k * n).map(|i| ((i % 7) as f32 - 3.0) / 8.0).collect();
-        let a = Owned::f16(&[1, k], &a_data);
-        let b = Owned::f16(&[k, n], &b_data);
-        let mut out = Owned::zeros_f32(&[1, n]);
-        let mut kernel = MatMulKernel::default();
-        kernel.set_constant_inputs(&[false, true]);
-        kernel
-            .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
-            .unwrap();
-
-        assert!(
-            kernel
-                .prepack
-                .weights
-                .packed_b_from_half
-                .test_first()
-                .is_none(),
-            "M=1 must stay on the GEMV rather than building a prefill pack"
-        );
-        let expected = naive_matmul(&a_data, &b_data, 1, k, n);
-        for (actual, want) in out.to_f32().iter().zip(expected.iter()) {
-            assert!((actual - want).abs() <= 1e-3, "decode GEMV disagreed");
-        }
-    }
-
     /// The x86 f16 decode GEMV must produce the same values as the blocked
     /// half GEMM it now preempts.
     ///
@@ -10248,19 +8287,7 @@ mod tests {
                 kernel
                     .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
                     .unwrap();
-                // Built with the non-default `mlas` feature, an x86 host
-                // auto-detects `CpuBackend::Mlas`, and `prepare_packed_half_prefill`
-                // claims contiguous f16 prefill before `try_matmul_half_into` is
-                // reached. bf16 has no such interception, and the shipped
-                // default artifact carries no MLAS at all -- so this is about
-                // which route an opt-in build takes, not about the numbers,
-                // which are still checked below either way.
-                #[cfg(feature = "mlas")]
-                let mlas_claims_this = dtype == DataType::Float16
-                    && CpuBackend::auto_detect() == crate::backend::CpuBackend::Mlas;
-                #[cfg(not(feature = "mlas"))]
-                let mlas_claims_this = false;
-                if !mlas_claims_this {
+                {
                     // Which of the two fast routes runs is a property of the
                     // host, not of the kernel, so derive the expectation from
                     // the very predicates `half_workspace::TilePlan` dispatches on rather
@@ -12428,40 +10455,6 @@ mod tests {
         }
     }
 
-    /// #1091 measurement harness: same-binary A/B for the dense f32 GEMM.
-    ///
-    /// Drives [`gemm_with_backend`] with the vendored `Mlas` kernel (#1045) and
-    /// the built-in `SimdX86` microkernel ([`x86_sgemm::sgemm_simd`]) over
-    /// LLM-representative f32 GEMM shapes so the kernel gap on *this* host can be
-    /// measured directly, rather than inherited from #1045's EPYC number. No
-    /// int4 model exercises this path (they route through `MatMulNBits`), so a
-    /// synthetic driver is the only way to exercise the f32 SGEMM at model
-    /// scale.
-    ///
-    /// One backend per process (env `GEMM_AB_ARM=mlas|simd_packed|simd_gemv|
-    /// generic`) so an external poller can attribute process CPU time and peak
-    /// RSS to a single arm. The default `both` interleaves mlas + simd_packed +
-    /// simd_gemv **in one process**, back to back per shape, so every arm shares
-    /// the same machine conditions; it prints the ratio table and a control
-    /// check. `GEMM_AB_ITERS` (default 30) is the min-timing repeat count;
-    /// `GEMM_AB_SHAPES="m,k,n;m,k,n"` overrides the preset; `GEMM_AB_GENERIC=1`
-    /// adds the (slow) Generic arm; `GEMM_AB_CONTROL_PCT` (default 5) sets the
-    /// control drift threshold.
-    ///
-    /// ## The M>=2 rows are a built-in control
-    ///
-    /// The M=1 GEMV route only fires for `m == 1`; for `m >= 2` both the
-    /// `simd_packed` and `simd_gemv` arms execute the *identical* packed kernel
-    /// (`sgemm_simd_variant` ignores the flag). So on the M>=2 rows the
-    /// `gemv/packed` ratio is a direct, zero-cost measurement of run-to-run
-    /// noise: it must be ~1.0. If it drifts past `GEMM_AB_CONTROL_PCT`, the
-    /// machine was not quiet and **no conclusion may be drawn from that run** —
-    /// this makes "the box was busy" a measurement taken before concluding
-    /// rather than an excuse offered after. Adopt this pattern for every A/B
-    /// harness in the repo.
-    ///
-    /// Run: `cargo test -p onnx-runtime-ep-cpu --lib --release --features mlas \
-    ///   bench_f32_gemm_ab -- --ignored --nocapture`.
     #[test]
     #[ignore = "manual perf harness (#1091); run explicitly"]
     fn bench_f32_gemm_ab() {
@@ -12486,11 +10479,7 @@ mod tests {
                     gemm_with_backend(CpuBackend::Generic, a, b, c, m, k, n).unwrap();
                     true
                 }
-                #[cfg(feature = "mlas")]
-                "mlas" => {
-                    gemm_with_backend(CpuBackend::Mlas, a, b, c, m, k, n).unwrap();
-                    true
-                }
+
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 "simd_packed" => {
                     super::x86_sgemm::sgemm_simd_variant(a, b, c, m, k, n, false);
@@ -12550,7 +10539,7 @@ mod tests {
         // Arm order (interleaved per shape). Isolated single-arm mode selects
         // just one, for external RSS / CPU-time attribution.
         let arms: Vec<&str> = if arm == "both" {
-            let mut v = vec!["mlas", "simd_packed", "simd_gemv"];
+            let mut v = vec!["simd_packed", "simd_gemv"];
             if want_generic {
                 v.push("generic");
             }
@@ -12611,18 +10600,10 @@ mod tests {
             for (name, s) in &times {
                 print!("  {name} {:>8.3}ms ({:>6.1}GF/s)", s * 1e3, g(*s));
             }
-            if let (Some(mlas), Some(packed), Some(gemv)) =
-                (get("mlas"), get("simd_packed"), get("simd_gemv"))
-            {
-                print!(
-                    "  | packed/mlas={:.2}x gemv/mlas={:.2}x gemv/packed={:.2}x",
-                    packed / mlas,
-                    gemv / mlas,
-                    gemv / packed
-                );
+            if let (Some(packed), Some(gemv)) = (get("simd_packed"), get("simd_gemv")) {
+                print!("  gemv/packed={:.3}", gemv / packed);
                 if is_control {
-                    let drift = (gemv / packed - 1.0).abs();
-                    worst_control_drift = worst_control_drift.max(drift);
+                    worst_control_drift = worst_control_drift.max((gemv / packed - 1.0).abs());
                     control_rows += 1;
                 }
             }
@@ -12676,7 +10657,7 @@ mod tests {
     /// exercises the `4×2` interior tile, the `dot` edge/GEMV path, `k % 8`
     /// tails, odd `n`, leftover rows (`rows % 4`), the `m == 1` decode case and
     /// `n == 1`.
-    #[cfg(not(feature = "mlas"))]
+
     #[test]
     fn gemm_bt_matches_naive_reference_across_shapes() {
         // (m, k, n): full tiles, tails, odd n, decode rows, single row/col.
@@ -12719,7 +10700,7 @@ mod tests {
     /// The zero-extent guards must leave a correctly sized result and never
     /// panic on the chunking math: `m == 0` and `n == 0` produce empty products
     /// and `k == 0` produces all-zero dot products.
-    #[cfg(not(feature = "mlas"))]
+
     #[test]
     fn gemm_bt_handles_zero_extents() {
         // m == 0: nothing to write.
@@ -12765,7 +10746,7 @@ mod tests {
     /// weight layout must equal the *removed* production path — materialize the
     /// `[k][n]` transpose, then run the plain `gemm`. Values must match within a
     /// tight f32 tolerance (only the summation order differs).
-    #[cfg(not(feature = "mlas"))]
+
     #[test]
     #[allow(clippy::needless_range_loop)]
     fn gemm_bt_matches_transpose_then_gemm() {
@@ -12813,7 +10794,7 @@ mod tests {
     /// `tile_4x2` regardless of the ambient pool width - the ambient pool would
     /// otherwise split small `m`/`n` into one-row / one-column tasks that never
     /// reach the tile. Checked against the independent naive oracle.
-    #[cfg(not(feature = "mlas"))]
+
     #[test]
     fn gemm_bt_tile_kernel_matches_naive_single_threaded() {
         const SHAPES: &[(usize, usize, usize)] = &[
@@ -12873,7 +10854,7 @@ mod tests {
     /// is chosen by a *shape predicate*, so if that predicate is ever retuned
     /// these shapes could silently stop reaching the code under test and the
     /// oracle comparison would keep passing against the unpacked kernel.
-    #[cfg(not(feature = "mlas"))]
+
     #[test]
     fn gemm_bt_packed_kernel_matches_naive_single_threaded() {
         const SHAPES: &[(usize, usize, usize)] = &[
@@ -12933,7 +10914,6 @@ mod tests {
     /// production MoE experts look like; the row-block driver's own test covers
     /// the short-`k` shapes that this gate deliberately sends there.
     #[test]
-    #[cfg(not(feature = "mlas"))]
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     fn gemm_bt_packed_mt_matches_naive_across_thread_counts() {
         const SHAPES: &[(usize, usize, usize)] = &[
@@ -13075,23 +11055,6 @@ mod weight_cache_accounting {
             "MatMul" | "FusedMatMulBias" | "Gemm" => CachesTransposedWeight,
 
             "FusedGemm" => CachesTransposedWeight,
-
-            // Registered only under the `mlas` feature. NCHWc convolution
-            // reorders weights into its own blocked layout inside the MLAS
-            // path, which is never linked into the default artifact and never
-            // touches the weight-transpose caches. Listed explicitly rather
-            // than skipped, because `--features mlas` is exactly the
-            // configuration where an unclassified op would otherwise slip
-            // through: this arm is why the guard walks the registry the test
-            // binary actually built.
-            "NchwcConv"
-            | "NchwcAveragePool"
-            | "NchwcGlobalAveragePool"
-            | "NchwcMaxPool"
-            | "NchwcReorderToBlocked"
-            | "NchwcReorderToNchw" => {
-                NoWeightCache("mlas-only NCHWc blocked layout, not the transpose cache")
-            }
 
             // Quantized/packed matmuls own their own prepack caches, which are
             // governed and accounted separately (`matmul_nbits`'s borrowed

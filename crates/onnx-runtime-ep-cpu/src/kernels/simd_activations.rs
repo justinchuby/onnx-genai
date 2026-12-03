@@ -17,8 +17,8 @@
 //! with no branches and no libm call.
 //!
 //! This module reproduces those approximations in safe-ish Rust over
-//! architecture intrinsics (AVX2, plus NEON for Erf and exact GELU), so the default build (which does **not**
-//! enable the `mlas` feature) gets the same throughput.
+//! architecture intrinsics (AVX2, plus NEON for Erf and exact GELU), without
+//! linking an external math-kernel library.
 //!
 //! # Numerical contract
 //!
@@ -672,7 +672,7 @@ fn par_chunk_len_rows(len: usize, width: usize, threads: usize) -> Option<usize>
 /// region is already keeping the pool busy.
 ///
 /// `pub(crate)` because it is not specific to this file: any elementwise f32
-/// kernel wants it, and the MLAS-backed `SiLU`/`Relu`/`Clip` paths in sibling
+/// kernel wants it, and the `SiLU`/`Relu`/`Clip` paths in sibling
 /// modules were single-threaded for want of it.
 #[inline]
 fn run_chunked<F>(input: &[f32], output: &mut [f32], body: F)
@@ -779,32 +779,6 @@ fn note_parallel_dispatch() {
 /// `clip_chunked` for why that matters.
 pub(crate) fn run_chunked_fn(input: &[f32], output: &mut [f32], body: fn(&[f32], &mut [f32])) {
     run_chunked(input, output, body);
-}
-
-/// Chunked `Clip`, instantiated here rather than at the call site.
-///
-/// `run_chunked` is generic, and instantiating it from `selection.rs` moved
-/// enough code between codegen units that the AVX2 unary kernels in this
-/// module stopped being vectorised: `Sqrt` went 21 -> 48 us and `Tanh`
-/// 32 -> 55 us at n = 65536, with no runtime path change at all. Keeping every
-/// instantiation inside this module keeps the partitioning stable.
-#[cfg(feature = "mlas")]
-pub(crate) fn clip_chunked(input: &[f32], output: &mut [f32], minimum: f32, maximum: f32) {
-    // Take the serial decision here, so the common short case is a direct call
-    // instead of one through a closure the optimiser can no longer see into.
-    if input.len() < HOST_MIN_LEN
-        || force_serial()
-        || onnx_runtime_ep_api::host_parallel::in_host_task()
-        || rayon::current_thread_index().is_some()
-    {
-        // Short, or already on a worker: one direct call, with no closure for
-        // the optimiser to lose sight of.
-        mlas_sys::compute_clip(input, output, minimum, maximum);
-        return;
-    }
-    run_chunked(input, output, |i, o| {
-        mlas_sys::compute_clip(i, o, minimum, maximum);
-    });
 }
 
 /// How many times this thread has reached [`run_chunked`]'s parallel branch.
@@ -1066,29 +1040,55 @@ pub(crate) fn vector_path_available() -> bool {
 ///
 /// `input` and `output` must have equal length; the caller guarantees it.
 macro_rules! dispatch {
-    ($input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {{
+    ($input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {
+        dispatch!(@route true, $input, $output, $scalar, $vector, $neon)
+    };
+    ($input:expr, $output:expr, $scalar:expr, $vector:expr) => {
+        dispatch!(@route false, $input, $output, $scalar, $vector)
+    };
+    (@route $observe:literal, $input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {{
         #[cfg(target_arch = "aarch64")]
         {
             let input: &[f32] = $input;
             let output: &mut [f32] = $output;
             debug_assert_eq!(input.len(), output.len());
             if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+                if $observe {
+                    crate::dispatch_ledger::record_with(|| {
+                        crate::dispatch_ledger::Observation::elementwise(
+                            crate::dispatch_ledger::KernelFamily::Activations,
+                            "f32",
+                            input.len(),
+                            crate::dispatch_ledger::Isa::Neon,
+                        )
+                    });
+                }
                 // Choose once for the entire slice, including short tail chunks.
                 // SAFETY: runtime detection above; map bounds every lane access.
                 run_chunked(input, output, |i, o| unsafe { $neon(i, o) });
                 return;
             }
         }
-        dispatch!($input, $output, $scalar, $vector);
+        dispatch!(@route $observe, $input, $output, $scalar, $vector);
     }};
 
-    ($input:expr, $output:expr, $scalar:expr, $vector:expr) => {{
+    (@route $observe:literal, $input:expr, $output:expr, $scalar:expr, $vector:expr) => {{
         let input: &[f32] = $input;
         let output: &mut [f32] = $output;
         debug_assert_eq!(input.len(), output.len());
         #[cfg(target_arch = "x86_64")]
         {
             if input.len() >= SIMD_MIN_LEN && vector_path_available() {
+                if $observe {
+                    crate::dispatch_ledger::record_with(|| {
+                        crate::dispatch_ledger::Observation::elementwise(
+                            crate::dispatch_ledger::KernelFamily::Activations,
+                            "f32",
+                            input.len(),
+                            crate::dispatch_ledger::Isa::Avx2Fma,
+                        )
+                    });
+                }
                 // The vector/scalar choice is made once, on the whole slice,
                 // and every chunk then inherits it. Deciding per chunk would
                 // let a short tail chunk take the scalar path, and the two are
@@ -1100,6 +1100,16 @@ macro_rules! dispatch {
                 return;
             }
         }
+        if $observe {
+            crate::dispatch_ledger::record_with(|| {
+                crate::dispatch_ledger::Observation::elementwise(
+                    crate::dispatch_ledger::KernelFamily::Activations,
+                    "f32",
+                    input.len(),
+                    crate::dispatch_ledger::Isa::Scalar,
+                )
+            });
+        }
         let scalar = $scalar;
         run_chunked(input, output, |i, o| {
             for (o, &i) in o.iter_mut().zip(i) {
@@ -1108,156 +1118,6 @@ macro_rules! dispatch {
         });
     }};
 }
-
-/// Route an elementwise f32 kernel to MLAS when the `mlas` feature is on.
-///
-/// Only `Erf` and exact `Gelu` still take this route. `Tanh` and `Sigmoid`
-/// used to and no longer do — see the note below this macro for why.
-///
-/// MLAS is the library ONNX Runtime's own CPU activation kernels call, so this
-/// is not "a faster approximation" — it is *the same* polynomial ORT uses.
-///
-/// Bit-reproducibility is **host-specific**, not universal. MLAS runtime
-/// dispatches by ISA, so an AVX-512 or non-AVX2 host may select a different
-/// kernel than the AVX2+FMA one the pure-Rust path mirrors. On this host and in
-/// CI (AVX2+FMA, AVX-512 masked) the two routes are bit-identical, pinned by
-/// `mlas_ab::mlas_matches_rust_simd_on_special_values`; elsewhere they may
-/// differ within the documented tolerance. Before this change an `mlas`-on and
-/// an `mlas`-off build agreed bitwise for these ops on every host, and
-/// that is what is being traded for the speed. Measured on this
-/// host (AMD EPYC 9V74, AVX2+FMA, AVX-512 masked off), the pure-Rust AVX2 path
-/// is compute-bound at ~0.78 ns/elem while MLAS reaches ~0.35 ns/elem, which is
-/// memory bandwidth for a 4 B-in/4 B-out stream. The gap is the polynomial, not
-/// the loop.
-///
-/// The pure-Rust path stays as the fallback: it is what builds without the
-/// feature, what runs on non-x86, and what the dense numeric sweeps still test.
-///
-/// `$mlas` is only reached for lengths at or above [`SIMD_MIN_LEN`]. Below that
-/// the FFI call and MLAS's own dispatch cost more than the arithmetic saved, so
-/// short tensors keep the scalar loop.
-macro_rules! dispatch_mlas {
-    ($input:expr, $output:expr, $scalar:expr, $vector:expr, $mlas:expr, $neon:path) => {{
-        #[cfg(feature = "mlas")]
-        {
-            let input: &[f32] = $input;
-            let output: &mut [f32] = $output;
-            debug_assert_eq!(input.len(), output.len());
-            if input.len() >= SIMD_MIN_LEN {
-                let f: fn(&[f32], &mut [f32]) = $mlas;
-                $crate::dispatch_ledger::record_with(|| {
-                    $crate::dispatch_ledger::Observation::elementwise(
-                        $crate::dispatch_ledger::KernelFamily::Activations,
-                        // `run_chunked` and the special-value repair are ours;
-                        // only the inner transcendental is MLAS's.
-                        $crate::dispatch_ledger::Backend::NativeOverMlas,
-                        "f32",
-                        input.len(),
-                    )
-                });
-                // Through `run_chunked`, exactly like the pure-Rust routes.
-                // Calling `f(input, output)` directly here left every MLAS
-                // route single-threaded no matter how many threads the pool
-                // had, which cost 3.4-4.3x at 16 threads once the pure-Rust
-                // routes started parallelising.
-                run_chunked(input, output, f);
-                return;
-            }
-        }
-        $crate::dispatch_ledger::record_with(|| {
-            $crate::dispatch_ledger::Observation::elementwise(
-                $crate::dispatch_ledger::KernelFamily::Activations,
-                $crate::dispatch_ledger::Backend::Native,
-                "f32",
-                $input.len(),
-            )
-        });
-        dispatch!($input, $output, $scalar, $vector, $neon)
-    }};
-}
-
-// Why `Tanh` and `Sigmoid` do *not* have an MLAS route.
-//
-// They used to. MLAS's `MlasComputeTanh`/`MlasComputeLogistic` are not
-// range-preserving — over a dense sweep of [-20, 20] tanh lands outside
-// `[-1, 1]` for 2934 of 1048576 points (by up to 2 ulp) and logistic outside
-// `[0, 1]` for 2. Our kernels guarantee the range and
-// `monotonicity_within_documented_slack` asserts it, so the MLAS route had to
-// re-read every block it had just written and clamp it.
-//
-// That fix-up pass is now more expensive than the polynomial it was buying.
-// The two kernels used the *same* Eigen rational as MLAS even before this,
-// and once the redundant saturation blends came out of them (#1121) the
-// pure-Rust AVX2 path became outright faster than MLAS-plus-clamp. Measured on
-// this host, `mlas`-off vs `mlas`-on p50, 1 thread:
-//
-// | op      |  64 Ki |  256 Ki |    1 Mi |    4 Mi |
-// |---------|-------:|--------:|--------:|--------:|
-// | Tanh    | 32.5 / 36.2 | 105.6 / 146.7 | 438.4 / 469.4 | 1896 / 2226 |
-// | Sigmoid | 31.2 / 38.3 | 113.7 / 129.3 | 408.9 / 525.8 | 1887 / 2268 |
-//
-// The `mlas` route lost at every size — up to 1.39x on `Tanh` at 256 Ki — so
-// it is gone and both builds now run the same kernel. `Erf` and exact `Gelu`
-// keep theirs: `Erf` needs no fix-up at all and `Gelu`'s is a non-writing
-// compare scan, and both still win (1.4-1.6x and 1.17x at 4 Mi).
-//
-
-/// Elements per MLAS + fix-up block.
-///
-/// The fix-up passes below re-read the block MLAS just wrote. Run over the
-/// whole tensor that is a second trip to DRAM and costs more than the win; run
-/// per block it lands in L1/L2 and is nearly free. 8192 f32 = 32 KiB, so a
-/// block plus its input stays inside a 512 KiB L2 with room to spare.
-#[cfg(feature = "mlas")]
-const MLAS_FIXUP_BLOCK: usize = 8192;
-
-/// MLAS's exact GELU, with its one special-value divergence repaired.
-///
-/// `MlasComputeGeluErf` evaluates `x·0.5·(1 + erf(x/√2))` without special-casing
-/// the `-inf` limit, so it computes `-inf · 0` and returns NaN where the limit
-/// is `0`. The repair aligns this exact limit with the native path. Other
-/// nonfinite values, signed zeros and saturation tails have bitwise guards;
-/// finite values also have independent f64 accuracy checks because the scalar
-/// native fallback and MLAS can round tiny inputs differently. This is pinned by `mlas_ab::mlas_matches_rust_simd_on_special_values`, which fails
-/// if a future MLAS bump changes any of it.
-///
-/// Note this makes us *disagree with ORT*, which calls `MlasComputeGeluErf`
-/// directly and therefore returns NaN here. Returning the limit is the better
-/// answer — it is what the pure-Rust path already returned, and NaN would
-/// propagate through the rest of the graph — so the divergence is deliberate
-/// and is not something to "fix" by matching ORT.
-///
-/// A NaN in the output can only arise from a NaN input, on which both paths
-/// agree, or from this case. So scanning the output — hot in cache the instant
-/// MLAS wrote it — and repairing only the `-inf` lanes is exact, and costs one
-/// vectorisable compare pass on the common all-finite path.
-#[cfg(feature = "mlas")]
-fn erf_gelu_mlas(input: &[f32], output: &mut [f32]) {
-    // Blocked so the repair scan reads each block while it is still in L1/L2.
-    for (xs, ys) in input
-        .chunks(MLAS_FIXUP_BLOCK)
-        .zip(output.chunks_mut(MLAS_FIXUP_BLOCK))
-    {
-        mlas_sys::compute_gelu_erf(xs, ys);
-        // Branch-free OR-reduction rather than `any()`: the early exit in
-        // `any()` is a loop-carried control dependency that stops LLVM
-        // vectorising, and measured 0.7 ns/elem — more than the whole win.
-        // Folding the NaN predicate into an accumulator keeps the scan a
-        // straight AVX2 compare.
-        let mut saw_nan = 0u32;
-        for v in ys.iter() {
-            saw_nan |= u32::from(v.is_nan());
-        }
-        if saw_nan != 0 {
-            for (o, &i) in ys.iter_mut().zip(xs) {
-                if o.is_nan() && i == f32::NEG_INFINITY {
-                    *o = 0.0;
-                }
-            }
-        }
-    }
-}
-
 /// `y = tanh(x)`.
 pub(crate) fn tanh_f32_slice(input: &[f32], output: &mut [f32]) {
     dispatch!(input, output, tanh_scalar, tanh_avx2);
@@ -1333,23 +1193,6 @@ pub(crate) fn exp_f32_slice(input: &[f32], output: &mut [f32]) {
 /// tolerance, and the alternative is making short tensors 20x slower to buy
 /// bit-stability nothing depends on.
 pub(crate) fn erf_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch_mlas!(
-        input,
-        output,
-        erf_scalar,
-        erf_avx2,
-        mlas_sys::compute_erf,
-        neon_erf::erf
-    );
-}
-
-/// `Erf` on the native route only, whatever this build linked.
-///
-/// This is what production runs. It is kept callable in every configuration so
-/// [`crate::backend_ab`] can hold the native route and the MLAS reference
-/// against each other inside one process — the only way to measure or
-/// differentially test an absorption honestly.
-pub(crate) fn erf_f32_slice_native(input: &[f32], output: &mut [f32]) {
     dispatch!(input, output, erf_scalar, erf_avx2, neon_erf::erf);
 }
 
@@ -1358,18 +1201,6 @@ pub(crate) fn erf_f32_slice_native(input: &[f32], output: &mut [f32]) {
 /// Fused rather than composed out of [`erf_f32_slice`] so the intermediate
 /// `x/√2` is never written to memory.
 pub(crate) fn erf_gelu_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch_mlas!(
-        input,
-        output,
-        erf_gelu_scalar,
-        erf_gelu_avx2,
-        erf_gelu_mlas,
-        neon_erf::gelu
-    );
-}
-
-/// Exact `Gelu` on the native route only. See [`erf_f32_slice_native`].
-pub(crate) fn erf_gelu_f32_slice_native(input: &[f32], output: &mut [f32]) {
     dispatch!(
         input,
         output,
@@ -1377,20 +1208,6 @@ pub(crate) fn erf_gelu_f32_slice_native(input: &[f32], output: &mut [f32]) {
         erf_gelu_avx2,
         neon_erf::gelu
     );
-}
-
-/// Exact `Gelu` on the MLAS reference route only (repair pass included), for
-/// A/B. Exists only in a `--features mlas` research build.
-#[cfg(feature = "mlas")]
-pub(crate) fn erf_gelu_f32_slice_mlas(input: &[f32], output: &mut [f32]) {
-    run_chunked(input, output, erf_gelu_mlas);
-}
-
-/// `Erf` on the MLAS reference route only, for A/B. Exists only in a
-/// `--features mlas` research build.
-#[cfg(feature = "mlas")]
-pub(crate) fn erf_f32_slice_mlas(input: &[f32], output: &mut [f32]) {
-    run_chunked(input, output, mlas_sys::compute_erf);
 }
 
 /// `y = 0.5·x·(1 + tanh(√(2/π)·(x + 0.044715·x³)))`, the tanh GELU
@@ -1430,47 +1247,9 @@ pub(crate) fn leaky_relu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32
     }
 }
 
-#[cfg(all(test, feature = "mlas", target_arch = "aarch64"))]
-fn erf_guarded_before_native(input: &[f32], output: &mut [f32]) {
-    dispatch!(
-        input,
-        output,
-        erf_scalar,
-        erf_avx2,
-        neon_erf::erf_guarded_before
-    );
-}
-#[cfg(all(test, feature = "mlas", target_arch = "aarch64"))]
-fn gelu_guarded_before_native(input: &[f32], output: &mut [f32]) {
-    dispatch!(
-        input,
-        output,
-        erf_gelu_scalar,
-        erf_gelu_avx2,
-        neon_erf::gelu_guarded_before
-    );
-}
-
 // Historical ARM64 bodies used only by the same-binary absorption diagnostic.
 // Keep generic scheduler instantiations here: the codegen-locality guard is
 // load-bearing for unrelated activation hot loops.
-#[cfg(all(test, feature = "mlas", target_arch = "aarch64"))]
-fn erf_scalar_before(input: &[f32], output: &mut [f32]) {
-    run_chunked(input, output, |i, o| {
-        for (o, &x) in o.iter_mut().zip(i) {
-            *o = erf_scalar(x);
-        }
-    });
-}
-
-#[cfg(all(test, feature = "mlas", target_arch = "aarch64"))]
-fn erf_gelu_scalar_before(input: &[f32], output: &mut [f32]) {
-    run_chunked(input, output, |i, o| {
-        for (o, &x) in o.iter_mut().zip(i) {
-            *o = erf_gelu_scalar(x);
-        }
-    });
-}
 
 /// `y = HardSigmoid(x, alpha, beta)`.
 pub(crate) fn hard_sigmoid_f32_slice(input: &[f32], output: &mut [f32], alpha: f32, beta: f32) {
@@ -3117,9 +2896,8 @@ mod tests {
     /// must not grow.)
     ///
     /// Calls `erf_avx2` rather than `erf_f32_slice` on purpose. The slice entry
-    /// point dispatches to the scalar `libm` path when AVX2 is missing and to
-    /// MLAS under `--features mlas`; either way the test would still pass while
-    /// exercising something that has no Estrin in it at all. Naming the kernel
+    /// point dispatches to the scalar `libm` path when AVX2 is missing, which
+    /// would exercise an implementation with no Estrin at all. Naming the kernel
     /// means the assertion is about the code the doc comment describes.
     #[test]
     #[cfg(target_arch = "x86_64")]
@@ -5169,351 +4947,6 @@ mod exp_tests {
     }
 }
 
-/// Same-binary A/B of the MLAS route against the pure-Rust SIMD route.
-///
-/// Lives inside the crate because the slice kernels are `pub(crate)`, and
-/// in-binary because `benches/activation_bench.rs` documents a uniform
-/// cross-build offset on byte-identical kernels. Both sides here are compiled
-/// once, into one binary, and interleaved.
-///
-/// `cargo test -p onnx-runtime-ep-cpu --features mlas --release --lib \
-///   mlas_ab -- --ignored --nocapture`
-#[cfg(all(test, feature = "mlas"))]
-mod mlas_ab {
-    use super::*;
-    use std::time::Instant;
-
-    /// Time two routes **interleaved**, one iteration each per round, so that
-    /// any drift in machine state over the run hits both equally. Timing all of
-    /// A and then all of B would let a noisy neighbour land on one side only.
-    fn best_ns_pair(n: usize, mut a: impl FnMut(), mut b: impl FnMut()) -> (f64, f64) {
-        for _ in 0..3 {
-            a();
-            b();
-        }
-        let (mut best_a, mut best_b) = (f64::MAX, f64::MAX);
-        for _ in 0..15 {
-            let t = Instant::now();
-            a();
-            best_a = best_a.min(t.elapsed().as_secs_f64());
-            let t = Instant::now();
-            b();
-            best_b = best_b.min(t.elapsed().as_secs_f64());
-        }
-        let scale = 1e9 / n as f64;
-        (best_a * scale, best_b * scale)
-    }
-
-    fn max_ulp(a: &[f32], b: &[f32]) -> (f64, u32) {
-        let mut maxabs = 0.0f64;
-        let mut maxulp = 0u32;
-        for (x, y) in a.iter().zip(b) {
-            if x.is_nan() && y.is_nan() {
-                continue;
-            }
-            maxabs = maxabs.max((f64::from(*x) - f64::from(*y)).abs());
-            let u = (i64::from(x.to_bits()) - i64::from(y.to_bits())).unsigned_abs() as u32;
-            maxulp = maxulp.max(u);
-        }
-        (maxabs, maxulp)
-    }
-
-    #[test]
-    #[ignore = "benchmark; run explicitly with --ignored --nocapture"]
-    fn mlas_vs_rust_simd() {
-        println!("op\tn\tours_ns\tmlas_ns\tspeedup\tmaxabs\tmaxulp");
-        for n in [1usize << 10, 1 << 14, 1 << 18, 1 << 20, 1 << 22] {
-            let x: Vec<f32> = (0..n)
-                .map(|i| ((i as f32 % 2003.0) - 1000.0) / 128.0)
-                .collect();
-            let mut ours = vec![0.0f32; n];
-            let mut mlas = vec![0.0f32; n];
-
-            #[allow(clippy::type_complexity)]
-            let cases: [(&str, fn(&[f32], &mut [f32]), fn(&[f32], &mut [f32])); 4] = [
-                ("Tanh", tanh_avx2_shim, tanh_mlas_ref),
-                ("Sigmoid", sigmoid_avx2_shim, sigmoid_mlas_ref),
-                ("Erf", erf_f32_slice_native, mlas_sys::compute_erf),
-                ("GeluErf", erf_gelu_f32_slice_native, erf_gelu_mlas),
-            ];
-            for (name, rust, mlas_fn) in cases {
-                let (a, b) = best_ns_pair(n, || rust(&x, &mut ours), || mlas_fn(&x, &mut mlas));
-                let (mabs, mulp) = max_ulp(&ours, &mlas);
-                println!(
-                    "{name}\t{n}\t{a:.4}\t{b:.4}\t{:.2}x\t{mabs:.3e}\t{mulp}",
-                    a / b
-                );
-            }
-        }
-    }
-
-    /// Preserve bitwise checks for shared vector approximations and exact
-    /// nonfinite/signed-zero semantics. Portable scalar libm has different
-    /// finite underflow and saturation rounding from MLAS's polynomial.
-    ///
-    /// When the native AVX2 approximation runs, keep the existing one-ULP
-    /// differential guard. A portable scalar libm fallback is an independent,
-    /// often more accurate algorithm: on ARM the MLAS rational's intermediate
-    /// underflow changes tiny Tanh outputs by many ULPs (or rounds them to zero).
-    /// Grade both against the existing independent f64 accuracy contracts too,
-    /// rather than treating either implementation as a mathematical oracle.
-    #[test]
-    fn mlas_matches_rust_simd_on_special_values() {
-        /// Bitwise fixture for the vector route. Finite underflow and tails
-        /// take the f64 accuracy checks when the native route is scalar.
-        fn is_special(x: f32) -> bool {
-            !x.is_finite() || x == 0.0 || x.abs() < f32::MIN_POSITIVE || x.abs() >= 88.0
-        }
-        /// Distance in representable floats. Same-sign finite values only,
-        /// which is all the interior case needs.
-        fn ulps_apart(a: f32, b: f32) -> u32 {
-            (i64::from(a.to_bits()) - i64::from(b.to_bits())).unsigned_abs() as u32
-        }
-        /// The interior tolerance, in units of the last place.
-        const INTERIOR_ULP_BUDGET: u32 = 1;
-
-        let specials = [
-            f32::NAN,
-            -f32::NAN,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            0.0,
-            -0.0,
-            f32::MIN_POSITIVE,
-            -f32::MIN_POSITIVE,
-            f32::from_bits(1),
-            f32::from_bits(0x8000_0001),
-            f32::MAX,
-            f32::MIN,
-            1.0,
-            -1.0,
-            88.5,
-            -88.5,
-            1e-30,
-            -1e-30,
-        ];
-        // Pad past SIMD_MIN_LEN so both routes take their vector path, and
-        // repeat the pattern so the values land at every lane offset.
-        let mut x = Vec::new();
-        while x.len() < SIMD_MIN_LEN * 4 {
-            x.extend_from_slice(&specials);
-        }
-        let n = x.len();
-        let mut ours = vec![0.0f32; n];
-        let mut mlas = vec![0.0f32; n];
-
-        let neon_erf_available = {
-            #[cfg(target_arch = "aarch64")]
-            {
-                std::arch::is_aarch64_feature_detected!("neon")
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                false
-            }
-        };
-        #[allow(clippy::type_complexity)]
-        let cases: [(
-            &str,
-            fn(&[f32], &mut [f32]),
-            fn(&[f32], &mut [f32]),
-            fn(f32) -> f32,
-            f64,
-            bool,
-        ); 4] = [
-            (
-                "Tanh",
-                tanh_avx2_shim,
-                tanh_mlas_ref,
-                super::tests::tanh_ref,
-                super::tests::TANH_BOUND,
-                vector_path_available(),
-            ),
-            (
-                "Sigmoid",
-                sigmoid_avx2_shim,
-                sigmoid_mlas_ref,
-                super::tests::sigmoid_ref,
-                super::tests::SIGMOID_BOUND,
-                vector_path_available(),
-            ),
-            (
-                "Erf",
-                erf_f32_slice_native,
-                mlas_sys::compute_erf,
-                super::tests::erf_ref,
-                super::tests::ERF_BOUND,
-                vector_path_available() || neon_erf_available,
-            ),
-            (
-                "GeluErf",
-                erf_gelu_f32_slice_native,
-                erf_gelu_mlas,
-                super::tests::erf_gelu_ref,
-                super::tests::ERF_GELU_BOUND,
-                vector_path_available() || neon_erf_available,
-            ),
-        ];
-        // A tolerance nothing exercises is a tolerance that proves nothing, so
-        // record whether the strict half of this test ran at all.
-        let mut special_comparisons = 0usize;
-        let mut oracle_comparisons = 0usize;
-        for (name, rust, mlas_fn, oracle, bound, native_vector) in cases {
-            let mut worst_scaled = [0.0f64; 2];
-            let mut worst_ulps = 0u32;
-            rust(&x, &mut ours);
-            mlas_fn(&x, &mut mlas);
-            for (i, ((a, b), input)) in ours.iter().zip(&mlas).zip(&x).enumerate() {
-                if input.is_nan() {
-                    assert!(
-                        a.is_nan() && b.is_nan(),
-                        "{name}: NaN input must produce NaN on both routes"
-                    );
-                    continue;
-                }
-                let oracle_value = oracle(*input);
-                // Bit identity guards nonfinite values/zeros and retains the
-                // original differential guard when the native vector runs.
-                // Finite underflow in an independent scalar algorithm belongs
-                // to the numerical accuracy contract instead.
-                if is_special(*input) && (native_vector || *input == 0.0 || !input.is_finite()) {
-                    special_comparisons += 1;
-                    assert_eq!(
-                        a.to_bits(),
-                        b.to_bits(),
-                        "{name}: the MLAS reference and the native SIMD route \
-                         disagree on the special value at index {i} for input \
-                         {input:e} (native={a:e} mlas={b:e}); special values are \
-                         where the repair passes act, so this is behaviour"
-                    );
-                    if !input.is_finite() || *input == 0.0 {
-                        assert_eq!(
-                            a.to_bits(),
-                            oracle_value.to_bits(),
-                            "{name}: nonfinite limit/signed zero must match the independent oracle"
-                        );
-                        if !input.is_finite() {
-                            continue;
-                        }
-                    }
-                }
-                if !native_vector && is_special(*input) {
-                    assert_eq!(
-                        a.to_bits(),
-                        oracle_value.to_bits(),
-                        "{name}: native scalar underflow/tail result must match the f64 oracle at {input:e}"
-                    );
-                }
-                let expected = f64::from(oracle_value);
-                for (route, value) in [*a, *b].into_iter().enumerate() {
-                    let error = super::tests::scaled_err(value, oracle_value, *input);
-                    worst_scaled[route] = worst_scaled[route].max(error);
-                    assert!(
-                        value.is_finite() && error <= bound,
-                        "{name}: route {route} at input {input:e} returned {value:e}, f64 reference {expected:e}, scaled error {error:e} exceeds documented {bound:e}"
-                    );
-                    oracle_comparisons += 1;
-                }
-                let apart = ulps_apart(*a, *b);
-                worst_ulps = worst_ulps.max(apart);
-                assert!(
-                    !native_vector || apart <= INTERIOR_ULP_BUDGET,
-                    "{name}: the MLAS reference and the native SIMD route are \
-                     {apart} ULP apart at index {i} for input {input:e} \
-                     (native={a:e} mlas={b:e}), over the {INTERIOR_ULP_BUDGET} \
-                     ULP budget for finite interior values"
-                );
-            }
-            eprintln!(
-                "{name}: native_vector={native_vector}, worst ULP difference={worst_ulps}, native/reference scaled errors={worst_scaled:?}"
-            );
-        }
-        assert!(
-            oracle_comparisons > 0,
-            "independent finite-value accuracy contract must be exercised"
-        );
-        assert!(
-            special_comparisons >= 4 * specials.len(),
-            "the bit-identity half of this test compared only \
-             {special_comparisons} values, so it is not checking what it claims"
-        );
-    }
-
-    /// Dense ULP sweep of the MLAS route against the pure-Rust route over the
-    /// whole interesting domain, printing the worst disagreement per op.
-    #[test]
-    #[ignore = "diagnostic sweep; run explicitly with --ignored --nocapture"]
-    fn mlas_vs_rust_dense_ulp_sweep() {
-        let n = 1usize << 20;
-        // -20 .. 20 densely: covers both saturation tails and the linear core.
-        let x: Vec<f32> = (0..n)
-            .map(|i| -20.0 + 40.0 * (i as f32) / (n as f32))
-            .collect();
-        let mut ours = vec![0.0f32; n];
-        let mut mlas = vec![0.0f32; n];
-
-        #[allow(clippy::type_complexity)]
-        let cases: [(&str, fn(&[f32], &mut [f32]), fn(&[f32], &mut [f32])); 4] = [
-            ("Tanh", tanh_avx2_shim, tanh_mlas_ref),
-            ("Sigmoid", sigmoid_avx2_shim, sigmoid_mlas_ref),
-            ("Erf", erf_f32_slice_native, mlas_sys::compute_erf),
-            ("GeluErf", erf_gelu_f32_slice_native, erf_gelu_mlas),
-        ];
-        for (name, rust, mlas_fn) in cases {
-            rust(&x, &mut ours);
-            mlas_fn(&x, &mut mlas);
-            let (mabs, mulp) = max_ulp(&ours, &mlas);
-            let over_rust = ours.iter().filter(|v| v.abs() > 1.0).count();
-            let over_mlas = mlas.iter().filter(|v| v.abs() > 1.0).count();
-            println!(
-                "{name}\tmaxabs={mabs:.3e}\tmaxulp={mulp}\t|y|>1: rust={over_rust} mlas={over_mlas}"
-            );
-        }
-    }
-
-    /// What the removed `Tanh` MLAS route did: MLAS's kernel, then the clamp
-    /// back into `[-1, 1]` that its non-range-preserving rational requires.
-    ///
-    /// The route is gone from the dispatcher (the clamp pass costs more than
-    /// the polynomial saves — see the note above `dispatch_mlas!`), but it
-    /// stays here as the measurement reference `mlas_vs_rust_simd` reports
-    /// against, and as the thing the special-value and ULP sweeps pin us to.
-    fn tanh_mlas_ref(x: &[f32], y: &mut [f32]) {
-        mlas_clamped_ref(x, y, mlas_sys::compute_tanh, -1.0, 1.0);
-    }
-
-    /// Ditto for `Sigmoid` and `[0, 1]`.
-    fn sigmoid_mlas_ref(x: &[f32], y: &mut [f32]) {
-        mlas_clamped_ref(x, y, mlas_sys::compute_logistic, 0.0, 1.0);
-    }
-
-    /// Blocked so the clamp re-reads each block while it is still in L1/L2,
-    /// exactly as the shipped route used to.
-    fn mlas_clamped_ref(
-        input: &[f32],
-        output: &mut [f32],
-        kernel: fn(&[f32], &mut [f32]),
-        lo: f32,
-        hi: f32,
-    ) {
-        const BLOCK: usize = 8192;
-        for (xs, ys) in input.chunks(BLOCK).zip(output.chunks_mut(BLOCK)) {
-            kernel(xs, ys);
-            for v in ys.iter_mut() {
-                *v = v.clamp(lo, hi);
-            }
-        }
-    }
-
-    // Thin wrappers pinning the pure-Rust route regardless of feature flags.
-    fn tanh_avx2_shim(x: &[f32], y: &mut [f32]) {
-        dispatch!(x, y, tanh_scalar, tanh_avx2)
-    }
-    fn sigmoid_avx2_shim(x: &[f32], y: &mut [f32]) {
-        dispatch!(x, y, sigmoid_scalar, sigmoid_avx2)
-    }
-}
-
 /// Falsifiers for the saturation removed from `tanh_ps` / `sigmoid_ps`.
 ///
 /// Both kernels used to follow the `[-1, 1]` / `[0, 1]` clamp with a pair of
@@ -5941,19 +5374,10 @@ mod thread_invariance {
     }
 }
 
-/// Every activation entry point must reach the pool through [`run_chunked`],
-/// including the ones that hand the arithmetic to MLAS.
-///
-/// The MLAS route used to call its kernel on the whole tensor and return,
-/// skipping `run_chunked` entirely. Nothing caught it: the results were right,
-/// the thread-invariance tests passed (a route that never splits is trivially
-/// split-invariant), and the only symptom was that an `mlas`-on build stayed
-/// single-threaded while an `mlas`-off build scaled — worth 3.4-4.3x at 16
-/// threads on this host, in the configuration the wheel ships.
-///
-/// So this asserts the mechanism rather than the output: a tensor over
-/// `PAR_MIN_LEN`, submitted from outside the pool, must increment
-/// `run_chunked`'s parallel-branch counter.
+/// Activation entries must reach the pool through [`run_chunked`]. Numerical
+/// equality alone cannot prove this: an entry that stays serial is trivially
+/// split-invariant. These checks observe actual scheduler dispatches for
+/// eligible tensors submitted from outside the pool.
 #[cfg(test)]
 mod parallel_reachability {
     use super::*;
@@ -5993,9 +5417,7 @@ mod parallel_reachability {
     }
 
     #[test]
-    fn mlas_routed_kernels_still_go_through_run_chunked() {
-        // `Erf` and exact `Gelu` are the two that still take the MLAS route
-        // when the `mlas` feature is on, which is what the wheel ships.
+    fn erf_and_exact_gelu_go_through_run_chunked() {
         assert_parallelises("erf", erf_f32_slice);
         assert_parallelises("erf_gelu", erf_gelu_f32_slice);
     }
@@ -6329,10 +5751,7 @@ mod host_pool_split {
 
     #[test]
     fn unary_kernels_match_the_unsplit_result() {
-        assert_same(
-            "native_silu",
-            super::super::activations::silu_native_f32_slice,
-        );
+        assert_same("native_silu", super::super::activations::silu_f32_slice);
         assert_same("tanh", tanh_f32_slice);
         assert_same("sqrt", sqrt_f32_slice);
         assert_same("sigmoid", sigmoid_f32_slice);

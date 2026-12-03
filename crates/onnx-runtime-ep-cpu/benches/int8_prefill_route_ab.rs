@@ -11,7 +11,7 @@
 //! | fused GEBP | default | dequant fused into the packed-panel GEMM |
 //! | dequant + GEMM | `ONNX_GENAI_CPU_MM_INT8_GEBP=0` | materialize a `k x n` f32 weight per call, then SGEMM |
 //!
-//! The second arm is what shipped before: on a native (non-MLAS) build the
+//! The second arm is what shipped before: the native build's
 //! 8-bit prefill has no borrowed route at all, so it expands the whole weight
 //! to f32 in `[k, n]` order — four bytes written for every byte read, at stride
 //! `n`, on **every** call, because nothing caches that layout.

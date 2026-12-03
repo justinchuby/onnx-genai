@@ -472,20 +472,9 @@ impl Stats {
     }
 }
 
-/// Which CPU-kernel arm this binary was built with.
-///
-/// Printed on every result line because the distinction is not cosmetic: `mlas`
-/// is not a default feature of `onnx-runtime-ep-cpu`, so an MLAS-linked build
-/// does not measure what ships. This binary used to *require* the `mlas`
-/// feature, which meant every ratio ever published from it came from the
-/// research arm while being read as a production number. Labelling the arm in
-/// the output makes that impossible to do again by accident.
+/// CPU kernels in this build use the native implementation.
 pub fn build_arm() -> &'static str {
-    if cfg!(feature = "mlas") {
-        "mlas-reference"
-    } else {
-        "native"
-    }
+    "native"
 }
 
 /// Synthetic inputs for an ORT session alone, for arms that never build a

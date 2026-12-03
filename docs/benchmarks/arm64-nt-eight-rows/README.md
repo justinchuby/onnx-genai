@@ -133,6 +133,8 @@ VECLIB_MAXIMUM_THREADS and ONNX_GENAI_MLAS_THREADPOOL_THREADS are all one.
 Session uses an explicit one-thread Rayon pool; focused.py additionally applies
 the same five overrides. Absolute peak RSS is retained; no RSS savings claim.
 
+Historical flag notice: `ONNX_GENAI_MLAS_THREADPOOL_THREADS` has been removed and is not implemented in the current tree. The preceding settings describe only the original experiment, not an active runtime API.
+
 This directory commits exact drivers/probes, provenance, raw batches, summaries,
 disassembly, validation logs, full-buffer hash verification and a normalized
 measured-source.patch. source-reconstruction.json proves applying that patch to

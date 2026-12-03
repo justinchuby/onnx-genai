@@ -49,7 +49,6 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod backend;
-pub mod backend_ab;
 pub mod core_topology;
 pub mod decode_affinity;
 pub mod decode_numa;
@@ -57,8 +56,6 @@ pub mod decode_spmd;
 pub mod dispatch_ledger;
 pub mod dtype;
 pub mod kernels;
-#[cfg(all(feature = "mlas", feature = "ops-cnn"))]
-pub mod nchwc_layout;
 pub mod optimizer;
 pub(crate) mod persistent_pool_width;
 pub mod provider;
@@ -72,7 +69,7 @@ mod trace;
 pub mod weight_offload;
 
 pub use backend::CpuBackend;
-pub use dispatch_ledger::{Backend as DispatchBackend, KernelFamily, effective_backend};
+pub use dispatch_ledger::KernelFamily;
 pub use kernels::{CpuOpDescriptor, build_cpu_registry_with_descriptors, supported_dtypes_for_op};
 pub use optimizer::{
     ConvBatchNormActivationFusion, MatMulNBitsBiasFusion, ProjectionFusion, SiblingProjectionMerge,
@@ -100,8 +97,8 @@ pub use kernels::matmul_nbits::bound_process_to_decode_budget;
 pub use kernels::matmul_nbits::set_decode_thread_budget;
 pub use kernels::matmul_nbits::with_decode_pool_scope;
 pub use kernels::matmul_nbits::{
-    mlas_sqnbit_packed_live_bytes, nbits_decode_f32_retention_candidate,
-    planned_nbits_node_retained_bytes, planned_nbits_retained_bytes,
+    nbits_decode_f32_retention_candidate, planned_nbits_node_retained_bytes,
+    planned_nbits_retained_bytes,
 };
 // Retention forecasting does not replace actual derived-weight admission.
 pub use kernels::matmul::weight_transpose_cache_predicted_bytes;
@@ -111,155 +108,78 @@ pub use kernels::matmul::weight_transpose_cache_predicted_bytes;
 // CpuCacheRetention (kernels then widen per call and retain
 // nothing, byte-identical output).
 pub use kernels::matmul::matmul_dense_cache_predicted_bytes;
-// Immutable reference packs remain node-owned; accumulator scratch belongs to
-// the shared execution workspace, not a process-global retention budget.
-pub use kernels::qlinear_matmul::{qlinear_packed_b_live_bytes, qlinear_packed_b_predicted_bytes};
 
 #[cfg(test)]
-mod feature_default_guard {
-    /// `mlas` must stay off by default.
-    ///
-    /// The vendored MLAS kernels are a research/reference arm, not what ships.
-    /// This matters beyond a build flag: `bench_generic` used to *require* the
-    /// feature, so every published A/B ratio measured the reference arm while
-    /// being read as a production number, and the production pure-Rust softmax
-    /// turned out to be about 9x ORT rather than the ~1.0 the tables showed.
-    /// If a default build ever links MLAS again, the same class of mistake
-    /// becomes possible again, so fail loudly here.
-    ///
-    /// Resolved from the **manifest**, not from `cfg!`. Cargo features are
-    /// additive and indistinguishable at `cfg` time, so `!cfg!(feature =
-    /// "mlas")` cannot tell "`mlas` became a default" from "`mlas` was
-    /// requested on the command line": it passed in the shipped configuration
-    /// (where nothing could have gone wrong yet) and *failed* in the research
-    /// one (where nothing is wrong at all), which is the opposite of what this
-    /// guard is for. The manifest answers the actual policy question in every
-    /// configuration, including `--features mlas`.
-    ///
-    /// `crates/onnx-runtime-ep-cpu-plugin/tests/default_artifacts_are_mlas_free.rs`
-    /// makes the same statement about the shipped cdylib, its resolved
-    /// dependency graph and the wheel. This one is here so that editing *this*
-    /// crate's `Cargo.toml` and running `cargo test -p onnx-runtime-ep-cpu`
-    /// is enough to catch it.
-    #[test]
-    fn mlas_is_not_a_default_feature() {
-        const MANIFEST: &str = include_str!("../Cargo.toml");
+#[path = "../tests/reference/native_kernel_reference.rs"]
+mod native_kernel_reference;
 
-        let default = feature_list(MANIFEST, "default");
-        assert!(
-            !default.is_empty(),
-            "probe read no `default` features, so the assertions below would \
-             pass vacuously"
-        );
-        // Transitive: `default` contains the `full` umbrella, so a `full` that
-        // gained MLAS would activate it for every consumer without the word
-        // `default` appearing anywhere near the change.
-        let mut reachable = default.clone();
-        let mut frontier = default;
-        while let Some(feature) = frontier.pop() {
-            for implied in feature_list(MANIFEST, &feature) {
-                if !reachable.contains(&implied) {
-                    reachable.push(implied.clone());
-                    frontier.push(implied);
+#[cfg(test)]
+mod native_dependency_guard {
+    const MANIFEST: &str = include_str!("../Cargo.toml");
+
+    fn features(manifest: &str) -> Vec<(&str, Vec<String>)> {
+        let section = manifest.split_once("[features]").expect("feature table").1;
+        let section = section.split("\n[").next().unwrap();
+        section
+            .lines()
+            .filter_map(|line| {
+                let (name, rest) = line.split_once('=')?;
+                let name = name.trim();
+                if name.starts_with('#') || !rest.trim_start().starts_with('[') {
+                    return None;
                 }
-            }
-        }
-        // Substring, not `== "mlas"`: `dep:mlas-sys` and
-        // `onnx-runtime-ep-cpu/mlas` reach the reference just as well, and
-        // nothing else in this workspace is named after MLAS.
-        let offenders: Vec<&String> = reachable
-            .iter()
-            .filter(|f| f.to_ascii_lowercase().contains("mlas"))
-            .collect();
-        assert!(
-            offenders.is_empty(),
-            "the default feature closure of onnx-runtime-ep-cpu reaches the \
-             MLAS reference through {offenders:?}: production would then ship \
-             MLAS and every benchmark arm label would be wrong"
-        );
-    }
-
-    /// Members of a `name = [...]` feature list, or empty when there is none.
-    ///
-    /// Deliberately a five-line scan rather than a TOML dependency: this runs
-    /// against one hand-written file whose shape is fixed by
-    /// `feature_lists_are_read_not_guessed`.
-    fn feature_list(manifest: &str, name: &str) -> Vec<String> {
-        // Find `name = [` at the start of a line, tolerating any spacing around
-        // the `=`. Anchoring on one exact spelling would let a reformat turn a
-        // populated feature into a silently empty one, which is the direction
-        // this guard must never fail in.
-        let start = manifest.lines().enumerate().find_map(|(i, line)| {
-            let rest = line.strip_prefix(name)?.trim_start();
-            let rest = rest.strip_prefix('=')?.trim_start();
-            rest.starts_with('[')
-                .then(|| manifest.lines().take(i).map(|l| l.len() + 1).sum::<usize>())
-        });
-        let Some(start) = start else {
-            return Vec::new();
-        };
-        let open = manifest[start..].find('[').expect("array opens") + start;
-        let close = manifest[open..].find(']').expect("array closes") + open;
-        manifest[open + 1..close]
-            .split(',')
-            .map(|item| item.trim().trim_matches('"').trim().to_string())
-            .filter(|item| !item.is_empty() && !item.starts_with('#'))
+                let start = section.find(line).unwrap() + line.find('[').unwrap() + 1;
+                let close = section[start..].find(']').expect("feature array closes") + start;
+                let members = section[start..close]
+                    .split(',')
+                    .map(|value| value.trim().trim_matches('"').to_string())
+                    .filter(|value| !value.is_empty() && !value.starts_with('#'))
+                    .collect();
+                Some((name, members))
+            })
             .collect()
     }
-
-    /// The guard above is a filter over text; a filter that reads nothing
-    /// passes every assertion built on it. This is its positive control.
+    fn forbidden_features(manifest: &str) -> Vec<String> {
+        features(manifest)
+            .into_iter()
+            .flat_map(|(name, values)| std::iter::once(name.to_string()).chain(values))
+            .filter(|value| value.to_ascii_lowercase().contains("mlas"))
+            .collect()
+    }
     #[test]
-    fn feature_lists_are_read_not_guessed() {
-        const MANIFEST: &str = include_str!("../Cargo.toml");
+    fn no_feature_can_link_the_removed_reference() {
+        let parsed = features(MANIFEST);
         assert!(
-            feature_list(MANIFEST, "default").contains(&"full".to_string()),
-            "the manifest reader must see `default = [\"full\"]`"
+            parsed
+                .iter()
+                .any(|(name, values)| *name == "default" && values.iter().any(|v| v == "full"))
         );
         assert!(
-            feature_list(MANIFEST, "full").contains(&"ops-core".to_string()),
-            "the manifest reader must see through the multi-line `full` umbrella"
+            parsed
+                .iter()
+                .any(|(name, values)| *name == "full" && values.iter().any(|v| v == "ops-core"))
         );
+        assert!(forbidden_features(MANIFEST).is_empty());
         assert!(
-            feature_list(MANIFEST, "mlas").contains(&"dep:mlas-sys".to_string()),
-            "the manifest still has to declare the opt-in research feature"
+            !MANIFEST
+                .lines()
+                .any(|line| line.trim_start().starts_with("mlas-sys ="))
         );
-        assert!(
-            feature_list(MANIFEST, "no-such-feature").is_empty(),
-            "an absent feature must read as empty, not panic"
-        );
-
-        // The transitive walk must actually catch MLAS reaching `default`
-        // through the umbrella, which is the regression this guard exists for.
-        let synthetic =
-            "\ndefault = [\"full\"]\nfull = [\"ops-core\", \"mlas\"]\nmlas = [\"dep:mlas-sys\"]\n";
-        assert!(
-            feature_list(synthetic, "full").iter().any(|f| f == "mlas"),
-            "a `full` umbrella that gained MLAS must be visible to the reader"
-        );
-
-        // Spacing must not turn a populated feature into an empty one: an
-        // empty read is a *pass* for every caller, so the reader has to be
-        // insensitive to formatting the manifest is free to change.
+    }
+    #[test]
+    fn feature_probe_detects_nondefault_and_transitive_reference_edges() {
         for spelling in [
-            "full=[\"mlas\"]",
-            "full  =  [\"mlas\"]",
-            "full\t= [\"mlas\"]",
+            "reference=[\"dep:mlas-sys\"]",
+            "reference = [\"dep:mlas-sys\"]",
+            "reference\t= [\"dep:mlas-sys\"]",
         ] {
-            let manifest = format!("\n[features]\n{spelling}\n");
-            assert_eq!(
-                feature_list(&manifest, "full"),
-                vec!["mlas".to_string()],
-                "`{spelling}` must read the same as the canonical spelling"
+            let synthetic = format!(
+                "[features]\ndefault=[\"full\"]\nfull=[\"ops-core\"]\n{spelling}\n[dependencies]\n"
             );
+            assert_eq!(forbidden_features(&synthetic), ["dep:mlas-sys"]);
         }
-
-        // A feature name must not match as a suffix or a prefix of another.
-        let neighbours = "\nnot-full = [\"mlas\"]\nfull-extra = [\"mlas\"]\n";
-        assert!(
-            feature_list(neighbours, "full").is_empty(),
-            "`full` must not be found inside `not-full` or `full-extra`"
-        );
+        let synthetic = "[features]\nmlas=[]\nfull=[\"mlas\"]\n[dependencies]\n";
+        assert_eq!(forbidden_features(synthetic), ["mlas", "mlas"]);
     }
 }
 

@@ -51,7 +51,6 @@ native-backend = ["onnx-genai-server/native-backend"]
 # native backend that reaches it. A strict superset of `ort-cuda`. This is the
 # feature to use when measuring our own kernels.
 native-cuda = ["native-backend", "onnx-genai-server/native-cuda", "dep:onnx-runtime-ep-cuda"]
-mlas = ["onnx-genai-server/mlas"]
 cuda-12060 = [
     "onnx-genai/cuda-12060",
     "onnx-genai-engine/cuda-12060",

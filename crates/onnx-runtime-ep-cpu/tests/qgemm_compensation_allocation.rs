@@ -1,13 +1,13 @@
 //! Count prepared QLinearMatMul execute calls on ARM64's borrowed native GEMM.
-//! Per-row A quantization cannot route to MLAS, even in reference builds. The
-//! small work stays serial; input/output, factory and workspace setup are unobserved.
+//! Per-row A quantization uses the native kernel. Small work stays serial;
+//! input/output, factory and workspace setup are unobserved.
 #![cfg(all(target_arch = "aarch64", feature = "ops-quantized"))]
 
 use onnx_runtime_ep_api::{
     DeviceId, DevicePtr, DevicePtrMut, KernelFactory, TensorMetadata, TensorMut, TensorView,
     WorkspaceView,
 };
-use onnx_runtime_ep_cpu::{DerivedWeightMemory, kernels::qlinear_matmul::QLinearMatMulFactory};
+use onnx_runtime_ep_cpu::kernels::qlinear_matmul::QLinearMatMulFactory;
 use onnx_runtime_ir::{DataType, Node, NodeId, compute_contiguous_strides};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -122,7 +122,7 @@ fn native_qgemm_compensation_allocations_do_not_scale_with_batches() {
                 view(y_scale.as_ptr().cast(), DataType::Float32, &[], &[]),
                 view(y_zero.as_ptr().cast(), DataType::Uint8, &[], &[]),
             ];
-            let kernel = QLinearMatMulFactory::new(false, DerivedWeightMemory::default())
+            let kernel = QLinearMatMulFactory::new()
                 .create(&Node::new(NodeId(0), "QLinearMatMul", vec![], vec![]), &[])
                 .unwrap();
             let metadata = inputs

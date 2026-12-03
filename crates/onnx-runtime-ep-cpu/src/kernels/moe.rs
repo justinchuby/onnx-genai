@@ -14,7 +14,7 @@ use onnx_runtime_ep_api::{
 use onnx_runtime_ir::{DataType, Node};
 // Only the MLAS bucketing and the `#[cfg(test)]` reference algorithm still
 // need an ordered map; the driver itself orders by expert through `RoutingPlan`.
-#[cfg(any(feature = "mlas", test))]
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 #[cfg(test)]
@@ -23,7 +23,7 @@ pub(super) mod numerical_trace;
 use super::check_arity;
 use super::decoded_projection::ProjectionScratch;
 use super::gelu::tanh_gelu;
-#[cfg(not(feature = "mlas"))]
+
 use super::matmul::gemm_bt;
 use crate::dtype::write_dense_f32_narrow;
 
@@ -687,15 +687,7 @@ fn parallel_rows_per_task(rows: usize, width: usize) -> Option<usize> {
 }
 
 fn moe_worker_budget() -> usize {
-    let rayon_workers = rayon::current_num_threads().max(1);
-    #[cfg(feature = "mlas")]
-    {
-        rayon_workers.min(mlas_sys::configured_pool_threads())
-    }
-    #[cfg(not(feature = "mlas"))]
-    {
-        rayon_workers
-    }
+    rayon::current_num_threads().max(1)
 }
 
 /// One contiguous run of routed rows that share an expert.
@@ -833,41 +825,7 @@ fn grouped_linear(
     output: &mut [f32],
 ) -> Result<()> {
     let expert_stride = out_features * in_features;
-    #[cfg(feature = "mlas")]
-    {
-        let mut by_len: BTreeMap<usize, Vec<&ExpertGroup>> = BTreeMap::new();
-        for group in &plan.groups {
-            by_len.entry(group.len).or_default().push(group);
-        }
-        for (len, groups) in by_len {
-            if len == 0 || out_features == 0 || in_features == 0 {
-                continue;
-            }
-            let items: Vec<mlas_sys::SgemmBatchItem<'_>> = groups
-                .iter()
-                .map(|group| mlas_sys::SgemmBatchItem {
-                    a: &input[group.start * in_features..],
-                    b: &weights[group.expert * expert_stride..(group.expert + 1) * expert_stride],
-                    c_offset: group.start * out_features,
-                })
-                .collect();
-            mlas_sys::sgemm_batch(
-                false,
-                true,
-                len,
-                out_features,
-                in_features,
-                1.0,
-                &items,
-                in_features,
-                in_features,
-                0.0,
-                output,
-                out_features,
-            );
-        }
-    }
-    #[cfg(not(feature = "mlas"))]
+
     {
         for group in &plan.groups {
             let expert = &weights[group.expert * expert_stride..(group.expert + 1) * expert_stride];
@@ -1699,28 +1657,6 @@ fn linear_grouped_into(
     in_features: usize,
     output: &mut [f32],
 ) -> Result<()> {
-    #[cfg(feature = "mlas")]
-    {
-        if rows > 0 && out_features > 0 && in_features > 0 {
-            mlas_sys::sgemm(
-                false,
-                true,
-                rows,
-                out_features,
-                in_features,
-                1.0,
-                input,
-                in_features,
-                weights_nk,
-                in_features,
-                0.0,
-                output,
-                out_features,
-                true,
-            );
-        }
-    }
-    #[cfg(not(feature = "mlas"))]
     {
         gemm_bt(input, weights_nk, output, rows, in_features, out_features)?;
     }

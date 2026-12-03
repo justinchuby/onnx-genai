@@ -84,11 +84,6 @@ native-backend = [
     "dep:onnx-runtime-session",
     "dep:onnx-runtime-tracer",
 ]
-mlas = [
-    "native-backend",
-    "onnx-runtime-ep-cpu/mlas",
-    "onnx-runtime-session/mlas",
-]
 # Our hand-written CUDA EP (`onnx-runtime-ep-cuda`), on top of everything
 # `ort-cuda` gives you. This is a strict superset: `native-cuda` = `ort-cuda` +
 # our kernels + the native backend that can actually reach them.

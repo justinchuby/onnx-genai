@@ -45,20 +45,12 @@ enum HalfExecution {
         format: HalfFormat,
         plan: half_gemm::Plan,
     },
-    #[cfg(feature = "mlas")]
-    TryPackedDense,
-    #[cfg(feature = "mlas")]
-    TryPacked {
-        format: HalfFormat,
-        plan: half_gemm::Plan,
-    },
 }
 impl HalfExecution {
     fn blocked(&self) -> Option<(HalfFormat, &half_gemm::Plan)> {
         match self {
             Self::Blocked { format, plan } => Some((*format, plan)),
-            #[cfg(feature = "mlas")]
-            Self::TryPacked { format, plan } => Some((*format, plan)),
+
             _ => None,
         }
     }
@@ -222,20 +214,10 @@ impl GemmKernel {
             return Ok(HalfExecution::Decode(format));
         }
         if !a.is_contiguous() || !b.is_contiguous() {
-            // Optional MLAS prefill can densify A even when blocked half
-            // packing cannot read it directly. Its declined route is the
-            // existing dense-f32 path, with no half panel region.
-            #[cfg(feature = "mlas")]
-            if !trans_a && !self.trans_b && b.is_contiguous() {
-                return Ok(HalfExecution::TryPackedDense);
-            }
             return Ok(HalfExecution::Other);
         }
         let plan = half_gemm::Plan::new(if trans_a { geometry.m } else { m }, k, n)?;
-        #[cfg(feature = "mlas")]
-        if !trans_a && !self.trans_b {
-            return Ok(HalfExecution::TryPacked { format, plan });
-        }
+
         Ok(HalfExecution::Blocked { format, plan })
     }
 
@@ -297,12 +279,7 @@ impl GemmKernel {
             }
         }
         let layout = WorkspaceLayout::new(regions)?;
-        let dense_fallback = match &half {
-            HalfExecution::Other => true,
-            #[cfg(feature = "mlas")]
-            HalfExecution::TryPackedDense => true,
-            _ => false,
-        };
+        let dense_fallback = matches!(&half, HalfExecution::Other);
         let mut dense = if dense_fallback {
             matmul::dense_workspace::Plan::optional(
                 crate::backend::CpuBackend::auto_detect(),
@@ -407,26 +384,7 @@ impl GemmKernel {
             )?;
             return Ok(true);
         }
-        #[cfg(feature = "mlas")]
-        if matches!(
-            route,
-            HalfExecution::TryPacked { .. } | HalfExecution::TryPackedDense
-        ) {
-            let Some(plan) = matmul::prepare_packed_half_prefill(
-                &self.prepack,
-                crate::backend::CpuBackend::auto_detect(),
-                a,
-                b,
-                m,
-                k,
-                n,
-            )?
-            else {
-                return Ok(false);
-            };
-            plan.run(output)?;
-            return Ok(true);
-        }
+
         let _ = (route, a, b, m, k, n, trans_b, output);
         Ok(false)
     }
@@ -1753,7 +1711,7 @@ mod tests {
         a_data: &[f32],
         b_data: &[f32],
         trans_b: bool,
-    ) -> (Vec<f32>, bool) {
+    ) -> Vec<f32> {
         let a = Owned::f16(&[m, k], a_data);
         let b = if trans_b {
             Owned::f16(&[n, k], b_data)
@@ -1773,8 +1731,7 @@ mod tests {
         kernel
             .execute_prepared(&[a.view(), b.view()], &mut [out.view_mut()])
             .unwrap();
-        let packed = kernel.prepack.half_pack_is_built();
-        (out.to_f32(), packed)
+        out.to_f32()
     }
 
     /// An f16 `Gemm` decode with `transB = 1` -- the layout every `nn.Linear`
@@ -1799,14 +1756,14 @@ mod tests {
         }
 
         let before = super::half_gemv::NK_GEMV_CALLS.with(|calls| calls.get());
-        let (transposed, _) = run_half_gemm(m, k, n, &a, &nk, true);
+        let transposed = run_half_gemm(m, k, n, &a, &nk, true);
         let took_the_gemv = super::half_gemv::NK_GEMV_CALLS.with(|calls| calls.get()) == before + 1;
         assert!(
             took_the_gemv || !super::half_gemv::simd_available(HalfFormat::F16),
             "an f16 transB decode must reach the [N, K] GEMV on an f16c host"
         );
 
-        let (straight, _) = run_half_gemm(m, k, n, &a, &kn, false);
+        let straight = run_half_gemm(m, k, n, &a, &kn, false);
         for (lhs, rhs) in transposed.iter().zip(&straight) {
             assert!(
                 (lhs - rhs).abs() <= 1e-3 * (1.0 + lhs.abs()),
@@ -1825,7 +1782,7 @@ mod tests {
         let nk: Vec<f32> = (0..n * k).map(|i| (i % 17) as f32 * 0.0625 - 0.5).collect();
 
         let before = super::half_gemv::NK_GEMV_CALLS.with(|calls| calls.get());
-        let (out, _) = run_half_gemm(m, k, n, &a, &nk, true);
+        let out = run_half_gemm(m, k, n, &a, &nk, true);
         assert_eq!(
             super::half_gemv::NK_GEMV_CALLS.with(|calls| calls.get()),
             before,
@@ -1863,41 +1820,6 @@ mod tests {
         c
     }
 
-    /// An f16 `Gemm` prefill with a constant weight takes the packed SGEMM
-    /// route and agrees with the reference. `K` and `N` are odd and `N` is
-    /// under a SIMD step, so the packed kernel's tails carry the result.
-    ///
-    /// The `packed` assertion is what makes this a performance test as well as
-    /// a numerical one: without it the test would keep passing if the call
-    /// silently fell back to the blocked path that measured 2.46x slower than
-    /// ORT at one thread and 7.16x at eight.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn gemm_f16_prefill_takes_the_packed_route() {
-        let (m, k, n) = (6usize, 37usize, 5usize);
-        // Multiples of 1/16 are exact in f16, so a mismatch is arithmetic.
-        let a: Vec<f32> = (0..m * k)
-            .map(|i| ((i * 7 % 23) as f32 - 11.0) / 16.0)
-            .collect();
-        let b: Vec<f32> = (0..k * n)
-            .map(|i| ((i * 13 % 31) as f32 - 15.0) / 16.0)
-            .collect();
-        let (out, packed) = run_half_gemm(m, k, n, &a, &b, false);
-        // `execute` resolves its backend by auto-detection, and only MLAS has a
-        // pack to build; elsewhere the blocked path serves the call correctly.
-        assert_eq!(
-            packed,
-            crate::backend::CpuBackend::auto_detect() == crate::backend::CpuBackend::Mlas,
-            "a constant f16 B at M>1 must be widened and packed once on MLAS"
-        );
-        for (actual, want) in out.iter().zip(reference_matmul(&a, &b, m, k, n).iter()) {
-            assert!(
-                (actual - want).abs() <= 1e-3,
-                "f16 Gemm prefill disagreed: got {actual}, want {want}"
-            );
-        }
-    }
-
     /// `M = 1` takes the in-place f16 GEMV instead: it reads B as 16-bit rather
     /// than widening `K*N` floats for a single row, and must not build a pack.
     #[test]
@@ -1909,11 +1831,7 @@ mod tests {
         let b: Vec<f32> = (0..k * n)
             .map(|i| ((i * 13 % 31) as f32 - 15.0) / 16.0)
             .collect();
-        let (out, packed) = run_half_gemm(1, k, n, &a, &b, false);
-        assert!(
-            !packed,
-            "M=1 must stay on the GEMV rather than building a pack"
-        );
+        let out = run_half_gemm(1, k, n, &a, &b, false);
         for (actual, want) in out.iter().zip(reference_matmul(&a, &b, 1, k, n).iter()) {
             assert!(
                 (actual - want).abs() <= 1e-3,
@@ -1941,8 +1859,7 @@ mod tests {
                 b[col * n + row] = bt[row * k + col];
             }
         }
-        let (out, packed) = run_half_gemm(m, k, n, &a, &bt, true);
-        assert!(!packed, "a transposed B must not enter the packed route");
+        let out = run_half_gemm(m, k, n, &a, &bt, true);
         for (actual, want) in out.iter().zip(reference_matmul(&a, &b, m, k, n).iter()) {
             assert!(
                 (actual - want).abs() <= 1e-3,

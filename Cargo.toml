@@ -90,16 +90,9 @@ members = [
     "crates/onnx-runtime-memory-host",
     "crates/onnx-runtime-memory-testplugin",
 
-    # ── Vendored ONNX Runtime MLAS bindings ──
-    # Registered as a member so `cargo build -p mlas-sys` resolves. Nothing
-    # reaches it by default: only `--features onnx-runtime-ep-cpu/mlas` pulls it
-    # in, and that build is a research reference, never a shipped artifact.
-    "crates/mlas-sys",
 ]
 
-# Bare `cargo build`/`cargo test` operate on this set only. No member's default
-# features compile the vendored MLAS C++/asm, so this set builds with no C++
-# toolchain; `--features onnx-runtime-ep-cpu/mlas` is what requires one.
+# Bare `cargo build`/`cargo test` operate on this set only.
 default-members = [
     "crates/onnx-genai",
     "crates/onnx-genai-preprocess",
@@ -242,7 +235,6 @@ onnx-runtime-quantization = { path = "crates/onnx-runtime-quantization", version
 onnx-runtime-ep-api = { path = "crates/onnx-runtime-ep-api", version = "=0.1.0-dev.6" }
 onnx-runtime-ep-cpu = { path = "crates/onnx-runtime-ep-cpu", version = "=0.1.0-dev.6" }
 onnx-runtime-operator-selection = { path = "crates/onnx-runtime-operator-selection", version = "=0.1.0-dev.6" }
-mlas-sys = { path = "crates/mlas-sys", version = "=0.1.0-dev.6" }
 onnx-runtime-ep-cuda = { path = "crates/onnx-runtime-ep-cuda", version = "=0.1.0-dev.6" }
 onnx-runtime-cost-model = { path = "crates/onnx-runtime-cost-model", version = "=0.1.0-dev.6" }
 onnx-runtime-eager = { path = "crates/onnx-runtime-eager", version = "=0.1.0-dev.6" }

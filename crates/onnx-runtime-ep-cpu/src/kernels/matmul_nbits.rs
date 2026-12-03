@@ -9,23 +9,17 @@
 //! dot product on x86, or an opt-in ARM dot-product int4 GEMV on aarch64. Other
 //! int4 accuracy-level-4 shapes keep the weights in int8 and quantize each
 //! activation into int8 per K-block (matching ORT/MLAS CompInt8).
-//! `weight_prepacked=1` accepts the host-specific buffer produced by
-//! `MlasQNBitGemmPackQuantBData`, avoiding the standard-layout-to-MLAS repack.
+//! Only standard ONNX wire-layout weights are accepted.
 //! The 2-bit path decodes packed weights directly inside its f32 GEMV/GEMM,
 //! while the default int4 path dequantizes to f32. The 8-bit correctness path
 //! uses the same affine dequantization with one uint8 weight and optional uint8
 //! zero point per block.
 
-#[cfg(feature = "mlas")]
-use std::borrow::Cow;
 use std::cell::Cell;
-#[cfg(feature = "mlas")]
-use std::collections::HashMap;
+
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(feature = "mlas")]
-use std::sync::{Mutex, Weak};
 
 use onnx_runtime_ep_api::{
     EpError, Kernel, KernelFactory, LazyWeightBoundary, Result, TensorMetadata, TensorMut,
@@ -54,29 +48,12 @@ use crate::strided::numel;
 use crate::{CpuMemoryResources, DerivedWeightMemory};
 use floating_workspace::FloatingWorkspace;
 
-/// Temporary, opt-in per-phase timers for the f16-activation MatMulNBits decode
-/// path, gated by `ONNX_GENAI_PROFILE_MM=1`. Zero-cost when unset (one cached
-/// bool load, no `Instant::now`). Splits a MatMulNBits call into: activation
-/// widen (f16->f32), the MLAS SQNBit GEMV, and output narrow (f32->f16), so the
-/// int4 GEMV cost can be separated from the per-op activation conversion.
+/// Opt-in native weight-preparation timing, gated by `ONNX_GENAI_PROFILE_MM=1`.
 mod mm_profile {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
 
-    static WIDEN_NS: AtomicU64 = AtomicU64::new(0);
-    // MLAS-only phase counters are retained for ONNX_GENAI_PROFILE_MM=1.
-    #[cfg(feature = "mlas")]
-    static GEMV_NS: AtomicU64 = AtomicU64::new(0);
-    #[cfg(feature = "mlas")]
-    static NARROW_NS: AtomicU64 = AtomicU64::new(0);
-    #[cfg(feature = "mlas")]
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    // One-time constant-weight repack/dequant done on the first execution of
-    // each MatMulNBits node (the `dequantize_weight` int4->f32 expansion for the
-    // non-MLAS hand path, or `build_mlas_*` for the MLAS path). This is the
-    // lazy O(weight-bytes) work that dominates the native load/init fixed cost;
-    // gated by the same `ONNX_GENAI_PROFILE_MM=1` switch.
     static PREPACK_NS: AtomicU64 = AtomicU64::new(0);
     static PREPACK_CALLS: AtomicU64 = AtomicU64::new(0);
     static PREPACK_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -91,47 +68,6 @@ mod mm_profile {
         })
     }
 
-    /// Time `f`, adding the elapsed nanoseconds to `bucket` when profiling is on.
-    #[inline]
-    fn timed<T>(bucket: &AtomicU64, f: impl FnOnce() -> T) -> T {
-        if !enabled() {
-            return f();
-        }
-        let start = Instant::now();
-        let out = f();
-        bucket.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        out
-    }
-
-    pub fn time_widen<T>(f: impl FnOnce() -> T) -> T {
-        timed(&WIDEN_NS, f)
-    }
-    #[cfg(feature = "mlas")]
-    pub fn time_gemv<T>(f: impl FnOnce() -> T) -> T {
-        timed(&GEMV_NS, f)
-    }
-
-    /// The default build shares the NT prefill call site with MLAS but has no
-    /// reporter for the `gemv` phase — [`tick`] is the MLAS f16 decode split —
-    /// so this is a pass-through rather than a counter nothing ever prints. It
-    /// exists so the shared call site stays `cfg`-free; the phase that carries
-    /// the default build's story (`dequant-nk` vs `dequant-kn`) is reported by
-    /// [`time_prepack`], which is not gated.
-    #[cfg(not(feature = "mlas"))]
-    #[inline]
-    pub fn time_gemv<T>(f: impl FnOnce() -> T) -> T {
-        f()
-    }
-    #[cfg(feature = "mlas")]
-    pub fn time_narrow<T>(f: impl FnOnce() -> T) -> T {
-        timed(&NARROW_NS, f)
-    }
-
-    /// Time one constant-weight one-time repack/dequant (`build_mlas_*` or
-    /// `dequantize_weight`), tagged with a `phase` label and its `weight_bytes`
-    /// (standard-layout `B` size). Every call emits the running total to stderr
-    /// so a harness can read the last line to get the whole model's one-time
-    /// prepack/dequant cost and its share of load time.
     pub fn time_prepack<T>(phase: &'static str, weight_bytes: usize, f: impl FnOnce() -> T) -> T {
         if !enabled() {
             return f();
@@ -151,60 +87,12 @@ mod mm_profile {
         );
         out
     }
-
-    /// Record one MatMulNBits call and, every 512 calls, emit the running split
-    /// to stderr so the harness can tail the final line.
-    #[cfg(feature = "mlas")]
-    pub fn tick() {
-        if !enabled() {
-            return;
-        }
-        let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-        if calls.is_multiple_of(512) {
-            let widen = WIDEN_NS.load(Ordering::Relaxed) as f64 / 1e6;
-            let gemv = GEMV_NS.load(Ordering::Relaxed) as f64 / 1e6;
-            let narrow = NARROW_NS.load(Ordering::Relaxed) as f64 / 1e6;
-            let total = widen + gemv + narrow;
-            eprintln!(
-                "[mm_profile] calls={calls} total={total:.1}ms widen={widen:.1}ms \
-                 ({wp:.1}%) gemv={gemv:.1}ms ({gp:.1}%) narrow={narrow:.1}ms ({np:.1}%)",
-                wp = 100.0 * widen / total,
-                gp = 100.0 * gemv / total,
-                np = 100.0 * narrow / total,
-            );
-        }
-    }
 }
 
 /// Overrides the bounded M=1 decode pool size; set to `0` to use the global
 /// Rayon pool as an escape hatch.
 pub(crate) const DECODE_THREADS_ENV: &str = "ONNX_GENAI_CPU_DECODE_THREADS";
 
-/// `mlas-sys` reads the same knob to size its standalone pool. Fail the build
-/// rather than let the two names drift apart silently.
-#[cfg(feature = "mlas")]
-const _: () = {
-    const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut i = 0;
-        while i < a.len() {
-            if a[i] != b[i] {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
-    assert!(
-        bytes_eq(
-            DECODE_THREADS_ENV.as_bytes(),
-            mlas_sys::CPU_DECODE_THREADS_ENV.as_bytes()
-        ),
-        "DECODE_THREADS_ENV must match mlas_sys::CPU_DECODE_THREADS_ENV"
-    );
-};
 /// Process-local override set by first-class callers such as the CLI. Zero means
 /// no override, so the environment variable and automatic default still apply.
 static DECODE_THREADS_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
@@ -230,103 +118,6 @@ const MAX_DENSE_DECODE_THREADS: usize = 32;
 static DENSE_DECODE_POOL: OnceLock<std::result::Result<Option<rayon::ThreadPool>, String>> =
     OnceLock::new();
 
-/// Env knob for the int4 MatMulNBits hand-decode ↔ MLAS SQNBit crossover (`m`
-/// row count). MatMulNBits int4 with `m < NXRT_SQNBIT_DECODE_MIN` uses the
-/// specialized hand-written int4/int8 decode path (`int4_matmul_m1` for block-32
-/// symmetric M=1, `int8_matmul` otherwise), which ties MLAS on the
-/// bandwidth-bound M=1 decode while avoiding int8 activation rounding; `m` at or
-/// above the threshold routes to MLAS `MlasQNBitGemmBatch`, whose cache-tiled
-/// kernels win prefill by 6--9x.
-#[cfg(feature = "mlas")]
-const SQNBIT_DECODE_MIN_ENV: &str = "NXRT_SQNBIT_DECODE_MIN";
-
-/// Basis for the topology-derived int4 MatMulNBits hand-decode ↔ MLAS crossover.
-/// Measurements on Sapphire Rapids (Xeon 8480C) found:
-///
-/// * Isolated GEMV microbench (`matmulnbits_mlas_perf`, weights L3-resident)
-///   reports MLAS int4 M=1 ~1.7--1.9x faster, but that is a cache artifact.
-/// * Cold, DRAM-streamed full-decode-step microbench
-///   (`matmulnbits_mlas_decode_step`, one distinct 3.5 GB weight set per token,
-///   32 threads) has the hand path and MLAS CompInt8 **tie** at ~90 GB/s
-///   (~25 tok/s) for M=1 -- decode is memory-bandwidth bound, so the int4 path
-///   choice is a wash and the hand path is preferred (no int8 rounding).
-/// * End-to-end Qwen2.5-Coder-7B decode is the same (~8 tok/s) with either M=1
-///   route; the 2.3x gap vs ORT/foundry is per-op Rayon fork-join and NUMA
-///   locality, not the MatMulNBits kernel (see docs/performance/BENCH_MLAS_INT4_E2E.md).
-///
-/// The default crossover is twice the topology-derived decode worker count.
-/// That preserves `m=16` on the profiled 96-way host while scaling down on
-/// smaller machines where MLAS needs fewer rows to occupy the available cores.
-/// Override with `NXRT_SQNBIT_DECODE_MIN`.
-#[cfg(feature = "mlas")]
-static SQNBIT_DECODE_MIN: OnceLock<usize> = OnceLock::new();
-
-/// Escape hatch: set `ONNX_GENAI_CPU_MM_MLAS_NO_SHARD=1` to force the MLAS
-/// SQNBit decode GEMV back to a single full-width `multithread=true` call
-/// instead of the per-N-shard, per-worker decode-pool dispatch. MLAS's SIMD
-/// column-tiling is not bit-stable across N-partition boundaries (results can
-/// differ by ~1 ULP), so this restores byte-for-byte the pre-sharding output
-/// for A/B parity checks. Off by default (the sharded path is far faster under
-/// the persistent decode pool). Parsed once.
-#[cfg(feature = "mlas")]
-fn mlas_no_shard() -> bool {
-    static NO_SHARD: OnceLock<bool> = OnceLock::new();
-    *NO_SHARD.get_or_init(|| {
-        std::env::var("ONNX_GENAI_CPU_MM_MLAS_NO_SHARD").is_ok_and(|value| {
-            let value = value.trim();
-            !value.is_empty() && value != "0"
-        })
-    })
-}
-
-/// Override for the MLAS QNBit MatMulNBits route. `0`/`off` disables all MLAS
-/// QNBit calls; unset or `1`/`on` enables it. On non-Apple ARM64 this makes the
-/// KleidiAI-backed MLAS QNBit shard path the default for Qwen-style bits4/bits8
-/// block-128 decode; set `0` to A/B against the native KAI fallback.
-#[cfg(feature = "mlas")]
-fn mlas_qnbit_env_override() -> Option<bool> {
-    std::env::var("ONNX_GENAI_CPU_MM_MLAS_QNBIT")
-        .ok()
-        .map(|value| {
-            let value = value.trim();
-            !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("off")
-        })
-}
-
-#[cfg(feature = "mlas")]
-fn mlas_qnbit_enabled() -> bool {
-    mlas_qnbit_env_override().unwrap_or(true)
-}
-
-#[cfg(feature = "mlas")]
-fn arm64_mlas_qnbit_decode_opted_in() -> bool {
-    mlas_qnbit_env_override().unwrap_or(true)
-}
-
-#[cfg(feature = "mlas")]
-fn sqnbit_backend_forced_mlas() -> bool {
-    std::env::var("NXRT_CPU_GEMM_BACKEND")
-        .ok()
-        .is_some_and(|value| value.eq_ignore_ascii_case("mlas"))
-}
-
-/// Force the prefill (`m > 1`) MLAS SQNBit path back to the pre-fix serial
-/// loop (each per-worker shard run with MLAS `multithread=true`, one after
-/// another). The default parallel `(shard x m-row-block)` dispatch is
-/// bit-identical to this loop (`max_ulp = 0`) and ~15x faster on a busy
-/// many-core box, so this exists only as an A/B escape hatch. Off by default.
-/// Parsed once.
-#[cfg(feature = "mlas")]
-fn mlas_prefill_serial() -> bool {
-    static PREFILL_SERIAL: OnceLock<bool> = OnceLock::new();
-    *PREFILL_SERIAL.get_or_init(|| {
-        std::env::var("ONNX_GENAI_CPU_MM_MLAS_PREFILL_SERIAL").is_ok_and(|value| {
-            let value = value.trim();
-            !value.is_empty() && value != "0"
-        })
-    })
-}
-
 /// Which executor a `m > 1` prefill fan-out runs on.
 ///
 /// Shared by the native borrowed-int4 column fan-out and the MLAS shard tiling:
@@ -340,69 +131,10 @@ enum PrefillFanOut {
     Wide,
 }
 
-/// Total multiply-accumulate work above which the prefill tiling takes the
-/// wide (global Rayon) fan-out instead of the CPU task runtime.
-///
-/// The task runtime is the better executor almost everywhere here: its dispatch
-/// reaches a resident worker in ~5 us against global Rayon's 67-226 us, and it
-/// does not fight a co-resident ORT intra-op pool for cores.
-///
-/// It has one disadvantage: the runtime's pool is capped to the *physical*
-/// cores the process may use (see `task_runtime::resolve_width`), because
-/// spinning workers on SMT siblings measurably hurt the short, latency-bound
-/// strip kernels the pool mostly serves. A prefill tile is neither short nor
-/// latency-bound -- it is a multi-millisecond MLAS call whose dequantise step
-/// has enough load latency to hide that SMT siblings pay off. Measured on
-/// `gemm_nbits_llama3_8b_mlp_t512` at 32 threads, native-only: Rayon at 32
-/// threads 54.1 ms, the task runtime at its capped 16 lanes 66.8 ms, and the
-/// *same* task runtime forced to 32 lanes 54.8 ms. The gap is the cap, not the
-/// executor.
-///
-/// So the split is on work size. The threshold was chosen from a campaign that
-/// ran the tiling on the task runtime *unconditionally* -- there was no policy
-/// yet, so both columns are a real measurement of the two executors on the same
-/// cell. All at 32 threads, native/ORT paired in one process, medians of 3
-/// trials x 15 runs:
-///
-/// | cell | MACs | Rayon | task runtime | winner |
-/// |---|---|---|---|---|
-/// | `qwen3_0p6b_qkv_t8`   |  24 Mi |  2.511 ms |  0.479 ms | runtime 5.2x |
-/// | `qwen3_0p6b_mlp_t8`   |  48 Mi |  3.396 ms |  0.517 ms | runtime 6.6x |
-/// | `llama3_8b_qkv_t8`    | 192 Mi |  6.294 ms |  1.901 ms | runtime 3.3x |
-/// | `qwen3_0p6b_qkv_t128` | 384 Mi |  7.070 ms |  2.682 ms | runtime 2.6x |
-/// | `llama3_8b_mlp_t8`    | 448 Mi |  9.545 ms |  8.386 ms | runtime 1.1x |
-/// | `qwen3_0p6b_mlp_t128` | 768 Mi |  8.063 ms |  8.851 ms | Rayon 1.1x |
-/// | `qwen3_0p6b_qkv_t512` | 1.5 Gi | 12.095 ms | 12.314 ms | tie |
-/// | `llama3_8b_mlp_t128`  |   7 Gi | 35.436 ms | 37.664 ms | Rayon 1.06x |
-/// | `llama3_8b_mlp_t512`  |  28 Gi | 89.176 ms | 100.88 ms | Rayon 1.13x |
-///
-/// 512 Mi separates those two groups cleanly. The numbers here are *not* the
-/// ones in the benchmark document's phase-13 matrix and are not meant to match:
-/// that matrix measures the shipped policy, so above this threshold both of its
-/// arms run the same wide path and the difference there is noise.
-///
-/// Park latency is what makes the wide path safe above the threshold: 226 us of
-/// worst-case wake-up is 0.25% of a 90 ms fan-out, and 45% of a 0.5 ms one.
-/// Both callers are conditional -- `run_mlas_shards` on `feature = "mlas"`,
-/// `borrowed_affine_int4_matmul_prefill` on `target_arch = "x86_64"` -- so
-/// the union of those two cfgs is what keeps this alive. Silence dead code
-/// where neither applies rather than `#[cfg]`-ing the item away: the unit
-/// tests below reference it unconditionally, and gating the item forces
-/// gating the tests too, which drops the policy from aarch64 coverage.
-#[cfg_attr(not(any(feature = "mlas", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 const WIDE_PREFILL_MACS: usize = 1 << 29;
 
-/// Picks the prefill fan-out executor for `macs` of work, given the task
-/// runtime's `lanes` and global Rayon's `wide` width.
-///
-/// Split out as a pure function so the policy is testable without a machine
-/// that has SMT, and so the threshold has one place to be wrong.
-/// Its two callers are gated on different things -- `run_mlas_shards` on
-/// `feature = "mlas"` and `borrowed_affine_int4_matmul_prefill` on
-/// `target_arch = "x86_64"` -- so the union of those two cfgs is what keeps
-/// this alive. On aarch64 without MLAS both callers vanish and only the unit
-/// tests are left.
-#[cfg_attr(not(any(feature = "mlas", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 fn prefill_fan_out(macs: usize, lanes: usize, wide: usize) -> PrefillFanOut {
     // Nothing to win from the wide path when it is not actually wider; prefer
     // the runtime's cheaper dispatch.
@@ -565,7 +297,7 @@ fn prefill_column_grain(m: usize, k: usize, n: usize) -> usize {
 ///
 /// Returns a *floor* the task runtime applies to its own partition; the runtime
 /// still uses a larger grain when there are more tiles than workers.
-#[cfg_attr(not(feature = "mlas"), allow(dead_code))]
+#[allow(dead_code)]
 fn prefill_tile_grain(m: usize, n: usize, k: usize, tiles: usize) -> usize {
     if tiles == 0 {
         return 1;
@@ -577,103 +309,6 @@ fn prefill_tile_grain(m: usize, n: usize, k: usize, tiles: usize) -> usize {
     MIN_PREFILL_TASK_MACS
         .div_ceil(macs_per_tile)
         .clamp(1, tiles)
-}
-
-/// A/B escape hatch controlling the **unscoped** decode (`m == 1`, no persistent
-/// SPMD scope active) MLAS SQNBit dispatch.
-///
-/// The persistent decode pool pre-partitions a `MatMulNBits` weight into one
-/// MLAS shard per resident worker so a *scoped* decode can hand each worker a
-/// column range. A host that never enters that scope — the ORT plugin EP, any
-/// third-party runtime, or engine speculative/prefill work — inherits the shard
-/// layout anyway, and the pre-fix code ran those `W` shards *serially*, one MLAS
-/// `multithread=true` call after another, capping the GEMV at the persistent
-/// worker count no matter how many threads the host actually had. Measured on
-/// the plugin path (int4 block-32 K=N=2048 M=1, 32-vCPU EPYC): 0.376 ms that way
-/// vs 0.092 ms for a single full-width `multithread=true` call, which dispatches
-/// once to MLAS's own persistent [`mlas_sys::WorkStealingThreadPool`] — the
-/// low-overhead executor the EP already owns.
-///
-/// So when this returns `true` (the default) an unscoped `m == 1` int4 decode
-/// GEMV takes the single full-width `multithread=true` path instead of the
-/// per-worker shards, letting the EP reach its fast decode number without any
-/// caller cooperation (no `disable_persistent_decode_pool()` opt-out required).
-/// The math is byte-identical to the sharded path — row-major N-partitioning
-/// computes each output column independently, verified `max_ulp = 0` at the
-/// probe shape (see `unscoped_decode_shard_dispatch_perf`). Engine single-token
-/// decode always runs *inside* the SPMD scope, so it never takes this path and
-/// is unaffected. Set `ONNX_GENAI_CPU_MM_MLAS_UNSCOPED_DECODE_SERIAL=1` to
-/// restore the old per-worker serial-shard loop for A/B parity. Parsed once.
-#[cfg(feature = "mlas")]
-fn mlas_unscoped_decode_full_width() -> bool {
-    static UNSCOPED_FULL_WIDTH: OnceLock<bool> = OnceLock::new();
-    *UNSCOPED_FULL_WIDTH.get_or_init(|| {
-        !std::env::var("ONNX_GENAI_CPU_MM_MLAS_UNSCOPED_DECODE_SERIAL").is_ok_and(|value| {
-            let value = value.trim();
-            !value.is_empty() && value != "0"
-        })
-    })
-}
-
-/// Smallest `m` (batch·seq row count) that routes int4 MatMulNBits to MLAS
-/// SQNBit; smaller `m` uses the hand int4/int8 decode path. Parsed once from
-/// `NXRT_SQNBIT_DECODE_MIN`, defaulting to [`default_sqnbit_decode_min`].
-#[cfg(feature = "mlas")]
-fn sqnbit_decode_min() -> usize {
-    *SQNBIT_DECODE_MIN.get_or_init(|| {
-        let available = available_parallelism();
-        resolve_decode_min(
-            std::env::var(SQNBIT_DECODE_MIN_ENV).ok().as_deref(),
-            available,
-        )
-    })
-}
-
-/// Parse the SQNBit decode crossover, falling back to
-/// [`default_sqnbit_decode_min`] for absent, empty, or malformed values.
-#[cfg(feature = "mlas")]
-fn resolve_decode_min(raw: Option<&str>, available: usize) -> usize {
-    raw.and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or_else(|| default_sqnbit_decode_min(available))
-}
-
-/// Whether this host has a native int8 dot-product instruction behind the hand
-/// int4/int8 `accuracy_level = 4` decode kernels.
-///
-/// The `m < sqnbit_decode_min()` short-circuit in [`Kernel::try_mlas_sqnbit`]
-/// exists because the hand decode kernels beat MLAS SQNBit CompInt8 at small
-/// `m` while also avoiding MLAS's one-time packing. That is only true where the
-/// int8 accumulation is a single instruction:
-///
-/// * x86_64 needs AVX-VNNI or AVX-512-VNNI (`vpdpbusd`). Without it the AVX2
-///   fallback emulates the dot with `vpmaddubsw` + `vpmaddwd` + widening adds,
-///   and it loses badly. Measured on an AVX2-only AMD EPYC 9V74 against ORT
-///   1.27's CPU EP, both pinned to 8 intra-op threads, int4 block-32 M=1:
-///   0.762 ms on the hand path vs 0.079 ms once MLAS SQNBit takes the node --
-///   a 9.6x regression, or 16.1x vs ORT instead of 1.9x.
-/// * aarch64 is unconditionally true: NEON is baseline on ARM64, so
-///   [`DotKernel::Neon`]/[`DotKernel::NeonDot`] always have a real dot product
-///   and the previous behaviour is preserved exactly.
-/// * Every other architecture runs the scalar `DotKernel`, which has no dot
-///   product at all, so MLAS (when present) should take the node.
-///
-/// This deliberately reads the *selected* kernel rather than probing CPUID
-/// directly, so `ONNX_GENAI_CPU_DOT_KERNEL`-style overrides and the test
-/// harness stay consistent with what actually executes.
-#[cfg(feature = "mlas")]
-fn hand_int8_decode_has_native_dot() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        selected_dot_kernel().uses_vnni_int4_direct()
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        true
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        false
-    }
 }
 
 // This key names the immutable f32 NK slot of one node, not a process-wide
@@ -689,8 +324,6 @@ impl WeightCacheKey for NBitsDenseKey {
 }
 
 pub struct MatMulNBitsKernel {
-    #[cfg(feature = "mlas")]
-    retain_mlas_packs: bool,
     k: usize,
     n: usize,
     bits: usize,
@@ -700,14 +333,10 @@ pub struct MatMulNBitsKernel {
     /// Structural FLOPs (`2*rows*N*K`) when the activation's leading dims were
     /// static at build time; `None` otherwise (issue #995 — never fabricated).
     flops: Option<u64>,
-    weight_prepacked: bool,
     constant_inputs: [bool; 5],
     dense_weights: Arc<WeightCache<NBitsDenseKey>>,
     weight_memory: DerivedWeightMemory,
     native_packs: Arc<NativePackCaches>,
-    /// Node-local reference layouts, shared only through constant-state adoption.
-    #[cfg(feature = "mlas")]
-    mlas_caches: Arc<MlasPackedCaches>,
 }
 
 /// One node's native layout slots and cold-fill gate. Shape variants share
@@ -746,480 +375,16 @@ struct NBitsWeightParameters {
     bits: usize,
     block_size: usize,
     accuracy_level: i64,
-    weight_prepacked: bool,
     constant_inputs: [bool; 5],
     dense_byte_limit: usize,
-    #[cfg(feature = "mlas")]
-    retain_mlas_packs: bool,
 }
 struct SharedNBitsWeightState {
     caches: Arc<NativePackCaches>,
-    #[cfg(feature = "mlas")]
-    mlas_caches: Arc<MlasPackedCaches>,
+
     dense_weights: Arc<WeightCache<NBitsDenseKey>>,
     memory: DerivedWeightMemory,
     parameters: NBitsWeightParameters,
 }
-
-/// One contiguous output-column shard of an MLAS SQNBit-packed weight: columns
-/// `start .. start + len` of the `[m, N]` output, prepacked so a single decode
-/// worker can compute them independently of the other shards.
-#[cfg(feature = "mlas")]
-struct MlasShard {
-    start: usize,
-    len: usize,
-    prepared: MlasPreparedPacked,
-}
-
-#[cfg(feature = "mlas")]
-struct MlasPreparedPacked {
-    packed: mlas_sys::SQNBitPackedB,
-    workspace: Mutex<mlas_sys::SQNBitGemmWorkspace>,
-    // Packed allocation and metadata drop before their actual Host grant.
-    // Workspace/scratch is a separate ownership scope, not charged here.
-    _grant: DerivedWeightGrant,
-}
-
-#[cfg(feature = "mlas")]
-impl MlasPreparedPacked {
-    fn new(packed: mlas_sys::SQNBitPackedB, grant: DerivedWeightGrant) -> Self {
-        let mut workspace = mlas_sys::SQNBitGemmWorkspace::new();
-        workspace.reserve_for(&packed, 1);
-        Self {
-            packed,
-            workspace: Mutex::new(workspace),
-            _grant: grant,
-        }
-    }
-}
-
-#[cfg(feature = "mlas")]
-struct MlasPackFootprint {
-    packed_bytes: usize,
-    owned_bytes: usize,
-}
-
-#[cfg(feature = "mlas")]
-enum MlasInput<'a, T> {
-    Borrowed(&'a [T]),
-    Prepare(TensorView<'a>),
-}
-#[cfg(feature = "mlas")]
-impl<'a, T: Clone> MlasInput<'a, T> {
-    fn new(view: &TensorView<'a>, borrowed: Option<&'a [T]>) -> Self {
-        borrowed.map_or_else(|| Self::Prepare(*view), Self::Borrowed)
-    }
-    fn len(&self) -> usize {
-        match self {
-            Self::Borrowed(values) => values.len(),
-            Self::Prepare(view) => view.numel(),
-        }
-    }
-    fn owned_bytes(&self) -> Result<usize> {
-        match self {
-            Self::Borrowed(_) => Ok(0),
-            Self::Prepare(view) => view
-                .numel()
-                .checked_mul(std::mem::size_of::<T>())
-                .ok_or_else(|| error("MLAS input preparation byte count overflows usize")),
-        }
-    }
-    fn prepare(self, convert: impl FnOnce(&TensorView) -> Result<Vec<T>>) -> Result<Cow<'a, [T]>> {
-        match self {
-            Self::Borrowed(values) => Ok(Cow::Borrowed(values)),
-            Self::Prepare(view) => convert(&view).map(Cow::Owned),
-        }
-    }
-}
-
-/// The resolved input plan carries borrowed slices or explicit conversion work;
-/// charging and construction cannot disagree about which buffers are owned.
-#[cfg(feature = "mlas")]
-struct MlasInputPlan<'a> {
-    packed: MlasInput<'a, u8>,
-    scales: MlasInput<'a, f32>,
-    zero_points: Option<MlasInput<'a, u8>>,
-    raw_bytes: usize,
-    widen_peak: usize,
-}
-#[cfg(feature = "mlas")]
-impl<'a> MlasInputPlan<'a> {
-    fn new(
-        packed: &TensorView<'a>,
-        scales: &TensorView<'a>,
-        points: Option<&TensorView<'a>>,
-    ) -> Result<Self> {
-        // Validate the full logical input sizes/dtypes before probing borrows.
-        nbits_preparation_bytes(packed, scales, points, false)?;
-        let packed = MlasInput::new(packed, contiguous_host_slice::<u8>(packed));
-        let scale_input = MlasInput::new(
-            scales,
-            if scales.dtype == DataType::Float32 {
-                contiguous_host_slice::<f32>(scales)
-            } else {
-                None
-            },
-        );
-        let zero_points =
-            points.map(|view| MlasInput::new(view, contiguous_host_slice::<u8>(view)));
-        let overflow =
-            || error("MLAS input preparation peak overflows usize; use addressable operands");
-        let point_bytes = zero_points.as_ref().map_or(Ok(0), MlasInput::owned_bytes)?;
-        let raw_bytes = packed
-            .owned_bytes()?
-            .checked_add(scale_input.owned_bytes()?)
-            .and_then(|v| v.checked_add(point_bytes))
-            .ok_or_else(overflow)?;
-        let widen_extra = if scales.dtype == DataType::Float32 {
-            0
-        } else {
-            scales.numel().checked_mul(2).ok_or_else(overflow)?
-        };
-        let widen_peak = raw_bytes.checked_add(widen_extra).ok_or_else(overflow)?;
-        Ok(Self {
-            packed,
-            scales: scale_input,
-            zero_points,
-            raw_bytes,
-            widen_peak,
-        })
-    }
-    fn prepare(self) -> Result<MlasPreparedInputs<'a>> {
-        Ok(MlasPreparedInputs {
-            packed: self.packed.prepare(to_dense_bytes)?,
-            scales: self.scales.prepare(to_dense_compute_f32)?,
-            zero_points: self
-                .zero_points
-                .map(|input| input.prepare(to_dense_bytes))
-                .transpose()?,
-        })
-    }
-}
-#[cfg(feature = "mlas")]
-struct MlasPreparedInputs<'a> {
-    packed: Cow<'a, [u8]>,
-    scales: Cow<'a, [f32]>,
-    zero_points: Option<Cow<'a, [u8]>>,
-}
-
-/// Identity of one MLAS SQNBit packed weight, shared across the shape-keyed
-/// kernel instances of a single `MatMulNBits` node (#1056 packed dedup).
-///
-/// The executor's kernel cache is shape-keyed, so an autoregressive decoder
-/// compiles two `MatMulNBits` instances for each node -- one for prefill
-/// (`m > 1`) and one for decode (`m == 1`). Before this key each instance packed
-/// its own full copy of the same weight, so the resident packed footprint was
-/// `2x` the single-copy cost (measured: a 169-boundary model packed 169 buffers
-/// on a 1-token run and 338 on a 48-token run). Because the packed buffer is a
-/// pure function of the source weight bytes and the pack parameters, both
-/// instances may share one allocation whenever they agree on every field here:
-//////
-/// The physical Host authority is also part of admission identity: a retained
-/// allocation cannot be paid by one set of books and reused for free by another.
-/// Source encoding (wire or serialized) and scale dtype determine interpretation
-/// even when the input addresses are identical.
-///
-/// Layout identity includes source, geometry, scale dtype, serialized encoding,
-/// zero-point presence and compute type. CompInt8 bakes scales/zero points into
-/// block sums, while CompFp32 uses a different packed representation.
-///
-/// Source addresses distinguish contiguous operands inside one immutable node;
-/// noncontiguous constants use that node's explicit logical slot. The node owner
-/// bounds their lifetime. N-shard partitioning follows fixed topology and N.
-#[cfg(feature = "mlas")]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum MlasPackedSource {
-    HostAddresses {
-        weight: usize,
-        scales: usize,
-        zero_points: usize,
-    },
-    /// Noncontiguous immutable operands belong to the explicit node owner.
-    /// Dynamic operands never enter this cache; no cross-node lookup exists.
-    NodeConstant,
-}
-
-#[cfg(feature = "mlas")]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct MlasPackedKey {
-    authority: Option<onnx_runtime_memory_governor::MemoryAuthorityId>,
-    prepacked: bool,
-    scales_dtype: DataType,
-    source: MlasPackedSource,
-    n: usize,
-    k: usize,
-    bits: usize,
-    block_size: usize,
-    has_zero_points: bool,
-    comp_int8: bool,
-}
-
-#[cfg(feature = "mlas")]
-impl MlasPackedKey {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        authority: Option<onnx_runtime_memory_governor::MemoryAuthorityId>,
-        prepacked: bool,
-        scales_dtype: DataType,
-        source: MlasPackedSource,
-        n: usize,
-        k: usize,
-        bits: usize,
-        block_size: usize,
-        has_zero_points: bool,
-        comp: mlas_sys::SQNBitComputeType,
-    ) -> Self {
-        Self {
-            authority,
-            prepacked,
-            scales_dtype,
-            source,
-            n,
-            k,
-            bits,
-            block_size,
-            has_zero_points,
-            comp_int8: matches!(comp, mlas_sys::SQNBitComputeType::Int8),
-        }
-    }
-}
-
-/// One node's reference layouts and per-key cold-fill gates. Explicit constant
-/// state adoption shares this owner across activation shapes. Independent nodes
-/// and sessions never rendezvous by address, even on identical physical books.
-/// Active payload readers retain their own grants after this owner drops.
-#[cfg(feature = "mlas")]
-#[derive(Default)]
-struct MlasPackedCaches {
-    fills: Mutex<HashMap<MlasPackedKey, Weak<Mutex<()>>>>,
-    shards: Mutex<HashMap<MlasPackedKey, Arc<Vec<Option<MlasShard>>>>>,
-    packed: Mutex<HashMap<MlasPackedKey, Arc<MlasPreparedPacked>>>,
-}
-
-#[cfg(feature = "mlas")]
-impl MlasPackedCaches {
-    fn new(memory: &DerivedWeightMemory) -> Arc<Self> {
-        let caches = Arc::new(Self::default());
-        memory.register_idle_cache(&caches);
-        caches
-    }
-
-    fn shards(&self, key: &MlasPackedKey) -> Option<Arc<Vec<Option<MlasShard>>>> {
-        self.shards
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(key)
-            .cloned()
-    }
-
-    fn packed(&self, key: &MlasPackedKey) -> Option<Arc<MlasPreparedPacked>> {
-        self.packed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(key)
-            .cloned()
-    }
-
-    /// A weak per-key gate serializes only identical cold preparations. Neither
-    /// the value-map nor gate-registry mutex is held across a builder/accountant.
-    fn fill_gate(&self, key: MlasPackedKey) -> Arc<Mutex<()>> {
-        let mut fills = self
-            .fills
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        fills.retain(|_, gate| gate.strong_count() != 0);
-        if let Some(gate) = fills.get(&key).and_then(Weak::upgrade) {
-            return gate;
-        }
-        let gate = Arc::new(Mutex::new(()));
-        fills.insert(key, Arc::downgrade(&gate));
-        gate
-    }
-
-    /// Return the shared N-sharded pack for `key`, building it on a miss with
-    /// `build`. `build` runs only on a miss, so a decode instance whose prefill
-    /// sibling already packed the weight neither re-packs nor re-times it (the
-    /// pack-count halving of #1056). `build` returning `Ok(None)` means MLAS has
-    /// no kernel for the shape and nothing is cached.
-    fn get_or_build_shards(
-        &self,
-        key: MlasPackedKey,
-        build: impl FnOnce() -> Result<Option<Vec<Option<MlasShard>>>>,
-    ) -> Result<Option<Arc<Vec<Option<MlasShard>>>>> {
-        if let Some(hit) = self.shards(&key) {
-            return Ok(Some(hit));
-        }
-        let gate = self.fill_gate(key);
-        let _fill = gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(hit) = self.shards(&key) {
-            return Ok(Some(hit));
-        }
-        let Some(built) = build()? else {
-            return Ok(None);
-        };
-        let arc = Arc::new(built);
-        self.shards
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, arc.clone());
-        Ok(Some(arc))
-    }
-
-    /// Full-width analogue of [`Self::get_or_build_shards`].
-    fn get_or_build_packed(
-        &self,
-        key: MlasPackedKey,
-        build: impl FnOnce() -> Result<Option<MlasPreparedPacked>>,
-    ) -> Result<Option<Arc<MlasPreparedPacked>>> {
-        if let Some(hit) = self.packed(&key) {
-            return Ok(Some(hit));
-        }
-        let gate = self.fill_gate(key);
-        let _fill = gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(hit) = self.packed(&key) {
-            return Ok(Some(hit));
-        }
-        let Some(built) = build()? else {
-            return Ok(None);
-        };
-        let arc = Arc::new(built);
-        self.packed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, arc.clone());
-        Ok(Some(arc))
-    }
-
-    /// Exercise membership removal without revoking active readers.
-    #[cfg(test)]
-    fn remove_shards(&self, key: &MlasPackedKey) {
-        let retired = {
-            self.shards
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(key)
-        };
-        drop(retired);
-    }
-
-    #[cfg(test)]
-    fn clear(&self) {
-        let shards = {
-            std::mem::take(
-                &mut *self
-                    .shards
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            )
-        };
-        let packed = {
-            std::mem::take(
-                &mut *self
-                    .packed
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            )
-        };
-        drop(shards);
-        drop(packed);
-    }
-}
-
-#[cfg(feature = "mlas")]
-impl IdleWeightCache for MlasPackedCaches {
-    fn reclaim_idle(&self, want: usize) -> Result<usize> {
-        if want == 0 {
-            return Ok(0);
-        }
-        let mut bytes = 0usize;
-        let retired_shards: Vec<_> = {
-            let mut entries = self
-                .shards
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            entries
-                .extract_if(|_, value| {
-                    if bytes >= want || Arc::strong_count(value) != 1 {
-                        return false;
-                    }
-                    bytes = bytes.saturating_add(
-                        value
-                            .iter()
-                            .flatten()
-                            .map(|shard| shard.prepared.packed.owned_heap_bytes())
-                            .sum::<usize>(),
-                    );
-                    true
-                })
-                .collect()
-        };
-        let retired_packed: Vec<_> = {
-            let mut entries = self
-                .packed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            entries
-                .extract_if(|_, value| {
-                    if bytes >= want || Arc::strong_count(value) != 1 {
-                        return false;
-                    }
-                    bytes = bytes.saturating_add(value.packed.owned_heap_bytes());
-                    true
-                })
-                .collect()
-        };
-        // Refund callbacks may reenter the authority and either map. No state
-        // or fill-registry lock may be held while a retired payload drops.
-        drop(retired_shards);
-        drop(retired_packed);
-        Ok(bytes)
-    }
-}
-
-#[cfg(all(test, feature = "mlas"))]
-impl MatMulNBitsKernel {
-    fn cached_mlas_shards(&self) -> Option<Arc<Vec<Option<MlasShard>>>> {
-        self.mlas_caches
-            .shards
-            .lock()
-            .unwrap()
-            .values()
-            .next()
-            .cloned()
-    }
-    fn cached_mlas_packed(&self) -> Option<Arc<MlasPreparedPacked>> {
-        self.mlas_caches
-            .packed
-            .lock()
-            .unwrap()
-            .values()
-            .next()
-            .cloned()
-    }
-}
-
-/// N-tile alignment for the persistent-pool MLAS SQNBit decode shards.
-///
-/// MLAS's SQNBit M=1 GEMV kernels process output columns in fixed-width N-tiles
-/// (four columns on the x86 AVX2/AVX-512 and ARM NEON `SQ4BitGemmM1Kernel`
-/// paths). A per-worker shard boundary that splits an N-tile makes MLAS reduce
-/// that tile's block-sums through its narrower remainder path, so the column
-/// lands ~1 ULP off the full-width call -- enough to flip a razor-thin greedy
-/// argmax tie (observed on qwen3-0.6b int4 decode). Snapping every interior
-/// shard boundary to a multiple of this constant keeps every N-tile whole
-/// inside one shard, so each shard reproduces the full-width tiling exactly and
-/// the concatenated decode output is bit-identical to the unsharded path.
-///
-/// `16` is a safe multiple of the 4-wide SQNBit M=1 N-tile on every supported
-/// ISA (all such tiles are powers of two <= 16, so they divide 16); the tiny
-/// (< 16 column) load imbalance it introduces is negligible for decode's large
-/// projection widths.
-#[cfg(feature = "mlas")]
-const MLAS_SQNBIT_DECODE_SHARD_ALIGN: usize = 16;
 
 struct Int8Weight {
     values: Vec<i8>,
@@ -1282,8 +447,7 @@ static KAI_SDOT_M1_TEST_CALLS: AtomicUsize = AtomicUsize::new(0);
 /// as that test's own failure, not as a cascade of unrelated lock errors.
 #[cfg(test)]
 static DISPATCH_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-#[cfg(all(test, feature = "mlas"))]
-static MLAS_SQNBIT_TEST_CALLS: AtomicUsize = AtomicUsize::new(0);
+
 /// Counts entries to the register-blocked int4 decode kernel, so a test can
 /// assert the `accuracy_level = 0` default actually *reaches* it. #1104 added
 /// the kernel behind a default-off toggle and nothing asserted which route
@@ -1557,18 +721,8 @@ struct BorrowedInt4<'a> {
     zero_points: Option<&'a [u8]>,
 }
 impl<'a> BorrowedInt4<'a> {
-    fn new(
-        kernel: &MatMulNBitsKernel,
-        inputs: &[TensorView<'a>],
-        can_prepack: bool,
-    ) -> Option<Self> {
-        if kernel.bits != 4
-            || kernel.accuracy_level != 0
-            || kernel.weight_prepacked
-            || optional_input(inputs, 4).is_some()
-            || kernel
-                .mlas_sqnbit_owns_fp32_compute(can_prepack, optional_input(inputs, 3).is_some())
-        {
+    fn new(kernel: &MatMulNBitsKernel, inputs: &[TensorView<'a>]) -> Option<Self> {
+        if kernel.bits != 4 || kernel.accuracy_level != 0 || optional_input(inputs, 4).is_some() {
             return None;
         }
         Some(Self {
@@ -1809,16 +963,10 @@ impl KernelFactory for MatMulNBitsFactory {
             )));
         }
         let weight_prepacked = optional_int_attr(node, "weight_prepacked")?.unwrap_or(0);
-        if !matches!(weight_prepacked, 0 | 1) {
+        if weight_prepacked != 0 {
             return Err(error(format!(
-                "weight_prepacked must be 0 (standard ONNX layout) or 1 (MLAS SQNBit packed layout), got {weight_prepacked}"
+                "weight_prepacked must be 0 (standard ONNX wire layout), got {weight_prepacked}; external packed weights are unsupported by the CPU EP, so export standard MatMulNBits weights"
             )));
-        }
-        #[cfg(not(feature = "mlas"))]
-        if weight_prepacked == 1 {
-            return Err(error(
-                "weight_prepacked=1 requires the onnx-runtime-ep-cpu 'mlas' feature",
-            ));
         }
         let block_size = required_positive_attr(node, "block_size")?;
         if block_size < 16 || !block_size.is_power_of_two() {
@@ -1842,8 +990,6 @@ impl KernelFactory for MatMulNBitsFactory {
         let flops = super::flops::matmul_nbits_flops(rows, n as u64, k as u64);
 
         Ok(Box::new(MatMulNBitsKernel {
-            #[cfg(feature = "mlas")]
-            retain_mlas_packs: self.resources.cache_retention().is_admitted(),
             k,
             n,
             bits: bits as usize,
@@ -1854,7 +1000,6 @@ impl KernelFactory for MatMulNBitsFactory {
                 .and_then(|attr| attr.as_int())
                 == Some(1),
             flops,
-            weight_prepacked: weight_prepacked == 1,
             constant_inputs: [false; 5],
             dense_weights: Arc::new(WeightCache::new(
                 self.resources.weight_memory().clone(),
@@ -1866,8 +1011,6 @@ impl KernelFactory for MatMulNBitsFactory {
             )),
             weight_memory: self.resources.weight_memory().clone(),
             native_packs: Arc::new(NativePackCaches::new(self.resources.weight_memory())),
-            #[cfg(feature = "mlas")]
-            mlas_caches: MlasPackedCaches::new(self.resources.weight_memory()),
         }))
     }
 }
@@ -1883,8 +1026,7 @@ impl Kernel for MatMulNBitsKernel {
         let parameters = self.shareable_weight_parameters()?;
         Some(Arc::new(SharedNBitsWeightState {
             caches: self.native_packs.clone(),
-            #[cfg(feature = "mlas")]
-            mlas_caches: self.mlas_caches.clone(),
+
             dense_weights: self.dense_weights.clone(),
             memory: self.weight_memory.clone(),
             parameters,
@@ -1907,10 +1049,7 @@ impl Kernel for MatMulNBitsKernel {
             ));
         }
         self.native_packs = shared.caches.clone();
-        #[cfg(feature = "mlas")]
-        {
-            self.mlas_caches = shared.mlas_caches.clone();
-        }
+
         self.dense_weights = shared.dense_weights.clone();
         Ok(true)
     }
@@ -2060,45 +1199,7 @@ impl MatMulNBitsKernel {
                 )));
             }
         }
-        if self.weight_prepacked {
-            #[cfg(feature = "mlas")]
-            {
-                if group_indices.is_some() {
-                    return Err(error(
-                        "weight_prepacked=1 does not support g_idx because MLAS SQNBit packed weights use contiguous K blocks",
-                    ));
-                }
-                let comp = self.mlas_compute_type();
-                let expected = mlas_sys::sqnbit_packed_b_size(
-                    self.n,
-                    self.k,
-                    self.bits,
-                    self.block_size,
-                    zero_points.is_some(),
-                    comp,
-                )
-                .ok_or_else(|| {
-                    error(format!(
-                        "weight_prepacked=1 is unavailable for bits={}, block_size={}, accuracy_level={} on this CPU",
-                        self.bits, self.block_size, self.accuracy_level
-                    ))
-                })?;
-                let actual = numel(inputs[1].shape);
-                if actual != expected {
-                    return Err(error(format!(
-                        "prepacked B must contain exactly {expected} bytes for N={}, K={}, bits={}, block_size={}, accuracy_level={}, got shape {:?} ({actual} bytes)",
-                        self.n,
-                        self.k,
-                        self.bits,
-                        self.block_size,
-                        self.accuracy_level,
-                        inputs[1].shape
-                    )));
-                }
-            }
-        } else {
-            require_shape("B", inputs[1].shape, &[self.n, k_blocks, blob_size])?;
-        }
+        require_shape("B", inputs[1].shape, &[self.n, k_blocks, blob_size])?;
 
         if prepared.output_elements == 0 {
             crate::trace::record_kernel_metrics(inputs, outputs, || 0);
@@ -2111,8 +1212,7 @@ impl MatMulNBitsKernel {
             .transpose()?;
 
         let can_prepack = prepared.can_prepack;
-        let activations =
-            mm_profile::time_widen(|| prepared.activation.read(&mut activation_lane))?;
+        let activations = prepared.activation.read(&mut activation_lane)?;
         let m = if a_shape.contains(&0) {
             0
         } else {
@@ -2285,40 +1385,8 @@ impl MatMulNBitsKernel {
                 write_compute_f32(&mut outputs[0], result)
             };
         }
-        #[cfg(feature = "mlas")]
-        {
-            let routed = match self.try_mlas_sqnbit(
-                &inputs[1],
-                &inputs[2],
-                zero_points,
-                group_indices,
-                can_prepack,
-                activations,
-                m,
-                bias,
-                result,
-            ) {
-                Ok(routed) => routed,
-                // Standard wire weights retain their native streaming fallback.
-                // Capacity does not become a cached "unsupported" verdict;
-                // serialized MLAS inputs cannot use the wire decoder.
-                Err(EpError::Memory(
-                    onnx_runtime_memory_api::MemoryError::TierExhausted { .. }
-                    | onnx_runtime_memory_api::MemoryError::CapacityUnavailable { .. },
-                )) if !self.weight_prepacked => None,
-                Err(failure) => return Err(failure),
-            };
-            if routed.is_some() {
-                let out = if direct_result {
-                    Ok(())
-                } else {
-                    mm_profile::time_narrow(|| write_compute_f32(&mut outputs[0], result))
-                };
-                mm_profile::tick();
-                return out;
-            }
-        }
-        if self.bits == 2 && !self.weight_prepacked && group_indices.is_none() {
+
+        if self.bits == 2 && group_indices.is_none() {
             let operand =
                 self.resolve_nbits_operand(&inputs[1], &inputs[2], zero_points, can_prepack)?;
             let packed_weight = operand.view();
@@ -2416,7 +1484,6 @@ impl MatMulNBitsKernel {
         } else if self.bits == 4
             && self.accuracy_level == 4
             && group_indices.is_none()
-            && !self.weight_prepacked
             && m <= INT4_NIBBLE_MAX_ROWS
             && !dot_kernel.uses_vnni_int4_direct()
             && int4_nibble::supported(self.block_size)
@@ -2756,7 +1823,7 @@ impl MatMulNBitsKernel {
     fn shareable_weight_parameters(&self) -> Option<NBitsWeightParameters> {
         // Optional dynamic metadata still prevents retention at execute's
         // can_prepack gate. No mutable operand can fill these shared slots.
-        if !self.constant_inputs[1] || !self.constant_inputs[2] || self.weight_prepacked {
+        if !self.constant_inputs[1] || !self.constant_inputs[2] {
             return None;
         }
         Some(NBitsWeightParameters {
@@ -2765,11 +1832,8 @@ impl MatMulNBitsKernel {
             bits: self.bits,
             block_size: self.block_size,
             accuracy_level: self.accuracy_level,
-            weight_prepacked: self.weight_prepacked,
             constant_inputs: self.constant_inputs,
             dense_byte_limit: self.dense_weights.byte_limit(),
-            #[cfg(feature = "mlas")]
-            retain_mlas_packs: self.retain_mlas_packs,
         })
     }
 
@@ -2992,282 +2056,6 @@ impl MatMulNBitsKernel {
         Ok(ran)
     }
 
-    /// Route the blockwise-quantized MatMul through MLAS's `MlasQNBitGemmBatch`
-    /// when the `mlas` feature is on, the backend resolves to
-    /// [`CpuBackend::Mlas`], and the case is one MLAS supports. Returns
-    /// `Ok(Some(()))` when it filled `result` (the caller writes output and
-    /// returns), or `Ok(None)` to signal a fall back to the hand-written paths.
-    ///
-    /// Fallback cases (return `Ok(None)`): the decode regime (`m` below the
-    /// crossover [`sqnbit_decode_min`]) when the hand path is a *fast*
-    /// specialized int4/int8 route (`bits == 4 && accuracy_level == 4`), which
-    /// ties MLAS on bandwidth-bound M=1 while avoiding int8 activation rounding;
-    /// `accuracy_level == 4` when the resolved [`CpuBackend`] is not MLAS (its
-    /// hand int8 path owns MatMulNBits and matches ORT's CompInt8 numerics);
-    /// `bits != 4` (2-bit is owned by the direct packed hand kernels); `g_idx`
-    /// is present (MLAS SQNBit has no per-row group indices); or MLAS reports no
-    /// kernel is available for this shape on the host. A case whose hand path
-    /// would instead fall to the slow full-f32-dequant GEMV (any
-    /// `accuracy_level != 4`, e.g. the `accuracy_level = 0` "implementation's
-    /// choice" that Foundry `cuda-gpu` int4 exports emit) is **not** dropped
-    /// here: MLAS SQNBit (CompFp32) beats a dequantize-then-GEMM there, matching
-    /// how ORT/onnxruntime-genai run those models. Bias, when present, is added
-    /// by MLAS itself, so the caller's post-loop bias add is skipped on this
-    /// path.
-    /// Whether MLAS SQNBit's CompFp32 kernels own this `accuracy_level = 0`
-    /// int4 node, so [`Kernel::execute`] must not short-circuit into the
-    /// borrowed hand path first.
-    ///
-    /// The borrowed zero-copy int4 path (#979) fixed a memory regression (it
-    /// avoids the ~8x resident f32 `weight_nk` expansion), but it also became
-    /// the *first* branch in `execute`, which silently made the intended
-    /// `accuracy_level = 0` -> MLAS CompFp32 route unreachable: `try_mlas_sqnbit`
-    /// is only consulted after it. On x86_64 the borrowed path has no SIMD
-    /// kernel at all (the vectorized block dot is `cfg(target_arch = "aarch64")`),
-    /// so every `bits=4, accuracy_level=0` node ran a scalar nibble-unpack GEMV
-    /// -- measured 29x-303x slower than ONNX Runtime's CPU EP on the same graph.
-    ///
-    /// MLAS keeps ownership only when it can pack the weight **once**:
-    /// `can_prepack` means B/scales/zero-points are graph constants, so the
-    /// packed buffer is built on the first call and cached for the session. With
-    /// non-constant (dynamic) weights MLAS would repack on every call, which the
-    /// borrowed path avoids entirely, so ownership stays with the borrowed path
-    /// there. `sqnbit_packed_b_size` is MLAS's own "do I have a kernel for this
-    /// shape on this CPU" probe; when it says no, the borrowed path remains the
-    /// fallback.
-    ///
-    /// Finally, the packed buffer is a session-lifetime resident allocation
-    /// (~2x the int4 bytes) held beside the mapped weight, so the memory-strategy
-    /// plan governs it exactly like the resident f32 cache (#987): when the plan
-    /// declines it (over budget), the kernel’s captured retention verdict is `false`
-    /// and ownership is refused so the borrowed zero-copy path stays reachable.
-    #[cfg(feature = "mlas")]
-    fn mlas_sqnbit_owns_fp32_compute(&self, can_prepack: bool, has_zero_points: bool) -> bool {
-        mlas_qnbit_enabled()
-            && self.retain_mlas_packs
-            && can_prepack
-            && mlas_sys::sqnbit_packed_b_size(
-                self.n,
-                self.k,
-                self.bits,
-                self.block_size,
-                has_zero_points,
-                self.mlas_compute_type(),
-            )
-            .is_some()
-    }
-
-    /// Without the vendored MLAS there is no SQNBit kernel to defer to, so the
-    /// borrowed int4 path always owns `accuracy_level = 0`.
-    #[cfg(not(feature = "mlas"))]
-    fn mlas_sqnbit_owns_fp32_compute(&self, _can_prepack: bool, _has_zero_points: bool) -> bool {
-        false
-    }
-
-    #[cfg(feature = "mlas")]
-    #[allow(clippy::too_many_arguments)]
-    fn try_mlas_sqnbit(
-        &self,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-        group_indices: Option<&TensorView>,
-        can_prepack: bool,
-        activations: &[f32],
-        m: usize,
-        bias: Option<&[f32]>,
-        result: &mut [f32],
-    ) -> Result<Option<()>> {
-        use crate::backend::CpuBackend;
-
-        if !mlas_qnbit_enabled() {
-            return Ok(None);
-        }
-
-        let comp = self.mlas_compute_type();
-
-        if self.weight_prepacked {
-            if matches!(comp, mlas_sys::SQNBitComputeType::Int8)
-                && m == 1
-                && zero_points.is_some()
-                && !host_supports_mlas_sqnbit_m1_asym_int8()
-            {
-                return Err(error(
-                    "weight_prepacked=1 asymmetric CompInt8 M=1 is unavailable on this CPU because its MLAS kernel is not numerically correct",
-                ));
-            }
-
-            let packed_weight = if can_prepack {
-                self.shared_mlas_prepacked(packed, scales, zero_points, comp)?
-            } else {
-                self.build_mlas_prepacked(packed, scales, zero_points, comp)?
-                    .map(Arc::new)
-            };
-            let packed_weight = packed_weight.ok_or_else(|| {
-                error(format!(
-                    "weight_prepacked=1 is unavailable for bits={}, block_size={}, accuracy_level={} on this CPU",
-                    self.bits, self.block_size, self.accuracy_level
-                ))
-            })?;
-            #[cfg(all(test, feature = "mlas"))]
-            MLAS_SQNBIT_TEST_CALLS.fetch_add(1, Ordering::Relaxed);
-            mm_profile::time_gemv(|| {
-                self.run_mlas_prepared(&packed_weight, m, activations, bias, result, true)
-            })?;
-            return Ok(Some(()));
-        }
-
-        // Cross-CPU correctness guard: MLAS's AVX2 M=1 CompInt8 SQNBit kernel
-        // with a zero point (`SQ4BitGemmM1Kernel_CompInt8_avx2`, all block sizes)
-        // is numerically broken -- it disagrees with the reference by ~46% on
-        // asymmetric int4 (verified under Intel SDE `-hsw`; the AVX-512 M=1 and
-        // every AVX2 M>1 kernel are correct). The `sqnbit_decode_min() >= 2`
-        // crossover below also keeps the default M=1 decode on the hand int8
-        // kernel, but an operator lowering `NXRT_SQNBIT_DECODE_MIN` to <= 1 would
-        // otherwise expose the broken kernel, so refuse it explicitly here and
-        // fall back to the (correct) hand int8 path. Asymmetric = zero points
-        // present; only M=1 and only non-AVX-512 hosts are affected.
-        if matches!(comp, mlas_sys::SQNBitComputeType::Int8)
-            && m == 1
-            && zero_points.is_some()
-            && !host_supports_mlas_sqnbit_m1_asym_int8()
-        {
-            return Ok(None);
-        }
-
-        // Constant weights (the decode hot path) normally use the historical
-        // static-SPMD shards. `ONNX_GENAI_CPU_MM_MLAS_NO_SHARD=1` opts into
-        // ORT's full-width `MlasQNBitGemmBatch(..., multithread=true)` design,
-        // where MLAS dynamically partitions N tiles across its persistent
-        // work-stealing intra-op pool, for A/B profiling without changing the
-        // default until correctness and throughput are proven.
-        //
-        // #1138: an *unscoped* `m == 1` decode GEMV (no persistent SPMD scope
-        // active — the ORT plugin EP, a third-party host, or any caller that did
-        // not enter `with_decode_pool_scope`) skips the per-worker shards and
-        // takes the full-width `multithread=true` path below, dispatching once to
-        // MLAS's own persistent work-stealing pool instead of running the shards
-        // serially (which capped the GEMV at the persistent worker count). The
-        // engine's single-token decode always runs inside the SPMD scope, so it
-        // keeps the sharded fast path and is unaffected; byte-identical either
-        // way (`max_ulp = 0`). `ONNX_GENAI_CPU_MM_MLAS_UNSCOPED_DECODE_SERIAL=1`
-        // restores the old serial-shard dispatch for A/B parity.
-        let unscoped_decode_full_width =
-            m == 1 && mlas_unscoped_decode_full_width() && spmd_decode_active().is_none();
-        let use_static_shards = can_prepack && !mlas_no_shard() && !unscoped_decode_full_width;
-        // A warm map lookup cannot override numerical legality or the
-        // current call's sharded/full-width layout decision.
-        let cached_key = can_prepack.then(|| {
-            self.mlas_packed_key(packed, scales, zero_points, zero_points.is_some(), comp)
-        });
-        if use_static_shards
-            && let Some(shards) = cached_key.and_then(|key| self.mlas_caches.shards(&key))
-        {
-            #[cfg(all(test, feature = "mlas"))]
-            MLAS_SQNBIT_TEST_CALLS.fetch_add(1, Ordering::Relaxed);
-            mm_profile::time_gemv(|| self.run_mlas_shards(&shards, activations, m, bias, result));
-            return Ok(Some(()));
-        }
-        if can_prepack
-            && !use_static_shards
-            && let Some(packed_weight) = cached_key.and_then(|key| self.mlas_caches.packed(&key))
-        {
-            #[cfg(all(test, feature = "mlas"))]
-            MLAS_SQNBIT_TEST_CALLS.fetch_add(1, Ordering::Relaxed);
-            mm_profile::time_gemv(|| {
-                self.run_mlas_prepared(&packed_weight, m, activations, bias, result, true)
-            })?;
-            return Ok(Some(()));
-        }
-
-        let prefer_arm64_mlas_decode = prefer_arm64_mlas_qnbit_decode(
-            self.bits,
-            self.block_size,
-            self.accuracy_level,
-            m,
-            group_indices.is_none(),
-        );
-
-        // Cheapest gate first: outside the ARM64 QNBit/KleidiAI route, keep the
-        // fast hand int4 decode path for small `m` and avoid MLAS packing. When
-        // explicitly opted in on non-Apple ARM64, the vendored MLAS QNBit path
-        // can serve accuracy-4 qsi4/qsi8 decode with the same KleidiAI kernels
-        // ORT uses.
-        //
-        // "Fast" is a claim about the *host*, not about the source: the hand
-        // int4/int8 decode kernels are only competitive where the CPU has a
-        // native int8 dot product to dispatch to (see
-        // `hand_int8_decode_has_native_dot`). On a host without one they lose to
-        // MLAS SQNBit CompInt8 by an order of magnitude, so the short-circuit
-        // must not fire there.
-        //
-        // ...unless there is nothing to amortize MLAS's packing against.
-        // Without constant weights (`can_prepack == false`) the packed buffer
-        // cannot be cached in `mlas_shards`/`mlas_packed`, so MLAS would repack
-        // on *every* call -- measured at 55.8 ms for a 6.4 MB int4 weight
-        // (`ONNX_GENAI_PROFILE_MM=1`), against a sub-millisecond decode. Dynamic
-        // weights keep the hand path regardless of ISA; a slow kernel still
-        // beats repacking the whole weight per token.
-        let hand_decode_is_fast = self.bits == 4
-            && self.accuracy_level == 4
-            && !prefer_arm64_mlas_decode
-            && (!can_prepack || hand_int8_decode_has_native_dot());
-        if m < sqnbit_decode_min() && hand_decode_is_fast {
-            return Ok(None);
-        }
-
-        // MLAS SQNBit is a specialized blockwise-quantized kernel, distinct from
-        // the dense-f32 GEMM microkernel that `CpuBackend` selects. For
-        // `accuracy_level == 4` the fast hand int8/int4 paths own MatMulNBits and
-        // match ORT's CompInt8 numerics, so only defer to MLAS (CompInt8) when the
-        // whole GEMM backend was explicitly forced to MLAS. For every other
-        // accuracy level the hand fallback is a slow full-f32-dequant GEMV, so
-        // prefer MLAS SQNBit (CompFp32) whenever MLAS actually has a kernel --
-        // this matches ORT/onnxruntime-genai, which treat `accuracy_level` 0/1 as
-        // CompFp32 rather than dequantizing the whole weight.
-        let backend_is_mlas =
-            CpuBackend::auto_detect() == CpuBackend::Mlas || sqnbit_backend_forced_mlas();
-        let use_mlas = backend_is_mlas || self.accuracy_level != 4 || prefer_arm64_mlas_decode;
-        let supports_bits = self.bits == 4 || (prefer_arm64_mlas_decode && self.bits == 8);
-        if !supports_bits || group_indices.is_some() || !use_mlas {
-            return Ok(None);
-        }
-
-        if use_static_shards {
-            let Some(shards) = self.shared_mlas_shards(packed, scales, zero_points, comp)? else {
-                return Ok(None);
-            };
-            #[cfg(all(test, feature = "mlas"))]
-            MLAS_SQNBIT_TEST_CALLS.fetch_add(1, Ordering::Relaxed);
-            mm_profile::time_gemv(|| self.run_mlas_shards(&shards, activations, m, bias, result));
-            return Ok(Some(()));
-        }
-
-        if can_prepack {
-            let Some(packed_weight) = self.shared_mlas_packed(packed, scales, zero_points, comp)?
-            else {
-                return Ok(None);
-            };
-            #[cfg(all(test, feature = "mlas"))]
-            MLAS_SQNBIT_TEST_CALLS.fetch_add(1, Ordering::Relaxed);
-            mm_profile::time_gemv(|| {
-                self.run_mlas_prepared(&packed_weight, m, activations, bias, result, true)
-            })?;
-            return Ok(Some(()));
-        }
-
-        let owned = self.build_mlas_packed(packed, scales, zero_points, comp)?;
-        let Some(packed_weight) = owned.as_ref() else {
-            return Ok(None);
-        };
-        #[cfg(all(test, feature = "mlas"))]
-        MLAS_SQNBIT_TEST_CALLS.fetch_add(1, Ordering::Relaxed);
-        mm_profile::time_gemv(|| {
-            self.run_mlas_prepared(packed_weight, m, activations, bias, result, true)
-        })?;
-        Ok(Some(()))
-    }
-
     /// Prefill / batched (`m > 1`) fast path for the dense-dequantize fallback:
     /// dequantize the constant weight once into the natural, contiguous `Nk`
     /// (`[n, k]`) layout, cache it in the same `weight_nk` slot the `m == 1`
@@ -3323,253 +2111,12 @@ impl MatMulNBitsKernel {
         // backend may reduce f32 products differently from NN. Timed on
         // the same `gemv` phase the `Kn` route reports, so a profile taken
         // across the two routes compares like with like.
-        mm_profile::time_gemv(|| gemm.run(activations, weight_nk, result, m, self.k, self.n))?;
+        gemm.run(activations, weight_nk, result, m, self.k, self.n)?;
         #[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
         if backend == CpuBackend::Accelerate {
             tests::record_apple_nt_success();
         }
         Ok(true)
-    }
-
-    /// Run a pre-partitioned MLAS SQNBit GEMV (`self.n` split into contiguous
-    /// output-column shards, one per decode worker).
-    ///
-    /// * `m == 1` under an active persistent SPMD decode scope: broadcast the
-    ///   shards to the resident workers under one barrier -- each worker runs its
-    ///   own shard's GEMV serially (`multithread=false`), so the whole projection
-    ///   stays on the hot decode pool with no global-Rayon fork.
-    /// * Prefill (`m > 1`) with more than one live shard: issue ONE Rayon
-    ///   parallel pass over `(shard x m-row-block)` tiles, each running
-    ///   `multithread=false` on its own disjoint output window (A/B:
-    ///   `ONNX_GENAI_CPU_MM_MLAS_PREFILL_SERIAL=1` restores the old serial loop).
-    /// * A single full-width shard (no persistent pool), or `m == 1` with no
-    ///   active decode scope: one full-width `multithread=true` call. (Unscoped
-    ///   `m == 1` decode with a persistent pool built never reaches here — it
-    ///   takes the full-width fast path in [`Self::try_mlas_sqnbit`], see
-    ///   [`mlas_unscoped_decode_full_width`].)
-    ///
-    /// Row-major N-partitioning computes each output column independently of the
-    /// others, so the concatenated result is bit-identical to a single full-width
-    /// GEMV regardless of how N is split or how many workers run it.
-    #[cfg(feature = "mlas")]
-    fn run_mlas_shards(
-        &self,
-        shards: &[Option<MlasShard>],
-        activations: &[f32],
-        m: usize,
-        bias: Option<&[f32]>,
-        result: &mut [f32],
-    ) {
-        if let Some(spmd) = (m == 1).then(spmd_decode_active).flatten() {
-            spmd.dispatch_output_rows_indexed(
-                result,
-                MLAS_SQNBIT_DECODE_SHARD_ALIGN,
-                &|global_index, start, outputs| {
-                    let Some(shard) = shards.get(global_index).and_then(Option::as_ref) else {
-                        return;
-                    };
-                    debug_assert_eq!(shard.start, start);
-                    debug_assert_eq!(shard.len, outputs.len());
-                    let bias = bias.map(|bias| &bias[start..start + outputs.len()]);
-                    // m == 1: `outputs` is this shard's contiguous output row.
-                    self.run_mlas_prepared(&shard.prepared, 1, activations, bias, outputs, false)
-                        .expect("MLAS SQNBit shard GEMV must not fail");
-                },
-            );
-            return;
-        }
-        let base = result.as_mut_ptr();
-        let active = shards.iter().filter(|shard| shard.is_some()).count();
-
-        // Prefill (`m > 1`) with per-worker shards: the persistent SPMD decode
-        // pool splits N into one shard per worker so decode can hand each
-        // resident worker a column range. That partition is *wrong* for prefill
-        // if run the way decode's flat path would -- looping the shards serially
-        // and letting each one fan across the pool with MLAS's own
-        // `multithread=true` fires one global-Rayon fork/join per *narrow* shard
-        // (N / workers columns). A prefill with `W` shards then pays `W`
-        // sequential fork/joins, each spreading a sliver of work across the whole
-        // machine with poor per-tile efficiency; measured ~15x slower than a
-        // single dispatch (155 vs ~2300 GFLOP/s, Xeon 8480C, 48 shards). This is
-        // the prefill analogue of the decode fork/join cost the persistent pool
-        // removes -- so remove it the same way: issue ONE Rayon parallel pass
-        // over `(shard x m-row-block)` tiles, each running `multithread=false` on
-        // its own disjoint `[rows) x [cols)` output window. Row-major
-        // N-partitioning (with the shipped [`MLAS_SQNBIT_DECODE_SHARD_ALIGN`]
-        // boundaries) and independent M rows make every tile's outputs
-        // independent, so the concatenated result is *bit-identical* to the
-        // serial `multithread=true` loop and to a single full-width call
-        // (verified `max_ulp = 0`). Tiling M as well as N keeps every core busy
-        // when the shard count is below the host thread count, without needing a
-        // second full-width packed weight. Gated on `m > 1 && active > 1`:
-        // unscoped decode (`m == 1`, no SPMD scope) reaches the full-width fast
-        // path in `try_mlas_sqnbit` before shards are ever built, and the
-        // single-shard no-pool case keeps the original one-call path below (a
-        // single full-width `multithread=true` call is already optimal there).
-        if m > 1 && active > 1 && !mlas_prefill_serial() {
-            let n = self.n;
-            let k = self.k;
-            // Which executor this fan-out runs on, and therefore how many tiles
-            // are worth making. See [`prefill_fan_out`].
-            let lanes = crate::task_runtime::width().max(1);
-            let wide = rayon::current_num_threads().max(1);
-            let fan_out = prefill_fan_out(m.saturating_mul(n).saturating_mul(k), lanes, wide);
-            let threads = match fan_out {
-                PrefillFanOut::TaskRuntime => lanes,
-                PrefillFanOut::Wide => wide,
-            };
-            // Aim for roughly one tile per hardware thread: split each shard's M
-            // rows into enough blocks to reach `threads` tiles total.
-            let row_blocks = (threads / active).clamp(1, m);
-            let rows_per_block = m.div_ceil(row_blocks);
-            let live: Vec<&MlasShard> = shards.iter().flatten().collect();
-            let mut tiles: Vec<(usize, usize, usize)> = Vec::with_capacity(live.len() * row_blocks);
-            for (shard_index, _) in live.iter().enumerate() {
-                let mut row = 0;
-                while row < m {
-                    let rows = rows_per_block.min(m - row);
-                    tiles.push((shard_index, row, rows));
-                    row += rows;
-                }
-            }
-            let grain = prefill_tile_grain(m, n, k, tiles.len());
-            struct OutputBase(*mut f32);
-            // SAFETY: every tile writes a disjoint `[row_start, row_start+rows)`
-            // x `[shard.start, shard.start+shard.len)` window of the single
-            // `[m, n]` output, so the workers never alias.
-            unsafe impl Sync for OutputBase {}
-            let out = OutputBase(base);
-            let out = &out;
-            let live = &live;
-            let run_tile = |&(shard_index, row_start, rows): &(usize, usize, usize)| {
-                let shard = live[shard_index];
-                let bias = bias.map(|bias| &bias[shard.start..shard.start + shard.len]);
-                let activations = &activations[row_start * k..(row_start + rows) * k];
-                // SAFETY: `out.0.add(row_start * n + shard.start)` is the first
-                // element of this tile's window; the kernel writes `rows` rows at
-                // leading dimension `n`, each covering `shard.len` columns, all
-                // within `[m, n]` (`row_start + rows <= m`,
-                // `shard.start + shard.len <= n`).
-                let dst = unsafe { out.0.add(row_start * n + shard.start) };
-                unsafe {
-                    mlas_sys::sqnbit_gemm_into(
-                        &shard.prepared.packed,
-                        rows,
-                        activations,
-                        bias,
-                        dst,
-                        n,
-                        false,
-                    );
-                }
-            };
-            let tiles = &tiles;
-            match fan_out {
-                PrefillFanOut::TaskRuntime => {
-                    crate::task_runtime::for_each_range(tiles.len(), grain, |first, last| {
-                        for tile in &tiles[first..last] {
-                            run_tile(tile);
-                        }
-                    });
-                }
-                PrefillFanOut::Wide => tiles.par_iter().for_each(run_tile),
-            }
-            return;
-        }
-
-        // Single full-width shard (no persistent pool), or `m == 1` with no
-        // active decode scope: each shard writes its columns into the shared
-        // `[m, n]` output at leading dimension `self.n`, using MLAS's own tile
-        // parallelism. With a single full-width shard this is exactly the
-        // previous one-call `multithread=true` behaviour.
-        for shard in shards.iter().flatten() {
-            let bias = bias.map(|bias| &bias[shard.start..shard.start + shard.len]);
-            // SAFETY: shards own disjoint contiguous column ranges of a single
-            // [m, self.n] row-major output; `base.add(shard.start)` is the first
-            // element of this shard's columns and `(m - 1) * self.n + shard.len`
-            // stays within `result` (shard.start + shard.len <= self.n).
-            unsafe {
-                self.run_mlas_prepared_into(
-                    &shard.prepared,
-                    m,
-                    activations,
-                    bias,
-                    base.add(shard.start),
-                    self.n,
-                    true,
-                )
-                .expect("MLAS SQNBit shard GEMM must not fail");
-            }
-        }
-    }
-
-    #[cfg(feature = "mlas")]
-    fn run_mlas_prepared(
-        &self,
-        prepared: &MlasPreparedPacked,
-        m: usize,
-        activations: &[f32],
-        bias: Option<&[f32]>,
-        result: &mut [f32],
-        multithread: bool,
-    ) -> Result<()> {
-        let mut workspace = prepared
-            .workspace
-            .lock()
-            .expect("MLAS SQNBit workspace lock poisoned");
-        mlas_sys::sqnbit_gemm_with_workspace(
-            &prepared.packed,
-            m,
-            activations,
-            bias,
-            result,
-            &mut workspace,
-            multithread,
-        );
-        Ok(())
-    }
-
-    #[cfg(feature = "mlas")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn run_mlas_prepared_into(
-        &self,
-        prepared: &MlasPreparedPacked,
-        m: usize,
-        activations: &[f32],
-        bias: Option<&[f32]>,
-        result: *mut f32,
-        ldc: usize,
-        multithread: bool,
-    ) -> Result<()> {
-        let mut workspace = prepared
-            .workspace
-            .lock()
-            .expect("MLAS SQNBit workspace lock poisoned");
-        unsafe {
-            mlas_sys::sqnbit_gemm_into_with_workspace(
-                &prepared.packed,
-                m,
-                activations,
-                bias,
-                result,
-                ldc,
-                &mut workspace,
-                multithread,
-            );
-        }
-        Ok(())
-    }
-
-    /// The contiguous output-column shards `self.n` is split into for the MLAS
-    /// SQNBit decode path: one per persistent SPMD decode worker (so decode can
-    /// dispatch a shard to each resident worker), or a single full-width shard
-    /// when no persistent pool exists (preserving the one-call behaviour).
-    #[cfg(feature = "mlas")]
-    fn mlas_shard_segments(&self) -> Vec<(usize, usize)> {
-        match crate::decode_spmd::pools() {
-            Some(spmd) => spmd.output_column_segments(self.n, MLAS_SQNBIT_DECODE_SHARD_ALIGN),
-            None => vec![(0, self.n)],
-        }
     }
 
     /// Standard-layout `B` size in bytes for this node
@@ -3580,441 +2127,6 @@ impl MatMulNBitsKernel {
         let k_blocks = self.k.div_ceil(self.block_size);
         let blob_size = self.block_size * self.bits / 8;
         self.n * k_blocks * blob_size
-    }
-
-    /// A layout key inside this immutable node owner. Contiguous operands
-    /// additionally distinguish source addresses; noncontiguous constants use
-    /// the node's logical slot, preserving reuse without a global address key.
-    #[cfg(feature = "mlas")]
-    fn mlas_packed_key(
-        &self,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-        has_zero_points: bool,
-        comp: mlas_sys::SQNBitComputeType,
-    ) -> MlasPackedKey {
-        let source = (|| {
-            Some(MlasPackedSource::HostAddresses {
-                weight: contiguous_host_slice::<u8>(packed)?.as_ptr() as usize,
-                scales: contiguous_host_addr(scales)?,
-                zero_points: match zero_points {
-                    Some(view) => contiguous_host_addr(view)?,
-                    None => 0,
-                },
-            })
-        })()
-        .unwrap_or(MlasPackedSource::NodeConstant);
-        MlasPackedKey::new(
-            self.weight_memory.host_authority_id(),
-            self.weight_prepacked,
-            scales.dtype,
-            source,
-            self.n,
-            self.k,
-            self.bits,
-            self.block_size,
-            has_zero_points,
-            comp,
-        )
-    }
-
-    /// The N-sharded pack for this node, shared across its prefill and decode
-    /// kernel instances via explicit shared node state. The one-time pack
-    /// (and its `ONNX_GENAI_PROFILE_MM` timing) runs only on the *first*
-    /// instance to reach it; the sibling instance takes the cached `Arc`, so the
-    /// runtime holds one packed copy per weight instead of two. Strided
-    /// constants reuse the same owner through their logical node slot.
-    #[cfg(feature = "mlas")]
-    fn shared_mlas_shards(
-        &self,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-        comp: mlas_sys::SQNBitComputeType,
-    ) -> Result<Option<Arc<Vec<Option<MlasShard>>>>> {
-        let build = || {
-            mm_profile::time_prepack("mlas-shards", self.nbits_weight_bytes(), || {
-                self.build_mlas_shards(packed, scales, zero_points, comp)
-            })
-        };
-        let key = self.mlas_packed_key(packed, scales, zero_points, zero_points.is_some(), comp);
-        let Some(shards) = self.mlas_caches.get_or_build_shards(key, build)? else {
-            return Ok(None);
-        };
-        Ok(Some(shards))
-    }
-
-    /// Full-width analogue of [`Self::shared_mlas_shards`] for the `NO_SHARD`
-    /// A/B route.
-    #[cfg(feature = "mlas")]
-    fn shared_mlas_packed(
-        &self,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-        comp: mlas_sys::SQNBitComputeType,
-    ) -> Result<Option<Arc<MlasPreparedPacked>>> {
-        let build = || {
-            mm_profile::time_prepack("mlas-packed", self.nbits_weight_bytes(), || {
-                self.build_mlas_packed(packed, scales, zero_points, comp)
-            })
-        };
-        let key = self.mlas_packed_key(packed, scales, zero_points, zero_points.is_some(), comp);
-        let Some(prepared) = self.mlas_caches.get_or_build_packed(key, build)? else {
-            return Ok(None);
-        };
-        Ok(Some(prepared))
-    }
-
-    /// Full-width analogue of [`Self::shared_mlas_shards`] for the
-    /// `weight_prepacked=1` route (reconstructs an already-packed buffer).
-    #[cfg(feature = "mlas")]
-    fn shared_mlas_prepacked(
-        &self,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-        comp: mlas_sys::SQNBitComputeType,
-    ) -> Result<Option<Arc<MlasPreparedPacked>>> {
-        let build = || self.build_mlas_prepacked(packed, scales, zero_points, comp);
-        let key = self.mlas_packed_key(packed, scales, zero_points, zero_points.is_some(), comp);
-        let Some(prepared) = self.mlas_caches.get_or_build_packed(key, build)? else {
-            return Ok(None);
-        };
-        Ok(Some(prepared))
-    }
-
-    #[cfg(feature = "mlas")]
-    fn mlas_pack_footprint(
-        &self,
-        n: usize,
-        scale_elements: usize,
-        zero_point_elements: Option<usize>,
-        comp: mlas_sys::SQNBitComputeType,
-    ) -> Result<Option<MlasPackFootprint>> {
-        let overflow = || {
-            error(format!(
-                "MLAS packed-weight byte count overflows for K={}, N={n}, bits={}, block_size={}; use addressable weight dimensions",
-                self.k, self.bits, self.block_size
-            ))
-        };
-        if self.block_size == 0 {
-            return Err(error("MLAS packed-weight block_size must be nonzero"));
-        }
-        // Refuse unaddressable geometry before entering a vendor size query.
-        n.checked_mul(self.k).ok_or_else(overflow)?;
-        let metadata = scale_elements
-            .checked_mul(4)
-            .and_then(|v| v.checked_add(zero_point_elements.unwrap_or(0)))
-            .ok_or_else(overflow)?;
-        let Some(packed_bytes) = mlas_sys::sqnbit_packed_b_size(
-            n,
-            self.k,
-            self.bits,
-            self.block_size,
-            zero_point_elements.is_some(),
-            comp,
-        ) else {
-            return Ok(None);
-        };
-        std::alloc::Layout::from_size_align(packed_bytes, 64).map_err(|cause| error(format!("MLAS packed allocation of {packed_bytes} bytes for K={}, N={n} cannot use 64-byte alignment: {cause}; use addressable weight dimensions", self.k)))?;
-        let owned_bytes = packed_bytes.checked_add(metadata).ok_or_else(overflow)?;
-        Ok(Some(MlasPackFootprint {
-            packed_bytes,
-            owned_bytes,
-        }))
-    }
-
-    #[cfg(feature = "mlas")]
-    fn claim_mlas_build(
-        &self,
-        owned: usize,
-        raw: usize,
-        widen_peak: usize,
-    ) -> Result<DerivedWeightGrant> {
-        let peak = owned.checked_add(raw).ok_or_else(|| error("MLAS preparation peak byte count overflows usize; use addressable weight dimensions"))?.max(widen_peak);
-        match self.weight_memory.try_grant(peak)? {
-            WeightAdmission::Granted(grant) => Ok(grant),
-            WeightAdmission::Declined(reason) => Err(EpError::Memory(reason)),
-        }
-    }
-
-    #[cfg(feature = "mlas")]
-    fn funded_mlas_prepared(
-        &self,
-        packed: mlas_sys::SQNBitPackedB,
-        expected: usize,
-        grant: &mut DerivedWeightGrant,
-    ) -> Result<MlasPreparedPacked> {
-        let actual = packed.owned_heap_bytes();
-        if actual != expected {
-            return Err(error(format!(
-                "MLAS packed-weight allocation owns {actual} bytes but its admission query predicted {expected}; update the packed layout/metadata accounting before executing"
-            )));
-        }
-        Ok(MlasPreparedPacked::new(packed, grant.split_off(expected)?))
-    }
-
-    /// Pack the constant int4 weight into one MLAS SQNBit shard per entry of
-    /// [`Self::mlas_shard_segments`]. Returns `Ok(None)` when MLAS has no kernel
-    /// for this `(bits, block_size, compute_type)` on the host (any shard failing
-    /// to pack), so the caller falls back to a hand path. Empty segments (when
-    /// `N` is smaller than the worker count) map to `None` entries.
-    #[cfg(feature = "mlas")]
-    fn build_mlas_shards(
-        &self,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-        comp: mlas_sys::SQNBitComputeType,
-    ) -> Result<Option<Vec<Option<MlasShard>>>> {
-        self.build_mlas_shards_for_segments(
-            packed,
-            scales,
-            zero_points,
-            comp,
-            self.mlas_shard_segments(),
-        )
-    }
-
-    #[cfg(feature = "mlas")]
-    fn build_mlas_shards_for_segments(
-        &self,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-        comp: mlas_sys::SQNBitComputeType,
-        segments: Vec<(usize, usize)>,
-    ) -> Result<Option<Vec<Option<MlasShard>>>> {
-        let inputs = MlasInputPlan::new(packed, scales, zero_points)?;
-        if self.block_size == 0 {
-            return Err(error("MLAS shard block_size must be nonzero"));
-        }
-        let k_blocks = self.k.div_ceil(self.block_size);
-        let blob_size = self
-            .block_size
-            .checked_mul(self.bits)
-            .ok_or_else(|| error("MLAS packed block byte count overflows"))?
-            / 8;
-        let zp_blob_size = k_blocks
-            .checked_mul(self.bits)
-            .ok_or_else(|| error("MLAS zero-point row byte count overflows"))?
-            .div_ceil(8);
-        let mut footprints = Vec::with_capacity(segments.len());
-        let mut total = 0usize;
-        for &(_, len) in &segments {
-            if len == 0 {
-                footprints.push(None);
-                continue;
-            }
-            let scale_len = len
-                .checked_mul(k_blocks)
-                .ok_or_else(|| error("MLAS shard scales byte count overflows"))?;
-            let zp_len = zero_points
-                .map(|_| {
-                    len.checked_mul(zp_blob_size)
-                        .ok_or_else(|| error("MLAS shard zero-point byte count overflows"))
-                })
-                .transpose()?;
-            let Some(footprint) = self.mlas_pack_footprint(len, scale_len, zp_len, comp)? else {
-                return Ok(None);
-            };
-            total = total
-                .checked_add(footprint.owned_bytes)
-                .ok_or_else(|| error("MLAS shard preparation total byte count overflows"))?;
-            footprints.push(Some(footprint));
-        }
-        let mut grant = self.claim_mlas_build(total, inputs.raw_bytes, inputs.widen_peak)?;
-        let MlasPreparedInputs {
-            packed,
-            scales,
-            zero_points,
-        } = inputs.prepare()?;
-
-        let mut shards = Vec::with_capacity(segments.len());
-        for ((start, len), footprint) in segments.into_iter().zip(footprints) {
-            let Some(footprint) = footprint else {
-                shards.push(None);
-                continue;
-            };
-            let packed_shard =
-                &packed[start * k_blocks * blob_size..(start + len) * k_blocks * blob_size];
-            let scales_shard = &scales[start * k_blocks..(start + len) * k_blocks];
-            let zero_points_shard = zero_points
-                .as_ref()
-                .map(|zp| &zp[start * zp_blob_size..(start + len) * zp_blob_size]);
-            match mlas_sys::SQNBitPackedB::new(
-                len,
-                self.k,
-                self.bits,
-                self.block_size,
-                comp,
-                packed_shard,
-                scales_shard,
-                zero_points_shard,
-            )
-            .map_err(|source| EpError::Backend {
-                operation: "MatMulNBits MLAS packing",
-                source: Box::new(source),
-            })? {
-                Some(packed) => shards.push(Some(MlasShard {
-                    start,
-                    len,
-                    prepared: self.funded_mlas_prepared(
-                        packed,
-                        footprint.owned_bytes,
-                        &mut grant,
-                    )?,
-                })),
-                None => return Ok(None),
-            }
-        }
-        if mm_profile::enabled() {
-            eprintln!(
-                "[mlas_pack] kind=shards n={} k={} block_size={} shards={} \
-                 packed_b_size={:?} live_total={}",
-                self.n,
-                self.k,
-                self.block_size,
-                shards.iter().filter(|s| s.is_some()).count(),
-                mlas_sys::sqnbit_packed_b_size(
-                    self.n,
-                    self.k,
-                    self.bits,
-                    self.block_size,
-                    zero_points.is_some(),
-                    comp,
-                ),
-                mlas_sys::sqnbit_packed_live_bytes(),
-            );
-        }
-        Ok(Some(shards))
-    }
-
-    /// Pack the constant int4 weight into MLAS's SQNBit layout, or `None` when
-    /// MLAS has no kernel for this `(bits, block_size, compute_type)` on the
-    /// host. The ONNX `B`/scales/zero-point bytes map directly onto MLAS's pack
-    /// inputs; an absent zero point defaults to the shared int4 midpoint (8).
-    #[cfg(feature = "mlas")]
-    fn build_mlas_packed(
-        &self,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-        comp: mlas_sys::SQNBitComputeType,
-    ) -> Result<Option<MlasPreparedPacked>> {
-        let inputs = MlasInputPlan::new(packed, scales, zero_points)?;
-        let Some(footprint) = self.mlas_pack_footprint(
-            self.n,
-            inputs.scales.len(),
-            inputs.zero_points.as_ref().map(MlasInput::len),
-            comp,
-        )?
-        else {
-            return Ok(None);
-        };
-        let mut grant =
-            self.claim_mlas_build(footprint.owned_bytes, inputs.raw_bytes, inputs.widen_peak)?;
-        let MlasPreparedInputs {
-            packed,
-            scales,
-            zero_points,
-        } = inputs.prepare()?;
-        let Some(packed) = mlas_sys::SQNBitPackedB::new(
-            self.n,
-            self.k,
-            self.bits,
-            self.block_size,
-            comp,
-            &packed,
-            &scales,
-            zero_points.as_deref(),
-        )
-        .map_err(|source| EpError::Backend {
-            operation: "MatMulNBits MLAS packing",
-            source: Box::new(source),
-        })?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(self.funded_mlas_prepared(
-            packed,
-            footprint.owned_bytes,
-            &mut grant,
-        )?))
-    }
-
-    #[cfg(feature = "mlas")]
-    fn mlas_compute_type(&self) -> mlas_sys::SQNBitComputeType {
-        if self.accuracy_level == 4 {
-            mlas_sys::SQNBitComputeType::Int8
-        } else {
-            // accuracy_level is a minimum compute-precision hint. MLAS exposes
-            // fp32 and int8 SQNBit paths here, so fp16/bf16 requests are safely
-            // upgraded to fp32.
-            mlas_sys::SQNBitComputeType::Fp32
-        }
-    }
-
-    #[cfg(feature = "mlas")]
-    fn build_mlas_prepacked(
-        &self,
-        packed: &TensorView,
-        scales: &TensorView,
-        zero_points: Option<&TensorView>,
-        comp: mlas_sys::SQNBitComputeType,
-    ) -> Result<Option<MlasPreparedPacked>> {
-        let inputs = MlasInputPlan::new(packed, scales, zero_points)?;
-        let Some(footprint) = self.mlas_pack_footprint(
-            self.n,
-            inputs.scales.len(),
-            inputs.zero_points.as_ref().map(MlasInput::len),
-            comp,
-        )?
-        else {
-            return Ok(None);
-        };
-        if packed.numel() != footprint.packed_bytes {
-            return Err(error(format!(
-                "weight_prepacked=1 B has {} bytes, expected {} for K={}, N={}, bits={}, block_size={}; supply a buffer produced for this exact MLAS layout",
-                packed.numel(),
-                footprint.packed_bytes,
-                self.k,
-                self.n,
-                self.bits,
-                self.block_size
-            )));
-        }
-        let mut grant =
-            self.claim_mlas_build(footprint.owned_bytes, inputs.raw_bytes, inputs.widen_peak)?;
-        let MlasPreparedInputs {
-            packed,
-            scales,
-            zero_points,
-        } = inputs.prepare()?;
-        let Some(packed) = mlas_sys::SQNBitPackedB::from_prepacked(
-            self.n,
-            self.k,
-            self.bits,
-            self.block_size,
-            comp,
-            &packed,
-            &scales,
-            zero_points.as_deref(),
-        )
-        .map_err(|source| EpError::Backend {
-            operation: "MatMulNBits MLAS packing",
-            source: Box::new(source),
-        })?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(self.funded_mlas_prepared(
-            packed,
-            footprint.owned_bytes,
-            &mut grant,
-        )?))
     }
 
     fn prepack_int8_weight(
@@ -4448,7 +2560,7 @@ fn default_persistent_architecture_cap() -> Option<usize> {
 /// are initialized lazily and retain their initial size for the process lifetime.
 ///
 /// When an explicit budget is set, native CPU EP initialization also bounds the
-/// global (prefill/MLAS) Rayon pool and, on Linux, the process CPU affinity to
+/// global (native prefill) Rayon pool and, on Linux, the process CPU affinity to
 /// the budget (see [`bound_process_to_decode_budget`]), so the budget governs
 /// the whole engine -- not just the steady-decode SPMD pool.
 pub fn set_decode_thread_budget(threads: Option<usize>) -> std::result::Result<(), &'static str> {
@@ -4456,16 +2568,6 @@ pub fn set_decode_thread_budget(threads: Option<usize>) -> std::result::Result<(
         return Err("CPU decode thread budget must be greater than zero");
     }
     DECODE_THREADS_OVERRIDE.store(threads.unwrap_or(0), Ordering::Release);
-    // The standalone MLAS pool sits below this crate and cannot read
-    // `DECODE_THREADS_OVERRIDE`, so forward the budget explicitly. Without this
-    // the budget would only reach dense `MlasGemmBatch` work on Linux, and only
-    // indirectly, via the affinity mask shrinking `available_parallelism`.
-    //
-    // Forwarded after the store because the two layers reject exactly the same
-    // input (`Some(0)`, already rejected above), so this call cannot fail and
-    // the two budgets cannot diverge. Keep that invariant if either guard grows.
-    #[cfg(feature = "mlas")]
-    mlas_sys::set_pool_thread_budget(threads)?;
     Ok(())
 }
 
@@ -4512,13 +2614,7 @@ pub fn nbits_decode_f32_retention_candidate(
     k: usize,
     has_zero_points: bool,
     has_g_idx: bool,
-    weight_prepacked: bool,
 ) -> bool {
-    // Prepacked MLAS SQNBit weights are never expanded to f32; they take the
-    // dedicated packed path (or are rejected). Not the f32 cache.
-    if weight_prepacked {
-        return false;
-    }
     let dot_kernel = selected_dot_kernel();
     // (A) borrowed_affine_int4 on-the-fly path: bits==4, accuracy_level==0,
     // no g_idx, symmetric OR asymmetric. Dequantizes per call, no resident
@@ -4537,22 +2633,7 @@ pub fn nbits_decode_f32_retention_candidate(
     }
     // (B) MLAS SQNBit path (feature-gated). When present and the shape is
     // supported it consumes the packed weight directly, never the f32 cache.
-    #[cfg(feature = "mlas")]
-    {
-        if !has_g_idx && mlas_qnbit_enabled() {
-            let comp = if accuracy_level == 4 {
-                mlas_sys::SQNBitComputeType::Int8
-            } else {
-                mlas_sys::SQNBitComputeType::Fp32
-            };
-            if mlas_sys::sqnbit_packed_b_size(n, k, bits, block_size, has_zero_points, comp)
-                .is_some()
-            {
-                return false;
-            }
-        }
-    }
-    #[cfg(not(feature = "mlas"))]
+
     {
         let _ = (n, k);
     }
@@ -4580,128 +2661,15 @@ pub fn nbits_decode_f32_retention_candidate(
     true
 }
 
-/// How many resident copies of each MLAS SQNBit packed buffer the CPU decode
-/// runtime holds over a session.
-///
-/// The executor's kernel cache is **shape-keyed** (`KernelKey { node, shapes }`
-/// in `onnx-runtime-session/src/executor/kernel_cache.rs`): a `MatMulNBits`
-/// kernel is compiled and cached *per distinct resolved activation shape*. An
-/// autoregressive decoder presents exactly two activation shapes to each such
-/// node -- the prefill shape (`m == prompt_len`) and the decode shape
-/// (`m == 1`) -- so it compiles **two** kernel instances.
-///
-/// Before #1056 each instance packed its own full copy of the weight into its
-/// own `mlas_shards` `OnceLock`, so a session held **two** copies (measured on
-/// `qwen05b-symzp`, 169 weight boundaries: a 1-token run packed 169 buffers, a
-/// multi-token run 338 = 2x169). #1056 makes the packed buffer **shared per
-/// weight**. Shape variants now obtain that reuse through the executor's
-/// explicit node constant-state adoption of [`MlasPackedCaches`], rather than
-/// a process-global identity lookup. The first instance packs once and its
-/// adopted sibling takes the same `Arc`. The session holds **one**
-/// copy per weight, and `sqnbit_packed_live_bytes` reflects that (the
-/// multi-token run packs the *same* count as the 1-token run).
-///
-/// This multiplier is therefore `1`: the accounting states the true single
-/// resident copy so the memory plan's prediction equals what the kernels
-/// actually retain. Keeping it as a named constant (rather than dropping the
-/// factor) documents that the shape-keyed duplication is intentionally
-/// deduplicated to one, and keeps the accounting and the allocation in lockstep
-/// -- change the sharing and this must change with it.
-#[cfg(feature = "mlas")]
-const MLAS_PACKED_DECODE_INSTANTIATIONS: u64 = 1;
-
-/// Bytes the owned scale (and optional zero-point) copies retained by a single
-/// [`mlas_sys::SQNBitPackedB`] add on top of the packed buffer.
-///
-/// MLAS's `Fp32` pack keeps its own `f32` scale copy and, for an asymmetric
-/// weight, a `u8` zero-point copy, so the durable heap of one packed buffer is
-/// `packed + scales (+ zero_points)`, not `packed` alone. The layout matches the
-/// ONNX initializer shapes the kernel feeds `SQNBitPackedB::new`: scales are
-/// `[N, ceil(K / block_size)]` `f32`, and int4 zero points are
-/// `[N, ceil(ceil(K / block_size) / 2)]` `u8`. Summed over the N-sharded packs
-/// this is exact (the shards split on whole N rows), so it equals
-/// [`mlas_sys::SQNBitPackedB::owned_heap_bytes`] minus the packed size.
-#[cfg(feature = "mlas")]
-fn mlas_sqnbit_scale_zp_bytes(block_size: usize, n: usize, k: usize, has_zero_points: bool) -> u64 {
-    if block_size == 0 {
-        return 0;
-    }
-    let blocks = k.div_ceil(block_size) as u64;
-    let n = n as u64;
-    let scale_bytes = n
-        .saturating_mul(blocks)
-        .saturating_mul(std::mem::size_of::<f32>() as u64);
-    let zp_bytes = if has_zero_points {
-        n.saturating_mul(blocks.div_ceil(2))
-    } else {
-        0
-    };
-    scale_bytes.saturating_add(zp_bytes)
-}
-
-/// The durable heap bytes a **constant-weight** `bits == 4, accuracy_level == 0`
-/// `MatMulNBits` node holds for the session on the MLAS SQNBit CompFp32 route --
-/// **one packed copy** -- or `None` when that node does not take the MLAS route.
-///
-/// This mirrors [`MatMulNBitsKernel::mlas_sqnbit_owns_fp32_compute`]'s gate on
-/// static attributes: MLAS owns the node only for constant int4
-/// `accuracy_level == 0` weights without `g_idx`, when the `mlas` build has a
-/// SQNBit kernel for the shape on this host and the route is enabled.
-///
-/// The value is MLAS's own [`mlas_sys::sqnbit_packed_b_size`] -- the same probe
-/// the route decision uses -- **plus** the scale and zero-point copies a
-/// [`mlas_sys::SQNBitPackedB`] retains ([`mlas_sqnbit_scale_zp_bytes`]), so it
-/// equals the buffer the kernel actually allocates for one instance and cannot
-/// drift from it. It is the *per-copy* figure; the session holds
-/// `MLAS_PACKED_DECODE_INSTANTIATIONS` of these (see
-/// [`planned_nbits_node_retained_bytes`]).
-///
-/// It deliberately does **not** consult the provider retention verdict: the
-/// accounting states what admitting the route would cost, and the plan then
-/// decides admission from that cost. Gating it on the admission flag would make
-/// the cost vanish exactly when the plan needs it to make the decision.
-#[cfg(feature = "mlas")]
-fn mlas_sqnbit_packed_b_cache_bytes(
-    bits: usize,
-    block_size: usize,
-    accuracy_level: i64,
-    n: usize,
-    k: usize,
-    has_zero_points: bool,
-    has_g_idx: bool,
-    weight_prepacked: bool,
-) -> Option<u64> {
-    if weight_prepacked || has_g_idx || bits != 4 || accuracy_level != 0 || !mlas_qnbit_enabled() {
-        return None;
-    }
-    mlas_sys::sqnbit_packed_b_size(
-        n,
-        k,
-        bits,
-        block_size,
-        has_zero_points,
-        mlas_sys::SQNBitComputeType::Fp32,
-    )
-    .map(|packed| {
-        (packed as u64).saturating_add(mlas_sqnbit_scale_zp_bytes(
-            block_size,
-            n,
-            k,
-            has_zero_points,
-        ))
-    })
-}
-
-/// Nominal per-node cost for the legacy planned retention families: a shared
-/// MLAS SQNBit CompFp32 pack, or one candidate f32 expansion. This is an
-/// admission estimate, not a reservation or live-memory counter.
+/// Nominal per-node cost of a candidate native f32 weight expansion.
+/// This admission estimate is neither a reservation nor a live-memory counter.
 ///
 /// Compact native packs and decoder/activation scratch are outside this
-/// estimate; zero does not imply a zero-copy execution. MLAS packs share the
-/// `MLAS_PACKED_DECODE_INSTANTIATIONS` count. F32 NK cache entries share the
-/// executor node's immutable state across shape variants; policy/physical
-/// refusal may retain none. Active evicted payloads keep their own Host grants.
-/// Those grants, not this estimate, authorize their actual live bytes.
+/// estimate; zero does not imply zero-copy execution. F32 NK cache entries
+/// share the executor node's immutable state across shape variants; policy or
+/// physical-capacity refusal may retain none. Active evicted payloads keep
+/// their owned Host grants, which authorize live bytes independently of this
+/// estimate.
 #[allow(clippy::too_many_arguments)]
 pub fn planned_nbits_node_retained_bytes(
     bits: usize,
@@ -4711,21 +2679,7 @@ pub fn planned_nbits_node_retained_bytes(
     k: usize,
     has_zero_points: bool,
     has_g_idx: bool,
-    weight_prepacked: bool,
 ) -> u64 {
-    #[cfg(feature = "mlas")]
-    if let Some(per_copy) = mlas_sqnbit_packed_b_cache_bytes(
-        bits,
-        block_size,
-        accuracy_level,
-        n,
-        k,
-        has_zero_points,
-        has_g_idx,
-        weight_prepacked,
-    ) {
-        return per_copy.saturating_mul(MLAS_PACKED_DECODE_INSTANTIATIONS);
-    }
     if nbits_decode_f32_retention_candidate(
         bits,
         block_size,
@@ -4734,7 +2688,6 @@ pub fn planned_nbits_node_retained_bytes(
         k,
         has_zero_points,
         has_g_idx,
-        weight_prepacked,
     ) {
         (n as u64).saturating_mul(k as u64).saturating_mul(4)
     } else {
@@ -4797,29 +2750,9 @@ pub fn planned_nbits_retained_bytes(graph: &Graph) -> u64 {
             k as usize,
             has_zero_points,
             has_g_idx,
-            false,
         ));
     }
     total
-}
-
-/// The heap bytes all live MLAS SQNBit packed weights currently retain: the
-/// packed buffers plus their owned scale and zero-point copies, summed across
-/// every distinct packed allocation. Since #1056 a node's prefill and decode
-/// kernel instances share one packed buffer, so each weight is counted once --
-/// matching what [`planned_nbits_retained_bytes`] now *predicts*. This is
-/// the *actual* runtime figure that prediction must equal; the `matmul_nbits`
-/// accounting tests compare the two directly. Zero on a build without the
-/// `mlas` feature.
-pub fn mlas_sqnbit_packed_live_bytes() -> u64 {
-    #[cfg(feature = "mlas")]
-    {
-        mlas_sys::sqnbit_packed_live_bytes() as u64
-    }
-    #[cfg(not(feature = "mlas"))]
-    {
-        0
-    }
 }
 
 /// should be built with, given the explicit decode budget.
@@ -4904,33 +2837,6 @@ fn report_budget_beyond_physical_cores(threads: usize) {
     );
 }
 
-/// Confine the whole process to the explicit decode budget so a user who caps
-/// cores (via `--cpu-cores N`, `ONNX_GENAI_CPU_DECODE_THREADS=N`, or
-/// [`set_decode_thread_budget`]) disturbs at most `N` CPUs -- covering prefill
-/// and every MLAS GEMM, not just the steady-decode SPMD pool.
-///
-/// Two mechanisms, applied once, early (at CPU EP initialization, before any
-/// GEMM builds the lazily-initialized global Rayon pool):
-///
-/// 1. **Rayon global-pool size.** The pool is built with `N` threads instead of
-///    `available_parallelism()`, so `mlas-sys`'s `rayon_max_threads` reports `N`
-///    and MLAS partitions each GEMM into `N` tiles. The pool is fixed for the
-///    process lifetime and `build_global` fails if it already exists, so this
-///    must run before the first Rayon use; if the pool was already built we log
-///    once and leave it (a no-op with warning).
-/// 2. **(Linux) process CPU affinity.** The calling (main) thread is confined to
-///    `N` CPUs packed on a single NUMA node where possible and compact across
-///    SMT siblings by default; explicit
-///    `ONNX_GENAI_CPU_DECODE_PLACEMENT=spread` selects the dedicated-host
-///    one-worker-per-core mask. Threads spawned afterwards (the Rayon pool, the
-///    SPMD decode pool) inherit the mask, so the process stays on `N` CPUs
-///    without an external `taskset`. This composes
-///    with the existing decode-affinity control: if the user set an explicit
-///    `ONNX_GENAI_CPU_DECODE_AFFINITY`, their choice wins and the auto-mask
-///    stands down. Non-Linux hosts skip affinity (the Rayon-count bound still
-///    applies).
-///
-/// A no-op when no explicit budget is set, so the default sizing is unchanged.
 pub fn bound_process_to_decode_budget() {
     try_bound_process_to_decode_budget()
         .unwrap_or_else(|message| panic!("invalid CPU scheduler configuration: {message}"));
@@ -4960,14 +2866,14 @@ pub(crate) fn try_bound_process_to_decode_budget() -> std::result::Result<(), St
     #[cfg(target_os = "linux")]
     if crate::decode_affinity::explicit_decode_affinity_requested() {
         eprintln!(
-            "onnx-genai: CPU decode budget {threads} bounds the prefill/MLAS Rayon pool; \
+            "onnx-genai: CPU decode budget {threads} bounds the native prefill Rayon pool; \
              process CPU affinity is left to the explicit ONNX_GENAI_CPU_DECODE_AFFINITY setting"
         );
     } else if let Some(cpus) = crate::decode_affinity::select_budget_cpus(threads) {
         match crate::decode_affinity::set_current_thread_affinity(&cpus) {
             Ok(()) => eprintln!(
                 "onnx-genai: CPU decode budget {threads} confined the process to {count} CPUs \
-                 {cpus:?} (prefill/MLAS + decode stay off the rest of the machine)",
+                 {cpus:?} (prefill + decode stay off the rest of the machine)",
                 count = cpus.len()
             ),
             Err(message) => eprintln!(
@@ -4984,18 +2890,18 @@ pub(crate) fn try_bound_process_to_decode_budget() -> std::result::Result<(), St
     {
         Ok(()) => eprintln!(
             "onnx-genai: CPU decode budget {threads} bounded the global Rayon pool \
-             (prefill/MLAS parallelism capped at {threads} workers)"
+             (native prefill parallelism capped at {threads} workers)"
         ),
         Err(err) => eprintln!(
             "onnx-genai: CPU decode budget {threads}: the global Rayon pool was already built \
              and cannot be resized ({err}); set the budget before the first inference to bound \
-             prefill/MLAS parallelism"
+             native prefill parallelism"
         ),
     }
     Ok(())
 }
 
-/// Name for a worker in the process-wide prefill/MLAS Rayon pool.
+/// Name for a worker in the process-wide native prefill Rayon pool.
 ///
 /// Rayon does not name `build_global` workers by default, and an unnamed
 /// thread's `comm` defaults to the *process* name — so an unnamed pool of
@@ -5193,13 +3099,6 @@ fn configured_dense_decode_threads() -> Option<usize> {
         value.as_deref(),
         available,
     )
-}
-
-#[cfg(feature = "mlas")]
-fn default_sqnbit_decode_min(available: usize) -> usize {
-    default_decode_threads(available)
-        .unwrap_or(1)
-        .saturating_mul(2)
 }
 
 fn build_decode_pool(
@@ -5950,12 +3849,11 @@ pub fn with_decode_pool_scope<R: Send>(
     // The persistent SPMD pool benefits quantized models whose decode kernels
     // dispatch output shards through it, including the MLAS QNBit shard route.
     // Keep the existing default/forced SPMD policy for all other callers.
-    #[cfg(not(feature = "mlas"))]
+
     let spmd_pool_eligible = model_uses_spmd_pool
         || crate::decode_spmd::is_forced()
         || crate::decode_spmd::pools().is_some(); // default or adaptive
-    #[cfg(feature = "mlas")]
-    let spmd_pool_eligible = model_uses_spmd_pool || crate::decode_spmd::is_forced();
+
     if !spmd_pool_eligible {
         return with_dense_decode_pool_scope(f);
     }
@@ -6389,66 +4287,6 @@ fn selected_dot_kernel() -> DotKernel {
     #[cfg(not(target_arch = "aarch64"))]
     {
         DotKernel::Scalar
-    }
-}
-
-/// Whether the running host selects MLAS's *AVX-512* SQNBit dispatch
-/// (`MlasSQNBitGemmDispatchAvx512`). MLAS only installs it when the CPU has
-/// AVX512F **and** the AVX-512 core trio BW+DQ+VL (vendored MLAS
-/// `platform.cpp:572`, nested under the AVX512F check at `:547`); AVX512F alone
-/// leaves `QNBitGemmDispatch` at the Avx2/Avx2vnni path (`:504`/`:537`), i.e. the
-/// broken AVX2 M=1 asymmetric CompInt8 kernel. So we must mirror MLAS's exact
-/// gate (F+BW+DQ+VL) here, not just AVX512F, or the guard leaks on AVX512F-only
-/// hosts (Xeon Phi KNL/KNM). On non-x86-64 targets no such kernel exists so this
-/// is always `false`.
-#[cfg(feature = "mlas")]
-fn prefer_arm64_mlas_qnbit_decode(
-    bits: usize,
-    block_size: usize,
-    accuracy_level: i64,
-    m: usize,
-    no_group_indices: bool,
-) -> bool {
-    cfg!(all(
-        target_arch = "aarch64",
-        not(any(target_os = "macos", target_os = "ios"))
-    )) && arm64_mlas_qnbit_decode_opted_in()
-        && matches!(bits, 4 | 8)
-        && block_size == 128
-        && accuracy_level == 4
-        && m == 1
-        && no_group_indices
-}
-
-#[cfg(feature = "mlas")]
-fn host_supports_mlas_sqnbit_m1_asym_int8() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        host_has_mlas_sqnbit_avx512()
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        true
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        false
-    }
-}
-
-#[cfg(feature = "mlas")]
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-fn host_has_mlas_sqnbit_avx512() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512dq")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
     }
 }
 
@@ -7892,21 +5730,6 @@ fn contiguous_host_slice<'a, T: crate::dtype::NumericElem>(
     // the dense-borrow predicate proves alignment and contiguity. The executor
     // guarantees valid initialized backing for the view's data lifetime.
     Some(unsafe { std::slice::from_raw_parts(view.data_ptr::<T>(), geometry.elements()) })
-}
-
-/// Address of a contiguous host-visible tensor's first byte, for use as part of
-/// a cache identity. Returns `None` for device or strided tensors, which have no
-/// stable host address to key on.
-///
-/// Deliberately not `contiguous_host_slice::<u8>`: that would build a slice of
-/// `numel` *elements* typed as bytes, understating the length for any wider
-/// dtype. Only the address is wanted here, so no slice is formed at all.
-#[cfg(feature = "mlas")]
-fn contiguous_host_addr(view: &TensorView) -> Option<usize> {
-    if !view.device.is_host_accessible() || !view.is_contiguous() {
-        return None;
-    }
-    Some(view.data_ptr::<u8>() as usize)
 }
 
 /// Exact logical payload size after widening scales, with an upper bound for
@@ -11246,8 +9069,7 @@ mod tests {
                 let b = Owned::u8(&[n, k / 32, 16], &vec![0x99; n * k / 2]);
                 let scales = Owned::f32(&[n, k / 32], &vec![1.; n * k / 32]);
                 let mut output = Owned::zeros_f32(&[m, n]);
-                #[cfg(feature = "mlas")]
-                let before = MLAS_SQNBIT_TEST_CALLS.load(Ordering::Relaxed);
+
                 kernel
                     .execute_prepared(
                         &[a.view(), b.view(), scales.view()],
@@ -11255,28 +9077,7 @@ mod tests {
                     )
                     .unwrap();
                 assert_eq!(output.to_f32(), vec![k as f32 * 0.5; m * n]);
-                #[cfg(feature = "mlas")]
-                {
-                    let reached = MLAS_SQNBIT_TEST_CALLS.load(Ordering::Relaxed) > before;
-                    let available = mlas_sys::sqnbit_packed_b_size(
-                        n,
-                        k,
-                        4,
-                        32,
-                        false,
-                        mlas_sys::SQNBitComputeType::Fp32,
-                    )
-                    .is_some();
-                    assert_eq!(
-                        reached,
-                        mlas_qnbit_enabled() && available,
-                        "dtype={dtype:?} M={m} K={k} N={n}"
-                    );
-                    eprintln!(
-                        "activation route proof dtype={dtype:?} M={m} K={k} N={n} reached_mlas_sqnbit={reached}"
-                    );
-                }
-                #[cfg(not(feature = "mlas"))]
+
                 eprintln!(
                     "activation route proof dtype={dtype:?} M={m} K={k} N={n} native-only build"
                 );
@@ -11724,10 +9525,9 @@ mod tests {
         // Entry points that reach a probe counter indirectly, through dispatch
         // rather than by incrementing one themselves. These cannot be derived
         // from a `fetch_add` and so are still named by hand.
-        const PERTURBS_INDIRECT: [&str; 4] = [
+        const PERTURBS_INDIRECT: [&str; 3] = [
             ".execute_prepared(",
             ".execute_in_context(",
-            "try_mlas_sqnbit(",
             "borrowed_int4_prefill_block_enabled(",
         ];
 
@@ -11809,7 +9609,6 @@ mod tests {
         let mut expected: Vec<String> = [
             "execute_with_float_workspace(",
             "try_int8_prefill_gebp(",
-            "try_mlas_sqnbit(",
             "with_decode_pool_lazy(",
             "parallel_output_rows_repeated(",
             "int4_matmul_m1(",
@@ -12020,8 +9819,7 @@ mod tests {
     // Only the MLAS-gated packed-buffer accounting tests build a graph with an
     // inline initializer, so these are unused (and `-D warnings` fatal) in the
     // portable configuration.
-    #[cfg(feature = "mlas")]
-    use onnx_runtime_ir::{TensorData, WeightRef};
+
     use onnx_runtime_loader::{Model, encode_model_proto};
 
     fn model_node(
@@ -12413,7 +10211,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(target_arch = "x86_64", not(feature = "mlas")))]
+    #[cfg(target_arch = "x86_64")]
     fn dense_nbits_refusal_keeps_fused_gebp_reachable() {
         let _probe = lock_dispatch_probe();
         if !int8_prefill_gebp_enabled() {
@@ -12515,1021 +10313,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_pack_input_errors_preserve_typed_backend_cause() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::MemoryGovernor;
-        let Some((block, comp)) = mlas_grant_supported_case() else {
-            return;
-        };
-        let (n, k) = (16, 128);
-        let b = Owned::u8(&[1], &[0]);
-        let scales = Owned::f32(&[n, k / block], &vec![1.0; n * (k / block)]);
-        let (governor, resources) = governed_dense_resources(1 << 20, 0);
-        let mut kernel = test_kernel(k, n, block);
-        kernel.weight_memory = resources.weight_memory().clone();
-        let error = kernel
-            .build_mlas_packed(&b.view(), &scales.view(), None, comp)
-            .err()
-            .unwrap();
-        let cause = std::error::Error::source(&error).unwrap();
-        assert!(matches!(
-            cause.downcast_ref::<mlas_sys::SQNBitPackError>(),
-            Some(mlas_sys::SQNBitPackError::Length {
-                input: "quant_b_data",
-                expected: 1024,
-                actual: 1
-            })
-        ));
-        let message = error.to_string();
-        assert!(
-            message.contains("MatMulNBits")
-                && message.contains("quant_b_data")
-                && message.contains("1024")
-        );
-        assert_eq!(
-            governor.used(Tier::Host),
-            0,
-            "hard input errors return the construction grant"
-        );
-    }
-
-    #[cfg(feature = "mlas")]
-    fn mlas_grant_supported_case() -> Option<(usize, mlas_sys::SQNBitComputeType)> {
-        for comp in [
-            mlas_sys::SQNBitComputeType::Fp32,
-            mlas_sys::SQNBitComputeType::Int8,
-        ] {
-            for block in [32usize, 128] {
-                if mlas_sys::sqnbit_packed_b_size(16, 128, 4, block, false, comp).is_some() {
-                    return Some((block, comp));
-                }
-            }
-        }
-        None
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_grants_inputs_borrow_wire_and_fund_only_required_copies() {
-        let b = Owned::u8(&[8], &[0x39; 8]);
-        let f = Owned::f32(&[2], &[0.125, 0.25]);
-        let z = Owned::u8(&[1], &[0x12]);
-        let bv = b.view();
-        let fv = f.view();
-        let zv = z.view();
-        let plan = MlasInputPlan::new(&bv, &fv, Some(&zv)).unwrap();
-        assert_eq!((plan.raw_bytes, plan.widen_peak), (0, 0));
-        let inputs = plan.prepare().unwrap();
-        assert!(matches!(inputs.packed, Cow::Borrowed(_)));
-        assert!(matches!(inputs.scales, Cow::Borrowed(_)));
-        assert!(matches!(inputs.zero_points, Some(Cow::Borrowed(_))));
-        assert_eq!(inputs.packed.as_ptr(), bv.data_ptr::<u8>());
-        assert_eq!(inputs.scales.as_ptr(), fv.data_ptr::<f32>());
-        let half = Owned::f16(&[2], &[0.125, 0.25]);
-        let plan = MlasInputPlan::new(&bv, &half.view(), Some(&zv)).unwrap();
-        assert_eq!((plan.raw_bytes, plan.widen_peak), (8, 12));
-        let inputs = plan.prepare().unwrap();
-        assert!(matches!(inputs.packed, Cow::Borrowed(_)));
-        assert!(matches!(inputs.scales, Cow::Owned(_)));
-        assert_eq!(inputs.scales.as_ref(), &[0.125, 0.25]);
-        let padded = Owned::u8(
-            &[17],
-            &[
-                0, 0x39, 0, 0x39, 0, 0x39, 0, 0x39, 0, 0x39, 0, 0x39, 0, 0x39, 0, 0x39, 0,
-            ],
-        );
-        let mut strided = padded.view();
-        strided.shape = &[8];
-        strided.strides = &[2];
-        strided.byte_offset = 1;
-        let plan = MlasInputPlan::new(&strided, &half.view(), Some(&zv)).unwrap();
-        assert_eq!((plan.raw_bytes, plan.widen_peak), (16, 20));
-        let inputs = plan.prepare().unwrap();
-        assert!(matches!(inputs.packed, Cow::Owned(_)));
-        assert_eq!(inputs.packed.as_ref(), &[0x39; 8]);
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_grants_actual_payloads_refuse_before_build_and_refund_all_paths() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::MemoryGovernor;
-        let (k, n) = (128usize, 16usize);
-        let mut executed = 0;
-        for bits in [4usize, 8] {
-            for comp in [
-                mlas_sys::SQNBitComputeType::Fp32,
-                mlas_sys::SQNBitComputeType::Int8,
-            ] {
-                for block in [32usize, 128] {
-                    for affine in [false, true] {
-                        for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
-                            let blocks = k / block;
-                            let b = Owned::u8(
-                                &[n, blocks, block * bits / 8],
-                                &vec![0x39; n * k * bits / 8],
-                            );
-                            let scale_values = vec![0.125; n * blocks];
-                            let scales = match dtype {
-                                DataType::Float16 => Owned::f16(&[n, blocks], &scale_values),
-                                DataType::BFloat16 => Owned::bf16(&[n, blocks], &scale_values),
-                                _ => Owned::f32(&[n, blocks], &scale_values),
-                            };
-                            let z = affine.then(|| {
-                                Owned::u8(
-                                    &[n, (blocks * bits).div_ceil(8)],
-                                    &vec![0x12; n * (blocks * bits).div_ceil(8)],
-                                )
-                            });
-                            let bv = b.view();
-                            let sv = scales.view();
-                            let zv = z.as_ref().map(Owned::view);
-                            let plan = MlasInputPlan::new(&bv, &sv, zv.as_ref()).unwrap();
-                            let mut kernel = test_kernel(k, n, block);
-                            kernel.bits = bits;
-                            let Some(spec) = kernel
-                                .mlas_pack_footprint(
-                                    n,
-                                    plan.scales.len(),
-                                    plan.zero_points.as_ref().map(MlasInput::len),
-                                    comp,
-                                )
-                                .unwrap()
-                            else {
-                                let (gov, resources) = governed_dense_resources(0, 0);
-                                kernel.weight_memory = resources.weight_memory().clone();
-                                assert!(
-                                    kernel
-                                        .build_mlas_packed(&bv, &sv, zv.as_ref(), comp)
-                                        .unwrap()
-                                        .is_none()
-                                );
-                                assert_eq!(gov.used(Tier::Host), 0);
-                                continue;
-                            };
-                            executed += 1;
-                            let peak = (spec.owned_bytes + plan.raw_bytes).max(plan.widen_peak);
-                            for capacity in [peak - 1, peak] {
-                                let (gov, resources) = governed_dense_resources(capacity, 0);
-                                kernel.weight_memory = resources.weight_memory().clone();
-                                let result = kernel.build_mlas_packed(&bv, &sv, zv.as_ref(), comp);
-                                if capacity < peak {
-                                    assert!(matches!(
-                                        result,
-                                        Err(EpError::Memory(
-                                            onnx_runtime_memory_api::MemoryError::TierExhausted { .. }
-                                        ))
-                                    ));
-                                } else {
-                                    let packed = result
-                                        .unwrap()
-                                        .expect("the queried pack layout must construct");
-                                    assert_eq!(packed.packed.owned_heap_bytes(), spec.owned_bytes);
-                                    assert_eq!(gov.used(Tier::Host), spec.owned_bytes as u64);
-                                    drop(packed);
-                                }
-                                assert_eq!(gov.used(Tier::Host), 0);
-                            }
-                            // Two N shards and a zero-width worker keep independent exact grants.
-                            let segments = vec![(0usize, 8usize), (8, 8), (16, 0)];
-                            let shard_bytes: Option<usize> = segments
-                                .iter()
-                                .filter(|(_, len)| *len != 0)
-                                .map(|(_, len)| {
-                                    kernel
-                                        .mlas_pack_footprint(
-                                            *len,
-                                            len * blocks,
-                                            affine.then_some(len * (blocks * bits).div_ceil(8)),
-                                            comp,
-                                        )
-                                        .unwrap()
-                                        .map(|f| f.owned_bytes)
-                                })
-                                .try_fold(0usize, |sum, bytes| Some(sum + bytes?));
-                            if let Some(shard_bytes) = shard_bytes {
-                                let capacity = (shard_bytes + plan.raw_bytes).max(plan.widen_peak);
-                                let (gov, resources) = governed_dense_resources(capacity, 0);
-                                kernel.weight_memory = resources.weight_memory().clone();
-                                let shards = kernel
-                                    .build_mlas_shards_for_segments(
-                                        &bv,
-                                        &sv,
-                                        zv.as_ref(),
-                                        comp,
-                                        segments,
-                                    )
-                                    .unwrap()
-                                    .unwrap();
-                                assert_eq!(
-                                    shards
-                                        .iter()
-                                        .flatten()
-                                        .map(|s| s.prepared.packed.owned_heap_bytes())
-                                        .sum::<usize>(),
-                                    shard_bytes
-                                );
-                                assert_eq!(gov.used(Tier::Host), shard_bytes as u64);
-                                drop(shards);
-                                assert_eq!(gov.used(Tier::Host), 0);
-                            }
-                            // Reconstruct the real serialized representation under a fresh grant.
-                            let original = mlas_sys::SQNBitPackedB::new(
-                                n,
-                                k,
-                                bits,
-                                block,
-                                comp,
-                                &b.bytes,
-                                &scale_values,
-                                z.as_ref().map(|v| v.bytes.as_slice()),
-                            )
-                            .expect("valid SQNBit packing inputs")
-                            .unwrap();
-                            if dtype == DataType::Float32 {
-                                let mut backing = vec![0u8; 1 + b.bytes.len() * 2];
-                                for (i, byte) in b.bytes.iter().enumerate() {
-                                    backing[1 + i * 2] = *byte;
-                                }
-                                let padded = Owned::u8(&[backing.len()], &backing);
-                                let shape = [b.bytes.len()];
-                                let strides = [2];
-                                let mut strided = padded.view();
-                                strided.shape = &shape;
-                                strided.strides = &strides;
-                                strided.byte_offset = 1;
-                                let plan = MlasInputPlan::new(&strided, &sv, zv.as_ref()).unwrap();
-                                assert_eq!(plan.raw_bytes, b.bytes.len());
-                                let (gov, resources) =
-                                    governed_dense_resources(spec.owned_bytes + plan.raw_bytes, 0);
-                                kernel.weight_memory = resources.weight_memory().clone();
-                                let prepared = kernel
-                                    .build_mlas_packed(&strided, &sv, zv.as_ref(), comp)
-                                    .unwrap()
-                                    .unwrap();
-                                assert_eq!(prepared.packed.as_bytes(), original.as_bytes());
-                                assert_eq!(gov.used(Tier::Host), spec.owned_bytes as u64);
-                                drop(prepared);
-                                assert_eq!(gov.used(Tier::Host), 0);
-                            }
-                            let serialized =
-                                Owned::u8(&[original.as_bytes().len()], original.as_bytes());
-                            let serialized_view = serialized.view();
-                            let input_plan =
-                                MlasInputPlan::new(&serialized_view, &sv, zv.as_ref()).unwrap();
-                            let capacity = (spec.owned_bytes + input_plan.raw_bytes)
-                                .max(input_plan.widen_peak);
-                            let (small, resources) = governed_dense_resources(capacity - 1, 0);
-                            kernel.weight_memory = resources.weight_memory().clone();
-                            assert!(matches!(
-                                kernel.build_mlas_prepacked(
-                                    &serialized_view,
-                                    &sv,
-                                    zv.as_ref(),
-                                    comp
-                                ),
-                                Err(EpError::Memory(
-                                    onnx_runtime_memory_api::MemoryError::TierExhausted { .. }
-                                ))
-                            ));
-                            assert_eq!(small.used(Tier::Host), 0);
-                            let invalid = Owned::u8(&[1], &[0]);
-                            let (empty, resources) = governed_dense_resources(0, 0);
-                            kernel.weight_memory = resources.weight_memory().clone();
-                            let failure = kernel
-                                .build_mlas_prepacked(&invalid.view(), &sv, zv.as_ref(), comp)
-                                .err()
-                                .unwrap();
-                            assert!(
-                                failure
-                                    .to_string()
-                                    .contains("weight_prepacked=1 B has 1 bytes"),
-                                "{failure}"
-                            );
-                            assert_eq!(empty.used(Tier::Host), 0);
-                            let (gov, resources) = governed_dense_resources(capacity, 0);
-                            kernel.weight_memory = resources.weight_memory().clone();
-                            let repacked = kernel
-                                .build_mlas_prepacked(&serialized_view, &sv, zv.as_ref(), comp)
-                                .unwrap()
-                                .unwrap();
-                            assert_eq!(repacked.packed.as_bytes(), original.as_bytes());
-                            assert_eq!(
-                                gov.used(Tier::Host),
-                                repacked.packed.owned_heap_bytes() as u64
-                            );
-                            drop(repacked);
-                            assert_eq!(gov.used(Tier::Host), 0);
-                        }
-                    }
-                }
-            }
-        }
-        eprintln!("MLAS grant validation executed {executed} supported pack/dtype/metadata cases");
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_grants_shared_entries_follow_authority_and_encoding() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::{HolderId, MemoryGovernor};
-        let Some((block, comp)) = mlas_grant_supported_case() else {
-            return;
-        };
-        let (k, n) = (128usize, 16usize);
-        let blocks = k / block;
-        let b = Owned::u8(&[n, blocks, block / 2], &vec![0x39; n * k / 2]);
-        let scales = Owned::f32(&[n, blocks], &vec![0.125; n * blocks]);
-        let bv = b.view();
-        let sv = scales.view();
-        let mut first = test_kernel(k, n, block);
-        let bytes = first
-            .mlas_pack_footprint(n, n * blocks, None, comp)
-            .unwrap()
-            .unwrap()
-            .owned_bytes;
-        let (books, resources) = governed_dense_resources(2 * bytes, 0);
-        first.weight_memory = resources.weight_memory().clone();
-        let source = DerivedWeightMemory::governed(&books, HolderId::new(14)).unwrap();
-        let mut second = test_kernel(k, n, block);
-        second.weight_memory = source;
-        let pack = first
-            .shared_mlas_packed(&bv, &sv, None, comp)
-            .unwrap()
-            .unwrap();
-        assert_eq!(books.used(Tier::Host), bytes as u64);
-        let shared = second
-            .shared_mlas_packed(&bv, &sv, None, comp)
-            .unwrap()
-            .unwrap();
-        assert!(
-            !Arc::ptr_eq(&pack, &shared),
-            "independent nodes must not share merely because operand addresses and Host books match"
-        );
-        let (foreign, resources) = governed_dense_resources(0, 0);
-        let mut other = test_kernel(k, n, block);
-        other.weight_memory = resources.weight_memory().clone();
-        assert!(matches!(
-            other.shared_mlas_packed(&bv, &sv, None, comp),
-            Err(EpError::Memory(
-                onnx_runtime_memory_api::MemoryError::TierExhausted { .. }
-            ))
-        ));
-        assert_eq!(foreign.used(Tier::Host), 0);
-        let local = test_kernel(k, n, block);
-        let key = first.mlas_packed_key(&bv, &sv, None, false, comp);
-        assert_ne!(key, local.mlas_packed_key(&bv, &sv, None, false, comp));
-        assert_ne!(key, other.mlas_packed_key(&bv, &sv, None, false, comp));
-        let mut half_view = sv;
-        half_view.dtype = DataType::Float16;
-        assert_ne!(
-            key,
-            second.mlas_packed_key(&bv, &half_view, None, false, comp),
-            "scale widening dtype is part of the packed value's identity"
-        );
-        second.weight_prepacked = true;
-        assert_ne!(
-            key,
-            second.mlas_packed_key(&bv, &sv, None, false, comp),
-            "wire and serialized source encodings are distinct identities"
-        );
-        assert_eq!(books.used(Tier::Host), (2 * bytes) as u64);
-        drop(first);
-        drop(second);
-        drop(shared);
-        assert_eq!(books.used(Tier::Host), bytes as u64);
-        drop(pack);
-        assert_eq!(books.used(Tier::Host), 0);
-        assert_eq!(DerivedWeightMemory::default().host_authority_id(), None);
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_grants_singleflight_and_out_of_lock_refunds() {
-        use onnx_runtime_memory_api::{MemoryError, MemoryRole, Tier};
-        use onnx_runtime_memory_governor::{
-            HolderId, LeaseAccounting, LeaseLedger, LedgerGovernor, MemoryAuthorityId,
-            MemoryGovernor, MemoryLease,
-        };
-        use std::sync::atomic::AtomicBool;
-        let Some((block, comp)) = mlas_grant_supported_case() else {
-            return;
-        };
-        struct Books {
-            governor: LedgerGovernor,
-            cache: Mutex<Weak<MlasPackedCaches>>,
-            blocked: AtomicBool,
-            check_locks: AtomicBool,
-            observations: AtomicUsize,
-        }
-        impl std::fmt::Debug for Books {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.debug_struct("MlasObservedBooks").finish_non_exhaustive()
-            }
-        }
-        impl Books {
-            fn observe(&self) {
-                // Check lock ownership only in quiescent phases: another
-                // thread's legitimate warm lookup is not a self-deadlock.
-                if !self.check_locks.load(Ordering::Relaxed) {
-                    return;
-                }
-                if let Some(cache) = self.cache.lock().unwrap().upgrade() {
-                    let unlocked = cache.packed.try_lock().is_ok()
-                        && cache.shards.try_lock().is_ok()
-                        && cache.fills.try_lock().is_ok();
-                    self.blocked.fetch_or(!unlocked, Ordering::Relaxed);
-                    self.observations.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        impl LeaseAccounting for Books {
-            // Deliberately no optional authority stamp: the source still knows
-            // the governor's physical identity and must not key this as Local.
-            fn try_claim(
-                &self,
-                tier: Tier,
-                bytes: u64,
-                role: MemoryRole,
-            ) -> std::result::Result<(), MemoryError> {
-                self.observe();
-                self.governor.ledger().try_claim(tier, bytes, role)
-            }
-            fn release(&self, tier: Tier, bytes: u64) {
-                self.observe();
-                self.governor.ledger().release(tier, bytes);
-            }
-        }
-        struct Governor(Arc<Books>);
-        impl MemoryGovernor for Governor {
-            fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
-                self.0.governor.authority_id(tier)
-            }
-            fn reserve(
-                &self,
-                tier: Tier,
-                bytes: u64,
-                role: MemoryRole,
-                holder: HolderId,
-            ) -> std::result::Result<MemoryLease, MemoryError> {
-                self.0.try_claim(tier, bytes, role)?;
-                Ok(MemoryLease::new(tier, bytes, role, holder, self.0.clone()))
-            }
-            fn available(&self, tier: Tier) -> u64 {
-                self.0.governor.available(tier)
-            }
-            fn used(&self, tier: Tier) -> u64 {
-                self.0.governor.used(tier)
-            }
-        }
-        let (k, n) = (128usize, 16usize);
-        let blocks = k / block;
-        let b = Owned::u8(&[n, blocks, block / 2], &vec![0x39; n * k / 2]);
-        let scales = Owned::f32(&[n, blocks], &vec![0.125; n * blocks]);
-        let mut kernel = test_kernel(k, n, block);
-        let bytes = kernel
-            .mlas_pack_footprint(n, n * blocks, None, comp)
-            .unwrap()
-            .unwrap()
-            .owned_bytes;
-        let books = Arc::new(Books {
-            governor: LedgerGovernor::new(LeaseLedger::new(0, bytes as u64, 0)),
-            cache: Mutex::new(Weak::new()),
-            blocked: AtomicBool::new(false),
-            check_locks: AtomicBool::new(true),
-            observations: AtomicUsize::new(0),
-        });
-        kernel.weight_memory =
-            DerivedWeightMemory::governed(&Governor(books.clone()), HolderId::new(13)).unwrap();
-        assert_eq!(
-            kernel.weight_memory.host_authority_id(),
-            Some(books.governor.authority_id(Tier::Host))
-        );
-        let caches = Arc::new(MlasPackedCaches::default());
-        *books.cache.lock().unwrap() = Arc::downgrade(&caches);
-        let key = kernel.mlas_packed_key(&b.view(), &scales.view(), None, false, comp);
-        let blocker = books
-            .governor
-            .reserve(
-                Tier::Host,
-                bytes as u64,
-                MemoryRole::KvCache,
-                HolderId::new(2),
-            )
-            .unwrap();
-        assert!(matches!(
-            caches.get_or_build_packed(key, || kernel.build_mlas_packed(
-                &b.view(),
-                &scales.view(),
-                None,
-                comp
-            )),
-            Err(EpError::Memory(MemoryError::TierExhausted { .. }))
-        ));
-        assert!(caches.packed.lock().unwrap().is_empty());
-        drop(blocker);
-        books.check_locks.store(false, Ordering::Relaxed);
-        let start = std::sync::Barrier::new(8);
-        let builds = AtomicUsize::new(0);
-        let outputs = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..8)
-                .map(|_| {
-                    let caches = &caches;
-                    let kernel = &kernel;
-                    let b = &b;
-                    let scales = &scales;
-                    let start = &start;
-                    let builds = &builds;
-                    scope.spawn(move || {
-                        start.wait();
-                        caches
-                            .get_or_build_packed(key, || {
-                                builds.fetch_add(1, Ordering::Relaxed);
-                                kernel.build_mlas_packed(&b.view(), &scales.view(), None, comp)
-                            })
-                            .unwrap()
-                            .unwrap()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap())
-                .collect::<Vec<_>>()
-        });
-        books.check_locks.store(true, Ordering::Relaxed);
-        assert_eq!(
-            builds.load(Ordering::Relaxed),
-            1,
-            "one-payload capacity must serve every simultaneous miss"
-        );
-        assert!(outputs.iter().all(|p| Arc::ptr_eq(p, &outputs[0])));
-        caches.clear();
-        assert_eq!(
-            books.governor.used(Tier::Host),
-            bytes as u64,
-            "clearing cache membership cannot revoke active owners"
-        );
-        drop(outputs);
-        assert_eq!(books.governor.used(Tier::Host), 0);
-        drop(
-            caches
-                .get_or_build_packed(key, || {
-                    kernel.build_mlas_packed(&b.view(), &scales.view(), None, comp)
-                })
-                .unwrap()
-                .unwrap(),
-        );
-        assert_eq!(books.governor.used(Tier::Host), bytes as u64);
-        assert_eq!(caches.reclaim_idle(bytes).unwrap(), bytes);
-        assert_eq!(books.governor.used(Tier::Host), 0);
-        assert!(
-            !books.blocked.load(Ordering::Relaxed),
-            "grant/refund callbacks observed a locked value map or registration table"
-        );
-        assert!(books.observations.load(Ordering::Relaxed) >= 4);
-        assert!(
-            caches
-                .fills
-                .lock()
-                .unwrap()
-                .values()
-                .all(|gate| gate.strong_count() == 0)
-        );
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_grants_factory_execution_keeps_the_pack_until_final_owner() {
-        let _probe = lock_dispatch_probe();
-        let _env = backend_env_lock().lock().unwrap();
-        use onnx_runtime_memory_api::{MemoryRole, Tier};
-        use onnx_runtime_memory_governor::{HolderId, MemoryGovernor};
-        let (k, n, block) = (128usize, 16usize, 32usize);
-        let blocks = k / block;
-        let probe = test_kernel(k, n, block);
-        if !probe.mlas_sqnbit_owns_fp32_compute(true, false) {
-            return;
-        }
-        let comp = mlas_sys::SQNBitComputeType::Fp32;
-        let bytes = probe
-            .mlas_pack_footprint(n, n * blocks, None, comp)
-            .unwrap()
-            .unwrap()
-            .owned_bytes;
-        let b = Owned::u8(&[n, blocks, block / 2], &vec![0x39; n * k / 2]);
-        let scales = Owned::f32(&[n, blocks], &vec![0.125; n * blocks]);
-        let a = Owned::f32(&[1, k], &vec![0.25; k]);
-        let (books, resources) = governed_dense_resources(bytes, 0);
-        let mut kernel = MatMulNBitsFactory::new(resources)
-            .create(&governed_dense_node(k, n, 4, block), &[])
-            .unwrap();
-        kernel.set_constant_inputs(&[false, true, true]);
-        let before = MLAS_SQNBIT_TEST_CALLS.load(Ordering::Relaxed);
-        let blocker = books
-            .reserve(Tier::Host, 1, MemoryRole::KvCache, HolderId::new(2))
-            .unwrap();
-        let mut fallback = Owned::zeros_f32(&[1, n]);
-        kernel
-            .execute_prepared(
-                &[a.view(), b.view(), scales.view()],
-                &mut [fallback.view_mut()],
-            )
-            .unwrap();
-        assert_eq!(fallback.to_f32(), vec![-8.0; n]);
-        assert_eq!(books.used(Tier::Host), 1);
-        assert_eq!(MLAS_SQNBIT_TEST_CALLS.load(Ordering::Relaxed), before);
-        assert!(
-            kernel
-                .as_any()
-                .downcast_ref::<MatMulNBitsKernel>()
-                .unwrap()
-                .cached_mlas_packed()
-                .is_none(),
-            "capacity refusal cannot poison the static capability memo"
-        );
-        drop(blocker);
-        for _ in 0..3 {
-            let mut out = Owned::zeros_f32(&[1, n]);
-            kernel
-                .execute_prepared(&[a.view(), b.view(), scales.view()], &mut [out.view_mut()])
-                .unwrap();
-            assert_eq!(out.to_f32(), vec![-8.0; n]);
-            assert_eq!(books.used(Tier::Host), bytes as u64);
-        }
-        assert_eq!(MLAS_SQNBIT_TEST_CALLS.load(Ordering::Relaxed) - before, 3);
-        let concrete = kernel.as_any().downcast_ref::<MatMulNBitsKernel>().unwrap();
-        let retained = concrete
-            .cached_mlas_packed()
-            .expect("unscoped M=1 must retain the full-width pack")
-            .clone();
-        assert_eq!(retained.packed.owned_heap_bytes(), bytes);
-        drop(kernel);
-        assert_eq!(books.used(Tier::Host), bytes as u64);
-        drop(retained);
-        assert_eq!(books.used(Tier::Host), 0);
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_pack_pressure_reclaims_idle_without_deadlocking_builders() {
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
-        let name = "kernels::matmul_nbits::tests::mlas_pack_pressure_child";
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--ignored", "--nocapture"])
-            .env("ONNX_GENAI_CPU_MM_MLAS_NO_SHARD", "0")
-            .env("ONNX_GENAI_CPU_MM_MLAS_QNBIT", "1")
-            .env("ONNX_GENAI_CPU_MM_MLAS_UNSCOPED_DECODE_SERIAL", "0")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let timed_out = loop {
-            if child.try_wait().unwrap().is_some() {
-                break false;
-            }
-            if Instant::now() >= deadline {
-                child.kill().unwrap();
-                break true;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let output = child.wait_with_output().unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !timed_out,
-            "{name} deadlocked during Host pressure; stdout={stdout}; stderr={stderr}"
-        );
-        assert!(
-            output.status.success() && stdout.contains(&format!("test {name} ... ok")),
-            "named pressure child must run and pass; stdout={stdout}; stderr={stderr}"
-        );
-        eprintln!("{stderr}");
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    #[ignore = "run by the bounded pressure parent to detect admission/reclaim deadlocks"]
-    fn mlas_pack_pressure_child() {
-        let _probe = lock_dispatch_probe();
-        use onnx_runtime_memory_api::{MemoryRole, Tier};
-        use onnx_runtime_memory_governor::{HolderId, MemoryGovernor};
-        let (k, n, block) = (128usize, 16usize, 32usize);
-        let comp = mlas_sys::SQNBitComputeType::Fp32;
-        let Some(original) = mlas_sys::SQNBitPackedB::new(
-            n,
-            k,
-            4,
-            block,
-            comp,
-            &vec![0x39; n * k / 2],
-            &vec![0.125; n * k / block],
-            None,
-        )
-        .unwrap() else {
-            eprintln!("MLAS Fp32 SQNBit unavailable; pressure cases not exercised");
-            return;
-        };
-        let bytes = original.owned_heap_bytes();
-        for layout in ["sharded", "full-width", "serialized", "strided-scales"] {
-            let serialized = layout == "serialized";
-            let strided = layout == "strided-scales";
-            let rows = if layout == "full-width" { 1 } else { 3 };
-            let b = if serialized {
-                Owned::u8(&[original.as_bytes().len()], original.as_bytes())
-            } else {
-                Owned::u8(&[n, k / block, block / 2], &vec![0x39; n * k / 2])
-            };
-            let scales = Owned::f32(&[n, k / block], &vec![0.125; n * k / block]);
-            let strided_scales = Owned::f32(
-                &[2 * n * k / block],
-                &(0..2 * n * k / block)
-                    .map(|i| if i % 2 == 0 { 0.125 } else { 99. })
-                    .collect::<Vec<_>>(),
-            );
-            let scale_shape = [n, k / block];
-            let scale_strides = [(2 * k / block) as i64, 2];
-            let a = Owned::f32(&[rows, k], &vec![0.25; rows * k]);
-            let capacity = bytes + if strided { n * k / block * 4 } else { 0 };
-            let (books, resources) = governed_dense_resources(capacity, 0);
-            assert!(resources.weight_memory().supports_pressure_reclaim());
-            let factory = MatMulNBitsFactory::new(resources);
-            let mut node = governed_dense_node(k, n, 4, block);
-            if serialized {
-                node.attributes
-                    .insert("weight_prepacked".into(), Attribute::Int(1));
-            }
-            let create = || {
-                let mut kernel = factory.create(&node, &[]).unwrap();
-                kernel.set_constant_inputs(&[false, true, true]);
-                kernel
-            };
-            // Builder registers first: admission may visit its own empty map
-            // while its per-key cold-fill lock is held.
-            let builder = create();
-            let donor = create();
-            let run = |kernel: &dyn Kernel| {
-                let mut output = Owned::zeros_f32(&[rows, n]);
-                let mut sv = if strided {
-                    strided_scales.view()
-                } else {
-                    scales.view()
-                };
-                if strided {
-                    sv.shape = &scale_shape;
-                    sv.strides = &scale_strides;
-                }
-                kernel.execute_prepared(&[a.view(), b.view(), sv], &mut [output.view_mut()])?;
-                assert_eq!(output.to_f32(), vec![-8.; rows * n]);
-                Ok::<_, EpError>(())
-            };
-            let concrete = |kernel: &dyn Kernel| {
-                kernel
-                    .as_any()
-                    .downcast_ref::<MatMulNBitsKernel>()
-                    .unwrap()
-                    .mlas_caches
-                    .clone()
-            };
-            run(&*donor).unwrap();
-            assert_eq!(
-                books.used(Tier::Host),
-                bytes as u64,
-                "{layout}: real pack owns one grant"
-            );
-            let saved_shards = donor
-                .as_any()
-                .downcast_ref::<MatMulNBitsKernel>()
-                .unwrap()
-                .cached_mlas_shards();
-            let saved_packed = donor
-                .as_any()
-                .downcast_ref::<MatMulNBitsKernel>()
-                .unwrap()
-                .cached_mlas_packed();
-            let before = MLAS_SQNBIT_TEST_CALLS.load(Ordering::Relaxed);
-            run(&*donor).unwrap();
-            assert_eq!(
-                MLAS_SQNBIT_TEST_CALLS.load(Ordering::Relaxed),
-                before + 1,
-                "{layout}: warm reuse must execute MLAS, not silently fall back during a duplicate admission"
-            );
-            drop(saved_shards);
-            drop(saved_packed);
-            let unrelated = onnx_runtime_memory_governor::LedgerGovernor::new(
-                onnx_runtime_memory_governor::LeaseLedger::new(0, 0, 0),
-            );
-            assert!(
-                unrelated
-                    .reserve(
-                        Tier::Host,
-                        (capacity - bytes + 1) as u64,
-                        MemoryRole::KvCache,
-                        HolderId::new(7)
-                    )
-                    .is_err()
-            );
-            assert_eq!(concrete(&*donor).reclaim_idle(0).unwrap(), 0);
-            eprintln!("{layout}: entering self-cache admission");
-            run(&*builder).unwrap();
-            assert!(concrete(&*donor).packed.lock().unwrap().is_empty());
-            assert!(concrete(&*donor).shards.lock().unwrap().is_empty());
-            assert_eq!(books.used(Tier::Host), bytes as u64);
-            let cache = concrete(&*builder);
-            if layout == "sharded" || strided {
-                // A warm prefill entry cannot select the layout of a later
-                // unscoped M=1 call. A one-pack budget forces the old layout
-                // to donate capacity rather than pinning two representations.
-                let decode_a = Owned::f32(&[1, k], &vec![0.25; k]);
-                let mut decode_out = Owned::zeros_f32(&[1, n]);
-                let mut sv = if strided {
-                    strided_scales.view()
-                } else {
-                    scales.view()
-                };
-                if strided {
-                    sv.shape = &scale_shape;
-                    sv.strides = &scale_strides;
-                }
-                builder
-                    .execute_prepared(
-                        &[decode_a.view(), b.view(), sv],
-                        &mut [decode_out.view_mut()],
-                    )
-                    .unwrap();
-                assert_eq!(decode_out.to_f32(), vec![-8.; n]);
-                assert!(cache.shards.lock().unwrap().is_empty());
-                assert_eq!(cache.packed.lock().unwrap().len(), 1);
-                assert_eq!(books.used(Tier::Host), bytes as u64);
-                run(&*builder).unwrap();
-                assert!(cache.packed.lock().unwrap().is_empty());
-                assert_eq!(cache.shards.lock().unwrap().len(), 1);
-            }
-            assert_eq!(cache.reclaim_idle(0).unwrap(), 0);
-            let active_shards = builder
-                .as_any()
-                .downcast_ref::<MatMulNBitsKernel>()
-                .unwrap()
-                .cached_mlas_shards();
-            let active_packed = builder
-                .as_any()
-                .downcast_ref::<MatMulNBitsKernel>()
-                .unwrap()
-                .cached_mlas_packed();
-            assert_eq!(active_shards.is_some(), layout == "sharded" || strided);
-            assert_eq!(active_packed.is_some(), layout != "sharded" && !strided);
-            assert!(
-                books
-                    .reserve(
-                        Tier::Host,
-                        (capacity - bytes + 1) as u64,
-                        MemoryRole::KvCache,
-                        HolderId::new(7)
-                    )
-                    .is_err(),
-                "{layout}: pressure cannot revoke an executing reader"
-            );
-            assert_eq!(cache.reclaim_idle(bytes).unwrap(), 0);
-            drop(active_shards);
-            drop(active_packed);
-            let kv = std::thread::scope(|scope| {
-                scope
-                    .spawn(|| {
-                        books.reserve(
-                            Tier::Host,
-                            capacity as u64,
-                            MemoryRole::KvCache,
-                            HolderId::new(7),
-                        )
-                    })
-                    .join()
-                    .unwrap()
-                    .unwrap()
-            });
-            assert!(
-                cache.packed.lock().unwrap().is_empty() && cache.shards.lock().unwrap().is_empty()
-            );
-            if serialized {
-                assert!(
-                    matches!(run(&*builder), Err(EpError::Memory(_))),
-                    "serialized bytes have no wire fallback while capacity is occupied"
-                );
-            } else {
-                run(&*builder).unwrap();
-            }
-            assert!(
-                cache.packed.lock().unwrap().is_empty() && cache.shards.lock().unwrap().is_empty()
-            );
-            drop(kv);
-            run(&*builder).unwrap();
-            assert_eq!(books.used(Tier::Host), bytes as u64);
-            let mut growing = books
-                .reserve(Tier::Host, 0, MemoryRole::KvCache, HolderId::new(7))
-                .unwrap();
-            growing.grow(capacity as u64).unwrap();
-            assert!(
-                cache.packed.lock().unwrap().is_empty() && cache.shards.lock().unwrap().is_empty()
-            );
-            drop(growing);
-            run(&*builder).unwrap();
-            // Registration survives retirement of the original shape variant.
-            let mut peer = create();
-            if !serialized {
-                assert!(
-                    peer.adopt_shareable_constant_state(
-                        builder.shareable_constant_state().unwrap()
-                    )
-                    .unwrap()
-                );
-                drop(builder);
-                let kv = books
-                    .reserve(
-                        Tier::Host,
-                        capacity as u64,
-                        MemoryRole::KvCache,
-                        HolderId::new(7),
-                    )
-                    .unwrap();
-                assert!(
-                    cache.packed.lock().unwrap().is_empty()
-                        && cache.shards.lock().unwrap().is_empty()
-                );
-                drop(kv);
-                run(&*peer).unwrap();
-            } else {
-                drop(builder);
-                run(&*peer).unwrap();
-            }
-            if !serialized {
-                let barrier = std::sync::Barrier::new(5);
-                std::thread::scope(|scope| {
-                    for _ in 0..4 {
-                        let barrier = &barrier;
-                        let run = &run;
-                        let peer = peer.as_any().downcast_ref::<MatMulNBitsKernel>().unwrap();
-                        scope.spawn(move || {
-                            barrier.wait();
-                            for _ in 0..32 {
-                                run(peer).unwrap();
-                            }
-                        });
-                    }
-                    let barrier = &barrier;
-                    let books = &books;
-                    scope.spawn(move || {
-                        barrier.wait();
-                        for _ in 0..64 {
-                            let kv = books.reserve(
-                                Tier::Host,
-                                (capacity - bytes + 1) as u64,
-                                MemoryRole::KvCache,
-                                HolderId::new(7),
-                            );
-                            std::thread::yield_now();
-                            drop(kv);
-                        }
-                    });
-                });
-                run(&*peer).unwrap();
-            }
-            let active_shards = peer
-                .as_any()
-                .downcast_ref::<MatMulNBitsKernel>()
-                .unwrap()
-                .cached_mlas_shards();
-            let active_packed = peer
-                .as_any()
-                .downcast_ref::<MatMulNBitsKernel>()
-                .unwrap()
-                .cached_mlas_packed();
-            let weak = Arc::downgrade(&concrete(&*peer));
-            drop(peer);
-            drop(donor);
-            // An explicit test handle must not extend cache membership here.
-            drop(cache);
-            assert!(
-                weak.upgrade().is_none(),
-                "{layout}: weak registration cannot keep a node alive"
-            );
-            assert_eq!(
-                books.used(Tier::Host),
-                bytes as u64,
-                "{layout}: active payload outlives the cache owner"
-            );
-            drop(active_shards);
-            drop(active_packed);
-            assert_eq!(books.used(Tier::Host), 0);
-        }
-        eprintln!(
-            "exercised sharded, full-width, serialized and strided-scales Host pressure cases"
-        );
-    }
-
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     thread_local! {
         static LEGACY_APPLE_KN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -13589,8 +10372,7 @@ mod tests {
     #[ignore = "manual real-execute comparison; hold the shared host lock"]
     fn bench_apple_dense_execute_kn_nt_ab() {
         let _probe = lock_dispatch_probe();
-        #[cfg(feature = "mlas")]
-        let _env = backend_env_lock().lock().unwrap();
+
         use onnx_runtime_memory_api::Tier;
         use onnx_runtime_memory_governor::MemoryGovernor;
         use std::hint::black_box;
@@ -13780,8 +10562,7 @@ mod tests {
     #[test]
     fn apple_dense_prefill_without_reuse_keeps_kn_and_no_nt_calls() {
         let _probe = lock_dispatch_probe();
-        #[cfg(feature = "mlas")]
-        let _env = backend_env_lock().lock().unwrap();
+
         use onnx_runtime_memory_api::Tier;
         use onnx_runtime_memory_governor::MemoryGovernor;
         assert_eq!(
@@ -13831,8 +10612,7 @@ mod tests {
     #[test]
     fn apple_dense_prefill_reuses_one_nk_expansion() {
         let _probe = lock_dispatch_probe();
-        #[cfg(feature = "mlas")]
-        let _env = backend_env_lock().lock().unwrap();
+
         use onnx_runtime_memory_api::Tier;
         use onnx_runtime_memory_governor::MemoryGovernor;
         assert_eq!(
@@ -14267,7 +11047,7 @@ mod tests {
             );
             assert!(!Arc::ptr_eq(&receiver.native_packs, &producer.native_packs));
         }
-        for mode in 0..11 {
+        for mode in 0..10 {
             let mut receiver = test_kernel(16, 1, 16);
             receiver.weight_memory = memory.clone();
             receiver.set_constant_inputs(&[false, true, true]);
@@ -14277,11 +11057,10 @@ mod tests {
                 2 => receiver.bits = 8,
                 3 => receiver.block_size = 32,
                 4 => receiver.accuracy_level += 1,
-                5 => receiver.weight_prepacked = true,
-                6 => receiver.constant_inputs[1] = false,
-                7 => receiver.constant_inputs[3] = true,
-                8 => receiver.constant_inputs[2] = false,
-                9 => receiver.constant_inputs[4] = true,
+                5 => receiver.constant_inputs[1] = false,
+                6 => receiver.constant_inputs[3] = true,
+                7 => receiver.constant_inputs[2] = false,
+                8 => receiver.constant_inputs[4] = true,
                 _ => {
                     receiver.dense_weights = Arc::new(WeightCache::new(
                         memory.clone(),
@@ -14300,19 +11079,7 @@ mod tests {
             );
             assert!(!Arc::ptr_eq(&receiver.native_packs, &producer.native_packs));
         }
-        #[cfg(feature = "mlas")]
-        {
-            let mut receiver = test_kernel(16, 1, 16);
-            receiver.weight_memory = memory.clone();
-            receiver.set_constant_inputs(&[false, true, true]);
-            receiver.retain_mlas_packs = !producer.retain_mlas_packs;
-            assert!(
-                !receiver
-                    .adopt_shareable_constant_state(state.clone())
-                    .unwrap()
-            );
-            assert!(!Arc::ptr_eq(&receiver.mlas_caches, &producer.mlas_caches));
-        }
+
         let mut receiver = test_kernel(16, 1, 16);
         receiver.weight_memory = memory;
         receiver.set_constant_inputs(&[false, true, true]);
@@ -14635,7 +11402,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "mlas"))]
     #[test]
     fn native_pack_governed_u8_decode_charges_and_reuses_the_actual_selected_cache() {
         let _probe = lock_dispatch_probe();
@@ -14974,7 +11740,6 @@ mod tests {
         assert!(kernel.native_packs.packed_nbits_weight.get().is_none());
     }
 
-    #[cfg(not(feature = "mlas"))]
     #[test]
     fn compact_nbits_governed_execution_funds_constant_and_dynamic_half_scale_weights() {
         let _probe = lock_dispatch_probe();
@@ -15232,10 +11997,6 @@ mod tests {
         kernel.dense_weights.test_get(&kernel.dense_key().unwrap())
     }
     fn set_test_dense_retention(kernel: &mut MatMulNBitsKernel, enabled: bool) {
-        #[cfg(feature = "mlas")]
-        {
-            kernel.retain_mlas_packs = enabled;
-        }
         kernel.dense_weights = Arc::new(WeightCache::new(
             crate::DerivedWeightMemory::default(),
             if enabled {
@@ -15248,8 +12009,6 @@ mod tests {
 
     fn test_kernel(k: usize, n: usize, block_size: usize) -> MatMulNBitsKernel {
         MatMulNBitsKernel {
-            #[cfg(feature = "mlas")]
-            retain_mlas_packs: true,
             k,
             n,
             bits: 4,
@@ -15257,13 +12016,10 @@ mod tests {
             accuracy_level: 0,
             round_affine_weights: false,
             flops: None,
-            weight_prepacked: false,
             constant_inputs: [false; 5],
             dense_weights: Arc::new(WeightCache::default()),
             weight_memory: DerivedWeightMemory::default(),
             native_packs: Arc::new(NativePackCaches::new(&DerivedWeightMemory::default())),
-            #[cfg(feature = "mlas")]
-            mlas_caches: MlasPackedCaches::new(&DerivedWeightMemory::default()),
         }
     }
 
@@ -15560,7 +12316,6 @@ mod tests {
                         k,
                         asymmetric,
                         has_g_idx,
-                        false,
                     );
                     assert_eq!(
                         predicted,
@@ -15597,7 +12352,7 @@ mod tests {
         // 2-bit, accuracy_level==4, 8-bit) is gated on `group_indices.is_none()`,
         // so a present g_idx falls through to the `m == 1` `weight_nk` cache.
         assert!(
-            nbits_decode_f32_retention_candidate(4, block_size, 0, n, k, false, true, false),
+            nbits_decode_f32_retention_candidate(4, block_size, 0, n, k, false, true),
             "test premise: this config must be a caching config",
         );
         // Natural per-block group indices ([0,0,..,1,1,..]): in range 0..k_blocks
@@ -15763,14 +12518,7 @@ mod tests {
         if let Some(w) = kernel.native_packs.packed_kai_qsi8_weight.get() {
             return Some(Arc::as_ptr(&w).cast());
         }
-        #[cfg(feature = "mlas")]
-        if let Some(w) = kernel.cached_mlas_shards() {
-            return Some(Arc::as_ptr(&w).cast());
-        }
-        #[cfg(feature = "mlas")]
-        if let Some(w) = kernel.cached_mlas_packed() {
-            return Some(Arc::as_ptr(&w).cast());
-        }
+
         None
     }
 
@@ -15780,28 +12528,10 @@ mod tests {
         prepack_cache_ptr(kernel).is_some()
     }
 
-    /// Route probe for constant-weight `bits = 4, accuracy_level = 0` nodes.
-    ///
-    /// Two invariants are asserted together because they are the two halves of
-    /// the same policy:
-    ///
-    /// * **#979 (memory):** such a node must never expand its weight into the
-    ///   resident f32 `weight_nk` cache (~8x the file size in RAM).
-    /// * **Dispatch:** it must land on the *fastest available* zero/low-copy
-    ///   route for this build -- MLAS SQNBit CompFp32 when the vendored MLAS
-    ///   has a kernel for the shape on this host, otherwise the borrowed
-    ///   zero-copy int4 path.
-    ///
-    /// The expected route is derived from the same predicate production code
-    /// uses ([`MatMulNBitsKernel::mlas_sqnbit_owns_fp32_compute`]), so the
-    /// assertion stays exact on hosts and shapes where MLAS declines instead of
-    /// silently degrading into a tautology.
     #[derive(Clone, Copy)]
     struct Int4Acc0RouteProbe {
         symmetric: usize,
         asymmetric: usize,
-        #[cfg(feature = "mlas")]
-        mlas: usize,
     }
 
     impl Int4Acc0RouteProbe {
@@ -15809,8 +12539,6 @@ mod tests {
             Self {
                 symmetric: BORROWED_INT4_SYMMETRIC_TEST_CALLS.load(Ordering::Relaxed),
                 asymmetric: BORROWED_INT4_ASYMMETRIC_TEST_CALLS.load(Ordering::Relaxed),
-                #[cfg(feature = "mlas")]
-                mlas: MLAS_SQNBIT_TEST_CALLS.load(Ordering::Relaxed),
             }
         }
 
@@ -15836,7 +12564,6 @@ mod tests {
                 kernel.k,
                 !symmetric,
                 false,
-                false,
             );
             // Never the ~8x f32 expansion on either route (#979).
             assert_ne!(
@@ -15844,65 +12571,13 @@ mod tests {
                 (kernel.n as u64) * (kernel.k as u64) * 4,
                 "int4 accuracy_level=0 must never be accounted as the ~8x resident f32 expansion (#979)"
             );
-            #[cfg_attr(feature = "mlas", allow(unused_variables))]
+
             let borrowed_ran = if symmetric {
                 BORROWED_INT4_SYMMETRIC_TEST_CALLS.load(Ordering::Relaxed) > self.symmetric
             } else {
                 BORROWED_INT4_ASYMMETRIC_TEST_CALLS.load(Ordering::Relaxed) > self.asymmetric
             };
-            #[cfg(feature = "mlas")]
-            if kernel.mlas_sqnbit_owns_fp32_compute(true, !symmetric) {
-                // Per-kernel state, not the global counters: this is race-free
-                // proof that *this* node's weight was packed by MLAS SQNBit.
-                let mlas_packed_this_node =
-                    kernel.cached_mlas_shards().is_some() || kernel.cached_mlas_packed().is_some();
-                assert!(
-                    mlas_packed_this_node,
-                    "constant-weight int4 accuracy_level=0 must reach MLAS SQNBit CompFp32 when MLAS has a kernel for the shape"
-                );
-                assert!(
-                    MLAS_SQNBIT_TEST_CALLS.load(Ordering::Relaxed) > self.mlas,
-                    "the MLAS SQNBit GEMM must actually have run for this node"
-                );
-                // The packed buffer is a real resident allocation. The memory
-                // plan budgets the byte total this function returns, which must
-                // equal what the kernels actually hold across the session: the
-                // per-copy packed + scale/zp bytes. Since #1056 the prefill and
-                // decode kernel instances share one packed buffer, so this is a
-                // single copy -- not zero (the pre-#1027 blind spot), and not the
-                // 2x the #1051 accounting reported before the buffer was shared.
-                let packed_bytes = mlas_sys::sqnbit_packed_b_size(
-                    kernel.n,
-                    kernel.k,
-                    kernel.bits,
-                    kernel.block_size,
-                    !symmetric,
-                    mlas_sys::SQNBitComputeType::Fp32,
-                )
-                .expect("MLAS reported a kernel for this shape but no packed size");
-                assert!(packed_bytes > 0);
-                let per_copy = mlas_sqnbit_packed_b_cache_bytes(
-                    kernel.bits,
-                    kernel.block_size,
-                    kernel.accuracy_level,
-                    kernel.n,
-                    kernel.k,
-                    !symmetric,
-                    false,
-                    false,
-                )
-                .expect("MLAS route was asserted available for this shape");
-                assert_eq!(
-                    accounted,
-                    per_copy.saturating_mul(MLAS_PACKED_DECODE_INSTANTIATIONS),
-                    "the MLAS SQNBit packed buffer must be accounted for the memory plan (#1027) as the single shared per-copy footprint (#1056)"
-                );
-                assert!(
-                    accounted > packed_bytes as u64,
-                    "the accounted footprint must exceed a bare packed buffer (it includes the retained scales/zero-points)"
-                );
-                return;
-            }
+
             assert!(
                 borrowed_ran,
                 "int4 accuracy_level=0 must route into the borrowed zero-copy path when MLAS has no kernel for it"
@@ -15961,22 +12636,7 @@ mod tests {
         (packed, scales, asymmetric.then_some(zps), dequantized)
     }
 
-    /// #1104 shipped the register-blocked int4 decode kernel behind a
-    /// default-*off* env toggle, and nothing in the suite asserted which route
-    /// `accuracy_level = 0` actually took. The kernel therefore sat unused in
-    /// the tree while the production default kept paying the per-block
-    /// horizontal reduction it was written to remove. Every parity test still
-    /// passed, because they all call the kernel directly.
-    ///
-    /// This asserts the *route*, not the arithmetic: a plain decode-shaped
-    /// `accuracy_level = 0` call must land in the N-blocked kernel. Flipping
-    /// the default back off fails this test.
-    ///
-    /// Excluded under `feature = "mlas"`, where `mlas_sqnbit_owns_fp32_compute`
-    /// legitimately claims `accuracy_level = 0` before the borrowed guard is
-    /// reached, so the borrowed route is *correctly* not taken. The shipped
-    /// default artifact links no MLAS, which is the configuration this asserts.
-    #[cfg(all(target_arch = "x86_64", not(feature = "mlas")))]
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn acc0_decode_reaches_the_nblocked_kernel_by_default() {
         if matches!(selected_dot_kernel(), DotKernel::Scalar) {
@@ -17279,14 +13939,6 @@ mod tests {
         }
     }
 
-    /// Cross-CPU regression: an m=1 **asymmetric** int4 `accuracy_level=4`
-    /// MatMulNBits must match its dequantized-f32 reference on every host. MLAS's
-    /// AVX2 M=1 CompInt8 SQNBit kernel with a zero point is numerically broken
-    /// (~46% error; see `try_mlas_sqnbit`'s guard and
-    /// .squad/decisions/inbox/ripley-mlas-cross-cpu.md), so the routing must keep
-    /// this case on the correct hand int8 decode path. Without the decode-min
-    /// crossover *and* the explicit `try_mlas_sqnbit` guard this would produce
-    /// garbage on AVX2 CI runners while passing on our AVX-512 dev hosts.
     #[test]
     fn matmulnbits_accuracy4_m1_asymmetric_matches_fp32_reference() {
         let _probe = lock_dispatch_probe();
@@ -17495,10 +14147,7 @@ mod tests {
         // documents. The shipped artifact is MLAS-free
         // (`default_artifacts_are_mlas_free`), so the route under test is the
         // one production takes; here it simply is not the route being run.
-        #[cfg(feature = "mlas")]
-        if !hand_int8_decode_has_native_dot() {
-            return;
-        }
+
         const RUNS: usize = 8;
         let (k, n, block_size) = (256usize, 16usize, 32usize);
         let blocks = k / block_size;
@@ -17679,32 +14328,11 @@ mod tests {
         // `hand_int8_decode_has_native_dot`). The invariant under test -- one
         // weight format, chosen once and reused, never the f32 expansion --
         // holds either way; only *which* cache holds it differs.
-        #[cfg(feature = "mlas")]
-        if !hand_int8_decode_has_native_dot() {
-            assert!(
-                kernel.cached_mlas_shards().is_some() || kernel.cached_mlas_packed().is_some(),
-                "accuracy-4 decode must reach MLAS SQNBit where the hand int8 kernel has no native dot product"
-            );
-            assert!(
-                kernel.native_packs.int8_weight.get().is_none(),
-                "MLAS-owned accuracy-4 decode must not also build the hand int8 weight"
-            );
-            return;
-        }
+
         assert_eq!(
             kernel.native_packs.packed_int4_weight.get().is_some()
                 || kernel.native_packs.packed_int4_n16_weight.get().is_some()
-                || kernel.native_packs.packed_kai_qsi4_weight.get().is_some()
-                || {
-                    #[cfg(feature = "mlas")]
-                    {
-                        kernel.cached_mlas_shards().is_some()
-                    }
-                    #[cfg(not(feature = "mlas"))]
-                    {
-                        false
-                    }
-                },
+                || kernel.native_packs.packed_kai_qsi4_weight.get().is_some(),
             direct_int4
         );
         // Without a direct int4 kernel the fallback is one of two formats, and
@@ -17725,541 +14353,11 @@ mod tests {
         );
     }
 
-    #[cfg(all(
-        feature = "mlas",
-        target_arch = "aarch64",
-        not(any(target_os = "macos", target_os = "ios"))
-    ))]
-    #[test]
-    fn matmulnbits_arm64_mlas_qnbit_reaches_qwen_decode_bits4_and_bits8() {
-        let _probe = lock_dispatch_probe();
-        let (k, n) = (128usize, 256usize);
-        let activations: Vec<f32> = (0..k)
-            .map(|i| ((i * 17 % 127) as f32 - 63.0) / 50.0)
-            .collect();
-        let _guard = backend_env_lock().lock().unwrap();
-        let mut env = crate::test_support::EnvVarGuard::new();
-        for (label, override_value) in [("default", None), ("explicit", Some("1"))] {
-            match override_value {
-                Some(value) => env.set_var("ONNX_GENAI_CPU_MM_MLAS_QNBIT", value),
-                None => env.remove_var("ONNX_GENAI_CPU_MM_MLAS_QNBIT"),
-            };
-            for (bits, block_size) in [(4usize, 128usize), (8, 128)] {
-                let weights: Vec<f32> = (0..n * k)
-                    .map(|i| ((i * 31 % 251) as f32 - 125.0) / 50.0)
-                    .collect();
-                let (packed, scales, zps, _) = if bits == 4 {
-                    quantize(&weights, n, k, block_size, true)
-                } else {
-                    quantize_8bit(&weights, n, k, block_size, true)
-                };
-                let zps = zps.expect("asymmetric quantization must emit qzeros");
-                if mlas_sys::SQNBitPackedB::new(
-                    n,
-                    k,
-                    bits,
-                    block_size,
-                    mlas_sys::SQNBitComputeType::Int8,
-                    &packed,
-                    &scales,
-                    Some(&zps),
-                )
-                .expect("valid SQNBit packing inputs")
-                .is_none()
-                {
-                    eprintln!("MLAS QNBit bits={bits} CompInt8 unavailable; skipping reachability");
-                    continue;
-                }
-
-                let mut kernel = accuracy4_kernel(k, n, block_size);
-                kernel.bits = bits;
-                kernel.set_constant_inputs(&[false, true, true, true]);
-                let blocks = k.div_ceil(block_size);
-                let blob = block_size * bits / 8;
-                let zp_blob = (blocks * bits).div_ceil(8);
-                let a = Owned::f32(&[1, k], &activations);
-                let b = Owned::u8(&[n, blocks, blob], &packed);
-                let scales = Owned::f32(&[n, blocks], &scales);
-                let zero_points = Owned::u8(&[n, zp_blob], &zps);
-                let mut y = Owned::zeros_f32(&[1, n]);
-
-                let before = MLAS_SQNBIT_TEST_CALLS.load(Ordering::Relaxed);
-                kernel
-                    .execute_prepared(
-                        &[a.view(), b.view(), scales.view(), zero_points.view()],
-                        &mut [y.view_mut()],
-                    )
-                    .unwrap();
-                assert!(
-                    MLAS_SQNBIT_TEST_CALLS.load(Ordering::Relaxed) > before,
-                    "{label}: bits={bits} block{block_size} asymmetric M=1 decode must route through MLAS QNBit",
-                );
-                assert!(
-                    kernel.cached_mlas_shards().is_some(),
-                    "{label}: bits={bits} block{block_size} must prepack MLAS QNBit shards for decode by default",
-                );
-                assert!(
-                    kernel.cached_mlas_packed().is_none(),
-                    "{label}: bits={bits} block{block_size} should only use full-width MLAS when ONNX_GENAI_CPU_MM_MLAS_NO_SHARD=1",
-                );
-                assert!(
-                    kernel.native_packs.packed_kai_qsi4_weight.get().is_none()
-                        && kernel.native_packs.packed_kai_qsi8_weight.get().is_none(),
-                    "{label}: bits={bits} block{block_size} must prefer MLAS over the native KAI fallback",
-                );
-            }
-        }
-    }
-
-    /// A freed quantized weight must not lend its MLAS pack to the next weight
-    /// that lands on its address (#1735).
-    ///
-    /// The shared store is keyed on the operands' addresses and holds no claim
-    /// on the buffers there, so a recycled allocation of matching shape and pack
-    /// parameters is served the *previous* weight's packed bytes. The route
-    /// counter still increments, because the right route did run -- it just
-    /// multiplied another weight's rows. This is #1726's defect in the packed
-    /// store rather than the transpose caches.
-    ///
-    /// The rounds matter. The packed weight here is ~2 MiB, which glibc serves
-    /// by `mmap` at first; freeing one raises the dynamic mmap threshold so
-    /// later same-size requests are cut from the brk heap, where the address is
-    /// promptly reused. The first rounds establish the recycling the later
-    /// rounds detect, which is why a single allocate/free pair sees nothing.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn a_recycled_weight_address_must_not_serve_the_previous_weights_mlas_pack() {
-        let _probe = lock_dispatch_probe();
-        let _guard = backend_env_lock().lock().unwrap();
-        let (k, n, block_size) = (2048usize, 2048usize, 32usize);
-        let blocks = k.div_ceil(block_size);
-        let blob = block_size * 4 / 8;
-        let zp_blob = (blocks * 4).div_ceil(8);
-
-        // Two clearly different weights: a stale pack cannot be mistaken for
-        // accumulation-order noise, because the two produce different columns.
-        let first_w: Vec<f32> = (0..n * k)
-            .map(|i| ((i * 31 % 251) as f32 - 125.0) / 50.0)
-            .collect();
-        let second_w: Vec<f32> = (0..n * k)
-            .map(|i| ((i * 17 % 241) as f32 - 120.0) / 37.0)
-            .collect();
-        // m=4, not 1: MLAS refuses asymmetric CompInt8 at M=1 on hosts without
-        // a correct AVX2 kernel (`host_supports_mlas_sqnbit_m1_asym_int8`), and
-        // a refused route would make this test vacuous. The packed store under
-        // test is shared by every `m`.
-        let m = 4usize;
-        let activations: Vec<f32> = (0..m * k)
-            .map(|i| ((i * 17 % 127) as f32 - 63.0) / 50.0)
-            .collect();
-        let quantized: Vec<(Vec<u8>, Vec<f32>, Vec<u8>)> = [&first_w, &second_w]
-            .iter()
-            .map(|w| {
-                let (packed, scales, zps, _) = quantize(w, n, k, block_size, true);
-                (
-                    packed,
-                    scales,
-                    zps.expect("asymmetric quantization emits qzeros"),
-                )
-            })
-            .collect();
-
-        if mlas_sys::SQNBitPackedB::new(
-            n,
-            k,
-            4,
-            block_size,
-            mlas_sys::SQNBitComputeType::Int8,
-            &quantized[0].0,
-            &quantized[0].1,
-            Some(&quantized[0].2),
-        )
-        .expect("valid SQNBit packing inputs")
-        .is_none()
-        {
-            eprintln!("MLAS QNBit unavailable on this host; skipping #1735 falsifier");
-            return;
-        }
-
-        // Forced so the MLAS route is reached on hosts (x86_64) whose default
-        // precedence prefers the native int4 kernel -- the store under test is
-        // MLAS-only, so a native win would silently make this test vacuous.
-        let _env = crate::test_support::EnvVarGuard::set("NXRT_CPU_GEMM_BACKEND", "mlas");
-
-        // Each round allocates the weight afresh so the allocator can hand back
-        // a retired round's address, then drops it -- exactly the lifetime the
-        // store must not outlive.
-        let decode = |which: usize| -> (Vec<f32>, [usize; 3], bool) {
-            let (packed, scales, zps) = &quantized[which];
-            let b = Owned::u8(&[n, blocks, blob], packed);
-            let scales_t = Owned::f32(&[n, blocks], scales);
-            let zero_points = Owned::u8(&[n, zp_blob], zps);
-            // The whole key, not just the weight: a stale hit needs all three
-            // operand addresses to collide, so tracking only the weight's would
-            // let the run report "recycled" while the key never matched -- the
-            // test would then pass without exercising anything.
-            let addr = [
-                b.view().data_ptr::<u8>() as usize,
-                scales_t.view().data_ptr::<u8>() as usize,
-                zero_points.view().data_ptr::<u8>() as usize,
-            ];
-            let mut result = vec![0.0f32; m * n];
-            let kernel = accuracy4_kernel(k, n, block_size);
-            let ran = kernel
-                .try_mlas_sqnbit(
-                    &b.view(),
-                    &scales_t.view(),
-                    Some(&zero_points.view()),
-                    None,
-                    true,
-                    &activations,
-                    m,
-                    None,
-                    &mut result,
-                )
-                .expect("the MLAS SQNBit route must not error");
-            let owner = Arc::downgrade(&kernel.mlas_caches);
-            drop(kernel);
-            assert!(
-                owner.upgrade().is_none(),
-                "retired node left a cache owner alive"
-            );
-            (result, addr, ran.is_some())
-        };
-
-        // Each independent node owns a fresh store and packs its own weight. Deriving them from the
-        // first round instead would let a stale hit poison the reference and
-        // turn the per-round comparison into a tautology.
-        let truth: Vec<Vec<f32>> = (0..2).map(|which| decode(which).0).collect();
-        assert_ne!(
-            truth[0], truth[1],
-            "the two weights must produce different outputs, or a stale pack \
-             would be undetectable"
-        );
-
-        let mut seen: Vec<([usize; 3], usize)> = Vec::new();
-        let mut recycled_across_weights = false;
-        for round in 0..8 {
-            let which = round % 2;
-            let (got, addr, routed) = decode(which);
-            assert!(
-                routed,
-                "round {round}: the MLAS SQNBit route must run, or this test \
-                 cannot observe the store it exists to check"
-            );
-            // Only a *cross-weight* reuse recreates the hazard: a weight landing
-            // on its own former address would be served a pack of identical
-            // bytes and prove nothing.
-            let recycled = seen
-                .iter()
-                .any(|&(seen_addr, seen_which)| seen_addr == addr && seen_which != which);
-            recycled_across_weights |= recycled;
-            seen.push((addr, which));
-            assert_eq!(
-                got, truth[which],
-                "round {round} (weight {which}, key addresses {addr:#x?}, \
-                 recycled={recycled}): a pack cached for a previous weight at \
-                 these addresses was served to this one"
-            );
-        }
-        // Not an assertion. Address recycling is the allocator's choice, not the
-        // code's: glibc's brk heap reuses these sizes readily, but an allocator
-        // that serves each request fresh (ASan, valgrind, some musl and macOS
-        // configurations) would fail a *correct* implementation here. The
-        // per-round weak-owner assertion above covers the mechanism without
-        // depending on it. Reported loudly so a run that skipped this arm is
-        // never mistaken for one that exercised it.
-        if !recycled_across_weights {
-            eprintln!(
-                "NOTE: no full key was reused across weights in {} rounds, so \
-                 this allocator did not exercise the recycling arm; the \
-                 per-round owner-release assertion still covered the mechanism. \
-                 Key addresses: {:#x?}",
-                seen.len(),
-                seen
-            );
-        }
-    }
-
-    /// Explicit node sharing survives retirement of the original builder and
-    /// ends with the last adopted shape variant, without installer bookkeeping.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn a_shared_mlas_pack_outlives_its_original_builder() {
-        let _probe = lock_dispatch_probe();
-        let _guard = backend_env_lock().lock().unwrap();
-        let (k, n, block_size) = (128usize, 256usize, 32usize);
-        let blocks = k.div_ceil(block_size);
-        let blob = block_size * 4 / 8;
-        let zp_blob = (blocks * 4).div_ceil(8);
-        let weights: Vec<f32> = (0..n * k)
-            .map(|i| ((i * 31 % 251) as f32 - 125.0) / 50.0)
-            .collect();
-        // See the recycled-address test: M=1 asymmetric CompInt8 is refused on
-        // this host, so drive the store at m=4.
-        let m = 4usize;
-        let activations: Vec<f32> = (0..m * k)
-            .map(|i| ((i * 17 % 127) as f32 - 63.0) / 50.0)
-            .collect();
-        let (packed, scales, zps, _) = quantize(&weights, n, k, block_size, true);
-        let zps = zps.expect("asymmetric quantization emits qzeros");
-        if mlas_sys::SQNBitPackedB::new(
-            n,
-            k,
-            4,
-            block_size,
-            mlas_sys::SQNBitComputeType::Int8,
-            &packed,
-            &scales,
-            Some(&zps),
-        )
-        .expect("valid SQNBit packing inputs")
-        .is_none()
-        {
-            eprintln!("MLAS QNBit unavailable on this host; skipping #1735 sharing test");
-            return;
-        }
-
-        let b = Owned::u8(&[n, blocks, blob], &packed);
-        let scales_t = Owned::f32(&[n, blocks], &scales);
-        let zero_points = Owned::u8(&[n, zp_blob], &zps);
-        let _env = crate::test_support::EnvVarGuard::set("NXRT_CPU_GEMM_BACKEND", "mlas");
-        let mut owner = accuracy4_kernel(k, n, block_size);
-        owner.set_constant_inputs(&[false, true, true, true]);
-        let state = owner.shareable_constant_state().unwrap();
-        let run = || {
-            let mut result = vec![0.0f32; m * n];
-            let mut kernel = accuracy4_kernel(k, n, block_size);
-            kernel.set_constant_inputs(&[false, true, true, true]);
-            assert!(
-                kernel
-                    .adopt_shareable_constant_state(state.clone())
-                    .unwrap()
-            );
-            let ran = kernel
-                .try_mlas_sqnbit(
-                    &b.view(),
-                    &scales_t.view(),
-                    Some(&zero_points.view()),
-                    None,
-                    true,
-                    &activations,
-                    m,
-                    None,
-                    &mut result,
-                )
-                .expect("the MLAS SQNBit route must not error");
-            assert!(ran.is_some(), "the MLAS SQNBit route must run");
-            (result, kernel)
-        };
-
-        let (first_out, installer) = run();
-        let (shared_out, sharer) = run();
-        assert_eq!(
-            first_out, shared_out,
-            "both instances of one weight must produce the same output"
-        );
-        assert!(Arc::ptr_eq(&installer.mlas_caches, &sharer.mlas_caches));
-        drop(owner);
-        drop(state);
-        let owner = Arc::downgrade(&installer.mlas_caches);
-        drop(installer);
-        assert!(
-            owner.upgrade().is_some(),
-            "the sharing node variant owns the cache"
-        );
-        drop(sharer);
-        assert!(
-            owner.upgrade().is_none(),
-            "last node variant releases the cache"
-        );
-    }
-
-    /// A pack is a function of the scales too, not just the quantized blob (#1735).
-    ///
-    /// A CompInt8 pack bakes the scales (and zero points) into its per-block
-    /// sums, so keying only on the quantized weight's address makes two nodes
-    /// that share a `B` initializer but carry different scales serve each other
-    /// packs. Both operands are live here, so this is an identity gap rather
-    /// than the lifetime gap the recycled-address test covers.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn one_quantized_blob_under_two_scale_tensors_must_not_share_a_pack() {
-        let _probe = lock_dispatch_probe();
-        let _guard = backend_env_lock().lock().unwrap();
-        let (k, n, block_size) = (128usize, 256usize, 32usize);
-        let blocks = k.div_ceil(block_size);
-        let blob = block_size * 4 / 8;
-        let zp_blob = (blocks * 4).div_ceil(8);
-        let weights: Vec<f32> = (0..n * k)
-            .map(|i| ((i * 31 % 251) as f32 - 125.0) / 50.0)
-            .collect();
-        let m = 4usize;
-        let activations: Vec<f32> = (0..m * k)
-            .map(|i| ((i * 17 % 127) as f32 - 63.0) / 50.0)
-            .collect();
-        let (packed, scales, zps, _) = quantize(&weights, n, k, block_size, true);
-        let zps = zps.expect("asymmetric quantization emits qzeros");
-        if mlas_sys::SQNBitPackedB::new(
-            n,
-            k,
-            4,
-            block_size,
-            mlas_sys::SQNBitComputeType::Int8,
-            &packed,
-            &scales,
-            Some(&zps),
-        )
-        .expect("valid SQNBit packing inputs")
-        .is_none()
-        {
-            eprintln!("MLAS QNBit unavailable on this host; skipping #1735 scales-identity test");
-            return;
-        }
-        let doubled: Vec<f32> = scales.iter().map(|s| s * 2.0).collect();
-
-        let b = Owned::u8(&[n, blocks, blob], &packed);
-        let zero_points = Owned::u8(&[n, zp_blob], &zps);
-        // Both scale tensors stay alive, so their addresses are distinct and
-        // neither can be mistaken for the other by recycling.
-        let first_scales = Owned::f32(&[n, blocks], &scales);
-        let second_scales = Owned::f32(&[n, blocks], &doubled);
-        let _env = crate::test_support::EnvVarGuard::set("NXRT_CPU_GEMM_BACKEND", "mlas");
-
-        let run = |scales_t: &Owned| {
-            let mut result = vec![0.0f32; m * n];
-            let kernel = accuracy4_kernel(k, n, block_size);
-            let ran = kernel
-                .try_mlas_sqnbit(
-                    &b.view(),
-                    &scales_t.view(),
-                    Some(&zero_points.view()),
-                    None,
-                    true,
-                    &activations,
-                    m,
-                    None,
-                    &mut result,
-                )
-                .expect("the MLAS SQNBit route must not error");
-            assert!(ran.is_some(), "the MLAS SQNBit route must run");
-            (result, kernel)
-        };
-
-        // Independent node owners pack each reference from its own scales.
-        let want_first = run(&first_scales).0;
-        let want_second = run(&second_scales).0;
-        assert_ne!(
-            want_first, want_second,
-            "doubling the scales must change the output, or this test has no power"
-        );
-
-        // Drive both keys through one owner directly, so removing scales from
-        // the key still fails even though independent nodes no longer share.
-        let kernel = accuracy4_kernel(k, n, block_size);
-        let first = kernel
-            .shared_mlas_shards(
-                &b.view(),
-                &first_scales.view(),
-                Some(&zero_points.view()),
-                mlas_sys::SQNBitComputeType::Int8,
-            )
-            .unwrap()
-            .unwrap();
-        let second = kernel
-            .shared_mlas_shards(
-                &b.view(),
-                &second_scales.view(),
-                Some(&zero_points.view()),
-                mlas_sys::SQNBitComputeType::Int8,
-            )
-            .unwrap()
-            .unwrap();
-        assert!(
-            !Arc::ptr_eq(&first, &second),
-            "different scales must retain distinct entries within a node owner"
-        );
-        let mut got_first = vec![0.; m * n];
-        let mut got_second = vec![0.; m * n];
-        kernel.run_mlas_shards(&first, &activations, m, None, &mut got_first);
-        kernel.run_mlas_shards(&second, &activations, m, None, &mut got_second);
-        assert_eq!(got_first, want_first);
-        assert_eq!(got_second, want_second);
-    }
-
-    /// A node's layout map stays consistent under concurrent membership changes.
-    ///
-    /// Shared node caches permit concurrent builders and membership changes.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn the_packed_store_stays_consistent_under_concurrent_install_and_evict() {
-        let caches = MlasPackedCaches::default();
-        let key_at = |addr: usize| {
-            MlasPackedKey::new(
-                None,
-                false,
-                DataType::Float32,
-                MlasPackedSource::HostAddresses {
-                    weight: addr,
-                    scales: addr + 1,
-                    zero_points: 0,
-                },
-                8,
-                8,
-                4,
-                32,
-                false,
-                mlas_sys::SQNBitComputeType::Fp32,
-            )
-        };
-        std::thread::scope(|scope| {
-            for thread in 0..8usize {
-                let caches = &caches;
-                scope.spawn(move || {
-                    for round in 0..64usize {
-                        // Overlapping keys across threads, so installs and hits
-                        // race for the same entries.
-                        let key = key_at(round % 4);
-                        let installed_count = std::cell::Cell::new(0usize);
-                        let got = caches
-                            .get_or_build_shards(key, || {
-                                installed_count.set(installed_count.get() + 1);
-                                Ok(Some(Vec::new()))
-                            })
-                            .expect("building an empty shard vector cannot fail");
-                        let _arc = got.expect("a build returning Some must yield an entry");
-                        assert!(
-                            installed_count.get() <= 1,
-                            "the build closure must run at most once per call"
-                        );
-                        caches.remove_shards(&key);
-                        if thread % 2 == 0 {
-                            caches.remove_shards(&key_at(round % 4));
-                        }
-                    }
-                });
-            }
-        });
-        // Explicit removal of absent membership is a no-op.
-        for addr in 0..4usize {
-            caches.remove_shards(&key_at(addr));
-        }
-        assert_eq!(
-            (
-                caches.shards.lock().unwrap().len(),
-                caches.packed.lock().unwrap().len()
-            ),
-            (0, 0),
-            "the store must not leak entries after concurrent install/evict"
-        );
-    }
-
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn matmulnbits_arm64_kai_qsi4_block128_qwen_shapes_match_reference() {
         let _probe = lock_dispatch_probe();
-        #[cfg(feature = "mlas")]
-        let _guard = backend_env_lock().lock().unwrap();
+
         if !std::arch::is_aarch64_feature_detected!("dotprod") {
             return;
         }
@@ -18325,10 +14423,7 @@ mod tests {
                 .execute_prepared(&[a.view(), b.view(), scales.view()], &mut [y.view_mut()])
                 .unwrap();
             let used_kai = kernel.native_packs.packed_kai_qsi4_weight.get().is_some();
-            #[cfg(feature = "mlas")]
-            let used_mlas = kernel.cached_mlas_shards().is_some();
-            #[cfg(not(feature = "mlas"))]
-            let used_mlas = false;
+
             // Whether a fast int4 route exists at all is per-OS policy:
             // production disables KAI SDOT on macOS/iOS
             // (`arm64_kai_sdot_direct_enabled`). Only demand one where the
@@ -18336,7 +14431,7 @@ mod tests {
             // and ran regardless.
             let kai_dispatch_enabled = DotKernel::arm64_kai_sdot_direct_enabled();
             assert!(
-                used_kai || used_mlas || !kai_dispatch_enabled,
+                used_kai || false || !kai_dispatch_enabled,
                 "aarch64 bits=4/block128 decode reached neither MLAS QNBit nor KAI SDOT for K={k} N={n}",
             );
             assert!(
@@ -18345,8 +14440,6 @@ mod tests {
             );
             if used_kai {
                 assert_close(&y.to_f32(), &dot);
-            } else if used_mlas {
-                mlas_close(&y.to_f32(), &dot, 2e-1, "aarch64 MLAS qsi4 decode");
             } else {
                 // No fast route by policy (macOS/iOS). Whatever generic
                 // accuracy_level = 4 path runs must still track the f32 oracle
@@ -18673,8 +14766,7 @@ mod tests {
         let zps = Owned::u8(&[n, blocks.div_ceil(2)], &zero_points);
         let mut y = Owned::zeros_f32(&[1, n]);
         let before = KAI_SDOT_M1_TEST_CALLS.load(Ordering::Relaxed);
-        #[cfg(feature = "mlas")]
-        let before_mlas = MLAS_SQNBIT_TEST_CALLS.load(Ordering::Relaxed);
+
         kernel
             .execute_prepared(
                 &[a.view(), b.view(), scales.view(), zps.view()],
@@ -18682,13 +14774,10 @@ mod tests {
             )
             .unwrap();
         let reached_kai = KAI_SDOT_M1_TEST_CALLS.load(Ordering::Relaxed) > before;
-        #[cfg(feature = "mlas")]
-        let reached_mlas = MLAS_SQNBIT_TEST_CALLS.load(Ordering::Relaxed) > before_mlas;
-        #[cfg(not(feature = "mlas"))]
-        let reached_mlas = false;
+
         if direct {
             assert!(
-                reached_kai || reached_mlas,
+                reached_kai || false,
                 "a supported direct int4 route must reach KAI or MLAS QNBit"
             );
         } else {
@@ -18697,20 +14786,8 @@ mod tests {
                 "KAI executed despite the resolved platform policy"
             );
         }
-        if reached_kai || reached_mlas {
-            assert!(
-                kernel.native_packs.packed_kai_qsi4_weight.get().is_some() || {
-                    #[cfg(feature = "mlas")]
-                    {
-                        kernel.cached_mlas_shards().is_some()
-                            || kernel.cached_mlas_packed().is_some()
-                    }
-                    #[cfg(not(feature = "mlas"))]
-                    {
-                        false
-                    }
-                }
-            );
+        if reached_kai {
+            assert!(kernel.native_packs.packed_kai_qsi4_weight.get().is_some());
             assert!(kernel.native_packs.int8_weight.get().is_none());
         } else {
             assert!(!direct);
@@ -20259,9 +16336,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Microbench (ignored): median-of-3 wall time for the int4 and int16
-    /// decode dots, 256-bit vs 512-bit, on this host. Run with
-    /// `cargo test -p onnx-runtime-ep-cpu --features mlas --release -- --ignored --nocapture avx512_microbench`.
     #[cfg(target_arch = "x86_64")]
     #[test]
     #[ignore]
@@ -21469,7 +17543,7 @@ mod tests {
     #[test]
     fn rayon_global_threads_bound_only_by_an_explicit_budget() {
         // Unset budget -> None: the default `available_parallelism()` sizing of
-        // the global (prefill/MLAS) Rayon pool is left untouched (no regression).
+        // the global (native prefill) Rayon pool is left untouched (no regression).
         assert_eq!(resolve_rayon_global_threads(None, None, 96), None);
         assert_eq!(resolve_rayon_global_threads(None, Some(""), 96), None);
         // The programmatic override (`--cpu-cores N`) bounds the pool to N,
@@ -22864,368 +18938,6 @@ mod tests {
         }
     }
 
-    ///
-    /// [`Int4Acc0RouteProbe::assert_fast_route`] asks the production predicate
-    /// what should have happened, which catches "the code disagrees with its own
-    /// policy" but cannot catch "the policy itself regressed to never choosing
-    /// MLAS". This pins the concrete case the fix exists for: on an x86_64 host
-    /// with the vendored MLAS, a constant-weight symmetric int4
-    /// `accuracy_level = 0` node with the block size every real export uses
-    /// *must* end up on MLAS SQNBit. If someone reintroduces the branch order
-    /// that made that route dead code, this fails even if the predicate is
-    /// changed to agree with it.
-    #[cfg(all(feature = "mlas", target_arch = "x86_64"))]
-    #[test]
-    fn int4_acc0_constant_weight_reaches_mlas_on_x86_64() {
-        let _probe = lock_dispatch_probe();
-        let _guard = CACHE_FLAG_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let (k, n, block_size) = (256, 32, 32);
-        let a_values: Vec<f32> = (0..k)
-            .map(|i| ((i * 11 % 41) as f32 - 20.0) / 13.0)
-            .collect();
-        let weights: Vec<f32> = (0..n * k)
-            .map(|i| ((i * 23 % 47) as f32 - 19.0) / 12.0)
-            .collect();
-        let (packed, scales, _, _) = quantize(&weights, n, k, block_size, false);
-        let dequantized = dequantize_reference(&packed, &scales, None, n, k, block_size);
-        let mut kernel = test_kernel(k, n, block_size);
-        kernel.set_constant_inputs(&[false, true, true]);
-
-        let a = Owned::f32(&[1, k], &a_values);
-        let b = Owned::u8(&[n, 8, 16], &packed);
-        let scales_tensor = Owned::f32(&[n, 8], &scales);
-        let mut y = Owned::zeros_f32(&[1, n]);
-        kernel
-            .execute_prepared(
-                &[a.view(), b.view(), scales_tensor.view()],
-                &mut [y.view_mut()],
-            )
-            .unwrap();
-
-        assert_close(&y.to_f32(), &reference(&a_values, &dequantized, 1, k, n));
-        assert!(
-            kernel.cached_mlas_shards().is_some() || kernel.cached_mlas_packed().is_some(),
-            "int4 accuracy_level=0 with constant block-32 weights must reach MLAS SQNBit on x86_64; \
-             the borrowed path's block dot is aarch64-only, so pre-empting MLAS here means a scalar GEMV"
-        );
-        assert!(
-            cached_dense_weight(&kernel).is_none(),
-            "and it must still never expand the weight to f32 (#979)"
-        );
-    }
-
-    /// The ownership predicate must be a pure function of the node's static
-    /// shape/quantization plus `can_prepack`, so `execute`'s branch order and
-    /// the route assertions in tests cannot disagree.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_sqnbit_ownership_requires_constant_weights() {
-        let kernel = test_kernel(128, 16, 32);
-        assert!(
-            !kernel.mlas_sqnbit_owns_fp32_compute(false, false),
-            "dynamic weights must never be handed to MLAS SQNBit on the accuracy_level=0 route"
-        );
-        assert!(
-            !kernel.mlas_sqnbit_owns_fp32_compute(false, true),
-            "dynamic asymmetric weights must never be handed to MLAS SQNBit either"
-        );
-        // A block size MLAS has no SQNBit kernel for must be declined even with
-        // constant weights, so the borrowed path stays reachable as the fallback.
-        let unsupported = test_kernel(128, 16, 8);
-        assert!(
-            !unsupported.mlas_sqnbit_owns_fp32_compute(true, false),
-            "block_size=8 has no MLAS SQNBit kernel and must fall back to the borrowed path"
-        );
-    }
-
-    /// Sum the heap bytes the MLAS SQNBit shards a kernel packed actually hold
-    /// (packed buffer + retained scale/zero-point copies), reading each shard's
-    /// real [`mlas_sys::SQNBitPackedB::owned_heap_bytes`]. This is the *actual*
-    /// footprint the shared packed buffer retains, read back deterministically
-    /// from the kernel (not the process-global counter, so parallel tests cannot
-    /// perturb it).
-    #[cfg(feature = "mlas")]
-    fn mlas_shards_owned_bytes(kernel: &MatMulNBitsKernel) -> u64 {
-        kernel
-            .cached_mlas_shards()
-            .map(|shards| {
-                shards
-                    .iter()
-                    .flatten()
-                    .map(|s| s.prepared.packed.owned_heap_bytes() as u64)
-                    .sum()
-            })
-            .unwrap_or(0)
-    }
-
-    /// Identity of the shared `mlas_shards` allocation a kernel holds, so a test
-    /// can prove two kernel instances point at the *same* packed buffer (#1056
-    /// dedup) rather than two equal-but-distinct copies.
-    #[cfg(feature = "mlas")]
-    fn mlas_shards_arc_ptr(kernel: &MatMulNBitsKernel) -> Option<*const Vec<Option<MlasShard>>> {
-        kernel
-            .cached_mlas_shards()
-            .map(|weight| Arc::as_ptr(&weight))
-    }
-
-    /// #1027/#1051/#1056: the accounting the memory plan reads must equal the
-    /// MLAS packed bytes the kernels *actually* allocate -- predicted == actual,
-    /// so an admission gate is never fed an underestimate.
-    ///
-    /// This asserts the tie against the real allocated bytes rather than
-    /// re-deriving `sqnbit_packed_b_size` (which would only prove the predictor
-    /// calls the same function it did before, the tautology that let the earlier
-    /// under-report through):
-    ///
-    ///   1. the per-copy predictor equals the packed + scale/zp bytes one
-    ///      executed kernel instance retains;
-    ///   2. the prefill (`m > 1`) and decode (`m == 1`) instances -- the two the
-    ///      shape-keyed kernel cache compiles for one node from the *same*
-    ///      constant weight -- **share one packed allocation** (#1056), so the
-    ///      per-node predictor equals a **single** copy, not two;
-    ///   3. the graph walker the plan calls
-    ///      ([`planned_nbits_retained_bytes`]) equals that same actual
-    ///      session footprint.
-    ///
-    /// It also guards the #979 direction: the total must be non-zero and never
-    /// the ~8x f32 expansion.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn int4_acc0_mlas_packed_accounting_equals_actual_allocated() {
-        let _probe = lock_dispatch_probe();
-        let _guard = CACHE_FLAG_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let (k, n, block_size) = (256usize, 32usize, 32usize);
-        let blocks = k.div_ceil(block_size);
-
-        if !test_kernel(k, n, block_size).mlas_sqnbit_owns_fp32_compute(true, false) {
-            // This host has no MLAS SQNBit kernel for the shape, so the node
-            // stays on the borrowed zero-copy path and holds no side buffer.
-            assert_eq!(
-                planned_nbits_node_retained_bytes(4, block_size, 0, n, k, false, false, false),
-                0
-            );
-            return;
-        }
-
-        let weights: Vec<f32> = (0..n * k)
-            .map(|i| ((i * 23 % 47) as f32 - 19.0) / 12.0)
-            .collect();
-        let (packed, scales, _, _) = quantize(&weights, n, k, block_size, false);
-
-        // The constant weight (`b`) and its scales are built **once** and shared
-        // by both runs, exactly as the executor hands the same mmapped
-        // initializer to a node's prefill and decode kernel instances. That
-        // explicit shared node state lets the two instances reuse a packed buffer;
-        // matching operand addresses alone no longer authorizes sharing.
-        let b = Owned::u8(&[n, blocks, block_size / 2], &packed);
-        let scales_t = Owned::f32(&[n, blocks], &scales);
-
-        // Execute one kernel instance at row count `m` so it packs (or shares)
-        // its MLAS shards exactly as the decode runtime does, then return the
-        // kernel so its actual retained bytes can be read back.
-        let mut owner = test_kernel(k, n, block_size);
-        owner.set_constant_inputs(&[false, true, true]);
-        let state = owner.shareable_constant_state().unwrap();
-        let run = |m: usize| -> MatMulNBitsKernel {
-            let a_values: Vec<f32> = (0..m * k)
-                .map(|i| ((i * 11 % 41) as f32 - 20.0) / 13.0)
-                .collect();
-            let mut kernel = test_kernel(k, n, block_size);
-            kernel.set_constant_inputs(&[false, true, true]);
-            assert!(
-                kernel
-                    .adopt_shareable_constant_state(state.clone())
-                    .unwrap()
-            );
-            let a = Owned::f32(&[m, k], &a_values);
-            let mut y = Owned::zeros_f32(&[m, n]);
-            kernel
-                .execute_prepared(&[a.view(), b.view(), scales_t.view()], &mut [y.view_mut()])
-                .unwrap();
-            kernel
-        };
-
-        // Two distinct activation shapes -> two compiled kernel instances, the
-        // exact duplication the shape-keyed kernel cache produces in a real
-        // autoregressive session (prefill `m > 1`, decode `m == 1`). The decode
-        // instance runs *inside* the persistent decode-pool scope, exactly as
-        // `onnx-genai-engine`'s single-token forward does (#1138): that keeps it
-        // on the shared per-worker shard buffer so prefill and decode still
-        // rendezvous on one packed allocation. (An *unscoped* `m == 1` decode —
-        // the ORT plugin path — instead takes the full-width fast path and would
-        // hold its own packed buffer; that is the tradeoff the plugin's
-        // `disable_persistent_decode_pool()` opt-out collapses back to one copy.)
-        let prefill = run(3);
-        let decode = with_decode_pool_scope(true, || run(1));
-
-        let per_copy_predicted =
-            mlas_sqnbit_packed_b_cache_bytes(4, block_size, 0, n, k, false, false, false)
-                .expect("MLAS route was asserted available for this shape");
-        let prefill_actual = mlas_shards_owned_bytes(&prefill);
-        let decode_actual = mlas_shards_owned_bytes(&decode);
-        assert!(
-            prefill_actual > 0,
-            "the prefill instance must have packed MLAS shards"
-        );
-        assert_eq!(
-            prefill_actual, per_copy_predicted,
-            "per-copy predictor must equal the packed + scale/zp bytes one instance actually holds"
-        );
-        assert_eq!(
-            decode_actual, per_copy_predicted,
-            "the decode instance sees the same per-copy bytes as the prefill instance"
-        );
-
-        // #1056: the prefill and decode instances must share **one** packed
-        // allocation, not hold two equal-but-distinct copies. Proven by pointer
-        // identity of the shared `mlas_shards` `Arc`, so the equality above is
-        // one buffer read twice, not two buffers that happen to match.
-        assert_eq!(
-            mlas_shards_arc_ptr(&prefill),
-            mlas_shards_arc_ptr(&decode),
-            "prefill and decode instances of one node must share a single packed buffer (#1056)"
-        );
-
-        // Per-node accounting must equal the bytes the session actually retains:
-        // a single shared copy, because the two instances point at one buffer.
-        let session_actual = per_copy_predicted;
-        let node_predicted =
-            planned_nbits_node_retained_bytes(4, block_size, 0, n, k, false, false, false);
-        assert_eq!(
-            node_predicted, session_actual,
-            "per-node accounting must equal the one shared packed buffer's actual bytes (#1056)"
-        );
-
-        // The graph walker the memory plan actually calls must equal the same
-        // actual session footprint, for a graph whose weight is a constant
-        // initializer (the only case that caches).
-        let (mut graph, node_id) = model_node(
-            &[1, k],
-            &[n, blocks, block_size / 2],
-            &[n, blocks],
-            None,
-            &[1, n],
-            k,
-            n,
-            block_size,
-        );
-        let b_value = graph
-            .node(node_id)
-            .inputs
-            .get(1)
-            .and_then(|v| *v)
-            .expect("MatMulNBits B input");
-        graph.set_initializer(
-            b_value,
-            WeightRef::Inline(
-                TensorData::from_raw(
-                    DataType::Uint8,
-                    vec![n, blocks, block_size / 2],
-                    vec![0u8; n * blocks * (block_size / 2)],
-                )
-                .into(),
-            ),
-        );
-        assert_eq!(
-            planned_nbits_retained_bytes(&graph),
-            session_actual,
-            "the memory plan's graph accounting must equal the actual session footprint"
-        );
-
-        // #979 direction: non-zero, and never the ~8x f32 expansion.
-        assert!(
-            node_predicted > 0,
-            "the packed buffer must not be accounted as zero (#1027)"
-        );
-        assert_ne!(
-            node_predicted,
-            (n as u64) * (k as u64) * 4,
-            "the int4 packed buffer must not be accounted as the ~8x resident f32 expansion (#979)"
-        );
-
-        drop(prefill);
-        drop(decode);
-    }
-
-    /// #1027 item 2: admitting the packed buffer through the memory strategy has
-    /// a real decline path. When the plan declines it (over budget) it calls
-    /// the per-provider cache retention verdict with `false`; the node must then keep
-    /// the borrowed zero-copy int4 path -- correct output via the borrowed path,
-    /// no MLAS packed buffer built. Each compiled kernel captures its own admission verdict,
-    /// so it shares [`CACHE_FLAG_TEST_LOCK`] with the other route-asserting tests.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_sqnbit_packing_decline_keeps_borrowed_path() {
-        let _probe = lock_dispatch_probe();
-        let _guard = CACHE_FLAG_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let (k, n, block_size) = (256, 32, 32);
-        let a_values: Vec<f32> = (0..k)
-            .map(|i| ((i * 11 % 41) as f32 - 20.0) / 13.0)
-            .collect();
-        let weights: Vec<f32> = (0..n * k)
-            .map(|i| ((i * 23 % 47) as f32 - 19.0) / 12.0)
-            .collect();
-        let (packed, scales, _, _) = quantize(&weights, n, k, block_size, false);
-        let dequantized = dequantize_reference(&packed, &scales, None, n, k, block_size);
-
-        let run = |retain_caches| {
-            let mut kernel = test_kernel(k, n, block_size);
-            set_test_dense_retention(&mut kernel, retain_caches);
-            kernel.set_constant_inputs(&[false, true, true]);
-            let a = Owned::f32(&[1, k], &a_values);
-            let b = Owned::u8(&[n, 8, 16], &packed);
-            let scales_t = Owned::f32(&[n, 8], &scales);
-            let mut y = Owned::zeros_f32(&[1, n]);
-            kernel
-                .execute_prepared(&[a.view(), b.view(), scales_t.view()], &mut [y.view_mut()])
-                .unwrap();
-            (kernel, y.to_f32())
-        };
-
-        let (admitted_kernel, admitted_y) = run(true);
-        let mlas_had_a_kernel = admitted_kernel.mlas_sqnbit_owns_fp32_compute(true, false);
-
-        let sym_before = BORROWED_INT4_SYMMETRIC_TEST_CALLS.load(Ordering::Relaxed);
-        let (declined_kernel, declined_y) = run(false);
-        // Capture the route decision while the admission flag is still false;
-        // `mlas_sqnbit_owns_fp32_compute` reads this kernel’s captured verdict.
-        let declined_owns = declined_kernel.mlas_sqnbit_owns_fp32_compute(true, false);
-
-        assert_close(&admitted_y, &reference(&a_values, &dequantized, 1, k, n));
-        assert_close(&declined_y, &reference(&a_values, &dequantized, 1, k, n));
-        // Admitting takes MLAS SQNBit CompFp32; declining takes the borrowed
-        // dequant path. Both are numerically the same GEMV, but MLAS's CompFp32
-        // rounding differs from the scalar dequant by a few ULPs, so this is a
-        // near-equality (the MLAS-vs-scalar tolerance used elsewhere in this
-        // file), not bit-identity. The behavioural no-op we assert on is the
-        // *route*: declining must not claim ownership and must not build a
-        // packed buffer (checked below), leaving exactly the pre-existing
-        // borrowed zero-copy path that other tests already exercise.
-        mlas_close(&admitted_y, &declined_y, 2e-3, "admitted-vs-declined route");
-        assert!(
-            !declined_owns,
-            "a declined MLAS route must not claim ownership"
-        );
-        assert!(
-            declined_kernel.cached_mlas_shards().is_none()
-                && declined_kernel.cached_mlas_packed().is_none(),
-            "the declined route must not build any MLAS packed buffer"
-        );
-        assert!(
-            BORROWED_INT4_SYMMETRIC_TEST_CALLS.load(Ordering::Relaxed) > sym_before,
-            "the declined int4 accuracy_level=0 node must fall back to the borrowed zero-copy path"
-        );
-        // If MLAS had no kernel for this shape the fallback is trivially the
-        // borrowed path in both arms; the correctness check still holds.
-        let _ = mlas_had_a_kernel;
-    }
-
     #[test]
     fn matmulnbits_unpacks_low_nibble_before_high_nibble() {
         let _probe = lock_dispatch_probe();
@@ -23364,377 +19076,33 @@ mod tests {
         assert_eq!(y.to_f32(), vec![53.0]);
     }
 
-    #[cfg(feature = "mlas")]
     #[test]
-    fn matmulnbits_factory_accepts_mlas_prepacked_weight_layout() {
-        let (graph, node) = model_node(&[1, 16], &[1, 1, 8], &[1], None, &[1, 1], 16, 1, 16);
-        let mut graph = graph;
-        graph
-            .node_mut(node)
-            .attributes
-            .insert("weight_prepacked".into(), Attribute::Int(1));
-        let model = Model::new(&graph);
-        CpuExecutionProvider::new()
-            .get_kernel(model.graph.node(node), &[], 1)
-            .expect("MLAS prepacked weights must be accepted");
-    }
-
-    #[test]
-    fn matmulnbits_factory_rejects_unknown_prepacked_weight_layout() {
-        let (graph, node) = model_node(&[1, 16], &[1, 1, 8], &[1], None, &[1, 1], 16, 1, 16);
-        let mut graph = graph;
-        graph
-            .node_mut(node)
-            .attributes
-            .insert("weight_prepacked".into(), Attribute::Int(2));
-        let model = Model::new(&graph);
-        let error = CpuExecutionProvider::new()
-            .get_kernel(model.graph.node(node), &[], 1)
-            .err()
-            .expect("unknown prepacked layouts must be rejected");
-        assert!(format!("{error}").contains("must be 0"));
+    fn matmulnbits_factory_rejects_external_prepacked_weight_layouts() {
+        for packed_layout in [-1, 1, 2] {
+            let (mut graph, node) =
+                model_node(&[1, 16], &[1, 1, 8], &[1], None, &[1, 1], 16, 1, 16);
+            graph
+                .node_mut(node)
+                .attributes
+                .insert("weight_prepacked".into(), Attribute::Int(packed_layout));
+            let model = Model::new(&graph);
+            let error = CpuExecutionProvider::new()
+                .get_kernel(model.graph.node(node), &[], 1)
+                .err()
+                .expect("external packed layouts must be rejected");
+            let message = error.to_string();
+            assert!(
+                message.contains("must be 0")
+                    && message.contains(&format!("got {packed_layout}"))
+                    && message.contains("export standard MatMulNBits weights"),
+                "{message}"
+            );
+        }
     }
 
     // Test helper used only by MLAS/aarch64-gated tests; unused in the default
     // (non-mlas) build, so suppress dead_code there rather than duplicating the
     // callers' cfg matrix on the helper.
-    #[allow(dead_code)]
-    fn mlas_close(actual: &[f32], expected: &[f32], tol: f32, ctx: &str) {
-        assert_eq!(actual.len(), expected.len());
-        for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
-            let diff = (a - e).abs();
-            let rel = diff / e.abs().max(1.0);
-            assert!(
-                diff <= tol || rel <= tol,
-                "{ctx}: index {i} mlas={a} ref={e} diff={diff}"
-            );
-        }
-    }
-
-    #[cfg(feature = "mlas")]
-    fn pseudo(n: usize, seed: f32) -> Vec<f32> {
-        (0..n)
-            .map(|i| ((i as f32 * 0.017 + seed).sin()) * 1.5)
-            .collect()
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn matmulnbits_mlas_prepacked_matches_standard_layout() {
-        let _probe = lock_dispatch_probe();
-        let mut tested = 0;
-        for &(m, n, k, block_size) in &[(3usize, 32usize, 96usize, 32usize), (5, 48, 192, 64)] {
-            let k_blocks = k.div_ceil(block_size);
-            let blob_size = block_size / 2;
-            let weights_nk = pseudo(n * k, 0.3 + block_size as f32 * 0.01);
-            let (packed, scales, _zero_points, _dequantized) =
-                quantize(&weights_nk, n, k, block_size, false);
-            let Some(mlas_packed) = mlas_sys::SQNBitPackedB::new(
-                n,
-                k,
-                4,
-                block_size,
-                mlas_sys::SQNBitComputeType::Fp32,
-                &packed,
-                &scales,
-                None,
-            )
-            .expect("valid SQNBit packing inputs") else {
-                eprintln!(
-                    "MLAS SQNBit int4 block_size={block_size} unavailable; skipping prepacked parity case"
-                );
-                continue;
-            };
-            tested += 1;
-
-            let activations = Owned::f32(&[m, k], &pseudo(m * k, 0.8));
-            let standard_b = Owned::u8(&[n, k_blocks, blob_size], &packed);
-            let prepacked_bytes = mlas_packed.as_bytes().to_vec();
-            let prepacked_b = Owned::u8(&[prepacked_bytes.len()], &prepacked_bytes);
-            let scales = Owned::f32(&[n, k_blocks], &scales);
-            let mut standard_output = Owned::zeros_f32(&[m, n]);
-            let mut prepacked_output = Owned::zeros_f32(&[m, n]);
-
-            let mut standard_kernel = test_kernel(k, n, block_size);
-            standard_kernel.set_constant_inputs(&[false, true, true]);
-            standard_kernel
-                .execute_prepared(
-                    &[activations.view(), standard_b.view(), scales.view()],
-                    &mut [standard_output.view_mut()],
-                )
-                .unwrap();
-
-            let mut prepacked_kernel = MatMulNBitsKernel {
-                weight_prepacked: true,
-                ..test_kernel(k, n, block_size)
-            };
-            prepacked_kernel.set_constant_inputs(&[false, true, true]);
-            prepacked_kernel
-                .execute_prepared(
-                    &[activations.view(), prepacked_b.view(), scales.view()],
-                    &mut [prepacked_output.view_mut()],
-                )
-                .unwrap();
-            let cached_prepacked = prepacked_kernel
-                .cached_mlas_packed()
-                .map(|weight| Arc::as_ptr(&weight))
-                .expect("constant MLAS prepacked weight must be cached");
-            let mut reused_output = Owned::zeros_f32(&[m, n]);
-            prepacked_kernel
-                .execute_prepared(
-                    &[activations.view(), prepacked_b.view(), scales.view()],
-                    &mut [reused_output.view_mut()],
-                )
-                .unwrap();
-            assert_eq!(
-                cached_prepacked,
-                prepacked_kernel
-                    .cached_mlas_packed()
-                    .map(|weight| Arc::as_ptr(&weight))
-                    .expect("MLAS prepacked cache must remain populated"),
-                "constant MLAS prepacked weight must be reused"
-            );
-
-            let standard_output = standard_output.to_f32();
-            let prepacked_output = prepacked_output.to_f32();
-            let max_abs_diff = standard_output
-                .iter()
-                .zip(&prepacked_output)
-                .map(|(standard, prepacked)| (standard - prepacked).abs())
-                .fold(0.0f32, f32::max);
-            eprintln!(
-                "MLAS prepacked parity m={m} n={n} k={k} block_size={block_size}: max_abs_diff={max_abs_diff}"
-            );
-            assert!(
-                max_abs_diff <= 2e-3,
-                "m={m} n={n} k={k} block_size={block_size}: max_abs_diff={max_abs_diff}"
-            );
-        }
-        if tested == 0 {
-            eprintln!("MLAS SQNBit unavailable on this host; prepacked parity cases skipped");
-        }
-    }
-
-    /// The MLAS SQNBit path (`build_mlas_packed` + `mlas_sys::sqnbit_gemm`, the
-    /// exact code `execute` runs when the backend is MLAS) must match the
-    /// existing dequantize-then-GEMM oracle across block sizes, symmetric and
-    /// asymmetric zero points, decode (M=1) and prefill (M>1), both compute
-    /// types (`accuracy_level` 0 → CompFp32, 4 → CompInt8), and bias.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn matmulnbits_mlas_matches_dequant_reference() {
-        let (n, k) = (96usize, 256usize);
-        for &block_size in &[32usize, 64, 128] {
-            let k_blocks = k.div_ceil(block_size);
-            let blob = block_size / 2;
-            let weights_nk = pseudo(n * k, 0.3);
-            for &asymmetric in &[false, true] {
-                let (packed, scales, zps, _dq) =
-                    quantize(&weights_nk, n, k, block_size, asymmetric);
-                let ref_weights =
-                    dequantize_reference(&packed, &scales, zps.as_deref(), n, k, block_size);
-                let b = Owned::u8(&[n, k_blocks, blob], &packed);
-                let scales_t = Owned::f32(&[n, k_blocks], &scales);
-                let zp_owned = zps
-                    .as_ref()
-                    .map(|z| Owned::u8(&[n, k_blocks.div_ceil(2)], z));
-
-                for &accuracy_level in &[0i64, 4] {
-                    let comp = if accuracy_level == 4 {
-                        mlas_sys::SQNBitComputeType::Int8
-                    } else {
-                        mlas_sys::SQNBitComputeType::Fp32
-                    };
-                    let kernel = MatMulNBitsKernel {
-                        accuracy_level,
-                        ..test_kernel(k, n, block_size)
-                    };
-                    let zp_view = zp_owned.as_ref().map(|z| z.view());
-                    let Some(packed_weight) = kernel
-                        .build_mlas_packed(&b.view(), &scales_t.view(), zp_view.as_ref(), comp)
-                        .unwrap()
-                    else {
-                        eprintln!(
-                            "MLAS SQNBit int4 blk={block_size} {comp:?} unavailable; skipping"
-                        );
-                        continue;
-                    };
-                    for &m in &[1usize, 5] {
-                        let a = pseudo(m * k, 0.8);
-                        for bias in [None, Some(pseudo(n, 0.1))] {
-                            let mut out = vec![0.0f32; m * n];
-                            mlas_sys::sqnbit_gemm(
-                                &packed_weight.packed,
-                                m,
-                                &a,
-                                bias.as_deref(),
-                                &mut out,
-                                true,
-                            );
-                            let mut expected = reference(&a, &ref_weights, m, k, n);
-                            if let Some(bias) = &bias {
-                                for row in expected.chunks_exact_mut(n) {
-                                    for (v, b) in row.iter_mut().zip(bias) {
-                                        *v += b;
-                                    }
-                                }
-                            }
-                            // CompInt8 quantizes A to int8, so it needs a looser
-                            // tolerance than the near-exact CompFp32 dequant.
-                            let tol = if accuracy_level == 4 {
-                                #[cfg(target_arch = "aarch64")]
-                                {
-                                    2e-1
-                                }
-                                #[cfg(not(target_arch = "aarch64"))]
-                                {
-                                    6e-2
-                                }
-                            } else {
-                                2e-3
-                            };
-                            mlas_close(
-                                &out,
-                                &expected,
-                                tol,
-                                &format!(
-                                    "blk{block_size} asym{asymmetric} acc{accuracy_level} m{m} bias{}",
-                                    bias.is_some()
-                                ),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// `try_mlas_sqnbit` must fall back (return `Ok(None)`) for cases MLAS
-    /// SQNBit cannot serve: `g_idx` present (no per-row group indices) and
-    /// `bits == 2` (left to the correctness path). These guards short-circuit
-    /// ahead of backend detection, so the decision is deterministic.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn matmulnbits_try_mlas_falls_back_for_gidx_and_bits2() {
-        let _probe = lock_dispatch_probe();
-        let (n, k, block_size) = (2usize, 32usize, 32usize);
-        let k_blocks = k.div_ceil(block_size);
-        let a = vec![0.5f32; k];
-        let mut result = vec![0.0f32; n];
-
-        // int4 with g_idx present → fall back.
-        let kernel = test_kernel(k, n, block_size);
-        let b = Owned::u8(
-            &[n, k_blocks, block_size / 2],
-            &vec![0x88; n * k_blocks * block_size / 2],
-        );
-        let scales = Owned::f32(&[n, k_blocks], &vec![1.0; n * k_blocks]);
-        let g_idx: Vec<i32> = (0..k).map(|i| (i / block_size) as i32).collect();
-        let g_idx = Owned::i32(&[k], &g_idx);
-        assert_eq!(
-            kernel
-                .try_mlas_sqnbit(
-                    &b.view(),
-                    &scales.view(),
-                    None,
-                    Some(&g_idx.view()),
-                    false,
-                    &a,
-                    1,
-                    None,
-                    &mut result,
-                )
-                .unwrap(),
-            None,
-            "g_idx present must fall back",
-        );
-
-        // bits == 2 → fall back.
-        let blob2 = block_size / 4;
-        let kernel2 = MatMulNBitsKernel {
-            bits: 2,
-            ..test_kernel(k, n, block_size)
-        };
-        let b2 = Owned::u8(&[n, k_blocks, blob2], &vec![0x55; n * k_blocks * blob2]);
-        assert_eq!(
-            kernel2
-                .try_mlas_sqnbit(
-                    &b2.view(),
-                    &scales.view(),
-                    None,
-                    None,
-                    false,
-                    &a,
-                    1,
-                    None,
-                    &mut result,
-                )
-                .unwrap(),
-            None,
-            "bits==2 must fall back",
-        );
-    }
-
-    /// The SQNBit decode crossover parses `NXRT_SQNBIT_DECODE_MIN`, falling
-    /// back to the topology-derived default for absent, empty, or malformed values.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn matmulnbits_resolve_decode_min_parses_or_defaults() {
-        assert_eq!(default_sqnbit_decode_min(96), 16);
-        assert_eq!(default_sqnbit_decode_min(4), 6);
-        assert_eq!(default_sqnbit_decode_min(8), 8);
-        assert_eq!(resolve_decode_min(None, 96), 16);
-        assert_eq!(resolve_decode_min(Some(""), 96), 16);
-        assert_eq!(resolve_decode_min(Some("abc"), 96), 16);
-        assert_eq!(resolve_decode_min(Some("32"), 96), 32);
-        assert_eq!(resolve_decode_min(Some("  8 "), 96), 8);
-        assert_eq!(resolve_decode_min(Some("1"), 96), 1);
-    }
-
-    /// The standalone MLAS pool cannot see `DECODE_THREADS_OVERRIDE`, so
-    /// `set_decode_thread_budget` has to forward explicitly. Without the
-    /// forwarding, `--cpu-cores N` bounded dense `MlasGemmBatch` work only on
-    /// Linux, and only indirectly via the affinity mask.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn set_decode_thread_budget_forwards_the_budget_to_the_standalone_mlas_pool() {
-        let _guard = backend_env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let restore = decode_threads_override();
-
-        set_decode_thread_budget(Some(6)).expect("6 is a legal budget");
-        assert_eq!(
-            mlas_sys::configured_pool_thread_budget(),
-            Some(6),
-            "the MLAS pool must observe the EP's programmatic budget"
-        );
-
-        set_decode_thread_budget(None).expect("clearing is legal");
-        assert_eq!(
-            mlas_sys::configured_pool_thread_budget(),
-            None,
-            "clearing the EP budget must clear the MLAS pool budget too"
-        );
-
-        assert!(
-            set_decode_thread_budget(Some(0)).is_err(),
-            "zero stays the opt-out sentinel, not a legal pool size"
-        );
-        assert_eq!(
-            mlas_sys::configured_pool_thread_budget(),
-            None,
-            "a rejected budget must not reach the MLAS pool"
-        );
-
-        set_decode_thread_budget(restore).expect("restoring the prior budget");
-    }
-
-    /// Serialize the few tests that mutate `NXRT_CPU_GEMM_BACKEND` so the global
-    /// backend override does not race concurrent test threads.
-    #[cfg(feature = "mlas")]
-    fn backend_env_lock() -> &'static std::sync::Mutex<()> {
-        static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
-    }
 
     const SPMD_PARITY_CHILD_ENV: &str = "NXRT_SPMD_PARITY_CHILD";
     const SPMD_PARITY_MARKER: &str = "NXRT_SPMD_PARITY_BYTES=";
@@ -25132,14 +20500,6 @@ mod tests {
             .env(SPMD_WIDTH_CHILD_ENV, child_value)
             .env(crate::decode_spmd::PERSISTENT_POOL_ENV, "1")
             .env_remove(crate::decode_affinity::DECODE_AFFINITY_ENV)
-            // The exact assertion assumes the `Fixed` schedule. Under `mlas` a
-            // work-stealing pool spawns a thread per shard with no inline
-            // dispatcher, so it never reclaims the reserved CPU and a fully
-            // subscribed request realizes `allowed - 1` lanes. Measured: with
-            // `--features mlas` and a steal schedule, width 32 builds 31. No
-            // lane runs this test that way today, so don't weaken the
-            // assertion for it -- just refuse to inherit the schedule, the
-            // same way this spawn refuses to inherit an affinity override.
             .env_remove(crate::decode_spmd::DECODE_SCHEDULE_ENV)
             .env_remove(SPMD_PARITY_CHILD_ENV);
         match affinity_mask {
@@ -26638,551 +21998,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "mlas")]
-    const MLAS_SHARD_PARITY_CHILD_ENV: &str = "NXRT_MLAS_SHARD_PARITY_CHILD";
-    #[cfg(feature = "mlas")]
-    const MLAS_SHARD_PARITY_MARKER: &str = "NXRT_MLAS_SHARD_PARITY_BYTES=";
-
-    #[cfg(feature = "mlas")]
-    fn mlas_shard_parity_child_output(no_shard: bool, work_stealing: bool) -> Vec<f32> {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command
-            .arg("--exact")
-            .arg("kernels::matmul_nbits::tests::mlas_sharded_decode_parity_subprocess")
-            .arg("--nocapture")
-            .arg("--test-threads=1")
-            .env(MLAS_SHARD_PARITY_CHILD_ENV, "1")
-            .env(DECODE_THREADS_ENV, "3")
-            .env("RAYON_NUM_THREADS", "3")
-            .env(crate::decode_spmd::PERSISTENT_POOL_ENV, "1")
-            .env_remove(crate::decode_affinity::DECODE_AFFINITY_ENV);
-        if work_stealing {
-            command.env(crate::decode_spmd::DECODE_SCHEDULE_ENV, "steal");
-            command.env("ONNX_GENAI_CPU_DECODE_STEAL_TILES_PER_WORKER", "2");
-        } else {
-            command.env_remove(crate::decode_spmd::DECODE_SCHEDULE_ENV);
-            command.env_remove("ONNX_GENAI_CPU_DECODE_STEAL_TILES_PER_WORKER");
-        }
-        if no_shard {
-            command.env("ONNX_GENAI_CPU_MM_MLAS_NO_SHARD", "1");
-        } else {
-            command.env_remove("ONNX_GENAI_CPU_MM_MLAS_NO_SHARD");
-        }
-        let output = command
-            .output()
-            .expect("run MLAS-shard parity child process");
-        assert!(
-            output.status.success(),
-            "MLAS-shard parity child failed (no_shard={no_shard}, status={}):\nstdout:\n{}\nstderr:\n{}",
-            child_status_detail(&output.status),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8(output.stdout).expect("child output is UTF-8");
-        let encoded = stdout
-            .lines()
-            .find_map(|line| {
-                line.find(MLAS_SHARD_PARITY_MARKER)
-                    .map(|index| &line[index + MLAS_SHARD_PARITY_MARKER.len()..])
-            })
-            .expect("child emitted MLAS-shard parity bytes");
-        assert_eq!(encoded.len() % 8, 0);
-        encoded
-            .as_bytes()
-            .chunks_exact(8)
-            .map(|hex| {
-                let hex = std::str::from_utf8(hex).unwrap();
-                f32::from_bits(u32::from_str_radix(hex, 16).unwrap())
-            })
-            .collect()
-    }
-
-    /// Output width shared by every parity-child config. N=176 with three
-    /// persistent workers cuts the unaligned (align=1) worker boundaries at
-    /// columns 59 and 118 -- both *mid-N-tile* (59 = 4*14+3, 118 = 4*29+2). The
-    /// shipped [`MLAS_SQNBIT_DECODE_SHARD_ALIGN`] = 16 snaps them to 64 and 112
-    /// (both whole N-tile boundaries), so every SQNBit 4-wide N-tile stays
-    /// inside one shard and the sharded decode is bit-identical to full-width.
-    /// Disabling the fix (const -> 1) restores the mid-tile cut, which drifts by
-    /// 1+ ULP on this host (verified across every config below), so this guard
-    /// is *non-vacuous*: see `.squad/decisions/inbox/chew-spmd-test-harden.md`.
-    #[cfg(feature = "mlas")]
-    const MLAS_SHARD_PARITY_N: usize = 176;
-
-    /// `(k, block_size)` configs the parity child sweeps. Each one was verified
-    /// (drift search harness `search_drift_configs`) to differ from full-width
-    /// under an unaligned mid-tile cut at N=176/3-workers, so the aligned guard
-    /// cannot pass vacuously for any of them. All symmetric (int4, zp=8) so the
-    /// child needs no zero-point plumbing.
-    #[cfg(feature = "mlas")]
-    const MLAS_SHARD_PARITY_CONFIGS: &[(usize, usize)] =
-        &[(256, 128), (512, 32), (256, 64), (256, 32), (128, 32)];
-
-    /// Isolated child so the persistent-pool and `NO_SHARD` one-time env gates
-    /// are initialized independently. This exercises the actual cached
-    /// `mlas_shards` + SPMD-scope route, not a manually assembled shard proxy.
-    ///
-    /// Sweeps every [`MLAS_SHARD_PARITY_CONFIGS`] entry at
-    /// [`MLAS_SHARD_PARITY_N`] and concatenates all decode outputs into one
-    /// bit-stream, so the parent bit-compares the *entire* drift matrix (the
-    /// shard route vs the `NO_SHARD` full-width route) in one shot.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_sharded_decode_parity_subprocess() {
-        let _probe = lock_dispatch_probe();
-        if std::env::var(MLAS_SHARD_PARITY_CHILD_ENV).is_err() {
-            return;
-        }
-
-        let n = MLAS_SHARD_PARITY_N;
-        let pool = crate::decode_spmd::pools().expect("forced persistent SPMD pool");
-        let segments = pool.output_column_segments(n, MLAS_SQNBIT_DECODE_SHARD_ALIGN);
-        let work_stealing = std::env::var(crate::decode_spmd::DECODE_SCHEDULE_ENV)
-            .is_ok_and(|value| value.trim() == "steal");
-        if work_stealing {
-            assert!(
-                segments.len() > 3,
-                "work-stealing child should create extra dynamic MLAS tiles"
-            );
-        } else {
-            assert_eq!(
-                segments.len(),
-                3,
-                "child requested three persistent workers"
-            );
-            assert!(
-                segments.windows(2).any(|pair| pair[0].1 != pair[1].1),
-                "N={n} must create uneven worker output-column segments: {segments:?}"
-            );
-        }
-        assert_eq!(segments.iter().map(|&(_, len)| len).sum::<usize>(), n);
-
-        let activation = pseudo(
-            MLAS_SHARD_PARITY_CONFIGS
-                .iter()
-                .map(|&(k, _)| k)
-                .max()
-                .unwrap(),
-            0.8,
-        );
-        let mut encoded = String::new();
-        for &(k, block_size) in MLAS_SHARD_PARITY_CONFIGS {
-            let blocks = k.div_ceil(block_size);
-            let weights_nk = pseudo(n * k, 0.3);
-            let (packed_bytes, scales, _zps, _dq) = quantize(&weights_nk, n, k, block_size, false);
-            let b = Owned::u8(&[n, blocks, block_size / 2], &packed_bytes);
-            let scales_t = Owned::f32(&[n, blocks], &scales);
-            let kernel = test_kernel(k, n, block_size);
-            let mut output = vec![0.0f32; n];
-
-            let served = with_decode_pool_scope(true, || {
-                assert!(
-                    spmd_decode_active().is_some(),
-                    "the actual MLAS call must run inside the persistent SPMD scope"
-                );
-                kernel
-                    .try_mlas_sqnbit(
-                        &b.view(),
-                        &scales_t.view(),
-                        None,
-                        None,
-                        true,
-                        &activation[..k],
-                        1,
-                        None,
-                        &mut output,
-                    )
-                    .unwrap()
-            });
-            assert_eq!(
-                served,
-                Some(()),
-                "MLAS CompFp32 must serve this decode (k={k} blk={block_size})"
-            );
-
-            if mlas_no_shard() {
-                assert!(
-                    kernel.cached_mlas_shards().is_none(),
-                    "NO_SHARD must select the full-width MLAS call (k={k} blk={block_size})"
-                );
-            } else {
-                let shards = kernel
-                    .cached_mlas_shards()
-                    .expect("the cached sharded MLAS route must be populated");
-                assert_eq!(shards.len(), segments.len());
-                assert!(
-                    shards.iter().flatten().count() > 1,
-                    "the cached route must contain multiple real MLAS shards \
-                     (k={k} blk={block_size})"
-                );
-            }
-
-            for value in &output {
-                encoded.push_str(&format!("{:08x}", value.to_bits()));
-            }
-        }
-
-        println!("{MLAS_SHARD_PARITY_MARKER}{encoded}");
-    }
-
-    /// Chew #2: the real cached SPMD MLAS-shard decode route must agree with
-    /// the `NO_SHARD=1` full-width route. The per-worker shard boundaries are
-    /// snapped to [`MLAS_SQNBIT_DECODE_SHARD_ALIGN`], keeping every MLAS N-tile
-    /// whole inside one shard, so the sharded decode is now *bit-identical* to
-    /// the full-width call (no ~1 ULP N-tile-boundary drift): assert byte-for-
-    /// byte equality of the raw f32 bit patterns across the entire
-    /// [`MLAS_SHARD_PARITY_CONFIGS`] drift matrix.
-    ///
-    /// Non-vacuity is enforced by construction: every config is a *known
-    /// drifter* at N=176/3-workers when alignment is off (see
-    /// `search_drift_configs` and the decision note). Flipping
-    /// `MLAS_SQNBIT_DECODE_SHARD_ALIGN` from 16 to 1 makes this test fail with
-    /// `max_ulp >= 1`; with 16 it passes bit-exact.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_sharded_decode_matches_no_shard_full_width() {
-        let sharded = mlas_shard_parity_child_output(false, false);
-        let full_width = mlas_shard_parity_child_output(true, false);
-        assert_eq!(
-            sharded.len(),
-            full_width.len(),
-            "cached SPMD MLAS shards vs NO_SHARD full-width decode: length mismatch"
-        );
-        let mismatches: Vec<_> = sharded
-            .iter()
-            .zip(&full_width)
-            .enumerate()
-            .filter(|(_, (a, b))| a.to_bits() != b.to_bits())
-            .map(|(i, (a, b))| (i, a.to_bits(), b.to_bits()))
-            .collect();
-        let max_ulp = sharded
-            .iter()
-            .zip(&full_width)
-            .map(|(a, b)| (a.to_bits() as i64 - b.to_bits() as i64).unsigned_abs())
-            .max()
-            .unwrap_or(0);
-        assert!(
-            mismatches.is_empty(),
-            "aligned SPMD MLAS-shard decode must be bit-identical to NO_SHARD full-width \
-             (max_ulp={max_ulp}); if this fails, MLAS_SQNBIT_DECODE_SHARD_ALIGN is not \
-             keeping N-tiles whole. mismatching (index, sharded_bits, full_bits): {mismatches:?}"
-        );
-    }
-
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_work_stealing_decode_matches_no_shard_full_width() {
-        let sharded = mlas_shard_parity_child_output(false, true);
-        let full_width = mlas_shard_parity_child_output(true, true);
-        assert_eq!(sharded.len(), full_width.len());
-        let mismatches: Vec<_> = sharded
-            .iter()
-            .zip(&full_width)
-            .enumerate()
-            .filter(|(_, (a, b))| a.to_bits() != b.to_bits())
-            .map(|(i, (a, b))| (i, a.to_bits(), b.to_bits()))
-            .collect();
-        assert!(
-            mismatches.is_empty(),
-            "work-stealing MLAS decode shards must stay bit-identical to full-width; \
-             mismatching (index, sharded_bits, full_bits): {mismatches:?}"
-        );
-    }
-
-    #[cfg(feature = "mlas")]
-    const MLAS_PREFILL_PARITY_CHILD_ENV: &str = "NXRT_MLAS_PREFILL_PARITY_CHILD";
-    #[cfg(feature = "mlas")]
-    const MLAS_PREFILL_PARITY_MARKER: &str = "NXRT_MLAS_PREFILL_PARITY_BYTES=";
-
-    /// Batched rows the prefill parity child runs (`m > 1`, odd so the
-    /// `(shard x m-row-block)` tiling produces uneven row blocks). With the child's
-    /// `RAYON_NUM_THREADS` above its persistent-worker count, the parallel prefill
-    /// dispatch splits each shard's rows into multiple blocks, so this exercises
-    /// both the N-shard and the M-row-block tiling axes.
-    #[cfg(feature = "mlas")]
-    const MLAS_PREFILL_PARITY_M: usize = 7;
-
-    /// Run the prefill (`m > 1`) MLAS SQNBit path in a child process so the
-    /// one-time `ONNX_GENAI_CPU_MM_MLAS_PREFILL_SERIAL` gate initializes cleanly.
-    /// With `serial = true` the child forces the pre-fix serial per-shard
-    /// `multithread=true` loop; with `serial = false` it uses the default parallel
-    /// `(shard x m-row-block)` dispatch. Both run through the real cached
-    /// `mlas_shards` route under a forced multi-worker persistent pool, so a
-    /// bit-comparison of the two outputs proves the parallel dispatch is
-    /// token-exact to the serial baseline. Returns the concatenated `[m, n]`
-    /// output bits across the drift-matrix configs.
-    #[cfg(feature = "mlas")]
-    fn mlas_prefill_parity_child_output(serial: bool) -> Vec<f32> {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command
-            .arg("--exact")
-            .arg("kernels::matmul_nbits::tests::mlas_prefill_dispatch_parity_subprocess")
-            .arg("--nocapture")
-            .arg("--test-threads=1")
-            .env(MLAS_PREFILL_PARITY_CHILD_ENV, "1")
-            .env(DECODE_THREADS_ENV, "3")
-            // More Rayon threads than persistent workers so the parallel prefill
-            // dispatch also splits M into row blocks (row_blocks = threads/shards).
-            .env("RAYON_NUM_THREADS", "6")
-            .env(crate::decode_spmd::PERSISTENT_POOL_ENV, "1")
-            .env_remove(crate::decode_affinity::DECODE_AFFINITY_ENV);
-        if serial {
-            command.env("ONNX_GENAI_CPU_MM_MLAS_PREFILL_SERIAL", "1");
-        } else {
-            command.env_remove("ONNX_GENAI_CPU_MM_MLAS_PREFILL_SERIAL");
-        }
-        let output = command
-            .output()
-            .expect("run MLAS prefill parity child process");
-        assert!(
-            output.status.success(),
-            "MLAS prefill parity child failed (serial={serial}, status={}):\nstdout:\n{}\nstderr:\n{}",
-            child_status_detail(&output.status),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8(output.stdout).expect("child output is UTF-8");
-        let encoded = stdout
-            .lines()
-            .find_map(|line| {
-                line.find(MLAS_PREFILL_PARITY_MARKER)
-                    .map(|index| &line[index + MLAS_PREFILL_PARITY_MARKER.len()..])
-            })
-            .expect("child emitted MLAS prefill parity bytes");
-        assert_eq!(encoded.len() % 8, 0);
-        encoded
-            .as_bytes()
-            .chunks_exact(8)
-            .map(|hex| {
-                let hex = std::str::from_utf8(hex).unwrap();
-                f32::from_bits(u32::from_str_radix(hex, 16).unwrap())
-            })
-            .collect()
-    }
-
-    /// Isolated child: run a batched (`m > 1`) prefill MatMulNBits through the
-    /// real cached SPMD MLAS-shard route across the [`MLAS_SHARD_PARITY_CONFIGS`]
-    /// drift matrix and emit every output's f32 bits. The parent runs this twice
-    /// (serial vs parallel dispatch) and bit-compares. Prefill runs *outside* a
-    /// decode scope, so `run_mlas_shards` takes its `m > 1` branch.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_prefill_dispatch_parity_subprocess() {
-        let _probe = lock_dispatch_probe();
-        if std::env::var(MLAS_PREFILL_PARITY_CHILD_ENV).is_err() {
-            return;
-        }
-
-        let n = MLAS_SHARD_PARITY_N;
-        let m = MLAS_PREFILL_PARITY_M;
-        let pool = crate::decode_spmd::pools().expect("forced persistent SPMD pool");
-        let segments = pool.output_column_segments(n, MLAS_SQNBIT_DECODE_SHARD_ALIGN);
-        assert!(
-            segments.iter().filter(|&&(_, len)| len > 0).count() > 1,
-            "prefill parity needs multiple real N shards to exercise the parallel \
-             dispatch: {segments:?}"
-        );
-
-        let max_k = MLAS_SHARD_PARITY_CONFIGS
-            .iter()
-            .map(|&(k, _)| k)
-            .max()
-            .unwrap();
-        let activation = pseudo(m * max_k, 0.8);
-        let mut encoded = String::new();
-        for &(k, block_size) in MLAS_SHARD_PARITY_CONFIGS {
-            let blocks = k.div_ceil(block_size);
-            let weights_nk = pseudo(n * k, 0.3);
-            let (packed_bytes, scales, _zps, _dq) = quantize(&weights_nk, n, k, block_size, false);
-            let b = Owned::u8(&[n, blocks, block_size / 2], &packed_bytes);
-            let scales_t = Owned::f32(&[n, blocks], &scales);
-            let kernel = test_kernel(k, n, block_size);
-            let mut output = vec![0.0f32; m * n];
-
-            // Batched activations: the first `m * k` entries reshaped as [m, k].
-            let mut activations = vec![0.0f32; m * k];
-            for row in 0..m {
-                activations[row * k..(row + 1) * k]
-                    .copy_from_slice(&activation[row * max_k..row * max_k + k]);
-            }
-
-            let served = kernel
-                .try_mlas_sqnbit(
-                    &b.view(),
-                    &scales_t.view(),
-                    None,
-                    None,
-                    true,
-                    &activations,
-                    m,
-                    None,
-                    &mut output,
-                )
-                .unwrap();
-            assert_eq!(
-                served,
-                Some(()),
-                "MLAS CompFp32 must serve this prefill (k={k} blk={block_size})"
-            );
-            let shards = kernel
-                .cached_mlas_shards()
-                .expect("the cached sharded MLAS route must be populated");
-            assert!(
-                shards.iter().flatten().count() > 1,
-                "the cached route must contain multiple real MLAS shards \
-                 (k={k} blk={block_size})"
-            );
-
-            for value in &output {
-                encoded.push_str(&format!("{:08x}", value.to_bits()));
-            }
-        }
-
-        println!("{MLAS_PREFILL_PARITY_MARKER}{encoded}");
-    }
-
-    /// The default parallel `(shard x m-row-block)` prefill dispatch must be
-    /// *bit-identical* to the pre-fix serial per-shard `multithread=true` loop.
-    /// Both write the same N-tile-aligned shards into disjoint output windows, so
-    /// the concatenated `[m, n]` result cannot differ by even one ULP. This locks
-    /// the token-exactness of the prefill-dispatch fix: reusing the warm parked
-    /// pool via a single parallel pass changes only *how* the shards are
-    /// dispatched, never the arithmetic. (A companion mlas-sys experiment,
-    /// `perf_prefill_shard_dispatch`, shows the same output also equals a single
-    /// full-width call, `max_ulp = 0`, and is ~15x faster than the serial loop.)
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn mlas_prefill_parallel_dispatch_matches_serial() {
-        let parallel = mlas_prefill_parity_child_output(false);
-        let serial = mlas_prefill_parity_child_output(true);
-        assert_eq!(
-            parallel.len(),
-            serial.len(),
-            "parallel vs serial prefill dispatch: length mismatch"
-        );
-        let mismatches: Vec<_> = parallel
-            .iter()
-            .zip(&serial)
-            .enumerate()
-            .filter(|(_, (a, b))| a.to_bits() != b.to_bits())
-            .map(|(i, (a, b))| (i, a.to_bits(), b.to_bits()))
-            .collect();
-        let max_ulp = parallel
-            .iter()
-            .zip(&serial)
-            .map(|(a, b)| (a.to_bits() as i64 - b.to_bits() as i64).unsigned_abs())
-            .max()
-            .unwrap_or(0);
-        assert!(
-            mismatches.is_empty(),
-            "parallel prefill dispatch must be bit-identical to the serial \
-             multithread=true loop (max_ulp={max_ulp}); mismatching \
-             (index, parallel_bits, serial_bits): {mismatches:?}"
-        );
-    }
-
-    /// TEMP search harness: for a sweep of (n, worker_count, k, block_size),
-    /// build unaligned (align=1) contiguous N shards exactly the way the SPMD
-    /// route would, run each shard's SQNBit GEMV, concat, and report which
-    /// configs drift from the full-width call. Run with:
-    ///   cargo test -p onnx-runtime-ep-cpu --features mlas -- --ignored --nocapture search_drift_configs
-    #[cfg(feature = "mlas")]
-    #[test]
-    #[ignore]
-    fn search_drift_configs() {
-        fn split(n: usize, w: usize) -> Vec<(usize, usize)> {
-            let base = n / w;
-            let rem = n % w;
-            let mut segs = Vec::new();
-            let mut off = 0;
-            for worker in 0..w {
-                let len = base + usize::from(worker < rem);
-                segs.push((off, len));
-                off += len;
-            }
-            segs
-        }
-        for &n in &[97usize, 129, 130, 131, 176, 177, 191, 193, 200, 255, 257] {
-            for &w in &[2usize, 3, 4, 5, 6, 7, 8] {
-                if w > n {
-                    continue;
-                }
-                for &(k, block_size) in &[
-                    (256usize, 128usize),
-                    (512, 32),
-                    (256, 64),
-                    (256, 32),
-                    (128, 32),
-                ] {
-                    for &asym in &[false, true] {
-                        let blocks = k.div_ceil(block_size);
-                        let blob = block_size / 2;
-                        let weights_nk = pseudo(n * k, 0.3);
-                        let (packed, scales, zps, _dq) =
-                            quantize(&weights_nk, n, k, block_size, asym);
-                        let activation = pseudo(k, 0.8);
-
-                        let make = |start: usize, len: usize| {
-                            let pb = &packed[start * blocks * blob..(start + len) * blocks * blob];
-                            let sc = &scales[start * blocks..(start + len) * blocks];
-                            let zp = zps.as_deref().map(|z| {
-                                let row = blocks.div_ceil(2);
-                                &z[start * row..(start + len) * row]
-                            });
-                            mlas_sys::SQNBitPackedB::new(
-                                len,
-                                k,
-                                4,
-                                block_size,
-                                mlas_sys::SQNBitComputeType::Fp32,
-                                pb,
-                                sc,
-                                zp,
-                            )
-                            .expect("valid SQNBit packing inputs")
-                        };
-                        let Some(full) = make(0, n) else { continue };
-                        let mut c_full = vec![0.0f32; n];
-                        mlas_sys::sqnbit_gemm(&full, 1, &activation, None, &mut c_full, false);
-
-                        let segs = split(n, w);
-                        let mut c_shard = vec![0.0f32; n];
-                        for &(start, len) in &segs {
-                            if len == 0 {
-                                continue;
-                            }
-                            let packed_shard = make(start, len).unwrap();
-                            let mut out = vec![0.0f32; len];
-                            mlas_sys::sqnbit_gemm(
-                                &packed_shard,
-                                1,
-                                &activation,
-                                None,
-                                &mut out,
-                                false,
-                            );
-                            c_shard[start..start + len].copy_from_slice(&out);
-                        }
-                        let max_ulp = c_full
-                            .iter()
-                            .zip(&c_shard)
-                            .map(|(a, b)| (a.to_bits() as i64 - b.to_bits() as i64).unsigned_abs())
-                            .max()
-                            .unwrap_or(0);
-                        if max_ulp > 0 {
-                            let interior: Vec<usize> =
-                                segs.iter().map(|&(s, _)| s).skip(1).collect();
-                            println!(
-                                "DRIFT n={n} w={w} k={k} blk={block_size} asym={asym} \
-                                 max_ulp={max_ulp} boundaries={interior:?}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     const AFFINITY_DEFER_CHILD_ENV: &str = "NXRT_AFFINITY_DEFER_CHILD";
     const AFFINITY_DEFER_MARKER: &str = "NXRT_AFFINITY_DEFER=";
 
@@ -27429,869 +22244,6 @@ mod tests {
             "",
             &marker_ok,
         ));
-    }
-
-    /// M-based hybrid routing gate: with an otherwise-eligible int4 case
-    /// (`accuracy_level == 4`) and the MLAS backend selected, `try_mlas_sqnbit`
-    /// must fall back (`Ok(None)`) for `m` below the decode crossover -- decode
-    /// keeps the hand path -- and serve MLAS (`Ok(Some(()))`) for `m` at/above
-    /// it (prefill). This regression-locks the decode/prefill split. Uses the
-    /// topology-derived default threshold; the host must have an MLAS SQNBit
-    /// int4 kernel or the assertions are skipped.
-    ///
-    /// The decode half of the split is conditional on the host actually having a
-    /// native int8 dot product behind the hand kernels
-    /// (`hand_int8_decode_has_native_dot`). Where it does not, keeping decode on
-    /// the hand path is the *wrong* answer -- measured 9.6x slower than letting
-    /// MLAS take it -- so `Some(())` below the crossover is the expected result
-    /// there, and this test asserts that instead.
-    ///
-    /// Weights are declared constant (`can_prepack = true`) because that is the
-    /// only case where the ISA question is live: dynamic weights always keep the
-    /// hand path (see
-    /// `matmulnbits_accuracy4_dynamic_weight_decode_keeps_hand_path`).
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn matmulnbits_try_mlas_gates_decode_by_m_threshold() {
-        let _probe = lock_dispatch_probe();
-        let (n, k, block_size) = (32usize, 64usize, 32usize);
-        let k_blocks = k.div_ceil(block_size);
-        let blob = block_size / 2;
-        let weights_nk = pseudo(n * k, 0.3);
-        let (packed_bytes, scales, _zps, _dq) = quantize(&weights_nk, n, k, block_size, false);
-
-        // Skip when the host has no MLAS SQNBit int4 kernel for this shape.
-        if mlas_sys::SQNBitPackedB::new(
-            n,
-            k,
-            4,
-            block_size,
-            mlas_sys::SQNBitComputeType::Int8,
-            &packed_bytes,
-            &scales,
-            None,
-        )
-        .expect("valid SQNBit packing inputs")
-        .is_none()
-        {
-            eprintln!("MLAS SQNBit int4 kernel unavailable; skipping M-gate test");
-            return;
-        }
-
-        let kernel = accuracy4_kernel(k, n, block_size);
-        let b = Owned::u8(&[n, k_blocks, blob], &packed_bytes);
-        let scales_t = Owned::f32(&[n, k_blocks], &scales);
-
-        let at = default_sqnbit_decode_min(available_parallelism());
-        let below = at - 1;
-
-        let _guard = backend_env_lock().lock().unwrap();
-        let _env = crate::test_support::EnvVarGuard::set("NXRT_CPU_GEMM_BACKEND", "mlas");
-
-        let call = |m: usize| {
-            let a = pseudo(m * k, 0.8);
-            let mut result = vec![0.0f32; m * n];
-            kernel
-                .try_mlas_sqnbit(
-                    &b.view(),
-                    &scales_t.view(),
-                    None,
-                    None,
-                    true,
-                    &a,
-                    m,
-                    None,
-                    &mut result,
-                )
-                .unwrap()
-        };
-
-        let decode = call(below);
-        let prefill = call(at);
-
-        if hand_int8_decode_has_native_dot() {
-            assert_eq!(
-                decode, None,
-                "m={below} (< {at}) must fall back to the hand int4 path when the host has a native int8 dot product",
-            );
-        } else {
-            assert_eq!(
-                decode,
-                Some(()),
-                "m={below} (< {at}) must route to MLAS SQNBit when the hand int8 kernel has no native dot product to dispatch to",
-            );
-        }
-        assert_eq!(prefill, Some(()), "m={at} must route to MLAS SQNBit",);
-    }
-
-    /// The decode-crossover short-circuit must be a claim about the host, not a
-    /// constant: it may only fire where the hand int8 kernels have a real int8
-    /// dot product to dispatch to.
-    ///
-    /// The x86_64 arm cross-checks against **CPUID directly** rather than
-    /// against `selected_dot_kernel().uses_vnni_int4_direct()`, which is the
-    /// implementation itself and would be a tautology. Restricted to the default
-    /// selection: an explicit `ONNX_GENAI_CPU_DOT_KERNEL` override may
-    /// legitimately choose a weaker kernel than the hardware supports, and the
-    /// predicate must follow what actually executes, not what CPUID advertises.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn hand_int8_decode_native_dot_matches_host_capability() {
-        let has_native_dot = hand_int8_decode_has_native_dot();
-        #[cfg(target_arch = "x86_64")]
-        if std::env::var_os("ONNX_GENAI_CPU_DOT_KERNEL").is_none() {
-            let host_has_vnni = std::arch::is_x86_feature_detected!("avx512vnni")
-                || std::arch::is_x86_feature_detected!("avxvnni");
-            assert_eq!(
-                has_native_dot, host_has_vnni,
-                "x86_64 needs AVX-VNNI/AVX-512-VNNI (vpdpbusd); the AVX2 vpmaddubsw/vpmaddwd \
-                 emulation is not competitive with MLAS SQNBit CompInt8"
-            );
-        }
-        #[cfg(target_arch = "aarch64")]
-        assert!(
-            has_native_dot,
-            "NEON is baseline on aarch64, so the hand decode path always has a dot product"
-        );
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        assert!(
-            !has_native_dot,
-            "the scalar DotKernel has no dot product, so MLAS should take the node"
-        );
-    }
-
-    /// The dynamic-weight decline: with non-constant `B` there is no
-    /// session-lifetime cache to amortize MLAS's packing against, so decode must
-    /// stay on the hand path even on a host with no native int8 dot product.
-    /// Repacking a multi-megabyte weight per token is worse than any kernel.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn matmulnbits_accuracy4_dynamic_weight_decode_keeps_hand_path() {
-        let _probe = lock_dispatch_probe();
-        let (k, n, block_size) = (128, 16, 32);
-        let weights: Vec<f32> = (0..n * k)
-            .map(|i| ((i * 23 % 47) as f32 - 19.0) / 12.0)
-            .collect();
-        let (packed, scales, _, _) = quantize(&weights, n, k, block_size, false);
-        let scales_t = Owned::f32(&[n, 4], &scales);
-        let b = Owned::u8(&[n, 4, 16], &packed);
-        let kernel = accuracy4_kernel(k, n, block_size);
-
-        let _guard = backend_env_lock().lock().unwrap();
-        let _env = crate::test_support::EnvVarGuard::set("NXRT_CPU_GEMM_BACKEND", "mlas");
-
-        let a = pseudo(k, 0.8);
-        let mut result = vec![0.0f32; n];
-        let routed = kernel
-            .try_mlas_sqnbit(
-                &b.view(),
-                &scales_t.view(),
-                None,
-                None,
-                false, // can_prepack = false: dynamic weights
-                &a,
-                1,
-                None,
-                &mut result,
-            )
-            .unwrap();
-
-        assert_eq!(
-            routed, None,
-            "dynamic-weight accuracy-4 decode must keep the hand path: MLAS would repack the \
-             whole weight on every call with no cache to amortize it against"
-        );
-    }
-
-    /// Slow-hand-path decode routing: for `m == 1` with `bits == 4` but
-    /// `accuracy_level != 4`, the hand path would dequantize the whole weight to
-    /// f32 and run a dense GEMV. MLAS SQNBit (CompFp32) beats that, so
-    /// `try_mlas_sqnbit` must route this small-`m` case to MLAS
-    /// (`Ok(Some(()))`), unlike the fast `accuracy_level == 4` decode case which
-    /// stays on the hand path. Skipped when the host lacks the MLAS kernel.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn matmulnbits_try_mlas_serves_slow_dequant_decode() {
-        let _probe = lock_dispatch_probe();
-        let (n, k, block_size) = (32usize, 64usize, 32usize);
-        let k_blocks = k.div_ceil(block_size);
-        let blob = block_size / 2;
-        let weights_nk = pseudo(n * k, 0.3);
-        let (packed_bytes, scales, _zps, dq) = quantize(&weights_nk, n, k, block_size, false);
-
-        if mlas_sys::SQNBitPackedB::new(
-            n,
-            k,
-            4,
-            block_size,
-            mlas_sys::SQNBitComputeType::Fp32,
-            &packed_bytes,
-            &scales,
-            None,
-        )
-        .expect("valid SQNBit packing inputs")
-        .is_none()
-        {
-            eprintln!("MLAS SQNBit int4 CompFp32 kernel unavailable; skipping slow-decode test");
-            return;
-        }
-
-        // accuracy_level 0 => hand path would use the slow f32 dequant GEMV.
-        let kernel = test_kernel(k, n, block_size);
-        let b = Owned::u8(&[n, k_blocks, blob], &packed_bytes);
-        let scales_t = Owned::f32(&[n, k_blocks], &scales);
-
-        let _guard = backend_env_lock().lock().unwrap();
-        let _env = crate::test_support::EnvVarGuard::set("NXRT_CPU_GEMM_BACKEND", "mlas");
-
-        let a = pseudo(k, 0.8);
-        let mut result = vec![0.0f32; n];
-        let served = kernel
-            .try_mlas_sqnbit(
-                &b.view(),
-                &scales_t.view(),
-                None,
-                None,
-                false,
-                &a,
-                1,
-                None,
-                &mut result,
-            )
-            .unwrap();
-
-        assert_eq!(
-            served,
-            Some(()),
-            "m=1 bits=4 accuracy_level=0 (slow hand dequant GEMV) must route to MLAS SQNBit",
-        );
-        // CompFp32 dequant is near-exact, so it must match the f32 reference.
-        let expected = reference(&a, &dq, 1, k, n);
-        mlas_close(&result, &expected, 2e-3, "slow-dequant m1 CompFp32");
-    }
-
-    /// Regression for the `accuracy_level = 0` slow-path bug: MLAS SQNBit is a
-    /// specialized quantized kernel independent of the dense-f32 [`CpuBackend`]
-    /// microkernel, so an `accuracy_level != 4` MatMulNBits must route to MLAS
-    /// (CompFp32) even when the resolved backend is *not* MLAS -- the real
-    /// default on an AVX2 host, where [`CpuBackend::auto_detect`] returns
-    /// `SimdX86`. Before the fix the `auto_detect() != Mlas` gate dropped this
-    /// case to the slow full-f32-dequant GEMV. `accuracy_level = 4` must be
-    /// unaffected: its fast hand int8/int4 path stays selected (returns `None`)
-    /// unless the whole backend is explicitly forced to MLAS. Skipped when the
-    /// host lacks the MLAS kernel.
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn matmulnbits_try_mlas_routes_acclevel0_without_mlas_backend() {
-        let _probe = lock_dispatch_probe();
-        let (n, k, block_size) = (32usize, 64usize, 32usize);
-        let k_blocks = k.div_ceil(block_size);
-        let blob = block_size / 2;
-        let weights_nk = pseudo(n * k, 0.3);
-        let (packed_bytes, scales, _zps, dq) = quantize(&weights_nk, n, k, block_size, false);
-
-        if mlas_sys::SQNBitPackedB::new(
-            n,
-            k,
-            4,
-            block_size,
-            mlas_sys::SQNBitComputeType::Fp32,
-            &packed_bytes,
-            &scales,
-            None,
-        )
-        .expect("valid SQNBit packing inputs")
-        .is_none()
-        {
-            eprintln!(
-                "MLAS SQNBit int4 CompFp32 kernel unavailable; skipping acc0-default-backend test"
-            );
-            return;
-        }
-
-        let b = Owned::u8(&[n, k_blocks, blob], &packed_bytes);
-        let scales_t = Owned::f32(&[n, k_blocks], &scales);
-        let a = pseudo(k, 0.8);
-
-        let _guard = backend_env_lock().lock().unwrap();
-        // Force a non-MLAS backend to model the real-world default: MLAS SQNBit
-        // routing for accuracy_level != 4 must not depend on the dense-GEMM
-        // backend being MLAS.
-        let _env = crate::test_support::EnvVarGuard::set("NXRT_CPU_GEMM_BACKEND", "generic");
-        assert_ne!(
-            crate::backend::CpuBackend::auto_detect(),
-            crate::backend::CpuBackend::Mlas,
-            "test precondition: backend must not resolve to MLAS",
-        );
-
-        let call = |kernel: &MatMulNBitsKernel| {
-            let mut result = vec![0.0f32; n];
-            let served = kernel
-                .try_mlas_sqnbit(
-                    &b.view(),
-                    &scales_t.view(),
-                    None,
-                    None,
-                    false,
-                    &a,
-                    1,
-                    None,
-                    &mut result,
-                )
-                .unwrap();
-            (served, result)
-        };
-
-        let (acc0_served, acc0_result) = call(&test_kernel(k, n, block_size));
-        let (acc4_served, _) = call(&accuracy4_kernel(k, n, block_size));
-
-        assert_eq!(
-            acc0_served,
-            Some(()),
-            "accuracy_level=0 must route to MLAS SQNBit even when the backend is not MLAS",
-        );
-        // CompFp32 dequant is near-exact, so it must match the f32 reference.
-        let expected = reference(&a, &dq, 1, k, n);
-        mlas_close(
-            &acc0_result,
-            &expected,
-            2e-3,
-            "acc0 default-backend CompFp32",
-        );
-
-        assert_eq!(
-            acc4_served, None,
-            "accuracy_level=4 decode must stay on the fast hand path when the backend is not MLAS",
-        );
-    }
-
-    /// Before/after perf for int4 MatMulNBits: the existing hand-written VNNI
-    /// path (`int4_matmul_m1` for M=1 decode, `int8_matmul` for M>1 prefill,
-    /// both `accuracy_level=4`) vs the MLAS SQNBit CompInt8 path, at 1 and 8
-    /// threads, for representative LLM shapes. Ignored by default; run with:
-    ///   cargo test -p onnx-runtime-ep-cpu --features mlas --release \
-    ///     matmulnbits_mlas_perf -- --ignored --nocapture
-    #[cfg(feature = "mlas")]
-    #[test]
-    #[ignore = "perf probe; run explicitly with --ignored --nocapture"]
-    fn matmulnbits_mlas_perf() {
-        let _probe = lock_dispatch_probe();
-        use std::time::Instant;
-
-        fn time<F: FnMut() + Send>(threads: usize, mut run: F) -> f64 {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
-            pool.install(|| {
-                for _ in 0..20 {
-                    run();
-                }
-                let iters = 200u32;
-                let start = Instant::now();
-                for _ in 0..iters {
-                    run();
-                }
-                start.elapsed().as_secs_f64() * 1e6 / iters as f64
-            })
-        }
-
-        let block_size = 32usize;
-        let dot_kernel = selected_dot_kernel();
-        for &(k, n) in &[(2048usize, 2048usize), (4096, 11008)] {
-            let k_blocks = k.div_ceil(block_size);
-            let blob = block_size / 2;
-            let weights_nk = pseudo(n * k, 0.3);
-            let (packed_bytes, scales, _zps, _dq) = quantize(&weights_nk, n, k, block_size, false);
-
-            let kernel = accuracy4_kernel(k, n, block_size);
-            let b = Owned::u8(&[n, k_blocks, blob], &packed_bytes);
-            let scales_t = Owned::f32(&[n, k_blocks], &scales);
-            let int8_weight = kernel
-                .prepack_int8_weight(&b.view(), &scales_t.view(), None)
-                .unwrap();
-            let int4_weight = PackedInt4Weight {
-                values: packed_bytes.clone(),
-                scales: scales.clone(),
-            };
-            let mlas_packed = mlas_sys::SQNBitPackedB::new(
-                n,
-                k,
-                4,
-                block_size,
-                mlas_sys::SQNBitComputeType::Int8,
-                &packed_bytes,
-                &scales,
-                None,
-            )
-            .expect("valid SQNBit packing inputs")
-            .expect("MLAS SQNBit int4 must be available for the perf probe");
-
-            for &m in &[1usize, 32] {
-                let a = pseudo(m * k, 0.8);
-                for threads in [1usize, 8] {
-                    let hand_us = if m == 1 {
-                        time(threads, || {
-                            let mut out = vec![0.0f32; n];
-                            int4_matmul_m1(
-                                &a,
-                                &int4_weight,
-                                &mut out,
-                                k,
-                                n,
-                                block_size,
-                                dot_kernel,
-                            );
-                        })
-                    } else {
-                        time(threads, || {
-                            let mut out = vec![0.0f32; m * n];
-                            int8_matmul(
-                                &a,
-                                &int8_weight,
-                                &mut out,
-                                m,
-                                k,
-                                n,
-                                block_size,
-                                dot_kernel,
-                            );
-                        })
-                    };
-                    let mlas_us = time(threads, || {
-                        let mut out = vec![0.0f32; m * n];
-                        mlas_sys::sqnbit_gemm(&mlas_packed, m, &a, None, &mut out, true);
-                    });
-                    eprintln!(
-                        "int4 K={k} N={n} M={m} {threads}t: hand={hand_us:.1}us mlas={mlas_us:.1}us \
-                         speedup={:.2}x",
-                        hand_us / mlas_us
-                    );
-                }
-            }
-        }
-    }
-
-    /// #1138 A/B probe: the *unscoped* int4 M=1 decode GEMV under the three
-    /// per-worker-shard dispatch strategies, at the exact plugin-path shape
-    /// (int4 block-32, K=N=2048, M=1). Reproduces the mechanism the plugin's
-    /// `disable_persistent_decode_pool()` opt-out worked around and shows the
-    /// fix removes the need for it:
-    ///
-    /// * `serial_shards` — the pre-fix path: `W` per-worker shards run one after
-    ///   another, each `multithread=true` (what an unscoped host got with the
-    ///   persistent pool built). This is the slow arm.
-    /// * `parallel_shards` — a *rejected* alternative: the same `W` shards issued
-    ///   in ONE Rayon parallel pass, each `multithread=false`. Measured slower
-    ///   than `full_width` because the per-call Rayon fork-join dominates.
-    /// * `full_width` — **the fix** (and the reference fast path,
-    ///   `ONNX_GENAI_CPU_MM_MLAS_NO_SHARD` / no pool): a single full-width
-    ///   `multithread=true` GEMV that dispatches once to MLAS's own persistent
-    ///   work-stealing pool. This is what unscoped `m == 1` now takes.
-    ///
-    /// `full_width` should land far below both shard strategies. Byte-identity of
-    /// all three outputs is asserted (`max_ulp = 0`). Run with:
-    ///   cargo test -p onnx-runtime-ep-cpu --features mlas --release \
-    ///     unscoped_decode_shard_dispatch_perf -- --ignored --nocapture
-    #[cfg(feature = "mlas")]
-    #[test]
-    #[ignore = "perf probe; run explicitly with --ignored --nocapture"]
-    fn unscoped_decode_shard_dispatch_perf() {
-        use std::time::Instant;
-
-        let (k, n, block_size) = (2048usize, 2048usize, 32usize);
-        let align = MLAS_SQNBIT_DECODE_SHARD_ALIGN;
-        let hw = std::thread::available_parallelism()
-            .map(|c| c.get())
-            .unwrap_or(1);
-        // Mirror the dispatcher-inclusive shared-host fallback used before the
-        // policy-aware topology resolver.
-        let workers = (hw.saturating_sub(1) / 2).max(1);
-
-        let weights_nk = pseudo(n * k, 0.3);
-        let (packed_bytes, scales, _zps, _dq) = quantize(&weights_nk, n, k, block_size, false);
-        let comp = mlas_sys::SQNBitComputeType::Int8;
-
-        let k_blocks = k.div_ceil(block_size);
-        let blob = block_size / 2;
-
-        // Aligned near-even N segmentation, matching `output_segments_aligned`.
-        let units = n / align;
-        let base_units = units / workers;
-        let rem = units % workers;
-        let mut segments: Vec<(usize, usize)> = Vec::with_capacity(workers);
-        let mut start = 0usize;
-        for w in 0..workers {
-            let len = (base_units + usize::from(w < rem)) * align;
-            if len == 0 {
-                continue;
-            }
-            segments.push((start, len));
-            start += len;
-        }
-        assert_eq!(start, n, "segments must tile N exactly");
-
-        let shard_packs: Vec<(usize, usize, mlas_sys::SQNBitPackedB)> = segments
-            .iter()
-            .map(|&(start, len)| {
-                let pb = &packed_bytes[start * k_blocks * blob..(start + len) * k_blocks * blob];
-                let sc = &scales[start * k_blocks..(start + len) * k_blocks];
-                let pack = mlas_sys::SQNBitPackedB::new(len, k, 4, block_size, comp, pb, sc, None)
-                    .expect("valid SQNBit packing inputs")
-                    .expect("MLAS SQNBit int4 shard must pack");
-                (start, len, pack)
-            })
-            .collect();
-        let full_pack =
-            mlas_sys::SQNBitPackedB::new(n, k, 4, block_size, comp, &packed_bytes, &scales, None)
-                .expect("valid SQNBit packing inputs")
-                .expect("MLAS SQNBit int4 full-width must pack");
-
-        let a = pseudo(k, 0.8);
-
-        struct OutBase(*mut f32);
-        unsafe impl Sync for OutBase {}
-
-        let serial_shards = |out: &mut [f32]| {
-            for &(start, len, ref pack) in &shard_packs {
-                let dst = &mut out[start..start + len];
-                mlas_sys::sqnbit_gemm(pack, 1, &a, None, dst, true);
-            }
-        };
-        let parallel_shards = |out: &mut [f32]| {
-            let base = OutBase(out.as_mut_ptr());
-            let base = &base;
-            shard_packs.par_iter().for_each(|&(start, len, ref pack)| {
-                // SAFETY: shards own disjoint contiguous `[start, start+len)`
-                // column ranges of the single `[1, n]` output.
-                let dst = unsafe { std::slice::from_raw_parts_mut(base.0.add(start), len) };
-                mlas_sys::sqnbit_gemm(pack, 1, &a, None, dst, false);
-            });
-        };
-        let full_width = |out: &mut [f32]| {
-            mlas_sys::sqnbit_gemm(&full_pack, 1, &a, None, out, true);
-        };
-
-        // Byte-identity across all three dispatch strategies.
-        let mut o_serial = vec![0.0f32; n];
-        let mut o_parallel = vec![0.0f32; n];
-        let mut o_full = vec![0.0f32; n];
-        serial_shards(&mut o_serial);
-        parallel_shards(&mut o_parallel);
-        full_width(&mut o_full);
-        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
-        assert_eq!(
-            bits(&o_serial),
-            bits(&o_parallel),
-            "parallel-shard dispatch must be byte-identical to the serial-shard loop",
-        );
-        let max_ulp = o_serial
-            .iter()
-            .zip(&o_full)
-            .map(|(a, b)| (a.to_bits() as i64 - b.to_bits() as i64).unsigned_abs())
-            .max()
-            .unwrap_or(0);
-        let full_identical = bits(&o_serial) == bits(&o_full);
-        eprintln!("#1138 full_width vs sharded: byte_identical={full_identical} max_ulp={max_ulp}");
-
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(hw)
-            .build()
-            .unwrap();
-        fn bench<F: FnMut(&mut [f32]) + Send>(
-            pool: &rayon::ThreadPool,
-            label: &str,
-            n: usize,
-            k: usize,
-            shards: usize,
-            hw: usize,
-            mut run: F,
-        ) {
-            pool.install(|| {
-                let mut out = vec![0.0f32; n];
-                for _ in 0..50 {
-                    run(&mut out);
-                }
-                let mut samples = [0.0f64; 5];
-                for s in samples.iter_mut() {
-                    let iters = 500u32;
-                    let start = Instant::now();
-                    for _ in 0..iters {
-                        run(&mut out);
-                    }
-                    *s = start.elapsed().as_secs_f64() * 1e6 / iters as f64;
-                }
-                samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                eprintln!(
-                    "#1138 int4 M=1 K={k} N={n} shards={shards} hw={hw}t {label:16}: p50={:.3}ms",
-                    samples[2] / 1000.0,
-                );
-            });
-        }
-        let shards = shard_packs.len();
-        bench(&pool, "serial_shards", n, k, shards, hw, serial_shards);
-        bench(&pool, "parallel_shards", n, k, shards, hw, parallel_shards);
-        bench(&pool, "full_width", n, k, shards, hw, full_width);
-    }
-
-    /// Focused int4 M=1 GEMV micro-bench at Foundry Qwen3-0.6B block-128 decode
-    /// shapes, reporting ns/call, GB/s (int4 weight bytes streamed = N*K/2) and
-    /// GFLOP/s (2*N*K) for the direct int4 GEMV, the old native int8-prepack
-    /// fallback, and MLAS SQNBit CompInt8. This is the Phase-1 gating probe for
-    /// the ARM64 int4 GEMV decode kernel: direct/mlas >1 means slower than MLAS.
-    /// Shapes are a probe fixture; production never hardcodes them. Run with:
-    ///   cargo test -p onnx-runtime-ep-cpu --features mlas --release \
-    ///     int4_gemv_decode_microbench -- --ignored --nocapture
-    #[cfg(feature = "mlas")]
-    #[test]
-    #[ignore = "perf probe; run explicitly with --ignored --nocapture"]
-    fn int4_gemv_decode_microbench() {
-        let _probe = lock_dispatch_probe();
-        use std::time::Instant;
-
-        // Median-of-5 ns/call for one warm, L3-resident M=1 GEMV.
-        fn median_ns<F: FnMut() + Send>(threads: usize, mut run: F) -> f64 {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
-            pool.install(|| {
-                for _ in 0..30 {
-                    run();
-                }
-                let mut samples = [0.0f64; 5];
-                for sample in samples.iter_mut() {
-                    let iters = 300u32;
-                    let start = Instant::now();
-                    for _ in 0..iters {
-                        run();
-                    }
-                    *sample = start.elapsed().as_secs_f64() * 1e9 / iters as f64;
-                }
-                samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                samples[2]
-            })
-        }
-
-        let block_size = 128usize;
-        let dot_kernel = selected_dot_kernel();
-        // (label, K, N) for exact int4 MatMulNBits shapes observed in the
-        // Foundry qwen3-0.6b-generic-cpu-4/v4 graph (hidden=1024,
-        // intermediate=3072, grouped q/k/v widths).
-        let shapes: &[(&str, usize, usize)] = &[
-            ("q_proj", 1024, 2048),
-            ("kv/o_proj", 1024, 1024),
-            ("o_proj", 2048, 1024),
-            ("gate_proj", 1024, 3072),
-            ("up_proj", 1024, 3072),
-            ("down_proj", 3072, 1024),
-        ];
-
-        eprintln!(
-            "int4 GEMV M=1 microbench (Foundry Qwen3-0.6B block-128 shapes), dot_kernel={dot_kernel:?}, median-of-5"
-        );
-        for &(label, k, n) in shapes {
-            let weights_nk = pseudo(n * k, 0.3);
-            let (packed_bytes, scales, _zps, _dq) = quantize(&weights_nk, n, k, block_size, false);
-            let int4_weight = PackedInt4Weight {
-                values: packed_bytes.clone(),
-                scales: scales.clone(),
-            };
-            let blocks = k.div_ceil(block_size);
-            let kernel = accuracy4_kernel(k, n, block_size);
-            let b = Owned::u8(&[n, blocks, block_size / 2], &packed_bytes);
-            let scales_t = Owned::f32(&[n, blocks], &scales);
-            let int8_weight = kernel
-                .prepack_int8_weight(&b.view(), &scales_t.view(), None)
-                .unwrap();
-            let mlas_packed = mlas_sys::SQNBitPackedB::new(
-                n,
-                k,
-                4,
-                block_size,
-                mlas_sys::SQNBitComputeType::Int8,
-                &packed_bytes,
-                &scales,
-                None,
-            )
-            .expect("valid SQNBit packing inputs")
-            .expect("MLAS SQNBit int4 must be available for the perf probe");
-            let a = pseudo(k, 0.8);
-            let weight_bytes = (n as f64) * (k as f64) / 2.0;
-            let flops = 2.0 * (n as f64) * (k as f64);
-
-            for threads in [1usize, 32] {
-                let direct_ns = median_ns(threads, || {
-                    let mut out = vec![0.0f32; n];
-                    int4_matmul_m1(&a, &int4_weight, &mut out, k, n, block_size, dot_kernel);
-                });
-                let old_native_ns = median_ns(threads, || {
-                    let mut out = vec![0.0f32; n];
-                    int8_matmul(&a, &int8_weight, &mut out, 1, k, n, block_size, dot_kernel);
-                });
-                let mlas_ns = median_ns(threads, || {
-                    let mut out = vec![0.0f32; n];
-                    mlas_sys::sqnbit_gemm(&mlas_packed, 1, &a, None, &mut out, true);
-                });
-                let direct_gbs = weight_bytes / direct_ns;
-                let old_native_gbs = weight_bytes / old_native_ns;
-                let mlas_gbs = weight_bytes / mlas_ns;
-                let direct_gflops = flops / direct_ns;
-                let old_native_gflops = flops / old_native_ns;
-                let mlas_gflops = flops / mlas_ns;
-                eprintln!(
-                    "{label:10} K={k:6} N={n:6} {threads:2}t: \
-                     direct {direct_ns:8.0}ns {direct_gbs:6.1}GB/s {direct_gflops:6.1}GF | \
-                     old {old_native_ns:8.0}ns {old_native_gbs:6.1}GB/s {old_native_gflops:6.1}GF | \
-                     mlas {mlas_ns:8.0}ns {mlas_gbs:6.1}GB/s {mlas_gflops:6.1}GF | \
-                     ratio(direct/old)={:.2}x ratio(direct/mlas)={:.2}x",
-                    direct_ns / old_native_ns,
-                    direct_ns / mlas_ns
-                );
-            }
-        }
-    }
-
-    /// Full M=1 decode-step probe at real 7B (Qwen2.5-Coder-7B) projection
-    /// shapes: replays the exact per-token MatMulNBits op sequence (qkv, o,
-    /// gate, up, down per layer, plus the lm_head) back-to-back inside one
-    /// decode-pool residency, so it captures the *sequential per-op dispatch*
-    /// overhead the isolated `matmulnbits_mlas_perf` probe misses. Compares the
-    /// hand int4 GEMV path against MLAS SQNBit CompInt8 at the real decode
-    /// thread count. Shapes come from the model (read once, listed here only as
-    /// a probe fixture); production routing never hardcodes them.
-    ///
-    ///   cargo test -p onnx-runtime-ep-cpu --features mlas --release \
-    ///     matmulnbits_mlas_decode_step -- --ignored --nocapture
-    #[cfg(feature = "mlas")]
-    #[test]
-    #[ignore = "perf probe; run explicitly with --ignored --nocapture"]
-    fn matmulnbits_mlas_decode_step() {
-        let _probe = lock_dispatch_probe();
-        use std::time::Instant;
-
-        // (K, N, count-per-token) for one Qwen2.5-Coder-7B decode step.
-        let layers = 28usize;
-        let ops: &[(usize, usize, usize)] = &[
-            (3584, 4608, layers),  // qkv_proj
-            (3584, 3584, layers),  // o_proj
-            (3584, 18944, layers), // gate_proj
-            (3584, 18944, layers), // up_proj
-            (18944, 3584, layers), // down_proj
-            (3584, 152064, 1),     // lm_head
-        ];
-        let block_size = 32usize;
-        let dot_kernel = selected_dot_kernel();
-
-        struct Weights {
-            k: usize,
-            n: usize,
-            int4: PackedInt4Weight,
-            mlas_int8: mlas_sys::SQNBitPackedB,
-            mlas_fp32: mlas_sys::SQNBitPackedB,
-        }
-
-        // Build one *distinct* weight per op instance so the step streams the
-        // full ~3.5 GB of cold int4 weights from DRAM, exactly like the model
-        // (reusing a handful of buffers would keep them L3-resident and report
-        // fantasy bandwidth). Distinct scale seeds also defeat page dedup.
-        let mut built: Vec<Weights> = Vec::new();
-        let mut weight_bytes = 0u64;
-        for (shape_index, &(k, n, count)) in ops.iter().enumerate() {
-            for instance in 0..count {
-                let seed = 0.3 + shape_index as f32 * 0.11 + instance as f32 * 0.001;
-                let weights_nk = pseudo(n * k, seed);
-                let (packed_bytes, scales, _zps, _dq) =
-                    quantize(&weights_nk, n, k, block_size, false);
-                let make = |comp| {
-                    mlas_sys::SQNBitPackedB::new(
-                        n,
-                        k,
-                        4,
-                        block_size,
-                        comp,
-                        &packed_bytes,
-                        &scales,
-                        None,
-                    )
-                    .expect("valid SQNBit packing inputs")
-                };
-                let (Some(mlas_int8), Some(mlas_fp32)) = (
-                    make(mlas_sys::SQNBitComputeType::Int8),
-                    make(mlas_sys::SQNBitComputeType::Fp32),
-                ) else {
-                    eprintln!("MLAS SQNBit int4 kernel unavailable; skipping decode-step probe");
-                    return;
-                };
-                weight_bytes += (n as u64) * (k as u64) / 2;
-                built.push(Weights {
-                    k,
-                    n,
-                    int4: PackedInt4Weight {
-                        values: packed_bytes,
-                        scales,
-                    },
-                    mlas_int8,
-                    mlas_fp32,
-                });
-            }
-        }
-
-        let threads = configured_decode_threads()
-            .or_else(|| default_decode_threads(available_parallelism()))
-            .unwrap_or(1);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .unwrap();
-
-        let run_hand = || {
-            for w in &built {
-                let a = vec![0.03f32; w.k];
-                let mut out = vec![0.0f32; w.n];
-                int4_matmul_m1(&a, &w.int4, &mut out, w.k, w.n, block_size, dot_kernel);
-            }
-        };
-        let run_mlas_int8 = || {
-            for w in &built {
-                let a = vec![0.03f32; w.k];
-                let mut out = vec![0.0f32; w.n];
-                mlas_sys::sqnbit_gemm(&w.mlas_int8, 1, &a, None, &mut out, true);
-            }
-        };
-        let run_mlas_fp32 = || {
-            for w in &built {
-                let a = vec![0.03f32; w.k];
-                let mut out = vec![0.0f32; w.n];
-                mlas_sys::sqnbit_gemm(&w.mlas_fp32, 1, &a, None, &mut out, true);
-            }
-        };
-
-        let step = |label: &str, run: &(dyn Fn() + Sync)| {
-            pool.install(|| {
-                for _ in 0..3 {
-                    run();
-                }
-                let iters = 20u32;
-                let start = Instant::now();
-                for _ in 0..iters {
-                    run();
-                }
-                let per_step = start.elapsed().as_secs_f64() / iters as f64;
-                let gbs = weight_bytes as f64 / per_step / 1e9;
-                eprintln!(
-                    "decode-step {label}: {:.2} ms/step  {:.2} tok/s  {:.1} GB/s ({threads}t)",
-                    per_step * 1e3,
-                    1.0 / per_step,
-                    gbs,
-                );
-            });
-        };
-
-        eprintln!("decode-step probe: {weight_bytes} weight bytes/token, {threads} decode threads");
-        step("hand", &run_hand);
-        step("mlas-int8", &run_mlas_int8);
-        step("mlas-fp32", &run_mlas_fp32);
     }
 
     /// A prefill small enough that the task runtime's ~5 us dispatch dominates

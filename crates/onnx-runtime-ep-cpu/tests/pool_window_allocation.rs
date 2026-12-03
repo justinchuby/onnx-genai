@@ -1,6 +1,5 @@
 //! Count actual native Pool execution allocations on its calling thread.
-//! LpPool cannot route to MLAS/BNNS, so this reaches the same generic window
-//! walker in both feature configurations. Caller-owned tensors and factory
+//! LpPool reaches the generic native window walker. Caller-owned tensors and factory
 //! construction are outside the observation; the complete execute call is in.
 #![cfg(feature = "ops-cnn")]
 

@@ -1,6 +1,5 @@
 //! Actual native Conv execute allocation counts with a caller-owned operation lane.
-//! MLAS builds select a different Conv implementation and are deliberately excluded.
-#![cfg(all(target_arch = "aarch64", feature = "ops-cnn", not(feature = "mlas")))]
+#![cfg(all(target_arch = "aarch64", feature = "ops-cnn"))]
 
 use onnx_runtime_ep_api::{
     DeviceId, DevicePtr, DevicePtrMut, KernelFactory, TensorMut, TensorView,
