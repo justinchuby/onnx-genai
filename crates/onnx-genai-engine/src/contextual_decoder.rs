@@ -24,6 +24,21 @@ pub(crate) struct DecoderResourceExceeded {
     pub(crate) requested: usize,
     pub(crate) limit: usize,
 }
+/// A finite funded history capacity is a resource boundary, never logical EOF.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "contextual token history needs {requested_tokens} retained token slots with capacity {capacity_tokens}; increase max_decoder_workspace_bytes with matching Host/process headroom and retry; no generation terminal or language rejection was established"
+)]
+pub(crate) struct DecoderHistoryResourceExceeded {
+    pub(crate) requested_tokens: usize,
+    pub(crate) capacity_tokens: usize,
+}
+
+// Existing mutable-layout accounting includes the numeric token ID and its
+// simultaneous string-list/clone bookkeeping. The ID portion gets its own real
+// ProcessorHistory owner; the remaining envelope is charged exactly once.
+const HISTORY_LAYOUT_BYTES: usize = 64;
+
 /// The actual user-declared final output limit is a request constraint.
 #[derive(Debug, thiserror::Error)]
 #[error(
@@ -69,6 +84,7 @@ const DEFAULT_WORK: u64 = 256 * 1024 * 1024;
 pub(crate) struct DecoderLimits {
     pub(crate) output_bytes: usize,
     pub(crate) history_tokens: usize,
+    pub(crate) generation_tokens: usize,
     pub(crate) stage_bytes: usize,
     pub(crate) immutable_program_bytes: usize,
     pub(crate) work: u64,
@@ -99,13 +115,35 @@ impl DecoderLimits {
             configured_stage_cap > 0,
             "max_decoder_workspace_bytes must be positive; provide a funded capacity or leave the default policy"
         );
+        // Unlimited receives a provisional one-token layout. The actual
+        // capacity is solved after the real Regex workspace is known.
+        let history_tokens = if options.max_new_tokens == usize::MAX {
+            1
+        } else {
+            options.max_new_tokens
+        };
+        Self::layout(
+            tokenizer,
+            options,
+            history_tokens,
+            configured_stage_cap,
+            immutable_program_bytes,
+        )
+    }
+    fn layout(
+        tokenizer: &Tokenizer,
+        options: &crate::GenerateOptions,
+        history_tokens: usize,
+        configured_stage_cap: usize,
+        immutable_program_bytes: usize,
+    ) -> anyhow::Result<Self> {
         let raw = tokenizer
             .maximum_stored_string_bytes()
-            .saturating_mul(options.max_new_tokens)
+            .saturating_mul(history_tokens)
             .min(configured_stage_cap);
         let mut bound = StageBound {
             bytes: raw,
-            units: options.max_new_tokens,
+            units: history_tokens,
             maximum: raw,
         };
         if let Some(decoder) = tokenizer.inner().get_decoder() {
@@ -113,7 +151,8 @@ impl DecoderLimits {
         }
         Ok(Self {
             output_bytes: options.max_constraint_bytes,
-            history_tokens: options.max_new_tokens,
+            history_tokens,
+            generation_tokens: options.max_new_tokens,
             stage_bytes: bound.maximum.max(1),
             // A Unicode property can require a large compiled program even when only
             // a short response is possible. Text and matcher capacities are
@@ -333,7 +372,7 @@ impl ContextualDecoderPlan {
                 }),
             }
         }
-        Ok(Some(Arc::new(Self {
+        let mut plan = Self {
             tokenizer: tokenizer.clone(),
             stages,
             preserved: options.effective_preserved_tokens(),
@@ -341,7 +380,11 @@ impl ContextualDecoderPlan {
             _preparation: preparation,
             _program_imports: program_imports,
             streaming_contract: OnceLock::new(),
-        })))
+        };
+        if options.max_new_tokens == usize::MAX {
+            plan.resolve_unlimited_history(options)?;
+        }
+        Ok(Some(Arc::new(plan)))
     }
     /// Installed exactly once by the prepared catalogue that proved this shape.
     /// The contract retains this plan's descriptor grant/specs, not the plan Arc,
@@ -509,7 +552,7 @@ impl ContextualDecoderPlan {
             .and_then(|n| {
                 u64::try_from(limits.history_tokens)
                     .ok()?
-                    .checked_mul(64)?
+                    .checked_mul(u64::try_from(HISTORY_LAYOUT_BYTES).ok()?)?
                     .checked_add(n)
             })
             .context(
@@ -541,7 +584,19 @@ impl ContextualDecoderPlan {
             })
             .and_then(|n| n.checked_mul(Self::replacement_count(tokenizer).ok()?))
             .context("contextual preflight stream allowance overflows")?;
-        let mutable = Self::mutable_bytes(limits)?
+        let mutable_bound = if options.max_new_tokens == usize::MAX {
+            u64::try_from(
+                options.max_decoder_workspace_bytes.unwrap_or(
+                    options
+                        .max_constraint_bytes
+                        .checked_mul(8)
+                        .context("default contextual validation workspace overflows")?,
+                ),
+            )?
+        } else {
+            Self::mutable_bytes(limits)?
+        };
+        let mutable = mutable_bound
             .checked_add(spec_allowance)
             .and_then(|n| n.checked_mul(2))
             .context("contextual preflight mutable allowance overflows")?;
@@ -550,11 +605,11 @@ impl ContextualDecoderPlan {
             .context("contextual preflight compiler/workspace sum overflows")
     }
 
-    pub(crate) fn workspace_bytes(&self) -> anyhow::Result<u64> {
+    fn workspace_bytes_for(&self, limits: DecoderLimits) -> anyhow::Result<u64> {
         let mut specs = 0u64;
         for stage in &self.stages {
             if let Stage::Replace { specification } = stage {
-                let bytes = specification.workspace_bytes()?;
+                let bytes = specification.workspace_bytes_for_limit(limits.stage_bytes)?;
                 specs = if self.streaming_shape() {
                     specs
                         .checked_add(bytes)
@@ -567,9 +622,96 @@ impl ContextualDecoderPlan {
         // Non-fused terminal decode executes one unit/stage matcher at a time;
         // fused stream states retain all stages concurrently. Both use the
         // actual compiled NFA state/edge bound independently of text capacity.
-        Self::mutable_bytes(self.limits)?
+        Self::mutable_bytes(limits)?
             .checked_add(specs)
             .context("contextual decoder text/matcher workspace sum overflows")
+    }
+    pub(crate) fn workspace_bytes(&self) -> anyhow::Result<u64> {
+        self.workspace_bytes_for(self.limits)
+    }
+    fn resolve_unlimited_history(
+        &mut self,
+        options: &crate::GenerateOptions,
+    ) -> anyhow::Result<()> {
+        let allowance = options.max_decoder_workspace_bytes.unwrap_or(
+            options
+                .max_constraint_bytes
+                .checked_mul(8)
+                .context("default realtime decoder workspace overflows")?,
+        );
+        let minimum = self.workspace_bytes_for(self.limits)?;
+        if minimum > u64::try_from(allowance)? {
+            return Err(DecoderResourceExceeded {
+                stage: "minimum contextual history/matcher layout",
+                requested: usize::try_from(minimum).unwrap_or(usize::MAX),
+                limit: allowance,
+            }
+            .into());
+        }
+        // The existing per-token layout is a lower bound only. Every proposed
+        // capacity is checked using the same total mutable-layout function that
+        // reservation uses, including text stages and measured Regex overhead.
+        let mut low = 1usize;
+        let mut high = (allowance / HISTORY_LAYOUT_BYTES).max(1);
+        while low < high {
+            let middle = low + (high - low).div_ceil(2);
+            let candidate = DecoderLimits::layout(
+                &self.tokenizer,
+                options,
+                middle,
+                allowance,
+                self.limits.immutable_program_bytes,
+            )?;
+            if self.workspace_bytes_for(candidate)? <= u64::try_from(allowance)? {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        self.limits = DecoderLimits::layout(
+            &self.tokenizer,
+            options,
+            low,
+            allowance,
+            self.limits.immutable_program_bytes,
+        )?;
+        let stage_bytes = self.limits.stage_bytes;
+        for stage in &mut self.stages {
+            if let Stage::Replace { specification } = stage {
+                Arc::get_mut(specification).context("contextual Regex specification was published before resolving its resource layout; prepare a fresh plan")?
+                    .bind_retained_limit(stage_bytes);
+            }
+        }
+        ensure!(
+            self.workspace_bytes()? <= u64::try_from(allowance)?,
+            "resolved contextual history layout exceeds its supplied workspace; report the layout invariant failure"
+        );
+        Ok(())
+    }
+    pub(crate) fn require_history_capacity(&self, requested_tokens: usize) -> anyhow::Result<()> {
+        if requested_tokens > self.limits.history_tokens {
+            return Err(DecoderHistoryResourceExceeded {
+                requested_tokens,
+                capacity_tokens: self.limits.history_tokens,
+            }
+            .into());
+        }
+        Ok(())
+    }
+    pub(crate) fn reserve_without_token_history(
+        &self,
+        scope: &ProcessorAllocationScope,
+    ) -> anyhow::Result<ProcessorExternalAdmission> {
+        // Only the concrete numeric token-array portion leaves the original
+        // envelope; ProcessorHistory will charge its actual physical capacity.
+        let numeric = u64::try_from(self.limits.history_tokens)?
+            .checked_mul(u64::try_from(std::mem::size_of::<u32>())?)
+            .context("contextual numeric history size overflows")?;
+        let envelope = self
+            .workspace_bytes()?
+            .checked_sub(numeric)
+            .context("contextual workspace omitted its numeric history portion")?;
+        scope.reserve_external(envelope, ProcessorAllocationRole::Scratch)
     }
     pub(crate) fn reserve_workspace(
         &self,
@@ -586,10 +728,11 @@ impl ContextualDecoderPlan {
         budget: &Arc<ExecutionBudget>,
     ) -> anyhow::Result<String> {
         ensure!(
-            ids.len() <= self.limits.history_tokens,
-            "contextual decoder history exceeds max_new_tokens={}; increase the actual request token budget",
-            self.limits.history_tokens
+            ids.len() <= self.limits.generation_tokens,
+            "contextual decoder history exceeds the actual max_new_tokens={}; repair the supplied history",
+            self.limits.generation_tokens
         );
+        self.require_history_capacity(ids.len())?;
         let _binding = budget.enter();
         budget.check_cancelled()?;
         budget.charge_work(ids.len() as u64)?;
@@ -663,7 +806,7 @@ impl ContextualDecoderPlan {
 /// mask to skip the exact continuation search.
 pub(crate) struct ContextualTextState {
     plan: Arc<ContextualDecoderPlan>,
-    ids: Vec<u32>,
+    ids: crate::processor_history::ProcessorHistory,
     raw_bytes: usize,
     ended: bool,
     _workspace: ProcessorExternalAdmission,
@@ -674,10 +817,15 @@ impl ContextualTextState {
         plan: Arc<ContextualDecoderPlan>,
         scope: &ProcessorAllocationScope,
     ) -> anyhow::Result<Self> {
-        let workspace = plan.reserve_workspace(scope)?;
+        let workspace = plan.reserve_without_token_history(scope)?;
+        let ids = crate::processor_history::ProcessorHistory::new(
+            scope.clone(),
+            plan.limits.history_tokens,
+            0,
+        );
         Ok(Self {
             plan,
-            ids: Vec::new(),
+            ids,
             raw_bytes: 0,
             ended: false,
             _workspace: workspace,
@@ -685,11 +833,13 @@ impl ContextualTextState {
         })
     }
     pub(crate) fn try_clone(&self) -> anyhow::Result<Self> {
-        let workspace = self.plan.reserve_workspace(&self.scope)?;
-        let mut ids = Vec::new();
-        ids.try_reserve_exact(self.ids.len())
-            .context("allocate admitted contextual token-history fork; free host memory")?;
-        ids.extend_from_slice(&self.ids);
+        let workspace = self.plan.reserve_without_token_history(&self.scope)?;
+        let mut ids = crate::processor_history::ProcessorHistory::new(
+            self.scope.clone(),
+            self.plan.limits.history_tokens,
+            0,
+        );
+        ids.append_tokens(self.ids.tokens())?;
         Ok(Self {
             plan: self.plan.clone(),
             ids,
@@ -705,10 +855,17 @@ impl ContextualTextState {
             "contextual decoder has already reached its true terminal boundary; start a fresh decoder state"
         );
         ensure!(
-            self.ids.len() < self.plan.limits.history_tokens,
-            "contextual token history exceeds max_new_tokens={}; increase the request token budget",
-            self.plan.limits.history_tokens
+            self.ids.tokens().len() < self.plan.limits.generation_tokens,
+            "contextual token history exceeds actual max_new_tokens={}; start a fresh generation",
+            self.plan.limits.generation_tokens
         );
+        self.plan.require_history_capacity(
+            self.ids
+                .tokens()
+                .len()
+                .checked_add(1)
+                .context("contextual history append size overflows")?,
+        )?;
         if crate::decoded_text_control::probe()() {
             return Err(crate::GenerationCancelled {
                 boundary: crate::GenerationBoundary::BeforeOutputPublication,
@@ -735,12 +892,16 @@ impl ContextualTextState {
                 "contextual raw token history",
             )?;
         }
-        self.ids
-            .try_reserve(1)
-            .context("grow admitted contextual token history before append; free host memory")?;
-        self.ids.push(id);
+        self.ids.append_tokens(&[id])?;
         self.raw_bytes = raw_bytes;
         Ok(String::new())
+    }
+    /// Replay recovery retains the same actual numeric owner, workspace grant,
+    /// plan and request authority. Only its logical committed prefix restarts.
+    pub(crate) fn reset(&mut self) {
+        self.ids.clear();
+        self.raw_bytes = 0;
+        self.ended = false;
     }
     pub(crate) fn finish(&mut self) -> anyhow::Result<String> {
         if self.ended {
@@ -749,7 +910,7 @@ impl ContextualTextState {
         let budget = self
             .plan
             .operation_budget(crate::decoded_text_control::probe(), &self.scope);
-        let text = self.plan.decode(&self.ids, &budget)?;
+        let text = self.plan.decode(self.ids.tokens(), &budget)?;
         self.ended = true;
         Ok(text)
     }
@@ -1053,6 +1214,129 @@ mod tests {
                 .map_err(anyhow::Error::from_boxed)?,
             "Xb"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unlimited_contextual_numeric_history_is_funded_per_entity_and_empty_tokens_do_not_bypass_capacity()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        let tokenizer = tokenizer(json!({"type":"Sequence","decoders":[
+            {"type":"Fuse"},{"type":"Replace","pattern":{"Regex":"never"},"content":""},
+            {"type":"WordPiece","prefix":"##","cleanup":false}
+        ]}))?;
+        // Author an actual empty token in the fixture's explicit vocabulary
+        // without relying on decoded output bytes to infer its history cost.
+        let mut value: Value = serde_json::from_str(&tokenizer.inner().to_string(false).unwrap())?;
+        let vocab = value["model"]["vocab"].as_object_mut().unwrap();
+        let empty_id = u32::try_from(vocab.len())?;
+        vocab.insert("".into(), json!(empty_id));
+        let scratch = tempfile::tempdir()?;
+        let path = scratch.path().join("tokenizer.json");
+        std::fs::write(&path, serde_json::to_vec(&value)?)?;
+        let tokenizer = Tokenizer::from_file(&path)?;
+        let original =
+            upstream_tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::from_boxed)?;
+        assert_eq!(
+            original
+                .decode(&[empty_id, empty_id], true)
+                .map_err(anyhow::Error::from_boxed)?,
+            ""
+        );
+        let scope = ProcessorAllocationScope::standalone(1024 * 1024);
+        let options = crate::GenerateOptions {
+            max_new_tokens: usize::MAX,
+            max_constraint_bytes: 4096,
+            max_decoder_workspace_bytes: Some(64 * 1024),
+            ..Default::default()
+        };
+        let plan = ContextualDecoderPlan::prepare(&tokenizer, &options, &scope)?.unwrap();
+        assert!(
+            !plan.streaming_shape(),
+            "exercise actual retained numeric history rather than the streaming fast path"
+        );
+        let capacity = plan.limits().history_tokens;
+        assert!(capacity > 1 && capacity < usize::MAX);
+        assert_eq!(plan.limits().generation_tokens, usize::MAX);
+        assert!(plan.workspace_bytes()? <= 64 * 1024);
+        let mut state = ContextualTextState::new(plan.clone(), &scope)?;
+        let before = scope.memory_governor().used(Tier::Host);
+        state.step(empty_id)?;
+        let initial_slots = 32.min(capacity);
+        assert_eq!(
+            scope.memory_governor().used(Tier::Host) - before,
+            u64::try_from(initial_slots * std::mem::size_of::<u32>())?
+        );
+        assert_eq!(state.raw_bytes, 0);
+        let pointer = state.ids.tokens().as_ptr();
+        let available = usize::try_from(scope.memory_governor().available(Tier::Host))?;
+        let pressure = scope.allocate::<u8>(available, ProcessorAllocationRole::Scratch)?;
+        let charged = scope.memory_governor().used(Tier::Host);
+        let error = state
+            .try_clone()
+            .err()
+            .expect("a new concrete fork needs its own funded storage");
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+            "{error:#}"
+        );
+        assert_eq!(state.ids.tokens().as_ptr(), pointer);
+        assert_eq!(scope.memory_governor().used(Tier::Host), charged);
+        drop(pressure);
+        let before_fork = scope.memory_governor().used(Tier::Host);
+        let fork = state.try_clone()?;
+        assert_ne!(fork.ids.tokens().as_ptr(), pointer);
+        assert_eq!(fork.ids.tokens(), state.ids.tokens());
+        let numeric = u64::try_from(capacity * std::mem::size_of::<u32>())?;
+        let expected = (plan.workspace_bytes()? - numeric)
+            + u64::try_from(initial_slots * std::mem::size_of::<u32>())?;
+        assert_eq!(
+            scope.memory_governor().used(Tier::Host) - before_fork,
+            expected
+        );
+        drop(fork);
+        assert_eq!(scope.memory_governor().used(Tier::Host), before_fork);
+        for _ in 1..capacity {
+            state.step(empty_id)?;
+        }
+        let pointer = state.ids.tokens().as_ptr();
+        let charged = scope.memory_governor().used(Tier::Host);
+        let error = state.step(empty_id).unwrap_err();
+        assert!(
+            error.is::<DecoderHistoryResourceExceeded>()
+                && crate::decoded_text_resource_limit(&error)
+        );
+        assert_eq!(state.ids.tokens().as_ptr(), pointer);
+        assert_eq!(state.ids.tokens().len(), capacity);
+        assert_eq!(state.raw_bytes, 0);
+        assert!(!state.ended, "a resource boundary is not logical EOF");
+        assert_eq!(scope.memory_governor().used(Tier::Host), charged);
+        // Recovery at zero headroom retains the real existing entity and can
+        // replay every prior empty token without allocating another array.
+        let available = usize::try_from(scope.memory_governor().available(Tier::Host))?;
+        let pressure = scope.allocate::<u8>(available, ProcessorAllocationRole::Scratch)?;
+        let full_charge = scope.memory_governor().used(Tier::Host);
+        state.reset();
+        assert_eq!(state.ids.tokens().as_ptr(), pointer);
+        assert!(state.ids.tokens().is_empty());
+        assert_eq!(state.raw_bytes, 0);
+        assert!(!state.ended);
+        assert_eq!(scope.memory_governor().used(Tier::Host), full_charge);
+        for _ in 0..capacity {
+            state.step(empty_id)?;
+        }
+        assert_eq!(state.ids.tokens().as_ptr(), pointer);
+        assert_eq!(state.ids.tokens().len(), capacity);
+        assert_eq!(scope.memory_governor().used(Tier::Host), full_charge);
+        let refusal = state.step(empty_id).unwrap_err();
+        assert!(refusal.is::<DecoderHistoryResourceExceeded>());
+        assert_eq!(state.ids.tokens().as_ptr(), pointer);
+        assert_eq!(scope.memory_governor().used(Tier::Host), full_charge);
+        drop(pressure);
+        // Only an explicit caller finish closes the stream.
+        assert_eq!(state.finish()?, "");
         Ok(())
     }
 

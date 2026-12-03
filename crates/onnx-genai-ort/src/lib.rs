@@ -111,7 +111,7 @@ pub use token_event_decode::{
     TokenEventDecodePolicy, TokenEventKind, TokenEventPiece, TokenEventPrefixState,
     TokenEventPrependScheme,
 };
-pub use tokenizer::{TokenizationOptions, Tokenizer, TokenizerProgram};
+pub use tokenizer::{TokenIdInventory, TokenizationOptions, Tokenizer, TokenizerProgram};
 pub use tokenizer_asset::TokenizerAsset;
 pub use tokenizer_model::{RuntimeModel, RuntimeTrainer};
 pub use value::{DataType, Value};

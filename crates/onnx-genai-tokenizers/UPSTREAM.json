@@ -111,7 +111,7 @@
     "src/decoders/sequence.rs": "6bbaf543e2ac97e658bd657ccdb56b8930218c9381492e712d4c93131b663eca",
     "src/decoders/strip.rs": "8f552ed13ffd5ec94808f00a62d3e28e9d1b5a811412669f87ffbf4cf857b306",
     "src/decoders/wordpiece.rs": "3765198f8efe1e74f6bae74a679db94afec5f030c30d3c24cd579c976354768e",
-    "src/lib.rs": "0218164748297405101ff60b31ca99824835b5b244842aa1c5926340810046dd",
+    "src/lib.rs": "a6e705461abef740962225e650c1ffffbc4ecc696224c1acb6749c6a70ea135c",
     "src/models/bpe/mod.rs": "4fb05df242f2a68453211141e42a89e3cfab7e536935f7ca824c203a2e2757c6",
     "src/models/bpe/model.rs": "550f2d0fa8f0ecd27013a0787d8343c961e83a724fc09f7d596c695220f72429",
     "src/models/bpe/parity_trainer.rs": "297e6168c2659b6be17f83255ab771a383d972d24edcb23338111b369606d0d3",
@@ -196,6 +196,7 @@
     "benches/llama3_benchmark.rs": "05b2df1076ba0044c59b106b584870a05c87da0e5878eec1f415cd9bf0412969",
     "benches/truncation_benchmark.rs": "00a1be44623aab00ae43c762d0568a3440b5bf6524f96bcbb3ef8e221350341d",
     "benches/unigram_benchmark.rs": "5a420b8399924fae6d30c32d7ded13de8c6ef17bc34ce8114c3cefbde15128cf",
-    "tests/llama_cpp_b12887_unicode.rs": "8650652cb3c59203193db515106603390c16a0c891da462b69d0182cc755250e"
+    "tests/llama_cpp_b12887_unicode.rs": "8650652cb3c59203193db515106603390c16a0c891da462b69d0182cc755250e",
+    "src/id_inventory.rs": "70f65f368eed8475a604e99e123694989105be169e5ab895b4e6bbcf6716c6e8"
   }
 }

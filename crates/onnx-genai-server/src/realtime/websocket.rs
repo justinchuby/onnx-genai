@@ -105,7 +105,7 @@ pub(crate) async fn upgrade(
         })?;
     let (native, initial_output) = model
         .engine
-        .open_realtime(settings.mode, initial_tokens)
+        .open_realtime(settings.mode, initial_tokens, limits.text)
         .await
         .map_err(|error| {
             ApiError::unavailable(format!("open native realtime session: {error:#}"))
@@ -133,7 +133,7 @@ pub(crate) async fn upgrade(
     websocket_config.max_message_size = Some(max_message);
     websocket_config.max_frame_size = Some(max_message);
     websocket_config.write_buffer_size = 0;
-    websocket_config.max_write_buffer_size=runner.limits.text_bytes.get().checked_mul(8).and_then(|bytes|bytes.checked_add(1024)).ok_or_else(||ApiError::internal("realtime text budget exceeds websocket write-buffer address space; reduce ServerConfig.realtime.text_bytes"))?;
+    websocket_config.max_write_buffer_size=runner.limits.text.output_bytes.get().checked_mul(8).and_then(|bytes|bytes.checked_add(1024)).ok_or_else(||ApiError::internal("realtime text budget exceeds websocket write-buffer address space; reduce ServerConfig.realtime.text.output_bytes"))?;
     tokio::spawn(async move {
         match upgraded.await {
             Ok(stream) => {
@@ -611,7 +611,7 @@ impl Runner {
             }
         }
         self.native
-            .prepare_decoder(preserved, self.limits.text_bytes)
+            .prepare_decoder(preserved)
             .await
             .map_err(Failure::admission)
     }
@@ -653,14 +653,14 @@ impl Runner {
                     active.id.as_str().into(),
                     id("item_").map_err(Failure::native)?,
                     active.options.modalities.json(),
-                    self.limits.text_bytes,
+                    self.limits.text.output_bytes,
                     self.limits.audio_event_samples,
                 );
                 self.emit(out, created).await.map_err(Failure::native)?;
                 Rendered::Response(renderer)
             }
             ResponseKind::Transcription { item } => Rendered::Transcription(
-                TranscriptionEvents::new(item.as_str().into(), self.limits.text_bytes),
+                TranscriptionEvents::new(item.as_str().into(), self.limits.text.output_bytes),
             ),
         };
         self.active = Some(Active {
@@ -753,7 +753,7 @@ impl Runner {
                 .map_err(Failure::invalid)?;
                 let tool_arguments = if next.tools != self.settings.tools {
                     Some(
-                        ToolArguments::compile(&next.tools, self.limits.text_bytes.get())
+                        ToolArguments::compile(&next.tools, self.limits.text.output_bytes.get())
                             .map_err(Failure::invalid)?,
                     )
                 } else {
@@ -1108,7 +1108,9 @@ impl Runner {
                     .usage(output.output_tokens)
                     .map_err(Failure::native)?;
                 if let Some(tools) = active.tools.as_mut() {
-                    if tools.raw.len().saturating_add(text.len()) > self.limits.text_bytes.get() {
+                    if tools.raw.len().saturating_add(text.len())
+                        > self.limits.text.output_bytes.get()
+                    {
                         return Err(Failure::native(anyhow::anyhow!(
                             "realtime tool/text stream exceeds its retained text budget; request a shorter response"
                         )));
@@ -3183,7 +3185,11 @@ node { input: "starting" input: "operation""#);
         let model = state.registry.resolve("native-realtime").unwrap().unwrap();
         let (mut native, initial) = model
             .engine
-            .open_realtime(RealtimeMode::Duplex, vec![4])
+            .open_realtime(
+                RealtimeMode::Duplex,
+                vec![4],
+                onnx_genai_engine::realtime::RealtimeTextResources::default(),
+            )
             .await
             .unwrap();
         assert_eq!(initial.tokens, vec![4]);
@@ -3345,6 +3351,83 @@ node { input: "starting" input: "operation""#);
     }
     #[cfg(feature = "native-backend")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn websocket_operator_text_program_policy_refuses_before_response_and_larger_config_retries()
+     {
+        let package = tool_package("policy_resource_value");
+        let path = package.path().join("tokenizer.json");
+        let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        tokenizer["decoder"] = json!({"type":"Sequence","decoders":[
+            {"type":"ByteFallback"},{"type":"Fuse"},
+            {"type":"Replace","pattern":{"Regex":"literal_never_matches"},"content":"unused"}
+        ]});
+        std::fs::write(&path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+        let oracle = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
+        assert_eq!(oracle.decode(&[16], true).unwrap(), "policy_resource_value");
+        for program_bytes in [1, 4 * 1024 * 1024] {
+            let mut config = native_constraint_config();
+            config.realtime.text = onnx_genai_engine::realtime::RealtimeTextResources {
+                output_bytes: NonZeroUsize::new(2048).unwrap(),
+                decoder_workspace_bytes: NonZeroUsize::new(16 * 1024),
+                decoder_program_bytes: NonZeroUsize::new(program_bytes),
+            };
+            let (state, address, task) =
+                server_for_package_with_config(package.path(), config).await;
+            let mut client = connect(address).await;
+            assert_eq!(event(&mut client).await["type"], "session.created");
+            send(&mut client,json!({"type":"session.update","session":{"output_modalities":["text"],"max_output_tokens":1}})).await;
+            assert_eq!(event(&mut client).await["type"], "session.updated");
+            send(&mut client,json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}})).await;
+            assert_eq!(event(&mut client).await["type"], "conversation.item.added");
+            assert_eq!(event(&mut client).await["type"], "conversation.item.done");
+            send(&mut client, json!({"type":"response.create"})).await;
+            if program_bytes == 1 {
+                let denied = event(&mut client).await;
+                assert_eq!(
+                    denied["type"], "error",
+                    "resource refusal must precede response.created: {denied}"
+                );
+                assert_eq!(denied["error"]["type"], "server_error", "{denied}");
+                let message = denied["error"]["message"].as_str().unwrap();
+                assert!(
+                    message.contains("program") || message.contains("immutable"),
+                    "{denied}"
+                );
+            } else {
+                let mut first = true;
+                let mut text = String::new();
+                loop {
+                    let value = event(&mut client).await;
+                    if first {
+                        assert_eq!(value["type"], "response.created", "{value}");
+                        first = false;
+                    }
+                    assert_ne!(
+                        value["type"], "error",
+                        "larger explicit operator policy must admit the unchanged Native response: {value}"
+                    );
+                    if value["type"] == "response.output_text.delta" {
+                        text.push_str(value["delta"].as_str().unwrap());
+                    }
+                    if value["type"] == "response.done" {
+                        assert_eq!(value["response"]["status"], "completed", "{value}");
+                        break;
+                    }
+                }
+                assert_eq!(text, "policy_resource_value");
+            }
+            client.close(None).await.unwrap();
+            drop(client);
+            let model = state.registry.resolve("native-realtime").unwrap().unwrap();
+            tokio::task::spawn_blocking(move || model.engine.shutdown())
+                .await
+                .unwrap();
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn websocket_empty_transcription_commit_precedes_denied_literal_decoder_grant() {
         use base64::Engine as _;
         let package = tool_package("literal_unused_envelope");
@@ -3357,7 +3440,7 @@ node { input: "starting" input: "operation""#);
         config.engine_config.native_device = Some(onnx_genai_engine::NativeDecodeDevice::Cpu);
         config.engine_config.limits.host_ram_limit =
             onnx_genai_engine::ResourceLimit::Bytes(64 * 1024 * 1024);
-        config.realtime.text_bytes = NonZeroUsize::new(32 * 1024 * 1024).unwrap();
+        config.realtime.text.output_bytes = NonZeroUsize::new(32 * 1024 * 1024).unwrap();
         let (state, address, task) = server_for_package_with_config(package.path(), config).await;
         let mut client = connect(address).await;
         assert_eq!(event(&mut client).await["type"], "session.created");
@@ -3421,7 +3504,7 @@ node { input: "starting" input: "operation""#);
         metadata["profiles"]["live"]["realtime"]["prompt_template"]=serde_yaml::Value::String("{% if operation == 'response_start' %}{{ instructions }}{% else %}{{ text }}{% endif %}".into());
         std::fs::write(path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
         let mut config = native_constraint_config();
-        config.realtime.text_bytes = NonZeroUsize::new(1).unwrap();
+        config.realtime.text.output_bytes = NonZeroUsize::new(1).unwrap();
         let (state, address, task) = server_for_package_with_config(package.path(), config).await;
         let model = state.registry.resolve("native-realtime").unwrap().unwrap();
 

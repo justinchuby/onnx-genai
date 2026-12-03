@@ -1,6 +1,7 @@
 //! Minimal Hugging Face tokenizer adapter.
 
 use std::{path::Path, sync::Arc};
+pub use tokenizers::TokenIdInventory;
 
 use crate::{OrtError, Result};
 use serde_json::Value;
@@ -124,7 +125,7 @@ pub struct Tokenizer {
     legacy_eos_token_ids: Vec<u32>,
     maximum_stored_string_bytes: usize,
     canonical_serialized_bytes: u64,
-    contiguous_token_id_prefix_len: usize,
+    token_id_inventory: tokenizers::TokenIdInventory,
 }
 
 /// Only invoked at immutable tokenizer construction. A BPE serializer can
@@ -143,27 +144,6 @@ fn canonical_size(inner: &TokenizerProgram) -> serde_json::Result<u64> {
     let mut counter = Counter(0);
     serde_json::to_writer(&mut counter, inner)?;
     Ok(counter.0)
-}
-
-fn compute_token_id_prefix(inner: &TokenizerProgram) -> Result<usize> {
-    let mut prefix = 0usize;
-    for id in 0..inner.get_vocab_size(true) {
-        let id = u32::try_from(id).map_err(|_| {
-            OrtError::Tokenizer(
-                "tokenizer vocabulary exceeds token-ID capacity; reduce or repair its ID table"
-                    .into(),
-            )
-        })?;
-        if inner.id_to_token(id).is_none() {
-            break;
-        }
-        prefix = prefix.checked_add(1).ok_or_else(|| {
-            OrtError::Tokenizer(
-                "tokenizer decodable ID prefix exceeds Host indexing; reduce its ID table".into(),
-            )
-        })?;
-    }
-    Ok(prefix)
 }
 
 impl Tokenizer {
@@ -223,9 +203,10 @@ impl Tokenizer {
                 "count exact canonical tokenizer JSON {origin} during load: {error}; repair the tokenizer or reduce its vocabulary/merge table"
             ))
         })?;
-        let contiguous_token_id_prefix_len = compute_token_id_prefix(&inner)?;
+        let token_id_inventory =
+            tokenizers::TokenIdInventory::from_ids(inner.get_vocab(true).into_values());
         Ok(Self {
-            contiguous_token_id_prefix_len,
+            token_id_inventory,
             maximum_stored_string_bytes,
             canonical_serialized_bytes,
             inner: Arc::new(inner),
@@ -239,7 +220,15 @@ impl Tokenizer {
     /// (the existing opaque third-party load boundary); reading it allocates
     /// no vocabulary strings or metadata on a request path.
     pub fn contiguous_token_id_prefix_len(&self) -> usize {
-        self.contiguous_token_id_prefix_len
+        self.token_id_inventory.contiguous_prefix_len()
+    }
+
+    /// Actual defined IDs, shared by clones. Count is never an ID upper bound.
+    pub fn token_id_inventory(&self) -> &tokenizers::TokenIdInventory {
+        &self.token_id_inventory
+    }
+    pub fn maximum_token_id(&self) -> Option<u32> {
+        self.token_id_inventory.maximum_id()
     }
 
     /// Upper bound on one raw vocabulary/added-token String clone. Computed
@@ -537,7 +526,9 @@ mod tokenization_policy_tests {
         json["added_tokens"] = serde_json::json!([{"id":31,"content":"tok31","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]);
         let inner = TokenizerProgram::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
         let tokenizer = Tokenizer {
-            contiguous_token_id_prefix_len: compute_token_id_prefix(&inner).unwrap(),
+            token_id_inventory: tokenizers::TokenIdInventory::from_ids(
+                inner.get_vocab(true).into_values(),
+            ),
             maximum_stored_string_bytes: string_bound::maximum(&serde_json::to_vec(&json).unwrap()),
             canonical_serialized_bytes: canonical_size(&inner).unwrap(),
             inner: Arc::new(inner),

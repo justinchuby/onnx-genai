@@ -627,7 +627,7 @@ impl<T: ProcessorElement> AsRef<[T]> for ProcessorArray<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[cfg(feature = "native-backend")]
     #[test]
     fn cold_scope_metadata_keeps_actual_host_quota_and_rejects_standalone_issuance() {
@@ -764,6 +764,7 @@ pipeline:
             let (mut session, _) = engine.open_realtime_session(
                 onnx_genai_metadata::RealtimeMode::Realtime,
                 &[],
+                crate::realtime::RealtimeTextResources::default(),
                 crate::GenerationControl::new(),
             )?;
             let output = session.step(
@@ -1129,7 +1130,7 @@ pipeline:
         allocator_in_memory(onnx_runtime_ep_cpu::CpuBufferMemory::governed(manager, books).unwrap())
     }
     #[cfg(feature = "native-backend")]
-    fn allocator_in_memory(
+    pub(crate) fn allocator_in_memory(
         memory: onnx_runtime_ep_cpu::CpuBufferMemory,
     ) -> onnx_runtime_session::HostTensorAllocator {
         use onnx_runtime_ep_cpu::{CpuExecutionProvider, CpuMemoryResources};

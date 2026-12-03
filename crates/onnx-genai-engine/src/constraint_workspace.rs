@@ -1,6 +1,8 @@
 //! Uncommitted constraint replacements. Preparation owns new capacity without
 //! publishing it, so a later stage's refusal releases every candidate.
-use crate::{ProcessorAllocationScope, ProcessorArray, logits::ProcessorContext};
+use crate::{
+    ProcessorAllocationScope, logits::ProcessorContext, processor_memory::PendingProcessorArray,
+};
 use anyhow::Context as _;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -10,7 +12,7 @@ pub struct PreparedConstraint {
     scope: ProcessorAllocationScope,
     fingerprint: [u8; 32],
     identity: Option<Arc<ConstraintOwnerIdentity>>,
-    history: Option<ProcessorArray<u32>>,
+    history: Option<PendingProcessorArray<u32>>,
     consumed: bool,
     successor: Option<(usize, usize)>,
     content_capacity: Option<crate::response_constraint::PreparedContentCapacity>,
@@ -93,7 +95,7 @@ impl PreparedConstraint {
         context: &ProcessorContext,
         scope: &ProcessorAllocationScope,
         identity: Arc<ConstraintOwnerIdentity>,
-        history: Option<ProcessorArray<u32>>,
+        history: Option<PendingProcessorArray<u32>>,
     ) -> Self {
         let mut prepared = Self::empty(context, scope);
         prepared.identity = Some(identity);
@@ -116,7 +118,7 @@ impl PreparedConstraint {
         &mut self,
         context: &ProcessorContext,
         identity: &Arc<ConstraintOwnerIdentity>,
-    ) -> anyhow::Result<Option<ProcessorArray<u32>>> {
+    ) -> anyhow::Result<Option<PendingProcessorArray<u32>>> {
         self.validate_context(context)?;
         anyhow::ensure!(
             self.identity

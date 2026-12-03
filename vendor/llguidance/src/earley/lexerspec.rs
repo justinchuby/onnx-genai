@@ -133,6 +133,41 @@ impl Debug for LexemeSpec {
 }
 
 impl LexerSpec {
+    /// Intersect model-token terminals with actual sampled token membership.
+    /// Byte strings, including valid empty pieces, do not prove an ID exists.
+    pub fn restrict_model_token_ids(&mut self, defined: &[TokenId]) -> Result<()> {
+        ensure!(
+            defined.windows(2).all(|p| p[0] < p[1]),
+            "model token membership must be sorted and unique"
+        );
+        for lexeme in &mut self.lexemes {
+            if lexeme.token_ranges.is_empty() {
+                continue;
+            }
+            let mut ranges: Vec<RangeInclusive<TokenId>> = Vec::new();
+            for &id in defined
+                .iter()
+                .filter(|id| lexeme.token_ranges.iter().any(|range| range.contains(*id)))
+            {
+                if let Some(last) = ranges.last_mut() {
+                    if last.end().checked_add(1) == Some(id) {
+                        let start = *last.start();
+                        *last = start..=id;
+                        continue;
+                    }
+                }
+                ranges.push(id..=id);
+            }
+            ensure!(
+                !ranges.is_empty(),
+                "model-token terminal {} requests {:?}, which contains no defined generated IDs; use the actual sampled tokenizer inventory instead of a missing/input-only ID",
+                lexeme.name, lexeme.token_ranges
+            );
+            lexeme.token_ranges = ranges;
+        }
+        Ok(())
+    }
+
     pub fn new() -> Result<Self> {
         Ok(LexerSpec {
             lexemes: Vec::new(),

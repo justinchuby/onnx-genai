@@ -625,40 +625,87 @@ fn context_free_decoder(decoder: &DecoderWrapper) -> Option<DecoderWrapper> {
 
 /// Reuse the actual tokenizer type and immutable programs in the grammar
 /// adapter; reconstructing JSON here would compile a second matcher authority.
-pub(crate) fn grammar_byte_tokenizer(
+/// Preserve declared model event semantics; extra HF added IDs have their own
+/// explicit literal bytes/visibility rather than pretending they are model rows.
+pub(crate) fn declared_token_event_piece(
     tokenizer: &onnx_genai_ort::TokenizerProgram,
+    id: u32,
+    visibility: onnx_genai_ort::SpecialTokenVisibility<'_>,
+) -> anyhow::Result<onnx_genai_ort::TokenEventPiece> {
+    let codec = tokenizer
+        .token_event_decode_contract()
+        .context("token-event piece needs the declared model codec")?;
+    ensure!(
+        tokenizer.id_to_token(id).is_some(),
+        "token-event ID{id} is absent from the actual tokenizer inventory"
+    );
+    if (id as usize) < codec.vocab_size() {
+        return codec.piece(id, visibility).map_err(anyhow::Error::msg);
+    }
+    let added = tokenizer.get_added_tokens_decoder();
+    let added = added.get(&id).with_context(|| {
+        format!(
+            "token-event ID{id} is neither a declared model row nor an explicit added-token row"
+        )
+    })?;
+    let visible = match visibility {
+        onnx_genai_ort::SpecialTokenVisibility::Preserve => true,
+        onnx_genai_ort::SpecialTokenVisibility::Skip => !added.special,
+        onnx_genai_ort::SpecialTokenVisibility::Selected(ids) => {
+            !added.special || ids.contains(&id)
+        }
+    };
+    Ok(if visible {
+        onnx_genai_ort::TokenEventPiece::Visible(added.content.as_bytes().to_vec())
+    } else {
+        onnx_genai_ort::TokenEventPiece::SkippedSpecial
+    })
+}
+
+pub(crate) fn grammar_byte_tokenizer(
+    admitted: &onnx_genai_ort::Tokenizer,
 ) -> anyhow::Result<toktrie_hf_tokenizers::ByteTokenizer<onnx_genai_ort::RuntimeModel>> {
+    let tokenizer = admitted.inner();
     if let Some(codec) = tokenizer.token_event_decode_contract() {
-        let count = codec.vocab_size();
+        let count = admitted.token_id_inventory().len();
         let mut pieces = Vec::new();
         pieces.try_reserve_exact(count).context(
             "allocate declared grammar token rows; release Host memory or reduce the vocabulary",
         )?;
-        for id in 0..count {
-            let id = u32::try_from(id)?;
-            let onnx_genai_ort::TokenEventPiece::Visible(mut bytes) = codec
-                .piece(id, onnx_genai_ort::SpecialTokenVisibility::Preserve)
-                .map_err(anyhow::Error::msg)?
+        for &id in admitted.token_id_inventory().ids() {
+            let onnx_genai_ort::TokenEventPiece::Visible(mut bytes) = declared_token_event_piece(
+                tokenizer,
+                id,
+                onnx_genai_ort::SpecialTokenVisibility::Preserve,
+            )?
             else {
                 bail!(
                     "preserve-mode token-event contract suppressed grammar token {id}; reload the complete token-kind inventory"
                 )
             };
-            if codec.is_special(id).map_err(anyhow::Error::msg)? {
+            let special = if (id as usize) < codec.vocab_size() {
+                codec.is_special(id).map_err(anyhow::Error::msg)?
+            } else {
+                tokenizer
+                    .get_added_tokens_decoder()
+                    .get(&id)
+                    .is_some_and(|token| token.special)
+            };
+            if special {
                 bytes.insert(0, TokTrie::SPECIAL_TOKEN_MARKER);
             }
             pieces.push(bytes);
         }
-        let mut info = onnx_genai_llguidance::toktrie::TokRxInfo::new(
-            u32::try_from(count)?,
-            codec
+        let roles = toktrie_hf_tokenizers::DecodedTokenRoles {
+            tok_eos: codec
                 .eos_token_id()
                 .unwrap_or(onnx_genai_llguidance::toktrie::INVALID_TOKEN),
-        );
-        info.tok_bos = codec.bos_token_id();
-        return toktrie_hf_tokenizers::ByteTokenizer::from_tokenizer_with_vocabulary(tokenizer.as_ref().clone(),toktrie_hf_tokenizers::DecodedVocabulary{token_bytes:pieces,info}).context("prepare grammar from declared token bytes and explicit roles; restore a dense vocabulary and complete tokenizer metadata");
+            tok_bos: codec.bos_token_id(),
+            ..toktrie_hf_tokenizers::DecodedTokenRoles::default()
+        };
+        return toktrie_hf_tokenizers::ByteTokenizer::from_tokenizer_with_vocabulary(tokenizer.as_ref().clone(),toktrie_hf_tokenizers::DecodedVocabulary{ids: admitted.token_id_inventory().clone(),token_bytes:pieces,roles}).context("prepare grammar from declared token bytes and explicit roles; restore the actual ID inventory and complete tokenizer metadata");
     }
-    toktrie_hf_tokenizers::ByteTokenizer::from_tokenizer(tokenizer.as_ref().clone()).context("prepare grammar byte conversion from the actual loaded tokenizer; check declared decoder/normalizer support and caller resource/cancellation capacity")
+    toktrie_hf_tokenizers::ByteTokenizer::from_tokenizer_with_inventory(tokenizer.as_ref().clone(),admitted.token_id_inventory().clone()).context("prepare grammar byte conversion from the actual loaded tokenizer; check declared decoder/normalizer support and caller resource/cancellation capacity")
 }
 
 /// Return exact per-token byte pieces, retaining incomplete UTF-8 fragments.
@@ -671,8 +718,8 @@ pub fn token_pieces(tokenizer: &Tokenizer, ids: &[u32]) -> anyhow::Result<Vec<Ve
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    if let Some(codec) = tokenizer.inner().token_event_decode_contract() {
-        return ids.iter().map(|id|match codec.piece(*id,onnx_genai_ort::SpecialTokenVisibility::Preserve).map_err(anyhow::Error::msg)?{onnx_genai_ort::TokenEventPiece::Visible(bytes)=>Ok(bytes),onnx_genai_ort::TokenEventPiece::SkippedSpecial=>bail!("preserve-mode decoder suppressed token {id}; reload its declared token attributes")}).collect();
+    if tokenizer.inner().token_event_decode_contract().is_some() {
+        return ids.iter().map(|id|match declared_token_event_piece(tokenizer.inner(),*id,onnx_genai_ort::SpecialTokenVisibility::Preserve)?{onnx_genai_ort::TokenEventPiece::Visible(bytes)=>Ok(bytes),onnx_genai_ort::TokenEventPiece::SkippedSpecial=>bail!("preserve-mode decoder suppressed token {id}; reload its declared token attributes")}).collect();
     }
     let spellings =
         ids.iter()
@@ -707,22 +754,15 @@ pub fn token_pieces(tokenizer: &Tokenizer, ids: &[u32]) -> anyhow::Result<Vec<Ve
             }
         }).collect();
     }
-    let size = tokenizer.inner().get_vocab_size(true);
-    for (token, id) in tokenizer.inner().get_vocab(true) {
-        ensure!(
-            usize::try_from(id).is_ok_and(|id| id < size),
-            "byte piece conversion requires dense vocabulary ids; token {token:?} has id {id} outside the {size} vocabulary entries; repair tokenizer.json or disable the operation that requires lossless token bytes"
-        );
-    }
-    let vocabulary=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| grammar_byte_tokenizer(tokenizer.inner())))
+    let vocabulary=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| grammar_byte_tokenizer(tokenizer)))
         .map_err(|_| anyhow::anyhow!("byte piece conversion rejected invalid tokenizer codec data; repair tokenizer.json or disable the operation that requires lossless token bytes"))?
         .context("byte piece conversion cannot interpret the declared decoder; repair tokenizer.json or disable the operation that requires lossless token bytes")?
-        .token_bytes();
+        ;
     ids.iter().zip(spellings).map(|(id,spelling)| {
-        let bytes=vocabulary.get(usize::try_from(*id)?).with_context(|| format!("token id {id} has no byte vocabulary entry"))?;
+        let bytes=vocabulary.token_piece(*id)?;
         // The grammar adapter frames special tokens with a marker. Strip only
         // that exact marker+spelling frame, never an ordinary 0xff byte piece.
-        let bytes=if bytes.first()==Some(&TokTrie::SPECIAL_TOKEN_MARKER) && bytes.get(1..)==Some(spelling.as_bytes()) {&bytes[1..]} else {bytes.as_slice()};
+        let bytes=if bytes.first()==Some(&TokTrie::SPECIAL_TOKEN_MARKER) && bytes.get(1..)==Some(spelling.as_bytes()) {&bytes[1..]} else {bytes};
         if bytes.is_empty() && !spelling.is_empty() {
             bail!("token id {id} ({spelling:?}) has no lossless byte piece for the declared decoder; repair tokenizer.json or disable the operation that requires lossless token bytes");
         }
@@ -868,8 +908,11 @@ mod tests {
         )
         .unwrap();
         drop(root);
-        let vocabulary = grammar_byte_tokenizer(tokenizer.inner()).unwrap();
-        let bytes = vocabulary.token_bytes();
+        let vocabulary = grammar_byte_tokenizer(&tokenizer).unwrap();
+        let bytes = vocabulary
+            .projected_vocabulary(usize::try_from(vocabulary.inventory().extent()).unwrap())
+            .unwrap()
+            .token_bytes;
         let literal = tokenizer.token_id("▁label").unwrap();
         let unused = tokenizer.token_id("[EMPTY_274]").unwrap();
         assert_eq!(bytes[literal as usize], "▁label".as_bytes());
@@ -878,7 +921,14 @@ mod tests {
             assert_eq!(bytes[start + offset], spelling.as_bytes());
         }
         assert_eq!(bytes[1].first(), Some(&TokTrie::SPECIAL_TOKEN_MARKER));
-        assert_eq!(vocabulary.tokrx_info().tok_eos, 2);
+        assert_eq!(
+            vocabulary
+                .projected_vocabulary(usize::try_from(vocabulary.inventory().extent()).unwrap())
+                .unwrap()
+                .info
+                .tok_eos,
+            2
+        );
         let selected = [
             unused,
             literal,
@@ -913,10 +963,10 @@ mod tests {
             ("<0xabc>", (start + 2) as u32),
             ("▁label", literal),
         ] {
-            let constraint = crate::logits::LlguidanceConstraint::from_tokenizer_program(
+            let constraint = crate::logits::LlguidanceConstraint::from_tokenizer(
                 crate::logits::GrammarConstraintKind::Regex,
                 pattern,
-                tokenizer.inner(),
+                &tokenizer,
                 count,
                 Some(2),
                 &scope,
@@ -1393,5 +1443,334 @@ mod tests {
                     .contains("absent")
             );
         }
+    }
+}
+
+/// Compact occupied byte/role rows; empty payload is distinct from missing ID.
+#[derive(Clone)]
+pub(crate) struct TokenRows<T> {
+    ids: onnx_genai_ort::TokenIdInventory,
+    values: Vec<T>,
+    extent: usize,
+}
+impl<T> TokenRows<T> {
+    pub(crate) fn new(
+        ids: onnx_genai_ort::TokenIdInventory,
+        values: Vec<T>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            ids.len() == values.len(),
+            "token row count{} differs from actual occupied IDs{}",
+            values.len(),
+            ids.len()
+        );
+        let extent =
+            usize::try_from(ids.extent()).context("token ID extent exceeds Host indexing")?;
+        Ok(Self {
+            ids,
+            values,
+            extent,
+        })
+    }
+    pub(crate) fn inventory(&self) -> &onnx_genai_ort::TokenIdInventory {
+        &self.ids
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.extent
+    }
+    pub(crate) fn occupied_len(&self) -> usize {
+        self.values.len()
+    }
+    pub(crate) fn get(&self, id: usize) -> Option<&T> {
+        self.values.get(self.ids.position(u32::try_from(id).ok()?)?)
+    }
+    pub(crate) fn get_mut(&mut self, id: usize) -> Option<&mut T> {
+        let slot = self.ids.position(u32::try_from(id).ok()?)?;
+        self.values.get_mut(slot)
+    }
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (u32, &T)> {
+        self.ids.ids().iter().copied().zip(self.values.iter())
+    }
+    pub(crate) fn truncate(&mut self, width: usize) {
+        let count = self.ids.ids().partition_point(|id| (*id as usize) < width);
+        self.values.truncate(count);
+        self.ids =
+            onnx_genai_ort::TokenIdInventory::from_ids(self.ids.ids()[..count].iter().copied());
+        self.extent = width;
+    }
+}
+pub(crate) trait IntoTokenRows<T> {
+    fn into_token_rows(self) -> anyhow::Result<TokenRows<T>>;
+}
+impl<T> IntoTokenRows<T> for TokenRows<T> {
+    fn into_token_rows(self) -> anyhow::Result<TokenRows<T>> {
+        Ok(self)
+    }
+}
+impl<T> IntoTokenRows<T> for Vec<T> {
+    fn into_token_rows(self) -> anyhow::Result<TokenRows<T>> {
+        let extent = self.len();
+        ensure!(
+            extent <= u32::MAX as usize,
+            "dense token row count{extent} exceeds addressable generated token IDs; supply a bounded output inventory"
+        );
+        Ok(TokenRows {
+            ids: onnx_genai_ort::TokenIdInventory::from_ids((0..extent).map(|id| id as u32)),
+            values: self,
+            extent,
+        })
+    }
+}
+impl<T> std::ops::Index<usize> for TokenRows<T> {
+    type Output = T;
+    fn index(&self, id: usize) -> &T {
+        self.get(id)
+            .expect("token row ID was validated against actual inventory")
+    }
+}
+impl<T> std::ops::IndexMut<usize> for TokenRows<T> {
+    fn index_mut(&mut self, id: usize) -> &mut T {
+        self.get_mut(id)
+            .expect("token row ID was validated against actual inventory")
+    }
+}
+impl<'a, T> IntoIterator for &'a mut TokenRows<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.values.iter_mut()
+    }
+}
+#[cfg(test)]
+thread_local! {static TOKEN_ROWS_DENSE_EXPANSIONS:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};}
+#[cfg(test)]
+pub(crate) fn token_rows_dense_expansions() -> usize {
+    TOKEN_ROWS_DENSE_EXPANSIONS.with(std::cell::Cell::get)
+}
+impl TokenRows<Vec<u8>> {
+    pub(crate) fn dense_bytes(&self, width: usize) -> anyhow::Result<Vec<Vec<u8>>> {
+        #[cfg(test)]
+        TOKEN_ROWS_DENSE_EXPANSIONS.with(|calls| calls.set(calls.get() + 1));
+        let mut dense = Vec::new();
+        dense.try_reserve_exact(width)?;
+        dense.resize_with(width, Vec::new);
+        for (id, bytes) in self.rows().filter(|(id, _)| (*id as usize) < width) {
+            dense[id as usize] = bytes.clone();
+        }
+        Ok(dense)
+    }
+}
+#[cfg(test)]
+pub(crate) mod sparse_inventory_tests {
+    use super::*;
+    pub(crate) fn fixture(fallback: bool) -> Tokenizer {
+        let decoder = if fallback {
+            serde_json::json!({"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"}]})
+        } else {
+            serde_json::json!({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false})
+        };
+        let vocab = if fallback {
+            serde_json::json!({"[UNK]":0,"a":1,"<0xA9>":2,"[EOS]":3,"":4,"b":12,"<0xC3>":40})
+        } else {
+            serde_json::json!({"[UNK]":0,"a":1,"c":2,"[EOS]":3,"":4,"b":12,"z":40})
+        };
+        let document = serde_json::json!({"version":"1.0","truncation":null,"padding":null,"normalizer":null,"pre_tokenizer":{"type":"WhitespaceSplit"},"post_processor":null,"decoder":decoder,
+            "added_tokens":[{"id":3,"content":"[EOS]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}, {"id":12,"content":"b","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false}],
+            "model":{"type":"WordLevel","vocab":vocab,"unk_token":"[UNK]"}});
+        Tokenizer::from_json_bytes(
+            &serde_json::to_vec(&document).unwrap(),
+            "generic sparse byte inventory fixture",
+        )
+        .unwrap()
+    }
+    #[test]
+    fn sparse_byte_level_and_fallback_queries_preserve_original_ids_empty_tokens_and_fragments()
+    -> anyhow::Result<()> {
+        for fallback in [false, true] {
+            let tokenizer = fixture(fallback);
+            assert_eq!(
+                tokenizer.token_id_inventory().ids(),
+                &[0, 1, 2, 3, 4, 12, 40]
+            );
+            assert_eq!(tokenizer.encode("b")?, [12]);
+            assert_eq!(
+                token_pieces(&tokenizer, &[1, 12, 4])?,
+                [b"a".to_vec(), b"b".to_vec(), Vec::new()]
+            );
+            assert!(token_pieces(&tokenizer, &[5]).is_err());
+            let byte = grammar_byte_tokenizer(&tokenizer)?;
+            assert_eq!(byte.inventory().len(), 7);
+            assert_eq!(byte.token_piece(12)?, b"b");
+            assert_eq!(byte.token_piece(4)?, b"");
+            assert!(byte.token_piece(5).is_err());
+            let projected = byte.projected_vocabulary(41)?;
+            assert!(projected.ids.contains(40));
+            assert!(!projected.ids.contains(5));
+            assert!(projected.ids.contains(4));
+            assert_eq!(projected.token_bytes[4], Vec::<u8>::new());
+            if fallback {
+                assert_eq!(
+                    token_pieces(&tokenizer, &[40, 2])?,
+                    [vec![0xc3], vec![0xa9]]
+                );
+                assert_eq!(token_pieces(&tokenizer, &[40, 2])?.concat(), "é".as_bytes());
+            }
+            let contract = crate::byte_stream::ByteStreamContract::resolve(
+                &tokenizer,
+                SpecialTokenHandling::Preserve,
+            )?
+            .context("actual byte-stream catalogue")?;
+            assert_eq!(contract.pieces.occupied_len(), 7);
+            assert!(contract.pieces.get(40).is_some());
+            assert!(contract.pieces.get(5).is_none());
+            if fallback {
+                let generated = crate::byte_stream::ByteStreamContract::resolve(
+                    &tokenizer,
+                    SpecialTokenHandling::Preserve,
+                )?
+                .context("independent output catalogue")?
+                .restrict_output_vocabulary(
+                    crate::pipeline::token_policy::SelectionVocabulary::fixed(41)?,
+                )?;
+                let mut state = generated.new_state();
+                let mut published = Vec::new();
+                for id in [40usize, 2] {
+                    published.extend_from_slice(
+                        state
+                            .step(&generated.pieces[id], generated.kinds[id], 4096)?
+                            .as_ref(),
+                    );
+                }
+                published.extend(state.finish(4096)?);
+                assert_eq!(
+                    published,
+                    "é".as_bytes(),
+                    "sparse high generated fallback fragments survive incremental publication"
+                );
+            }
+            let output = contract.restrict_output_vocabulary(
+                crate::pipeline::token_policy::SelectionVocabulary::fixed(7)?,
+            )?;
+            assert_eq!(output.pieces.inventory().ids(), &[0, 1, 2, 3, 4]);
+            assert_eq!(
+                tokenizer.encode("b")?,
+                [12],
+                "output projection never crops prompt tokenizer"
+            );
+        }
+        let mut document = serde_json::to_value(fixture(false).inner())?;
+        document["model"]["vocab"]
+            .as_object_mut()
+            .unwrap()
+            .remove("z");
+        document["model"]["vocab"]["<eos>"] = serde_json::json!(40);
+        document["added_tokens"].as_array_mut().unwrap().push(serde_json::json!({"id":40,"content":"<eos>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}));
+        let high_special = Tokenizer::from_json_bytes(
+            &serde_json::to_vec(&document)?,
+            "high sparse declared special",
+        )?;
+        assert_eq!(token_pieces(&high_special, &[40])?, [b"<eos>".to_vec()]);
+        let bytes = grammar_byte_tokenizer(&high_special)?;
+        assert_eq!(bytes.projected_vocabulary(41)?.info.tok_eos, 40);
+        assert_eq!(
+            bytes.projected_vocabulary(7)?.info.tok_eos,
+            onnx_genai_llguidance::toktrie::INVALID_TOKEN
+        );
+        Ok(())
+    }
+    #[test]
+    fn sparse_byte_fallback_actual_grammar_accepts_high_id_sequence_and_excludes_holes()
+    -> anyhow::Result<()> {
+        use crate::TokenCandidate;
+        use crate::logits::{GrammarConstraintKind, LlguidanceConstraint, ProcessorContext};
+        use crate::token_candidate::ConstraintMaskTestExt as _;
+        let tokenizer = fixture(true);
+        let scope = crate::ProcessorAllocationScope::standalone(16 * 1024 * 1024);
+        let candidates = (0..41)
+            .map(|id| TokenCandidate {
+                token_id: id,
+                text: "",
+                is_eos: id == 3,
+            })
+            .collect::<Vec<_>>();
+        let grammar = LlguidanceConstraint::from_tokenizer(
+            GrammarConstraintKind::Lark,
+            "start: <[40]> <[2]>",
+            &tokenizer,
+            41,
+            Some(3),
+            &scope,
+            16,
+        )?;
+        let first = grammar.mask_owned_for_test(&ProcessorContext::default(), &candidates)?;
+        assert!(first[40]);
+        assert!(!first[5]);
+        assert!(!first[4]);
+        let mut next = ProcessorContext::default();
+        let history = [40];
+        next.generated_tokens = &history;
+        let second = grammar.mask_owned_for_test(&next, &candidates)?;
+        assert!(second[2]);
+        assert!(!second[5]);
+        let empty = LlguidanceConstraint::from_tokenizer(
+            GrammarConstraintKind::Lark,
+            "start: <[4]>",
+            &tokenizer,
+            41,
+            Some(3),
+            &scope,
+            16,
+        )?;
+        assert!(
+            empty.mask_owned_for_test(&ProcessorContext::default(), &candidates)?[4],
+            "real empty byte token is not an absent ID"
+        );
+        for rule in ["start: <[5]>", "start: <[40]>"] {
+            let width = if rule.contains("40") { 7 } else { 41 };
+            assert!(
+                LlguidanceConstraint::from_tokenizer(
+                    GrammarConstraintKind::Lark,
+                    rule,
+                    &tokenizer,
+                    width,
+                    Some(3),
+                    &scope,
+                    16
+                )
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn sparse_actual_selection_masks_high_logit_holes_but_keeps_empty_and_high_defined_ids()
+    -> anyhow::Result<()> {
+        let tokenizer = fixture(false);
+        let scope = crate::ProcessorAllocationScope::standalone(1024 * 1024);
+        let chain = crate::logits::ProcessorChain::new(scope).with_sampling_vocabulary(
+            Some(crate::pipeline::token_policy::SelectionVocabulary::dynamic(
+                41,
+            )?),
+            Some(tokenizer.token_id_inventory().clone()),
+        )?;
+        let mut first = vec![0.; 7];
+        first[5] = 100.;
+        first[4] = 10.;
+        chain.process(&mut first, &crate::logits::ProcessorContext::default())?;
+        assert_eq!(
+            crate::sampling::sample_greedy(&first),
+            4,
+            "defined empty piece remains sampleable; hole5 never wins"
+        );
+        let mut later = vec![0.; 41];
+        later[39] = 100.;
+        later[40] = 10.;
+        chain.process(&mut later, &crate::logits::ProcessorContext::default())?;
+        assert_eq!(
+            crate::sampling::sample_greedy(&later),
+            40,
+            "current row7 never narrows admitted dynamic future41"
+        );
+        Ok(())
     }
 }

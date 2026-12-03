@@ -102,7 +102,7 @@ fn numeric_admission_bytes(
     let before = scope.memory_governor().used(Tier::Host);
     let manager = engine.governor.process_memory_manager();
     let process_before = manager.process_used(Tier::Host);
-    let probe = crate::decode_loop::ProbabilitySnapshot::capture(options, &row, &scope)?
+    let probe = crate::decode_loop::ProbabilitySnapshot::capture(options, &row, &scope, None)?
         .context("fixture must request numeric probabilities")?;
     let bytes = scope
         .memory_governor()

@@ -447,8 +447,12 @@ pub(crate) fn select_and_commit_step<B: DecodeLoopBackend + ?Sized>(
             let mut logits = forward
                 .logits
                 .context("a forward pass produced neither a device token nor host logits")?;
-            let probabilities =
-                ProbabilitySnapshot::capture(options, &logits, &state.allocation_scope)?;
+            let probabilities = ProbabilitySnapshot::capture(
+                options,
+                &logits,
+                &state.allocation_scope,
+                chain.defined_token_ids(),
+            )?;
             let token_id = {
                 let _span = onnx_genai_ort::prof_span!("loop.sampling");
                 // Prepare every Host processor before committing the preview
@@ -751,6 +755,7 @@ pub(crate) fn finish_result(
 /// mutates its own logits; the selected token is scored against this snapshot.
 pub(crate) struct ProbabilitySnapshot {
     model: Option<LogitsRow>,
+    defined_token_ids: Option<onnx_genai_ort::TokenIdInventory>,
     workspace: ProbabilityWorkspace,
 }
 
@@ -807,7 +812,18 @@ impl ProbabilityWorkspace {
             top,
         })
     }
-    fn score(mut self, logits: &[f32], token: TokenId) -> anyhow::Result<TokenLogprob> {
+    fn score(
+        mut self,
+        logits: &[f32],
+        token: TokenId,
+        defined_token_ids: Option<&onnx_genai_ort::TokenIdInventory>,
+    ) -> anyhow::Result<TokenLogprob> {
+        anyhow::ensure!(
+            (token as usize) < logits.len()
+                && defined_token_ids.is_none_or(|ids| ids.contains(token)),
+            "probability selected token ID {token} is undefined or outside the actual {}-entry output row; retain the same admitted sampling inventory through selection",
+            logits.len()
+        );
         self.ids.as_mut_slice()[0] = token;
         let Some(mut ranked) = self.ranked.take() else {
             self.ids.as_mut_slice()[1] = token;
@@ -843,7 +859,9 @@ impl ProbabilityWorkspace {
         self.scores.as_mut_slice()[0] = selected;
         let mut count = 0;
         for (index, value) in logits.iter().enumerate() {
-            if value.is_finite() || *value == f32::NEG_INFINITY {
+            if (value.is_finite() || *value == f32::NEG_INFINITY)
+                && defined_token_ids.is_none_or(|ids| ids.contains(index as TokenId))
+            {
                 ranked.as_mut_slice()[count] = index as TokenId;
                 count += 1;
             }
@@ -867,6 +885,7 @@ impl ProbabilitySnapshot {
         options: &GenerateOptions,
         logits: &LogitsRow,
         scope: &crate::ProcessorAllocationScope,
+        defined_token_ids: Option<&onnx_genai_ort::TokenIdInventory>,
     ) -> anyhow::Result<Option<Self>> {
         let Some(top) = options.top_logprobs else {
             return Ok(None);
@@ -877,15 +896,22 @@ impl ProbabilitySnapshot {
         let model = (options.logprob_source == crate::config::LogprobSource::Model)
             .then(|| logits.try_clone())
             .transpose()?;
-        Ok(Some(Self { model, workspace }))
+        Ok(Some(Self {
+            model,
+            workspace,
+            defined_token_ids: defined_token_ids.cloned(),
+        }))
     }
     pub(crate) fn for_token(
         self,
         processed: &[f32],
         token: TokenId,
     ) -> anyhow::Result<TokenLogprob> {
-        self.workspace
-            .score(self.model.as_deref().unwrap_or(processed), token)
+        self.workspace.score(
+            self.model.as_deref().unwrap_or(processed),
+            token,
+            self.defined_token_ids.as_ref(),
+        )
     }
 }
 
@@ -896,7 +922,7 @@ pub(crate) fn logprob_for_token(
     token: TokenId,
     top: usize,
 ) -> anyhow::Result<TokenLogprob> {
-    ProbabilityWorkspace::prepare(scope, logits.len(), top, false)?.score(logits, token)
+    ProbabilityWorkspace::prepare(scope, logits.len(), top, false)?.score(logits, token, None)
 }
 
 pub(crate) fn reached_context_limit(
@@ -971,7 +997,7 @@ mod tests {
                 top_logprobs: Some(1),
                 ..Default::default()
             };
-            let error = super::ProbabilitySnapshot::capture(&options, &logits, &scope)
+            let error = super::ProbabilitySnapshot::capture(&options, &logits, &scope, None)
                 .err()
                 .expect("IDs, scores, or ranking must refuse at the actual selected boundary");
             assert!(
@@ -1009,7 +1035,7 @@ mod tests {
             assert_eq!(manager.process_used(Tier::Host), 4);
             assert_eq!(memory.retained_bytes(), 0);
             assert_eq!(old.as_slice(), &[7]);
-            let prepared = super::ProbabilitySnapshot::capture(&options, &logits, &scope)?
+            let prepared = super::ProbabilitySnapshot::capture(&options, &logits, &scope, None)?
                 .expect("retry fits");
             assert_eq!(books.used(Tier::Host), 44);
             let record = prepared.for_token(&logits, 0)?;
@@ -1057,7 +1083,7 @@ mod tests {
             ..Default::default()
         };
         let pressure = scope.reserve_external(32, crate::ProcessorAllocationRole::Scratch)?;
-        let failure = super::ProbabilitySnapshot::capture(&options, &logits, &scope)
+        let failure = super::ProbabilitySnapshot::capture(&options, &logits, &scope, None)
             .err()
             .expect("output arrays fit, but the real ranking allocation must refuse");
         assert!(
@@ -1070,7 +1096,8 @@ mod tests {
             "partial output admission must refund on failure"
         );
         drop(pressure);
-        let prepared = super::ProbabilitySnapshot::capture(&options, &logits, &scope)?.unwrap();
+        let prepared =
+            super::ProbabilitySnapshot::capture(&options, &logits, &scope, None)?.unwrap();
         assert_eq!(
             scope.memory_governor().used(Tier::Host),
             40,
@@ -1119,7 +1146,8 @@ mod tests {
             top_logprobs: Some(1),
             ..Default::default()
         };
-        let prepared = super::ProbabilitySnapshot::capture(&options, &logits, &scope)?.unwrap();
+        let prepared =
+            super::ProbabilitySnapshot::capture(&options, &logits, &scope, None)?.unwrap();
         let actual = prepared.for_token(&logits, 2)?;
         let expected_score = -(1.0_f32 + (-1.0_f32).exp() + (-2.0_f32).exp()).ln();
         assert!((actual.logprob() - expected_score).abs() < 1e-6);
@@ -1134,11 +1162,127 @@ mod tests {
             greedy: true,
             ..Default::default()
         };
-        let point = super::ProbabilitySnapshot::capture(&options, &logits, &scope)?
+        let point = super::ProbabilitySnapshot::capture(&options, &logits, &scope, None)?
             .unwrap()
             .for_token(&logits, 2)?;
         assert_eq!(point.logprob(), 0.);
         assert_eq!(point.top().iter().collect::<Vec<_>>(), [(2, 0.)]);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_high_id_probability_reports_filter_holes_preserve_model_mass_and_funded_seeded_retry()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        let tokenizer = onnx_genai_ort::Tokenizer::from_json_bytes(
+            &serde_json::to_vec(&serde_json::json!({
+                "version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{"type":"Fuse"},
+                "model":{"type":"WordLevel","vocab":{"<unk>":0,"one":1,"two":2,"":4,"input":12,"forty":40},"unk_token":"<unk>"}
+            }))?,
+            "sparse probability fixture",
+        )?;
+        let inventory = tokenizer.token_id_inventory().clone();
+        assert_eq!(tokenizer.inner().id_to_token(39), None);
+        assert_eq!(tokenizer.decode(&[40])?, "forty");
+        assert_eq!(tokenizer.decode(&[4])?, "");
+        let mut raw = vec![f32::NEG_INFINITY; 41];
+        raw[0] = 1.;
+        raw[40] = 2.;
+        raw[39] = 9.;
+        let model = LogitsRow::from_host_row(raw.clone());
+        let options = crate::GenerateOptions {
+            top_logprobs: Some(41),
+            logprob_source: crate::LogprobSource::Model,
+            seed: Some(71),
+            ..Default::default()
+        };
+        let low = crate::ProcessorAllocationScope::standalone(1);
+        let mut rng = crate::sampling::SamplingRng::new(options.seed);
+        let mut untouched_rng = rng.clone();
+        assert!(
+            super::ProbabilitySnapshot::capture(&options, &model, &low, Some(&inventory)).is_err()
+        );
+        assert_eq!(low.memory_governor().used(Tier::Host), 0);
+        assert_eq!(
+            rng.value_for(&options),
+            untouched_rng.value_for(&options),
+            "failed capture must precede RNG consumption"
+        );
+        let scope = crate::ProcessorAllocationScope::standalone(64 * 1024);
+        let chain = crate::ProcessorChain::new(scope.clone()).with_sampling_vocabulary(
+            Some(crate::pipeline::token_policy::SelectionVocabulary::fixed(
+                41,
+            )?),
+            Some(inventory.clone()),
+        )?;
+        let captured = super::ProbabilitySnapshot::capture(
+            &options,
+            &model,
+            &scope,
+            chain.defined_token_ids(),
+        )?
+        .unwrap();
+        let mut processed = raw.clone();
+        chain.process(&mut processed, &crate::ProcessorContext::default())?;
+        assert_eq!(processed[39], f32::NEG_INFINITY);
+        assert_eq!(processed[40], 2.);
+        let report = captured.for_token(&processed, 40)?;
+        let raw_lse = 9. + (1. + (-7.0_f32).exp() + (-8.0_f32).exp()).ln();
+        assert!((report.logprob() - (2. - raw_lse)).abs() < 1e-6);
+        let ids = report.top().iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids.len(), 6);
+        assert!(ids.contains(&40));
+        assert!(ids.iter().all(|id| inventory.contains(*id)));
+        assert_eq!(ids.iter().filter(|id| **id == 40).count(), 1);
+        for id in ids {
+            assert!(tokenizer.inner().id_to_token(id).is_some());
+            let _actual_piece = tokenizer.decode(&[id])?;
+        }
+        drop(report);
+        let processed_options = crate::GenerateOptions {
+            logprob_source: crate::LogprobSource::Processed,
+            ..options.clone()
+        };
+        let report = super::ProbabilitySnapshot::capture(
+            &processed_options,
+            &model,
+            &scope,
+            chain.defined_token_ids(),
+        )?
+        .unwrap()
+        .for_token(&processed, 40)?;
+        let expected = -(1. + (-1.0_f32).exp()).ln();
+        assert!((report.logprob() - expected).abs() < 1e-6);
+        assert!(report.top().iter().all(|(id, _)| inventory.contains(id)));
+        drop(report);
+        let invalid = super::ProbabilitySnapshot::capture(
+            &options,
+            &model,
+            &scope,
+            chain.defined_token_ids(),
+        )?
+        .unwrap()
+        .for_token(&processed, 39);
+        assert!(invalid.is_err());
+        drop(invalid);
+        assert_eq!(scope.memory_governor().used(Tier::Host), 0);
+        let mut first = crate::sampling::SamplingRng::new(options.seed);
+        let mut retry = crate::sampling::SamplingRng::new(options.seed);
+        let mut a = raw.clone();
+        let mut b = raw;
+        let context = crate::ProcessorContext::default();
+        let selected = crate::processors::select_next_token_with_rng(
+            &mut a, &context, &options, &chain, &mut first,
+        )?;
+        assert_eq!(
+            selected,
+            crate::processors::select_next_token_with_rng(
+                &mut b, &context, &options, &chain, &mut retry
+            )?
+        );
+        assert!(inventory.contains(selected));
+        assert_eq!(first.value_for(&options), retry.value_for(&options));
+        assert_eq!(scope.memory_governor().used(Tier::Host), 0);
         Ok(())
     }
 
@@ -1151,7 +1295,7 @@ mod tests {
             logprob_source: crate::LogprobSource::Model,
             ..Default::default()
         };
-        let snapshot = super::ProbabilitySnapshot::capture(&options, &model, &scope)
+        let snapshot = super::ProbabilitySnapshot::capture(&options, &model, &scope, None)
             .unwrap()
             .unwrap();
         let processed = vec![1000.0, f32::NEG_INFINITY, f32::NEG_INFINITY];
@@ -1170,9 +1314,10 @@ mod tests {
             logprob_source: crate::LogprobSource::Processed,
             ..options.clone()
         };
-        let snapshot = super::ProbabilitySnapshot::capture(&processed_options, &model, &scope)
-            .unwrap()
-            .unwrap();
+        let snapshot =
+            super::ProbabilitySnapshot::capture(&processed_options, &model, &scope, None)
+                .unwrap()
+                .unwrap();
         assert!(snapshot.model.is_none());
         assert_eq!(snapshot.for_token(&processed, 0).unwrap().logprob(), 0.0);
         let disabled = crate::GenerateOptions {
@@ -1180,7 +1325,7 @@ mod tests {
             ..options
         };
         assert!(
-            super::ProbabilitySnapshot::capture(&disabled, &model, &scope)
+            super::ProbabilitySnapshot::capture(&disabled, &model, &scope, None)
                 .unwrap()
                 .is_none()
         );
@@ -1607,7 +1752,8 @@ mod tests {
             ..Default::default()
         };
         let scope = crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024);
-        let chain = build_processor_chain(&options, Some(&tokenizer), false, None, scope.clone())?;
+        let chain =
+            build_processor_chain(&options, Some(&tokenizer), false, None, scope.clone(), None)?;
         let mut state = DecodeLoopState::new(0, None, Some(1), scope);
         let before = crate::canonical_decode_bound::bound_lookup_count();
         for _ in 0..128 {
@@ -1662,6 +1808,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )?;
         let mut state = DecodeLoopState::new(
             0,
@@ -1737,6 +1884,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )?;
         let tokenizer = tokenizer()?;
 
@@ -1807,6 +1955,7 @@ mod tests {
                 false,
                 None,
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                None,
             )?;
             let mut backend = MockBackend::with_logits(
                 false,
@@ -1874,6 +2023,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )?;
         let tokenizer = tokenizer()?;
 
@@ -1955,6 +2105,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )?;
         let tokenizer = tokenizer()?;
 
@@ -2002,6 +2153,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )?;
         assert!(chain.is_empty());
         let tokenizer = tokenizer()?;
@@ -2113,6 +2265,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )?;
         let mut backend =
             MockBackend::with_logits(false, SampledOutcome::HardError, logits_for_tokens(&tokens));
@@ -2176,6 +2329,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )?;
         let mut backend =
             MockBackend::with_logits(false, SampledOutcome::HardError, logits_for_tokens(&tokens));
@@ -2233,6 +2387,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )?;
         let mut backend =
             MockBackend::with_logits(false, SampledOutcome::HardError, logits_for_tokens(&tokens));

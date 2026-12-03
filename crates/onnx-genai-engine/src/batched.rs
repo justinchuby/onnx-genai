@@ -234,6 +234,7 @@ impl BatchingCapability {
 pub struct ContinuousBatchManager<'a> {
     decode: Box<dyn BatchedDecodeSession<'a> + 'a>,
     tokenizer: &'a Tokenizer,
+    vocabulary: crate::pipeline::token_policy::SelectionVocabulary,
     allocation_scope: crate::ProcessorAllocationScope,
     /// Every token id this model ends on, resolved once when the manager is
     /// built. Held here because the manager cannot reach the package's workflow
@@ -368,11 +369,16 @@ impl BatchOccupancy {
 }
 
 impl<'a> ContinuousBatchManager<'a> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one private row constructor explicitly binds decode, tokenizer, sampled domain, options and allocation authority"
+    )]
     fn new(
         mut decode: Box<dyn BatchedDecodeSession<'a> + 'a>,
         tokenizer: &'a Tokenizer,
         end_tokens: crate::engine::EndTokenPolicy,
         metadata_max_context: Option<usize>,
+        declared_output_width: Option<usize>,
         max_batch: usize,
         runtime: Rc<WorkflowRuntime>,
         allocation_scope: crate::ProcessorAllocationScope,
@@ -392,9 +398,15 @@ impl<'a> ContinuousBatchManager<'a> {
                 .map_err(|e| anyhow::anyhow!("Failed to initialize continuous row {row}: {e}"))?;
         }
         let static_max_len = decode.max_len();
+        let vocabulary = crate::pipeline::token_policy::SelectionVocabulary::for_workflow(
+            runtime.workflow_spec(),
+            tokenizer,
+            declared_output_width,
+        )?;
         Ok(Self {
             decode,
             tokenizer,
+            vocabulary,
             allocation_scope,
             end_tokens,
             metadata_max_context,
@@ -460,6 +472,7 @@ impl<'a> ContinuousBatchManager<'a> {
             false,
             preparation.clone(),
             self.allocation_scope.clone(),
+            Some(self.vocabulary),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
         chain.bind_publication_preparation(preparation);
@@ -1125,6 +1138,7 @@ impl<'a> ContinuousBatchManager<'a> {
                     &row.options,
                     &logits,
                     row.chain.allocation_scope(),
+                    row.chain.defined_token_ids(),
                 )?;
                 let token_id = select_next_token_with_rng(
                     logits.try_mut()?,
@@ -1705,6 +1719,13 @@ impl Engine {
                 tokenizer,
                 end_tokens,
                 metadata_max_context,
+                self.metadata
+                    .model
+                    .as_ref()
+                    .and_then(|model| model.vocab_size)
+                    .map(usize::try_from)
+                    .transpose()
+                    .context("declared batch output vocabulary is not addressable")?,
                 max_batch,
                 runtime,
                 allocation_scope.clone(),
@@ -1802,6 +1823,13 @@ impl Engine {
             )?,
             end_tokens,
             metadata_max_context,
+            self.metadata
+                .model
+                .as_ref()
+                .and_then(|model| model.vocab_size)
+                .map(usize::try_from)
+                .transpose()
+                .context("declared batch output vocabulary is not addressable")?,
             max_batch,
             runtime,
             allocation_scope.clone(),
@@ -2630,6 +2658,7 @@ mod tests {
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
             None,
+            None,
             1,
             batch_runtime(),
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
@@ -2668,6 +2697,7 @@ mod tests {
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
             None,
+            None,
             1,
             batch_runtime(),
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
@@ -2692,6 +2722,7 @@ mod tests {
             Box::new(RejectAssignDecode),
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
+            None,
             None,
             1,
             batch_runtime(),
@@ -2934,6 +2965,7 @@ mod tests {
                 &tokenizer,
                 crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
                 None,
+                None,
                 1,
                 batch_runtime(),
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
@@ -3017,6 +3049,7 @@ mod tests {
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
             None,
+            None,
             4,
             batch_runtime(),
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
@@ -3073,6 +3106,7 @@ mod tests {
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
             None,
+            None,
             2,
             batch_runtime(),
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
@@ -3102,6 +3136,7 @@ mod tests {
             )),
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
+            None,
             None,
             1,
             batch_runtime(),
@@ -3159,6 +3194,7 @@ mod tests {
             )),
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
+            None,
             None,
             2,
             batch_runtime(),
@@ -3245,6 +3281,7 @@ mod tests {
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
             None,
+            None,
             1,
             batch_runtime(),
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
@@ -3325,6 +3362,7 @@ mod tests {
             )),
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
+            None,
             None,
             2,
             batch_runtime(),
@@ -3410,6 +3448,7 @@ mod tests {
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None)?,
             None,
+            None,
             1,
             batch_runtime(),
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
@@ -3492,6 +3531,7 @@ mod tests {
             &tokenizer,
             crate::engine::EndTokenPolicy::new(vec![unreachable, stop], None).unwrap(),
             None,
+            None,
             1,
             batch_runtime(),
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
@@ -3552,6 +3592,7 @@ mod tests {
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
             None,
+            None,
             3,
             batch_runtime(),
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
@@ -3561,6 +3602,7 @@ mod tests {
             Box::new(ScriptedBatchDecode::new(logits(), vocab, false)),
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
+            None,
             None,
             3,
             batch_runtime(),
@@ -3637,6 +3679,7 @@ mod tests {
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
             None,
+            None,
             3,
             batch_runtime(),
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
@@ -3679,6 +3722,7 @@ mod tests {
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
             None,
+            None,
             8,
             batch_runtime(),
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
@@ -3709,6 +3753,7 @@ mod tests {
             Box::new(decode),
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
+            None,
             None,
             3,
             batch_runtime(),
@@ -3747,6 +3792,7 @@ mod tests {
             Box::new(decode),
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
+            None,
             None,
             2,
             batch_runtime(),
@@ -3792,6 +3838,7 @@ mod tests {
             Box::new(AcceptAssignDecode),
             &tokenizer,
             crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
+            None,
             None,
             1,
             batch_runtime(),

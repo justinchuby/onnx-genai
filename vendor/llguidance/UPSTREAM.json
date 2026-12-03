@@ -6,7 +6,8 @@
   "modified_files": [
     "src/json/compiler.rs",
     "src/lib.rs",
-    "src/grammar_builder.rs"
+    "src/grammar_builder.rs",
+    "src/earley/lexerspec.rs"
   ],
   "upstream_file_sha256": {
     ".cargo_vcs_info.json": "1d7a806fb68eb75a4e5286a7f63ae5bd1f8c8b4254e9ed97fcf28609bac392a1",
@@ -84,7 +85,8 @@
   "patched_file_sha256": {
     "src/json/compiler.rs": "cbf71f94598c7bf253d55a104a91ef78ff7a58d9a1dc5f18b0a41df71144a3b2",
     "src/lib.rs": "6f8e8f8fbcd1104bb047fd878fc88877ba3df58dca2e5b0a960c08f69696c662",
-    "src/grammar_builder.rs": "f65bb07cf49ad8463d9d4b6ff98b5a6b16dd3f5aec7423c0003c5fdf530e6847"
+    "src/grammar_builder.rs": "f65bb07cf49ad8463d9d4b6ff98b5a6b16dd3f5aec7423c0003c5fdf530e6847",
+    "src/earley/lexerspec.rs": "31edeff900bc6cff14bfd1c93db2249b483aef732e5b1d71d9848ec27b647455"
   },
   "omitted_files": {
     "Cargo.toml.orig": "Generated registry manifest copy is reserved by Cargo packaging; original hash retained here."

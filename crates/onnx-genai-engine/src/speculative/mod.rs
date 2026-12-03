@@ -2653,6 +2653,7 @@ impl Engine {
                 options,
                 &target_logits[idx],
                 chain.allocation_scope(),
+                chain.defined_token_ids(),
             )?;
             let target_token = select_next_token_with_rng(
                 target_logits[idx].try_mut()?,
@@ -2749,6 +2750,7 @@ impl Engine {
                     .last()
                     .context("target verification did not produce next-token logits")?,
                 chain.allocation_scope(),
+                chain.defined_token_ids(),
             )?;
             let token = select_next_token_with_rng(
                 target_logits

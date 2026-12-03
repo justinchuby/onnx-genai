@@ -45,6 +45,37 @@ pub struct RealtimeOutput {
     pub output_tokens: usize,
 }
 
+/// Native realtime text-resource policy, shared by constraint preparation and
+/// canonical publication. This is an nxrt operator API, not a llama.cpp wire
+/// session.update extension. None keeps the existing finite decoder defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RealtimeTextResources {
+    pub output_bytes: std::num::NonZeroUsize,
+    pub decoder_workspace_bytes: Option<std::num::NonZeroUsize>,
+    pub decoder_program_bytes: Option<std::num::NonZeroUsize>,
+}
+impl Default for RealtimeTextResources {
+    fn default() -> Self {
+        Self {
+            output_bytes: std::num::NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
+            decoder_workspace_bytes: None,
+            decoder_program_bytes: None,
+        }
+    }
+}
+impl RealtimeTextResources {
+    fn options(self) -> GenerateOptions {
+        GenerateOptions {
+            max_constraint_bytes: self.output_bytes.get(),
+            max_decoder_workspace_bytes: self
+                .decoder_workspace_bytes
+                .map(std::num::NonZeroUsize::get),
+            max_decoder_program_bytes: self.decoder_program_bytes.map(std::num::NonZeroUsize::get),
+            ..Default::default()
+        }
+    }
+}
+
 /// Exclusive engine borrow and native session lifetime are the same lifetime.
 /// Neither transport IDs nor clients can forge this session authority.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,6 +88,7 @@ pub struct RealtimeSession<'a> {
     id: SessionId,
     contract: RealtimeContract,
     health: SessionHealth,
+    text_resources: RealtimeTextResources,
     grammar: Option<RealtimeGrammar>,
 }
 
@@ -190,6 +222,7 @@ impl Engine {
         &mut self,
         mode: RealtimeMode,
         initial_tokens: &[u32],
+        text_resources: RealtimeTextResources,
         control: crate::GenerationControl,
     ) -> anyhow::Result<(RealtimeSession<'_>, RealtimeOutput)> {
         let contract = realtime_contract(self.metadata()).map_err(anyhow::Error::msg)?
@@ -207,6 +240,7 @@ impl Engine {
             id,
             contract,
             health: SessionHealth::Ready,
+            text_resources,
             grammar: None,
         };
         let operation = match mode {
@@ -231,7 +265,6 @@ impl RealtimeSession<'_> {
     pub fn prepare_text_decoder(
         &self,
         preserved: &std::collections::BTreeSet<u32>,
-        max_bytes: std::num::NonZeroUsize,
     ) -> anyhow::Result<crate::tokenization::TokenTextDecoder> {
         let tokenizer = self
             .engine
@@ -239,9 +272,9 @@ impl RealtimeSession<'_> {
             .package_tokenizer()
             .context("realtime text output requires the admitted package tokenizer")?;
         let options = GenerateOptions {
-            max_constraint_bytes: max_bytes.get(),
+            max_new_tokens: usize::MAX,
             preserved_tokens: preserved.clone(),
-            ..Default::default()
+            ..self.text_resources.options()
         };
         let scope = self.engine.processor_allocation_scope()?;
         let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
@@ -250,7 +283,7 @@ impl RealtimeSession<'_> {
         .map_err(crate::ProcessorConfigurationError::classify)?;
         let mut decoder =
             crate::tokenization::TokenTextDecoder::with_preserved_tokens(preserved, &scope);
-        decoder.set_byte_limit(max_bytes.get())?;
+        decoder.set_byte_limit(self.text_resources.output_bytes.get())?;
         if let Some(prepared) = preparation {
             decoder.bind_preparation(prepared);
         }
@@ -270,14 +303,32 @@ impl RealtimeSession<'_> {
                 self.contract.profile()
             );
             let tokenizer = self.engine.workflow_runtime().package_tokenizer().context("realtime constrained sampling requires the workflow package tokenizer; declare and load its tokenizer artifact")?;
-            let endings = self.contract.ending_tokens().to_vec();
+            let vocabulary =
+                crate::pipeline::token_policy::SelectionVocabulary::for_declared_width(
+                    tokenizer,
+                    self.engine
+                        .metadata()
+                        .model
+                        .as_ref()
+                        .and_then(|model| model.vocab_size)
+                        .map(usize::try_from)
+                        .transpose()
+                        .context("declared realtime model output vocabulary is not addressable")?,
+                )?;
+            let endings = self
+                .contract
+                .ending_tokens()
+                .iter()
+                .copied()
+                .filter(|id| (*id as usize) < vocabulary.preparation_width())
+                .collect::<Vec<_>>();
             let mut options = GenerateOptions {
                 max_new_tokens: usize::MAX,
                 greedy: true,
                 constraint: Some(constraint),
                 eos_token_id: endings.first().copied(),
                 eos_token_ids: endings.clone(),
-                ..Default::default()
+                ..self.text_resources.options()
             };
             if let Some(declaration) = self
                 .engine
@@ -317,7 +368,9 @@ impl RealtimeSession<'_> {
                         &options.effective_preserved_tokens(),
                         decoder.clone(),
                         options.max_new_tokens,
-                    ),
+                    )
+                    .with_search_workspace(options.max_decoder_workspace_bytes)?
+                    .with_sampling_vocabulary(vocabulary)?,
                 )
             };
             let json = |schema: &serde_json::Value, prefix: &str| {
@@ -332,7 +385,9 @@ impl RealtimeSession<'_> {
                         &options.effective_preserved_tokens(),
                         decoder.clone(),
                         options.max_new_tokens,
-                    ),
+                    )
+                    .with_search_workspace(options.max_decoder_workspace_bytes)?
+                    .with_sampling_vocabulary(vocabulary)?,
                 )
             };
             let logical = match options.constraint.as_ref() {
@@ -348,7 +403,9 @@ impl RealtimeSession<'_> {
                             &options.effective_preserved_tokens(),
                             decoder.clone(),
                             options.max_new_tokens,
-                        ),
+                        )
+                        .with_search_workspace(options.max_decoder_workspace_bytes)?
+                        .with_sampling_vocabulary(vocabulary)?,
                     )?,
                 ),
                 Some(crate::GenerateConstraint::Regex { pattern, prefix }) => Some(text(
@@ -383,22 +440,13 @@ impl RealtimeSession<'_> {
                         tokenizer,
                         None,
                         &self.engine.processor_allocation_scope()?,
+                        Some(vocabulary),
                     )?
                     .constraint,
                 )
             };
             let allocation_scope = self.engine.processor_allocation_scope()?;
-            let vocabulary = usize::try_from(
-                tokenizer
-                    .inner()
-                    .get_vocab(true)
-                    .values()
-                    .copied()
-                    .max()
-                    .context("realtime constraint tokenizer vocabulary is empty")?,
-            )?
-            .checked_add(1)
-            .context("realtime tokenizer ID span exceeds address space")?;
+            let vocabulary = vocabulary.preparation_width();
             let terminal_mask = RealtimeMask::blank(&allocation_scope, vocabulary)?;
             let grammar = RealtimeGrammar {
                 allocation_scope: allocation_scope.clone(),
@@ -627,6 +675,31 @@ impl RealtimeSession<'_> {
                 token_value.shape()
             );
             let tokens: Vec<u32> = token_value.to_vec_i64()?.into_iter().map(|token| u32::try_from(token).with_context(|| format!("realtime workflow emitted invalid token ID {token}; emit representable tokenizer IDs"))).collect::<anyhow::Result<_>>()?;
+            if !tokens.is_empty() {
+                let tokenizer = self.engine.workflow_runtime().package_tokenizer().context(
+                    "realtime emitted text tokens without an admitted tokenizer inventory",
+                )?;
+                let width = self
+                    .engine
+                    .metadata()
+                    .model
+                    .as_ref()
+                    .and_then(|model| model.vocab_size)
+                    .map(usize::try_from)
+                    .transpose()
+                    .context("realtime sampled output extent is not addressable")?;
+                let domain =
+                    crate::pipeline::token_policy::SelectionVocabulary::for_declared_width(
+                        tokenizer, width,
+                    )?;
+                for token in &tokens {
+                    ensure!(
+                        tokenizer.token_id_inventory().contains(*token)
+                            && (*token as usize) < domain.preparation_width(),
+                        "realtime workflow emitted token {token} outside its defined sampled inventory; apply the declared output token mask instead of selecting holes or input-only IDs"
+                    );
+                }
+            }
             if let Some(mask) = &mask {
                 if let RealtimeTokenBudget::Remaining(remaining) = budget {
                     ensure!(
@@ -740,6 +813,398 @@ impl Drop for RealtimeSession<'_> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn native_realtime_unlimited_contextual_empty_tokens_use_funded_history_and_resource_retry()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        use std::num::NonZeroUsize;
+        let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
+        let package = tempfile::tempdir()?;
+        for file in ["inference_metadata.yaml", "tokenizer.json"] {
+            std::fs::copy(source.join(file), package.path().join(file))?;
+        }
+        let path = package.path().join("tokenizer.json");
+        let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        value["model"]["vocab"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|_, id| id.as_u64() != Some(4));
+        value["model"]["vocab"][""] = serde_json::json!(4);
+        value["decoder"] = serde_json::json!({"type":"Sequence","decoders":[
+            {"type":"ByteFallback"},{"type":"Fuse"},
+            {"type":"Replace","pattern":{"Regex":"never"},"content":""}
+        ]});
+        std::fs::write(&path, serde_json::to_vec(&value)?)?;
+        let oracle =
+            upstream_tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::from_boxed)?;
+        assert_eq!(
+            oracle
+                .decode(&[4, 4, 4], true)
+                .map_err(anyhow::Error::from_boxed)?,
+            ""
+        );
+        let graph = std::fs::read_to_string(source.join("model.onnx.textproto"))?;
+        let old =
+            "node { input: \"responding\" input: \"cancelling\" output: \"done\" op_type: \"Or\" }";
+        ensure!(
+            graph.contains(old),
+            "unlimited fixture must retain the real authored completion boundary"
+        );
+        std::fs::write(
+            package.path().join("model.onnx.textproto"),
+            graph.replace(
+                old,
+                "node { input: \"cancelling\" output: \"done\" op_type: \"Identity\" }",
+            ),
+        )?;
+        let mut engine = Engine::from_dir(package.path(), crate::fixture_engine_config())?;
+        let memory = engine.governor.memory().clone();
+        let manager = engine.governor.process_memory_manager();
+        let tokenizer = engine
+            .workflow_runtime()
+            .package_tokenizer()
+            .unwrap()
+            .clone();
+        let resources = RealtimeTextResources {
+            output_bytes: NonZeroUsize::new(4096).unwrap(),
+            decoder_workspace_bytes: NonZeroUsize::new(128 * 1024),
+            decoder_program_bytes: NonZeroUsize::new(4 * 1024 * 1024),
+        };
+        let (mut session, _) = engine.open_realtime_session(
+            RealtimeMode::Realtime,
+            &[],
+            resources,
+            crate::GenerationControl::new(),
+        )?;
+        let mut publication = session.prepare_text_decoder(&Default::default())?;
+        let prepared = publication.publication_preparation().unwrap();
+        let plan = prepared.contextual().unwrap();
+        let capacity = plan.limits().history_tokens;
+        assert_eq!(plan.limits().generation_tokens, usize::MAX);
+        assert!(
+            capacity > crate::GenerateOptions::default().max_new_tokens + 2,
+            "funded capacity={capacity} with workspace={} must cross ordinary default{}+2; enlarge this explicit test quota rather than weaken Unlimited-history coverage",
+            resources.decoder_workspace_bytes.unwrap().get(),
+            crate::GenerateOptions::default().max_new_tokens
+        );
+        assert!(
+            plan.workspace_bytes()?
+                <= u64::try_from(resources.decoder_workspace_bytes.unwrap().get())?
+        );
+        let constraint = || crate::GenerateConstraint::Regex {
+            pattern: String::new(),
+            prefix: String::new(),
+        };
+        session.set_constraint(Some(constraint()))?;
+        for index in 0..capacity - 1 {
+            let output = session.step(
+                RealtimeInput::Generate(&[]),
+                RealtimeTokenBudget::Unlimited,
+                crate::GenerationControl::new(),
+            )?;
+            assert_eq!(
+                output.tokens,
+                [4],
+                "actual zero-byte token at quantum {index}"
+            );
+            assert!(!output.done);
+            assert!(publication.step(&tokenizer, 4)?.is_empty());
+        }
+        let grammar = session.grammar.as_ref().unwrap();
+        assert_eq!(grammar.history.tokens().len(), capacity - 1);
+        assert!(grammar.history.tokens().iter().all(|id| *id == 4));
+        let pointer = grammar.history.tokens().as_ptr();
+        let charge = memory.used(Tier::Host);
+        let process_charge = manager.process_used(Tier::Host);
+        let runs = session.engine.native_component_run_count().unwrap();
+        for _ in 0..2 {
+            let error = session
+                .step(
+                    RealtimeInput::Generate(&[]),
+                    RealtimeTokenBudget::Unlimited,
+                    crate::GenerationControl::new(),
+                )
+                .unwrap_err();
+            assert!(
+                error
+                    .chain()
+                    .any(|cause| cause
+                        .is::<crate::contextual_decoder::DecoderHistoryResourceExceeded>()),
+                "capacity is unknown, not a generation EOF/language refusal: {error:#}"
+            );
+            assert!(crate::decoded_text_resource_limit(&error));
+            assert!(session.health == SessionHealth::Ready);
+            let kept = session.grammar.as_ref().unwrap();
+            assert_eq!(kept.history.tokens().as_ptr(), pointer);
+            assert_eq!(kept.history.tokens().len(), capacity - 1);
+            assert_eq!(
+                manager.process_used(Tier::Host),
+                process_charge,
+                "resource refusal must preserve the same process grant while its error lives"
+            );
+            assert_eq!(
+                memory.used(Tier::Host),
+                charge,
+                "resource refusal must retain the same owners/charge while the error lives"
+            );
+            assert_eq!(
+                session.engine.native_component_run_count().unwrap(),
+                runs,
+                "capacity refusal precedes any native quantum"
+            );
+        }
+        // Real terminal control remains callable after refusal, without
+        // pretending the resource boundary was successful grammar EOF.
+        let cancelled = session.step(
+            RealtimeInput::Cancel,
+            RealtimeTokenBudget::Unlimited,
+            crate::GenerationControl::new(),
+        )?;
+        assert!(cancelled.done);
+        drop(publication);
+        drop(session);
+        let larger = RealtimeTextResources {
+            decoder_workspace_bytes: NonZeroUsize::new(256 * 1024),
+            ..resources
+        };
+        let (mut retry, _) = engine.open_realtime_session(
+            RealtimeMode::Realtime,
+            &[],
+            larger,
+            crate::GenerationControl::new(),
+        )?;
+        let decoder = retry.prepare_text_decoder(&Default::default())?;
+        let larger_capacity = decoder
+            .publication_preparation()
+            .unwrap()
+            .contextual()
+            .unwrap()
+            .limits()
+            .history_tokens;
+        assert!(larger_capacity > capacity + 1);
+        retry.set_constraint(Some(constraint()))?;
+        for index in 0..=capacity {
+            let output = retry.step(
+                RealtimeInput::Generate(&[]),
+                RealtimeTokenBudget::Unlimited,
+                crate::GenerationControl::new(),
+            )?;
+            assert_eq!(
+                output.tokens,
+                [4],
+                "larger-policy same-language quantum {index}"
+            );
+            assert!(!output.done);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn native_realtime_text_resources_refuse_frontier_without_replacing_old_grammar_and_larger_session_retries()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        use std::num::NonZeroUsize;
+        let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
+        let package = tempfile::tempdir()?;
+        for file in [
+            "inference_metadata.yaml",
+            "model.onnx.textproto",
+            "tokenizer.json",
+        ] {
+            std::fs::copy(source.join(file), package.path().join(file))?;
+        }
+        let path = package.path().join("tokenizer.json");
+        let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let vocab = value["model"]["vocab"].as_object_mut().unwrap();
+        for (id, piece) in [(4, "a"), (5, "b")] {
+            vocab.retain(|_, value| value.as_u64() != Some(id));
+            vocab.insert(piece.into(), serde_json::json!(id));
+        }
+        value["decoder"] = serde_json::json!({"type":"Sequence","decoders":[
+            {"type":"ByteFallback"},{"type":"Fuse"},
+            {"type":"Replace","pattern":{"String":"ab"},"content":"7"}
+        ]});
+        std::fs::write(&path, serde_json::to_vec(&value)?)?;
+        let independent =
+            upstream_tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::from_boxed)?;
+        assert_eq!(
+            independent
+                .decode(&[4, 5], true)
+                .map_err(anyhow::Error::from_boxed)?,
+            "7"
+        );
+        let mut engine = Engine::from_dir(package.path(), crate::fixture_engine_config())?;
+        let tokenizer = engine
+            .workflow_runtime()
+            .package_tokenizer()
+            .unwrap()
+            .clone();
+        let memory = engine.governor.memory().clone();
+        let resources = RealtimeTextResources {
+            output_bytes: NonZeroUsize::new(4096).unwrap(),
+            decoder_workspace_bytes: NonZeroUsize::new(1),
+            decoder_program_bytes: None,
+        };
+        let (mut session, _) = engine.open_realtime_session(
+            RealtimeMode::Realtime,
+            &[],
+            resources,
+            crate::GenerationControl::new(),
+        )?;
+        let mut publication = session.prepare_text_decoder(&Default::default())?;
+        let preparation = publication.publication_preparation().unwrap();
+        assert_eq!(preparation.limit(), resources.output_bytes.get());
+        let publication_owner = std::sync::Arc::as_ptr(preparation);
+        session.set_constraint(Some(crate::GenerateConstraint::Gbnf {
+            grammar: "root ::= \"a\"".into(),
+            activation: None,
+        }))?;
+        let old = session.grammar.as_ref().unwrap();
+        let old_mask_owner = old.terminal_mask.as_ptr();
+        let old_workspace = old
+            ._decoder_workspace
+            .as_ref()
+            .map(|owner| (owner as *const _, owner.bytes()));
+        let charged = memory.used(Tier::Host);
+        let replacement = || crate::GenerateConstraint::JsonSchema {
+            schema: serde_json::json!({"const":7}).to_string(),
+            prefix: String::new(),
+        };
+        for _ in 0..2 {
+            let error = session.set_constraint(Some(replacement())).unwrap_err();
+            assert!(
+                crate::decoded_text_resource_limit(&error),
+                "frontier allowance is resource-unknown, not invalid language: {error:#}"
+            );
+            assert!(
+                format!("{error:#}").contains("1 retained bytes"),
+                "the shared one-byte resource policy must reach grammar preparation: {error:#}"
+            );
+            let kept = session.grammar.as_ref().unwrap();
+            assert_eq!(kept.terminal_mask.as_ptr(), old_mask_owner);
+            assert_eq!(
+                kept._decoder_workspace
+                    .as_ref()
+                    .map(|owner| (owner as *const _, owner.bytes())),
+                old_workspace
+            );
+            assert_eq!(
+                std::sync::Arc::as_ptr(publication.publication_preparation().unwrap()),
+                publication_owner
+            );
+            assert_eq!(
+                memory.used(Tier::Host),
+                charged,
+                "failed replacement keeps exact original owners even while the error lives"
+            );
+        }
+        let output = session.step(
+            RealtimeInput::Generate(&[]),
+            RealtimeTokenBudget::Unlimited,
+            crate::GenerationControl::new(),
+        )?;
+        assert_eq!(
+            output.tokens,
+            [4],
+            "the old raw grammar must still select its actual Native token after replacement refusal"
+        );
+        let mut published = publication.step(&tokenizer, 4)?;
+        published.push_str(&publication.finish(&tokenizer)?);
+        assert_eq!(published, "a");
+        drop(publication);
+        drop(session);
+        let larger = RealtimeTextResources {
+            decoder_workspace_bytes: NonZeroUsize::new(1024 * 1024),
+            ..resources
+        };
+        let (mut retry, _) = engine.open_realtime_session(
+            RealtimeMode::Realtime,
+            &[],
+            larger,
+            crate::GenerationControl::new(),
+        )?;
+        retry.set_constraint(Some(replacement()))?;
+        assert!(
+            retry.grammar.as_ref().unwrap().mask()?[4],
+            "same tokenizer/language/output allowance admits the formerly unknown continuation with explicit larger workspace"
+        );
+        let decoder = retry.prepare_text_decoder(&Default::default())?;
+        assert_eq!(
+            decoder.publication_preparation().unwrap().limit(),
+            resources.output_bytes.get()
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn native_realtime_publication_uses_explicit_immutable_program_and_output_resource_policy()
+    -> anyhow::Result<()> {
+        use std::num::NonZeroUsize;
+        let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
+        let package = tempfile::tempdir()?;
+        for file in [
+            "inference_metadata.yaml",
+            "model.onnx.textproto",
+            "tokenizer.json",
+        ] {
+            std::fs::copy(source.join(file), package.path().join(file))?;
+        }
+        let path = package.path().join("tokenizer.json");
+        let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        value["decoder"] = serde_json::json!({"type":"Sequence","decoders":[
+            {"type":"ByteFallback"},{"type":"Fuse"},
+            {"type":"Replace","pattern":{"Regex":r"\A(?:hello)+\z"},"content":"world"}
+        ]});
+        std::fs::write(&path, serde_json::to_vec(&value)?)?;
+        let mut engine = Engine::from_dir(package.path(), crate::fixture_engine_config())?;
+        let resources = RealtimeTextResources {
+            output_bytes: NonZeroUsize::new(2048).unwrap(),
+            decoder_workspace_bytes: NonZeroUsize::new(16 * 1024),
+            decoder_program_bytes: NonZeroUsize::new(1),
+        };
+        let (session, _) = engine.open_realtime_session(
+            RealtimeMode::Realtime,
+            &[],
+            resources,
+            crate::GenerationControl::new(),
+        )?;
+        let error = session
+            .prepare_text_decoder(&Default::default())
+            .err()
+            .expect("one byte must not authorize the real immutable regex program");
+        assert!(crate::decoded_text_resource_limit(&error), "{error:#}");
+        drop(session);
+        let larger = RealtimeTextResources {
+            decoder_program_bytes: NonZeroUsize::new(4 * 1024 * 1024),
+            ..resources
+        };
+        let (session, _) = engine.open_realtime_session(
+            RealtimeMode::Realtime,
+            &[],
+            larger,
+            crate::GenerationControl::new(),
+        )?;
+        let decoder = session.prepare_text_decoder(&Default::default())?;
+        let prepared = decoder.publication_preparation().unwrap();
+        assert_eq!(prepared.limit(), larger.output_bytes.get());
+        let limits = prepared.contextual().unwrap().limits();
+        assert_eq!(limits.output_bytes, larger.output_bytes.get());
+        assert!(limits.stage_bytes <= larger.decoder_workspace_bytes.unwrap().get());
+        assert_eq!(
+            limits.immutable_program_bytes,
+            larger.decoder_program_bytes.unwrap().get()
+        );
+        Ok(())
+    }
+
     #[test]
     fn native_duplex_unlimited_constraint_history_grows_past_default_and_pre_quantum_denial_retries()
     -> anyhow::Result<()> {
@@ -808,6 +1273,7 @@ mod tests {
             let (mut session, initial) = engine.open_realtime_session(
                 RealtimeMode::Duplex,
                 &[],
+                RealtimeTextResources::default(),
                 crate::GenerationControl::new(),
             )?;
             assert!(!initial.done);
@@ -1063,6 +1529,7 @@ mod tests {
             let (mut session, _) = engine.open_realtime_session(
                 RealtimeMode::Realtime,
                 &[],
+                RealtimeTextResources::default(),
                 crate::GenerationControl::new(),
             )?;
             session.set_constraint(Some(constraint))?;
@@ -1130,6 +1597,7 @@ mod tests {
             let (mut session, _) = engine.open_realtime_session(
                 RealtimeMode::Realtime,
                 &[],
+                RealtimeTextResources::default(),
                 crate::GenerationControl::new(),
             )?;
             session.set_constraint(Some(crate::GenerateConstraint::Regex {
@@ -1181,6 +1649,7 @@ mod tests {
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
+            RealtimeTextResources::default(),
             crate::GenerationControl::new(),
         )?;
         session.set_constraint(Some(crate::GenerateConstraint::Regex {
@@ -1227,6 +1696,7 @@ mod tests {
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
+            RealtimeTextResources::default(),
             crate::GenerationControl::new(),
         )?;
         for (remaining, diagnostic) in [(0, "only 0 remaining"), (2, "underreports")] {
@@ -1276,6 +1746,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
+            RealtimeTextResources::default(),
             crate::GenerationControl::new(),
         )?;
         session.set_constraint(Some(crate::GenerateConstraint::Regex {
@@ -1319,6 +1790,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
+            RealtimeTextResources::default(),
             crate::GenerationControl::new(),
         )?;
         assert!(session.contract.ending_tokens().is_empty());
@@ -1352,7 +1824,11 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         std::fs::write(
             package.path().join("inference_metadata.yaml"),
             std::fs::read_to_string(root.join("inference_metadata.yaml"))?
-                .replace("vocab_size: 32", "vocab_size: 41"),
+                .replace("vocab_size: 32", "vocab_size: 41")
+                .replace(
+                    "schema_version: v1.13",
+                    "schema_version: v1.13\nmodel: { vocab_size: 41 }",
+                ),
         )?;
         let graph = std::fs::read_to_string(root.join("model.onnx.textproto"))?
             .lines()
@@ -1383,6 +1859,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
+            RealtimeTextResources::default(),
             crate::GenerationControl::new(),
         )?;
         session.set_constraint(Some(crate::GenerateConstraint::Regex {
@@ -1414,6 +1891,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
+            RealtimeTextResources::default(),
             crate::GenerationControl::new(),
         )?;
         session.set_constraint(Some(crate::GenerateConstraint::Regex {
@@ -1451,6 +1929,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
+            RealtimeTextResources::default(),
             crate::GenerationControl::new(),
         )?;
         session.set_constraint(Some(crate::GenerateConstraint::Regex {
@@ -1493,6 +1972,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
+            RealtimeTextResources::default(),
             crate::GenerationControl::new(),
         )?;
         let baseline = session.step(
@@ -1532,6 +2012,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
             let (mut session, initial) = engine.open_realtime_session(
                 RealtimeMode::Duplex,
                 &[4, 5],
+                RealtimeTextResources::default(),
                 crate::GenerationControl::new(),
             )?;
             closed_id = session.id;
@@ -1669,6 +2150,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         let (mut next, _) = engine.open_realtime_session(
             RealtimeMode::Transcription,
             &[],
+            RealtimeTextResources::default(),
             crate::GenerationControl::new(),
         )?;
         assert_eq!(
@@ -1774,6 +2256,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         let (mut session, _) = engine.open_realtime_session(
             RealtimeMode::Realtime,
             &[],
+            RealtimeTextResources::default(),
             crate::GenerationControl::new(),
         )?;
         for _ in 0..2 {
@@ -1825,6 +2308,7 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
             let (mut session, _) = engine.open_realtime_session(
                 RealtimeMode::Realtime,
                 &[],
+                RealtimeTextResources::default(),
                 crate::GenerationControl::new(),
             )?;
             session.set_constraint(Some(logical_hello_constraint()))?;
