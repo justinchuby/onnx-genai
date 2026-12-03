@@ -1007,14 +1007,26 @@
         "mp4_sampled_endpoints",
         "mp4_repeated_phase_bounds",
         "mp4_exact_point_bounds",
-        "mp4_repeat_policy_bound"
+        "mp4_repeat_policy_bound",
+        "mp4_composition_reorder",
+        "mp4_composition_fractional",
+        "mp4_composition_reject",
+        "mp4_composition_duration",
+        "mp4_composition_reference",
+        "mp4_composition_compressed",
+        "mp4_composition_distinct",
+        "mp4_composition_boundary",
+        "mp4_composition_boundary_distinct",
+        "mp4_composition_negative_domain",
+        "mp4_composition_negative_history"
       ],
       "remaining": [
-        "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 nonzero-composition/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
+        "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
         "Component-backed and primitive-only Native scopes, auxiliary scale bytes and original initializer handles have focused lifetime/quota evidence only. Broader load/worker/metadata/cache/device/RSS ownership and final-source transport/media combinations remain open; instrumented mapping-policy lifetime is not itself a process-quota test.",
         "MP4 Opus source definitions cover complete nonfragmented finite rational-clock affine/dwell/implicit/repeated-edit preprocessing with independent packet-copy quota, not full ISO BMFF/A/V playback or process-wide memory accounting; fresh revision-bound execution remains required.",
         "Broader multi-attachment/video/device and combined audio/LoRA execution; generic/candidate/DFlash selection controls require real hosted policy support rather than silently ignoring constraints.",
-        "Multiple images, multiple recordings, media history, video and broader model/device/format/control combinations remain open; the one-image/one-audio Native CPU fixture does not establish general multimodal parity."
+        "Multiple images, multiple recordings, media history, video and broader model/device/format/control combinations remain open; the one-image/one-audio Native CPU fixture does not establish general multimodal parity.",
+        "CTTS composition source definitions require fresh complete reader/preprocess and Native authored audio execution on the final revision; independent authored CTTS fixture generation checks unchanged encoded packets, original DTS and exact PTS offsets with ffprobe; it is not a candidate PCM oracle. Negative-only overlap exclusions preserve stateful decode, while visible ambiguity remains unsupported."
       ]
     },
     {
@@ -10413,9 +10425,9 @@
       "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
       "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
       "target": "test:audio_mp4_presentation",
-      "test": "actual_mp4_zero_composition_offsets_are_equivalent_and_nonzero_tables_fail_then_retry",
+      "test": "actual_mp4_zero_composition_offsets_are_equivalent_and_inconsistent_tables_retry",
       "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
-      "assertions": "Validated version0/1 zero composition offsets preserve decode time; nonzero offsets and wrong sample inventory refuse, then original valid input recovers.",
+      "assertions": "Validated version0/1 zero offsets preserve decode time; wrong sample inventory rejects before valid input retry.",
       "source_markers": []
     },
     "mp4_fractional_tail": {
@@ -10517,6 +10529,105 @@
       "assertions": "Actual later-cycle phases validate after PCM peak policy; an enormous finite movie refuses by policy before grid work, and failed private rendering remains retryable.",
       "source_markers": []
     },
+    "mp4_composition_reorder": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_signed_composition_reorders_presentation_without_reordering_opus_decode",
+      "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
+      "assertions": "Unsigned positive gaps, signed negative starts and reordered composition intervals map real canonical Opus decode to independent Fraction/libopus PCM; backward physical chunks and nonunit edits retain decoder history.",
+      "source_markers": []
+    },
+    "mp4_composition_fractional": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_fractional_composition_gap_keeps_exact_clock_and_valid_tail",
+      "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
+      "assertions": "Half-sample composition origin preserves exact gaps and clamps valid-tail interpolation; expanded output ceiling refusal permits corrected retry.",
+      "source_markers": []
+    },
+    "mp4_composition_reject": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_ambiguous_composition_and_metadata_mismatch_reject_before_retry",
+      "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
+      "assertions": "Overlaps, unknown mdhd duration, count mismatch and bounded-metadata refusal reject before successful independent real-PCM retry.",
+      "source_markers": []
+    },
+    "mp4_composition_duration": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_composition_duration_is_not_absolute_end_default_and_explicit_edits_differ",
+      "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
+      "assertions": "Unchanged mdhd is a duration; default vs explicit edits differ at nonzero positive/negative CTS origin, explicit priming cut applies once, high-bit version0 offset stays unsigned.",
+      "source_markers": []
+    },
+    "mp4_composition_reference": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_reference_only_composition_packets_still_prime_the_opus_decoder",
+      "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
+      "assertions": "Version1 INT32_MIN reference-only packets remain in decoder state but are excluded from presented PCM, checked against independent raw libopus output.",
+      "source_markers": []
+    },
+    "mp4_composition_compressed": {
+      "kind": "rust",
+      "package": "onnx-genai-symphonia-isomp4",
+      "package_manifest": "crates/onnx-genai-symphonia-isomp4/Cargo.toml",
+      "source": "crates/onnx-genai-symphonia-isomp4/src/opus/timeline.rs",
+      "target": "lib",
+      "test": "opus::timeline::tests::compressed_composition_count_does_not_expand_into_per_sample_indices",
+      "execution_contract": "Focused exact arithmetic/ownership or actual complete-packet PCM oracle as specified below; source definition until fresh revision-bound execution receipt",
+      "assertions": "One run advertising u32::MAX samples retains one span and performs no per-sample expansion; missing PCM fails privately.",
+      "source_markers": []
+    },
+    "mp4_composition_distinct": {
+      "kind": "rust",
+      "package": "onnx-genai-symphonia-isomp4",
+      "package_manifest": "crates/onnx-genai-symphonia-isomp4/Cargo.toml",
+      "source": "crates/onnx-genai-symphonia-isomp4/src/opus/timeline.rs",
+      "target": "lib",
+      "test": "opus::timeline::tests::reordered_composition_maps_distinct_pcm_and_preserves_gap_policy",
+      "execution_contract": "Focused exact arithmetic/ownership or actual complete-packet PCM oracle as specified below; source definition until fresh revision-bound execution receipt",
+      "assertions": "Distinct synthetic PCM proves composition inversion, default duration independent of source endpoint, gap silence and overlap rejection.",
+      "source_markers": []
+    },
+    "mp4_composition_boundary": {
+      "kind": "rust",
+      "package": "onnx-genai-preprocess",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_fractional_composition_boundary_holds_non_equal_span_tail_and_gap",
+      "execution_contract": "Actual encoded Opus through canonical maintained Symphonia demux/decode, independent archived libopus PCM and exact authored sample-time oracle; source definition until fresh revision-bound execution receipt",
+      "assertions": "Independent unequal raw libopus endpoint values discriminate tail hold from blending across a reordered span or fading into gap silence at fractional sample positions.",
+      "source_markers": []
+    },
+    "mp4_composition_boundary_distinct": {
+      "kind": "rust",
+      "package": "onnx-genai-symphonia-isomp4",
+      "package_manifest": "crates/onnx-genai-symphonia-isomp4/Cargo.toml",
+      "source": "crates/onnx-genai-symphonia-isomp4/src/opus/timeline.rs",
+      "target": "lib",
+      "test": "opus::timeline::tests::fractional_composition_disconnected_boundaries_hold_distinct_tail_values",
+      "execution_contract": "Focused exact arithmetic/ownership or actual complete-packet PCM oracle as specified below; source definition until fresh revision-bound execution receipt",
+      "assertions": "Explicit unequal synthetic PCM arrays pin half-rate reordered-boundary tail hold and silence-gap boundary behavior.",
+      "source_markers": []
+    },
     "request_repetition_alias": {
       "kind": "rust",
       "source": "crates/onnx-genai-server/src/tests.rs",
@@ -10574,6 +10685,28 @@
       "source_markers": [],
       "package": "onnx-genai-ort",
       "package_manifest": "crates/onnx-genai-ort/Cargo.toml"
+    },
+    "mp4_composition_negative_domain": {
+      "package": "onnx-genai-symphonia-isomp4",
+      "source": "crates/onnx-genai-symphonia-isomp4/src/opus/timeline.rs",
+      "target": "lib",
+      "test": "opus::timeline::tests::negative_only_composition_overlap_is_invisible_but_visible_overlap_rejects",
+      "assertions": "Distinct PCM keeps original decode positions after invisible negative-only overlap; end-zero intervals are excluded, while cross-zero and positive-time ambiguity still reject.",
+      "kind": "rust",
+      "package_manifest": "crates/onnx-genai-symphonia-isomp4/Cargo.toml",
+      "execution_contract": "Source definition only until fresh positive exact test discovery/execution on the final revision; no current runtime result claimed",
+      "source_markers": []
+    },
+    "mp4_composition_negative_history": {
+      "package": "onnx-genai-preprocess",
+      "source": "crates/onnx-genai-preprocess/tests/audio_mp4_presentation.rs",
+      "target": "test:audio_mp4_presentation",
+      "test": "actual_mp4_negative_only_composition_overlap_keeps_complete_opus_decoder_history",
+      "assertions": "Actual Opus packets overlapping only at negative composition times still prime all decoder history; visible PCM equals independent archived libopus PCM, reversed physical chunks agree, and visible overlap failure preserves retry.",
+      "kind": "rust",
+      "package_manifest": "crates/onnx-genai-preprocess/Cargo.toml",
+      "execution_contract": "Source definition only until fresh positive exact test discovery/execution on the final revision; no current runtime result claimed",
+      "source_markers": []
     }
   },
   "routes": [
