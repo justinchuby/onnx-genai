@@ -280,7 +280,15 @@
         "native_draft_complete_file",
         "native_draft_complete_file_preflight",
         "native_core_file_quota_replacement",
-        "native_mtp_closed_state_capability",
+        "native_mtp_accepted_state_capability",
+        "native_mtp_prepared_import_owner",
+        "native_mtp_accepted_second_verifier_abort",
+        "native_mtp_historical_restore_fences",
+        "native_mtp_conditioning_and_proposal_box",
+        "native_mtp_snapshot_wrapper_credit",
+        "native_numeric_capsule_alias_credit",
+        "native_graph_original_arena_boundary",
+        "native_mtp_dual_restore_poison",
         "native_mtp_file_opt_in",
         "native_eagle_driver_fork",
         "native_eagle_rejected_prefix",
@@ -10006,15 +10014,127 @@
         "native-backend"
       ]
     },
-    "native_mtp_closed_state_capability": {
+    "native_mtp_accepted_state_capability": {
       "kind": "rust",
       "package": "onnx-genai-engine",
       "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
       "source": "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
       "target": "lib",
-      "test": "engine::native_proposer_state::tests::native_mtp_unimplemented_accepted_prefix_contract_is_not_reinterpreted_or_advertised_as_closed_state",
-      "execution_contract": "Typed valid accepted-private metadata plus actual Native kernel-profile admission; not accepted-prefix Native implementation or completion. Exact revision-bound execution required.",
-      "assertions": "Valid independent head KV declarations preserve omitted accepted-prefix kernel meaning and receive no closed-profile proof. A loaded local-private/accepted-kernel profile rejects Required loading and pre-I/O files/capture/fork while explicit None still executes the ordinary target without head work.",
+      "test": "engine::native_proposer_state::tests::native_mtp_accepted_public_paths_preserve_metadata_none_fork_and_complete_import",
+      "execution_contract": "Four actual Native literal-state metadata/private/kernel profiles; exact revision-bound execution required. Indexed/dynamic/nonliteral participants remain unfinished.",
+      "assertions": "Preserves omitted AcceptedPrefix meaning, cold actual matched Host funding/no head forward, explicit None, target/head state, named fork and complete cross-instance import.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_prepared_import_owner": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer_state::tests::native_mtp_fresh_engine_file_failures_preserve_prepared_owner_and_actual_load_ledger",
+      "execution_contract": "Fresh Engine prepared physical-owner/file transaction, actual Native CPU; exact revision-bound execution required.",
+      "assertions": "CRC, EOF, trailing bytes and real pressure retain the same eager owner, no bootstrap forward, both actual ledgers, full target/head state and retry.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_accepted_second_verifier_abort": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
+      "target": "lib",
+      "test": "engine::native_proposer_state::tests::native_mtp_stream_abort_restores_head_after_real_second_verifier_execution",
+      "execution_contract": "Actual second target-verifier execution and AcceptedPrefix cancellation; exact revision-bound execution required.",
+      "assertions": "Failure after actual second verifier work preserves complete private/target state, original physical owners, and both ledger baselines before retry.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_historical_restore_fences": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_speculative/scoped_mtp/cache_owner/tests.rs",
+      "target": "lib",
+      "test": "native_speculative::scoped_mtp::cache_owner::tests::native_mtp_historical_target_err_and_panic_restore_real_rng_cursor_and_ledger",
+      "execution_contract": "Actual historical target execution under Result and caught-panic failure; exact revision-bound execution required.",
+      "assertions": "Preserves full target KV, cursor, semantic RNG and conditioning, with real Host/process refund and executable retry rather than a length-only rewind.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_conditioning_and_proposal_box": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_speculative/scoped_mtp/cache_owner/tests.rs",
+      "target": "lib",
+      "test": "native_speculative::scoped_mtp::cache_owner::tests::native_mtp_explicit_conditioning_cold_seed_replay_and_real_target_catchup",
+      "execution_contract": "Actual managed literal conditioning and complete proposal owner across four profiles; exact revision-bound execution required.",
+      "assertions": "Target seed differs from initializer; single typed conditioning owner, historical actual seed catch-up and full panic rollback. Actual Box one-byte refusal precedes forward; commit error and final Drop refund both ledgers against an owned nonreclaimable baseline.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_snapshot_wrapper_credit": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/native_decode/state_file_tests.rs",
+      "target": "lib",
+      "test": "native_decode::state_file::tests::snapshot_funding_alias_keeps_original_credit_until_actual_backing_is_released",
+      "execution_contract": "Actual original wrapper credit/alias lifetime with Governor assertions; exact revision-bound execution required. Not a Process/RSS or complete NativeReadFunding Arc proof.",
+      "assertions": "Clones share the same actual Funding allocation and original credit. A test-only raw Weak retains a separate original credit witness through actual allocation release; final witness drop refunds the Governor.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_numeric_capsule_alias_credit": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/session_state_tensor.rs",
+      "target": "lib",
+      "test": "pipeline::session_state_tensor::tests::durable_numeric_alias_retains_original_capsule_credit_after_source_drop",
+      "execution_contract": "Actual durable numeric Value alias and Governor quota; exact revision-bound execution required.",
+      "assertions": "Dropping the original Value keeps the alias executable and its payload/capsule admission retained; final real alias drop refunds all its Governor quota.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_graph_original_arena_boundary": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/native_component/execution_state.rs",
+      "target": "lib",
+      "test": "pipeline::native_component::execution_state::tests::native_graph_boundary_refuses_active_managed_host_arena_before_capture_or_restore",
+      "execution_contract": "Actual loaded managed RandomUniform graph and active temporary Host frame; exact revision-bound execution required. Does not alone prove every permanent cleanup-panic composition.",
+      "assertions": "Capture, validate and restore refuse while the actual private arena is active without extra admission; finish exposes advanced RNG, then complete original restore reproduces the initial RNG and final Host/process charges are zero.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "native_mtp_dual_restore_poison": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/engine/runtime.rs",
+      "target": "lib",
+      "test": "engine::runtime::native_owner_pressure_tests::native_abort_restore_panic_attempts_proposer_undo_and_poisons_named_none",
+      "execution_contract": "Actual independent target/proposer restore attempts under an injected target restore panic; exact revision-bound execution required.",
+      "assertions": "The proposer undo is still attempted, original error causes remain visible, and the invalid named generation refuses subsequent reuse even with explicit None.",
       "source_markers": [],
       "required_features": [
         "native-backend"

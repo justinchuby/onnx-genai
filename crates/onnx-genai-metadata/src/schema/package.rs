@@ -984,7 +984,10 @@ pub enum SpeculativeProposalExecution {
     /// private-state lifetime are all declared here; it is not selected by a
     /// model family or a legacy sidecar.
     Mtp {
-        /// Target output that seeds the first MTP step.
+        /// Target output that seeds the first MTP step of each proposal unless
+        /// a recurrent conditioning owner is explicitly declared. Such an owner
+        /// adopts this seed only on its typed cold/reset event, then carries its
+        /// actual aligned state output across proposal boundaries.
         target_hidden: SpeculativeValueRef,
         /// MTP-head input receiving `target_hidden`.
         #[schemars(length(min = 1))]
@@ -1074,7 +1077,31 @@ pub enum MtpProposalState {
     AcceptedPrefix {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         recurrent: Vec<SpeculativeRecurrenceBinding>,
+        /// Schema v1.24+. Required exactly when a recurrent cell owns target_hidden_input.
+        /// Its explicit cold/reset event replaces the workflow literal seed;
+        /// aligned subsequent steps use this one cell's actual carried output.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conditioning: Option<MtpConditioningState>,
     },
+}
+
+/// One declared owner for an MTP conditioning port that is also recurrent.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MtpConditioningState {
+    /// The same workflow cell named by exactly one recurrent input binding.
+    #[schemars(length(min = 1))]
+    pub state: String,
+    pub initialization: MtpConditioningInitialization,
+}
+
+/// The workflow initializer materializes cold/reset backing. The first actual
+/// head input after that event adopts the matching-position target hidden seed;
+/// later aligned inputs consume the cell's real output, never a second feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MtpConditioningInitialization {
+    TargetHiddenOnColdOrReset,
 }
 
 /// Declared lifetime of opaque MTP kernel state, separate from tensor recurrence.

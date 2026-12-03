@@ -151,7 +151,7 @@ pub enum SchemaVersionError {
 pub const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 0);
 
 /// The newest version this build can read.
-pub const SUPPORTED_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 23);
+pub const SUPPORTED_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 24);
 
 /// Every inference-metadata schema version this build reads.
 pub const SUPPORTED_SCHEMA_VERSIONS: SupportedSchemaVersions = SupportedSchemaVersions {
@@ -234,9 +234,13 @@ pub const INFILL_CONTEXT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 1
 /// Explicit tokenizer container representations.
 pub const TOKENIZER_ARTIFACT_FORMAT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 23);
 
+/// Explicit cold/reset ownership for a recurrent MTP target-conditioning port.
+pub const MTP_CONDITIONING_STATE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 24);
+
 /// A serialized feature whose presence is bounded by one schema version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaFeature {
+    MtpConditioningState,
     TokenizerArtifactFormats,
     OutputProtocols,
     PublicationMode,
@@ -261,6 +265,7 @@ pub enum SchemaFeature {
 impl SchemaFeature {
     pub const fn minimum_version(self) -> SchemaVersion {
         match self {
+            Self::MtpConditioningState => MTP_CONDITIONING_STATE_SCHEMA_VERSION,
             Self::TokenizerArtifactFormats => TOKENIZER_ARTIFACT_FORMAT_SCHEMA_VERSION,
             Self::OutputProtocols => OUTPUT_PROTOCOL_SCHEMA_VERSION,
             Self::PublicationMode => PUBLICATION_MODE_SCHEMA_VERSION,
@@ -285,6 +290,9 @@ impl SchemaFeature {
 
     const fn description(self) -> &'static str {
         match self {
+            Self::MtpConditioningState => {
+                "explicit MTP recurrent conditioning cold/reset seed ownership"
+            }
             Self::TokenizerArtifactFormats => "explicit tokenizer asset container formats",
             Self::OutputProtocols => {
                 "workflow output families, logical streams, and typed revision operations"
@@ -319,6 +327,9 @@ impl SchemaFeature {
 
     const fn declaration(self) -> &'static str {
         match self {
+            Self::MtpConditioningState => {
+                "Declare the one conditioning state and target_hidden_on_cold_or_reset initialization event in schema v1.24 or newer"
+            }
             Self::TokenizerArtifactFormats => {
                 "Declare each canonical tokenizer artifact location and format in schema v1.23 or newer"
             }
@@ -405,6 +416,9 @@ pub fn gate_feature_use(
         return Ok(());
     }
     match feature {
+        SchemaFeature::MtpConditioningState => Err(format!(
+            "{path} declares recurrent target-conditioning cold/reset ownership and requires minimum schema version {required}; declare schema_version '{required}' or newer with its explicit initialization event, or omit the conditioning policy and retain KV-only proposal semantics"
+        )),
         SchemaFeature::TokenizerArtifactFormats => Err(format!(
             "{path} requires minimum schema version {required}; declare schema_version '{required}' and its explicit tokenizer source format, or omit the format field for a standalone JSON tokenizer"
         )),

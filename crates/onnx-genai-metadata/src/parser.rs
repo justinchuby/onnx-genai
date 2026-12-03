@@ -294,6 +294,20 @@ fn gate_document(document: &serde_yaml::Value) -> Result<(), crate::MetadataErro
         }
     })?;
     if document
+        .get("speculative")
+        .and_then(|spec| spec.get("proposal_execution"))
+        .and_then(|proposal| proposal.get("state"))
+        .and_then(|state| state.get("conditioning"))
+        .is_some()
+    {
+        crate::version::gate_feature_use(
+            version,
+            crate::version::SchemaFeature::MtpConditioningState,
+            "speculative.proposal_execution.state.conditioning",
+        )
+        .map_err(crate::MetadataError::Parse)?;
+    }
+    if document
         .get("package")
         .and_then(|p| p.get("tokenizer"))
         .and_then(|t| t.get("artifacts"))

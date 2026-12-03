@@ -152,12 +152,24 @@ impl NativeDecodeSession {
             return Ok(Some(token));
         }
         if self.cpu_kv.is_some() {
-            return match self.decode_cpu_inplace(token_ids, past_len, true, &[])? {
+            return match self.decode_cpu_inplace(
+                token_ids,
+                past_len,
+                true,
+                &[],
+                cpu::NativeCpuForwardPurpose::Generation,
+            )? {
                 NativeCpuDecodeResult::Token(token) => Ok(Some(token)),
                 NativeCpuDecodeResult::Logits(_) => unreachable!("greedy token decode requested"),
             };
         }
-        match self.decode_cpu(token_ids, past_len, true, &[])? {
+        match self.decode_cpu(
+            token_ids,
+            past_len,
+            true,
+            &[],
+            cpu::NativeCpuForwardPurpose::Generation,
+        )? {
             NativeCpuDecodeResult::Token(token) => Ok(Some(token)),
             NativeCpuDecodeResult::Logits(_) => unreachable!("greedy token decode requested"),
         }

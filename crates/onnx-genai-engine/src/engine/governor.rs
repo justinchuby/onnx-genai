@@ -195,10 +195,10 @@ pub struct EngineResourceGovernor {
     plan: Arc<std::sync::Mutex<ModelMemoryPlan>>,
     #[cfg(feature = "native-backend")]
     cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
-    // Auxiliary constants/projection own one explicit managed Host domain.
-    // Ordinary Native activation funding remains its separate migration.
+    // Capability-selected consumers share one actual managed Host domain.
+    // Ordinary loads do not opt into it merely by using a Native backend.
     #[cfg(feature = "native-backend")]
-    auxiliary_buffers: std::sync::Mutex<Option<onnx_runtime_ep_cpu::CpuBufferMemory>>,
+    managed_host_buffers: std::sync::Mutex<Option<onnx_runtime_ep_cpu::CpuBufferMemory>>,
 }
 
 /// Real Host/Disk books created before weight-planning payloads can be opened.
@@ -788,7 +788,7 @@ impl EngineResourceGovernor {
             #[cfg(feature = "native-backend")]
             cpu_resources,
             #[cfg(feature = "native-backend")]
-            auxiliary_buffers: std::sync::Mutex::new(None),
+            managed_host_buffers: std::sync::Mutex::new(None),
         })
     }
 
@@ -959,15 +959,15 @@ impl EngineResourceGovernor {
         ))
     }
 
-    /// Managed auxiliary weight/projection resources over the exact existing
-    /// Host books and process manager. This does not globally opt ordinary
-    /// decoder/head activation buffers into a new accounting profile.
+    /// Cold managed payload resources over the exact existing Host books and
+    /// process manager. Callers select this only for an actual owned-storage
+    /// capability; ordinary Native loads retain their configured policy.
     #[cfg(feature = "native-backend")]
-    pub(crate) fn auxiliary_cpu_memory_resources(
+    pub(crate) fn managed_cpu_memory_resources(
         &self,
         cache_retention: onnx_runtime_ep_cpu::CpuCacheRetention,
     ) -> anyhow::Result<onnx_runtime_ep_cpu::CpuMemoryResources> {
-        let existing=self.auxiliary_buffers.lock().map_err(|_|anyhow::anyhow!("auxiliary Host resource owner lock is poisoned; reload the Engine after the prior owner failure"))?.clone();
+        let existing=self.managed_host_buffers.lock().map_err(|_|anyhow::anyhow!("managed Host resource owner lock is poisoned; reload the Engine after the prior owner failure"))?.clone();
         let domain = if let Some(domain) = existing {
             domain
         } else {
@@ -975,16 +975,16 @@ impl EngineResourceGovernor {
             // enter process-manager locks. Concurrent candidates share books;
             // only one survives, and losing cleanup occurs after unlocking.
             let candidate=onnx_runtime_ep_cpu::CpuBufferMemory::governed(&self.process_memory_manager,Arc::new(self.memory.clone()))
-                .context("register auxiliary Host weight/projection backing on the Engine's existing Host authority and process manager")?;
+                .context("register managed Host payload backing on the Engine's existing Host authority and process manager")?;
             let domain = {
-                let mut slot=self.auxiliary_buffers.lock().map_err(|_|anyhow::anyhow!("auxiliary Host resource publication lock is poisoned; reload the Engine after the prior owner failure"))?;
+                let mut slot=self.managed_host_buffers.lock().map_err(|_|anyhow::anyhow!("managed Host resource publication lock is poisoned; reload the Engine after the prior owner failure"))?;
                 slot.get_or_insert_with(|| candidate.clone()).clone()
             };
             drop(candidate);
             domain
         };
         self.cpu_memory_resources(cache_retention).with_buffer_memory(domain)
-            .context("attach auxiliary Host weight/projection backing to the Engine's canonical CPU resources; keep workspace, derived weights and ordinary payloads on the same authority/process manager")
+            .context("attach managed Host payload backing to the Engine's canonical CPU resources; keep workspace, derived weights and ordinary payloads on the same authority/process manager")
     }
 
     #[cfg(feature = "native-backend")]
@@ -1621,10 +1621,10 @@ mod tests {
             "ordinary activation funding remains outside this auxiliary profile"
         );
         let first =
-            root.auxiliary_cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(true))?;
+            root.managed_cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(true))?;
         let mechanisms = manager.snapshot()?.mechanism_snapshots.len();
-        let second = root
-            .auxiliary_cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(false))?;
+        let second =
+            root.managed_cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(false))?;
         assert_eq!(
             manager.snapshot()?.mechanism_snapshots.len(),
             mechanisms,

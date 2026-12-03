@@ -65,6 +65,8 @@ pub(crate) mod token_policy;
 mod tool_protocol;
 mod turn_transaction;
 mod workflow;
+#[cfg(feature = "native-backend")]
+pub(crate) use workflow::workflow_value_dtype;
 
 pub use adapters::{
     AdapterActivation, AdapterLifecycleDiagnostic, AdapterSelection, select_portable_adapter_source,
@@ -85,7 +87,6 @@ pub(crate) use native_component::NativeGraphExecutionState;
 #[cfg(feature = "native-backend")]
 pub(crate) use native_component::{
     NativeGraphPortableLayout, NativeProposerGraph, NativeProposerGraphLoad,
-    ValidatedNativeGraphPortableLayout,
 };
 pub use onnx_genai_metadata::WorkflowOutputRole;
 pub use output::{
@@ -3668,3 +3669,6 @@ mod state_split_contracts {
 
 #[cfg(feature = "native-backend")]
 pub(crate) use workflow::PreparedNativePublications;
+
+#[cfg(feature = "native-backend")]
+pub(crate) use workflow::workflow_literal_value_with_shape;
