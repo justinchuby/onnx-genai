@@ -269,8 +269,8 @@ fn changed_public_descriptor_is_rechecked_before_native_export() {
 fn c_owner_survives_context_and_caller_drop_and_releases_on_another_thread() {
     let (backing, books, manager) = fixture();
     let inputs = [view(&backing, DataType::Uint8, &[4], &[1], 3)];
-    let mut context = HostKernelContext::new(&inputs, &mut []).unwrap();
     let image = super::super::code::NativeCodeImage::current_process();
+    let mut context = HostKernelContext::new(&inputs, &mut []).unwrap();
     context.native_code = Some(&image);
     let raw = (&context as *const HostKernelContext).cast();
     let mut table = ptr::null();
@@ -339,6 +339,7 @@ fn equality_checks_original_owner_and_missing_or_invalid_inputs_fail_closed() {
         view(&second, DataType::Uint8, &[4], &[1], 0),
         view(&first, DataType::Uint8, &[4], &[1], 0).with_retained_backing(None),
     ];
+    let image = super::super::code::NativeCodeImage::current_process();
     let mut context = HostKernelContext::new(&inputs, &mut []).unwrap();
     let raw = (&context as *const HostKernelContext).cast();
     let mut retained = std::ptr::NonNull::<NxrtOwnedInputBacking>::dangling().as_ptr();
@@ -350,7 +351,6 @@ fn equality_checks_original_owner_and_missing_or_invalid_inputs_fail_closed() {
                 .contains("caller code owner")
         );
         assert!(retained.is_null());
-        let image = super::super::code::NativeCodeImage::current_process();
         context.native_code = Some(&image);
         let raw = (&context as *const HostKernelContext).cast();
         check((API.retain_context_input)(raw, 0, &mut retained));
@@ -462,8 +462,8 @@ fn input_lifetime_namespace_rejects_unknown_versions_without_affecting_resources
 fn invalidation_targets_original_owner_even_when_current_geometry_is_invalid() {
     let (backing, books, manager) = fixture();
     let inputs = [view(&backing, DataType::Uint8, &[4], &[1], 0)];
-    let mut context = HostKernelContext::new(&inputs, &mut []).unwrap();
     let image = super::super::code::NativeCodeImage::current_process();
+    let mut context = HostKernelContext::new(&inputs, &mut []).unwrap();
     context.native_code = Some(&image);
     let raw = (&context as *const HostKernelContext).cast();
     let mut retained = ptr::null_mut();

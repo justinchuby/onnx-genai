@@ -738,9 +738,9 @@ mod tests {
                 DeviceId::cpu(),
             ),
         ];
+        let image = super::super::code::NativeCodeImage::current_process();
         let mut context = HostKernelContext::new(&inputs, &mut []).unwrap();
         context.resources = Some(&resources);
-        let image = super::super::code::NativeCodeImage::current_process();
         context.native_code = Some(&image);
         let raw = (&context as *const HostKernelContext).cast();
         let mut info = empty_source_info();
@@ -847,9 +847,9 @@ mod tests {
         .unwrap();
         let identity = scope.identity().get();
         let resources = ExecutionResources::new(domain.clone(), vec![scope]).unwrap();
+        let code = super::super::code::NativeCodeImage::current_process();
         let mut context = HostKernelContext::new(&[], &mut []).unwrap();
         context.resources = Some(&resources);
-        let code = super::super::code::NativeCodeImage::current_process();
         context.native_code = Some(&code);
         let mut api = ptr::null();
         // SAFETY: all callback pointers and initialized ABI structs are live.
