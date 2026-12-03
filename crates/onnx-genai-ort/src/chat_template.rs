@@ -527,7 +527,10 @@ impl ChatTemplate {
         } else {
             &self.template
         };
-        let template_source = normalize_hf_jinja(source);
+        let generation_source = normalize_hf_generation(source).map_err(|error| {
+            OrtError::InvalidArgument(format!("invalid chat-template generation block: {error}"))
+        })?;
+        let template_source = normalize_hf_jinja(&generation_source);
         env.add_template("chat", &template_source)
             .map_err(|err| OrtError::InvalidArgument(format!("invalid chat template: {err}")))?;
         let template = env
@@ -771,6 +774,110 @@ fn insert_named_template(
         )));
     }
     Ok(())
+}
+
+/// HF generation blocks mark assistant-mask spans; this renderer returns text.
+/// Rewrite real lexer statements only. Track the original block kinds so that
+/// replacing generation with an always-true if cannot hide crossed delimiters.
+fn normalize_hf_generation(source: &str) -> std::result::Result<Cow<'_, str>, minijinja::Error> {
+    use minijinja::machinery::{Token, tokenize};
+    if !source.contains("generation") {
+        return Ok(Cow::Borrowed(source));
+    }
+    let mut tokens = tokenize(source, false, Default::default());
+    let mut output = None::<String>;
+    let mut copied = 0;
+    let mut blocks = Vec::new();
+    while let Some(token) = tokens.next() {
+        if !matches!(token?.0, Token::BlockStart) {
+            continue;
+        }
+        let Some(keyword) = tokens.next() else { break };
+        let (Token::Ident(name), span) = keyword? else {
+            continue;
+        };
+        let mut arguments = 0;
+        let mut assignment = false;
+        let mut nesting = 0usize;
+        let mut complete = false;
+        for token in tokens.by_ref() {
+            let (token, _) = token?;
+            if matches!(token, Token::BlockEnd) {
+                complete = true;
+                break;
+            }
+            assignment |= nesting == 0 && matches!(token, Token::Assign);
+            match token {
+                Token::ParenOpen | Token::BracketOpen | Token::BraceOpen => nesting += 1,
+                Token::ParenClose | Token::BracketClose | Token::BraceClose => {
+                    nesting = nesting.saturating_sub(1)
+                }
+                _ => {}
+            }
+            arguments += 1;
+        }
+        if !complete {
+            break;
+        }
+        let replacement = match name {
+            "generation" if arguments == 0 => Some("if true"),
+            "endgeneration" if arguments == 0 => Some("endif"),
+            _ => None,
+        };
+        if matches!(name, "else" | "elif") && blocks.last() == Some(&"generation") {
+            return Err(minijinja::Error::new(
+                minijinja::ErrorKind::SyntaxError,
+                "chat-template generation is a transparent block and does not accept else/elif; use an explicit if block",
+            ));
+        }
+        if name.starts_with("end") {
+            let expected = name.strip_prefix("end").unwrap();
+            if blocks.pop() != Some(expected) {
+                return Err(minijinja::Error::new(
+                    minijinja::ErrorKind::SyntaxError,
+                    format!(
+                        "mismatched chat-template block {name:?} at byte {}; close its original opening block first",
+                        span.start_offset
+                    ),
+                ));
+            }
+        } else if matches!(
+            name,
+            "generation"
+                | "if"
+                | "for"
+                | "with"
+                | "filter"
+                | "block"
+                | "macro"
+                | "call"
+                | "autoescape"
+        ) || (name == "set" && !assignment)
+        {
+            blocks.push(name);
+        }
+        if let Some(replacement) = replacement {
+            let start = span.start_offset as usize;
+            let end = span.end_offset as usize;
+            let text = output.get_or_insert_with(|| String::with_capacity(source.len()));
+            text.push_str(&source[copied..start]);
+            text.push_str(replacement);
+            copied = end;
+        }
+    }
+    if blocks.contains(&"generation") {
+        return Err(minijinja::Error::new(
+            minijinja::ErrorKind::SyntaxError,
+            "chat-template generation block has no matching endgeneration; close the block",
+        ));
+    }
+    Ok(match output {
+        Some(mut text) => {
+            text.push_str(&source[copied..]);
+            Cow::Owned(text)
+        }
+        None => Cow::Borrowed(source),
+    })
 }
 
 /// Parenthesize the single-keyword conditional form emitted by some Hugging
@@ -1683,5 +1790,131 @@ mod tests {
             std::process::id(),
             name
         ))
+    }
+}
+
+#[cfg(test)]
+mod generation_block_tests {
+    use super::*;
+
+    #[test]
+    fn generation_blocks_preserve_whitespace_and_rendered_text() {
+        let source = " left {%- generation -%}{{ value }}{%- endgeneration -%} right ";
+        let normalized = normalize_hf_generation(source).unwrap();
+        assert_eq!(
+            normalized,
+            " left {%- if true -%}{{ value }}{%- endif -%} right "
+        );
+        let mut environment = Environment::new();
+        environment.add_template("generation", &normalized).unwrap();
+        assert_eq!(
+            environment
+                .get_template("generation")
+                .unwrap()
+                .render(context!(value => "answer"))
+                .unwrap(),
+            " leftanswerright "
+        );
+    }
+
+    #[test]
+    fn generation_spelling_in_raw_comments_and_strings_is_not_a_statement() {
+        for source in [
+            "{% raw %}{% generation %}{% endgeneration %}{% endraw %}",
+            "{# {% generation %} #}ordinary",
+            "{{ '{% generation %}' }}",
+            "{% set value = 'generation' %}{{ value }}",
+        ] {
+            assert!(matches!(
+                normalize_hf_generation(source).unwrap(),
+                Cow::Borrowed(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn malformed_generation_arguments_and_unclosed_blocks_still_fail() {
+        for source in [
+            "{% generation invalid %}body{% endgeneration %}",
+            "{% generation %}body",
+            "{% endgeneration %}",
+            "{% generation %}{% if true %}{% endgeneration %}{% endif %}",
+            "{% generation %}yes{% else %}no{% endgeneration %}",
+        ] {
+            if let Ok(normalized) = normalize_hf_generation(source) {
+                assert!(
+                    Environment::new()
+                        .add_template("invalid", &normalized)
+                        .is_err()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod upstream_generation_tests {
+    use super::*;
+
+    // Exact original Git blob from llama.cpp c1d374661d60cfe7c5902daa29324c1c70aa4b1a.
+    const SOURCE: &str = include_str!("../tests/fixtures/channel-xml-upstream.jinja");
+
+    #[test]
+    fn original_channel_template_renders_open_and_disabled_generation_prefix() {
+        let template = ChatTemplate::from_source(SOURCE);
+        let messages = [ChatMessage::user("hello")];
+        let open = template
+            .render_with_reasoning_effort(&messages, None, true, Some("medium"))
+            .unwrap();
+        assert!(open.contains(
+            "<|im_start|>user<|channel_start|>text<|content|>hello<|channel_end|><|im_end|>"
+        ));
+        assert!(open.ends_with("<|im_start|>assistant<|channel_start|>analysis<|content|>"));
+        let closed = template
+            .render_with_reasoning_effort(&messages, None, true, Some("disabled"))
+            .unwrap();
+        assert!(
+            closed.ends_with(
+                "<|im_start|>assistant<|channel_start|>analysis<|content|><|channel_end|>"
+            )
+        );
+    }
+
+    #[test]
+    fn original_channel_template_preserves_tool_id_object_arguments_and_result_history() {
+        let template = ChatTemplate::from_source(SOURCE);
+        let messages = [
+            ChatMessage::user("weather"),
+            ChatMessage::assistant("").with_tool_calls(serde_json::json!([
+                {"id":"weather_42","function":{"name":"weather","arguments":{"city":"Paris"}}}
+            ])),
+            ChatMessage::new("tool", "Sunny")
+                .with_tool_result(Some("weather".into()), Some("weather_42".into())),
+        ];
+        let text = template.render(&messages, None, true).unwrap();
+        assert!(text.contains("<call id=\"weather_42\"><name>weather</name><arguments>"));
+        let arguments = text
+            .split_once("<arguments>")
+            .unwrap()
+            .1
+            .split_once("</arguments>")
+            .unwrap()
+            .0;
+        assert_eq!(
+            serde_json::from_str::<Value>(arguments).unwrap(),
+            serde_json::json!({"city":"Paris"})
+        );
+        let metadata = text
+            .split_once("<|channel_start|>metadata<|content|>")
+            .unwrap()
+            .1
+            .split_once("<|channel_end|>")
+            .unwrap()
+            .0;
+        assert_eq!(
+            serde_json::from_str::<Value>(metadata).unwrap(),
+            serde_json::json!({"name":"weather","id":"weather_42"})
+        );
+        assert!(text.contains("<|channel_start|>tool_output<|content|>Sunny<|channel_end|>"));
     }
 }
