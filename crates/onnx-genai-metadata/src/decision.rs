@@ -1,4 +1,5 @@
 //! Model-independent, non-generative decision workflow admission.
+mod set_contract;
 use crate::{
     DecisionSpec, InferenceMetadata, RuntimeInputRole, SemanticInputRole, TensorDimension,
     WorkflowInputSource, WorkflowOutputRole,
@@ -27,6 +28,7 @@ pub struct DecisionContract {
     bindings: Vec<(String, DecisionFeature)>,
     sequence_length: Option<usize>,
     option_count: Option<usize>,
+    label_output: Option<(String, usize)>,
 }
 impl DecisionContract {
     pub fn input_policy(&self) -> &std::sync::Arc<crate::DecisionInputPolicy> {
@@ -96,6 +98,11 @@ impl DecisionContract {
             ))),
             _ => Ok(()),
         }
+    }
+    pub fn label_output(&self) -> Option<(&str, usize)> {
+        self.label_output
+            .as_ref()
+            .map(|(name, width)| (name.as_str(), *width))
     }
     pub fn spec(&self) -> &DecisionSpec {
         &self.spec
@@ -172,6 +179,21 @@ pub fn decision_contract(
             )
             .map_err(invalid)?;
         }
+        if profile
+            .decision
+            .as_ref()
+            .is_some_and(|spec| spec.set.is_some())
+            || (profile.kind == "decision" && profile.version == "4")
+        {
+            let version =
+                crate::version::normalize(metadata.schema_version.as_deref()).map_err(invalid)?;
+            crate::version::gate_feature_use(
+                version,
+                crate::version::SchemaFeature::DecisionSets,
+                &format!("profiles.{name}.decision.set"),
+            )
+            .map_err(invalid)?;
+        }
         if crate::task_profiles::skip_unsupported_version(profile) {
             continue;
         }
@@ -183,9 +205,9 @@ pub fn decision_contract(
             }
             continue;
         }
-        if !matches!(profile.version.as_str(), "1" | "2" | "3") {
+        if !matches!(profile.version.as_str(), "1" | "2" | "3" | "4") {
             return Err(invalid(format!(
-                "profiles.{name}.version '{}' is unsupported for decision; use version '1', '2' or '3' or mark an unsupported profile ignorable",
+                "profiles.{name}.version '{}' is unsupported for decision; use version '1', '2', '3' or '4' or mark an unsupported profile ignorable",
                 profile.version
             )));
         }
@@ -210,11 +232,17 @@ pub fn decision_contract(
                 spec.images.is_empty()
                     && (!spec.media.is_empty() || spec.spoken_instructions.is_some())
             }
+            "4" => spec.images.is_empty() && spec.set.is_some(),
             _ => false,
         };
+        if profile.version != "4" && spec.set.is_some() {
+            return Err(invalid(format!(
+                "profiles.{name}.decision.set requires decision version '4'; retain the independent v1-v3 contract or upgrade explicitly"
+            )));
+        }
         if !valid_media {
             return Err(invalid(format!(
-                "profiles.{name}: decision v1 omits media; v2 requires images only; v3 requires typed media and/or spoken_instructions and omits images"
+                "profiles.{name}: decision v1 omits media; v2 requires images only; v3 requires typed media/spoken inputs without images; v4 requires set.recipe and uses typed media without the legacy images field"
             )));
         }
         if let Some(policy) = &spec.input_policy {
@@ -227,12 +255,13 @@ pub fn decision_contract(
                 .clone()
                 .unwrap_or_else(crate::DecisionInputPolicy::schema_v1_10),
         );
-        if spec.prompt_template.trim().is_empty()
+        if (spec.set.is_none() && spec.prompt_template.trim().is_empty())
+            || (spec.set.is_some() && !spec.prompt_template.is_empty())
             || profile.pooling.is_some()
             || profile.decoding.is_some()
         {
             return Err(invalid(format!(
-                "profiles.{name} needs a nonempty decision.prompt_template and final probabilities without pooling or decoding"
+                "profiles.{name} requires a nonempty prompt_template for v1-v3 or an authored set.recipe with omitted prompt_template for v4, and final probabilities without pooling/decoding"
             )));
         }
         let workflow = &metadata
@@ -250,7 +279,13 @@ pub fn decision_contract(
                 "profiles.{name} decision profiles must execute a non-generative workflow without text/token outputs; expose a separate decision-head workflow instead of reporting generated tokens as decisions"
             )));
         }
-        let expected_outputs = if profile.version == "1" { 1 } else { 2 };
+        let expected_outputs = if profile.version == "1" {
+            1
+        } else if profile.version == "4" {
+            3
+        } else {
+            2
+        };
         if profile.outputs.len() != expected_outputs
             || !profile.outputs.contains_key("probabilities")
             || (profile.version != "1" && !profile.outputs.contains_key("prompt_tokens"))
@@ -279,6 +314,12 @@ pub fn decision_contract(
             TensorDimension::Fixed(n)=>Some(usize::try_from(*n).ok().filter(|n|*n>0 && *n<=spec.max_options.get()).ok_or_else(||invalid(format!("profiles.{name} probability dimension must be positive and within decision.max_options")))?),
             _=>None,
         };
+        if spec.set.is_some() && (shape.len() != 1 || matches!(shape[0], TensorDimension::Fixed(_)))
+        {
+            return Err(invalid(format!(
+                "profiles.{name}.outputs.probabilities must be dynamic [offered_options] for decision sets; do not use question count or padded options as actual cardinality"
+            )));
+        }
         let names = if profile.version == "2" {
             spec.images.clone()
         } else {
@@ -361,10 +402,19 @@ pub fn decision_contract(
         } else {
             None
         };
+        let label_output =
+            set_contract::resolve_set_contract(name, profile, spec, workflow, &mut used)?;
         let mut prompt_count = 0;
         let mut bindings = Vec::new();
         let mut sequence_length = None;
         for (input_name, input) in &workflow.inputs {
+            if spec
+                .set
+                .as_ref()
+                .is_some_and(|set| set.inputs.names().contains(&input_name.as_str()))
+            {
+                continue;
+            }
             if media
                 .iter()
                 .any(|binding| binding.input.endpoint() == input_name)
@@ -442,6 +492,11 @@ pub fn decision_contract(
                 "profiles.{name} requires request-sourced runtime prompt_tokens; declare a tokenizer input"
             )));
         }
+        if spec.set.is_some() && (!bindings.is_empty() || sequence_length.is_some()) {
+            return Err(invalid(format!(
+                "profiles.{name}.decision.set requires dynamic prompt tokens and explicit set feature ports; omit legacy attention_mask/token_type_ids/option_count rather than guessing their per-question meaning"
+            )));
+        }
         result = Some(DecisionContract {
             profile: name.clone(),
             input_policy,
@@ -453,6 +508,7 @@ pub fn decision_contract(
             bindings,
             sequence_length,
             option_count,
+            label_output,
         });
     }
     Ok(result)
@@ -706,5 +762,110 @@ mod audio_contract_tests {
                 "invalid case {case} admitted"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod set_tests {
+    use super::*;
+    fn source() -> serde_json::Value {
+        serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/onnx_genai_workflows/decision_sets/inference_metadata.json"
+        )))
+        .unwrap()
+    }
+    fn admit(value: &serde_json::Value) -> Result<Option<DecisionContract>, DecisionContractError> {
+        decision_contract(&crate::parser::parse_metadata_json(value).unwrap())
+    }
+    #[test]
+    fn decision_set_schema_and_typed_admission_require_the_same_versioned_ports() {
+        let mut value = source();
+        value["schema_version"] = serde_json::json!("v1.23");
+        let error = crate::parser::parse_metadata_json(&value)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("storage_policy") && error.contains("v1.24"),
+            "{error}"
+        );
+        let mut metadata = crate::parser::parse_metadata_json(&source()).unwrap();
+        let contract = decision_contract(&metadata).unwrap().unwrap();
+        assert_eq!(contract.label_output(), Some(("label_logits", 32)));
+        metadata.schema_version = Some("v1.23".into());
+        let error = decision_contract(&metadata).unwrap_err().to_string();
+        assert!(error.contains("v1.24"), "{error}");
+    }
+    #[test]
+    fn decision_set_ports_roles_and_actual_output_label_width_fail_closed() {
+        for (field, expected) in [
+            ("mask", "attention_bias"),
+            ("roles", "distinct"),
+            ("labels", "labels"),
+            ("output", "fixed"),
+            ("missing", "absent"),
+            ("version", "version '4'"),
+        ] {
+            let mut value = source();
+            match field {
+                "mask" => {
+                    value["pipeline"]["workflow"]["inputs"]["set.attention_bias"]["contract"]["dtype"] =
+                        serde_json::json!("bool")
+                }
+                "roles" => {
+                    value["profiles"]["decision_head"]["decision"]["set"]["span_codes"]["answer"] =
+                        serde_json::json!(0)
+                }
+                "labels" => {
+                    value["profiles"]["decision_head"]["decision"]["set"]["labels"] =
+                        serde_json::json!(["hello"])
+                }
+                "output" => {
+                    value["pipeline"]["workflow"]["outputs"]["label_logits"]["contract"]["shape"] =
+                        serde_json::json!(["questions", "unknown_width"])
+                }
+                "missing" => {
+                    value["pipeline"]["workflow"]["inputs"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("set.label_ids");
+                }
+                "version" => value["profiles"]["decision_head"]["version"] = serde_json::json!("3"),
+                _ => unreachable!(),
+            }
+            let error = admit(&value).unwrap_err().to_string();
+            assert!(error.contains(expected), "{field}: {error}");
+        }
+    }
+    #[test]
+    fn decision_set_media_grouping_is_explicit_and_does_not_reinterpret_declared_mixed_order() {
+        let mut value = source();
+        value["profiles"]["decision_head"]["decision"]["media"] = serde_json::json!([
+            {"kind":"audio","input":"media.audio"},{"kind":"image","input":"media.image"}]);
+        for (endpoint, symbol) in [
+            ("media.audio", "audio_bytes"),
+            ("media.image", "image_bytes"),
+        ] {
+            value["pipeline"]["workflow"]["inputs"][endpoint] = serde_json::json!({"contract":{"dtype":"uint8","shape":[symbol]},"role":{"kind":"opaque"},"source":{"kind":"application","name":endpoint},"required":true});
+        }
+        let contract = admit(&value).unwrap().unwrap();
+        contract
+            .admit_media(&[
+                crate::EncodedMediaKind::Audio,
+                crate::EncodedMediaKind::Image,
+            ])
+            .unwrap();
+        assert!(
+            contract
+                .admit_media(&[
+                    crate::EncodedMediaKind::Image,
+                    crate::EncodedMediaKind::Audio
+                ])
+                .is_err()
+        );
+        value["profiles"]["decision_head"]["decision"]["set"]["media_order"] =
+            serde_json::json!("grouped_kinds");
+        let error = admit(&value).unwrap_err().to_string();
+        assert!(error.contains("image endpoints before audio"), "{error}");
     }
 }

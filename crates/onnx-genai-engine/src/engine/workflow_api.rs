@@ -284,11 +284,31 @@ impl Engine {
         &mut self,
         request: PipelineGenerateRequest,
     ) -> anyhow::Result<PipelineOutputs> {
+        self.run_pipeline_output_mode(request, false)
+    }
+
+    pub(crate) fn run_private_pipeline_outputs(
+        &mut self,
+        request: PipelineGenerateRequest,
+    ) -> anyhow::Result<PipelineOutputs> {
+        self.run_pipeline_output_mode(request, true)
+    }
+
+    fn run_pipeline_output_mode(
+        &mut self,
+        request: PipelineGenerateRequest,
+        private_workspace: bool,
+    ) -> anyhow::Result<PipelineOutputs> {
         self.reject_candidate_tree_raw_workflow_api("Engine::run_pipeline_outputs")?;
         self.reject_dflash_raw_workflow_api("Engine::run_pipeline_outputs")?;
         let request = self.apply_pipeline_request_defaults(request)?;
         crate::execution_metrics::uncovered_operation();
-        self.workflow_runtime_mut().run_pipeline_outputs(request)
+        if private_workspace {
+            self.workflow_runtime_mut()
+                .run_private_pipeline_outputs(request)
+        } else {
+            self.workflow_runtime_mut().run_pipeline_outputs(request)
+        }
     }
 
     /// Execute an authored generation workflow and preserve its structured

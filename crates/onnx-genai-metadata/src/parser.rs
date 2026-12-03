@@ -294,6 +294,20 @@ fn gate_document(document: &serde_yaml::Value) -> Result<(), crate::MetadataErro
         }
     })?;
     if document
+        .get("pipeline")
+        .and_then(|p| p.get("workflow"))
+        .and_then(|w| w.get("storage_policy"))
+        .and_then(serde_yaml::Value::as_str)
+        == Some("private_host")
+    {
+        crate::version::gate_feature_use(
+            version,
+            crate::version::SchemaFeature::PrivateHostWorkflows,
+            "pipeline.workflow.storage_policy",
+        )
+        .map_err(crate::MetadataError::Parse)?;
+    }
+    if document
         .get("package")
         .and_then(|p| p.get("tokenizer"))
         .and_then(|t| t.get("artifacts"))
@@ -515,6 +529,22 @@ fn gate_document(document: &serde_yaml::Value) -> Result<(), crate::MetadataErro
                     crate::version::SchemaFeature::DecisionAudio,
                     &format!(
                         "profiles.{}.decision.media",
+                        name.as_str().unwrap_or("<invalid-name>")
+                    ),
+                )
+                .map_err(crate::MetadataError::Parse)?;
+            }
+            if profile
+                .get("decision")
+                .is_some_and(|d| d.get("set").is_some())
+                || (profile.get("kind").and_then(|k| k.as_str()) == Some("decision")
+                    && profile.get("version").and_then(|v| v.as_str()) == Some("4"))
+            {
+                crate::version::gate_feature_use(
+                    version,
+                    crate::version::SchemaFeature::DecisionSets,
+                    &format!(
+                        "profiles.{}.decision.set",
                         name.as_str().unwrap_or("<invalid-name>")
                     ),
                 )

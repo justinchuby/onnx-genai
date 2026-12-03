@@ -267,6 +267,7 @@ pub(crate) struct WorkflowPerformanceCounters {
 pub struct WorkflowExecutionPlan<'a> {
     engine: &'a WorkflowRuntime,
     generation_control: Option<GenerationControl>,
+    private_host_workspace: bool,
     generation_output: Option<GenerationTokenOutput>,
     values: PipelineTensors,
     input_aliases: HashMap<String, String>,
@@ -289,6 +290,7 @@ pub struct WorkflowExecutionPlan<'a> {
 
 #[derive(Default)]
 pub(crate) struct WorkflowRunTelemetry {
+    private_host_workspace: bool,
     execution: super::execution_observation::WorkflowExecutionObservation,
     started: Option<std::time::Instant>,
     first_emit_ns: Option<u128>,
@@ -919,6 +921,75 @@ impl WorkflowRuntime {
         WorkflowExecutionPlan::new(self, request)?.execute_outputs()
     }
 
+    pub(crate) fn validate_private_workflow_capability(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            cfg!(feature = "native-backend")
+                && self.plan.decode_backend == EngineDecodeBackend::Native,
+            "pipeline.workflow.storage_policy private_host requires the Native synchronous Host backend in this build; select --backend native --device cpu or use a reusable workflow on an explicitly supported backend (ORT private storage is not implemented)"
+        );
+        anyhow::ensure!(
+            self.plan.workflow.storage_policy
+                == onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost,
+            "private tensor workflow invocation requires pipeline.workflow.storage_policy: private_host; declare its actual storage capability before loading"
+        );
+        anyhow::ensure!(
+            self.plan.workflow.state.is_empty() && self.plan.workflow.effects.is_empty(),
+            "private tensor workflow execution requires no state cells or external effects; author a stateless head workflow"
+        );
+        #[cfg(feature = "native-backend")]
+        if self.plan.decode_backend == EngineDecodeBackend::Native {
+            fn collect(
+                steps: &[onnx_genai_metadata::WorkflowStep],
+                names: &mut std::collections::BTreeSet<String>,
+            ) {
+                use onnx_genai_metadata::WorkflowStep;
+                for step in steps {
+                    match step {
+                        WorkflowStep::Invoke { component, .. } => {
+                            names.insert(component.clone());
+                        }
+                        WorkflowStep::Sequence { steps } => collect(steps, names),
+                        WorkflowStep::Loop { setup, steps, .. } => {
+                            collect(setup, names);
+                            collect(steps, names);
+                        }
+                        WorkflowStep::Branch { cases, default, .. } => {
+                            for case in cases.values() {
+                                collect(std::slice::from_ref(case), names);
+                            }
+                            if let Some(case) = default {
+                                collect(std::slice::from_ref(case.as_ref()), names);
+                            }
+                        }
+                        WorkflowStep::Emit { .. } => {}
+                    }
+                }
+            }
+            let mut names = std::collections::BTreeSet::new();
+            collect(&self.plan.workflow.steps, &mut names);
+            if let Some(components) = &self.backend.native_components {
+                components
+                    .borrow()
+                    .validate_private_host_components(&names)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_private_workflow_outputs(
+        &self,
+        request: PipelineGenerateRequest,
+    ) -> anyhow::Result<PipelineOutputs> {
+        anyhow::ensure!(
+            request.session_id.is_none(),
+            "private tensor workflow execution cannot borrow session state; submit an independent stateless head request"
+        );
+        self.validate_private_workflow_capability()?;
+        let mut plan = WorkflowExecutionPlan::new(self, request)?;
+        plan.private_host_workspace = true;
+        plan.execute_outputs()
+    }
+
     pub(crate) fn run_workflow_retained(
         &self,
         request: PipelineGenerateRequest,
@@ -1397,6 +1468,11 @@ impl<'a> WorkflowExecutionPlan<'a> {
         hosted: &[&str],
     ) -> anyhow::Result<Self> {
         engine.require_execution_admitted()?;
+        if engine.plan.workflow.storage_policy
+            == onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost
+        {
+            engine.validate_private_workflow_capability()?;
+        }
         let PipelineGenerateRequest {
             request,
             generation_control,
@@ -1534,6 +1610,8 @@ impl<'a> WorkflowExecutionPlan<'a> {
         Ok(Self {
             engine,
             generation_control,
+            private_host_workspace: engine.plan.workflow.storage_policy
+                == onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost,
             generation_output: None,
             values,
             input_aliases,
@@ -1717,6 +1795,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
         // One named owner for everything this pass alone holds (§3.3): its id
         // and the telemetry it accumulates. Both end with the pass.
         let mut pass = engine.begin_pass(self.max_iterations_only);
+        pass.telemetry.private_host_workspace = self.private_host_workspace;
         #[cfg(feature = "workflow-test-support")]
         {
             pass.telemetry.execution.test_observer = engine.plan.provider_test_observer.clone();
@@ -2850,6 +2929,7 @@ impl WorkflowRuntime {
                             &selected_outputs,
                             &component_output_shapes,
                             Some(&observation),
+                            telemetry.private_host_workspace,
                         )?;
                         telemetry.execution.publish_provider_outputs(
                             &observation,
@@ -3746,6 +3826,7 @@ impl WorkflowRuntime {
             outputs,
             &output_shapes,
             None,
+            false,
         )?;
         for (port, tensor) in &produced {
             if let Some(contract) = declaration.ports.outputs.get(port) {
@@ -3794,7 +3875,10 @@ impl WorkflowRuntime {
         selected_outputs: &std::collections::BTreeMap<String, String>,
         output_shapes: &std::collections::BTreeMap<String, Vec<usize>>,
         observation: Option<&super::execution_observation::ProviderObservation>,
+        private_host_workspace: bool,
     ) -> anyhow::Result<Vec<(String, Value)>> {
+        #[cfg(not(feature = "native-backend"))]
+        let _ = private_host_workspace;
         match self.plan.decode_backend {
             EngineDecodeBackend::Native => {
                 #[cfg(feature = "native-backend")]
@@ -3812,7 +3896,11 @@ impl WorkflowRuntime {
                         selected_outputs,
                         output_shapes,
                         observation,
-                        super::native_component::NativeHostInputLifetime::CompletedReusable,
+                        if private_host_workspace {
+                            super::native_component::NativeHostInputLifetime::PrivateScratch
+                        } else {
+                            super::native_component::NativeHostInputLifetime::CompletedReusable
+                        },
                     )
                 }
                 #[cfg(not(feature = "native-backend"))]

@@ -314,6 +314,7 @@ pub struct RerankingSpec {
 pub struct RealtimeSpec {
     pub default_mode: RealtimeMode,
     /// Jinja context: operation, text, call_id and the complete session settings.
+    #[serde(default)]
     pub prompt_template: String,
     #[serde(default)]
     pub voices: RealtimeSelections,
@@ -388,6 +389,9 @@ impl RealtimeSelections {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionSpec {
+    /// Independently tokenized typed sets with a real label/attention workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<DecisionSetSpec>,
     /// Ordered encoded state-image workflow endpoints (decision v2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
@@ -398,6 +402,7 @@ pub struct DecisionSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoken_instructions: Option<String>,
     /// Jinja context: state, instructions, type, options (key/description), variant.
+    #[serde(default)]
     pub prompt_template: String,
     /// Request semantics authored explicitly in schema v1.11 and newer.
     #[serde(default, skip_serializing_if = "Option::is_none")]

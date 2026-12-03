@@ -1,8 +1,8 @@
 //! SystemOne transport. Decision execution is a declared non-generative workflow.
 use super::*;
 use onnx_genai_engine::decision::{
-    DecisionAnswer, DecisionInput, DecisionLimits, DecisionMedia, DecisionQuestion,
-    PreparedDecision,
+    DecisionAnswer, DecisionBatchQuestion, DecisionBatchRequest, DecisionInput, DecisionLimits,
+    DecisionMedia, DecisionQuestion, PreparedDecision,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, num::NonZeroUsize};
@@ -165,9 +165,17 @@ pub(crate) async fn decide(
             state.config.max_decision_questions
         )));
     }
-    let media_urls = state_media(&mut request)?;
+    let mut media_urls = state_media(&mut request)?;
     let handle = resolve_model(&state.registry, &request.model).await?;
     let contract=handle.engine.decision.as_ref().ok_or_else(||ApiError{status:StatusCode::NOT_IMPLEMENTED,kind:"not_supported_error",message:format!("model '{}' declares no decision profile; select a package with profiles.<name>.kind: decision and a calibrated probability workflow",handle.id),retry_after_secs: None, startup_context: false})?;
+    if contract.spec().set.as_ref().is_some_and(|set| {
+        set.media_order == onnx_genai_metadata::DecisionSetMediaOrder::GroupedKinds
+    }) {
+        media_urls.sort_by_key(|media| match media.kind {
+            onnx_genai_metadata::EncodedMediaKind::Image => 0,
+            onnx_genai_metadata::EncodedMediaKind::Audio => 1,
+        });
+    }
     if let Some(max) = contract.input_policy().max_questions
         && request.questions.len() > max.get()
     {
@@ -233,6 +241,53 @@ pub(crate) async fn decide(
             None => None,
         });
     }
+    if contract.spec().set.is_some() {
+        let mut ids = Vec::with_capacity(questions.len());
+        let questions = questions
+            .into_iter()
+            .zip(spoken_inputs)
+            .map(|((id, question, _), spoken)| {
+                ids.push(id);
+                DecisionBatchQuestion { question, spoken }
+            })
+            .collect();
+        let result = handle
+            .engine
+            .decide_batch(DecisionBatchRequest {
+                state: request.state,
+                media,
+                questions,
+                limits: DecisionLimits {
+                    max_input_tokens: limit,
+                    template: onnx_genai_ort::TemplateLimits {
+                        max_output_bytes: state.config.max_decision_prompt_bytes,
+                        max_operations: state.config.max_decision_template_operations,
+                    },
+                },
+            })
+            .await
+            .map_err(map_generate_submit_error)?;
+        if result.answers().len() != ids.len() {
+            return Err(ApiError::internal(
+                "decision batch returned a different question cardinality; reload the declared set workflow",
+            ));
+        }
+        let mut answers = serde_json::Map::new();
+        for (id, answer) in ids.into_iter().zip(result.answers()) {
+            answers.insert(
+                id,
+                format_answer(
+                    answer.answer(),
+                    answer.options(),
+                    answer.probabilities(),
+                    || answer.legend(),
+                )?,
+            );
+        }
+        return Ok(Json(
+            json!({"model":handle.id,"answers":answers,"usage":{"input_tokens":result.prompt_tokens(),"output_tokens":0}}),
+        ));
+    }
     // Prepare all variants/questions before admitting any model work.
     let prepared = questions
         .into_iter()
@@ -269,27 +324,40 @@ pub(crate) async fn decide(
         tokens = tokens
             .checked_add(result.prompt_tokens())
             .ok_or_else(|| ApiError::internal("decision input usage overflow; split questions"))?;
-        let probabilities = result
-            .options()
-            .iter()
-            .zip(result.probabilities())
-            .map(|(option, p)| (option.key.clone(), json!(p)))
-            .collect::<serde_json::Map<_, _>>();
-        let answer = match result.answer() {
-            DecisionAnswer::Choice { key, confidence } => {
-                json!({"type":"choice","choice":key,"confidence":confidence,"probabilities":probabilities})
-            }
-            DecisionAnswer::Score { score, confidence } => {
-                let legend = result.legend().map_err(|e| {
-                    ApiError::internal(format!("format decision score legend: {e:#}"))
-                })?;
-                json!({"type":"score","score":score,"confidence":confidence,"probabilities":probabilities,"legend":legend})
-            }
-            DecisionAnswer::Noul { probability } => json!({"type":"noul","noul":probability}),
-        };
+        let answer = format_answer(
+            result.answer(),
+            result.options(),
+            result.probabilities(),
+            || result.legend(),
+        )?;
         answers.insert(id, answer);
     }
     Ok(Json(
         json!({"model":handle.id,"answers":answers,"usage":{"input_tokens":tokens,"output_tokens":0}}),
     ))
+}
+
+fn format_answer(
+    answer: &DecisionAnswer,
+    options: &[onnx_genai_metadata::DecisionOption],
+    probabilities: &[f64],
+    legend: impl FnOnce() -> anyhow::Result<BTreeMap<String, Value>>,
+) -> Result<Value, ApiError> {
+    let probabilities = options
+        .iter()
+        .zip(probabilities)
+        .map(|(option, p)| (option.key.clone(), json!(p)))
+        .collect::<serde_json::Map<_, _>>();
+    let value = match answer {
+        DecisionAnswer::Choice { key, confidence } => {
+            json!({"type":"choice","choice":key,"confidence":confidence,"probabilities":probabilities})
+        }
+        DecisionAnswer::Score { score, confidence } => {
+            let legend = legend()
+                .map_err(|e| ApiError::internal(format!("format decision score legend: {e:#}")))?;
+            json!({"type":"score","score":score,"confidence":confidence,"probabilities":probabilities,"legend":legend})
+        }
+        DecisionAnswer::Noul { probability } => json!({"type":"noul","noul":probability}),
+    };
+    Ok(value)
 }

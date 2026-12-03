@@ -1438,11 +1438,16 @@ impl WorkflowRuntime {
                 &directory.model_paths,
                 &graph_weights,
                 device,
-                resource_governor.cpu_memory_resources(
-                    onnx_runtime_ep_cpu::CpuCacheRetention::new(
+                {
+                    let retention = onnx_runtime_ep_cpu::CpuCacheRetention::new(
                         memory_strategy_plan.f32_weight_cache_admitted,
-                    ),
-                ),
+                    );
+                    match workflow.storage_policy {
+                        onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost => resource_governor.auxiliary_cpu_memory_resources(retention)
+                            .context("bind declared private Host workflow payloads to the Engine Host/process authority")?,
+                        onnx_genai_metadata::WorkflowStoragePolicy::Reusable => resource_governor.cpu_memory_resources(retention),
+                    }
+                },
                 // Composite pipeline planning ownership is a separate profile;
                 // preserve its existing behavior until pre-admission is wired.
                 None,
@@ -2403,6 +2408,15 @@ impl WorkflowRuntime {
         self.reject_candidate_tree_raw_execution("WorkflowRuntime::run_pipeline_outputs")?;
         self.reject_dflash_raw_execution("WorkflowRuntime::run_pipeline_outputs")?;
         self.run_workflow_outputs(request)
+    }
+
+    pub(crate) fn run_private_pipeline_outputs(
+        &mut self,
+        request: PipelineGenerateRequest,
+    ) -> anyhow::Result<PipelineOutputs> {
+        self.reject_candidate_tree_raw_execution("WorkflowRuntime::run_private_pipeline_outputs")?;
+        self.reject_dflash_raw_execution("WorkflowRuntime::run_private_pipeline_outputs")?;
+        self.run_private_workflow_outputs(request)
     }
 
     /// Return an aggregate output for a semantic role.
