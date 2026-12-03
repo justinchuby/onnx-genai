@@ -250,7 +250,7 @@ fn pool_delta(
     }
 }
 
-/// Which kernel families ran on which backend, and with what parallel degree.
+/// Which native kernel families and ISA routes ran, and with what parallel degree.
 ///
 /// The pool counters answer "how hard did `task_runtime` work"; they cannot
 /// answer "did this model use `task_runtime` at all". Those two produce the
@@ -273,7 +273,7 @@ fn attribute_routes(run: impl FnOnce() -> Result<()>) -> Result<Vec<RouteRow>> {
     for observation in dispatch_ledger::snapshot() {
         let key = (
             format!("{:?}", observation.family),
-            format!("{:?}", observation.backend),
+            format!("{:?}", observation.isa),
             observation.dtype,
         );
         match rows.iter_mut().find(|row| row.key() == key) {
@@ -283,7 +283,7 @@ fn attribute_routes(run: impl FnOnce() -> Result<()>) -> Result<Vec<RouteRow>> {
             }
             None => rows.push(RouteRow {
                 family: key.0,
-                backend: key.1,
+                isa: key.1,
                 dtype: observation.dtype,
                 calls: 1,
                 max_threads: observation.threads,
@@ -294,10 +294,10 @@ fn attribute_routes(run: impl FnOnce() -> Result<()>) -> Result<Vec<RouteRow>> {
     Ok(rows)
 }
 
-/// One `(family, backend, dtype)` route observed during attribution.
+/// One `(family, ISA route, dtype)` route observed during attribution.
 struct RouteRow {
     family: String,
-    backend: String,
+    isa: String,
     dtype: &'static str,
     calls: usize,
     max_threads: usize,
@@ -305,7 +305,7 @@ struct RouteRow {
 
 impl RouteRow {
     fn key(&self) -> (String, String, &'static str) {
-        (self.family.clone(), self.backend.clone(), self.dtype)
+        (self.family.clone(), self.isa.clone(), self.dtype)
     }
 }
 
@@ -889,7 +889,7 @@ fn report(label: &str, result: &ArmResult, args: &Args) {
     for route in &result.routes {
         println!(
             "  route:         {} -> {} ({}, {} calls, up to {} threads)",
-            route.family, route.backend, route.dtype, route.calls, route.max_threads
+            route.family, route.isa, route.dtype, route.calls, route.max_threads
         );
     }
     if dispatch_ledger::dropped() > 0 {

@@ -317,7 +317,6 @@ jobs:
           -p onnx-genai-runtime-config
           -p onnx-genai-scheduler
           -p onnx-runtime-protocol-trace
-          -p mlas-sys
           -p onnx-runtime-ir
           -p onnx-runtime-ep-api
           -p onnx-runtime-ep-cpu
@@ -463,8 +462,8 @@ jobs:
       # trips is the expensive part: the queue has been measured at ~2h, while
       # this whole job is 13-19min.
       #
-      # Deliberately NOT applied to the cargo steps below (clippy, the MLAS
-      # feature gates, the compile checks, the cross-target pass). Those are
+      # Deliberately NOT applied to the cargo steps below (clippy, the native
+      # oracle suites, the compile checks, the cross-target pass). Those are
       # the minutes in this job, and running all of them after an unrelated
       # ten-second failure would turn every trivial red into a full-length
       # one -- which is a real cost when the queue is deep, and the reason
@@ -565,14 +564,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 scripts/check_documented_commands.py
 
-      - name: Test feature-gate fallback coverage diagnostics
-        if: ${{ !cancelled() }}
-        run: python3 -m unittest discover -s scripts -p test_check_feature_gate_coverage.py
-
-      - name: Check feature-gated fast paths have fallback coverage
-        if: ${{ !cancelled() }}
-        run: python3 scripts/check_feature_gate_coverage.py
-
       # A documented environment variable that nothing parses produces no error
       # and no effect, so the mistake survives indefinitely. `device_policy`
       # went months that way (#678). This makes the gap a CI failure.
@@ -624,8 +615,6 @@ jobs:
       #
       # `workspace_test_packages.py verify` now fails if any tested package is
       # linted by nothing, so this list cannot silently fall behind again.
-      # mlas-sys is also checked by the Windows ARM64 job so MSVC/native
-      # build-script regressions do not hide behind the Linux quality lane.
       # Only the four maintained matcher/tokenizer forks may inherit an exact
       # original-source diagnostic. The wrapper first checks the full actual
       # graph, rejects every other warning, and retains literal -D warnings for
@@ -659,59 +648,22 @@ jobs:
             abi::code::tests::callback_can_release_last_export_and_return_to_resident_code \
             -- --ignored --exact
 
-      # Wrapped in `run_test_step` because the selector is a bare test NAME,
-      # which libtest does not police: an exact-name filter that matches nothing
-      # prints `ok. 0 passed` and exits 0. This step selects exactly one test,
-      # so a rename retires it silently. #2055.
-      - name: Check CPU EP MLAS-only feature configuration
+      # Guard every named native oracle against a silently empty filter.
+      - name: CPU EP independent native kernel oracles
         run: |
-          # shellcheck source=scripts/test_step.sh
           . ./scripts/test_step.sh
-          run_test_step "MLAS-only feature configuration" \
-            cargo test --locked \
-            -p onnx-runtime-ep-cpu \
-            --no-default-features \
-            --features mlas \
-            optimization_registry_excludes_nchwc_without_cnn_ops
-
-      # The MoE grouped driver hands several `*mut f32` out of one `&mut [f32]`
-      # to `MlasGemmBatch`, and its bit-exactness falsifiers are the only thing
-      # standing between a wrong batch offset and silently wrong logits.  Under
-      # the default feature set those tests compile the non-MLAS fallback, so
-      # the path that actually ships was going untested.  This runs them against
-      # the real MLAS batched GEMM.
-      # Guarded for the same reason (#2055), and this one matters most: the
-      # filter is a MODULE PATH, so moving or renaming the module -- not just a
-      # test -- empties it. Measured on this repo, `kernels::moe_renamed::`
-      # reports `ok. 0 passed` and exits 0.
-      - name: CPU EP MoE tests against real MLAS
+          run_test_step "native kernel reference" \
+            cargo test --locked -p onnx-runtime-ep-cpu --lib native_kernel_reference::
+          run_test_step "native Conv reference" \
+            cargo test --locked -p onnx-runtime-ep-cpu --test conv_native_reference
+          run_test_step "native dispatch observation" \
+            cargo test --locked -p onnx-runtime-ep-cpu --test native_dispatch_observation
+      - name: CPU EP and plugin all-feature validation
         run: |
-          # shellcheck source=scripts/test_step.sh
-          . ./scripts/test_step.sh
-          run_test_step "CPU EP MoE against real MLAS" \
-            cargo test --locked \
-            -p onnx-runtime-ep-cpu \
-            --no-default-features \
-            --features mlas \
-            kernels::moe::
-
-      # QLinearMatMul requantizes inside MLAS through the same output processor
-      # ORT uses, and the tests that pin that fused path bit-for-bit against the
-      # scalar loop only exist under `--features mlas`.  Nothing else in the
-      # pipeline runs them: the coverage lane builds this crate without MLAS and
-      # the ORT lane tests the plugin crate, not these unit tests.
-      # Guarded for the same reason (#2055): module-path filter, and this is
-      # the only place the fused MLAS requantize path is tested at all.
-      - name: CPU EP QLinearMatMul tests against real MLAS
-        run: |
-          # shellcheck source=scripts/test_step.sh
-          . ./scripts/test_step.sh
-          run_test_step "CPU EP QLinearMatMul against real MLAS" \
-            cargo test --locked \
-            -p onnx-runtime-ep-cpu \
-            --no-default-features \
-            --features mlas \
-            kernels::qlinear_matmul::
+          cargo check --locked -p onnx-runtime-ep-cpu --no-default-features --lib
+          cargo check --locked -p onnx-runtime-ep-cpu --no-default-features --features ops-cnn --lib
+          cargo test --locked -p onnx-runtime-ep-cpu --all-features
+          cargo test --locked -p onnx-runtime-ep-cpu-plugin --all-features
 
       # x86_64-apple-darwin changes target_arch but leaves target_os="macos",
       # so cfg(target_os) errors are invisible.  This step uses a genuine Linux
@@ -757,7 +709,7 @@ jobs:
           shellcheck scripts/squad_promote_guard.sh scripts/squad_promote_guard_test.sh
           bash scripts/squad_promote_guard_test.sh
 
-      # The Miri lane and the three MLAS steps above select tests by name, and
+      # The Miri lane and the native oracle steps above select tests by name, and
       # libtest exits 0 on a filter that matches nothing -- so a renamed test
       # turns its step into a no-op that reports `ok`. `run_miri` and
       # `run_test_step` refuse that, and this suite is what proves they still
@@ -842,7 +794,7 @@ jobs:
       #
       # Serialized for the reason the `CLI ORT` step was: several integration
       # tests select sessions through process-wide environment variables.
-      # The completed CPU/MLAS tests and clippy configurations form a separate
+      # The completed CPU tests and clippy configurations form a separate
       # artifact cohort. A main run retained 67 GB here with only 19 GB free
       # before linking the ORT integration binaries. Retire that cohort before
       # compiling the next one, keeping line tables and every test enabled.
@@ -881,14 +833,9 @@ jobs:
           test -n "$packages" || { echo "::error::lane 'ort-backed' resolved to an empty package set"; exit 1; }
           cargo test --locked $packages -- --test-threads=1
 
-      # No shipped artifact links MLAS: the wheel builds it only when someone
-      # opts in with NXRT_EP_CPU_RESEARCH_MLAS=1 on one of the platforms in
-      # python/nxrt-ep-cpu/setup.py: MLAS_TARGETS, and release automation never
-      # sets it. This lane is the only place the vendored C++/asm is compiled,
-      # so it is what keeps the research reference usable -- a differential
-      # measurement you cannot build is a measurement you do not have.
-      - name: Build the CPU plugin cdylib with the MLAS research reference
-        run: cargo build --locked -p onnx-runtime-ep-cpu-plugin --features mlas
+      # Validate the native plugin cdylib on this platform.
+      - name: Build the native CPU plugin cdylib
+        run: cargo build --locked -p onnx-runtime-ep-cpu-plugin --all-features
 
   rust-coverage:
     name: Rust coverage (${{ matrix.name }})
@@ -983,15 +930,10 @@ jobs:
       # derived from cargo metadata and the commented deny-list in
       # `.github/scripts/workspace_test_packages.py`, so new offline workspace
       # crates are tested by default.
-      # No shipped artifact links MLAS: the wheel builds it only when someone
-      # opts in with NXRT_EP_CPU_RESEARCH_MLAS=1 on one of the platforms in
-      # python/nxrt-ep-cpu/setup.py: MLAS_TARGETS, and release automation never
-      # sets it. This lane is the only place the vendored C++/asm is compiled,
-      # so it is what keeps the research reference usable -- a differential
-      # measurement you cannot build is a measurement you do not have.
-      - name: Build the CPU plugin cdylib with the MLAS research reference
+      # Validate the native plugin cdylib on this platform.
+      - name: Build the native CPU plugin cdylib
         if: runner.os != 'Linux'
-        run: cargo build --locked -p onnx-runtime-ep-cpu-plugin --features mlas
+        run: cargo build --locked -p onnx-runtime-ep-cpu-plugin --all-features
 
       - name: Test cross-platform offline crates with coverage
         shell: bash
@@ -1005,23 +947,6 @@ jobs:
         with:
           files: codecov-offline.json
           flags: offline
-          fail_ci_if_error: false
-          token: ${{ secrets.CODECOV_TOKEN }}
-      # Keep MLAS coverage on Linux; the Windows ARM64 lane below separately
-      # validates that the native build script stays MSVC-compatible.
-      - name: Test Linux-only offline crates with coverage
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          packages="$(python .github/scripts/workspace_test_packages.py cargo-args linux-only)"
-          test -n "$packages" || { echo "::error::lane 'linux-only' resolved to an empty package set"; exit 1; }
-          cargo llvm-cov --locked --codecov --output-path codecov-mlas.json $packages
-      - name: Upload MLAS coverage to Codecov
-        if: always() && runner.os == 'Linux'
-        uses: codecov/codecov-action@v7
-        with:
-          files: codecov-mlas.json
-          flags: mlas
           fail_ci_if_error: false
           token: ${{ secrets.CODECOV_TOKEN }}
 
@@ -1078,17 +1003,10 @@ jobs:
           python-version: "3.12"
       - name: Install Python test dependencies
         run: python -m pip install --upgrade numpy onnxscript
-      - name: Build mlas-sys on Windows ARM64
-        run: cargo build --locked --target aarch64-pc-windows-msvc -p mlas-sys
 
-      # No shipped artifact links MLAS: the wheel builds it only when someone
-      # opts in with NXRT_EP_CPU_RESEARCH_MLAS=1 on one of the platforms in
-      # python/nxrt-ep-cpu/setup.py: MLAS_TARGETS, and release automation never
-      # sets it. This lane is the only place the vendored C++/asm is compiled,
-      # so it is what keeps the research reference usable -- a differential
-      # measurement you cannot build is a measurement you do not have.
-      - name: Build the CPU plugin cdylib with the MLAS research reference
-        run: cargo build --locked --target aarch64-pc-windows-msvc -p onnx-runtime-ep-cpu-plugin --features mlas
+      # Validate the native plugin cdylib on this platform.
+      - name: Build the native CPU plugin cdylib
+        run: cargo build --locked --target aarch64-pc-windows-msvc -p onnx-runtime-ep-cpu-plugin --all-features
       # Platform execution is the signal here; coverage for most of these
       # offline crates is already reported by x64/macOS lanes, and ARM64
       # instrumentation owned the critical path.
@@ -1333,18 +1251,12 @@ jobs:
       - name: Test onnx-runtime-ep-cpu-plugin (ORT gate)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: cargo test --locked --no-fail-fast -p onnx-runtime-ep-cpu-plugin
-      # The same suite with the research reference linked. The run above is the
-      # shipped configuration, but precisely because it links nothing the tests
-      # that care about linkage are vacuous there: the build-identity assertion
-      # is trivially satisfied, the symbol-leakage check has nothing to leak,
-      # and a testkit that rebuilds a feature-specific cdylib *without* its
-      # features -- the defect fixed alongside this step -- is only observable
-      # when features are requested. This lane is where they have teeth.
-      - name: Test onnx-runtime-ep-cpu-plugin with the MLAS reference (ORT gate)
+      # Check the complete native plugin feature set against ORT too.
+      - name: Test onnx-runtime-ep-cpu-plugin all features (ORT gate)
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: >-
           cargo test --locked --no-fail-fast
-          -p onnx-runtime-ep-cpu-plugin --features mlas
+          -p onnx-runtime-ep-cpu-plugin --all-features
       - name: Upload CLI ORT coverage to Codecov
         if: always()
         uses: codecov/codecov-action@v7

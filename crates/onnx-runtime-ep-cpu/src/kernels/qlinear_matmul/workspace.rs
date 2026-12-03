@@ -2,7 +2,7 @@
 //! Planning validates descriptors only; it never reads input payloads.
 use super::super::packed_bytes::PackedByteSource;
 use super::quant_sources::{OutputQuantization, QuantSource};
-use super::{Geometry, QgemmRoute, is_quantized, qgemm_native};
+use super::{Geometry, is_quantized, qgemm_native};
 use crate::strided::{HostStorageGeometry, validate_host_storage};
 use onnx_runtime_ep_api::{
     CapacityRange, DevicePtr, EpError, Result, TensorMut, TensorView, WorkspaceLayout,
@@ -29,51 +29,15 @@ fn output_geometry(view: &TensorView<'_>) -> Result<HostStorageGeometry> {
     }
 }
 
-pub(super) enum AccumulationPlan {
-    #[cfg(feature = "mlas")]
-    Mlas(QgemmRoute),
-    Native(qgemm_native::Plan),
-}
-impl AccumulationPlan {
-    fn new(route: Option<QgemmRoute>, g: &Geometry) -> Result<Self> {
-        #[cfg(feature = "mlas")]
-        if let Some(route) = route {
-            return Ok(Self::Mlas(route));
-        }
-        #[cfg(not(feature = "mlas"))]
-        let _ = route;
-        let (m, k, n) = if g.result_len == 0 {
-            (0, 0, 0)
-        } else {
-            (g.m, g.k, g.n)
-        };
-        Ok(Self::Native(qgemm_native::Plan::new(m, k, n)?))
-    }
-    fn allocation_layout(&self) -> Layout {
-        match self {
-            #[cfg(feature = "mlas")]
-            Self::Mlas(_) => Layout::new::<()>(),
-            Self::Native(plan) => plan.allocation_layout(),
-        }
-    }
-    pub(super) fn flips(&self) -> (bool, bool) {
-        match self {
-            #[cfg(feature = "mlas")]
-            Self::Mlas(route) => (route.flip_a, route.flip_b),
-            Self::Native(_) => (false, false),
-        }
-    }
-}
-
 pub(super) struct Plan<'a> {
-    layout: WorkspaceLayout<11>,
+    layout: WorkspaceLayout<10>,
     staged: bool,
     pub(super) a: PackedByteSource<'a>,
     pub(super) b: PackedByteSource<'a>,
     pub(super) a_quant: QuantSource<'a>,
     pub(super) b_quant: QuantSource<'a>,
     pub(super) y_quant: OutputQuantization<'a>,
-    pub(super) accumulation: AccumulationPlan,
+    pub(super) accumulation: qgemm_native::Plan,
     pub(super) scale_type: ScaleType,
 }
 
@@ -154,22 +118,12 @@ impl<'a> Plan<'a> {
             .into_iter()
             .any(|source| source.overlaps(out));
         let active = g.result_len != 0;
-        let route = active
-            .then(|| {
-                QgemmRoute::select(
-                    a_quant.is_per_axis(),
-                    inputs[0].dtype == DataType::Int8,
-                    inputs[3].dtype == DataType::Int8,
-                    g,
-                )
-            })
-            .flatten();
-        let a_bytes = if active && (a.copy_bytes() != 0 || route.is_some_and(|r| r.flip_a)) {
+        let a_bytes = if active && a.copy_bytes() != 0 {
             a.geometry().elements()
         } else {
             0
         };
-        let b_bytes = if active && (b.copy_bytes() != 0 || route.is_some_and(|r| r.flip_b)) {
+        let b_bytes = if active && b.copy_bytes() != 0 {
             b.geometry().elements()
         } else {
             0
@@ -194,7 +148,12 @@ impl<'a> Plan<'a> {
         } else {
             region(epilogue, 8, std::mem::align_of::<f64>(), "typed epilogue")?
         };
-        let accumulation = AccumulationPlan::new(route, g)?;
+        let (m, k, n) = if g.result_len == 0 {
+            (0, 0, 0)
+        } else {
+            (g.m, g.k, g.n)
+        };
+        let accumulation = qgemm_native::Plan::new(m, k, n)?;
         let layout = WorkspaceLayout::new([
             accumulator_region(g)?,
             region(if staged { g.result_len } else { 0 }, 1, 1, "publication")?,
@@ -210,12 +169,6 @@ impl<'a> Plan<'a> {
             region(columns, 4, std::mem::align_of::<i32>(), "B zero-points")?,
             region(columns, 4, std::mem::align_of::<f32>(), "B scales")?,
             epilogue_layout,
-            region(
-                if route.is_some() { columns } else { 0 },
-                1,
-                1,
-                "MLAS zero-point bytes",
-            )?,
             accumulation.allocation_layout(),
         ])?;
         Ok(Self {
@@ -246,7 +199,7 @@ impl<'a> Plan<'a> {
         }
     }
 
-    pub(super) fn bind(&self, workspace: Option<WorkspaceView>) -> Result<[WorkspaceView; 11]> {
+    pub(super) fn bind(&self, workspace: Option<WorkspaceView>) -> Result<[WorkspaceView; 10]> {
         self.layout
             .bind(workspace)
             .map_err(|source| EpError::Backend {

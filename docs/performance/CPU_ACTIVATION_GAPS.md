@@ -1,5 +1,11 @@
 # CPU EP activation and norm gaps against ORT
 
+> This living journal preserves measurements and implementation notes from their
+> original revisions. References below to the "current tree", MLAS routes or
+> optional MLAS features refer to those revisions; the MLAS integration has now
+> been removed. Original numerical results remain historical, and do not establish
+> current native performance. See [current native validation](CPU_MLAS_MIGRATION.md).
+
 This EP claims every node it supports. When it is selected it does not hand
 work back to ORT's CPU EP, so a range where it is slower than ORT is a **kernel
 to optimize**, not a node to give away.
@@ -19,13 +25,21 @@ Host: AMD EPYC 9V74, 32 vCPU, `avx2 f16c fma`, AVX-512 masked off. Ratios are
 **ours ÷ ORT**, so **below 1.00 means we are slower** and the row is a gap to
 close.
 
-The elementwise grid is reproducible from the tree:
+The original grid is a historical measurement. The current harness can run an
+unmatched native diagnostic, which does not reproduce a thread-matched A/B:
+
+
+Historical measurement settings: `NXRT_MM_BENCH_THREADS=1` and
+`ONNX_GENAI_MLAS_THREADPOOL_THREADS=1` were used
+in the original experiment. This MLAS override has been removed and is not
+implemented in the current tree; the current command omits it. The recorded
+results remain historical and have not been remeasured with this command.
 
 ```sh
-NXRT_MM_BENCH=1 NXRT_MM_BENCH_THREADS=1 ONNX_GENAI_MLAS_THREADPOOL_THREADS=1 \
+NXRT_MM_BENCH=1 \
 NXRT_MM_BENCH_CASE=f32_1m NXRT_MM_BENCH_ITERS=31 taskset -c 8-15 \
 cargo test --release -p onnx-runtime-ep-cpu-plugin --test plugin_ort_e2e \
-  plugin_path_ab -- --nocapture --ignored
+  plugin_path_ab_vs_plain_ort -- --nocapture --ignored
 ```
 
 `unary_bench_cases()` holds the cases; `f32_4k`, `f32_1m` and `f16_1m` select

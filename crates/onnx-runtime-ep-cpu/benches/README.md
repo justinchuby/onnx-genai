@@ -208,7 +208,7 @@ Rayon pool with the stated worker count, while ORT uses the same intra-op count
 and one inter-op thread. The current gap is therefore approximately 16–21×,
 depending on the matched thread count. The standing bar remains no slower than
 ORT at matching shape, dtype, and thread count while preserving the Rust EP's
-broader dtype coverage. Porting MLAS GEMM/MatMul is the recommended next step.
+broader dtype coverage. Measure the remaining native GEMM/MatMul gaps against the recorded baselines.
 
 ## Numeric regressions
 

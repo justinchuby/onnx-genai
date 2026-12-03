@@ -115,12 +115,9 @@ impl GemmPlan {
         } else {
             count(&[k, n], "im2col")?
         };
-        // In an MLAS research build this independent native comparator keeps
-        // its existing Generic override, including environment overrides.
-        #[cfg(not(feature = "mlas"))]
+
         let backend = crate::backend::CpuBackend::auto_detect();
-        #[cfg(feature = "mlas")]
-        let backend = crate::backend::CpuBackend::Generic;
+
         let phase = if output_len == 0 {
             OperationPlan::EMPTY
         } else {

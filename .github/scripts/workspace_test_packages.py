@@ -270,12 +270,6 @@ ORT_BACKED = frozenset(
     }
 )
 
-# MLAS is Linux-tested for coverage and separately built on Windows ARM64; keep
-# it out of the cross-platform coverage/ARM test lanes that intentionally avoid
-# native MLAS execution there.
-LINUX_ONLY = frozenset({"mlas-sys"})
-
-
 def workspace_packages() -> set[str]:
     metadata = json.loads(
         subprocess.check_output(
@@ -307,11 +301,9 @@ def lane_packages(lane: str) -> list[str]:
         case "offline-linux":
             selected = offline
         case "offline-cross-platform":
-            selected = offline - LINUX_ONLY
+            selected = offline
         case "ort-backed":
             selected = ORT_BACKED & packages
-        case "linux-only":
-            selected = LINUX_ONLY & packages
         case "lint":
             # Every package clippy can compile -- which, since it only ever
             # *checks* and never links or runs a test binary, is every member
@@ -324,7 +316,7 @@ def lane_packages(lane: str) -> list[str]:
     return sorted(selected)
 
 
-LANES = ("offline-linux", "offline-cross-platform", "ort-backed", "linux-only", "lint")
+LANES = ("offline-linux", "offline-cross-platform", "ort-backed", "lint")
 
 # `cargo clippy ...` spelled across a folded YAML scalar. A step ends at a blank
 # line or at the next `- name:`/key at or below the invocation's indentation.
@@ -501,7 +493,6 @@ def verify(simulate_missing: str | None = None, simulate_unlinted: str | None = 
         set(lane_packages("offline-linux"))
         | set(lane_packages("offline-cross-platform"))
         | set(lane_packages("ort-backed"))
-        | set(lane_packages("linux-only"))
     )
     if simulate_missing:
         tested.discard(simulate_missing)
@@ -2963,7 +2954,7 @@ def _probe_clippy_generator_var(shape: str = "referenced") -> int:
       clippy step carries no `name:` so it sits at the invocation's own
       indentation.
     """
-    lane = "python .github/scripts/workspace_test_packages.py cargo-args linux-only"
+    lane = "python .github/scripts/workspace_test_packages.py cargo-args ort-backed"
     step = [
         "      - name: Clippy offline crates",
         "        shell: bash",
@@ -2973,7 +2964,7 @@ def _probe_clippy_generator_var(shape: str = "referenced") -> int:
     ]
     if shape == "referenced":
         lines = step + ["          cargo clippy --locked --all-targets $packages -- -D warnings"]
-        want = set(lane_packages("linux-only"))
+        want = set(lane_packages("ort-backed"))
     elif shape == "unreferenced":
         lines = step + [
             "          cargo clippy --locked --all-targets -p onnx-genai-cli -- -D warnings"
@@ -3195,7 +3186,7 @@ def _self_test_arms() -> tuple[int, int]:
             _probe_clippy_generator_var,
             {"shape": "referenced"},
             0,
-            sorted(lane_packages("linux-only")),
+            sorted(lane_packages("ort-backed")),
         ),
         (
             "linted_packages refuses a lane the clippy call never references",

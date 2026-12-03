@@ -91,14 +91,8 @@ fn clip_execute<T: NumericElem + PartialOrd>(
     // Validate every supplied descriptor before either implementation can read
     // a bound or form a raw dense slice. The feature never changes this contract.
     let elements = validate_clip_storage::<T>(inputs, &outputs[0])?;
-    if elements != 0 {
-        #[cfg(feature = "mlas")]
-        if clip_contiguous_f32(kernel, inputs, &mut outputs[0])? {
-            return Ok(());
-        }
-        if clip_dense(kernel, inputs, &mut outputs[0])? {
-            return Ok(());
-        }
+    if elements != 0 && clip_dense(kernel, inputs, &mut outputs[0])? {
+        return Ok(());
     }
     clip_typed::<T>(kernel, inputs, outputs)
 }
@@ -177,50 +171,6 @@ pub static CLIP_F32_FAST_TEST_HITS: std::sync::atomic::AtomicU64 =
 /// Bulk f32 clamp: dst[i] = clamp(src[i], minimum, maximum).
 /// Uses NEON fmax/fmin on aarch64; scalar loop elsewhere.
 #[inline]
-#[cfg(feature = "mlas")]
-fn clip_contiguous_f32(
-    kernel: &ClipKernel,
-    inputs: &[TensorView],
-    output: &mut TensorMut,
-) -> Result<bool> {
-    if inputs[0].dtype != DataType::Float32
-        || output.dtype != DataType::Float32
-        || inputs[0].shape != output.shape
-        || !inputs[0].is_contiguous()
-        || !output.is_contiguous()
-    {
-        return Ok(false);
-    }
-    let minimum = if inputs.len() > 1 && !inputs[1].is_absent() {
-        scalar_typed::<f32>("Clip min", &inputs[1])?
-    } else {
-        kernel.min.unwrap_or(f32::NEG_INFINITY)
-    };
-    let maximum = if inputs.len() > 2 && !inputs[2].is_absent() {
-        scalar_typed::<f32>("Clip max", &inputs[2])?
-    } else {
-        kernel.max.unwrap_or(f32::INFINITY)
-    };
-    if minimum > maximum {
-        return Err(EpError::KernelFailed(
-            "Clip: min must not exceed max".into(),
-        ));
-    }
-    if super::dense_elementwise::dense_storage::<f32>(&inputs[0], output)?
-        != Some(super::dense_elementwise::DenseAliasing::Disjoint)
-    {
-        return Ok(false);
-    }
-    let input = to_dense_f32_widen("Clip", &inputs[0])?;
-    let output_len = output.numel();
-    // SAFETY: equal contiguous Float32 shapes prove the output span, and the
-    // range check proves it does not overlap the borrowed input.
-    let output =
-        unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<f32>(), output_len) };
-    crate::kernels::simd_activations::clip_chunked(&input, output, minimum, maximum);
-    Ok(true)
-}
-
 fn clip_typed<T: NumericElem + PartialOrd>(
     kernel: &ClipKernel,
     inputs: &[TensorView],
@@ -1973,13 +1923,8 @@ mod tests {
         assert_eq!(NMS_SELECTION_RUNS.with(std::cell::Cell::get), 0);
     }
 
-    /// Proves the fast (non-MLAS) path fires on contiguous f32 input.
+    /// Proves the fast path fires on contiguous f32 input.
     ///
-    /// Calls `clip_dense` directly rather than going through
-    /// `execute`, because with `--features mlas` the MLAS activation path runs
-    /// first and returns, so the fast path would never be reached and the hit
-    /// counter would never move. This test is about the fast path itself, so it
-    /// exercises the fast path itself and stays meaningful in both builds.
     #[test]
     fn clip_f32_fast_path_fires_on_contiguous_input() {
         let before = CLIP_F32_FAST_TEST_HITS.load(std::sync::atomic::Ordering::Relaxed);
@@ -2051,11 +1996,6 @@ mod tests {
         let lo = Owned::f32(&[], &[0.0]);
         let hi = Owned::f32(&[], &[6.0]);
         let mut y = Owned::zeros_f32(&[5]);
-        // Direct call: with `--features mlas` the MLAS activation path shadows
-        // this one in `execute`, and MLAS implements Clip with SIMD min/max,
-        // which returns the non-NaN operand and so clamps NaN to a bound. That
-        // divergence belongs to the opt-in MLAS path; this test pins the
-        // reference contract for the kernel it names.
         let kernel = ClipKernel {
             min: None,
             max: None,

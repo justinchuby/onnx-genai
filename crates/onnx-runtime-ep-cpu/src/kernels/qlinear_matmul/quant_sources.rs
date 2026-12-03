@@ -194,12 +194,6 @@ impl<'a> QuantSource<'a> {
         matches!(self.layout, ParameterLayout::PerAxis(_))
     }
 
-    #[cfg(feature = "mlas")]
-    pub(super) fn scalar_zero_point(&self) -> i32 {
-        debug_assert!(!self.is_per_axis());
-        self.zero_points.get(0)
-    }
-
     pub(super) fn scale_lanes(&self) -> usize {
         match self.layout {
             ParameterLayout::Scalar => 1,

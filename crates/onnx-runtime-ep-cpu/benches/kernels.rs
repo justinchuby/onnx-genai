@@ -177,8 +177,6 @@ fn bench_matmul(c: &mut Criterion) {
         "generic",
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         "simd",
-        #[cfg(feature = "mlas")]
-        "mlas",
     ];
 
     for (size, m, k, n) in [

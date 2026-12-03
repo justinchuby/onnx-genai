@@ -115,7 +115,7 @@ feature wiring even for a CPU-only run):
 
 ```bash
 cargo build --release -p onnx-genai-bench \
-  --no-default-features --features mlas,cuda-13000 --bin bench_generic
+  --no-default-features --features cuda-13000 --bin bench_generic
 ```
 
 Then:

@@ -1,5 +1,11 @@
 # CPU matmul performance vs ONNX Runtime
 
+> This living journal preserves measurements and implementation notes from their
+> original revisions. References below to the "current tree", MLAS routes or
+> optional MLAS features refer to those revisions; the MLAS integration has now
+> been removed. Original numerical results remain historical, and do not establish
+> current native performance. See [current native validation](CPU_MLAS_MIGRATION.md).
+
 Measured `MatMul` / `Gemm` / `MatMulNBits` / `QLinearMatMul` ratios against ONNX Runtime's own CPU
 kernels.
 
@@ -930,17 +936,27 @@ Not measurable on this host, and therefore **not claimed anywhere**:
 The `QLinearMatMul` numbers in [3b](#3b-the-build-we-ship-had-no-integer-gemm-at-all-fixed-by-1194)
 come from two harnesses instead. The session A/B — the one that counts — is
 
+
+Historical measurement settings: `NXRT_MM_BENCH_THREADS=1` and
+`ONNX_GENAI_MLAS_THREADPOOL_THREADS=1` were used
+in the original experiment. This MLAS override has been removed and is not
+implemented in the current tree; the current command omits it. The recorded
+results remain historical and have not been remeasured with this command.
+
 ```sh
 export NXRT_ORT_LIB_DIR=<ort-prebuilt>/lib
 NXRT_REQUIRE_ORT_TESTS=1 NXRT_MM_BENCH=1 NXRT_MM_BENCH_CASE=qlinear \
-  NXRT_MM_BENCH_ITERS=61 NXRT_MM_BENCH_THREADS=1 \
-  ONNX_GENAI_MLAS_THREADPOOL_THREADS=1 RAYON_NUM_THREADS=1 \
+  NXRT_MM_BENCH_ITERS=61 \
+  RAYON_NUM_THREADS=1 \
   taskset -c 8-15 cargo test --release -p onnx-runtime-ep-cpu-plugin \
   --test plugin_ort_e2e plugin_path_ab_vs_plain_ort -- --ignored --nocapture
 ```
 
-All three thread knobs must agree or the harness refuses to run: a pinned A/B needs both pools
-pinned. Use `-c 8-15` at one thread and `-c 0-15` above it. The kernel-level scaling table comes
+The current command is an unmatched diagnostic, not a reproduction of the historical
+thread-matched results. Native per-domain realized budgets are not yet exported by
+the loaded plugin, so the harness rejects a native comparison with an explicit
+`NXRT_MM_BENCH_THREADS` request. CPU affinity and Rayon configuration alone do not
+prove every kernel's realized budget. The historical kernel-level scaling table comes
 from
 
 ```sh

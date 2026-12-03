@@ -39,7 +39,7 @@ step "A fmt-all"            cargo fmt --all -- --check
 step "B build-offline"      bash -c "cargo build --locked $PKGS_BUILD"
 step "C test-ep-cpu"        cargo test --locked -p onnx-runtime-ep-cpu
 step "D clippy-offline"     bash -c "cargo clippy --locked --all-targets $PKGS_BUILD -- -D warnings"
-step "E test-mlas-feature"  cargo test --locked -p onnx-runtime-ep-cpu --features mlas
+step "E test-cpu-all-features"  cargo test --locked -p onnx-runtime-ep-cpu --all-features
 step "F clippy-native-be"   cargo clippy --locked --all-targets -p onnx-genai-engine --features native-backend -- -D warnings
 step "G clippy-aarch64-linux" cargo clippy --locked --target aarch64-unknown-linux-gnu -p onnx-runtime-ep-cpu -- -D warnings
 # G only *compiles* for aarch64. This runs the suite, so the non-x86 fallback
@@ -103,7 +103,7 @@ step_if "H check-win-arm64" cargo-xwin "cargo install cargo-xwin && rustup targe
   cargo xwin check --locked --target aarch64-pc-windows-msvc -p onnx-runtime-ep-cpu
 step "I ep-cpu-no-default"  cargo test --locked -p onnx-runtime-ep-cpu --no-default-features
 step "J ep-cpu-all-features" cargo check --locked -p onnx-runtime-ep-cpu --all-features
-step "K no-mlas-artifacts"  cargo test --locked -p onnx-runtime-ep-cpu-plugin --test default_artifacts_are_mlas_free
+step "K no-mlas-artifacts"  cargo test --locked -p onnx-runtime-ep-cpu-plugin --test artifacts_are_mlas_free
 step "L cross-compile-sh"   bash scripts/check_cross_compile.sh
 
 for s in check_publish_order check_profile_table check_platform_naming \

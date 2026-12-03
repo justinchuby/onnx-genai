@@ -98,7 +98,31 @@ fn owner_case(op: &str, name: &str) {
                 .unwrap()
                 .require_ready()
                 .unwrap();
-            assert_eq!(req.capacity.minimum(), 0);
+            // Gemm stages its complete result until all sources have been
+            // consumed; MatMul can write this disjoint output directly.
+            let minimum = if op == "Gemm" {
+                m * n * size_of::<f32>()
+            } else {
+                0
+            };
+            assert_eq!(req.capacity.minimum(), minimum as u64);
+            assert!(req.capacity.preferred() >= req.capacity.minimum());
+            if minimum != 0 {
+                let error = kernel
+                    .execute_in_context(
+                        &inputs,
+                        &mut [output(y.as_mut_ptr())],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+                    )
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains(&format!("{minimum} bytes"))
+                        && error.contains("prepare and pass"),
+                    "{error}"
+                );
+                assert!(y.iter().all(|&v| v == 91.));
+            }
             let mut scratch = vec![0u128; (req.capacity.preferred() as usize).div_ceil(16)];
             let sizes = [m.div_ceil(6) * k * 6 * 4, 256 * 16 * 4];
             let (_, positive) = watched(sizes, || {
@@ -106,7 +130,7 @@ fn owner_case(op: &str, name: &str) {
                 black_box(vec![0u8; black_box(sizes[1])]);
             });
             assert_eq!(positive, [1, 1]);
-            for offered in [0, req.capacity.preferred() as usize, 0] {
+            for offered in [minimum, req.capacity.preferred() as usize, minimum] {
                 let view = (offered != 0).then(|| {
                     WorkspaceView::new(DevicePtrMut(scratch.as_mut_ptr().cast()), offered)
                 });

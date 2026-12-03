@@ -198,7 +198,7 @@ fn silu_f64(x: f64) -> f64 {
 /// Both SIMD approximations are validated on this finite input band. Outside
 /// it, use the stable scalar formula: MLAS clamps its logistic input and the
 /// native exp(-x) reconstruction would otherwise distort negative tails.
-#[cfg(any(feature = "mlas", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 const SILU_APPROX_SAFE_BOUND: f32 = 18.0;
 
 pub struct ActivationKernel {
@@ -542,68 +542,20 @@ fn contiguous_f32(
 
 /// SiLU (`x * sigmoid(x)`) over equal-length contiguous f32 slices.
 ///
-/// Both native and research implementations share the runtime chunk scheduler.
-/// Native aarch64 uses NEON within a bounded numerical band and the stable
-/// scalar formula outside it; other native CPUs use the scalar formula.
+/// The runtime chunk scheduler uses NEON within a bounded numerical band on
+/// aarch64, with the stable scalar formula outside it and on other CPUs.
 /// Elements per computation + correction block.
 ///
 /// 8192 f32 = 32 KiB, so a block and its input both stay inside L2 and the
 /// correction scan reads what the kernel just touched rather than making a second
 /// trip to DRAM.
-#[cfg(any(feature = "mlas", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 const SILU_CORRECTION_BLOCK: usize = 8192;
 
-/// MLAS's fused SiLU with its out-of-band results corrected, blocked so the
-/// correction stays in cache.
-///
-/// MLAS's SIMD SiLU clamps its logistic input to [-18, 18] internally, so
-/// out-of-range or non-finite results need correction. Saturating the sigmoid
-/// before multiplying loses the finite negative tail; non-finite products
-/// also need the explicit scalar semantics.
-///
-/// Whether a correction is needed depends only on the *input*, so the common
-/// all-in-band path never reads or writes the output a second time: a
-/// branch-free OR-reduction over the input decides, and the write loop is
-/// skipped entirely. The reduction is an accumulator rather than `any()`
-/// because `any()`'s early exit is a loop-carried control dependency that
-/// stops LLVM vectorising it.
-#[cfg(feature = "mlas")]
-fn silu_mlas_corrected(input: &[f32], output: &mut [f32]) {
-    for (xs, ys) in input
-        .chunks(SILU_CORRECTION_BLOCK)
-        .zip(output.chunks_mut(SILU_CORRECTION_BLOCK))
-    {
-        mlas_sys::compute_silu(xs, ys);
-        let mut needs_correction = 0u32;
-        for &x in xs {
-            needs_correction |= u32::from(!x.is_finite() || x.abs() > SILU_APPROX_SAFE_BOUND);
-        }
-        if needs_correction != 0 {
-            for (o, &i) in ys.iter_mut().zip(xs) {
-                if !i.is_finite() || i.abs() > SILU_APPROX_SAFE_BOUND {
-                    *o = silu(i);
-                }
-            }
-        }
-    }
-}
-
 pub(crate) fn silu_f32_slice(input: &[f32], output: &mut [f32]) {
-    #[cfg(feature = "mlas")]
-    {
-        crate::kernels::simd_activations::run_chunked_fn(input, output, silu_mlas_corrected);
-    }
-    #[cfg(not(feature = "mlas"))]
-    silu_native_f32_slice(input, output);
-}
-
-/// Retain a directly testable native route even in differential research builds.
-#[cfg(any(not(feature = "mlas"), test))]
-pub(super) fn silu_native_f32_slice(input: &[f32], output: &mut [f32]) {
     crate::kernels::simd_activations::run_chunked_fn(input, output, silu_native_chunk);
 }
 
-#[cfg(any(not(feature = "mlas"), test))]
 fn silu_native_chunk(input: &[f32], output: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
     for (xs, ys) in input
@@ -632,7 +584,7 @@ thread_local! {
 /// worst-case exp error ~28 ULP on the normal f32 range. Use this
 /// approximation only for finite |x| <= 18: outside that band the stable
 /// scalar formula preserves negative subnormal tails and positive limits.
-#[cfg(all(target_arch = "aarch64", any(not(feature = "mlas"), test)))]
+#[cfg(target_arch = "aarch64")]
 fn silu_f32_neon<const PRECISE_REPAIR_MASK: bool, const OBSERVE_REPAIRS: bool>(
     input: &[f32],
     output: &mut [f32],
@@ -1525,334 +1477,7 @@ mod tests {
     }
 }
 
-/// The MLAS-backed `SiLU` path must reach the pool and must keep the exact
-/// semantics of the whole-tensor correction loop it replaced.
-#[cfg(all(test, feature = "mlas"))]
-mod silu_parallel {
-    use super::*;
-    use crate::kernels::simd_activations::{PAR_MIN_LEN, parallel_dispatches};
-
-    /// Over `PAR_MIN_LEN` so the parallel branch is eligible, over several
-    /// correction blocks, and not a multiple of the block, the chunk size or
-    /// the lane count — so block and chunk boundaries land mid-run.
-    const N: usize = PAR_MIN_LEN + 4099;
-
-    /// What `silu_f32_slice` did before: MLAS over the whole tensor, then one
-    /// unconditional correction pass over the whole tensor.
-    fn reference(input: &[f32], output: &mut [f32]) {
-        mlas_sys::compute_silu(input, output);
-        for (o, &i) in output.iter_mut().zip(input) {
-            if !i.is_finite() || i.abs() > SILU_APPROX_SAFE_BOUND {
-                *o = silu(i);
-            }
-        }
-    }
-
-    /// Spans MLAS's safe band, both sides of the `+/-18` correction
-    /// threshold, and the special values the correction exists for. The
-    /// `+/-18` boundary itself is included, since `>` makes it in-band.
-    fn probe(len: usize) -> Vec<f32> {
-        let specials = [
-            f32::NAN,
-            -f32::NAN,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            0.0,
-            -0.0,
-            18.0,
-            -18.0,
-            18.000002,
-            -18.000002,
-            1e30,
-            -1e30,
-            f32::MAX,
-            f32::MIN,
-            f32::MIN_POSITIVE,
-            f32::from_bits(1),
-        ];
-        (0..len)
-            .map(|i| {
-                // Sprinkle the special values thinly and at irregular stride so
-                // they land at every lane, block and chunk offset, while the
-                // bulk stays in band and exercises the fast path.
-                if i % 1013 == 7 {
-                    specials[(i / 1013) % specials.len()]
-                } else {
-                    ((i % 2003) as f32 - 1000.0) / 51.0
-                }
-            })
-            .collect()
-    }
-
-    #[test]
-    fn blocked_correction_matches_the_whole_tensor_loop_bit_for_bit() {
-        let x = probe(N);
-        let mut want = vec![0.0f32; N];
-        reference(&x, &mut want);
-        let mut got = vec![0.0f32; N];
-        silu_f32_slice(&x, &mut got);
-
-        for (i, (&w, &g)) in want.iter().zip(&got).enumerate() {
-            if w.is_nan() && g.is_nan() {
-                continue;
-            }
-            assert_eq!(
-                w.to_bits(),
-                g.to_bits(),
-                "element {i} (input {:e}) differs: whole-tensor {w:e}, blocked {g:e}",
-                x[i]
-            );
-        }
-    }
-
-    #[test]
-    fn silu_reaches_run_chunked_parallel_branch() {
-        if rayon::current_num_threads() < 2 {
-            eprintln!(
-                "skipped: global pool is single-threaded, so run_chunked would take \
-                 its serial branch and this test could not fail"
-            );
-            return;
-        }
-        assert!(
-            rayon::current_thread_index().is_none(),
-            "this test must run outside the pool"
-        );
-        let x = vec![0.5f32; N];
-        let mut y = vec![0.0f32; N];
-
-        let before = parallel_dispatches();
-        silu_f32_slice(&x, &mut y);
-        assert!(
-            parallel_dispatches() > before,
-            "SiLU did not reach run_chunked's parallel branch, so it runs \
-             single-threaded no matter how large the pool is"
-        );
-    }
-
-    #[test]
-    fn silu_is_thread_count_invariant() {
-        let x = probe(N);
-        let mut serial = vec![0.0f32; N];
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .build()
-            .expect("pool")
-            .install(|| silu_f32_slice(&x, &mut serial));
-
-        let mut parallel = vec![0.0f32; N];
-        silu_f32_slice(&x, &mut parallel);
-
-        for (i, (&s, &p)) in serial.iter().zip(&parallel).enumerate() {
-            if s.is_nan() && p.is_nan() {
-                continue;
-            }
-            assert_eq!(
-                s.to_bits(),
-                p.to_bits(),
-                "element {i}: splitting the slice changed the result \
-                 (serial {s:e}, parallel {p:e})"
-            );
-        }
-    }
-}
-
-/// What the chunked SiLU path is worth, measured against the serial one.
-///
-/// `Swish` (default domain, opset 24) is the ORT-visible spelling of SiLU and
-/// ORT 1.28 does implement it, so a session-level A/B is available and is
-/// reported in the PR that added this. This bench measures the narrower thing
-/// the change actually controls: the same kernel with the parallel split on and
-/// off, in one process, alternating to cancel drift, with no session, node
-/// dispatch or ORT scheduling in the way.
-#[cfg(all(test, feature = "mlas"))]
-mod silu_bench {
-    use super::*;
-    use crate::kernels::simd_activations::serial_scope;
-    use std::time::Instant;
-
-    #[test]
-    #[ignore = "benchmark; run explicitly with --release --ignored --nocapture"]
-    fn silu_parallel_vs_serial() {
-        println!(
-            "n\tserial_us\tparallel_us\tspeedup\tthreads={}",
-            rayon::current_num_threads()
-        );
-        for n in [1usize << 20, 1 << 22, 1 << 24] {
-            let x: Vec<f32> = (0..n)
-                .map(|i| ((i % 2003) as f32 - 1000.0) / 51.0)
-                .collect();
-            let mut y = vec![0.0f32; n];
-            // Best-of, alternating, so a scheduling hiccup cannot land on one
-            // arm only.
-            let (mut ser, mut par) = (f64::MAX, f64::MAX);
-            for _ in 0..9 {
-                let t = Instant::now();
-                serial_scope(|| silu_f32_slice(&x, &mut y));
-                ser = ser.min(t.elapsed().as_secs_f64());
-                let t = Instant::now();
-                silu_f32_slice(&x, &mut y);
-                par = par.min(t.elapsed().as_secs_f64());
-            }
-            let (s, p) = (ser * 1e6, par * 1e6);
-            println!("{n}\t{s:.1}\t{p:.1}\t{:.2}x", s / p);
-        }
-    }
-
-    /// Test-only counterfactual: the same exp arithmetic with unconditional
-    /// prefix scanning. The const-false instantiation is absent from production.
-    #[cfg(unix)]
-    fn silu_before_mask_chunk(input: &[f32], output: &mut [f32]) {
-        #[cfg(target_arch = "aarch64")]
-        for (xs, ys) in input
-            .chunks(SILU_CORRECTION_BLOCK)
-            .zip(output.chunks_mut(SILU_CORRECTION_BLOCK))
-        {
-            silu_f32_neon::<false, false>(xs, ys);
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        silu_native_chunk(input, output);
-    }
-
-    #[cfg(unix)]
-    fn silu_before_mask_slice(input: &[f32], output: &mut [f32]) {
-        crate::kernels::simd_activations::run_chunked_fn(input, output, silu_before_mask_chunk);
-    }
-
-    /// Same-process, rotating MLAS/before/native/repeated-native diagnostic. Timers
-    /// include synchronous kernel calls and scheduler work, exclude allocation,
-    /// validation, warmup and printing. CPU time includes every process thread.
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "manual SiLU diagnostic; run in release under the host lock"]
-    fn silu_native_vs_mlas_rotating() {
-        use crate::kernels::simd_activations::{PAR_MIN_LEN, parallel_dispatches};
-        use std::hint::black_box;
-
-        fn cpu_seconds() -> f64 {
-            let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-            // SAFETY: getrusage initializes the writable rusage on success.
-            assert_eq!(
-                unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
-                0,
-                "SiLU diagnostic cannot read process CPU time"
-            );
-            // SAFETY: successful getrusage initialized usage.
-            let usage = unsafe { usage.assume_init() };
-            (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) as f64
-                + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) as f64 * 1e-6
-        }
-        fn mode<T>(serial: bool, body: impl FnOnce() -> T) -> T {
-            if serial { serial_scope(body) } else { body() }
-        }
-        let width = crate::task_runtime::testing::pool_width();
-        assert_eq!(width, crate::task_runtime::width());
-        type SliceKernel = fn(&[f32], &mut [f32]);
-        let runs: [SliceKernel; 4] = [
-            silu_f32_slice,
-            silu_before_mask_slice,
-            silu_native_f32_slice,
-            silu_native_f32_slice,
-        ];
-        println!("SILU_CSV,width,mode,pattern,n,rep,order,arm,iters,cpu_ns,wall_ns");
-        for serial in [true, false] {
-            for pattern in ["in_band", "sparse_repairs", "dense_negative_tail"] {
-                for n in [3usize, 17, 4096, 65537, 1048581] {
-                    let input: Vec<f32> = (0..n)
-                        .map(|i| {
-                            let ordinary = ((i % 2003) as f32 - 1000.0) / 83.0;
-                            match pattern {
-                                "sparse_repairs" if i % 31 == 0 => [
-                                    -103.0,
-                                    -90.0,
-                                    -50.0,
-                                    -18.000002,
-                                    18.000002,
-                                    f32::MIN,
-                                    f32::MAX,
-                                    f32::NEG_INFINITY,
-                                    f32::INFINITY,
-                                    f32::NAN,
-                                    -0.0,
-                                ][(i / 31) % 11],
-                                "dense_negative_tail" => -20.0 - (i % 8401) as f32 / 100.0,
-                                _ => ordinary,
-                            }
-                        })
-                        .collect();
-                    let mut buffers: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0.0; n]);
-                    for (arm, run) in runs.iter().enumerate() {
-                        let before = parallel_dispatches();
-                        for _ in 0..4 {
-                            mode(serial, || run(&input, &mut buffers[arm]));
-                        }
-                        if !serial && width > 1 && n >= PAR_MIN_LEN {
-                            assert!(
-                                parallel_dispatches() > before,
-                                "arm={arm} n={n}: diagnostic did not reach parallel dispatch"
-                            );
-                        }
-                        for (&x, &got) in input.iter().zip(&buffers[arm]) {
-                            if x.is_nan() {
-                                assert!(got.is_nan());
-                            } else if !x.is_finite() || x.abs() > SILU_APPROX_SAFE_BOUND || x == 0.0
-                            {
-                                assert_eq!(got.to_bits(), silu(x).to_bits(), "arm={arm} x={x}");
-                            } else {
-                                let x = x as f64;
-                                let want = x / (1.0 + (-x).exp());
-                                assert!(
-                                    (got as f64 - want).abs() <= 2e-6 * want.abs().max(1.0),
-                                    "arm={arm} x={x}: got {got}, want {want}"
-                                );
-                            }
-                        }
-                    }
-                    let iters = (1usize << 20).div_ceil(n).clamp(1, 16384);
-                    for (i, (&before, &after)) in buffers[1].iter().zip(&buffers[2]).enumerate() {
-                        if before.is_nan() {
-                            assert!(after.is_nan());
-                        } else {
-                            assert_eq!(
-                                before.to_bits(),
-                                after.to_bits(),
-                                "{pattern} n={n} index={i}: before/after differs"
-                            );
-                        }
-                    }
-                    for rep in 0..25 {
-                        for order in 0..4 {
-                            let arm = (rep + order) % 4;
-                            let (cpu, wall) = mode(serial, || {
-                                let cpu = cpu_seconds();
-                                let started = Instant::now();
-                                for _ in 0..iters {
-                                    black_box(runs[arm])(
-                                        black_box(&input),
-                                        black_box(&mut buffers[arm]),
-                                    );
-                                    black_box(&buffers[arm]);
-                                }
-                                let wall = started.elapsed().as_secs_f64();
-                                (cpu_seconds() - cpu, wall)
-                            });
-                            println!(
-                                "SILU_CSV,{width},{},{pattern},{n},{rep},{order},{},{iters},{:.3},{:.3}",
-                                if serial { "serial" } else { "runtime" },
-                                ["mlas", "before_mask", "native", "native_aa"][arm],
-                                cpu * 1e9 / iters as f64,
-                                wall * 1e9 / iters as f64
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Native SiLU must satisfy the same numerical and scheduling contract as the
-/// research route, including when both are compiled into one differential build.
+/// SiLU numerical, lane-boundary and scheduling contracts.
 #[cfg(test)]
 mod native_silu_contract {
     use super::*;
@@ -1898,12 +1523,7 @@ mod native_silu_contract {
                 input.drain(..rotation);
                 let mut storage = vec![123.0; n + 2];
                 serial_scope(|| {
-                    // Default builds exercise the actual selected entry point;
-                    // research builds exercise native alongside the MLAS route.
-                    #[cfg(not(feature = "mlas"))]
                     silu_f32_slice(&input, &mut storage[1..n + 1]);
-                    #[cfg(feature = "mlas")]
-                    silu_native_f32_slice(&input, &mut storage[1..n + 1]);
                 });
                 assert_eq!(storage[0], 123.0);
                 assert_eq!(storage[n + 1], 123.0);
@@ -1939,7 +1559,7 @@ mod native_silu_contract {
     fn native_silu_dense_band_agrees_with_independent_f64_formula() {
         let input: Vec<_> = (0..=36000).map(|i| i as f32 / 1000.0 - 18.0).collect();
         let mut output = vec![0.0; input.len()];
-        silu_native_f32_slice(&input, &mut output);
+        silu_f32_slice(&input, &mut output);
         for (&x, &got) in input.iter().zip(&output) {
             let x = x as f64;
             let want = x / (1.0 + (-x).exp());
@@ -2058,7 +1678,7 @@ mod native_silu_contract {
                     })
                     .collect();
                 let mut output = vec![0.0; n];
-                serial_scope(|| silu_native_f32_slice(&input, &mut output));
+                serial_scope(|| silu_f32_slice(&input, &mut output));
                 for bits in std::iter::once(n as u32).chain(
                     output
                         .iter()
@@ -2081,10 +1701,10 @@ mod native_silu_contract {
     fn native_silu_parallel_dispatch_is_reachable_and_bit_invariant() {
         let input = values(PAR_MIN_LEN + 4101);
         let mut reference = vec![0.0; input.len()];
-        serial_scope(|| silu_native_f32_slice(&input, &mut reference));
+        serial_scope(|| silu_f32_slice(&input, &mut reference));
         let mut parallel = vec![0.0; input.len()];
         let before = parallel_dispatches();
-        silu_native_f32_slice(&input, &mut parallel);
+        silu_f32_slice(&input, &mut parallel);
         if crate::task_runtime::width() > 1 {
             assert!(
                 parallel_dispatches() > before,
@@ -2106,7 +1726,7 @@ mod native_silu_contract {
             let mut output = vec![0.0; input.len()];
             pool.install(|| {
                 let before = parallel_dispatches();
-                silu_native_f32_slice(&input, &mut output);
+                silu_f32_slice(&input, &mut output);
                 assert_eq!(
                     parallel_dispatches(),
                     before,

@@ -415,7 +415,6 @@ fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls(
 
 /// The registry must publish real Conv matrix scratch, not just direct-kernel
 /// fixtures. A whole grouped/batched convolution shares one prepared Step lane.
-#[cfg(not(feature = "mlas"))]
 #[test]
 fn native_conv_session_funds_one_matrix_lane_and_reuses_it_without_warm_issuer_calls() {
     use onnx_runtime_ir::Attribute;

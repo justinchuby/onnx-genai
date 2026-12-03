@@ -37,7 +37,7 @@ fn gemm_half_panels_borrow_one_operation_lane_across_row_callbacks() {
                     }
                 };
                 // transA keeps every ISA on the blocked half route, including hosts
-                // with decode GEMV/native BF16/optional MLAS prefill capabilities.
+                // with decode GEMV or native BF16 prefill capabilities.
                 let mut a = vec![bits(1.); 129 * 65];
                 let b = vec![bits(1.); 129 * 65];
                 let inputs = [
@@ -68,8 +68,9 @@ fn gemm_half_panels_borrow_one_operation_lane_across_row_callbacks() {
                     .unwrap();
                 // Old per-callback Vec capacities: 64*128 f32 for the first A,
                 // 1*128 for the last A and 128*64 for each B panel. The nested lane
-                // is 65536 bytes. The output Vec deliberately still allocates once.
-                for (sizes, expected) in [([32768, 512], [0, 0]), ([65536, 65 * 65 * 4], [0, 1])] {
+                // is 65536 bytes. Prepared output staging must use the same
+                // supplied operation workspace rather than allocating a Vec.
+                for (sizes, expected) in [([32768, 512], [0, 0]), ([65536, 65 * 65 * 4], [0, 0])] {
                     let (_, control) = watched(sizes, || {
                         black_box(vec![0u8; black_box(sizes[0])]);
                         black_box(vec![0u8; black_box(sizes[1])]);

@@ -1118,7 +1118,6 @@ EP_RUST_DEFERRED = frozenset(
         "int8_prefill_route_ab",
         "kernels",
         "matmul_nbits_prefill_ab",
-        "native_vs_mlas",
         "sdpa_simd",
     }
 )
@@ -2439,7 +2438,6 @@ class EpRustBenches(unittest.TestCase):
         found = rust_benches(EP_BENCHES.parent / "Cargo.toml")
         self.assertGreaterEqual(len(found), 14)
         self.assertIn("decode_gap_park_ab", found)
-        self.assertIn("native_vs_mlas", found)
         self.assertIn("einsum", found)
         self.assertNotIn("onnx-runtime-ep-cpu", found)
 

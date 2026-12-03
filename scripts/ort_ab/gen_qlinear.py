@@ -4,7 +4,7 @@
 `QLinearMatMul` is the only integer GEMM in the matmul family, and it is the
 one whose ledger rows were never reproducible on the shipped build:
 `docs/performance/CPU_MATMUL_ASSIGNMENT.md` carries `u8 x u8` and `i8 x i8`
-rows taken on a `--features mlas` research build, with a note saying the
+historical rows taken with the removed MLAS reference, with a note saying the
 default native build measured 11.8x-12.0x instead. Nothing in this directory
 could re-measure either claim, so the native integer kernel (`qgemm_native.rs`)
 landed against a microbenchmark rather than against ORT.

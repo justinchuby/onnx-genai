@@ -62,11 +62,9 @@ def get_library_path() -> str:
 def build_features() -> str:
     """Return the optional build features compiled into the bundled cdylib.
 
-    ``"mlas"`` means the vendored ONNX Runtime MLAS kernels are linked in;
-    an empty string means the pure-Rust fallback paths, which are an order of
-    magnitude slower on the quantized matmul operators. A compiled library
-    otherwise says nothing about how it was built, so this is the only way to
-    tell an installed wheel apart from a fallback build.
+    Shipped native wheels report an empty optional-feature string; validation
+    builds report their enabled test probes. The identity export detects stale
+    or mismatched bundled libraries.
 
     Raises:
         FileNotFoundError: if the shared library was not packaged.

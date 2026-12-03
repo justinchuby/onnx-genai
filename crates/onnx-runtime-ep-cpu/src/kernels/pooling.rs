@@ -15,10 +15,6 @@ pub static POOL_BNNS_TEST_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic
 pub static POOL_SCALAR_TEST_HITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Dispatch counter for the explicitly linked MLAS reference path.
-#[cfg(all(test, feature = "mlas"))]
-static POOL_MLAS_REF_TEST_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 #[derive(Clone, Copy)]
 enum AutoPad {
     NotSet,
@@ -458,12 +454,7 @@ impl Kernel for PoolKernel {
                 "MaxPool: Indices must be an Int64 tensor with the output shape".into(),
             ));
         }
-        #[cfg(feature = "mlas")]
-        if try_mlas_pool(self, inputs, outputs, &expected, &pads)? {
-            #[cfg(test)]
-            POOL_MLAS_REF_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Ok(());
-        }
+
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if try_bnns_pool(self, inputs, outputs, &expected, &pads)? {
             POOL_BNNS_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -568,10 +559,7 @@ impl Kernel for GlobalPoolKernel {
                 outputs[0].shape
             )));
         }
-        #[cfg(feature = "mlas")]
-        if try_mlas_global_pool(self, inputs, outputs, &expected)? {
-            return Ok(());
-        }
+
         let x = to_dense_f32_widen("GlobalPool", &inputs[0])?;
         let spatial_size = numel(&shape[2..]);
         let mut values = Vec::with_capacity(shape[0] * shape[1]);
@@ -597,127 +585,6 @@ impl Kernel for GlobalPoolKernel {
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
         true
     }
-}
-
-#[cfg(feature = "mlas")]
-fn try_mlas_pool(
-    kernel: &PoolKernel,
-    inputs: &[TensorView],
-    outputs: &mut [TensorMut],
-    expected: &[usize],
-    pads: &[usize],
-) -> Result<bool> {
-    if inputs[0].dtype != DataType::Float32
-        || outputs[0].dtype != DataType::Float32
-        || outputs.len() != 1
-        || kernel.ceil_mode
-        || kernel.params.dilations.iter().any(|&value| value != 1)
-        || !outputs[0].is_contiguous()
-    {
-        return Ok(false);
-    }
-    let kind = match kernel.kind {
-        PoolKind::Average { include_pad: false } => mlas_sys::PoolKind::AverageExcludePad,
-        PoolKind::Average { include_pad: true } => mlas_sys::PoolKind::AverageIncludePad,
-        PoolKind::Max { .. } => mlas_sys::PoolKind::Maximum,
-        PoolKind::Lp { .. } => return Ok(false),
-    };
-    run_mlas_pool(
-        kind,
-        inputs,
-        outputs,
-        &kernel.params.kernel,
-        pads,
-        &kernel.params.strides,
-        expected,
-        "Pool",
-    )
-}
-
-#[cfg(feature = "mlas")]
-fn try_mlas_global_pool(
-    kernel: &GlobalPoolKernel,
-    inputs: &[TensorView],
-    outputs: &mut [TensorMut],
-    expected: &[usize],
-) -> Result<bool> {
-    if inputs[0].dtype != DataType::Float32
-        || outputs[0].dtype != DataType::Float32
-        || !(1..=3).contains(&(inputs[0].shape.len() - 2))
-        || !outputs[0].is_contiguous()
-    {
-        return Ok(false);
-    }
-    let kind = match kernel.kind {
-        GlobalPoolKind::Average => mlas_sys::PoolKind::AverageExcludePad,
-        GlobalPoolKind::Max => mlas_sys::PoolKind::Maximum,
-        GlobalPoolKind::Lp(_) => return Ok(false),
-    };
-    let spatial = &inputs[0].shape[2..];
-    run_mlas_pool(
-        kind,
-        inputs,
-        outputs,
-        spatial,
-        &vec![0; spatial.len() * 2],
-        &vec![1; spatial.len()],
-        expected,
-        "GlobalPool",
-    )
-}
-
-#[cfg(feature = "mlas")]
-#[allow(clippy::too_many_arguments)]
-fn run_mlas_pool(
-    kind: mlas_sys::PoolKind,
-    inputs: &[TensorView],
-    outputs: &mut [TensorMut],
-    kernel: &[usize],
-    pads: &[usize],
-    strides: &[usize],
-    expected: &[usize],
-    op: &str,
-) -> Result<bool> {
-    let output_start = outputs[0].data_ptr_mut::<u8>() as usize;
-    let output_end = output_start.saturating_add(outputs[0].byte_size());
-    let input_start = inputs[0].data_ptr::<u8>() as usize;
-    let input_end = input_start.saturating_add(inputs[0].byte_size());
-    if output_start < input_end && input_start < output_end {
-        return Ok(false);
-    }
-    let x = to_dense_f32_widen(op, &inputs[0])?;
-    let input_shape = usize_to_i64(inputs[0].shape, "input shape")?;
-    let kernel = usize_to_i64(kernel, "kernel shape")?;
-    let pads = usize_to_i64(pads, "pads")?;
-    let strides = usize_to_i64(strides, "strides")?;
-    let output_shape = usize_to_i64(expected, "output shape")?;
-    // SAFETY: this is a checked contiguous Float32 output whose element count
-    // is the product of `expected`; the executor owns it exclusively.
-    let output = unsafe {
-        std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), numel(expected))
-    };
-    mlas_sys::pool(
-        kind,
-        &input_shape,
-        &kernel,
-        &pads,
-        &strides,
-        &output_shape,
-        &x,
-        output,
-    );
-    Ok(true)
-}
-
-#[cfg(feature = "mlas")]
-fn usize_to_i64(values: &[usize], name: &str) -> Result<Vec<i64>> {
-    values
-        .iter()
-        .map(|&value| {
-            i64::try_from(value)
-                .map_err(|_| EpError::KernelFailed(format!("Pool: {name} exceeds i64")))
-        })
-        .collect()
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1430,44 +1297,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "mlas")]
-    #[test]
-    fn aliasing_pool_output_takes_reference_fallback() {
-        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
-        use onnx_runtime_ir::DeviceId;
-
-        let mut shared = vec![1.0f32, 2.0, 3.0, 4.0];
-        let input_shape = [1, 1, 2, 2];
-        let input_strides = [4, 4, 2, 1];
-        let output_shape = [1, 1, 1, 1];
-        let output_strides = [1, 1, 1, 1];
-        let input = TensorView::new(
-            DevicePtr(shared.as_ptr().cast()),
-            DataType::Float32,
-            &input_shape,
-            &input_strides,
-            DeviceId::cpu(),
-        );
-        let output = TensorMut::new(
-            DevicePtrMut(shared.as_mut_ptr().cast()),
-            DataType::Float32,
-            &output_shape,
-            &output_strides,
-            DeviceId::cpu(),
-        );
-        let kernel = PoolKernel {
-            params: params(&[2, 2], &[1, 1], &[0, 0, 0, 0], &[1, 1]),
-            auto_pad: AutoPad::NotSet,
-            ceil_mode: false,
-            kind: PoolKind::Max {
-                storage_order: false,
-            },
-        };
-
-        kernel.execute(&[input], &mut [output]).unwrap();
-        assert_eq!(shared, vec![4.0, 2.0, 3.0, 4.0]);
-    }
-
     fn lp(kernel: PoolKernel, x: &Owned, shape: &[usize]) -> Vec<f32> {
         let mut out = Owned::zeros_f32(shape);
         kernel.execute(&[x.view()], &mut [out.view_mut()]).unwrap();
@@ -1624,13 +1453,11 @@ mod tests {
 
     // ─── Dispatch reachability ───────────────────────────────────────────
 
-    #[cfg(any(feature = "mlas", target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[test]
     fn max_pool_2d_no_padding_uses_selected_backend() {
         use std::sync::atomic::Ordering;
-        #[cfg(feature = "mlas")]
-        let read_hits = || super::POOL_MLAS_REF_TEST_HITS.load(Ordering::Relaxed);
-        #[cfg(not(feature = "mlas"))]
+
         let read_hits = || super::POOL_BNNS_TEST_HITS.load(Ordering::Relaxed);
         let before = read_hits();
         let x = Owned::f32(
@@ -1650,18 +1477,16 @@ mod tests {
         let after = read_hits();
         assert!(
             after > before,
-            "MaxPool 2D undilated did not reach the selected MLAS/BNNS path"
+            "MaxPool 2D undilated did not reach the BNNS path"
         );
         assert_eq!(out.to_f32(), vec![6.0, 8.0, 14.0, 16.0]);
     }
 
-    #[cfg(any(feature = "mlas", target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[test]
     fn max_pool_2d_with_padding_uses_selected_backend() {
         use std::sync::atomic::Ordering;
-        #[cfg(feature = "mlas")]
-        let read_hits = || super::POOL_MLAS_REF_TEST_HITS.load(Ordering::Relaxed);
-        #[cfg(not(feature = "mlas"))]
+
         let read_hits = || super::POOL_BNNS_TEST_HITS.load(Ordering::Relaxed);
         let before = read_hits();
         let x = Owned::f32(
@@ -1681,7 +1506,7 @@ mod tests {
         let after = read_hits();
         assert!(
             after > before,
-            "MaxPool 2D with padding did not reach the selected MLAS/BNNS path"
+            "MaxPool 2D with padding did not reach the BNNS path"
         );
         // Top-left: max of [pad pad pad; pad 1 2; pad 5 6] = 6
         assert_eq!(out.to_f32()[0], 6.0);
