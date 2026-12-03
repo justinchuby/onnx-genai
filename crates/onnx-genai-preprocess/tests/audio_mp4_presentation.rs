@@ -456,7 +456,7 @@ fn actual_mp4_missing_and_empty_edit_lists_imply_complete_media_including_primin
     }
 }
 #[test]
-fn actual_mp4_zero_composition_offsets_are_equivalent_and_nonzero_tables_fail_then_retry() {
+fn actual_mp4_zero_composition_offsets_are_equivalent_and_inconsistent_tables_retry() {
     let source = bytes("celt-2.mp4");
     let with_ctts = |version: u8, offset: u32, count: u32| {
         support::rewrite(&source, b"stbl", |p| {
@@ -470,10 +470,6 @@ fn actual_mp4_zero_composition_offsets_are_equivalent_and_nonzero_tables_fail_th
     };
     for version in [0, 1] {
         check(&with_ctts(version, 0, 13), &expected("celt-2", 2));
-        let error = decode_audio(&with_ctts(version, 1, 13), limit(1024 * 1024))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("nonzero composition offsets"), "{error}");
     }
     assert!(
         decode_audio(&with_ctts(0, 0, 12), limit(1024 * 1024))
@@ -584,4 +580,214 @@ fn actual_mp4_repeated_fractional_phases_validate_later_cycles_and_retry() {
         .to_string();
     assert!(error.contains("actual global-grid sample"), "{error}");
     check(&repeated(20), &expected);
+}
+
+fn composition_oracle(name: &str) -> Vec<f32> {
+    let raw: Vec<_> = pcm("celt-2.raw-reference.f32")
+        .chunks_exact(2)
+        .map(|f| ((f64::from(f[0]) + f64::from(f[1])) / 2.0) as f32)
+        .collect();
+    let json: serde_json::Value =
+        serde_json::from_slice(&bytes("composition-oracles.json")).unwrap();
+    json["cases"][name]["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            if p.is_null() {
+                return 0.0;
+            }
+            let n = p[0].as_i64().unwrap();
+            let d = p[1].as_i64().unwrap();
+            let last = p[2].as_u64().unwrap() as usize;
+            let index = (n / d) as usize;
+            let fraction = (n % d) as f32 / d as f32;
+            raw[index] + (raw[(index + 1).min(last)] - raw[index]) * fraction
+        })
+        .collect()
+}
+#[test]
+fn actual_mp4_signed_composition_reorders_presentation_without_reordering_opus_decode() {
+    let original = bytes("celt-2.mp4");
+    let cases = [
+        ("positive_gap", 0, vec![(13, 120)], 11760),
+        ("negative_clip", 1, vec![(13, -120)], 11520),
+        ("reordered", 1, vec![(1, 960), (1, -960), (11, 0)], 11640),
+    ];
+    for (name, version, runs, horizon) in cases {
+        let edited = support::edit(&original, 0, horizon);
+        let source = support::composition(&edited, version, &runs);
+        let oracle = composition_oracle(name);
+        check(&source, &oracle);
+        // Physical storage order is independent of decode/composition order.
+        check(&support::reverse_physical_chunks(&source), &oracle);
+    }
+    let edited = support::affine_edits(&original, &[(0, 1280, 98304)], 48000, 1280);
+    let source = support::composition(&edited, 1, &[(1, 960), (1, -960), (11, 0)]);
+    check(&source, &composition_oracle("reordered_rate"));
+}
+#[test]
+fn actual_mp4_fractional_composition_gap_keeps_exact_clock_and_valid_tail() {
+    let doubled = support::double_media_clock(&bytes("celt-2.mp4"));
+    let edited = support::edit(&doubled, 0, 11641);
+    let source = support::composition(&edited, 0, &[(13, 1)]);
+    check(&source, &composition_oracle("fractional_gap"));
+    let expanded = support::affine_edits(&source, &[(1, 100000, 0)], 48000, 100000);
+    let error = decode_audio(&expanded, limit(150_000))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("timeline PCM peak"), "{error}");
+    check(&source, &composition_oracle("fractional_gap"));
+}
+#[test]
+fn actual_mp4_ambiguous_composition_and_metadata_mismatch_reject_before_retry() {
+    let original = support::edit(&bytes("celt-2.mp4"), 0, 11640);
+    let valid = support::composition(&original, 1, &[(1, 960), (1, -960), (11, 0)]);
+    let excessive: Vec<_> = std::iter::once((13, 0))
+        .chain(std::iter::repeat_n((0, 0), 4096))
+        .collect();
+    for (source, diagnostic) in [
+        (
+            support::composition(&valid, 1, &[(13, 0)]),
+            "duplicate ctts",
+        ),
+        (
+            support::composition(&original, 1, &[(1, 0), (1, -480), (11, 0)]),
+            "overlap",
+        ),
+        (
+            support::rewrite(
+                &support::composition(&original, 0, &[(13, 120)]),
+                b"mdhd",
+                |p| p[16..20].copy_from_slice(&u32::MAX.to_be_bytes()),
+            ),
+            "mdhd duration is unknown",
+        ),
+        (
+            support::composition(&original, 1, &[(12, 0)]),
+            "sample count",
+        ),
+        (support::composition(&original, 0, &excessive), "4096-run"),
+    ] {
+        let error = decode_audio(&source, limit(1024 * 1024))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(diagnostic), "{diagnostic}: {error}");
+        check(&valid, &composition_oracle("reordered"));
+    }
+}
+
+#[test]
+fn actual_mp4_composition_duration_is_not_absolute_end_default_and_explicit_edits_differ() {
+    let original = bytes("celt-2.mp4");
+    let empty = support::rewrite(&support::edit(&original, 0, 11640), b"elst", |p| {
+        p.clear();
+        p.extend([0u8; 8]);
+    });
+    check(
+        &support::composition(&empty, 0, &[(13, 120)]),
+        &composition_oracle("positive_default"),
+    );
+    check(
+        &support::composition(&empty, 1, &[(13, -120)]),
+        &composition_oracle("negative_default"),
+    );
+    // Nonzero composition origin + explicit edit removes actual priming once;
+    // neither mdhd nor decoder delay is shifted to manufacture this result.
+    let explicit = support::composition(&support::edit(&original, 240, 11520), 0, &[(13, 120)]);
+    check(&explicit, &expected("celt-2", 2));
+    // Version0 high-bit offsets are unsigned, not version1 negative offsets.
+    let short = support::first_packet_media(&original, 480);
+    let explicit = support::edit_v1(&support::edit(&short, 0, 480));
+    let explicit = support::rewrite(&explicit, b"elst", |p| {
+        p[16..24].copy_from_slice(&i64::from(u32::MAX).to_be_bytes())
+    });
+    let unsigned = support::composition(&explicit, 0, &[(1, i64::from(u32::MAX))]);
+    let raw: Vec<_> = pcm("celt-2.raw-reference.f32")
+        .chunks_exact(2)
+        .take(480)
+        .map(|f| ((f64::from(f[0]) + f64::from(f[1])) / 2.0) as f32)
+        .collect();
+    check(&unsigned, &raw);
+}
+
+#[test]
+fn actual_mp4_reference_only_composition_packets_still_prime_the_opus_decoder() {
+    let original = bytes("celt-2.mp4");
+    let source = support::composition(
+        &support::edit(&original, 960, 10680),
+        1,
+        &[(1, i64::from(i32::MIN)), (12, 0)],
+    );
+    let raw: Vec<_> = pcm("celt-2.raw-reference.f32")
+        .chunks_exact(2)
+        .skip(960)
+        .take(10680)
+        .map(|f| ((f64::from(f[0]) + f64::from(f[1])) / 2.0) as f32)
+        .collect();
+    check(&source, &raw);
+}
+
+#[test]
+fn actual_mp4_fractional_composition_boundary_holds_non_equal_span_tail_and_gap() {
+    let raw: Vec<_> = pcm("celt-2.raw-reference.f32")
+        .chunks_exact(2)
+        .map(|f| ((f64::from(f[0]) + f64::from(f[1])) / 2.0) as f32)
+        .collect();
+    assert!(
+        (raw[1919] - raw[0]).abs() > 0.05,
+        "independent decoded endpoints must discriminate cross-span interpolation"
+    );
+    assert!(
+        raw[959].abs() > 0.05,
+        "independent tail must discriminate interpolation into gap silence"
+    );
+    let original = bytes("celt-2.mp4");
+    let doubled = support::double_media_clock(&original);
+    let reordered = support::composition(
+        &support::edit(&doubled, 0, 11641),
+        1,
+        &[(1, 1921), (1, -1919), (11, 1)],
+    );
+    let oracle = composition_oracle("fractional_reordered_boundary");
+    // At CTS960, raw position1919.5 precedes a disconnected next span.
+    // Hold1919; do not blend its nonzero value with next span raw0.
+    assert_eq!(oracle[960], raw[1919]);
+    check(&reordered, &oracle);
+    let gap = support::composition(
+        &support::affine_edits(&original, &[(0, 2048, 32768)], 48000, 2048),
+        0,
+        &[(1, 0), (12, 1)],
+    );
+    let oracle = composition_oracle("fractional_gap_boundary");
+    assert_eq!(oracle[1919], raw[959]);
+    assert_eq!(&oracle[1920..1922], &[0.0, 0.0]);
+    check(&gap, &oracle);
+}
+
+#[test]
+fn actual_mp4_negative_only_composition_overlap_keeps_complete_opus_decoder_history() {
+    let original = support::edit(&bytes("celt-2.mp4"), 0, 11640);
+    // Packet 0 and packet 1 overlap only on [-1920,-960). Their coded bytes
+    // are still decoded in order before the visible packet at decode tick1920.
+    let source = support::composition(&original, 1, &[(1, -1920), (1, -2880), (11, 0)]);
+    let mut expected: Vec<f32> = pcm("celt-2.raw-reference.f32")
+        .chunks_exact(2)
+        .take(11640)
+        .map(|f| ((f64::from(f[0]) + f64::from(f[1])) / 2.0) as f32)
+        .collect();
+    expected[..1920].fill(0.0);
+    check(&source, &expected);
+    check(&support::reverse_physical_chunks(&source), &expected);
+    for runs in [
+        [(1, -480), (1, -960), (11, 0)],
+        [(1, 0), (1, -480), (11, 0)],
+    ] {
+        let invalid = support::composition(&original, 1, &runs);
+        let error = decode_audio(&invalid, limit(1024 * 1024))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("overlap"), "{error}");
+        check(&source, &expected);
+    }
 }

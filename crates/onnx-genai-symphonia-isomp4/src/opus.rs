@@ -93,8 +93,8 @@ impl Presentation {
             ));
         }
         if let Some(ctts) = &table.composition_offsets {
-            if ctts.has_nonzero_offsets {
-                return Err(fail("uses unsupported nonzero composition offsets"));
+            if ctts.exceeds_presentation_limit {
+                return Err(fail("exceeds the 4096-run composition metadata limit"));
             }
             if ctts.sample_count != u64::from(table.stsz.sample_count) {
                 return Err(fail(
@@ -120,6 +120,20 @@ impl Presentation {
             ));
         }
         let scale = trak.mdia.mdhd.timescale.get();
+        let composition = table
+            .composition_offsets
+            .as_ref()
+            .filter(|ctts| ctts.has_nonzero_offsets)
+            .map(|ctts| {
+                timeline::Composition::compile(&table.stts, ctts, scale, trak.mdia.mdhd.duration)
+            })
+            .transpose()
+            .map_err(|source| {
+                invalid(format!(
+                    "MP4 Opus track {} composition preflight: {source}",
+                    track.id
+                ))
+            })?;
         let timeline = OpusTimeline::compile(
             edits.map(|edits| edits.entries.as_slice()),
             scale,
@@ -127,6 +141,7 @@ impl Presentation {
             table.stts.total_duration,
             Some(movie_duration),
             edits.is_some_and(|edits| edits.flags & 1 != 0),
+            composition,
         )?;
         let length = timeline.output_frames();
         // Integer unit-rate cuts keep their original packet-trim fast path.
