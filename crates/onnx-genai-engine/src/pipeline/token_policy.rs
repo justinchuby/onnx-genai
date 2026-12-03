@@ -345,28 +345,28 @@ struct AdmittedPolicy<'a> {
     vocabulary: SelectionVocabulary,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SelectionVocabulary {
+pub(crate) enum SelectionVocabulary {
     Fixed(std::num::NonZeroUsize),
     Dynamic { maximum: std::num::NonZeroUsize },
 }
 impl SelectionVocabulary {
-    fn fixed(width: usize) -> anyhow::Result<Self> {
+    pub(crate) fn fixed(width: usize) -> anyhow::Result<Self> {
         std::num::NonZeroUsize::new(width)
             .map(Self::Fixed)
             .context("runtime token-policy fixed vocabulary must be nonempty")
     }
-    fn dynamic(maximum: usize) -> anyhow::Result<Self> {
+    pub(crate) fn dynamic(maximum: usize) -> anyhow::Result<Self> {
         std::num::NonZeroUsize::new(maximum)
             .map(|maximum| Self::Dynamic { maximum })
-            .context("runtime token-policy dynamic vocabulary needs a nonempty defined ID prefix")
+            .context("runtime token-policy dynamic vocabulary needs a nonzero explicitly admitted output bound")
     }
-    fn preparation_width(self) -> usize {
+    pub(crate) fn preparation_width(self) -> usize {
         match self {
             Self::Fixed(width) => width.get(),
             Self::Dynamic { maximum } => maximum.get(),
         }
     }
-    fn validate_row(self, actual: usize) -> anyhow::Result<()> {
+    pub(crate) fn validate_row(self, actual: usize) -> anyhow::Result<()> {
         anyhow::ensure!(
             actual > 0,
             "runtime token-policy provider returned an empty vocabulary"
@@ -378,9 +378,54 @@ impl SelectionVocabulary {
             ),
             Self::Dynamic { maximum } => anyhow::ensure!(
                 actual <= maximum.get(),
-                "actual runtime token-policy vocabulary {actual} exceeds admitted tokenizer vocabulary {maximum}; repair the dynamic provider output contract"
+                "actual runtime token-policy vocabulary {actual} exceeds admitted dynamic output bound {maximum}; repair the dynamic provider output contract"
             ),
         }
+        Ok(())
+    }
+}
+impl SelectionVocabulary {
+    pub(crate) fn for_tokenizer(tokenizer: &Tokenizer) -> anyhow::Result<Self> {
+        Self::dynamic(tokenizer_vocabulary(tokenizer)?)
+    }
+    pub(crate) fn for_declared_width(
+        tokenizer: &Tokenizer,
+        width: Option<usize>,
+    ) -> anyhow::Result<Self> {
+        let vocabulary = match width {
+            Some(width) => Self::fixed(width)?,
+            None => Self::for_tokenizer(tokenizer)?,
+        };
+        vocabulary.validate_tokenizer(tokenizer)?;
+        Ok(vocabulary)
+    }
+    pub(crate) fn for_workflow(
+        workflow: &WorkflowSpec,
+        tokenizer: &Tokenizer,
+        declared_model_width: Option<usize>,
+    ) -> anyhow::Result<Self> {
+        let policies = declared_policies(workflow)?;
+        let vocabulary = if policies.is_empty() {
+            match declared_model_width {
+                Some(width) => Self::fixed(width)?,
+                None => Self::for_tokenizer(tokenizer)?,
+            }
+        } else {
+            resolved_selection_vocabulary(workflow, tokenizer, &policies)?
+        };
+        vocabulary.validate_tokenizer(tokenizer)?;
+        Ok(vocabulary)
+    }
+    pub(crate) fn validate_tokenizer(self, tokenizer: &Tokenizer) -> anyhow::Result<()> {
+        let width = self.preparation_width();
+        anyhow::ensure!(
+            tokenizer
+                .token_id_inventory()
+                .ids()
+                .first()
+                .is_some_and(|id| (*id as usize) < width),
+            "admitted sampling output extent {width} contains no defined tokenizer ID; declare the actual output shape and provide at least one decodable generated token without changing input-only IDs"
+        );
         Ok(())
     }
 }
@@ -391,10 +436,45 @@ fn tokenizer_vocabulary(tokenizer: &Tokenizer) -> anyhow::Result<usize> {
     let prefix = tokenizer.contiguous_token_id_prefix_len();
     anyhow::ensure!(
         prefix > 0,
-        "runtime token-policy tokenizer must define output token zero; repair its output-ID prefix"
+        "dynamic token-policy has no explicit sampled output extent and tokenizer has no contiguous zero-based output prefix; declare a fixed logits shape or explicit sampled bound instead of guessing from sparse/input-only IDs"
     );
     Ok(prefix)
 }
+fn resolved_selection_vocabulary(
+    workflow: &WorkflowSpec,
+    tokenizer: &Tokenizer,
+    policies: &std::collections::BTreeSet<String>,
+) -> anyhow::Result<SelectionVocabulary> {
+    let mut fixed: Option<(&str, usize)> = None;
+    for name in policies {
+        if let Some(onnx_genai_metadata::TensorDimension::Fixed(width)) =
+            workflow.components[name].ports.inputs["logits"]
+                .shape
+                .last()
+        {
+            let width = usize::try_from(*width).with_context(|| {
+                format!("token-policy '{name}' has a negative/unaddressable vocabulary")
+            })?;
+            if let Some((previous, expected)) = fixed {
+                anyhow::ensure!(
+                    width == expected,
+                    "fixed vocabulary conflict between runtime token-policy '{previous}'={expected} and '{name}'={width}; declare one output vocabulary for the generation stream"
+                );
+            }
+            anyhow::ensure!(
+                width > 0,
+                "runtime token-policy '{name}' declares an empty logits output extent; declare the actual nonzero output shape"
+            );
+            fixed = Some((name.as_str(), width));
+        }
+    }
+    let vocabulary = match fixed {
+        Some((_, width)) => SelectionVocabulary::fixed(width)?,
+        None => SelectionVocabulary::dynamic(tokenizer_vocabulary(tokenizer)?)?,
+    };
+    Ok(vocabulary)
+}
+
 fn admit_policy_abi<'a>(
     workflow: &WorkflowSpec,
     tokenizer: Option<&'a Tokenizer>,
@@ -422,34 +502,7 @@ fn admit_policy_abi<'a>(
                 reason: crate::RuntimeSamplingUnavailableReason::MissingTokenizer,
             },
         )?;
-    let maximum = tokenizer_vocabulary(tokenizer)?;
-    let mut fixed: Option<(&str, usize)> = None;
-    for name in &policies {
-        if let Some(onnx_genai_metadata::TensorDimension::Fixed(width)) =
-            workflow.components[name].ports.inputs["logits"]
-                .shape
-                .last()
-        {
-            let width = usize::try_from(*width).with_context(|| {
-                format!("token-policy '{name}' has a negative/unaddressable vocabulary")
-            })?;
-            if let Some((previous, expected)) = fixed {
-                anyhow::ensure!(
-                    width == expected,
-                    "fixed vocabulary conflict between runtime token-policy '{previous}'={expected} and '{name}'={width}; shared tokenizer id extent {maximum}; declare one output vocabulary for the generation stream"
-                );
-            }
-            anyhow::ensure!(
-                width > 0 && width <= maximum,
-                "runtime token-policy '{name}' vocabulary {width} is not covered by the tokenizer's defined output-ID prefix {maximum}; repair the output contract or tokenizer"
-            );
-            fixed = Some((name.as_str(), width));
-        }
-    }
-    let vocabulary = match fixed {
-        Some((_, width)) => SelectionVocabulary::fixed(width)?,
-        None => SelectionVocabulary::dynamic(maximum)?,
-    };
+    let vocabulary = resolved_selection_vocabulary(workflow, tokenizer, &policies)?;
     Ok(Some(AdmittedPolicy {
         tokenizer,
         policies,
@@ -513,7 +566,6 @@ pub(crate) struct PreparedTokenPolicy {
     policies: std::collections::BTreeSet<String>,
     options: GenerateOptions,
     prompt: crate::ProcessorArray<TokenId>,
-    vocabulary: SelectionVocabulary,
     state: DecodeLoopState,
     chain: ProcessorChain,
     first_preparation: Option<crate::PreparedProcessorChain>,
@@ -573,6 +625,7 @@ impl PreparedTokenPolicy {
             false,
             preparation,
             scope.clone(),
+            Some(vocabulary),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
         let context = if chain.is_empty() {
@@ -595,7 +648,6 @@ impl PreparedTokenPolicy {
             policies: Default::default(),
             options,
             prompt,
-            vocabulary,
             state,
             chain,
             first_preparation,
@@ -663,7 +715,11 @@ impl PreparedTokenPolicy {
             !self.finished(),
             "target distribution requested after the accepted-output budget/stop; end this verification path"
         );
-        self.vocabulary.validate_row(row.len())?;
+        let vocabulary = self
+            .chain
+            .sampling_vocabulary()
+            .context("runtime token policy lost its admitted sampling output domain")?;
+        vocabulary.validate_row(row.len())?;
         #[cfg(feature = "workflow-test-support")]
         if let Some(gate) = &self.test_gate {
             gate.before_selection(self.state.step, self.control.clone());
@@ -690,6 +746,7 @@ impl PreparedTokenPolicy {
             &self.options,
             &logits,
             &self.state.allocation_scope,
+            self.chain.defined_token_ids(),
         )?;
         let context = if self.chain.is_empty() {
             crate::ProcessorContext::default()
@@ -704,7 +761,7 @@ impl PreparedTokenPolicy {
         let mut prepared = match self
             .first_preparation
             .take()
-            .filter(|_| row.len() == self.vocabulary.preparation_width())
+            .filter(|_| row.len() == vocabulary.preparation_width())
         {
             Some(prepared) => prepared,
             None => self.chain.prepare(logits.len(), &context)?,
@@ -1284,7 +1341,12 @@ impl WorkflowNodeHost for HostedTokenPolicy<'_> {
         };
         let vocab =
             usize::try_from(vocab).context("token-policy vocabulary exceeds addressable memory")?;
-        self.prepared.vocabulary.validate_row(vocab)?;
+        let vocabulary = self
+            .prepared
+            .chain
+            .sampling_vocabulary()
+            .context("runtime token policy lost its admitted sampling output domain")?;
+        vocabulary.validate_row(vocab)?;
         let sequence = usize::try_from(sequence)
             .context("token-policy sequence exceeds addressable memory")?;
         let start = (sequence - 1)
@@ -1344,7 +1406,7 @@ impl WorkflowNodeHost for HostedTokenPolicy<'_> {
             prepared
                 .first_preparation
                 .take()
-                .filter(|_| vocab == prepared.vocabulary.preparation_width()),
+                .filter(|_| vocab == vocabulary.preparation_width()),
             rate,
         );
         let (token, mut finish) = select_and_commit_step(
@@ -2709,6 +2771,367 @@ graph {name:"actual_post_decoder_target_adapter"
         }
     }
 
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn explicit_padded_output_extent_runs_authored_native_policy_without_prefix_or_max_input_inference()
+    -> anyhow::Result<()> {
+        use serde_json::json;
+        for lacks_zero in [false, true] {
+            let root = copied_fixture();
+            let vocab = if lacks_zero {
+                json!({"[UNK]":2,"forty":40,"input":200})
+            } else {
+                json!({"[UNK]":0,"one":1,"two":2,"":4,"input":12,"forty":40})
+            };
+            let input_id = if lacks_zero { 200 } else { 12 };
+            let document = json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"WhitespaceSplit"},"post_processor":null,"decoder":{"type":"Fuse"},"model":{"type":"WordLevel","vocab":vocab,"unk_token":"[UNK]"}});
+            std::fs::write(
+                root.path().join("tokenizer.json"),
+                serde_json::to_vec(&document)?,
+            )?;
+            let metadata_path = root.path().join("inference_metadata.yaml");
+            let mut metadata: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&metadata_path)?)?;
+            fn widen(value: &mut serde_json::Value) {
+                match value {
+                    serde_json::Value::Array(values) => {
+                        for v in values {
+                            widen(v);
+                        }
+                    }
+                    serde_json::Value::Object(map) => {
+                        for v in map.values_mut() {
+                            widen(v);
+                        }
+                    }
+                    v if *v == serde_json::json!(32) => *v = serde_json::json!(64),
+                    _ => {}
+                }
+            }
+            widen(&mut metadata);
+            metadata["package"]["tokenizer"]["vocab_size"] =
+                json!(if lacks_zero { 201 } else { 41 });
+            metadata["package"]["tokenizer"]["special_tokens"] =
+                json!({"bos_token_id":2,"eos_token_id":[2]});
+            std::fs::write(&metadata_path, serde_json::to_vec(&metadata)?)?;
+            let graph_path = root.path().join("negate.onnx.textproto");
+            let graph = std::fs::read_to_string(&graph_path)?;
+            assert!(graph.contains("dim_value: 32"));
+            std::fs::write(graph_path, graph.replace("dim_value: 32", "dim_value: 64"))?;
+            let tokenizer = Tokenizer::from_file(root.path().join("tokenizer.json"))?;
+            assert_eq!(tokenizer.encode("input")?, [input_id]);
+            assert_eq!(tokenizer.decode(&[input_id])?, "input");
+            assert_eq!(tokenizer.decode(&[40])?, "forty");
+            assert!(tokenizer.inner().id_to_token(63).is_none());
+            let workflow: WorkflowSpec =
+                serde_json::from_value(metadata["pipeline"]["workflow"].clone())?;
+            let authority = SelectionVocabulary::for_workflow(&workflow, &tokenizer, None)?;
+            assert_eq!(authority, SelectionVocabulary::fixed(64)?);
+            assert!(authority.validate_row(63).is_err());
+            assert!(SelectionVocabulary::fixed(7)?.validate_row(8).is_err());
+            let dynamic = SelectionVocabulary::dynamic(64)?;
+            dynamic.validate_tokenizer(&tokenizer)?;
+            dynamic.validate_row(41)?;
+            dynamic.validate_row(64)?;
+            assert!(dynamic.validate_row(65).is_err());
+            if lacks_zero {
+                assert!(
+                    SelectionVocabulary::for_tokenizer(&tokenizer).is_err(),
+                    "without an explicit extent do not infer a dynamic cap from input200"
+                );
+            }
+            let contract = crate::byte_stream::ByteStreamContract::resolve_output(
+                &tokenizer,
+                &Default::default(),
+            )?
+            .context("explicit Fuse contract")?
+            .restrict_output_vocabulary(authority)?;
+            assert_eq!(contract.pieces.len(), 64);
+            assert_eq!(
+                contract.pieces.occupied_len(),
+                if lacks_zero { 2 } else { 6 }
+            );
+            assert_eq!(
+                contract.pieces.get(40).map(Vec::as_slice),
+                Some(b"forty".as_slice())
+            );
+            assert!(contract.pieces.get(63).is_none());
+            let mut raw = vec![f32::NEG_INFINITY; 64];
+            raw[if lacks_zero { 2 } else { 0 }] = 1.;
+            raw[40] = 2.;
+            raw[63] = 9.;
+            let mut engine = Engine::from_dir(
+                root.path(),
+                EngineConfig {
+                    decode_backend: EngineDecodeBackend::Native,
+                    native_device: Some(crate::NativeDecodeDevice::Cpu),
+                    ..Default::default()
+                },
+            )?;
+            for source in [crate::LogprobSource::Model, crate::LogprobSource::Processed] {
+                let result = engine.generate_with_pipeline_request(
+                    PipelineGenerateRequest::new(GenerateRequest {
+                        prompt: GeneratePrompt::TokenIds(vec![input_id]),
+                        options: GenerateOptions {
+                            greedy: true,
+                            max_new_tokens: 1,
+                            top_logprobs: Some(64),
+                            logprob_source: source,
+                            ..Default::default()
+                        },
+                    })
+                    .with_input("request.media", Value::from_slice_f32(&raw, &[1, 64])?),
+                )?;
+                assert_eq!(result.token_ids.as_slice(), [40]);
+                assert_eq!(result.text.trim(), "forty");
+                assert!(
+                    engine
+                        .component_invocations()
+                        .get("target")
+                        .is_some_and(|count| *count > 0)
+                );
+                assert!(engine.workflow.native_component_run_count().unwrap() > 0);
+                let report = result
+                    .logprobs
+                    .as_ref()
+                    .context("actual model/processed report")?
+                    .first()
+                    .context("actual selected token probability")?;
+                let expected = if source == crate::LogprobSource::Model {
+                    2. - (9. + (1. + (-7.0_f32).exp() + (-8.0_f32).exp()).ln())
+                } else {
+                    -(1. + (-1.0_f32).exp()).ln()
+                };
+                assert!(
+                    (report.logprob() - expected).abs() < 1e-5,
+                    "source={source:?}: actual={} expected={expected}",
+                    report.logprob()
+                );
+                assert!(report.top().iter().all(|(id, _)| {
+                    tokenizer.token_id_inventory().contains(id) && (id as usize) < 64
+                }));
+                assert_eq!(report.top().len(), if lacks_zero { 2 } else { 6 });
+                assert_eq!(report.top().iter().filter(|(id, _)| *id == 40).count(), 1);
+            }
+            let options = GenerateOptions {
+                greedy: true,
+                max_new_tokens: 1,
+                max_constraint_bytes: 4096,
+                constraint: Some(GenerateConstraint::RawLark {
+                    grammar: "start: <[40]>".into(),
+                }),
+                ..Default::default()
+            };
+            let mut policy = PreparedTokenPolicy::prepare_selection(
+                &options,
+                &[input_id],
+                &tokenizer,
+                crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+                authority,
+            )?;
+            let selected = policy.process_target(&raw)?;
+            assert!(selected.logits[40].is_finite());
+            assert!(!selected.logits[63].is_finite());
+            let invalid = GenerateOptions {
+                constraint: Some(GenerateConstraint::RawLark {
+                    grammar: "start: <[63]>".into(),
+                }),
+                ..options
+            };
+            let error = PreparedTokenPolicy::prepare_selection(
+                &invalid,
+                &[input_id],
+                &tokenizer,
+                crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+                authority,
+            )
+            .err()
+            .expect("padding row63 is not a model token despite the admitted64 extent");
+            assert!(format!("{error:#}").contains("63"));
+            let dynamic_options = GenerateOptions {
+                greedy: true,
+                ..Default::default()
+            };
+            let chain = crate::processors::build_processor_chain(
+                &dynamic_options,
+                Some(&tokenizer),
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+                Some(dynamic),
+            )?;
+            for width in [41, 64] {
+                let mut row = raw[..width].to_vec();
+                assert_eq!(
+                    crate::processors::select_next_token(
+                        &mut row,
+                        &crate::ProcessorContext::default(),
+                        &dynamic_options,
+                        &chain,
+                        0.5
+                    )?,
+                    40
+                );
+            }
+            assert_eq!(tokenizer.decode(&[input_id])?, "input");
+        }
+        Ok(())
+    }
+
+    fn output_domain_tokenizer(input_only_id: u32) -> (tempfile::TempDir, Tokenizer) {
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("tokenizer.json");
+        let mut vocab = json!({"[UNK]":0,"x":1,"y":2,"[EOS]":3,"a":4,"z":5,"w":6});
+        vocab["b"] = json!(input_only_id);
+        let value = json!({"version":"1.0","truncation":null,"padding":null,
+            "added_tokens":[{"id":3,"content":"[EOS]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],
+            "normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,
+            "decoder":{"type":"Sequence","decoders":[{"type":"Fuse"},{"type":"Replace","pattern":{"String":"ab"},"content":"7"}]},
+            "model":{"type":"WordLevel","vocab":vocab,"unk_token":"[UNK]"}});
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let tokenizer = Tokenizer::from_file(path).unwrap();
+        (root, tokenizer)
+    }
+    #[test]
+    fn fixed_output_domain_excludes_dense_and_sparse_input_only_literal_witnesses_but_dynamic_keeps_admitted_future_width()
+    -> anyhow::Result<()> {
+        use serde_json::json;
+        for input_only_id in [7, 12] {
+            let (_root, tokenizer) = output_domain_tokenizer(input_only_id);
+            assert_eq!(tokenizer.encode("b")?, [input_only_id]);
+            assert_eq!(tokenizer.decode(&[input_only_id])?, "b");
+            assert_eq!(
+                crate::tokenization::token_pieces(&tokenizer, &[input_only_id])?,
+                [b"b".to_vec()],
+                "ordinary WordLevel/Fuse token piece queries keep real input-only IDs"
+            );
+            let options = GenerateOptions {
+                greedy: true,
+                max_new_tokens: 2,
+                max_constraint_bytes: 4096,
+                eos_token_ids: vec![3],
+                constraint: Some(GenerateConstraint::JsonSchema {
+                    schema: json!({"const":7}).to_string(),
+                    prefix: String::new(),
+                }),
+                ..Default::default()
+            };
+            let mut fixed = PreparedTokenPolicy::prepare_selection(
+                &options,
+                &[input_only_id],
+                &tokenizer,
+                crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+                SelectionVocabulary::fixed(7)?,
+            )?;
+            assert_eq!(fixed.prompt.as_slice(), [input_only_id]);
+            let mut actual_row = vec![-20.; 7];
+            actual_row[4] = 20.;
+            let error=fixed.process_target(&actual_row).err().expect("a cannot become7 without a model-generatable b; input-only IDs are not future witnesses");
+            assert!(
+                fixed.state.generated_tokens.is_empty(),
+                "rejected target row must not enter accepted history: {error:#}"
+            );
+            assert_eq!(
+                tokenizer.encode("b")?,
+                [input_only_id],
+                "rejecting an output must not crop the input tokenizer"
+            );
+            if input_only_id == 7 {
+                let mut dynamic = PreparedTokenPolicy::prepare_selection(
+                    &options,
+                    &[7],
+                    &tokenizer,
+                    crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+                    SelectionVocabulary::dynamic(8)?,
+                )?;
+                assert_eq!(
+                    tokenizer.decode(&[4, 7])?,
+                    "7",
+                    "independent tokenizer language witness a→b"
+                );
+                let contract = crate::byte_stream::ByteStreamContract::resolve_output(
+                    &tokenizer,
+                    &Default::default(),
+                )?
+                .context("actual literal decoder contract")?;
+                let mut stream = contract.new_state();
+                let mut emitted = Vec::new();
+                for id in [4usize, 7] {
+                    emitted.extend_from_slice(
+                        stream
+                            .step(&contract.pieces[id], contract.kinds[id], 4096)?
+                            .as_ref(),
+                    );
+                }
+                emitted.extend(stream.finish(4096)?);
+                assert_eq!(
+                    emitted, b"7",
+                    "actual streaming contract must match the independent tokenizer witness"
+                );
+                let first = dynamic
+                    .process_target(&actual_row)
+                    .context("dynamic initial row7 with admitted future8 and witness4→7")?;
+                assert_eq!(
+                    first.greedy_token(),
+                    4,
+                    "current seven-entry row does not narrow the admitted dynamic future maximum8"
+                );
+                dynamic.commit_accepted(first, 4, &tokenizer)?;
+                let mut later_row = vec![-20.; 8];
+                later_row[7] = 20.;
+                let second = dynamic
+                    .process_target(&later_row)
+                    .context("dynamic successor row8 after accepted a4")?;
+                assert_eq!(second.greedy_token(), 7);
+                dynamic.commit_accepted(second, 7, &tokenizer)?;
+                assert_eq!(dynamic.state.generated_tokens.as_slice(), [4, 7]);
+                assert_eq!(dynamic.state.generated_text.as_str(), "7");
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn raw_model_token_grammar_cannot_name_input_only_ids_outside_admitted_output_domain()
+    -> anyhow::Result<()> {
+        for input_only_id in [7, 12] {
+            let (_root, tokenizer) = output_domain_tokenizer(input_only_id);
+            assert_eq!(tokenizer.encode("b")?, [input_only_id]);
+            for constraint in [
+                GenerateConstraint::RawLark {
+                    grammar: format!("start: <[{input_only_id}]>"),
+                },
+                GenerateConstraint::Gbnf {
+                    grammar: format!("root ::= <[{input_only_id}]>"),
+                    activation: None,
+                },
+            ] {
+                let result = PreparedTokenPolicy::prepare_selection(
+                    &GenerateOptions {
+                        constraint: Some(constraint),
+                        max_new_tokens: 2,
+                        max_constraint_bytes: 4096,
+                        eos_token_ids: vec![3],
+                        ..Default::default()
+                    },
+                    &[input_only_id],
+                    &tokenizer,
+                    crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+                    SelectionVocabulary::fixed(7)?,
+                );
+                let error = result.err().expect(
+                    "model-token references bind sampled output IDs, not input-only tokenizer IDs",
+                );
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains(&input_only_id.to_string()),
+                    "name the rejected model token: {message}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn multiple_policy_vocabularies_and_dynamic_provider_width_preserve_one_authority() {
         use serde_json::json;
@@ -2911,8 +3334,9 @@ graph {{name: "explicit_other_vocabulary"
                 "fixed vocab conflict must fail before prepare/admission/nodes: {error:#}"
             );
             assert!(
-                format!("{error:#}").contains("a_second")
-                    && format!("{error:#}").contains("shared tokenizer id extent 64"),
+                format!("{error:#}").contains("fixed vocabulary conflict")
+                    && format!("{error:#}").contains("'a_second'=64")
+                    && format!("{error:#}").contains("'select'=32"),
                 "{error:#}"
             );
             // Dynamic signatures admit the known tokenizer, then validate each
@@ -3045,7 +3469,7 @@ graph {{name: "explicit_other_vocabulary"
             assert_eq!(output, 0);
             assert!(
                 format!("{error:#}").contains("vocabulary 64")
-                    && format!("{error:#}").contains("vocabulary 32"),
+                    && format!("{error:#}").contains("admitted dynamic output bound 32"),
                 "{error:#}"
             );
             assert_eq!(

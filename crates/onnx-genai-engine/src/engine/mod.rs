@@ -1648,6 +1648,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1697,6 +1698,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )?;
 
         assert_eq!(
@@ -1728,6 +1730,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         let context = ProcessorContext::default();
@@ -1750,6 +1753,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         let context = ProcessorContext::default();
@@ -1791,6 +1795,7 @@ mod tests {
             true,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         let context = ProcessorContext::default();
@@ -1814,6 +1819,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         assert!(chain.names().is_empty());
@@ -1832,6 +1838,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         let context = ProcessorContext {
@@ -1856,6 +1863,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         let context = ProcessorContext {
@@ -1886,6 +1894,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         let context = ProcessorContext {

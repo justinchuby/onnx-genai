@@ -10,6 +10,87 @@ use std::{
 };
 use tokenizers::{Decoder as _, decoders::DecoderWrapper};
 
+/// Explicit decoder boundaries establish how token units become a stream.
+/// Fuse joins already valid UTF8 strings; it never assigns byte-fallback meaning
+/// to their spellings. The same facts drive admission, sizing and compilation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamBoundary {
+    ByteFallback,
+    ByteLevel,
+    FusedText,
+}
+impl StreamBoundary {
+    fn fused(self) -> bool {
+        !matches!(self, Self::ByteFallback)
+    }
+}
+fn stream_boundary(stage: &DecoderWrapper) -> Option<StreamBoundary> {
+    match stage {
+        DecoderWrapper::ByteFallback(_) => Some(StreamBoundary::ByteFallback),
+        DecoderWrapper::ByteLevel(_) => Some(StreamBoundary::ByteLevel),
+        DecoderWrapper::Fuse(_) => Some(StreamBoundary::FusedText),
+        _ => None,
+    }
+}
+struct StreamCapability {
+    boundary: Option<StreamBoundary>,
+    fused: bool,
+    literal: bool,
+    supported: bool,
+}
+impl StreamCapability {
+    fn resolve(decoder: &DecoderWrapper) -> anyhow::Result<Self> {
+        fn visit(stage: &DecoderWrapper, facts: &mut StreamCapability) -> anyhow::Result<()> {
+            if let DecoderWrapper::Sequence(sequence) = stage {
+                for stage in sequence.get_decoders() {
+                    visit(stage, facts)?;
+                }
+                return Ok(());
+            }
+            if let Some(boundary) = stream_boundary(stage) {
+                if facts.boundary.is_none() {
+                    facts.boundary = Some(boundary);
+                    facts.fused = boundary.fused();
+                } else if boundary == StreamBoundary::FusedText {
+                    facts.fused = true;
+                } else {
+                    facts.supported = false;
+                }
+                return Ok(());
+            }
+            match stage {
+                DecoderWrapper::Replace(_) | DecoderWrapper::Strip(_)
+                    if facts.boundary.is_none() => {}
+                DecoderWrapper::Strip(strip)
+                    if facts.fused || (strip.start == 0 && strip.stop == 0) => {}
+                DecoderWrapper::Replace(replace) if facts.fused => {
+                    if matches!(
+                        replacement_kind(replace)?,
+                        ReplacePatternKind::Literal | ReplacePatternKind::Empty
+                    ) {
+                        facts.literal = true;
+                    } else {
+                        facts.supported = false;
+                    }
+                }
+                _ => facts.supported = false,
+            }
+            Ok(())
+        }
+        let mut facts = Self {
+            boundary: None,
+            fused: false,
+            literal: false,
+            supported: true,
+        };
+        visit(decoder, &mut facts)?;
+        Ok(facts)
+    }
+    fn streamable(&self) -> bool {
+        self.boundary.is_some() && self.supported
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error(
     "{path} exceeded its {limit}-byte transform-work budget; simplify the literal decoder chain or reduce candidate/output work"
@@ -132,8 +213,9 @@ pub(crate) enum TokenEventTextIdentityUnavailable {
 }
 
 pub(crate) struct ByteStreamContract {
-    pub(crate) pieces: Vec<Vec<u8>>,
-    pub(crate) kinds: Vec<BytePieceKind>,
+    pub(crate) sampled_vocabulary: Option<crate::pipeline::token_policy::SelectionVocabulary>,
+    pub(crate) pieces: crate::tokenization::TokenRows<Vec<u8>>,
+    pub(crate) kinds: crate::tokenization::TokenRows<BytePieceKind>,
     boundary: Option<BoundaryStream>,
     transforms: Vec<StreamTransformSpec>,
     _contextual_funding: Option<Arc<crate::ProcessorExternalAdmission>>,
@@ -619,7 +701,7 @@ fn literal_spec_bytes(info: &ReplacementInfo, path_bytes: usize) -> anyhow::Resu
 fn validate_literal_sizes(tokenizer: &Tokenizer) -> anyhow::Result<()> {
     const LIMIT: usize = 4 * 1024 * 1024;
     struct Sizes {
-        byte: bool,
+        boundary_seen: bool,
         remaining: usize,
         indices: [usize; 128],
     }
@@ -652,14 +734,11 @@ fn validate_literal_sizes(tokenizer: &Tokenizer) -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        if matches!(
-            stage,
-            DecoderWrapper::ByteFallback(_) | DecoderWrapper::ByteLevel(_)
-        ) {
-            state.byte = true;
+        if stream_boundary(stage).is_some() {
+            state.boundary_seen = true;
             return Ok(());
         }
-        if !state.byte {
+        if !state.boundary_seen {
             return Ok(());
         }
         let bytes = match stage {
@@ -683,7 +762,7 @@ fn validate_literal_sizes(tokenizer: &Tokenizer) -> anyhow::Result<()> {
         Ok(())
     }
     let mut state = Sizes {
-        byte: false,
+        boundary_seen: false,
         remaining: LIMIT - size_of::<StreamTransformSpec>() - size_of::<StreamTransformState>(),
         indices: [0; 128],
     };
@@ -927,7 +1006,9 @@ fn byte_level_alphabet() -> anyhow::Result<HashMap<char, u8>> {
             toktrie_hf_tokenizers::ByteTokenizer::from_json_bytes(&bytes)
         }))
         .context("resolve the ByteLevel protocol alphabet from the tokenizer adapter")?
-        .token_bytes();
+        .decoded_rows()
+        .map(|(_, bytes)| bytes.to_vec())
+        .collect::<Vec<_>>();
     ensure!(
         pieces.len() == alphabet.len(),
         "ByteLevel adapter returned a different alphabet size; use matching tokenizer and byte-adapter dependencies"
@@ -1052,9 +1133,12 @@ impl ByteStreamContract {
         }) {
             return Err(TokenEventTextIdentityUnavailable::ContextTransform.into());
         }
-        for (token_id, piece) in self.pieces.iter().enumerate() {
+        for (token_id, piece) in self.pieces.rows() {
             std::str::from_utf8(piece).map_err(|source| {
-                TokenEventTextIdentityUnavailable::NonUtf8Piece { token_id, source }
+                TokenEventTextIdentityUnavailable::NonUtf8Piece {
+                    token_id: token_id as usize,
+                    source,
+                }
             })?;
         }
         Ok(())
@@ -1070,6 +1154,23 @@ impl ByteStreamContract {
         self
     }
 
+    pub(crate) fn restrict_output_vocabulary(
+        mut self,
+        authority: crate::pipeline::token_policy::SelectionVocabulary,
+    ) -> anyhow::Result<Self> {
+        let width = authority.preparation_width();
+        ensure!(
+            width > 0
+                && self.kinds.len() == self.pieces.len()
+                && self.kinds.occupied_len() == self.pieces.occupied_len(),
+            "sampling output domain{width} needs a nonzero extent and matching compact byte/role catalogue geometry (resolved extent{}); repair the declared output contract",
+            self.pieces.len()
+        );
+        self.sampled_vocabulary = Some(authority);
+        self.pieces.truncate(width);
+        self.kinds.truncate(width);
+        Ok(self)
+    }
     /// Filter special IDs before any stream-context transforms run.
     pub(crate) fn resolve_output(
         tokenizer: &Tokenizer,
@@ -1091,6 +1192,9 @@ impl ByteStreamContract {
         let added = tokenizer.inner().get_added_vocabulary();
         for (&id, token) in added.get_added_tokens_decoder() {
             if added.is_special_token(&token.content) && !preserved.contains(&id) {
+                if id as usize >= contract.pieces.len() {
+                    continue;
+                }
                 contract.pieces.get_mut(id as usize).with_context(||format!("special token {id} is absent from the byte vocabulary; repair tokenizer.json"))?.clear();
                 contract.kinds[id as usize] = BytePieceKind::Skipped;
             }
@@ -1178,7 +1282,7 @@ impl ByteStreamContract {
                 }
             };
             let limit = literal_catalog_limit(tokenizer)?;
-            let vocabulary = codec.vocab_size();
+            let vocabulary = tokenizer.token_id_inventory().len();
             let stage_count: usize = if raw {
                 0
             } else {
@@ -1205,7 +1309,7 @@ impl ByteStreamContract {
             kinds
                 .try_reserve_exact(vocabulary)
                 .context("allocate admitted token-event kind slots")?;
-            for id in 0..codec.vocab_size() {
+            for &id in tokenizer.token_id_inventory().ids() {
                 ensure!(
                     tokenizer
                         .maximum_stored_string_bytes()
@@ -1214,9 +1318,11 @@ impl ByteStreamContract {
                         .is_some_and(|peak| peak <= limit),
                     "token-event piece {id} exceeds its admitted catalogue construction peak; reduce the vocabulary or token lengths"
                 );
-                let event = codec
-                    .piece(u32::try_from(id)?, visibility)
-                    .map_err(anyhow::Error::msg)?;
+                let event = crate::tokenization::declared_token_event_piece(
+                    tokenizer.inner(),
+                    id,
+                    visibility,
+                )?;
                 let (piece, kind) = match event {
                     onnx_genai_ort::TokenEventPiece::SkippedSpecial => {
                         (Vec::new(), BytePieceKind::Skipped)
@@ -1236,14 +1342,20 @@ impl ByteStreamContract {
             let boundary = if raw {
                 None
             } else {
-                let (eos, eos_skipped) = if let Some(id) = codec.eos_token_id() {
-                    (
-                        pieces[id as usize].as_slice(),
-                        kinds[id as usize] == BytePieceKind::Skipped,
-                    )
-                } else {
-                    (&[][..], true)
-                };
+                let (eos, eos_skipped) =
+                    if let Some(id) = codec.eos_token_id() {
+                        (
+                            pieces[tokenizer.token_id_inventory().position(id).context(
+                                "declared EOS is absent from actual tokenizer inventory",
+                            )?]
+                            .as_slice(),
+                            kinds[tokenizer.token_id_inventory().position(id).context(
+                                "declared EOS is absent from actual tokenizer inventory",
+                            )?] == BytePieceKind::Skipped,
+                        )
+                    } else {
+                        (&[][..], true)
+                    };
                 catalog_bytes = catalog_bytes
                     .checked_add(eos.len())
                     .and_then(|n| {
@@ -1314,48 +1426,52 @@ impl ByteStreamContract {
                 }
             }
             return Ok(Some(Self {
-                pieces,
-                kinds,
+                sampled_vocabulary: None,
+                pieces: crate::tokenization::TokenRows::new(
+                    tokenizer.token_id_inventory().clone(),
+                    pieces,
+                )?,
+                kinds: crate::tokenization::TokenRows::new(
+                    tokenizer.token_id_inventory().clone(),
+                    kinds,
+                )?,
                 boundary,
                 transforms,
                 _contextual_funding: contextual.map(|plan| plan.preparation_funding().clone()),
                 intermediate_limit: contextual.map(|plan| plan.limits().stage_bytes),
             }));
         }
-        let Some(decoder) = tokenizer.inner().get_decoder().filter(|decoder| {
-            has_byte_decoder(decoder) || contextual.is_some_and(|plan| plan.streaming_shape())
-        }) else {
+        let Some(decoder) = tokenizer.inner().get_decoder() else {
             return Ok(None);
         };
-        if Self::requests_literal_stream(tokenizer)? {
+        let capability = StreamCapability::resolve(decoder)?;
+        if !has_byte_decoder(decoder)
+            && !capability.streamable()
+            && !contextual.is_some_and(|plan| plan.streaming_shape())
+        {
+            return Ok(None);
+        }
+        if capability.streamable() && capability.literal {
             validate_literal_sizes(tokenizer)?;
         }
         let mut stages = Vec::new();
         flatten(decoder, "tokenizer.decoder".into(), &mut stages);
-        // Without a byte decoder, explicit Fuse joins already valid UTF-8
-        // token strings. Hex-looking text stays text, not ByteFallback bytes.
-        let plain_fused = !has_byte_decoder(decoder);
-        let byte_index = stages
-            .iter()
-            .position(|(_, stage)| {
-                matches!(
-                    stage,
-                    DecoderWrapper::ByteFallback(_) | DecoderWrapper::ByteLevel(_)
-                ) || (plain_fused && matches!(stage, DecoderWrapper::Fuse(_)))
-            })
+        // The first explicit boundary determines bytes versus fused UTF8.
+        let (boundary_index,boundary_kind)=stages.iter().enumerate().find_map(|(index,(_,stage))|
+            stream_boundary(stage).map(|kind|(index,kind)))
             .context("streaming decoder contract contains neither a byte boundary nor explicit Fuse; repair tokenizer.decoder")?;
-        for (path, stage) in &stages[..byte_index] {
+        for (path, stage) in &stages[..boundary_index] {
             ensure!(
                 matches!(stage, DecoderWrapper::Replace(_) | DecoderWrapper::Strip(_)),
-                "{path} changes token context before the byte decoder; streaming protocol output requires token-local transforms before one byte stage, or a separately resolved contextual decoder contract"
+                "{path} changes token context before the stream boundary; use token-local transforms before one byte stage or explicit Fuse"
             );
         }
-        let byte_level = matches!(stages[byte_index].1, DecoderWrapper::ByteLevel(_));
-        let byte_fallback = matches!(stages[byte_index].1, DecoderWrapper::ByteFallback(_));
+        let byte_level = boundary_kind == StreamBoundary::ByteLevel;
+        let byte_fallback = boundary_kind == StreamBoundary::ByteFallback;
         // Reject an unsupported later stage before compiling any preceding
         // literal tables. Pure preflight validation never allocates half a plan.
-        let mut proven_fused = byte_level || plain_fused;
-        for (path, stage) in stages[byte_index + 1..].iter().filter(|_| !raw) {
+        let mut proven_fused = boundary_kind.fused();
+        for (path, stage) in stages[boundary_index + 1..].iter().filter(|_| !raw) {
             match stage {
                 DecoderWrapper::Fuse(_) => proven_fused = true,
                 DecoderWrapper::Strip(strip)
@@ -1377,12 +1493,12 @@ impl ByteStreamContract {
                 ),
             }
         }
-        let mut fused = byte_level || plain_fused;
+        let mut fused = boundary_kind.fused();
         let mut transforms = Vec::new();
         let mut retention = 0usize;
         let mut remaining_spec =
             4 * 1024 * 1024 - size_of::<StreamTransformSpec>() - size_of::<StreamTransformState>();
-        for (path, stage) in stages[byte_index + 1..].iter().filter(|_| !raw) {
+        for (path, stage) in stages[boundary_index + 1..].iter().filter(|_| !raw) {
             match stage {
                 DecoderWrapper::Fuse(_) => fused = true,
                 DecoderWrapper::Strip(strip) if strip.start == 0 && strip.stop == 0 => {}
@@ -1506,13 +1622,10 @@ impl ByteStreamContract {
             })
             .transpose()?;
         let mapping = byte_level.then(byte_level_alphabet).transpose()?;
-        let vocab = tokenizer.inner().get_vocab(true);
-        let size = vocab.len();
+        let size = tokenizer.token_id_inventory().len();
         ensure!(
-            vocab
-                .values()
-                .all(|id| usize::try_from(*id).is_ok_and(|id| id < size)),
-            "streaming byte decoding requires dense tokenizer.model.vocab IDs; repair tokenizer.json before enabling this byte-stream contract"
+            size > 0,
+            "streaming output catalogue needs a nonempty defined token inventory; preserve actual IDs including sparse input-only rows"
         );
         let specials = tokenizer.inner().get_added_tokens_decoder();
         let mut pieces = Vec::with_capacity(size);
@@ -1520,8 +1633,7 @@ impl ByteStreamContract {
         let mut catalog_bytes = size
             .checked_mul(64)
             .context("literal byte catalogue index size overflow")?;
-        for index in 0..size {
-            let id = u32::try_from(index).context("byte-stream vocabulary exceeds token IDs")?;
+        for &id in tokenizer.token_id_inventory().ids() {
             if policy == SpecialTokenHandling::Skip
                 && specials.get(&id).is_some_and(|token| token.special)
             {
@@ -1529,8 +1641,8 @@ impl ByteStreamContract {
                 kinds.push(BytePieceKind::Skipped);
                 continue;
             }
-            let mut token=tokenizer.inner().id_to_token(id).with_context(||format!("tokenizer.model.vocab is missing byte token ID {id}; repair the dense vocabulary"))?;
-            for (path, stage) in &stages[..byte_index] {
+            let mut token=tokenizer.inner().id_to_token(id).with_context(||format!("tokenizer.model.vocab is missing byte token ID {id}; repair the declared token inventory"))?;
+            for (path, stage) in &stages[..boundary_index] {
                 if let Some(specification) =
                     contextual.and_then(|plan| plan.regex_specification(path))
                 {
@@ -1628,8 +1740,15 @@ impl ByteStreamContract {
             pieces.push(piece);
         }
         Ok(Some(Self {
-            pieces,
-            kinds,
+            sampled_vocabulary: None,
+            pieces: crate::tokenization::TokenRows::new(
+                tokenizer.token_id_inventory().clone(),
+                pieces,
+            )?,
+            kinds: crate::tokenization::TokenRows::new(
+                tokenizer.token_id_inventory().clone(),
+                kinds,
+            )?,
             boundary: None,
             transforms,
             _contextual_funding: contextual.map(|plan| plan.preparation_funding().clone()),
@@ -1671,53 +1790,11 @@ impl ByteStreamContract {
         if tokenizer.inner().token_event_decode_contract().is_some() {
             return Ok(true);
         }
-        struct Capability {
-            byte: bool,
-            fused: bool,
-            literal: bool,
-            supported: bool,
-        }
-        fn visit(stage: &DecoderWrapper, state: &mut Capability) -> anyhow::Result<()> {
-            if let DecoderWrapper::Sequence(sequence) = stage {
-                for stage in sequence.get_decoders() {
-                    visit(stage, state)?;
-                }
-                return Ok(());
-            }
-            match stage {
-                DecoderWrapper::ByteLevel(_) if !state.byte => {
-                    state.byte = true;
-                    state.fused = true;
-                }
-                DecoderWrapper::ByteFallback(_) if !state.byte => state.byte = true,
-                DecoderWrapper::Replace(_) | DecoderWrapper::Strip(_) if !state.byte => {}
-                DecoderWrapper::Fuse(_) if state.byte => state.fused = true,
-                DecoderWrapper::Strip(strip)
-                    if state.byte && (state.fused || (strip.start == 0 && strip.stop == 0)) => {}
-                DecoderWrapper::Replace(replace) if state.byte && state.fused => {
-                    if matches!(
-                        replacement_kind(replace)?,
-                        ReplacePatternKind::Literal | ReplacePatternKind::Empty
-                    ) {
-                        state.literal = true;
-                    } else {
-                        state.supported = false;
-                    }
-                }
-                _ => state.supported = false,
-            }
-            Ok(())
-        }
-        let mut state = Capability {
-            byte: false,
-            fused: false,
-            literal: false,
-            supported: true,
+        let Some(decoder) = tokenizer.inner().get_decoder() else {
+            return Ok(false);
         };
-        if let Some(decoder) = tokenizer.inner().get_decoder() {
-            visit(decoder, &mut state)?;
-        }
-        Ok(state.byte && state.literal && state.supported)
+        let capability = StreamCapability::resolve(decoder)?;
+        Ok(capability.streamable() && capability.literal)
     }
     pub(crate) fn has_trailing_strip(&self) -> bool {
         self.transforms
@@ -3712,6 +3789,63 @@ mod tests {
         assert_eq!(manager.process_used(Tier::Host), 0);
         Ok(())
     }
+    #[test]
+    fn plain_fused_sparse_utf8_literal_and_empty_replace_match_independent_tokenizer()
+    -> anyhow::Result<()> {
+        let seed = crate::tokenization::sparse_inventory_tests::fixture(false);
+        for (pattern, content) in [("ab", "7"), ("", "|")] {
+            let mut value = serde_json::to_value(seed.inner())?;
+            let vocab = value["model"]["vocab"].as_object_mut().unwrap();
+            vocab.remove("z");
+            vocab.insert("<0xC3>".into(), json!(40));
+            vocab.remove("c");
+            vocab.insert("é😀".into(), json!(2));
+            value["decoder"] = json!({"type":"Sequence","decoders":[{"type":"Fuse"},
+                {"type":"Replace","pattern":{"String":pattern},"content":content}]});
+            let bytes = serde_json::to_vec(&value)?;
+            let tokenizer =
+                Tokenizer::from_json_bytes(&bytes, "generic sparse fused UTF8 fixture")?;
+            let independent = upstream_tokenizers::Tokenizer::from_bytes(&bytes)
+                .map_err(anyhow::Error::from_boxed)?;
+            assert!(ByteStreamContract::requests_literal_stream(&tokenizer)?);
+            let contract=ByteStreamContract::resolve_output(&tokenizer,&Default::default())?
+                .context("explicit Fuse literal stream must be admitted without inventing a byte decoder")?;
+            assert_eq!(contract.pieces.inventory().ids(), &[0, 1, 2, 3, 4, 12, 40]);
+            assert_eq!(
+                contract.pieces.get(40).unwrap(),
+                b"<0xC3>",
+                "hex spelling remains UTF8 text without ByteFallback"
+            );
+            assert!(matches!(contract.kinds[40], BytePieceKind::Text));
+            assert!(contract.pieces.get(5).is_none());
+            for ids in [vec![4, 4], vec![1, 12], vec![4, 1, 12, 2, 40, 4]] {
+                let expected = independent
+                    .decode(&ids, true)
+                    .map_err(anyhow::Error::from_boxed)?;
+                let mut state = contract.new_state();
+                let mut output = Vec::new();
+                for id in ids.iter().copied() {
+                    output.extend_from_slice(
+                        state
+                            .step(
+                                &contract.pieces[id as usize],
+                                contract.kinds[id as usize],
+                                4096,
+                            )?
+                            .as_ref(),
+                    );
+                }
+                output.extend(state.finish(4096)?);
+                assert_eq!(
+                    output,
+                    expected.as_bytes(),
+                    "pattern={pattern:?}, ids={ids:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn fused_empty_replace_matches_canonical_unicode_boundaries_at_every_split() {
         for content in ["", "|", "é😀", "$1"] {

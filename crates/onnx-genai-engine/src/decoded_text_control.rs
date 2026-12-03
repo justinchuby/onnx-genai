@@ -36,9 +36,11 @@ pub(crate) fn probe() -> Arc<dyn Fn() -> bool + Send + Sync> {
 pub fn decoded_text_resource_limit(error: &anyhow::Error) -> bool {
     error.chain().any(|source| {
         source.is::<crate::contextual_decoder::DecoderResourceExceeded>()
+            || source.is::<crate::contextual_decoder::DecoderHistoryResourceExceeded>()
             || source.is::<crate::regex_program::ImportAllocationError>()
             || source.is::<crate::regex_program::ProgramPolicyExceeded>()
             || source.is::<crate::contextual_search::SearchResourceExceeded>()
+            || source.is::<crate::response_constraint::FrontierResourceExceeded>()
             || source.is::<crate::byte_stream::StreamWorkExceeded>()
             || source.is::<std::collections::TryReserveError>()
             || matches!(

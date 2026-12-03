@@ -1469,7 +1469,10 @@ mod tests {
             let reference = LlguidanceConstraint::from_token_bytes(
                 GrammarConstraintKind::Lark,
                 &lark,
-                pieces.iter().map(|s| s.as_bytes().to_vec()).collect(),
+                pieces
+                    .iter()
+                    .map(|s| s.as_bytes().to_vec())
+                    .collect::<Vec<_>>(),
                 &[4],
                 "",
                 &crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024),

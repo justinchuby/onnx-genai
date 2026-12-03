@@ -44,8 +44,8 @@ struct State {
     // mutex serializes use; no extra lock or callback-time grant is needed.
     utf8_workspace: crate::ProcessorArray<u8>,
 }
-fn utf8_workspace_length(pieces: &[Vec<u8>]) -> Result<usize> {
-    pieces.iter().map(Vec::len).max().unwrap_or(0)
+fn utf8_workspace_length(pieces: &crate::tokenization::TokenRows<Vec<u8>>) -> Result<usize> {
+    pieces.rows().map(|(_,piece)| piece.len()).max().unwrap_or(0)
         .checked_add(super::replay::UTF8_PENDING_BYTES)
         .context("GBNF canonical raw byte-vocabulary maximum piece plus UTF-8 remainder overflows address space; repair its byte vocabulary")
 }
@@ -53,7 +53,7 @@ fn utf8_workspace_length(pieces: &[Vec<u8>]) -> Result<usize> {
 pub(crate) struct LazyGrammarConstraint {
     allocation_scope: crate::ProcessorAllocationScope,
     initial: Compiled,
-    pieces: Vec<Vec<u8>>,
+    pieces: crate::tokenization::TokenRows<Vec<u8>>,
     endings: HashSet<TokenId>,
     tokens: HashSet<TokenId>,
     patterns: Vec<Pattern>,
@@ -189,7 +189,7 @@ impl LazyGrammarConstraint {
         grammar: &str,
         tokenizer: &Tokenizer,
         options: &GenerateOptions,
-        pieces: Vec<Vec<u8>>,
+        pieces: crate::tokenization::TokenRows<Vec<u8>>,
         endings: Vec<TokenId>,
         activation: &GrammarActivation,
         scope: crate::ProcessorAllocationScope,
@@ -202,7 +202,7 @@ impl LazyGrammarConstraint {
         )?;
         for &id in &tokens {
             ensure!(
-                (id as usize) < pieces.len(),
+                pieces.get(id as usize).is_some(),
                 "raw grammar byte vocabulary omits trigger token {id}; repair the tokenizer byte contract"
             );
         }
@@ -786,6 +786,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap()
     }
@@ -833,6 +834,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap()
     }
@@ -1266,6 +1268,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         assert!(allowed(&chain, &[22]).unwrap().contains(&23));
@@ -1313,6 +1316,83 @@ mod tests {
                 .is_err()
         );
         assert_eq!(allowed(&invalid, &[]).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn sparse_lazy_gbnf_replays_high_byte_tokens_and_rejects_input_only_activation() -> Result<()> {
+        let tokenizer = crate::tokenization::sparse_inventory_tests::fixture(true);
+        let options = options("root ::= \"é\"", vec![GrammarTrigger::Token(40)]);
+        let scope = crate::ProcessorAllocationScope::standalone(16 * 1024 * 1024);
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            scope.clone(),
+            Some(crate::pipeline::token_policy::SelectionVocabulary::fixed(
+                41,
+            )?),
+        )?;
+        let mask = |history: &[TokenId]| -> Result<Vec<f32>> {
+            let mut row = vec![0.0; 41];
+            chain.process(
+                &mut row,
+                &ProcessorContext {
+                    generated_tokens: history,
+                    ..Default::default()
+                },
+            )?;
+            Ok(row)
+        };
+        assert!(mask(&[])?[40].is_finite());
+        chain.on_selected(40, &ProcessorContext::default())?;
+        let after_first = mask(&[40])?;
+        assert!(
+            after_first[2].is_finite(),
+            "sparse high C3 must retain UTF8 continuation A9"
+        );
+        assert!(
+            !after_first[5].is_finite(),
+            "hole is not an empty byte token"
+        );
+        chain.on_selected(
+            2,
+            &ProcessorContext {
+                generated_tokens: &[40],
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            mask(&[40, 2])?[3].is_finite(),
+            "actual complete raw bytes allow EOS"
+        );
+        assert!(
+            mask(&[])?[40].is_finite(),
+            "rewind restores preactivation history"
+        );
+        chain.on_selected(40, &ProcessorContext::default())?;
+        assert!(
+            mask(&[40])?[2].is_finite(),
+            "same sparse trigger retries after rollback"
+        );
+        let failure = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            scope,
+            Some(crate::pipeline::token_policy::SelectionVocabulary::fixed(
+                7,
+            )?),
+        )
+        .err()
+        .context("input-only high trigger must be refused before cursor publication")?;
+        assert!(
+            format!("{failure:#}").contains("trigger token 40"),
+            "{failure:#}"
+        );
+        assert_eq!(tokenizer.encode("b")?, [12], "input tokenizer is intact");
+        Ok(())
     }
 
     #[test]
@@ -1440,6 +1520,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .err()
         .unwrap();
@@ -1451,6 +1532,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         assert_eq!(allowed(&single, &[25]).unwrap(), [24]);
@@ -1474,7 +1556,8 @@ mod tests {
                     Some(&tokenizer),
                     false,
                     None,
-                    crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024)
+                    crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                    None
                 )
                 .is_err()
             );
@@ -1490,6 +1573,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         let error = allowed(&bounded, &[23, 23, 23]).unwrap_err();
@@ -1531,6 +1615,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         assert_eq!(allowed(&chain, &[29]).unwrap().len(), 32);
@@ -1549,6 +1634,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         assert_eq!(allowed(&chain, &[29, 25, 30]).unwrap().len(), 32);
@@ -1560,6 +1646,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         assert_eq!(allowed(&chain, &[]).unwrap().len(), 32);
@@ -1574,6 +1661,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         assert_eq!(allowed(&chain, &[22]).unwrap(), [30]);
@@ -1592,6 +1680,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         assert_eq!(allowed(&chain, &[22, 25]).unwrap().len(), 32);
@@ -1612,6 +1701,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )
         .unwrap();
         let mut history = vec![25];

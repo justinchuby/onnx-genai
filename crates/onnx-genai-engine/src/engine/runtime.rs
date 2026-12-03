@@ -1369,6 +1369,19 @@ impl Engine {
             custom_sampler,
             preparation.clone(),
             scope,
+            Some(
+                crate::pipeline::token_policy::SelectionVocabulary::for_workflow(
+                    self.workflow_runtime().workflow_spec(),
+                    tokenizer,
+                    self.metadata
+                        .model
+                        .as_ref()
+                        .and_then(|model| model.vocab_size)
+                        .map(usize::try_from)
+                        .transpose()
+                        .context("declared model output vocabulary is not addressable")?,
+                )?,
+            ),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
         chain.bind_publication_preparation(preparation);

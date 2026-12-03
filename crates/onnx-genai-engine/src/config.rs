@@ -1836,17 +1836,11 @@ impl GenerateOptions {
         // Standalone preflight owns its allocations under an explicit finite
         // request-derived bound. Engine execution supplies its actual domain.
         let bytes=self.max_constraint_bytes.checked_add(self.max_new_tokens.checked_mul(16).context("processor validation history bound overflow; shorten max_new_tokens")?).and_then(|bytes|bytes.checked_add(tokenizer.inner().get_vocab_size(true).checked_mul(64)?)).context("processor validation payload bound overflow; shorten generation or tokenizer vocabulary")?;
-        crate::processors::build_processor_chain(
-            self,
-            Some(tokenizer),
-            false,
-            None,
-            crate::ProcessorAllocationScope::standalone(
+        crate::processors::build_processor_chain(self, Some(tokenizer), false, None, crate::ProcessorAllocationScope::standalone(
                 u64::try_from(bytes)?.checked_add(
                     crate::contextual_decoder::ContextualDecoderPlan::validation_bytes(tokenizer, self)?
                 ).context("processor validation including contextual decoder exceeds addressable host budget")?
-            ),
-        )
+            ), None)
         .map(drop)
     }
 

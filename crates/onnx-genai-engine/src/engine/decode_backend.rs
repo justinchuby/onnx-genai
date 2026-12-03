@@ -347,6 +347,7 @@ mod prediction_limit_tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
         )?;
         assert!(native_speculation_plan(&options, &chain).is_some());
         chain.add(Box::new(crate::logits::StopSequenceProcessor::new(vec![
@@ -374,8 +375,14 @@ mod prediction_limit_tests {
             ..Default::default()
         };
         let scope = crate::ProcessorAllocationScope::standalone(1024 * 1024);
-        let chain =
-            crate::processors::build_processor_chain(&options, None, false, None, scope.clone())?;
+        let chain = crate::processors::build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            scope.clone(),
+            None,
+        )?;
         assert!(
             !chain.is_empty(),
             "must test the actual HTTP-style zero-temperature stage, not greedy's omitted stages"
@@ -517,6 +524,7 @@ mod prediction_limit_tests {
                 false,
                 None,
                 scope.clone(),
+                None,
             )?;
             assert!(native_speculation_plan(&changed, &chain).is_none());
         }

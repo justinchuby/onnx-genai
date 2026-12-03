@@ -340,6 +340,8 @@ pub struct PreparedProcessorChain {
 struct ProcessorChainIdentity;
 pub struct ProcessorChain {
     identity: std::sync::Arc<ProcessorChainIdentity>,
+    vocabulary: Option<crate::pipeline::token_policy::SelectionVocabulary>,
+    defined_token_ids: Option<onnx_genai_ort::TokenIdInventory>,
     allocation_scope: ProcessorAllocationScope,
     processors: Vec<Box<dyn LogitProcessor>>,
     device_transforms: Option<Vec<DeviceSamplingTransform>>,
@@ -352,6 +354,39 @@ pub struct ProcessorChain {
 }
 
 impl ProcessorChain {
+    pub(crate) fn with_sampling_vocabulary(
+        mut self,
+        vocabulary: Option<crate::pipeline::token_policy::SelectionVocabulary>,
+        defined_token_ids: Option<onnx_genai_ort::TokenIdInventory>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.processors.is_empty() && self.vocabulary.is_none(),
+            "sampling output authority must bind once before adding processors; compile a fresh chain for another domain"
+        );
+        self.identity = std::sync::Arc::new(ProcessorChainIdentity);
+        self.vocabulary = vocabulary;
+        self.defined_token_ids = defined_token_ids;
+        if self.masks_undefined_output_ids() {
+            self.device_transforms = None;
+        }
+        Ok(self)
+    }
+    /// Mandatory output membership can change raw argmax even without an
+    /// explicit processor. All fast-path decisions consume this same fact.
+    fn masks_undefined_output_ids(&self) -> bool {
+        self.defined_token_ids
+            .as_ref()
+            .zip(self.vocabulary)
+            .is_some_and(|(ids, domain)| ids.contiguous_prefix_len() < domain.preparation_width())
+    }
+    pub(crate) fn defined_token_ids(&self) -> Option<&onnx_genai_ort::TokenIdInventory> {
+        self.defined_token_ids.as_ref()
+    }
+    pub(crate) fn sampling_vocabulary(
+        &self,
+    ) -> Option<crate::pipeline::token_policy::SelectionVocabulary> {
+        self.vocabulary
+    }
     pub fn allocation_scope(&self) -> &ProcessorAllocationScope {
         &self.allocation_scope
     }
@@ -376,6 +411,8 @@ impl ProcessorChain {
     pub fn new(allocation_scope: ProcessorAllocationScope) -> Self {
         Self {
             identity: std::sync::Arc::new(ProcessorChainIdentity),
+            vocabulary: None,
+            defined_token_ids: None,
             allocation_scope,
             publication_preparation: None,
             processors: Vec::new(),
@@ -415,7 +452,11 @@ impl ProcessorChain {
     }
 
     pub(crate) fn device_transforms(&self) -> Option<&[DeviceSamplingTransform]> {
-        self.device_transforms.as_deref()
+        if self.masks_undefined_output_ids() {
+            None
+        } else {
+            self.device_transforms.as_deref()
+        }
     }
 
     pub(crate) fn fuse_last_top_k_with_top_p(&mut self, top_p: f32) -> bool {
@@ -430,7 +471,7 @@ impl ProcessorChain {
         self.processors.pop();
         self.processors
             .push(Box::new(TopKTopPProcessor { top_k, top_p }));
-        self.device_transforms = if self.selection_feedback {
+        self.device_transforms = if self.selection_feedback || self.masks_undefined_output_ids() {
             None
         } else {
             self.processors
@@ -443,16 +484,17 @@ impl ProcessorChain {
         true
     }
 
-    /// Whether the chain has no processors. When empty, greedy decoding reduces
-    /// to a plain argmax of the raw logits, enabling the decode fast path that
+    /// Whether explicit processors and mandatory output membership need no
+    /// processing. Only then can raw argmax enable the decode fast path that
     /// selects the token on the device/buffer without materializing the full
     /// vocabulary on the host.
     pub fn is_empty(&self) -> bool {
-        self.processors.is_empty()
+        self.processors.is_empty() && !self.masks_undefined_output_ids()
     }
     #[cfg(feature = "native-backend")]
     pub(crate) fn supports_raw_greedy_speculation(&self) -> bool {
-        !self.selection_feedback
+        !self.masks_undefined_output_ids()
+            && !self.selection_feedback
             && self.processors.iter().all(|processor| {
                 processor.only_observes_committed_output()
                     || processor.stateless_raw_greedy_equivalent()
@@ -468,7 +510,8 @@ impl ProcessorChain {
     /// emptiness here denied the device argmax to every model shipping a chat
     /// template, which is nearly all of them.
     pub fn preserves_argmax(&self) -> bool {
-        !self.selection_feedback
+        !self.masks_undefined_output_ids()
+            && !self.selection_feedback
             && self
                 .processors
                 .iter()
@@ -496,6 +539,9 @@ impl ProcessorChain {
         logits_len: usize,
         context: &ProcessorContext,
     ) -> anyhow::Result<PreparedProcessorChain> {
+        if let Some(vocabulary) = self.vocabulary {
+            vocabulary.validate_row(logits_len)?;
+        }
         let mut stages = Vec::new();
         stages
             .try_reserve_exact(self.processors.len())
@@ -528,6 +574,23 @@ impl ProcessorChain {
             consumed: false,
         })
     }
+    fn retain_defined_rows(&self, logits: &mut [f32]) {
+        let Some(ids) = &self.defined_token_ids else {
+            return;
+        };
+        if ids.contiguous_prefix_len() >= logits.len() {
+            return;
+        }
+        let mut defined = ids.ids().iter().copied().peekable();
+        for (index, value) in logits.iter_mut().enumerate() {
+            while defined.peek().is_some_and(|id| (*id as usize) < index) {
+                defined.next();
+            }
+            if !defined.peek().is_some_and(|id| (*id as usize) == index) {
+                *value = f32::NEG_INFINITY;
+            }
+        }
+    }
     pub fn process(&self, logits: &mut [f32], context: &ProcessorContext) -> anyhow::Result<()> {
         let mut prepared = self.prepare(logits.len(), context)?;
         self.process_prepared(logits, context, &mut prepared)
@@ -551,6 +614,7 @@ impl ProcessorChain {
             "prepared processor chain geometry/history differs or was already consumed; prepare this exact step before sampling"
         );
         prepared.consumed = true;
+        self.retain_defined_rows(logits);
         if self.track_candidate_ids {
             let split = self.optional_start.unwrap_or(0);
             for (processor, workspace) in self.processors[..split]
@@ -605,12 +669,31 @@ impl ProcessorChain {
                     })?;
             }
         }
+        self.retain_defined_rows(logits);
+        if self.masks_undefined_output_ids() {
+            anyhow::ensure!(
+                logits
+                    .iter()
+                    .any(|value| !value.is_nan() && *value > f32::NEG_INFINITY),
+                "sampling output row of {} entries has no selectable defined token after enforcing its admitted output domain; inspect model logits and token bans instead of selecting an undefined or zero-probability ID",
+                logits.len()
+            );
+        }
         Ok(())
     }
 
     /// Stage feedback only after processing and selecting against this context.
     /// Keep generated history unchanged until this method succeeds.
     pub fn on_selected(&self, token: TokenId, context: &ProcessorContext) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.defined_token_ids
+                .as_ref()
+                .is_none_or(|ids| ids.contains(token))
+                && self
+                    .vocabulary
+                    .is_none_or(|domain| (token as usize) < domain.preparation_width()),
+            "selected token {token} is outside the admitted defined output inventory; obey the canonical sampled domain before committing sampler state"
+        );
         if self.selection_feedback {
             for processor in &self.processors {
                 processor.on_selected(token, context, &self.allocation_scope).with_context(|| format!(
@@ -792,6 +875,7 @@ pub struct LlguidanceConstraint {
     max_history_tokens: usize,
     completion_only_eos: Option<Vec<TokenId>>,
     sampled_vocab_size: usize,
+    sampled_token_ids: onnx_genai_ort::TokenIdInventory,
     inner: Mutex<LlguidanceState>,
 }
 
@@ -810,26 +894,35 @@ impl LlguidanceConstraint {
         self
     }
 
-    pub fn from_tokenizer_program(
+    pub fn from_tokenizer(
         kind: GrammarConstraintKind,
         grammar: &str,
-        tokenizer: &onnx_genai_ort::TokenizerProgram,
+        tokenizer: &onnx_genai_ort::Tokenizer,
         vocab_size: usize,
         eos_token_id: Option<TokenId>,
         scope: &ProcessorAllocationScope,
         max_history_tokens: usize,
     ) -> anyhow::Result<Self> {
+        toktrie_hf_tokenizers::validate_toktrie_extent(vocab_size, 0)?;
         let byte_tokenizer = crate::tokenization::grammar_byte_tokenizer(tokenizer)?;
-        let info = byte_tokenizer.tokrx_info();
-        let eos = eos_token_id.or(
-            (info.tok_eos != onnx_genai_llguidance::toktrie::INVALID_TOKEN).then_some(info.tok_eos),
-        );
-        let token_bytes = byte_tokenizer.token_bytes();
+        let eos = eos_token_id.or_else(|| byte_tokenizer.eos_tokens().first().copied());
+        toktrie_hf_tokenizers::validate_toktrie_extent(
+            vocab_size,
+            usize::from(eos.filter(|id| (*id as usize) < vocab_size).is_none()),
+        )?;
+        let projected = byte_tokenizer.projected_vocabulary(vocab_size)?;
+        let mut token_bytes = crate::tokenization::TokenRows::new(
+            projected.ids.clone(),
+            projected
+                .ids
+                .ids()
+                .iter()
+                .map(|id| projected.token_bytes[*id as usize].clone())
+                .collect(),
+        )?;
+        token_bytes.truncate(vocab_size);
         drop(byte_tokenizer);
-        anyhow::ensure!(
-            vocab_size == token_bytes.len(),
-            "grammar sample vocabulary {vocab_size} differs from the declared tokenizer byte rows; use the resolved model vocabulary size"
-        );
+        let eos = eos.filter(|id| (*id as usize) < vocab_size);
         // Constraints admit every model token whose decoded bytes are legal.
         // Canonical prompt encoding is not a proof that other output IDs are invalid.
         Self::from_token_bytes(
@@ -851,10 +944,24 @@ impl LlguidanceConstraint {
         scope: &ProcessorAllocationScope,
         max_history_tokens: usize,
     ) -> anyhow::Result<Self> {
-        let token_bytes = token_texts
-            .iter()
-            .map(|text| text.as_deref().unwrap_or_default().as_bytes().to_vec())
-            .collect();
+        toktrie_hf_tokenizers::validate_toktrie_extent(
+            token_texts.len(),
+            usize::from(eos_token_id.is_none()),
+        )?;
+        let ids = onnx_genai_ort::TokenIdInventory::from_ids(
+            token_texts
+                .iter()
+                .enumerate()
+                .filter_map(|(id, text)| text.as_ref().map(|_| id as u32)),
+        );
+        let mut token_bytes = crate::tokenization::TokenRows::new(
+            ids,
+            token_texts
+                .iter()
+                .filter_map(|text| text.as_ref().map(|text| text.as_bytes().to_vec()))
+                .collect(),
+        )?;
+        token_bytes.truncate(token_texts.len());
         Self::from_token_bytes(
             kind,
             grammar,
@@ -869,12 +976,15 @@ impl LlguidanceConstraint {
     pub(crate) fn from_token_bytes(
         kind: GrammarConstraintKind,
         grammar: &str,
-        mut token_bytes: Vec<Vec<u8>>,
+        token_rows: impl crate::tokenization::IntoTokenRows<Vec<u8>>,
         endings: &[TokenId],
         prefix: &str,
         scope: &ProcessorAllocationScope,
         max_history_tokens: usize,
     ) -> anyhow::Result<Self> {
+        let token_rows = token_rows.into_token_rows()?;
+        toktrie_hf_tokenizers::validate_toktrie_extent(token_rows.len(), 0)?;
+        let sampled_token_ids = token_rows.inventory().clone();
         // A single byte constructor owns exact existing-text normalization;
         // callers do not choose a second prefix-specific compatibility API.
         let value_prefix = if !prefix.is_empty() && kind == GrammarConstraintKind::JsonSchema {
@@ -887,12 +997,26 @@ impl LlguidanceConstraint {
             std::borrow::Cow::Borrowed(prefix)
         };
         let prefix = value_prefix.as_ref();
+        const PREFIX_CHUNK_BYTES: usize = 256;
+        let recognizer_cells = prefix
+            .len()
+            .div_ceil(PREFIX_CHUNK_BYTES)
+            .checked_add(usize::from(endings.is_empty()))
+            .context(
+                "grammar recognizer prefix/ending cell count overflow; shorten the existing prefix",
+            )?;
+        toktrie_hf_tokenizers::validate_toktrie_extent(token_rows.len(), recognizer_cells)?;
+        let mut token_bytes = token_rows.dense_bytes(token_rows.len())?;
         let sampled_vocab_size = token_bytes.len();
         anyhow::ensure!(
             !token_bytes.is_empty(),
             "grammar vocabulary is empty; load a tokenizer with declared token byte pieces"
         );
         for &ending in endings {
+            anyhow::ensure!(
+                sampled_token_ids.contains(ending),
+                "grammar ending token {ending} is absent from the actual generated token inventory"
+            );
             let bytes=token_bytes.get_mut(usize::try_from(ending)?)
                 .with_context(||format!("grammar ending token {ending} is outside its tokenizer vocabulary; repair the declared EOS set"))?;
             *bytes = vec![TokTrie::SPECIAL_TOKEN_MARKER];
@@ -908,15 +1032,15 @@ impl LlguidanceConstraint {
                 .unwrap_or(onnx_genai_llguidance::toktrie::INVALID_TOKEN),
             endings,
         )?;
-        let (parsed, lexemes) = onnx_genai_llguidance::panic_utils::catch_unwind(
+        let (parsed, mut lexemes) = onnx_genai_llguidance::panic_utils::catch_unwind(
             std::panic::AssertUnwindSafe(|| GrammarInit::Serialized(top_level_grammar(kind, grammar)?)
                 .to_internal(Some(model_env), ParserLimits::default())),
         ).with_context(|| format!("compile grammar against {sampled_vocab_size} actual model IDs before adding recognizer-only prefix/ending cells; use only declared model-token terminals"))?;
+        lexemes.restrict_model_token_ids(sampled_token_ids.ids())?;
         let grammar = GrammarInit::Internal(parsed, lexemes);
 
         // Bound trie depth independently of request length. Bytes can split a
         // UTF-8 scalar here, just as real byte-fallback vocabulary pieces do.
-        const PREFIX_CHUNK_BYTES: usize = 256;
         let mut prefix_ids = Vec::new();
         for chunk in prefix.as_bytes().chunks(PREFIX_CHUNK_BYTES) {
             let id = TokenId::try_from(token_bytes.len())
@@ -944,17 +1068,23 @@ impl LlguidanceConstraint {
             &tok_env,
             &prefix_ids,
             sampled_vocab_size,
+            sampled_token_ids,
             scope,
             max_history_tokens,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "resolved grammar, domain, resource and history authorities remain explicit at this private construction boundary"
+    )]
     fn from_tok_env(
         kind: GrammarConstraintKind,
         grammar: GrammarInit,
         tok_env: &onnx_genai_llguidance::toktrie::TokEnv,
         prefix_ids: &[TokenId],
         sampled_vocab_size: usize,
+        sampled_token_ids: onnx_genai_ort::TokenIdInventory,
         scope: &ProcessorAllocationScope,
         max_history_tokens: usize,
     ) -> anyhow::Result<Self> {
@@ -973,6 +1103,7 @@ impl LlguidanceConstraint {
             max_history_tokens,
             completion_only_eos: None,
             sampled_vocab_size,
+            sampled_token_ids,
             inner: Mutex::new(LlguidanceState {
                 initial: constraint.deep_clone(),
                 constraint,
@@ -1008,13 +1139,7 @@ fn grammar_token_environment(
         u32::try_from(total_bytes).is_ok(),
         "grammar byte vocabulary exceeds u32 offsets; shorten the existing prefix or use a smaller tokenizer vocabulary"
     );
-    // toktrie 1.7 stores ids in 24 bits and reserves the all-ones id.
-    // Check this wire-format capacity before an id can be truncated.
-    const TOKTRIE_VOCAB_CAPACITY: usize = 0x00ff_ffff;
-    anyhow::ensure!(
-        token_bytes.len() <= TOKTRIE_VOCAB_CAPACITY,
-        "grammar vocabulary including prefix cells exceeds toktrie's 24-bit token capacity; shorten the prefix or use a tokenizer within the grammar backend's supported vocabulary range"
-    );
+    toktrie_hf_tokenizers::validate_toktrie_extent(token_bytes.len(), 0)?;
     let info = TokRxInfo {
         vocab_size: u32::try_from(token_bytes.len())
             .context("grammar vocabulary exceeds u32 token ids")?,
@@ -1075,7 +1200,7 @@ impl Constraint for LlguidanceConstraint {
                 .checked_next_power_of_two()
                 .unwrap_or(needed)
                 .min(self.max_history_tokens);
-            Some(scope.allocate(capacity,ProcessorAllocationRole::History).context("admit llguidance committed token history before mask/state mutation; release Host headroom or shorten the request")?)
+            Some(crate::processor_memory::PendingProcessorArray::new(scope.allocate(capacity,ProcessorAllocationRole::History).context("admit llguidance committed token history before mask/state mutation; release Host headroom or shorten the request")?))
         } else {
             None
         };
@@ -1103,14 +1228,16 @@ impl Constraint for LlguidanceConstraint {
                 self.name()
             )
         })?;
-        if let Some(mut replacement) = replacement {
+        if let Some(mut replacement) = replacement
+            && replacement.len() > inner.committed_tokens.len()
+        {
             anyhow::ensure!(
-                inner.committed_len <= replacement.len(),
-                "committed history changed after preparation; prepare this exact context again before computing a mask"
+                inner.committed_len <= replacement.len() && history.len() <= replacement.len(),
+                "committed or requested history changed after preparation; prepare this exact context again before computing a mask"
             );
             replacement.as_mut_slice()[..inner.committed_len]
                 .copy_from_slice(&inner.committed_tokens.as_slice()[..inner.committed_len]);
-            inner.committed_tokens = replacement;
+            inner.committed_tokens = replacement.publish();
         }
         anyhow::ensure!(
             history.len() <= inner.committed_tokens.len(),
@@ -1124,7 +1251,8 @@ impl Constraint for LlguidanceConstraint {
         let result = (|| -> anyhow::Result<()> {
             for &token in &history[inner.committed_len..] {
                 anyhow::ensure!(
-                    (token as usize) < self.sampled_vocab_size,
+                    (token as usize) < self.sampled_vocab_size
+                        && self.sampled_token_ids.contains(token),
                     "grammar history token {token} is outside the sampled vocabulary of {} entries; repair generated history or its tokenizer",
                     self.sampled_vocab_size
                 );
@@ -1182,8 +1310,9 @@ impl Constraint for LlguidanceConstraint {
             })?;
             if inner.constraint.step_result().is_stop() {
                 for (target, candidate) in allowed.iter_mut().zip(candidates.iter()) {
-                    *target =
-                        (candidate.token_id as usize) < self.sampled_vocab_size && candidate.is_eos;
+                    *target = (candidate.token_id as usize) < self.sampled_vocab_size
+                        && self.sampled_token_ids.contains(candidate.token_id)
+                        && candidate.is_eos;
                 }
                 return Ok(());
             }
@@ -1194,6 +1323,7 @@ impl Constraint for LlguidanceConstraint {
             for (target, candidate) in allowed.iter_mut().zip(candidates.iter()) {
                 let index = candidate.token_id as usize;
                 *target = index < self.sampled_vocab_size
+                    && self.sampled_token_ids.contains(candidate.token_id)
                     && if self.completion_only_eos.is_some() && candidate.is_eos {
                         eos_allowed
                     } else {
@@ -4101,6 +4231,81 @@ impl<P: LogitProcessor + ?Sized> ProcessorTestApply for P {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn grammar_backend_extent_refuses_huge_compact_domains_before_dense_expansion()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        let ids = onnx_genai_ort::TokenIdInventory::from_ids([2, 40, 200]);
+        let mut rows = crate::tokenization::TokenRows::new(
+            ids,
+            vec![b"unknown".to_vec(), b"forty".to_vec(), b"input".to_vec()],
+        )?;
+        rows.truncate(u32::MAX as usize);
+        let scope = ProcessorAllocationScope::standalone(1);
+        let before = crate::tokenization::token_rows_dense_expansions();
+        let error = LlguidanceConstraint::from_token_bytes(
+            GrammarConstraintKind::Lark,
+            "start: <[40]>",
+            rows,
+            &[],
+            "",
+            &scope,
+            1,
+        )
+        .err()
+        .expect("24-bit backend refusal precedes any huge dense header table");
+        assert!(format!("{error:#}").contains("24-bit"));
+        assert_eq!(crate::tokenization::token_rows_dense_expansions(), before);
+        assert_eq!(scope.memory_governor().used(Tier::Host), 0);
+        let tokenizer = onnx_genai_ort::Tokenizer::from_json_bytes(
+            &serde_json::to_vec(
+                &serde_json::json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{"type":"Fuse"},"model":{"type":"WordLevel","vocab":{"unknown":2,"forty":40,"input":200},"unk_token":"unknown"}}),
+            )?,
+            "huge explicit grammar domain with compact3IDs",
+        )?;
+        let error = LlguidanceConstraint::from_tokenizer(
+            GrammarConstraintKind::Lark,
+            "start: <[40]>",
+            &tokenizer,
+            u32::MAX as usize,
+            None,
+            &scope,
+            1,
+        )
+        .err()
+        .expect("public tokenizer constructor rejects capacity before projection");
+        assert!(format!("{error:#}").contains("24-bit"));
+        assert_eq!(crate::tokenization::token_rows_dense_expansions(), before);
+        assert_eq!(scope.memory_governor().used(Tier::Host), 0);
+        assert!(
+            toktrie_hf_tokenizers::validate_toktrie_extent(
+                toktrie_hf_tokenizers::TOKTRIE_TOKEN_CAPACITY,
+                1
+            )
+            .is_err()
+        );
+        let width = toktrie_hf_tokenizers::TOKTRIE_TOKEN_CAPACITY;
+        let mut rows = crate::tokenization::TokenRows::new(
+            onnx_genai_ort::TokenIdInventory::from_ids([2]),
+            vec![b"unknown".to_vec()],
+        )?;
+        rows.truncate(width);
+        let error = LlguidanceConstraint::from_token_bytes(
+            GrammarConstraintKind::Lark,
+            "start: <[2]>",
+            rows,
+            &[],
+            "prefix",
+            &scope,
+            1,
+        )
+        .err()
+        .expect("actual prefix and synthetic EOF must be counted before expansion");
+        assert!(format!("{error:#}").contains("recognizer"));
+        assert_eq!(crate::tokenization::token_rows_dense_expansions(), before);
+        assert_eq!(scope.memory_governor().used(Tier::Host), 0);
+        Ok(())
+    }
     macro_rules! assert_mask_eq {($left:expr,$right:expr $(,$($rest:tt)*)?)=>{assert_eq!(core::convert::AsRef::<[bool]>::as_ref(&$left),core::convert::AsRef::<[bool]>::as_ref(&$right) $(,$($rest)*)?)};}
 
     use super::*;
