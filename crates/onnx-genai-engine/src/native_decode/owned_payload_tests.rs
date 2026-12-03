@@ -13,6 +13,17 @@ fn resources(
     ProcessMemoryManager,
     Arc<LedgerGovernor>,
 ) {
+    let (cpu, manager, books, _) = resources_with_memory(limit);
+    (cpu, manager, books)
+}
+fn resources_with_memory(
+    limit: u64,
+) -> (
+    Arc<CpuExecutionProvider>,
+    ProcessMemoryManager,
+    Arc<LedgerGovernor>,
+    CpuBufferMemory,
+) {
     let manager = ProcessMemoryManager::new().unwrap();
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
@@ -24,12 +35,12 @@ fn resources(
     let cpu = Arc::new(
         CpuExecutionProvider::initialized_with_resources(
             CpuMemoryResources::default()
-                .with_buffer_memory(memory)
+                .with_buffer_memory(memory.clone())
                 .unwrap(),
         )
         .unwrap(),
     );
-    (cpu, manager, books)
+    (cpu, manager, books, memory)
 }
 fn managed_tiny(
     limit: u64,
@@ -38,7 +49,18 @@ fn managed_tiny(
     ProcessMemoryManager,
     Arc<LedgerGovernor>,
 ) {
-    let (cpu, manager, books) = resources(limit);
+    let (native, manager, books, _) = managed_tiny_with_memory(limit);
+    (native, manager, books)
+}
+fn managed_tiny_with_memory(
+    limit: u64,
+) -> (
+    NativeDecodeSession,
+    ProcessMemoryManager,
+    Arc<LedgerGovernor>,
+    CpuBufferMemory,
+) {
+    let (cpu, manager, books, memory) = resources_with_memory(limit);
     let original = tests::tiny_decoder(false);
     let graph = original.graph().clone();
     drop(original);
@@ -52,7 +74,7 @@ fn managed_tiny(
     .unwrap();
     let native =
         NativeDecodeSession::from_session_with_io(session, &tests::tiny_decoder_io()).unwrap();
-    (native, manager, books)
+    (native, manager, books, memory)
 }
 #[test]
 fn real_native_input_denial_keeps_empty_state_and_retry_executes_numeric_decoder() {
@@ -245,7 +267,7 @@ fn actual_routed_numeric_views_preserve_transposed_and_padded_layouts_under_admi
 
 #[test]
 fn owned_half_logits_admit_before_widen_and_preserve_independent_bit_oracles() {
-    let (native, manager, books) = managed_tiny(4096);
+    let (native, manager, books, memory) = managed_tiny_with_memory(4096);
     let context = native.session.host_tensor_allocator().unwrap();
     for (dtype, bits) in [
         (
@@ -262,6 +284,12 @@ fn owned_half_logits_admit_before_widen_and_preserve_independent_bit_oracles() {
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>();
         let baseline = books.used(Tier::Host);
+        let process_baseline = manager.process_used(Tier::Host);
+        let invalid = context.from_raw(dtype, vec![1, 1, 1, 6], &bytes).unwrap();
+        assert!(tensor::extract_owned_logits(invalid, &context).is_err());
+        assert_eq!(books.used(Tier::Host), baseline);
+        assert_eq!(manager.process_used(Tier::Host), process_baseline);
+        assert_eq!(memory.retained_bytes(), 0);
         let source = context.from_raw(dtype, vec![1, 2, 3], &bytes).unwrap();
         let occupied = books.used(Tier::Host);
         let blocker = context
@@ -273,7 +301,18 @@ fn owned_half_logits_admit_before_widen_and_preserve_independent_bit_oracles() {
             baseline + blocker.len() as u64,
             "consumed source must release and denied wider target must not publish"
         );
+        assert_eq!(
+            manager.process_used(Tier::Host),
+            process_baseline + blocker.len() as u64
+        );
+        assert_eq!(memory.retained_bytes(), 0);
         drop(blocker);
+        // Blocker was an ordinary published control; retire only its proven idle bytes.
+        let retained = memory.retained_bytes();
+        assert!(retained > 0);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), retained);
+        assert_eq!(books.used(Tier::Host), baseline);
+        assert_eq!(manager.process_used(Tier::Host), process_baseline);
         let source = context.from_raw(dtype, vec![1, 2, 3], &bytes).unwrap();
         let rows = tensor::extract_owned_logits(source, &context).unwrap();
         assert_eq!(
@@ -281,8 +320,22 @@ fn owned_half_logits_admit_before_widen_and_preserve_independent_bit_oracles() {
             LogitsBatch::from_host_rows(vec![vec![-2., 0.25, 1.5], vec![3., -4., 2.]])
         );
         assert_eq!(books.used(Tier::Host), baseline + 24);
+        assert_eq!(
+            memory.retained_bytes(),
+            0,
+            "consumed conversion source is not published idle"
+        );
         drop(rows);
+        assert_eq!(books.used(Tier::Host), baseline + 24);
+        assert_eq!(manager.process_used(Tier::Host), process_baseline + 24);
+        assert_eq!(
+            memory.retained_bytes(),
+            24,
+            "only the successful returned rows are reusable"
+        );
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 24);
         assert_eq!(books.used(Tier::Host), baseline);
+        assert_eq!(manager.process_used(Tier::Host), process_baseline);
     }
     drop(context);
     drop(native);
@@ -328,7 +381,7 @@ fn hidden_final_row_conversion_keeps_only_selected_row_geometry_and_values() {
 fn cpu_binding_partial_growth_retains_exact_owners_and_retry_does_not_regrow_successes()
 -> anyhow::Result<()> {
     const LIMIT: u64 = 64 * 1024;
-    let (native, manager, books) = managed_tiny(LIMIT);
+    let (native, manager, books, memory) = managed_tiny_with_memory(LIMIT);
     let session = &native.session;
     let baseline = books.used(Tier::Host);
     let scope = crate::ProcessorAllocationScope::external_host(books.clone(), &manager)?;
@@ -421,12 +474,30 @@ fn cpu_binding_partial_growth_retains_exact_owners_and_retry_does_not_regrow_suc
     assert_eq!(state.binding_for_test(0).read_bytes()?, first_rows);
     let second = state.binding_for_test(1).read_bytes()?;
     assert_eq!(&second[..second_rows.len()], &second_rows);
+    // Retry has now fully succeeded. Only the replaced, formerly published
+    // second binding may be reusable; private carried rows were retired above.
+    assert_eq!(memory.retained_bytes(), payload);
+    assert_eq!(books.used(Tier::Host), before + 3 * payload);
+    assert_eq!(
+        manager.process_used(Tier::Host),
+        process_before + 3 * payload
+    );
+    assert_eq!(memory.trim_idle(u64::MAX)?, payload);
+    assert_eq!(state.binding_for_test(0).read_bytes()?, first_rows);
+    assert_eq!(
+        &state.binding_for_test(1).read_bytes()?[..second_rows.len()],
+        &second_rows
+    );
     assert_eq!(books.used(Tier::Host), before + 2 * payload);
     assert_eq!(
         manager.process_used(Tier::Host),
         process_before + 2 * payload
     );
     drop(state);
+    let idle = memory.retained_bytes();
+    assert_eq!(idle, 4 * payload);
+    assert_eq!(books.used(Tier::Host), baseline + idle);
+    assert_eq!(memory.trim_idle(u64::MAX)?, idle);
     assert_eq!(
         books.used(Tier::Host),
         baseline,
@@ -437,4 +508,57 @@ fn cpu_binding_partial_growth_retains_exact_owners_and_retry_does_not_regrow_suc
     assert_eq!(books.used(Tier::Host), 0);
     assert!(manager.snapshot()?.allocations.is_empty());
     Ok(())
+}
+
+#[test]
+fn pending_past_late_capacity_audit_retires_only_new_candidates_and_preserves_old_aliases() {
+    let (native, manager, books) = managed_tiny(4096);
+    let allocator = native.session.host_tensor_allocator().unwrap();
+    let mut initial = past_state::PendingPastMap::new(None, [Ok(("old", 1, true))]).unwrap();
+    initial
+        .insert_owned("old", allocator.from_f32(&[2], &[11., 22.]).unwrap(), 1)
+        .unwrap();
+    let old = initial.finish().unwrap();
+    let alias = Arc::clone(&old["old"]);
+    let before = (books.used(Tier::Host), manager.process_used(Tier::Host));
+    let records = || {
+        let mut rows = manager
+            .snapshot()
+            .unwrap()
+            .allocations
+            .into_iter()
+            .map(|row| format!("{row:?}"))
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    };
+    let before_records = records();
+    let mut pending = past_state::PendingPastMap::new(None, [Ok(("old", 1, false))]).unwrap();
+    pending.insert_shared("old", Arc::clone(&alias));
+    for name in ["new-a", "new-b", "new-c", "new-d"] {
+        pending
+            .insert_owned(name, allocator.from_f32(&[3], &[1., 2., 3.]).unwrap(), 1)
+            .unwrap();
+    }
+    let error = pending
+        .finish()
+        .err()
+        .expect("later complete-map capacity audit must reject undeclared entries");
+    assert!(
+        format!("{error:#}").contains("exceeds admitted"),
+        "{error:#}"
+    );
+    assert_eq!(
+        (books.used(Tier::Host), manager.process_used(Tier::Host)),
+        before
+    );
+    assert_eq!(records(), before_records);
+    assert!(Arc::ptr_eq(&alias, &old["old"]));
+    assert_eq!(alias.to_vec_f32(), [11., 22.]);
+    drop(alias);
+    drop(old);
+    drop(allocator);
+    drop(native);
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(manager.process_used(Tier::Host), 0);
 }

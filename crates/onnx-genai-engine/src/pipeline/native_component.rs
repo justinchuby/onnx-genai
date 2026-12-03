@@ -128,6 +128,58 @@ fn value_to_native_tensor(
     host_value_to_tensor(component, port, value, allocator)
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct NativeHostAllocationEvent<'a> {
+    pub(crate) phase: &'static str,
+    pub(crate) component: &'a str,
+    pub(crate) port: &'a str,
+    pub(crate) allocation: Option<onnx_runtime_memory_api::AllocationIdentity>,
+    pub(crate) buffer_bytes: Option<usize>,
+}
+#[cfg(test)]
+type HostAllocationObserver = Box<dyn for<'a> Fn(NativeHostAllocationEvent<'a>)>;
+#[cfg(test)]
+thread_local! {
+    static HOST_ALLOCATION_OBSERVER: std::cell::RefCell<Option<HostAllocationObserver>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) struct HostAllocationObserverGuard(std::marker::PhantomData<std::rc::Rc<()>>);
+#[cfg(test)]
+impl Drop for HostAllocationObserverGuard {
+    fn drop(&mut self) {
+        HOST_ALLOCATION_OBSERVER.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+#[cfg(test)]
+pub(crate) fn observe_host_allocations(
+    callback: impl for<'a> Fn(NativeHostAllocationEvent<'a>) + 'static,
+) -> anyhow::Result<HostAllocationObserverGuard> {
+    HOST_ALLOCATION_OBSERVER.with(|slot| {
+        anyhow::ensure!(slot.borrow().is_none(), "Native host allocation observer is already active on this test thread; finish its scope before installing another observer");
+        *slot.borrow_mut() = Some(Box::new(callback));
+        Ok(HostAllocationObserverGuard(std::marker::PhantomData))
+    })
+}
+#[cfg(test)]
+fn observe_host_tensor(phase: &'static str, component: &str, port: &str, tensor: &Tensor) {
+    HOST_ALLOCATION_OBSERVER.with(|slot| {
+        if let Some(callback) = slot.borrow().as_ref() {
+            callback(NativeHostAllocationEvent {
+                phase,
+                component,
+                port,
+                allocation: tensor.managed_allocation_identity(),
+                buffer_bytes: (tensor.device().is_host_accessible()
+                    && tensor.dtype != onnx_runtime_ir::DataType::String)
+                    .then(|| tensor.as_bytes().len()),
+            });
+        }
+    });
+}
+
 /// Build a native input tensor from a value already known to be host-resident.
 ///
 /// Shared by the CPU path (after its residency guard) and the CUDA path (for the
@@ -164,18 +216,30 @@ fn host_value_to_tensor(
 /// device tensor surfaced on a path that cannot own it (the CPU path), so it
 /// fails closed rather than reading device memory as host bytes.
 fn native_tensor_to_value(component: &str, port: &str, tensor: Tensor) -> anyhow::Result<Value> {
+    native_tensor_to_value_inner(component, port, tensor, None)
+}
+fn native_tensor_to_value_inner(
+    component: &str,
+    port: &str,
+    tensor: Tensor,
+    publication: Option<(
+        crate::native_file_publication::NativeFileReadLease,
+        &crate::ProcessorAllocationScope,
+    )>,
+) -> anyhow::Result<Value> {
+    let tensor = onnx_runtime_session::PendingHostTensor::new(tensor);
     anyhow::ensure!(
-        tensor.device().is_host_accessible(),
+        tensor.tensor().device().is_host_accessible(),
         "native workflow component '{component}' output '{port}' is on {:?}; use its device-owning value boundary rather than implicit Host transfer",
-        tensor.device()
+        tensor.tensor().device()
     );
-    let dtype = ort_dtype_from_ir(component, port, tensor.dtype)?;
-    let tensor = tensor.into_owned_host_contiguous()
-        .with_context(|| format!("materialize exclusively writable Native component '{component}' output '{port}' through its original Host allocator"))?;
-    let shape = tensor.shape.iter().map(|&dim| i64::try_from(dim))
+    let dtype = ort_dtype_from_ir(component, port, tensor.tensor().dtype)?;
+    let tensor = onnx_runtime_session::PendingHostTensor::new(tensor.publish().into_owned_host_contiguous()
+        .with_context(|| format!("materialize exclusively writable Native component '{component}' output '{port}' through its original Host allocator"))?);
+    let shape = tensor.tensor().shape.iter().map(|&dim| i64::try_from(dim))
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("Native component '{component}' output '{port}' shape exceeds workflow int64 geometry"))?;
-    let elements = onnx_runtime_ir::checked_numel(&tensor.shape).with_context(|| {
+    let elements = onnx_runtime_ir::checked_numel(&tensor.tensor().shape).with_context(|| {
         format!("Native component '{component}' output '{port}' element count overflows")
     })?;
     if elements == 0 {
@@ -185,31 +249,66 @@ fn native_tensor_to_value(component: &str, port: &str, tensor: Tensor) -> anyhow
         format!("Native component '{component}' output '{port}' byte count overflows")
     })?;
     anyhow::ensure!(
-        bytes <= tensor.as_bytes().len(),
+        bytes <= tensor.tensor().as_bytes().len(),
         "Native component '{component}' output '{port}' backing is shorter than its declared shape; correct the provider output layout"
     );
     anyhow::ensure!(
-        dtype != DataType::Bool || tensor.as_bytes()[..bytes].iter().all(|&value| value <= 1),
+        dtype != DataType::Bool
+            || tensor.tensor().as_bytes()[..bytes]
+                .iter()
+                .all(|&value| value <= 1),
         "Native component '{component}' output '{port}' has invalid Bool bits; correct the provider's canonical zero/one output contract"
     );
-    let pointer = tensor.as_bytes().as_ptr().cast_mut().cast();
+    #[cfg(test)]
+    observe_host_tensor("returned-owned-output", component, port, tensor.tensor());
+    let pointer = tensor.tensor().as_bytes().as_ptr().cast_mut().cast();
     let memory = onnx_genai_ort::MemoryInfo::cpu()?;
     // SAFETY: the validated contiguous Host tensor owns at least `bytes`
     // initialized uniquely writable bytes at pointer. Value retains this tensor
     // (and its original funding) until its final alias is dropped. Native
     // component inputs are copied through their destination allocator, so a
     // later mutable execution cannot mutate this retained output owner.
-    unsafe { Value::from_external_memory_with_owner(pointer, bytes, &shape, dtype, &memory, Box::new(tensor)) }
-        .with_context(|| format!("retain Native component '{component}' output '{port}' with its original Host allocation owner"))
+    match publication {
+        None => unsafe { Value::from_external_memory_with_owner(pointer, bytes, &shape, dtype, &memory, Box::new(tensor.publish())) }
+            .with_context(|| format!("retain Native component '{component}' output '{port}' with its original Host allocation owner")),
+        Some((publication, scope)) => {
+            type Imported = crate::native_file_publication::NativeFilePayload<Tensor>;
+            let final_bytes = crate::native_file_publication::arc_allocation_bytes::<Imported>()?;
+            // Box-to-Arc conversion temporarily owns both real allocations.
+            let peak = final_bytes.checked_add(u64::try_from(std::mem::size_of::<Imported>())?)
+                .context("Native imported cache owner conversion peak overflows")?;
+            let payload = Imported::new(tensor.publish(), Some(publication));
+            let mut admission = scope.reserve_external(peak, crate::ProcessorAllocationRole::SemanticState)
+                .context("admit imported Native cache backing-owner metadata before Box/Arc conversion; release Host/process headroom")?;
+            let value = unsafe { Value::from_external_memory_with_owner(pointer, bytes, &shape, dtype, &memory, Box::new(payload)) }
+                .with_context(|| format!("retain imported Native component '{component}' output '{port}' with its original pending file owner"))?;
+            admission.shrink_to(final_bytes);
+            // with_owner preserves this metadata owner after the actual external
+            // backing's Arc is destroyed, including across no-copy Value aliases.
+            // ORT view/alias bookkeeping remains the explicit opaque boundary.
+            Ok(value.with_owner(Arc::new(admission))?)
+        }
+    }
 }
 
 /// One native component graph plus the output port names it publishes.
 struct NativeComponent {
     session: InferenceSession,
     host_allocator: onnx_runtime_session::HostTensorAllocator,
+    // Some only for the actual governed ordinary Host payload authority.
+    // Explicit unmanaged low-level graphs retain their existing SystemHost path.
+    private_host_funding: Option<onnx_runtime_ep_api::resources::ResourceFunding>,
     output_names: Vec<String>,
 }
 
+/// CPU bridge ownership is selected by the actual invocation protocol.
+/// Ordinary completed workflows may reuse their copied input storage; proposer
+/// copies are private scratch and never become a published proposal payload.
+#[derive(Clone, Copy)]
+pub(super) enum NativeHostInputLifetime {
+    CompletedReusable,
+    PrivateScratch,
+}
 /// Every declared ONNX component of a workflow package, loaded as a native
 /// [`InferenceSession`] bound to the engine's resolved native device/EP. Held
 /// for the life of the [`WorkflowRuntime`], so a component invoked once per loop
@@ -298,7 +397,7 @@ impl NativeComponentSet {
         let mut components = HashMap::with_capacity(model_paths.len());
         for (component, path) in model_paths {
             let files = graph_weights.for_graph(path)?;
-            let (session, host_allocator) = load_native_component(
+            let native = load_native_component(
                 component,
                 path,
                 files.map_or(&[][..], |files| files.containers.as_slice()),
@@ -306,15 +405,7 @@ impl NativeComponentSet {
                 cpu_resources.clone(),
                 mapping_admission.clone(),
             )?;
-            let output_names = session.outputs().iter().map(|io| io.name.clone()).collect();
-            components.insert(
-                component.clone(),
-                NativeComponent {
-                    session,
-                    host_allocator,
-                    output_names,
-                },
-            );
+            components.insert(component.clone(), native);
         }
         Ok(Self {
             execution_state_origin: Arc::new(()),
@@ -379,6 +470,7 @@ impl NativeComponentSet {
         _selected_outputs: &BTreeMap<String, String>,
         output_shapes: &BTreeMap<String, Vec<usize>>,
         observation: Option<&super::execution_observation::ProviderObservation>,
+        input_lifetime: NativeHostInputLifetime,
     ) -> anyhow::Result<Vec<(String, Value)>> {
         let cuda_ordinal = self.cuda_ordinal;
         let (produced, device_inputs, device_outputs) = {
@@ -412,8 +504,21 @@ impl NativeComponentSet {
                 // A CPU native device bridges each boundary through host bytes.
                 None => {
                     let _ = output_shapes;
+                    let private_host_funding = match input_lifetime {
+                        NativeHostInputLifetime::PrivateScratch => {
+                            native.private_host_funding.clone()
+                        }
+                        NativeHostInputLifetime::CompletedReusable => None,
+                    };
                     (
-                        run_native_component_host(component, native, resolved, observation)?,
+                        run_native_component_host(
+                            component,
+                            native,
+                            resolved,
+                            observation,
+                            input_lifetime,
+                            private_host_funding.as_ref(),
+                        )?,
                         0,
                         0,
                     )
@@ -434,27 +539,64 @@ fn run_native_component_host(
     native: &mut NativeComponent,
     resolved: &[(&str, &Value)],
     observation: Option<&super::execution_observation::ProviderObservation>,
+    input_lifetime: NativeHostInputLifetime,
+    private_host_funding: Option<&onnx_runtime_ep_api::resources::ResourceFunding>,
 ) -> anyhow::Result<Vec<(String, Value)>> {
     let allocator = &native.host_allocator;
     let inputs = resolved
         .iter()
         .map(|(port, value)| {
-            Ok((
-                (*port).to_string(),
-                value_to_native_tensor(component, port, value, allocator)?,
-            ))
+            Ok(((*port).to_string(), {
+                let tensor = value_to_native_tensor(component, port, value, allocator)?;
+                #[cfg(test)]
+                observe_host_tensor("copied-input", component, port, &tensor);
+                onnx_runtime_session::PendingHostTensor::new(tensor)
+            }))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let input_refs: Vec<(&str, &Tensor)> = inputs
         .iter()
-        .map(|(port, tensor)| (port.as_str(), tensor))
+        .map(|(port, tensor)| (port.as_str(), tensor.tensor()))
         .collect();
 
     let active = observation.map(super::execution_observation::ProviderObservation::start);
-    let outputs = native
-        .session
-        .run(&input_refs)
-        .with_context(|| format!("native workflow component '{component}' failed to run"))?;
+    let outputs = match private_host_funding {
+        None => native.session.run(&input_refs).map_err(anyhow::Error::new),
+        Some(funding) => {
+            // Only this invocation's working storage is private. The complete
+            // original arena stays parked; semantic graph state is still owned
+            // by the proposal's existing capture/restore protocol.
+            let borrowed = input_refs.iter().map(|(name, tensor)| -> anyhow::Result<_> {
+                Ok((*name, onnx_runtime_session::HostTensorRef::new(
+                    tensor.dtype, &tensor.shape, tensor.as_bytes(),
+                )?))
+            }).collect::<anyhow::Result<Vec<_>>>()?;
+            let ticket = native.session.begin_temporary_host_arena(funding, 1)
+                .with_context(|| format!("admit private working storage for Native proposer component '{component}'"))?;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                native.session.run_in_temporary_host_arena(&ticket, &borrowed)
+                    .map_err(anyhow::Error::new)
+            }));
+            let cleanup = native.session.finish_temporary_host_arena(ticket);
+            match outcome {
+                Ok(result) => {
+                    if let Err(error) = cleanup {
+                        return Err(error).with_context(|| format!("retire private working storage for Native proposer component '{component}'; provider cleanup permanently poisoned the original session; reload its model before another proposal (run outcome: {})", match &result { Ok(_) => "completed".to_owned(), Err(error) => format!("{error:#}") }));
+                    }
+                    result
+                }
+                Err(payload) => {
+                    if let Err(error) = cleanup {
+                        let cause = payload.downcast_ref::<String>().map(String::as_str)
+                            .or_else(|| payload.downcast_ref::<&str>().copied())
+                            .unwrap_or("non-string panic payload");
+                        return Err(error).with_context(|| format!("retire private Native proposer component '{component}' after execution panic: {cause}; provider storage remains quarantined"));
+                    }
+                    std::panic::resume_unwind(payload)
+                }
+            }
+        }
+    }.with_context(|| format!("native workflow component '{component}' failed to run"))?;
     if let Some(active) = active {
         active.completed();
     }
@@ -466,7 +608,7 @@ fn run_native_component_host(
         native.output_names.len(),
     );
 
-    native
+    let produced = native
         .output_names
         .iter()
         .zip(outputs)
@@ -476,7 +618,13 @@ fn run_native_component_host(
                 native_tensor_to_value(component, name, tensor)?,
             ))
         })
-        .collect()
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    if let NativeHostInputLifetime::CompletedReusable = input_lifetime {
+        for (_, tensor) in inputs {
+            drop(tensor.publish());
+        }
+    }
+    Ok(produced)
 }
 
 /// CUDA device ordinal when `device` is a CUDA device (and this build can reach
@@ -864,15 +1012,44 @@ fn load_native_component(
     device: &NativeDecodeDevice,
     cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
     mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
-) -> anyhow::Result<(InferenceSession, onnx_runtime_session::HostTensorAllocator)> {
+) -> anyhow::Result<NativeComponent> {
+    let governed_host = cpu_resources.buffer_memory().is_some();
     let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(
         onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(cpu_resources)
             .with_context(|| {
                 format!("initialize CPU fallback resources for workflow component '{component}'")
             })?,
     );
+    let sibling_storage =
+        onnx_runtime_session::SiblingStoragePolicy::from_host_provider(cpu.as_ref()).with_context(
+            || format!("prepare actual Host header storage for workflow component '{component}'"),
+        )?;
+    anyhow::ensure!(
+        !governed_host
+            || matches!(
+                &sibling_storage,
+                onnx_runtime_session::SiblingStoragePolicy::HostFunding(_)
+            ),
+        "workflow component '{component}' has governed Host buffers but no admitted Host header policy; bind its actual Host capability instead of falling back to system metadata"
+    );
+    let private_host_funding = match cpu.host_payload_funding() {
+        Some(proof) => {
+            let domain = cpu.resource_domain().with_context(|| format!(
+                "Native component '{component}' ordinary Host payloads have no cold funding domain; bind their actual Host/process resources before loading"
+            ))?;
+            let funding = domain.funding(onnx_runtime_memory_api::DeviceKey::HOST)
+                .with_context(|| format!("resolve actual ordinary Host funding for Native component '{component}' private storage"))?;
+            anyhow::ensure!(
+                funding.matches_host_payload(&proof),
+                "Native component '{component}' ordinary Host payload and private storage funding have different authorities or process managers; bind the same actual Host resources"
+            );
+            Some(funding)
+        }
+        None => None,
+    };
     let host_allocator = onnx_runtime_session::HostTensorAllocator::new(Arc::clone(&cpu))?;
     let mut builder = InferenceSession::builder()
+        .sibling_executor_storage(sibling_storage)
         .model(path)
         .fallback_execution_provider(Arc::clone(&cpu));
     if let Some(admission) = mapping_admission {
@@ -941,7 +1118,13 @@ fn load_native_component(
             path.display()
         )
     })?;
-    Ok((session, host_allocator))
+    let output_names = session.outputs().iter().map(|io| io.name.clone()).collect();
+    Ok(NativeComponent {
+        session,
+        host_allocator,
+        private_host_funding,
+        output_names,
+    })
 }
 
 /// Explicit source, placement and allocation domains for one admitted graph.
@@ -1171,6 +1354,20 @@ impl NativeProposerGraph {
     }
 
     #[cfg(test)]
+    pub(crate) fn visit_primary_managed_buffers(
+        &self,
+        mut visitor: impl FnMut(&str, onnx_runtime_session::SessionBufferAllocation<'_>),
+    ) -> anyhow::Result<()> {
+        let physical = self.locked_components()?;
+        for (component, native) in &physical.components.components {
+            native
+                .session
+                .visit_primary_managed_buffers(|row| visitor(component, row));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn completed_executions(&self) -> anyhow::Result<u64> {
         Ok(self.locked_components()?.completed_executions)
     }
@@ -1227,7 +1424,14 @@ impl onnx_genai_ort::ProposerGraphExecution for NativeProposerExecution {
         let next_execution = components.completed_executions.checked_add(1)
             .ok_or_else(|| proposer_backend_error(component, "execute graph", anyhow::anyhow!("Native proposer graph execution counter exhausted; reload the head before another proposal")))?;
         let produced = components
-            .run_component(component, inputs, &BTreeMap::new(), &BTreeMap::new(), None)
+            .run_component(
+                component,
+                inputs,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                None,
+                NativeHostInputLifetime::PrivateScratch,
+            )
             .map_err(|error| proposer_backend_error(component, "execute graph", error))?;
         components.completed_executions = next_execution;
         let mut by_name: HashMap<_, _> = produced.into_iter().collect();
@@ -1287,21 +1491,29 @@ impl NativeProposerGraph {
         dtype: onnx_genai_ort::DataType,
         shape: Vec<usize>,
         reader: &mut impl std::io::Read,
+        publication: crate::native_file_publication::NativeFileReadLease,
     ) -> anyhow::Result<Value> {
         anyhow::ensure!(
             self.cuda_ordinal.is_none(),
             "Native complete Eagle cache import requires its admitted CPU Host allocator; load a supported provider before restoring this frame"
         );
-        let allocator = {
+        let (allocator, scope) = {
             let physical = self.locked_components()?;
-            physical.components.components.values().next()
+            let allocator = physical.components.components.values().next()
                 .context("Native proposer graph has no actual component allocator; reload the complete graph")?
-                .host_allocator.clone()
+                .host_allocator.clone();
+            (allocator, physical.semantic_payload_scope()?.clone())
         };
+        publication.verify_scope(&scope)?;
         let tensor = allocator.fill(ir_dtype_from_ort(dtype), shape, |bytes| {
             reader.read_exact(bytes).map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
         }).context("read the exact Native Eagle cache tensor through its original governed Host allocator; restore an intact frame or release Host headroom")?;
-        native_tensor_to_value("eagle_head", "portable_cache", tensor)
+        native_tensor_to_value_inner(
+            "eagle_head",
+            "portable_cache",
+            tensor,
+            Some((publication, &scope)),
+        )
     }
 }
 
@@ -1311,6 +1523,80 @@ mod mtp_execution_tests {
     use onnx_genai_ort::{
         Environment, MtpDecodeOptions, MtpDecodeSession, Session, SessionOptions,
     };
+
+    #[test]
+    fn native_managed_private_graph_uses_actual_host_funding_without_snapshot_service()
+    -> anyhow::Result<()> {
+        use onnx_runtime_memory_api::Tier;
+        use onnx_runtime_memory_governor::MemoryGovernor;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("managed.onnx.textproto");
+        std::fs::write(
+            &path,
+            r#"
+            ir_version: 10
+            opset_import { domain: "" version: 13 }
+            graph {
+                name: "actual-managed-host-graph"
+                node { input: "x" output: "y" op_type: "Relu" }
+                input { name: "x" type { tensor_type { elem_type: 1 shape { dim { dim_param: "n" } } } } }
+                output { name: "y" type { tensor_type { elem_type: 1 shape { dim { dim_param: "n" } } } } }
+            }
+        "#,
+        )?;
+        let governor = crate::engine::EngineResourceGovernor::new(
+            crate::ResourceLimits {
+                host_ram_limit: crate::ResourceLimit::Bytes(16 * 1024 * 1024),
+                vram_limit: crate::ResourceLimit::Bytes(1024),
+                ..Default::default()
+            },
+            false,
+            onnx_genai_scheduler::ModelKvConfig::known(1, 1),
+            0,
+        )?;
+        let books = governor.memory().clone();
+        let manager = governor.process_memory_manager();
+        let memory =
+            onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, Arc::new(books.clone()))?;
+        let head = NativeProposerGraph::load(NativeProposerGraphLoad {
+            component_name: "managed_head",
+            path: &path,
+            package_root: root.path(),
+            graph_weights: &crate::keyed_weights::GraphWeightFiles::default(),
+            device: &NativeDecodeDevice::Cpu,
+            resources: governor
+                .cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(false))
+                .with_buffer_memory(memory.clone())?,
+            mapping_admission: None,
+            portable_files: false,
+        })?;
+        {
+            let physical = head.locked_components()?;
+            assert!(
+                physical.semantic_payload_scope.is_none(),
+                "this direct graph never bound a snapshot service"
+            );
+            assert!(
+                physical.components.components["managed_head"]
+                    .private_host_funding
+                    .is_some()
+            );
+        }
+        let baseline = (books.used(Tier::Host), manager.process_used(Tier::Host));
+        let input = Value::from_f32_slice_as(&[-2., 3.], &[2], DataType::Float32)?;
+        let mut execution = head.executor();
+        let outputs = execution.run(&[("x", &input)])?;
+        assert_eq!(outputs[0].to_vec_f32_lossy()?, [0., 3.]);
+        assert_eq!(head.completed_executions()?, 1);
+        drop(outputs);
+        assert_eq!(
+            (books.used(Tier::Host), manager.process_used(Tier::Host)),
+            baseline,
+            "completed private working storage cannot retain new governed owners"
+        );
+        assert_eq!(memory.retained_bytes(), 0);
+        Ok(())
+    }
 
     #[test]
     fn native_mtp_graph_failure_names_actual_component_and_preserves_cause() -> anyhow::Result<()> {

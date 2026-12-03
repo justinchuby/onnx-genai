@@ -843,7 +843,11 @@ fn managed_cpu_snapshot_and_growth_admit_contiguous_live_rows_before_copy() -> a
     drop(empty);
     let blocker = allocator.array::<u8>(usize::try_from(limit - used - 1)?)?;
     let transfers = state.binding_for_test(0).transfer_stats();
-    assert!(state.snapshot(&allocator).is_err());
+    assert!(
+        state
+            .snapshot(&allocator, super::NativeSnapshotPurpose::Independent)
+            .is_err()
+    );
     assert_eq!(
         state.binding_for_test(0).transfer_stats(),
         transfers,
@@ -851,7 +855,7 @@ fn managed_cpu_snapshot_and_growth_admit_contiguous_live_rows_before_copy() -> a
     );
     assert_eq!(state.binding_for_test(0).read_bytes()?, expected);
     drop(blocker);
-    let snapshot = state.snapshot(&allocator)?;
+    let snapshot = state.snapshot(&allocator, super::NativeSnapshotPurpose::Independent)?;
     assert_eq!(
         snapshot.entries[0].rows.iter().collect::<Vec<_>>(),
         vec![&expected[..16], &expected[64..80]]
@@ -865,7 +869,7 @@ fn managed_cpu_snapshot_and_growth_admit_contiguous_live_rows_before_copy() -> a
     drop(blocker);
     state.grow_to(&native.session, 16, 2)?;
     state.restore_snapshot(&snapshot)?;
-    let restored = state.snapshot(&allocator)?;
+    let restored = state.snapshot(&allocator, super::NativeSnapshotPurpose::Independent)?;
     assert_eq!(restored.logical_len, snapshot.logical_len);
     assert_eq!(restored.entries[0].rows, snapshot.entries[0].rows);
     drop(restored);
@@ -897,7 +901,17 @@ fn read_target_payload(
         crate::engine::Holder::NativeSessionSnapshot.role(),
         crate::engine::Holder::NativeSessionSnapshot.id(),
     )?);
-    let state = native.read_portable_payload(proof, reader, memory, raw_metadata)?;
+    let publication = crate::native_file_publication::NativeFilePublication::new(
+        native.semantic_payload_scope()?,
+    )?;
+    let state = native.read_portable_payload(
+        proof,
+        reader,
+        memory,
+        raw_metadata,
+        publication.read_lease(),
+    )?;
+    publication.commit();
     Ok(TargetPayload { state })
 }
 

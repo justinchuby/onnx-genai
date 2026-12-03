@@ -168,11 +168,7 @@ fn flag(facts: &Facts<'_>, key: &str, default: bool) -> Result<bool> {
     }
 }
 fn token_id(facts: &Facts<'_>, key: &str, count: usize) -> Result<usize> {
-    let id = match facts.get(key) {
-        Some(Fact::Uint32(id)) => usize::try_from(*id).ok(),
-        Some(Fact::Int32(id)) => usize::try_from(*id).ok(),
-        _ => None,
-    };
+    let id = attributes::numeric_id_value(facts.get(key)).and_then(|id| usize::try_from(id).ok());
     id.filter(|id| *id < count).ok_or_else(|| error(format!("GGUF {key} must name an explicit in-range token ID below {count}; provide the control token required by the enabled policy")))
 }
 
@@ -193,16 +189,7 @@ fn boundary_id(facts: &Facts<'_>, key: &str, count: usize) -> Result<usize> {
     }
 }
 
-pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
-    let model = text(facts, "tokenizer.ggml.model")?;
-    if model == "llama" {
-        return sentencepiece::load(facts, origin);
-    }
-    if model != "gpt2" {
-        return Err(error(format!(
-            "GGUF tokenizer.ggml.model={model:?} is not an implemented byte-BPE algorithm; use a supported vocabulary algorithm or embedded Hugging Face JSON"
-        )));
-    }
+fn selected_profile(facts: &Facts<'_>) -> Result<Profile> {
     let name = match facts.get("tokenizer.ggml.pre") {
         None => "default",
         Some(Fact::String("")) => "default",
@@ -213,7 +200,144 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
             )));
         }
     };
-    let profile = profile(name)?;
+    profile(name)
+}
+
+fn bpe_declared_types(
+    facts: &Facts<'_>,
+    count: usize,
+    allow_byte_fallback: bool,
+) -> Result<Vec<crate::TokenEventKind>> {
+    let types = if let Some(value) = facts.get("tokenizer.ggml.token_type") {
+        let Fact::Array(array) = value else {
+            return Err(error(
+                "GGUF tokenizer.ggml.token_type must be an integer array".into(),
+            ));
+        };
+        if !matches!(
+            array.element_type(),
+            GgufScalarType::Int32 | GgufScalarType::Uint32
+        ) || array.len() != count
+        {
+            return Err(error(format!(
+                "GGUF tokenizer.ggml.token_type must contain {count} INT32/UINT32 entries; restore matching token attributes"
+            )));
+        }
+        let mut types = Vec::new();
+        types.try_reserve_exact(count).map_err(|e| {
+            error(format!(
+                "allocate GGUF token attributes: {e}; release Host memory"
+            ))
+        })?;
+        for (id, value) in array.iter().enumerate() {
+            let value = match value
+                .map_err(|e| read_error(&format!("tokenizer.ggml.token_type[{id}]"), e))?
+            {
+                Fact::Int32(value) => u32::try_from(value).ok(),
+                Fact::Uint32(value) => Some(value),
+                _ => None,
+            };
+            let Some(value) =
+                value.filter(|n| (1..=5).contains(n) || (allow_byte_fallback && *n == 6))
+            else {
+                return Err(error(format!(
+                    "GGUF token attribute at ID {id} is unsupported for byte-BPE: {value:?}; use the matching algorithm for byte-fallback/other token types"
+                )));
+            };
+            types.push(value);
+        }
+        types
+    } else {
+        vec![1u32; count]
+    };
+    let declared = types
+        .into_iter()
+        .map(crate::TokenEventKind::from_gguf)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(error)?;
+    Ok(declared)
+}
+
+pub(super) fn generation_facts_for_json(
+    facts: &Facts<'_>,
+    tokenizer: &Tokenizer,
+) -> (Result<onnx_genai_metadata::TokenFacts>, Option<u32>) {
+    let model = match facts.get("tokenizer.ggml.model") {
+        Some(Fact::String(model)) => Some(*model),
+        None => None,
+        value => {
+            return (
+                Err(error(format!(
+                    "GGUF tokenizer.ggml.model must be STRING or absent for explicit JSON roles, got {value:?}; restore the declared algorithm contract"
+                ))),
+                None,
+            );
+        }
+    };
+    if facts.contains_key("tokenizer.ggml.tokens") && matches!(model, Some("gpt2" | "llama")) {
+        let resolved = (|| {
+            let tokens = vocabulary(facts)?;
+            for (id, token) in tokens.iter().enumerate() {
+                let id = u32::try_from(id)
+                    .map_err(|_| error("GGUF tokenizer input IDs exceed u32".into()))?;
+                if tokenizer.inner().id_to_token(id).as_deref() != Some(token.as_ref()) {
+                    return Err(error(format!(
+                        "embedded JSON token ID {id} disagrees with declared GGML input vocabulary; restore matching tokenizer representations before deriving stopping roles"
+                    )));
+                }
+            }
+            if model == Some("gpt2") {
+                selected_profile(facts)?;
+            }
+            let (kinds, default_eos) = if model == Some("gpt2") {
+                (
+                    bpe_declared_types(facts, tokens.len(), true)?,
+                    BYTE_BPE_DEFAULT_BOUNDARY_ID,
+                )
+            } else {
+                (sentencepiece::declared_types(facts, tokens.len())?, 2)
+            };
+            if !facts.contains_key("tokenizer.ggml.eos_token_id") && default_eos >= tokens.len() {
+                return Err(error("declared GGML algorithm default EOS is outside the embedded JSON input inventory; provide explicit numeric roles or consistent source vocabulary".into()));
+            }
+            let mut resolved = attributes::resolve(facts, &tokens, &kinds, Some(default_eos))?;
+            if model == Some("gpt2") {
+                let bos = u32::try_from(boundary_id(
+                    facts,
+                    "tokenizer.ggml.bos_token_id",
+                    tokens.len(),
+                )?)
+                .map_err(|_| error("GGUF BOS ID exceeds u32".into()))?;
+                if let Ok(facts) = &mut resolved.facts {
+                    facts.bos_token_id = Some(bos);
+                }
+            }
+            Ok(resolved)
+        })();
+        return match resolved {
+            Ok(resolved) => (resolved.facts, resolved.primary_eos_token_id),
+            Err(error) => (Err(error), None),
+        };
+    }
+    // Without a registered GGML algorithm/inventory, numeric declarations are
+    // authoritative. Never infer EOG from arbitrary embedded JSON spellings.
+    (
+        attributes::numeric_facts(facts, |id| tokenizer.inner().id_to_token(id).is_some()),
+        attributes::numeric_id_value(facts.get("tokenizer.ggml.eos_token_id")),
+    )
+}
+
+pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTokenizer> {
+    let model = text(facts, "tokenizer.ggml.model")?;
+    if model == "llama" {
+        return sentencepiece::load(facts, origin);
+    }
+    if model != "gpt2" {
+        return Err(error(format!(
+            "GGUF tokenizer.ggml.model={model:?} is not an implemented byte-BPE algorithm; use a supported vocabulary algorithm or embedded Hugging Face JSON"
+        )));
+    }
+    let profile = selected_profile(facts)?;
     // The HF byte-level decoder consumes spellings directly, including literal
     // empties. Canonical placeholders require the typed token-event projection.
     let tokens = vocabulary(facts)?;
@@ -250,58 +374,16 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
             )));
         }
     }
-    let types = if let Some(value) = facts.get("tokenizer.ggml.token_type") {
-        let Fact::Array(array) = value else {
-            return Err(error(
-                "GGUF tokenizer.ggml.token_type must be an integer array".into(),
-            ));
-        };
-        if !matches!(
-            array.element_type(),
-            GgufScalarType::Int32 | GgufScalarType::Uint32
-        ) || array.len() != tokens.len()
-        {
-            return Err(error(format!(
-                "GGUF tokenizer.ggml.token_type must contain {} INT32/UINT32 entries; restore matching token attributes",
-                tokens.len()
-            )));
-        }
-        let mut types = Vec::new();
-        types.try_reserve_exact(tokens.len()).map_err(|e| {
-            error(format!(
-                "allocate GGUF token attributes: {e}; release Host memory"
-            ))
-        })?;
-        for (id, value) in array.iter().enumerate() {
-            let value = match value
-                .map_err(|e| read_error(&format!("tokenizer.ggml.token_type[{id}]"), e))?
-            {
-                Fact::Int32(value) => u32::try_from(value).ok(),
-                Fact::Uint32(value) => Some(value),
-                _ => None,
-            };
-            let Some(value @ 1..=5) = value else {
-                return Err(error(format!(
-                    "GGUF token attribute at ID {id} is unsupported for byte-BPE: {value:?}; use the matching algorithm for byte-fallback/other token types"
-                )));
-            };
-            types.push(value);
-        }
-        types
-    } else {
-        vec![1u32; tokens.len()]
-    };
-    let declared = types
-        .into_iter()
-        .map(crate::TokenEventKind::from_gguf)
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(error)?;
-    let types = attributes::resolve(
+    let declared = bpe_declared_types(facts, tokens.len(), false)?;
+    let resolved = attributes::resolve(
         facts,
         &tokens,
         &declared,
         Some(BYTE_BPE_DEFAULT_BOUNDARY_ID),
     )?;
+    let primary_eos_token_id = resolved.primary_eos_token_id;
+    let types = resolved.kinds;
+    let mut token_facts = resolved.facts;
     let scheme = match facts.get("tokenizer.ggml.metaspace.prepend_scheme") {
         None | Some(Fact::String("never")) => crate::TokenEventPrependScheme::Never,
         Some(Fact::String("always")) => crate::TokenEventPrependScheme::Always,
@@ -390,6 +472,7 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
         eos_token_id: Some(u32::try_from(eos_id).map_err(|e| error(e.to_string()))?),
         clean_spaces: flag(facts, "tokenizer.ggml.clean_spaces", profile.clean_spaces)?,
     };
+    let resolved_bos = policy.bos_token_id;
     let mut json = json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":added,"normalizer":null,"pre_tokenizer":{"type":"Sequence","pretokenizers":pre},"post_processor":processor,"decoder":{"type":"Sequence","decoders":decoders},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":profile.ignore_merges,"vocab":vocab,"merges":merges}});
     let encoder = json["model"].take();
     json["model"] =
@@ -399,5 +482,13 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<Tokenizer> {
             "construct GGUF byte-BPE tokenizer {origin}: {e}; restore valid vocabulary facts"
         ))
     })?;
-    Tokenizer::from_json_bytes(&bytes, origin)
+    let tokenizer = Tokenizer::from_json_bytes(&bytes, origin)?;
+    if let Ok(facts) = &mut token_facts {
+        facts.bos_token_id = resolved_bos;
+    }
+    Ok(super::LoadedGgufTokenizer {
+        tokenizer,
+        facts: token_facts,
+        primary_eos_token_id,
+    })
 }

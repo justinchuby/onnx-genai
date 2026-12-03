@@ -46,6 +46,8 @@ pub(crate) mod generation;
 mod islands;
 #[cfg(feature = "native-backend")]
 mod native_component;
+#[cfg(all(test, feature = "native-backend"))]
+pub(crate) use native_component::observe_host_allocations;
 mod output;
 mod row_state;
 mod runtime_state;

@@ -1,4 +1,5 @@
 use super::*;
+use onnx_runtime_session::{PendingHostArray, PendingHostTensor};
 
 /// CPU-owned execution payloads use the actual session domain. CUDA's existing
 /// Host staging remains explicitly standalone until its own migration.
@@ -41,60 +42,83 @@ pub(super) fn i64_tensor_with(
 }
 
 fn owned_f32_values(
-    tensor: Tensor,
+    tensor: PendingHostTensor,
     allocator: &onnx_runtime_session::HostTensorAllocator,
-) -> anyhow::Result<onnx_runtime_session::OwnedHostArray<f32>> {
+) -> anyhow::Result<(
+    onnx_runtime_session::OwnedHostArray<f32>,
+    Option<PendingHostTensor>,
+)> {
     anyhow::ensure!(
-        tensor.layout.is_contiguous(&tensor.shape),
+        tensor.tensor().layout.is_contiguous(&tensor.tensor().shape),
         "Native owned logits require contiguous output storage; gather the declared output layout first"
     );
-    if tensor.dtype == DataType::Float32 {
-        return Ok(onnx_runtime_session::OwnedHostArray::from_tensor(tensor)?);
+    if tensor.tensor().dtype == DataType::Float32 {
+        return Ok((
+            onnx_runtime_session::OwnedHostArray::from_tensor(tensor.publish())?,
+            None,
+        ));
     }
     anyhow::ensure!(
-        matches!(tensor.dtype, DataType::Float16 | DataType::BFloat16),
+        matches!(
+            tensor.tensor().dtype,
+            DataType::Float16 | DataType::BFloat16
+        ),
         "native logits must be Float32, Float16, or BFloat16, got {:?}",
-        tensor.dtype
+        tensor.tensor().dtype
     );
-    let count = onnx_runtime_ir::checked_numel(&tensor.shape)
+    let count = onnx_runtime_ir::checked_numel(&tensor.tensor().shape)
         .context("native owned logits shape overflows")?;
-    let mut output = allocator.array::<f32>(count)?;
-    let source = tensor.as_bytes();
+    let mut output = PendingHostArray::new(allocator.array::<f32>(count)?);
+    let source = tensor.tensor().as_bytes();
     for (target, bytes) in output.as_mut_slice().iter_mut().zip(source.chunks_exact(2)) {
         let bits = u16::from_le_bytes([bytes[0], bytes[1]]);
-        *target = if tensor.dtype == DataType::Float16 {
+        *target = if tensor.tensor().dtype == DataType::Float16 {
             f16_to_f32(bits)
         } else {
             f32::from_bits(u32::from(bits) << 16)
         };
     }
-    Ok(output)
+    Ok((output.publish(), Some(tensor)))
 }
 pub(super) fn extract_owned_logits(
     tensor: Tensor,
     allocator: &onnx_runtime_session::HostTensorAllocator,
 ) -> anyhow::Result<LogitsBatch> {
-    let (rows, width) = match tensor.shape.as_slice() {
+    let tensor = PendingHostTensor::new(tensor);
+    let (rows, width) = match tensor.tensor().shape.as_slice() {
         [vocab] if *vocab > 0 => (1, *vocab),
         [seq, vocab] if *seq > 0 && *vocab > 0 => (*seq, *vocab),
         [batch, seq, vocab] if *batch > 0 && *seq > 0 && *vocab > 0 => (*seq, *vocab),
         shape => bail!("unsupported logits tensor shape: {shape:?}"),
     };
-    LogitsBatch::from_array(owned_f32_values(tensor, allocator)?, rows, width)
+    let (values, source) = owned_f32_values(tensor, allocator)?;
+    let batch = LogitsBatch::from_array(values, rows, width)?;
+    // Converted source belongs to this aggregate until geometry publication.
+    // The consumed half tensor is private conversion scratch, not a
+    // published result; retire its original backing on success too.
+    drop(source);
+    Ok(batch)
 }
 pub(super) fn extract_owned_batch_row_logits(
     tensor: Tensor,
     batch: usize,
     allocator: &onnx_runtime_session::HostTensorAllocator,
 ) -> anyhow::Result<LogitsBatch> {
-    let width = match tensor.shape.as_slice() {
+    let tensor = PendingHostTensor::new(tensor);
+    let width = match tensor.tensor().shape.as_slice() {
         [b, seq, vocab] if *b == batch && *seq == 1 && *vocab > 0 => *vocab,
         [b, vocab] if *b == batch && *vocab > 0 => *vocab,
         shape => bail!(
             "unsupported batched logits tensor shape {shape:?} for batch {batch}; expected [{batch}, 1, vocab] or [{batch}, vocab]"
         ),
     };
-    LogitsBatch::from_array(owned_f32_values(tensor, allocator)?, batch, width)
+    let (values, source) = owned_f32_values(tensor, allocator)?;
+    let batch = LogitsBatch::from_array(values, batch, width)?;
+    // Converted source belongs to this aggregate until geometry publication.
+    // The consumed half tensor is private conversion scratch, not a
+    // published result; retire its original backing on success too.
+    drop(source);
+    Ok(batch)
 }
 
 pub(crate) fn extract_logits(tensor: &Tensor) -> anyhow::Result<Vec<Vec<f32>>> {

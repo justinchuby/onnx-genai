@@ -1,0 +1,58 @@
+{# Foreign-container conversion product, not a fallback for an incomplete package.
+   Its graph is authored in llama-dense.textproto.jinja. Port geometry is read
+   from that actual generated graph by the canonical workflow builder. #}
+{% set ns = metadata['general.architecture'] %}
+{% set _ = require('general.architecture', ns == 'llama', 'select the companion product declared for this architecture') %}
+{% set count = metadata[ns ~ '.block_count'] %}
+{% set context = metadata[ns ~ '.context_length'] %}
+{% set input_rows = tensors['token_embd.weight'].shape[0] %}
+{% set output_weight = 'output.weight' if 'output.weight' in tensors else 'token_embd.weight' %}
+{% set vocab = tensors[output_weight].shape[0] %}
+{% set tokenizer_vocab = policy.tokenizer_vocab_size %}
+{% set _ = require('policy.tokenizer_vocab_size', tokenizer_vocab >= vocab, 'resolve actual tokenizer inventory separately from output logits and input embedding capacity') %}
+{% set special = policy.special_tokens %}
+{% set _ = require('policy.special_tokens.eos_token_id', special.eos_token_id | length > 0, 'provide the actual tokenizer algorithm resolved end-of-generation inventory') %}
+{% for id in special.eos_token_id %}
+{% set _ = require('policy.special_tokens.eos_token_id', id >= 0 and id < input_rows, 'resolve end tokens within the actual model vocabulary') %}
+{% endfor %}
+{% set _ = require('block_count/context_length/vocabulary', count is integer and count > 0 and context is integer and context > 0 and vocab > 0, 'supply positive source geometry and a declared context length') %}
+{% set _ = require('tokenizer format', policy.tokenizer_format in ['gguf_vocabulary', 'gguf_hugging_face_json'], 'select the declared container tokenizer representation') %}
+{
+  "batch_axis": 0,
+  "decoder": {
+    "sequence_source": "token_ids",
+    "token_input": "input_ids",
+    "position_ids_input": "position_ids",
+    "logits_output": "logits",
+    "hidden_output": "last_hidden_state",
+    "kv_layout": "head_major_bnsh",
+    "aliasing": "forbidden",
+    "kv_inputs": [
+      {% for i in range(count) %}
+      {{ ('past_key_values.' ~ i ~ '.key') | tojson }},
+      {{ ('past_key_values.' ~ i ~ '.value') | tojson }}{% if not loop.last %},{% endif %}
+      {% endfor %}
+    ],
+    "kv_outputs": [
+      {% for i in range(count) %}
+      {{ ('present.' ~ i ~ '.key') | tojson }},
+      {{ ('present.' ~ i ~ '.value') | tojson }}{% if not loop.last %},{% endif %}
+      {% endfor %}
+    ]
+  },
+  "metadata": {
+    "schema_version": "v1.23",
+    "model": {"max_sequence_length": {{ context }}, "vocab_size": {{ vocab }}},
+    "package": {
+      "tokenizer": {
+        "vocab_size": {{ tokenizer_vocab }},
+        "byte_level": {{ policy.tokenizer_byte_level | tojson }},
+        "artifacts": [{"location": {{ policy.source_artifact | tojson }}, "format": {{ policy.tokenizer_format | tojson }}}],
+        "special_tokens": {{ special | tojson }}
+      }
+    },
+    "graph_weights": {
+      {{ policy.graph_artifact | tojson }}: [{"path": {{ policy.source_artifact | tojson }}, "format": "gguf"}]
+    }
+  }
+}

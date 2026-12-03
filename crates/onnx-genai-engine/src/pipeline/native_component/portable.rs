@@ -148,12 +148,14 @@ impl NativeComponentSet {
                 .context("reserve workflow component node inventory before payload reads")?;
             for layout in validated_nodes {
                 nodes.push(
-                    NativeNodeState::read_portable(layout, reader, &scope).with_context(|| {
-                        format!(
-                            "read governed semantic state of workflow component '{}'",
-                            component.name
-                        )
-                    })?,
+                    NativeNodeState::read_portable(layout, reader, &scope, None).with_context(
+                        || {
+                            format!(
+                                "read governed semantic state of workflow component '{}'",
+                                component.name
+                            )
+                        },
+                    )?,
                 );
             }
             entries.push((component.name, nodes));

@@ -33,15 +33,36 @@ impl MetadataFunding {
     }
 }
 
+enum PastPublication {
+    Pending(Option<onnx_runtime_session::PendingHostTensor>),
+    Ready(Tensor),
+}
 pub(super) struct NativePastTensor {
-    value: Tensor,
+    value: PastPublication,
     // Last: shape/stride vectors and the value header drop before their credit.
     metadata: MetadataFunding,
+}
+impl Drop for NativePastTensor {
+    fn drop(&mut self) {
+        if matches!(&self.metadata, MetadataFunding::Imported { _funding } if _funding.publication.is_pending())
+        {
+            let value = std::mem::replace(&mut self.value, PastPublication::Pending(None));
+            if let PastPublication::Ready(tensor) = value {
+                drop(onnx_runtime_session::PendingHostTensor::new(tensor));
+            }
+        }
+    }
 }
 impl Deref for NativePastTensor {
     type Target = Tensor;
     fn deref(&self) -> &Tensor {
-        &self.value
+        match &self.value {
+            PastPublication::Pending(value) => value
+                .as_ref()
+                .expect("private pending tensor remains owned")
+                .tensor(),
+            PastPublication::Ready(value) => value,
+        }
     }
 }
 
@@ -105,11 +126,14 @@ impl NativePastMap {
             .with_context(|| format!("test fixture missing Native tensor '{name}'"))?;
         let value =
             Arc::get_mut(value).context("test mutation requires a unique physical tensor owner")?;
-        value.value.layout = layout;
+        let PastPublication::Ready(tensor) = &mut value.value else {
+            anyhow::bail!("test layout mutation requires published state")
+        };
+        tensor.layout = layout;
         Ok(())
     }
     pub(super) fn from_imported(
-        entries: HashMap<String, Tensor>,
+        entries: HashMap<String, onnx_runtime_session::PendingHostTensor>,
         funding: Arc<NativeReadFunding>,
     ) -> Self {
         let entries: HashMap<String, Arc<NativePastTensor>> = entries
@@ -118,7 +142,7 @@ impl NativePastMap {
                 (
                     name,
                     Arc::new(NativePastTensor {
-                        value,
+                        value: PastPublication::Ready(value.publish()),
                         metadata: MetadataFunding::Imported {
                             _funding: Arc::clone(&funding),
                         },
@@ -271,10 +295,11 @@ impl PendingPastMap {
         value: Tensor,
         rank: usize,
     ) -> anyhow::Result<()> {
+        let value = onnx_runtime_session::PendingHostTensor::new(value);
         anyhow::ensure!(
-            value.shape.len() == rank,
+            value.tensor().shape.len() == rank,
             "Native state '{name}' output rank {} differs from its declared input rank {rank}; export matching recurrent/KV geometry",
-            value.shape.len()
+            value.tensor().shape.len()
         );
         let metadata = match self.credit.as_mut() {
             Some(credit) => {
@@ -283,12 +308,14 @@ impl PendingPastMap {
             None => MetadataFunding::Unscoped,
         };
         // Seal backing with its credit before the following fallible audit.
-        let mut owned = NativePastTensor { value, metadata };
-        owned.value.shape.shrink_to_fit();
-        if let Some(strides) = owned.value.layout.strides.as_mut() {
-            strides.shrink_to_fit();
+        let mut owned = NativePastTensor {
+            value: PastPublication::Pending(Some(value)),
+            metadata,
+        };
+        if let PastPublication::Pending(Some(value)) = &mut owned.value {
+            value.shrink_metadata_to_fit();
         }
-        let actual = tensor_actual(&owned.value)?;
+        let actual = tensor_actual(&owned)?;
         owned.metadata.audit(actual, "past tensor")?;
         self.entries.insert(name.to_owned(), Arc::new(owned));
         Ok(())
@@ -317,11 +344,52 @@ impl PendingPastMap {
         if self.entries.is_empty() {
             return Ok(NativePastMap::empty());
         }
+        // New candidates never escape this private builder. Verify every one
+        // before publishing any; unchanged shared old values remain untouched.
+        for (name, value) in &self.entries {
+            if matches!(value.value, PastPublication::Pending(_)) {
+                anyhow::ensure!(
+                    Arc::strong_count(value) == 1 && Arc::weak_count(value) == 0,
+                    "unpublished Native state '{name}' escaped its private builder; keep candidate aliases private until every map audit completes"
+                );
+            }
+        }
+        // Allocate the final map owner while every new tensor is still pending.
+        // No fallible validation follows the publication transition.
+        let mut backing = Arc::new(NativePastBacking {
+            entries: self.entries,
+            metadata: self.table,
+        });
+        let private =
+            Arc::get_mut(&mut backing).expect("new map owner has not escaped its private builder");
+        for value in private.entries.values_mut() {
+            if matches!(value.value, PastPublication::Pending(_)) {
+                let value = Arc::get_mut(value)
+                    .expect("private candidate uniqueness was completely preflighted");
+                let PastPublication::Pending(pending) = &mut value.value else {
+                    unreachable!("checked candidate variant")
+                };
+                let tensor = pending
+                    .take()
+                    .expect("pending map owns its candidate")
+                    .publish();
+                value.value = PastPublication::Ready(tensor);
+            }
+        }
         Ok(NativePastMap {
-            backing: Some(Arc::new(NativePastBacking {
-                entries: self.entries,
-                metadata: self.table,
-            })),
+            backing: Some(backing),
         })
+    }
+}
+
+#[test]
+fn pending_tensor_inventory_includes_actual_publication_wrapper_and_arc_backing() {
+    for rank in [0, 1, 3, 9] {
+        let actual_header = size_of::<NativePastTensor>() + 2 * size_of::<usize>();
+        let expected = actual_header + rank * (size_of::<usize>() + size_of::<i64>());
+        assert_eq!(tensor_bound(rank).unwrap(), expected);
+        let owned = PendingPastMap::inventory_bytes([Ok(("same", rank, true))]).unwrap();
+        let shared = PendingPastMap::inventory_bytes([Ok(("same", rank, false))]).unwrap();
+        assert_eq!(owned - shared, u64::try_from(expected).unwrap());
     }
 }

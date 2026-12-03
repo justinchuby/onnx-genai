@@ -31,7 +31,10 @@ pub struct ModelCapabilities {
     #[schemars(range(min = 1))]
     pub max_sequence_length: Option<usize>,
 
-    /// Vocabulary size (rows of the token-embedding / logits table).
+    /// Output vocabulary width (rows of the logits projection).
+    /// Input embedding capacity may be larger for input-only token IDs; it is
+    /// declared by the actual graph, with the tokenizer inventory recorded in
+    /// package.tokenizer.vocab_size rather than forcing both tables to match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub vocab_size: Option<usize>,

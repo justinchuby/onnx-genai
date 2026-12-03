@@ -870,6 +870,13 @@ pub fn graph_io_from_model_path(path: &Path) -> Result<GraphIoMetadata> {
     graph_io_from_model_path_filtered(path, None, None)
 }
 
+/// Inspect an already admitted ONNX graph buffer without creating a temporary
+/// model file, loading an execution provider, or materializing its weights.
+/// The caller retains responsibility for the buffer's allocation lifetime.
+pub fn graph_io_from_model_bytes(bytes: &[u8]) -> Result<GraphIoMetadata> {
+    graph_io_from_model_bytes_filtered(bytes, "<in-memory graph>", None, None)
+}
+
 /// Read only the named graph ports needed by a caller.
 ///
 /// Unlike [`graph_io_from_model_path`], unrelated non-dense ports are never
@@ -931,15 +938,29 @@ fn graph_io_from_model_path_filtered(
     untyped_output_fallbacks: Option<&HashMap<&str, &str>>,
 ) -> Result<GraphIoMetadata> {
     let bytes = model_proto_bytes(path)?;
-    let model = onnx_runtime_loader::proto::decode_model(&bytes).map_err(|error| {
+    graph_io_from_model_bytes_filtered(
+        &bytes,
+        &path.display().to_string(),
+        selected_names,
+        untyped_output_fallbacks,
+    )
+}
+
+fn graph_io_from_model_bytes_filtered(
+    bytes: &[u8],
+    source: &str,
+    selected_names: Option<(&HashSet<&str>, &HashSet<&str>)>,
+    untyped_output_fallbacks: Option<&HashMap<&str, &str>>,
+) -> Result<GraphIoMetadata> {
+    let model = onnx_runtime_loader::proto::decode_model(bytes).map_err(|error| {
         OrtError::InvalidArgument(format!(
-            "failed to parse ONNX model {} for graph I/O: {error}",
-            path.display()
+            "failed to parse ONNX model {source} for graph I/O: {error}"
         ))
     })?;
-    let graph = model.graph.as_ref().ok_or_else(|| {
-        OrtError::InvalidArgument(format!("ONNX model {} has no graph", path.display()))
-    })?;
+    let graph = model
+        .graph
+        .as_ref()
+        .ok_or_else(|| OrtError::InvalidArgument(format!("ONNX model {source} has no graph")))?;
     // Names that are also initializers are constants (weights), not real graph
     // inputs (invariant §3.5.3). ONNX allows an initializer to be listed in
     // `graph.input` — mandatory pre-IR-4, still legal in IR>=4 — but ORT's
@@ -1987,5 +2008,81 @@ mod weight_bytes_tests {
         assert_eq!(model_weight_bytes(&dir.join("absent.onnx")), 0);
 
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod memory_graph_io_tests {
+    use super::*;
+
+    #[test]
+    fn memory_graph_ports_exclude_external_initializers_without_opening_weights() {
+        let bytes = onnx_runtime_loader::proto::textproto_to_binary(
+            r#"
+            ir_version: 11
+            graph {
+              name: "memory-only ports"
+              input { name: "tokens" type { tensor_type { elem_type: 7 shape {
+                dim { dim_value: 1 } dim { dim_param: "tokens" }
+              } } } }
+              input { name: "weight" type { tensor_type { elem_type: 1 shape {
+                dim { dim_value: 3 } dim { dim_value: 5 }
+              } } } }
+              initializer { name: "weight" data_type: 1 dims: 3 dims: 5
+                data_location: EXTERNAL external_data {
+                  key: "location" value: "weights-that-do-not-exist.bin"
+                }
+              }
+              output { name: "logits" type { tensor_type { elem_type: 1 shape {
+                dim { dim_value: 1 } dim { dim_param: "tokens" } dim { dim_value: 5 }
+              } } } }
+            }
+            opset_import { version: 24 }
+            "#,
+        )
+        .unwrap();
+        let io = graph_io_from_model_bytes(&bytes).unwrap();
+        assert_eq!(
+            io.inputs(),
+            &[TensorInfo {
+                name: "tokens".into(),
+                dtype: DataType::Int64,
+                shape: vec![1, -1],
+            }]
+        );
+        assert_eq!(
+            io.outputs(),
+            &[TensorInfo {
+                name: "logits".into(),
+                dtype: DataType::Float32,
+                shape: vec![1, -1, 5],
+            }]
+        );
+    }
+
+    #[test]
+    fn memory_and_file_graph_io_follow_the_same_port_contract() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-llm-scatter/model.onnx.textproto");
+        let bytes = model_proto_bytes(&path).unwrap();
+        assert_eq!(
+            graph_io_from_model_bytes(&bytes).unwrap(),
+            graph_io_from_model_path(&path).unwrap(),
+        );
+    }
+
+    #[test]
+    fn memory_graph_errors_identify_the_buffer_and_rejected_port() {
+        let malformed = graph_io_from_model_bytes(&[0xff]).unwrap_err().to_string();
+        assert!(malformed.contains("<in-memory graph>"), "{malformed}");
+        let empty = graph_io_from_model_bytes(&[]).unwrap_err().to_string();
+        assert!(empty.contains("<in-memory graph> has no graph"), "{empty}");
+        let bytes = onnx_runtime_loader::proto::textproto_to_binary(
+            r#"ir_version: 11 graph { name: "untyped" input { name: "missing_type" } }"#,
+        )
+        .unwrap();
+        let untyped = graph_io_from_model_bytes(&bytes).unwrap_err().to_string();
+        assert!(untyped.contains("missing_type"), "{untyped}");
+        assert!(untyped.contains("dense tensor type"), "{untyped}");
     }
 }

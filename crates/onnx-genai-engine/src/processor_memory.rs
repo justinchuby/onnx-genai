@@ -630,6 +630,24 @@ impl<T: ProcessorElement> AsRef<[T]> for ProcessorArray<T> {
 pub(crate) mod tests {
     #[cfg(feature = "native-backend")]
     #[test]
+    fn standalone_payload_scope_cannot_masquerade_as_managed_session_host_funding() {
+        let scope = super::ProcessorAllocationScope::standalone(4096);
+        let error = match scope.host_resource_funding() {
+            Ok(_) => panic!("standalone payload scope created a process Host capability"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("owning Host/process manager"),
+            "{error:#}"
+        );
+        assert_eq!(
+            scope.inner.memory.used(onnx_runtime_memory_api::Tier::Host),
+            0
+        );
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[test]
     fn cold_scope_metadata_keeps_actual_host_quota_and_rejects_standalone_issuance() {
         struct Metadata {
             bytes: Box<[u8; 8]>,

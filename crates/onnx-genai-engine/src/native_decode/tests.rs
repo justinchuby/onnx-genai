@@ -5015,7 +5015,10 @@ fn cpu_kv_snapshot_restores_live_rows_after_overwrite_and_growth() -> anyhow::Re
         bytes,
         "snapshot only owns live rows, not capacity"
     );
-    let snapshot = state.snapshot(&session.host_tensor_allocator()?)?;
+    let snapshot = state.snapshot(
+        &session.host_tensor_allocator()?,
+        super::NativeSnapshotPurpose::Independent,
+    )?;
     for index in 0..2 {
         state.binding_for_test(index).write_bytes(
             0,
@@ -5071,7 +5074,10 @@ fn cpu_kv_snapshot_preflights_every_binding_before_writing() -> anyhow::Result<(
         capacity,
         live,
     )
-    .snapshot(&session.host_tensor_allocator()?)?;
+    .snapshot(
+        &session.host_tensor_allocator()?,
+        super::NativeSnapshotPurpose::Independent,
+    )?;
     let mut different = pairs;
     different[1] = ("present.other".to_string(), "past.other".to_string());
     let bindings = different
@@ -5513,8 +5519,9 @@ fn request_static_binding_admits_before_copy_and_releases_real_host_owner_on_ref
     let ledger = LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1024 * 1024, 0);
     let governor = Arc::new(LedgerGovernor::new(ledger));
     let manager = ProcessMemoryManager::new().unwrap();
+    let memory = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
     let resources = CpuMemoryResources::default()
-        .with_buffer_memory(CpuBufferMemory::governed(&manager, governor.clone()).unwrap())
+        .with_buffer_memory(memory.clone())
         .unwrap();
     let provider = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
     let original = request_static_decoder();
@@ -5564,13 +5571,23 @@ fn request_static_binding_admits_before_copy_and_releases_real_host_owner_on_ref
     drop(scope);
     assert_eq!(
         governor.used(Tier::Host),
-        before,
-        "request Drop releases the actual input backing and its grant"
+        before + 4,
+        "successful request backing remains funded while idle"
     );
+    assert_eq!(manager.process_used(Tier::Host), before + 4);
+    assert_eq!(memory.retained_bytes(), 4);
+    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 4);
+    assert_eq!(governor.used(Tier::Host), before);
+    assert_eq!(manager.process_used(Tier::Host), before);
     let retry = native.bind_request_inputs(&values).unwrap();
     assert!(governor.used(Tier::Host) > before);
     drop(retry);
+    assert_eq!(governor.used(Tier::Host), before + 4);
+    assert_eq!(manager.process_used(Tier::Host), before + 4);
+    assert_eq!(memory.retained_bytes(), 4);
+    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 4);
     assert_eq!(governor.used(Tier::Host), before);
+    assert_eq!(manager.process_used(Tier::Host), before);
 }
 
 #[test]
@@ -6147,8 +6164,9 @@ fn automatic_parameter_factor_backing_is_admitted_and_refunded_before_retry() {
         0,
     )));
     let manager = ProcessMemoryManager::new().unwrap();
+    let memory = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
     let resources = CpuMemoryResources::default()
-        .with_buffer_memory(CpuBufferMemory::governed(&manager, governor.clone()).unwrap())
+        .with_buffer_memory(memory.clone())
         .unwrap();
     let provider = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
     let native = automatic_parameter_decoder(
@@ -6168,6 +6186,7 @@ fn automatic_parameter_factor_backing_is_admitted_and_refunded_before_retry() {
     let a = [3., 4.];
     let b = [5., 11.];
     let before = governor.used(Tier::Host);
+    let process_before = manager.process_used(Tier::Host);
     let pressure = governor
         .reserve(
             Tier::Host,
@@ -6218,6 +6237,12 @@ fn automatic_parameter_factor_backing_is_admitted_and_refunded_before_retry() {
         before,
         "partial packing must release actual U/V backing and funding"
     );
+    assert_eq!(manager.process_used(Tier::Host), process_before);
+    assert_eq!(
+        memory.retained_bytes(),
+        0,
+        "failed packing never publishes U/V candidates"
+    );
     let binding = native
         .bind_parameter_factors(&[(
             target,
@@ -6232,7 +6257,16 @@ fn automatic_parameter_factor_backing_is_admitted_and_refunded_before_retry() {
         .unwrap();
     assert!(governor.used(Tier::Host) > before);
     drop(binding);
+    assert_eq!(governor.used(Tier::Host), before + 17);
+    assert_eq!(manager.process_used(Tier::Host), process_before + 17);
+    assert_eq!(
+        memory.retained_bytes(),
+        17,
+        "successful U/V/active owners alone are reusable"
+    );
+    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 17);
     assert_eq!(governor.used(Tier::Host), before);
+    assert_eq!(manager.process_used(Tier::Host), process_before);
 }
 
 #[test]

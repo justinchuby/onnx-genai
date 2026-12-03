@@ -2498,13 +2498,18 @@ mod lark_prefill_tests {
             greedy: true,
             ..Default::default()
         };
+        // This fixture authors a physical 32-logit row. Declare that output
+        // authority independently of sparse input IDs; None deliberately uses
+        // the conservative contiguous-prefix fallback instead.
+        let vocabulary =
+            Some(crate::pipeline::token_policy::SelectionVocabulary::fixed(32).unwrap());
         let chain = build_processor_chain(
             &options,
             Some(&tokenizer),
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
-            None,
+            vocabulary,
         )
         .unwrap();
         for (history, expected) in [
@@ -2558,7 +2563,7 @@ mod lark_prefill_tests {
                 false,
                 None,
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
-                None,
+                vocabulary,
             )
             .unwrap();
             let mut logits = [0.0; 32];
@@ -2577,26 +2582,67 @@ mod lark_prefill_tests {
             );
         }
         {
-            let (case, expected) = ("sparse", "dense");
-            let mut invalid_vocab = value.clone();
-            invalid_vocab["model"]["vocab"]
+            let mut sparse_vocab = value.clone();
+            sparse_vocab["model"]["vocab"]
                 .as_object_mut()
                 .unwrap()
                 .remove("tok28");
-            let invalid_path = scratch.path().join(format!("{case}.json"));
-            std::fs::write(&invalid_path, serde_json::to_vec(&invalid_vocab).unwrap()).unwrap();
-            let invalid_tokenizer = Tokenizer::from_file(invalid_path).unwrap();
-            let error = build_processor_chain(
+            let sparse_path = scratch.path().join("sparse.json");
+            std::fs::write(&sparse_path, serde_json::to_vec(&sparse_vocab).unwrap()).unwrap();
+            let sparse_tokenizer = Tokenizer::from_file(sparse_path).unwrap();
+            let sparse_chain = build_processor_chain(
                 &options,
-                Some(&invalid_tokenizer),
+                Some(&sparse_tokenizer),
                 false,
                 None,
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
-                None,
+                vocabulary,
             )
-            .err()
-            .expect("unsupported byte contract must be explicit");
-            assert!(format!("{error:#}").contains(expected), "{case}: {error:#}");
+            .unwrap();
+            // Positive and negated model-token terminals must keep their real
+            // IDs while the undefined row stays masked across history rewinds.
+            for (history, expected) in [
+                (vec![], Some(31)),
+                (vec![31], None),
+                (vec![31, 4], Some(31)),
+                (vec![31, 4, 31], Some(3)),
+                (vec![], Some(31)),
+            ] {
+                let mut logits = [0.0; 32];
+                sparse_chain
+                    .process(
+                        &mut logits,
+                        &ProcessorContext {
+                            generated_tokens: &history,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                let allowed = logits
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(id, score)| score.is_finite().then_some(id))
+                    .collect::<Vec<_>>();
+                assert!(
+                    !allowed.contains(&28),
+                    "undefined sparse row escaped masking"
+                );
+                if let Some(expected) = expected {
+                    assert_eq!(
+                        allowed,
+                        if expected == 3 {
+                            vec![3, 30]
+                        } else {
+                            vec![expected]
+                        }
+                    );
+                } else {
+                    assert!(allowed.contains(&4));
+                    assert!(!allowed.contains(&31));
+                    assert!(!allowed.contains(&3));
+                    assert!(!allowed.contains(&30));
+                }
+            }
         }
         let invalid_history = ProcessorContext {
             generated_tokens: &[31, 3],
@@ -2620,7 +2666,7 @@ mod lark_prefill_tests {
                 false,
                 None,
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
-                None,
+                vocabulary,
             )
             .err()
             .expect("invalid token reference");

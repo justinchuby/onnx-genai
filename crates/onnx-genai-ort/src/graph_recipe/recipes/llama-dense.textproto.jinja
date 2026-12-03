@@ -1,0 +1,193 @@
+{# Explicit GGUF topology data; all geometry comes from selected source facts.
+   Reference: ggml-org/llama.cpp b12887 src/models/llama.cpp.
+   This dense profile is one registry entry, not a generic runtime dispatch. #}
+{% set ns = metadata['general.architecture'] %}
+{% set _ = require('general.architecture', ns == 'llama', 'select the recipe declared for this architecture') %}
+{% set _ = require('general.type', metadata.get('general.type', 'model') == 'model', 'supply base model weights rather than an adapter container') %}
+{% set _ = require('attention.causal', metadata.get(ns ~ '.attention.causal', true) == true, 'select the declared noncausal attention recipe instead') %}
+{% set count = metadata[ns ~ '.block_count'] %}
+{% set hidden = metadata[ns ~ '.embedding_length'] %}
+{% set eps = metadata[ns ~ '.attention.layer_norm_rms_epsilon'] %}
+{% set heads = metadata[ns ~ '.attention.head_count'] %}
+{% set kv_heads = metadata.get(ns ~ '.attention.head_count_kv', heads) %}
+{% set rotary_base = metadata.get(ns ~ '.rope.freq_base', 10000.0) %}
+{% set rotary_scale = metadata.get(ns ~ '.rope.scaling.factor', metadata.get(ns ~ '.rope.scale_linear', 1.0)) %}
+{% set cache_dtype = policy.cache_dtype %}
+{% set _ = require(ns ~ '.block_count', count is integer and count > 0, 'supply a positive integer GGUF block count, not bool or floating geometry') %}
+{% set _ = require(ns ~ '.embedding_length', hidden is integer and hidden > 0, 'supply a positive integer GGUF embedding width, not bool or floating geometry') %}
+{% for field, value in [(ns ~ '.attention.layer_norm_rms_epsilon', eps), (ns ~ '.rope.freq_base', rotary_base), (ns ~ '.rope.scaling.factor', rotary_scale)] %}
+{% set _ = require(field, value is number and value is not boolean and value > 0, 'supply a finite positive numeric GGUF parameter, not a boolean') %}
+{% endfor %}
+{% set _ = require('expert_count', metadata.get(ns ~ '.expert_count', 0) == 0, 'select the routed-expert recipe for expert weights') %}
+{% set _ = require('rope.scaling.type', metadata.get(ns ~ '.rope.scaling.type', 'none') in ['none', 'linear'], 'select the matching declared rotary-scaling recipe') %}
+{% set _ = require('cache dtype', cache_dtype in [1, 10, 16], 'select an admitted FLOAT/FLOAT16/BFLOAT16 cache policy') %}
+{% set _ = require('attention.sliding_window', metadata.get(ns ~ '.attention.sliding_window', 0) == 0 and metadata.get(ns ~ '.attention.sliding_window_pattern', 0) == 0, 'select a recipe with an explicitly declared sliding-window mode and layer pattern') %}
+{% set _ = require('embedding geometry', tensors['token_embd.weight'].shape[1] == hidden, 'make metadata and source tensor dimensions agree') %}
+{% set _ = require('vocab_size', metadata.get(ns ~ '.vocab_size', tensors['token_embd.weight'].shape[0]) == tensors['token_embd.weight'].shape[0], 'make declared vocabulary size agree with the source embedding rows') %}
+{% set output_weight = 'output.weight' if 'output.weight' in tensors else 'token_embd.weight' %}
+{% set _ = require('head-count layer inventory', (heads is not sequence or heads | length == count) and (kv_heads is not sequence or kv_heads | length == count), 'supply one head-count entry for every declared layer or a scalar shared count') %}
+{% set _ = require('output tensor geometry', tensors['output_norm.weight'].shape == [hidden] and tensors[output_weight].shape | length == 2 and tensors[output_weight].shape[1] == hidden and tensors[output_weight].shape[0] > 0 and tensors[output_weight].shape[0] <= tensors['token_embd.weight'].shape[0], 'supply the hidden normalization vector and an output vocabulary projection whose generated IDs have admitted input embedding rows') %}
+{% set declared = namespace(names=['token_embd.weight', 'output_norm.weight', 'output.weight', 'rope_freqs.weight']) %}
+{% if 'output.weight' in tensors %}
+{% set declared.names = declared.names + ['output.bias'] %}
+{% endif %}
+{% for i in range(count) %}
+{% for role in ['attn_norm', 'ffn_norm'] %}
+{% set declared.names = declared.names + ['blk.' ~ i ~ '.' ~ role ~ '.weight'] %}
+{% endfor %}
+{% for role in ['attn_q', 'attn_k', 'attn_v', 'attn_output', 'ffn_gate', 'ffn_up', 'ffn_down'] %}
+{% set declared.names = declared.names + ['blk.' ~ i ~ '.' ~ role ~ '.weight', 'blk.' ~ i ~ '.' ~ role ~ '.bias'] %}
+{% endfor %}
+{% endfor %}
+{% for name in tensors %}
+{% set _ = require(name, name in declared.names, 'select a graph recipe that consumes this source tensor role; do not discard additional model semantics') %}
+{% endfor %}
+
+{% macro wref(name) -%}
+{{ (name if tensors[name].storage_dtype == 1 and not tensors[name].packed_format else 'decoded.' ~ name) | tojson }}
+{%- endmacro %}
+{% macro norm(input, stem, output) -%}
+node { op_type: "RMSNormalization" input: {{ input | tojson }} input: {{ wref(stem ~ '.weight') }} output: {{ output | tojson }}
+  attribute { name: "axis" type: INT i: -1 }
+  attribute { name: "epsilon" type: FLOAT f: {{ eps }} }
+}
+{%- endmacro %}
+{% macro linear(input, stem, output) -%}
+{% set _ = require(stem ~ '.bias', stem ~ '.bias' not in tensors or tensors[stem ~ '.bias'].shape == [tensors[stem ~ '.weight'].shape[0]], 'supply one bias value for each projection output feature') %}
+node { op_type: "Transpose" input: {{ wref(stem ~ '.weight') }} output: {{ ('transpose.' ~ stem) | tojson }} attribute { name: "perm" type: INTS ints: 1 ints: 0 } }
+node { op_type: "MatMul" input: {{ input | tojson }} input: {{ ('transpose.' ~ stem) | tojson }} output: {{ (output ~ '.unbiased' if stem ~ '.bias' in tensors else output) | tojson }} }
+{% if stem ~ '.bias' in tensors %}
+node { op_type: "Add" input: {{ (output ~ '.unbiased') | tojson }} input: {{ wref(stem ~ '.bias') }} output: {{ output | tojson }} }
+{% endif %}
+{%- endmacro %}
+ir_version: 11
+opset_import { version: 29 }
+producer_name: "nxrt GGUF graph recipes"
+graph {
+ name: "declared dense causal RMS/SwiGLU decoder"
+ input { name: "input_ids" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "tokens" } } } } }
+ input { name: "position_ids" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "tokens" } } } } }
+ output { name: "logits" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "tokens" } dim { dim_value: {{ tensors[output_weight].shape[0] }} } } } } }
+ output { name: "last_hidden_state" type { tensor_type { elem_type: 1 shape { dim { dim_param: "batch" } dim { dim_param: "tokens" } dim { dim_value: {{ hidden }} } } } } }
+ initializer { name: "axes.last" data_type: 7 dims: 1 int64_data: -1 }
+ initializer { name: "rotary.scale" data_type: 1 float_data: {{ rotary_scale }} }
+ node { op_type: "Cast" input: "position_ids" output: "positions.float" attribute { name: "to" type: INT i: 1 } }
+ node { op_type: "Div" input: "positions.float" input: "rotary.scale" output: "positions.scaled" }
+ node { op_type: "Unsqueeze" input: "positions.scaled" input: "axes.last" output: "positions.column" }
+ {% for name, tensor in tensors | dictsort %}
+ initializer { name: {{ name | tojson }} data_type: {{ tensor.storage_dtype }}
+   {% for dim in tensor.storage_shape %} dims: {{ dim }} {% endfor %}
+   data_location: EXTERNAL external_data { key: "length" value: {{ (tensor.bytes | string) | tojson }} }
+ }
+ {% if tensor.packed_format %}
+ node { op_type: "DequantizePacked" input: {{ name | tojson }} output: {{ ('decoded.' ~ name) | tojson }}
+   attribute { name: "format" type: STRING s: {{ tensor.packed_format | tojson }} }
+   attribute { name: "shape" type: INTS {% for dim in tensor.shape %} ints: {{ dim }} {% endfor %} }
+   attribute { name: "output_dtype" type: INT i: 1 }
+ }
+ {% elif tensor.storage_dtype != 1 %}
+ node { op_type: "Cast" input: {{ name | tojson }} output: {{ ('decoded.' ~ name) | tojson }} attribute { name: "to" type: INT i: 1 } }
+ {% endif %}
+ {% endfor %}
+ node { op_type: "Gather" input: {{ wref('token_embd.weight') }} input: "input_ids" output: "layer.0.input" attribute { name: "axis" type: INT i: 0 } }
+ {% for i in range(count) %}
+ {% set stem = 'blk.' ~ i %}
+ {% set layer = 'layer.' ~ i %}
+ {% set qh = heads[i] if heads is sequence else heads %}
+ {% set kh = kv_heads[i] if kv_heads is sequence else kv_heads %}
+ {% set _ = require(ns ~ '.attention.head_count[' ~ i ~ ']', qh is integer and qh > 0, 'supply a positive integer query-head count for this actual layer') %}
+ {% set _ = require(ns ~ '.attention.head_count_kv[' ~ i ~ ']', kh is integer and kh > 0, 'supply a positive integer KV-head count for this actual layer') %}
+ {% set qdim = exact_div(stem ~ '.query.head_size', tensors[stem ~ '.attn_q.weight'].shape[0], qh) %}
+ {% set kdim = exact_div(stem ~ '.key.head_size', tensors[stem ~ '.attn_k.weight'].shape[0], kh) %}
+ {% set vdim = exact_div(stem ~ '.value.head_size', tensors[stem ~ '.attn_v.weight'].shape[0], kh) %}
+ {% set rot = metadata.get(ns ~ '.rope.dimension_count', qdim) %}
+ {% set _ = require(ns ~ '.rope.dimension_count', rot is integer and rot > 0, 'supply a positive integer rotary width, not bool or floating geometry') %}
+ {% set _ = require(stem ~ '.attention geometry', qdim > 0 and qdim == kdim and kdim == vdim and rot == qdim and rot % 2 == 0, 'supply the complete matching full-rotary Q/K/V source geometry') %}
+ {% set half = exact_div(stem ~ '.rotary_pairs', rot, 2) %}
+ {% for field, resolved in [('key_length', kdim), ('value_length', vdim)] %}
+ {% set declared_width = metadata.get(ns ~ '.attention.' ~ field, resolved) %}
+ {% set declared_width = declared_width[i] if declared_width is sequence else declared_width %}
+ {% set _ = require(stem ~ '.attention.' ~ field, declared_width is integer and declared_width > 0 and declared_width == resolved, 'make integer declared head geometry agree with source projection dimensions') %}
+ {% endfor %}
+
+ {% for role in ['attn_q', 'attn_k', 'attn_v'] %}
+ {% set shape = tensors[stem ~ '.' ~ role ~ '.weight'].shape %}
+ {% set _ = require(stem ~ '.' ~ role ~ '.weight', shape | length == 2 and shape[1] == hidden, 'supply a matrix whose input features equal the declared embedding length') %}
+ {% endfor %}
+ {% for role in ['attn_norm', 'ffn_norm'] %}
+ {% set _ = require(stem ~ '.' ~ role ~ '.weight', tensors[stem ~ '.' ~ role ~ '.weight'].shape == [hidden], 'supply one normalization scale per declared hidden feature') %}
+ {% endfor %}
+ {% set _ = require(stem ~ '.attn_output.weight', tensors[stem ~ '.attn_output.weight'].shape == [hidden, checked_mul(stem ~ '.attention output features', qh, vdim)], 'make attention projection input match concatenated value heads and output match the residual hidden width') %}
+ {% set ff = tensors[stem ~ '.ffn_gate.weight'].shape[0] %}
+ {% set declared_ff = metadata.get(ns ~ '.feed_forward_length', ff) %}
+ {% set declared_ff = declared_ff[i] if declared_ff is sequence else declared_ff %}
+ {% set _ = require(stem ~ '.feed_forward_length', declared_ff is integer and declared_ff > 0 and declared_ff == ff, 'make integer declared feed-forward geometry agree with gate/up source projection dimensions') %}
+
+ {% set _ = require(stem ~ '.feed-forward geometry', ff > 0 and tensors[stem ~ '.ffn_gate.weight'].shape == [ff, hidden] and tensors[stem ~ '.ffn_up.weight'].shape == [ff, hidden] and tensors[stem ~ '.ffn_down.weight'].shape == [hidden, ff], 'supply matching gate/up projection widths and a down projection back to the residual hidden width') %}
+
+ {% set _ = require(stem ~ '.grouped heads', qh >= kh and qh % kh == 0, 'supply an integral query-to-KV head grouping') %}
+ {% for kind in ['key', 'value'] %}
+ input { name: {{ ('past_key_values.' ~ i ~ '.' ~ kind) | tojson }} type { tensor_type { elem_type: {{ cache_dtype }} shape { dim { dim_param: "batch" } dim { dim_value: {{ kh }} } dim { dim_param: "past_tokens" } dim { dim_value: {{ kdim if kind == 'key' else vdim }} } } } } }
+ output { name: {{ ('present.' ~ i ~ '.' ~ kind) | tojson }} type { tensor_type { elem_type: {{ cache_dtype }} shape { dim { dim_param: "batch" } dim { dim_value: {{ kh }} } dim { dim_param: "total_tokens" } dim { dim_value: {{ kdim if kind == 'key' else vdim }} } } } } }
+ {% endfor %}
+ initializer { name: {{ (layer ~ '.inverse_frequencies') | tojson }} data_type: 1 dims: {{ half }}
+ {% for frequency in range(half) %} float_data: {{ rotary_base ** (-2.0 * frequency / rot) }} {% endfor %}
+ }
+ {% if 'rope_freqs.weight' in tensors %}
+ {% set _ = require(stem ~ '.rope_freqs.weight', tensors['rope_freqs.weight'].shape == [half], 'supply one frequency factor for every rotary pair in each consuming layer') %}
+ node { op_type: "Div" input: {{ (layer ~ '.inverse_frequencies') | tojson }} input: {{ wref('rope_freqs.weight') }} output: {{ (layer ~ '.factored_frequencies') | tojson }} }
+ {% endif %}
+ node { op_type: "Mul" input: "positions.column" input: {{ (layer ~ ('.factored_frequencies' if 'rope_freqs.weight' in tensors else '.inverse_frequencies')) | tojson }} output: {{ (layer ~ '.angles') | tojson }} }
+ node { op_type: "Cos" input: {{ (layer ~ '.angles') | tojson }} output: {{ (layer ~ '.cos') | tojson }} }
+ node { op_type: "Sin" input: {{ (layer ~ '.angles') | tojson }} output: {{ (layer ~ '.sin') | tojson }} }
+ {{ norm(layer ~ '.input', stem ~ '.attn_norm', layer ~ '.normalized') }}
+ {% for kind in ['q', 'k', 'v'] %}
+ {{ linear(layer ~ '.normalized', stem ~ '.attn_' ~ kind, layer ~ '.' ~ kind) }}
+ {% endfor %}
+ {% for kind, nh in [('q', qh), ('k', kh)] %}
+ node { op_type: "RotaryEmbedding" input: {{ (layer ~ '.' ~ kind) | tojson }} input: {{ (layer ~ '.cos') | tojson }} input: {{ (layer ~ '.sin') | tojson }} output: {{ (layer ~ '.' ~ kind ~ '.rotated') | tojson }}
+   attribute { name: "num_heads" type: INT i: {{ nh }} }
+   attribute { name: "rotary_embedding_dim" type: INT i: {{ rot }} }
+   attribute { name: "interleaved" type: INT i: 1 }
+ }
+ {% endfor %}
+ {% for kind, current in [('key', layer ~ '.k.rotated'), ('value', layer ~ '.v')] %}
+ {% if cache_dtype != 1 %}
+ node { op_type: "Cast" input: {{ current | tojson }} output: {{ (layer ~ '.' ~ kind ~ '.stored') | tojson }} attribute { name: "to" type: INT i: {{ cache_dtype }} } }
+ node { op_type: "Cast" input: {{ (layer ~ '.' ~ kind ~ '.stored') | tojson }} output: {{ (layer ~ '.' ~ kind ~ '.compute') | tojson }} attribute { name: "to" type: INT i: 1 } }
+ node { op_type: "Cast" input: {{ ('past_key_values.' ~ i ~ '.' ~ kind) | tojson }} output: {{ (layer ~ '.past.' ~ kind) | tojson }} attribute { name: "to" type: INT i: 1 } }
+ {% endif %}
+ {% endfor %}
+ node { op_type: "Attention" input: {{ (layer ~ '.q.rotated') | tojson }}
+   input: {{ (layer ~ '.key.compute' if cache_dtype != 1 else layer ~ '.k.rotated') | tojson }}
+   input: {{ (layer ~ '.value.compute' if cache_dtype != 1 else layer ~ '.v') | tojson }} input: ""
+   input: {{ (layer ~ '.past.key' if cache_dtype != 1 else 'past_key_values.' ~ i ~ '.key') | tojson }}
+   input: {{ (layer ~ '.past.value' if cache_dtype != 1 else 'past_key_values.' ~ i ~ '.value') | tojson }}
+   output: {{ (layer ~ '.attention') | tojson }}
+   output: {{ (layer ~ '.present.key' if cache_dtype != 1 else 'present.' ~ i ~ '.key') | tojson }}
+   output: {{ (layer ~ '.present.value' if cache_dtype != 1 else 'present.' ~ i ~ '.value') | tojson }}
+   attribute { name: "is_causal" type: INT i: 1 }
+   attribute { name: "q_num_heads" type: INT i: {{ qh }} }
+   attribute { name: "kv_num_heads" type: INT i: {{ kh }} }
+   {% if metadata.get(ns ~ '.attention.scale', 0) != 0 %}
+   attribute { name: "scale" type: FLOAT f: {{ metadata[ns ~ '.attention.scale'] }} }
+   {% endif %}
+ }
+ {% if cache_dtype != 1 %}
+ {% for kind in ['key', 'value'] %}
+ node { op_type: "Cast" input: {{ (layer ~ '.present.' ~ kind) | tojson }} output: {{ ('present.' ~ i ~ '.' ~ kind) | tojson }} attribute { name: "to" type: INT i: {{ cache_dtype }} } }
+ {% endfor %}
+ {% endif %}
+ {{ linear(layer ~ '.attention', stem ~ '.attn_output', layer ~ '.attention.output') }}
+ node { op_type: "Add" input: {{ (layer ~ '.input') | tojson }} input: {{ (layer ~ '.attention.output') | tojson }} output: {{ (layer ~ '.residual') | tojson }} }
+ {{ norm(layer ~ '.residual', stem ~ '.ffn_norm', layer ~ '.ffn.normalized') }}
+ {{ linear(layer ~ '.ffn.normalized', stem ~ '.ffn_gate', layer ~ '.ffn.gate') }}
+ {{ linear(layer ~ '.ffn.normalized', stem ~ '.ffn_up', layer ~ '.ffn.up') }}
+ node { op_type: "Swish" input: {{ (layer ~ '.ffn.gate') | tojson }} output: {{ (layer ~ '.ffn.activated') | tojson }} }
+ node { op_type: "Mul" input: {{ (layer ~ '.ffn.activated') | tojson }} input: {{ (layer ~ '.ffn.up') | tojson }} output: {{ (layer ~ '.ffn.product') | tojson }} }
+ {{ linear(layer ~ '.ffn.product', stem ~ '.ffn_down', layer ~ '.ffn.output') }}
+ node { op_type: "Add" input: {{ (layer ~ '.residual') | tojson }} input: {{ (layer ~ '.ffn.output') | tojson }} output: {{ ('layer.' ~ (i + 1) ~ '.input') | tojson }} }
+ {% endfor %}
+ {{ norm('layer.' ~ count ~ '.input', 'output_norm', 'last_hidden_state') }}
+ {{ linear('last_hidden_state', output_weight[:-7], 'logits') }}
+}
