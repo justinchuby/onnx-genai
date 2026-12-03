@@ -10,7 +10,7 @@ use onnx_runtime_ir::{DeviceId, DeviceType, ViewElementRange};
 use std::{ffi::c_void, ptr};
 
 pub const API_NAME: &[u8] = b"nxrt.input_backing";
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 
 #[repr(C)]
 pub struct NxrtOwnedInputBacking {
@@ -57,6 +57,8 @@ pub struct NxrtInputBackingApi {
         *const NxrtOwnedInputBacking,
         *mut u32,
     ) -> ort::OrtStatusPtr,
+    pub invalidate_context_input:
+        unsafe extern "C" fn(*const ort::OrtKernelContext, usize) -> ort::OrtStatusPtr,
     pub release: unsafe extern "C" fn(*mut NxrtOwnedInputBacking) -> ort::OrtStatusPtr,
 }
 static API: NxrtInputBackingApi = NxrtInputBackingApi {
@@ -66,6 +68,7 @@ static API: NxrtInputBackingApi = NxrtInputBackingApi {
     retain_context_input,
     owned_info,
     same_context_input,
+    invalidate_context_input,
     release,
 };
 pub(super) fn api_ptr() -> *const c_void {
@@ -104,12 +107,19 @@ struct CheckedInput<'a> {
     backing: &'a dyn RetainedInputBacking,
     info: NxrtInputBackingInfo,
 }
+fn require_completion(backing: &dyn RetainedInputBacking) -> Result<(), String> {
+    if !backing.completion_is_valid() {
+        return Err("original input backing is quarantined because device completion could not be proven; allocate a replacement binding and recreate the failed provider before accessing its storage".into());
+    }
+    Ok(())
+}
 /// Never dereference tensor bytes. Validate CURRENT public descriptor fields;
 /// attachment alone cannot certify a later changed pointer/shape/device.
 fn checked_input<'a>(input: &TensorView<'a>) -> Result<Option<CheckedInput<'a>>, String> {
     let Some(backing) = input.retained_backing() else {
         return Ok(None);
     };
+    require_completion(backing)?;
     input.validate().map_err(|error| error.to_string())?;
     if input.device != backing.device() {
         return Err(format!(
@@ -273,8 +283,10 @@ unsafe extern "C" fn owned_info(
         if value.is_null() {
             return Err("owned input is null; supply an unreleased input backing handle".into());
         }
+        let owner = unsafe { &*value.cast::<OwnedInput>() };
+        require_completion(owner.backing.as_ref())?;
         unsafe {
-            *out = (*value.cast::<OwnedInput>()).info;
+            *out = owner.info;
         }
         Ok(())
     })
@@ -296,14 +308,33 @@ unsafe extern "C" fn same_context_input(
             return Err("owned input is null; compare with a live retained handle from this host API instance".into());
         }
         let (_, input) = unsafe { context_input(context, index)? };
-        if let Some(input) = checked_input(input)? {
-            let owner = unsafe { &*value.cast::<OwnedInput>() };
-            unsafe {
-                *out = u32::from(
-                    input.backing.identity() == owner.backing.identity()
-                        && input.backing.device() == owner.backing.device(),
-                );
-            }
+        let owner = unsafe { &*value.cast::<OwnedInput>() };
+        let same = checked_input(input)?.is_some_and(|input| {
+            input.backing.identity() == owner.backing.identity()
+                && input.backing.device() == owner.backing.device()
+        });
+        // A HIT already checked this exact original owner's shared state.
+        // A different/missing current capability must not turn a quarantined
+        // retained handle into an ordinary miss that consumers can retry.
+        if !same {
+            require_completion(owner.backing.as_ref())?;
+        }
+        unsafe {
+            *out = u32::from(same);
+        }
+        Ok(())
+    })
+}
+unsafe extern "C" fn invalidate_context_input(
+    context: *const ort::OrtKernelContext,
+    index: usize,
+) -> ort::OrtStatusPtr {
+    boundary("invalidate_context_input", || {
+        let (_, input) = unsafe { context_input(context, index)? };
+        // Failure may involve malformed current geometry. Revoke the actual
+        // registered owner without trying to certify that offending view.
+        if let Some(backing) = input.retained_backing() {
+            backing.invalidate_completion();
         }
         Ok(())
     })

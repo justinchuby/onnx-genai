@@ -37,7 +37,7 @@ These queries neither clone an owner nor request quota. Only an explicit cold
 that a publicly mutable view descriptor is valid: a native export boundary must
 still check the current device, range and layout against its source owner.
 
-The C ABI `nxrt.input_backing` table exports this allocation-lifetime capability
+The C ABI `nxrt.input_backing` v2 table exports this allocation-lifetime capability
 independently of resource envelopes and immutable source certification. It checks
 the current device, pointer, offset and signed/packed strided extent before info
 or retain. A native cache compares its retained owner with the current input via
@@ -45,8 +45,8 @@ or retain. A native cache compares its retained owner with the current input via
 match exact layout and partition handles by the actual host API table instance.
 The owned handle stores the original owner and geometry snapshot plus an
 independent callback code pin, never a Plan/Runtime pin. Ordinary queries do not
-clone ownership or request quota. The MLX persistent mutable input consumer is
-still pending; this host ABI alone does not prove GPU completion or access safety.
+clone ownership or request quota. The companion MLX EP must be built against
+the same v2 SDK; the host ABI alone does not prove GPU completion or access safety.
 
 ## Separate lifetime from access
 
@@ -62,6 +62,45 @@ would allocate and copy on subsequent tokens.
 
 Keep the owner generic, keep aliases explicitly read-only, and express mutable
 access in the binding/invocation that holds the exclusive access authority.
+
+## Unproven completion permanently revokes the original owner
+
+`RetainedInputBacking::invalidate_completion()` invalidates the same original
+owner shared by every retained handle. The state is permanent: retaining again,
+changing logical shape, replacing a native cache entry, or a later successful
+synchronization cannot restore access. Final release preserves the original
+allocation and funding in quarantine rather than returning it to an idle cache.
+
+The v2 `invalidate_context_input` callback selects the actual positional owner
+without validating the failing view's shape or extent. A valid invocation-only
+input has no registered owner to revoke and is a no-op. An invalid context/index
+is an error. Call it for every possibly used input after completion cannot be
+proven; a malformed descriptor must not prevent revoking its real owner.
+Info, retain, equality and retained-handle info queries reject invalidated owners
+with a diagnostic. Consumers must propagate that error, not treat it as an
+unsupported wrap and read the bytes through a copy fallback.
+
+Device bindings reject safe reads, writes, snapshot/restore, argmax, token writes,
+re-registration and execution submission after invalidation. Mapping edits remain
+disabled after export. The guard borrows the owner and reads its shared atomic;
+it never clones the owner or requests quota. Unsafe raw-pointer users retain
+responsibility for their own accesses.
+
+The native consumer must still join outstanding work on every error/panic before
+returning Compute. If that join fails, it must revoke all registered original
+inputs and permanently refuse further execution of that compiled state. This
+revocation does not establish completion for unregistered storage, and it does
+not replace native Data/buffer retention through actual device completion.
+Native integration requires the failure-path Metal regressions below; Rust-only
+owner and ABI tests cannot establish that device contract.
+
+The MLX companion separates physical storage completion ownership from `Data`
+alias uniqueness. Completion retains the original storage, deleter and allocator
+origin without creating an array alias that disables donation. A later command
+buffer still keeps storage live when its original allocation epoch has completed.
+All C++ consumers, including mlx-c, must use the same rebuilt SDK after this
+storage-layout change. Fresh storage ownership adds metadata allocation work;
+zero new quota requests is not a claim of zero latency cost.
 
 ## Cold export boundary
 
@@ -143,6 +182,16 @@ instead of using an outstanding-view count or a quota-scope pin as its substitut
 - When the provider caches released allocations, trim funded idle storage before
   requiring ledger/process usage to reach zero.
 - Preserve Sequence copy-on-write and foreign import-guard release ordering.
+- Inject an error and a panic after GPU encoding, before the ordinary wait; prove
+  Compute waits for a blocked GPU read in scoped and registered-unscoped runs.
+- Refuse every safe binding access and later compiled execution after an injected
+  failed join; retain the exact original charge in quarantine.
+- Retain physical storage before a primitive can throw, including without a
+  resource envelope; completion retention must not create a semantic Data alias.
+- Prove a real next GPU primitive reuses the same pending output buffer and
+  produces the correct result; donation eligibility alone is insufficient.
+- Keep real Data aliases non-donatable and delay original-epoch release until
+  the last later storage lease retires.
 
 The shared immutable initializer test in `executor/resources_tests.rs` already
 proves same-scope reuse and distinct-domain retirement with actual Metal runs and

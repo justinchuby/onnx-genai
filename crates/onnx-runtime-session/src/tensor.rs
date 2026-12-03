@@ -139,6 +139,27 @@ struct BindingRetirement {
 pub struct PersistentInputBacking(Arc<TensorBackingOwner>);
 
 impl PersistentInputBacking {
+    /// Permanently quarantine this original allocation after device completion
+    /// cannot be proven. Every clone observes the same state; retaining or
+    /// reshaping the binding cannot authorize access again.
+    pub fn invalidate_completion(&self) {
+        self.0
+            .binding_retirement
+            .as_ref()
+            .expect("persistent backing has binding retirement state")
+            .release_allowed
+            .store(false, Ordering::Release);
+    }
+
+    pub fn completion_is_valid(&self) -> bool {
+        self.0
+            .binding_retirement
+            .as_ref()
+            .expect("persistent backing has binding retirement state")
+            .release_allowed
+            .load(Ordering::Acquire)
+    }
+
     pub fn identity(&self) -> onnx_runtime_memory_api::AllocationIdentity {
         self.0
             .buffer()
@@ -175,6 +196,12 @@ unsafe impl onnx_runtime_ep_api::RetainedInputBacking for PersistentInputBacking
     }
     fn len(&self) -> usize {
         self.len()
+    }
+    fn completion_is_valid(&self) -> bool {
+        self.completion_is_valid()
+    }
+    fn invalidate_completion(&self) {
+        self.invalidate_completion();
     }
     fn retain(&self) -> Box<dyn onnx_runtime_ep_api::RetainedInputBacking> {
         Box::new(self.clone())
@@ -704,6 +731,7 @@ impl DeviceIoBinding {
     /// Mapping changes remain disabled after export. Later invocation access
     /// still requires the binding's normal exclusive/synchronous protocol.
     pub fn retain_input_backing(&mut self) -> Result<PersistentInputBacking> {
+        self.require_usable()?;
         if let Some(owner) = &self.retained_owner {
             return Ok(owner.clone());
         }
@@ -767,7 +795,23 @@ impl DeviceIoBinding {
             .map(|owner| owner as &dyn onnx_runtime_ep_api::RetainedInputBacking)
     }
 
+    /// Reject access to an original owner whose last device completion failed.
+    pub(crate) fn require_usable(&self) -> Result<()> {
+        if self
+            .retained_owner
+            .as_ref()
+            .is_some_and(|owner| !owner.completion_is_valid())
+        {
+            return Err(SessionError::ExternalBuffer {
+                binding: self.input_name.clone(),
+                reason: "original backing is quarantined because device completion could not be proven; allocate a replacement binding and recreate the failed provider before reusing its storage".into(),
+            });
+        }
+        Ok(())
+    }
+
     fn require_mutable_mapping(&self) -> Result<()> {
+        self.require_usable()?;
         if self.retained_owner.is_some() {
             return Err(SessionError::ExternalBuffer {
                 binding: self.input_name.clone(),
@@ -1024,6 +1068,7 @@ impl DeviceIoBinding {
     /// destructive recurrent/conv state before a speculative verify overwrites
     /// it. `scratch` must be owned by the same EP and hold at least `bytes`.
     pub fn snapshot_device_into(&self, scratch: &mut DeviceBuffer, bytes: usize) -> Result<()> {
+        self.require_usable()?;
         let buffer = self.buffer();
         if bytes > buffer.len() {
             return Err(SessionError::ExternalBuffer {
@@ -1044,6 +1089,7 @@ impl DeviceIoBinding {
     /// leaves the binding shape unchanged so it never invalidates a captured
     /// decode graph.
     pub fn restore_device_from(&mut self, scratch: &DeviceBuffer, bytes: usize) -> Result<()> {
+        self.require_usable()?;
         let buffer = self
             .buffer
             .as_mut()
@@ -1067,6 +1113,7 @@ impl DeviceIoBinding {
     }
 
     pub fn write_bytes(&mut self, byte_offset: usize, bytes: &[u8]) -> Result<()> {
+        self.require_usable()?;
         let buffer = self
             .buffer
             .as_mut()
@@ -1079,12 +1126,14 @@ impl DeviceIoBinding {
     }
 
     pub fn read_bytes(&mut self) -> Result<Vec<u8>> {
+        self.require_usable()?;
         let mut bytes = vec![0; self.buffer().len()];
         self.read_bytes_into(&mut bytes)?;
         Ok(bytes)
     }
 
     pub fn read_bytes_into(&mut self, bytes: &mut [u8]) -> Result<()> {
+        self.require_usable()?;
         if bytes.is_empty() {
             self.allocator.sync()?;
         } else {
@@ -1114,6 +1163,7 @@ impl DeviceIoBinding {
     }
 
     fn validate_read_range(&self, byte_offset: usize, byte_len: usize) -> Result<()> {
+        self.require_usable()?;
         let end =
             byte_offset
                 .checked_add(byte_len)
@@ -1204,6 +1254,8 @@ impl DeviceIoBinding {
         result: &mut DeviceIoBinding,
         tie_break: onnx_runtime_ep_api::ArgmaxTieBreak,
     ) -> Result<()> {
+        self.require_usable()?;
+        result.require_usable()?;
         if !matches!(
             self.dtype,
             DataType::Float32 | DataType::Float16 | DataType::BFloat16
@@ -1250,24 +1302,26 @@ impl DeviceIoBinding {
         mask_len: usize,
         step: u32,
     ) -> Result<()> {
-        if self.dtype != DataType::Uint32 || scratch.dtype != DataType::Uint32 {
-            return Err(SessionError::Internal(format!(
-                "device token writer requires u32 result/scratch, got {:?} and {:?}",
-                self.dtype, scratch.dtype
-            )));
-        }
+        self.require_usable()?;
         let write_position = position_ids.is_some();
         // When the model has no persistent position_ids binding (position is
         // derived from the mask), reuse input_ids as a harmless stand-in buffer
         // and gate the position write off in the kernel.
         let position_binding = position_ids.unwrap_or(input_ids);
         for binding in [input_ids, position_binding, attention_mask, scratch] {
+            binding.require_usable()?;
             if !Arc::ptr_eq(&self.allocator, &binding.allocator) {
                 return Err(SessionError::Internal(
                     "device token writer bindings must belong to the same execution provider"
                         .into(),
                 ));
             }
+        }
+        if self.dtype != DataType::Uint32 || scratch.dtype != DataType::Uint32 {
+            return Err(SessionError::Internal(format!(
+                "device token writer requires u32 result/scratch, got {:?} and {:?}",
+                self.dtype, scratch.dtype
+            )));
         }
         Ok(self.allocator.device_token_writer(
             self.buffer(),

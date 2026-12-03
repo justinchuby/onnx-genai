@@ -10,7 +10,7 @@ use onnx_runtime_memory_governor::{
 };
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 struct Books {
@@ -40,6 +40,7 @@ impl MemoryGovernor for Books {
 }
 struct Allocation {
     owner: Option<ManagedAllocation>,
+    completion_valid: AtomicBool,
 }
 impl std::fmt::Debug for Allocation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -53,6 +54,10 @@ impl std::fmt::Debug for Allocation {
 }
 impl Drop for Allocation {
     fn drop(&mut self) {
+        if !self.completion_valid.load(Ordering::Acquire) {
+            drop(self.owner.take());
+            return;
+        }
         assert!(
             self.owner
                 .take()
@@ -80,6 +85,12 @@ unsafe impl RetainedInputBacking for Backing {
     }
     fn len(&self) -> usize {
         self.0.owner.as_ref().unwrap().len()
+    }
+    fn completion_is_valid(&self) -> bool {
+        self.0.completion_valid.load(Ordering::Acquire)
+    }
+    fn invalidate_completion(&self) {
+        self.0.completion_valid.store(false, Ordering::Release);
     }
     fn retain(&self) -> Box<dyn RetainedInputBacking> {
         Box::new(self.clone())
@@ -135,6 +146,7 @@ fn fixture() -> (Backing, Arc<Books>, ProcessMemoryManager) {
     (
         Backing(Arc::new(Allocation {
             owner: Some(allocation),
+            completion_valid: AtomicBool::new(true),
         })),
         books,
         manager,
@@ -350,6 +362,7 @@ fn equality_checks_original_owner_and_missing_or_invalid_inputs_fail_closed() {
         let mut info = empty_info();
         check((API.context_input_info)(raw, 3, &mut info));
         assert_eq!(info.present, 0);
+        check((API.invalidate_context_input)(raw, 3));
         let mut missing = std::ptr::NonNull::<NxrtOwnedInputBacking>::dangling().as_ptr();
         assert!(
             message((API.retain_context_input)(raw, 3, &mut missing))
@@ -394,7 +407,11 @@ fn input_lifetime_namespace_rejects_unknown_versions_without_affecting_resources
     // SAFETY: all names and output pointers are live; negotiation clears output
     // before reporting unsupported names/versions and never reads a context.
     unsafe {
-        for (name, version) in [(c"nxrt.input_backing", 2), (c"nxrt.unknown", 1)] {
+        for (name, version) in [
+            (c"nxrt.input_backing", API_VERSION + 1),
+            (c"nxrt.input_backing", API_VERSION - 1),
+            (c"nxrt.unknown", 1),
+        ] {
             let mut table = std::ptr::NonNull::<c_void>::dangling()
                 .as_ptr()
                 .cast_const();
@@ -438,4 +455,65 @@ fn input_lifetime_namespace_rejects_unknown_versions_without_affecting_resources
             super::super::resources::RESOURCE_API_VERSION
         );
     }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "requires native callback code residency")]
+fn invalidation_targets_original_owner_even_when_current_geometry_is_invalid() {
+    let (backing, books, manager) = fixture();
+    let inputs = [view(&backing, DataType::Uint8, &[4], &[1], 0)];
+    let mut context = HostKernelContext::new(&inputs, &mut []).unwrap();
+    let image = super::super::code::NativeCodeImage::current_process();
+    context.native_code = Some(&image);
+    let raw = (&context as *const HostKernelContext).cast();
+    let mut retained = ptr::null_mut();
+    // SAFETY: all ABI arguments refer to this fixture's live typed owners.
+    unsafe {
+        check(retain_context_input(raw, 0, &mut retained));
+    }
+    drop(context);
+    let mut invalid = inputs[0];
+    invalid.shape = &[65];
+    let broken = [invalid];
+    let context = HostKernelContext::new(&broken, &mut []).unwrap();
+    let raw = (&context as *const HostKernelContext).cast();
+    unsafe {
+        check(invalidate_context_input(raw, 0));
+        check(invalidate_context_input(raw, 0));
+        let mut info = empty_info();
+        assert!(message(context_input_info(raw, 0, &mut info)).contains("quarantined"));
+        assert_eq!(info.present, 0);
+        assert!(message(owned_info(retained, &mut info)).contains("quarantined"));
+        let mut same = 1;
+        assert!(message(same_context_input(raw, 0, retained, &mut same)).contains("quarantined"));
+        assert_eq!(same, 0);
+        let mut rejected = ptr::null_mut();
+        assert!(message(retain_context_input(raw, 0, &mut rejected)).contains("quarantined"));
+        assert!(rejected.is_null());
+        assert!(message(invalidate_context_input(raw, 1)).contains("input index 1"));
+        let (other, _, _) = fixture();
+        for current in [
+            view(&other, DataType::Uint8, &[4], &[1], 0),
+            view(&other, DataType::Uint8, &[4], &[1], 0).with_retained_backing(None),
+        ] {
+            let inputs = [current];
+            let next = HostKernelContext::new(&inputs, &mut []).unwrap();
+            let raw = (&next as *const HostKernelContext).cast();
+            let mut same = 1;
+            assert!(
+                message(same_context_input(raw, 0, retained, &mut same)).contains("quarantined")
+            );
+            assert_eq!(
+                same, 0,
+                "a poisoned cached owner cannot become an ordinary miss"
+            );
+        }
+        check(release(retained));
+    }
+    assert!(!backing.completion_is_valid());
+    assert_eq!(books.reserves.load(Ordering::SeqCst), 1);
+    drop(context);
+    drop(backing);
+    assert_eq!(books.used(Tier::Host), 64);
+    assert_eq!(manager.process_used(Tier::Host), 64);
 }

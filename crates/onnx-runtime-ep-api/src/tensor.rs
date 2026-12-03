@@ -60,6 +60,8 @@ pub struct ExternalMmapRegion {
 /// context until the final retained handle is dropped. `retain` must extend that
 /// same ownership, never manufacture a replacement or merely pin a quota token.
 /// Physical backing must remain unchanged for the entire retained lifetime.
+/// Handles reporting the same complete allocation identity and device must
+/// share the same original owner and permanent completion-invalidation state.
 /// Query methods must not allocate, clone ownership or issue quota requests.
 /// Consumers must validate the CURRENT view against this extent before export:
 /// public TensorView fields may have changed since attachment.
@@ -71,6 +73,12 @@ pub unsafe trait RetainedInputBacking: std::fmt::Debug + Send + Sync {
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// Whether device completion still permits access to this original owner.
+    fn completion_is_valid(&self) -> bool;
+    /// Permanently revoke access after device completion could not be proven.
+    /// Every retained clone must observe this state and final release must keep
+    /// the original allocation and its funding quarantined.
+    fn invalidate_completion(&self);
     /// Cold cache installation/replacement only. Queries borrow this handle.
     fn retain(&self) -> Box<dyn RetainedInputBacking>;
 }
