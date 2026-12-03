@@ -483,11 +483,13 @@ impl NativeEagleExecutor {
         }
         let snapshot = physical.session.import_past_snapshot(cache_len, tensors)?;
         // The cache envelope immediately owns its original metadata grant.
-        let owner = Rc::new(EagleCacheMapOwner {
-            backing: snapshot.clone(),
-            _descriptors: map_grant,
-            _portable_metadata: Some(inventory.metadata.clone()),
-        });
+        let owner = EagleRc::new(
+            map_grant,
+            EagleCacheMapOwner {
+                backing: snapshot.clone(),
+                _portable_metadata: Some(inventory.metadata.clone()),
+            },
+        )?;
         let cache = OwnedEagleCache { snapshot, owner };
         let mut scalar = [0u8; 4];
         for values in [&mut history_values, &mut anchor_values] {
@@ -511,51 +513,53 @@ impl NativeEagleExecutor {
                 .starts_with(anchor_values.as_slice()),
             "Native EAGLE imported anchor is not a prefix of its actual materialized history; restore the matching complete target/proposer frame"
         );
-        let state = NativeEagleState(Rc::new(EagleBoundary {
-            origin: physical.origin.clone(),
-            artifact: Some(artifact),
-            graph,
-            cache,
-            history: TokenIds::from_read_array(
-                history_values.publish(),
-                publication.clone(),
-                &physical.scope,
-            )?,
-            anchor: TokenIds::from_read_array(
-                anchor_values.publish(),
-                publication.clone(),
-                &physical.scope,
-            )?,
-            fused: fused_values
-                .map(|x| {
-                    crate::native_file_publication::NativeFileShared::imported(
-                        x.publish(),
-                        publication.clone(),
-                        &physical.scope,
-                    )
-                })
-                .transpose()?,
-            recycled: recycled_values
-                .map(|x| {
-                    crate::native_file_publication::NativeFileShared::imported(
-                        x.publish(),
-                        publication.clone(),
-                        &physical.scope,
-                    )
-                })
-                .transpose()?,
-            logits: logits_values
-                .map(|x| {
-                    crate::native_file_publication::NativeFileShared::imported(
-                        x.publish(),
-                        publication.clone(),
-                        &physical.scope,
-                    )
-                })
-                .transpose()?,
-            _descriptors: descriptors,
-            _portable_metadata: Some(inventory.metadata.clone()),
-        }));
+        let state = NativeEagleState(EagleRc::new(
+            descriptors,
+            EagleBoundary {
+                origin: physical.origin.clone(),
+                artifact: Some(artifact),
+                graph,
+                cache,
+                history: TokenIds::from_read_array(
+                    history_values.publish(),
+                    publication.clone(),
+                    &physical.scope,
+                )?,
+                anchor: TokenIds::from_read_array(
+                    anchor_values.publish(),
+                    publication.clone(),
+                    &physical.scope,
+                )?,
+                fused: fused_values
+                    .map(|x| {
+                        crate::native_file_publication::NativeFileShared::imported(
+                            x.publish(),
+                            publication.clone(),
+                            &physical.scope,
+                        )
+                    })
+                    .transpose()?,
+                recycled: recycled_values
+                    .map(|x| {
+                        crate::native_file_publication::NativeFileShared::imported(
+                            x.publish(),
+                            publication.clone(),
+                            &physical.scope,
+                        )
+                    })
+                    .transpose()?,
+                logits: logits_values
+                    .map(|x| {
+                        crate::native_file_publication::NativeFileShared::imported(
+                            x.publish(),
+                            publication.clone(),
+                            &physical.scope,
+                        )
+                    })
+                    .transpose()?,
+                _portable_metadata: Some(inventory.metadata.clone()),
+            },
+        )?);
         physical.validate(&state)?;
         Ok(state)
     }
