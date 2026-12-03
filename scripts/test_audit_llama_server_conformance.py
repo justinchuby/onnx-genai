@@ -24,7 +24,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(len(validated["routes"]), 55)
         self.assertEqual(len(validated["acceptance"]), 9)
         self.assertEqual(
-            sum(row["scope"] == "external_harness" for row in validated["routes"]), 4
+            sum(row["scope"] == "external_harness" for row in validated["routes"]), 3
         )
         report = audit.render(validated)
         self.assertIn("not fresh passing results", report)

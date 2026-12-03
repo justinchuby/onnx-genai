@@ -12,6 +12,16 @@ Original buffers, shapes, views, kernel bindings, cache and workspace containers
 are preserved by ownership moves. Immutable initializer aliases retain their
 actual inline data or admitted external mapping, not an unrelated model catalog.
 
+Cold symbolic sessions need no warmup execution. At the sealed initial,
+unfinalized artifact epoch, a synchronous Host boundary only synchronizes
+initializer work when no execution validation receipt exists. The first actual
+run still resolves shapes and must complete the canonical artifact readiness
+gate before dispatch. Pending, failed and later epochs do not use this cold
+boundary. Missing or invalid ordinary inputs are rejected before a default
+execution validation receipt is issued, so the same cold session remains
+retryable and its original input error is preserved. Caller-owned binding
+submissions retain their existing validation protocol.
+
 Only an explicitly synchronous Host provider and known fixed-width tensor
 storage are supported. Packed fixed-width types use their bit width. Variable-
 width runtime tensors, nested/container/shared-element owners, captured or

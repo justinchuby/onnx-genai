@@ -16,9 +16,9 @@ REPORT = ROOT / "docs/LLAMA_CPP_ENDPOINT_MATRIX.md"
 # Tool execution and MCP transport belong to the external harness. Keep their
 # upstream contracts visible without counting this deliberate boundary as a gap.
 EXTERNAL_HARNESS = {
-    (method, path)
-    for method in ("GET", "POST")
-    for path in ("/tools", "/cors-proxy")
+    ("POST", "/tools"),
+    ("GET", "/cors-proxy"),
+    ("POST", "/cors-proxy"),
 }
 
 

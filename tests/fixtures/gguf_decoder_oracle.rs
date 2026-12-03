@@ -1,0 +1,194 @@
+// Independent authored scalar GGUF decoder oracle shared by production-route tests.
+use std::collections::BTreeMap;
+mod wire {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/build_gguf_lora.rs"
+    ));
+}
+pub struct Fixture {
+    pub hidden: usize,
+    pub vocab: usize,
+    pub head_dims: Vec<usize>,
+    pub weights: BTreeMap<String, Vec<f32>>,
+    pub wire: Vec<wire::Tensor>,
+}
+impl Fixture {
+    pub fn new(hidden: usize, head_dims: Vec<usize>) -> Self {
+        Self::with_vocab(hidden, head_dims, 7)
+    }
+    pub fn with_vocab(hidden: usize, head_dims: Vec<usize>, vocab: usize) -> Self {
+        let mut f = Self {
+            hidden,
+            vocab,
+            head_dims,
+            weights: BTreeMap::new(),
+            wire: vec![],
+        };
+        f.add("token_embd.weight".into(), &[f.vocab, f.hidden], false);
+        f.add("output.weight".into(), &[f.vocab, f.hidden], false);
+        f.add("output_norm.weight".into(), &[f.hidden], true);
+        for i in 0..f.head_dims.len() {
+            let d = f.head_dims[i];
+            for role in ["attn_norm", "ffn_norm"] {
+                f.add(format!("blk.{i}.{role}.weight"), &[f.hidden], true);
+            }
+            for (role, rows, cols) in [
+                ("attn_q", f.hidden, f.hidden),
+                ("attn_k", d, f.hidden),
+                ("attn_v", d, f.hidden),
+                ("attn_output", f.hidden, f.hidden),
+                ("ffn_gate", 2 * f.hidden, f.hidden),
+                ("ffn_up", 2 * f.hidden, f.hidden),
+                ("ffn_down", f.hidden, 2 * f.hidden),
+            ] {
+                f.add(format!("blk.{i}.{role}.weight"), &[rows, cols], false);
+            }
+        }
+        f
+    }
+    fn add(&mut self, name: String, shape: &[usize], norm: bool) {
+        let seed = self.weights.len();
+        let values = (0..shape.iter().product())
+            .map(|i| {
+                if norm {
+                    1.0
+                } else {
+                    ((i * 13 + seed * 7) % 31) as f32 / 50.0 - 0.3
+                }
+            })
+            .collect::<Vec<_>>();
+        self.wire.push((
+            name.clone(),
+            0,
+            shape.iter().map(|&d| d as u64).collect(),
+            values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        ));
+        self.weights.insert(name, values);
+    }
+    fn linear(&self, x: &[f32], name: &str, rows: usize) -> Vec<f32> {
+        let w = &self.weights[name];
+        let cols = x.len();
+        (0..rows)
+            .map(|r| (0..cols).map(|c| w[r * cols + c] * x[c]).sum())
+            .collect()
+    }
+    fn norm(x: &[f32]) -> Vec<f32> {
+        let scale = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + 0.00001).sqrt();
+        x.iter().map(|v| v / scale).collect()
+    }
+    pub fn reference(
+        &self,
+        ids: &[usize],
+        factor: f32,
+        cache_dtype: i32,
+    ) -> BTreeMap<String, Vec<f32>> {
+        let h = self.hidden;
+        let mut xs = ids
+            .iter()
+            .map(|&id| self.weights["token_embd.weight"][id * h..(id + 1) * h].to_vec())
+            .collect::<Vec<_>>();
+        let mut outputs = BTreeMap::new();
+        for (layer, &d) in self.head_dims.iter().enumerate() {
+            let stem = format!("blk.{layer}");
+            let nh = h / d;
+            let mut qs = vec![];
+            let mut ks = vec![];
+            let mut vs = vec![];
+            for (position, x) in xs.iter().enumerate() {
+                let normalized = Self::norm(x);
+                let mut q = self.linear(&normalized, &format!("{stem}.attn_q.weight"), h);
+                let mut k = self.linear(&normalized, &format!("{stem}.attn_k.weight"), d);
+                let v = self.linear(&normalized, &format!("{stem}.attn_v.weight"), d);
+                for values in [&mut q, &mut k] {
+                    for head in values.chunks_exact_mut(d) {
+                        for pair in 0..d / 2 {
+                            let angle = position as f32
+                                * 10000f32.powf(-2.0 * pair as f32 / d as f32)
+                                / factor;
+                            let (sin, cos) = angle.sin_cos();
+                            let a = head[2 * pair];
+                            let b = head[2 * pair + 1];
+                            head[2 * pair] = a * cos - b * sin;
+                            head[2 * pair + 1] = a * sin + b * cos;
+                        }
+                    }
+                }
+                // Match the declared storage boundary before attention, including
+                // newly produced K/V. Rounding only the returned cache would make
+                // prefill and incremental decode use different attention operands.
+                let round = |value| match cache_dtype {
+                    1 => value,
+                    10 => half::f16::from_f32(value).to_f32(),
+                    16 => half::bf16::from_f32(value).to_f32(),
+                    _ => panic!("unsupported fixture cache dtype: {cache_dtype:?}"),
+                };
+                qs.push(q);
+                ks.push(k.into_iter().map(round).collect::<Vec<_>>());
+                vs.push(v.into_iter().map(round).collect::<Vec<_>>());
+            }
+            outputs.insert(
+                format!("present.{layer}.key"),
+                ks.iter().flatten().copied().collect(),
+            );
+            outputs.insert(
+                format!("present.{layer}.value"),
+                vs.iter().flatten().copied().collect(),
+            );
+            for t in 0..ids.len() {
+                let mut attended = vec![0f32; h];
+                for head in 0..nh {
+                    let mut scores = (0..=t)
+                        .map(|j| {
+                            (0..d).map(|c| qs[t][head * d + c] * ks[j][c]).sum::<f32>()
+                                / (d as f32).sqrt()
+                        })
+                        .collect::<Vec<_>>();
+                    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    for x in &mut scores {
+                        *x = (*x - max).exp();
+                    }
+                    let sum = scores.iter().sum::<f32>();
+                    for c in 0..d {
+                        attended[head * d + c] = (0..=t).map(|j| scores[j] / sum * vs[j][c]).sum();
+                    }
+                }
+                let attn = self.linear(&attended, &format!("{stem}.attn_output.weight"), h);
+                let residual = xs[t]
+                    .iter()
+                    .zip(attn)
+                    .map(|(&a, b)| a + b)
+                    .collect::<Vec<_>>();
+                let n = Self::norm(&residual);
+                let gate = self.linear(&n, &format!("{stem}.ffn_gate.weight"), 2 * h);
+                let up = self.linear(&n, &format!("{stem}.ffn_up.weight"), 2 * h);
+                let product = gate
+                    .iter()
+                    .zip(up)
+                    .map(|(&g, u)| g / (1.0 + (-g).exp()) * u)
+                    .collect::<Vec<_>>();
+                let down = self.linear(&product, &format!("{stem}.ffn_down.weight"), h);
+                xs[t] = residual.iter().zip(down).map(|(&a, b)| a + b).collect();
+            }
+        }
+        let hidden = xs.iter().map(|x| Self::norm(x)).collect::<Vec<_>>();
+        outputs.insert(
+            "logits".into(),
+            hidden
+                .iter()
+                .flat_map(|x| {
+                    self.linear(
+                        x,
+                        "output.weight",
+                        self.weights["output.weight"].len() / self.hidden,
+                    )
+                })
+                .collect(),
+        );
+        outputs.insert(
+            "last_hidden_state".into(),
+            hidden.into_iter().flatten().collect(),
+        );
+        outputs
+    }
+}
