@@ -551,12 +551,12 @@ mod live_control {
             cv.notify_all();
         }
     }
-    fn gate() -> (Gate, onnx_genai_engine::WorkflowSelectionTestGate) {
+    fn gate(step_to_pause: usize) -> (Gate, onnx_genai_engine::WorkflowSelectionTestGate) {
         let shared = Arc::new((Mutex::new(GateState::default()), Condvar::new()));
         let callback = Arc::clone(&shared);
         let fired = AtomicBool::new(false);
         let gate = onnx_genai_engine::WorkflowSelectionTestGate::new(move |step, probe| {
-            if step != 0 || fired.swap(true, Ordering::AcqRel) {
+            if step != step_to_pause || fired.swap(true, Ordering::AcqRel) {
                 return;
             }
             let probe = probe.expect(
@@ -698,7 +698,7 @@ mod live_control {
     async fn computed_audio_http_control_reaches_active_selection_before_gate_release_and_cleans_turn()
      {
         let package = computed_audio_package(true);
-        let (shared, gate) = gate();
+        let (shared, gate) = gate(0);
         let router = gated_router(package.path(), gate);
         let release = Release(Arc::clone(&shared));
         let (mut stream, id, mut wire) = begin(router.clone()).await;
@@ -748,7 +748,7 @@ mod live_control {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn computed_audio_sse_disconnect_cancels_actual_provisional_turn_before_retry() {
         let package = computed_audio_package(false);
-        let (shared, gate) = gate();
+        let (shared, gate) = gate(0);
         let router = gated_router(package.path(), gate);
         let _release = Release(Arc::clone(&shared));
         let (stream, id, prefix) = begin(router.clone()).await;
@@ -774,6 +774,53 @@ mod live_control {
             format!("{reasoning}{content}").trim(),
             "hello",
             "changed WAV retry must not inherit cancelled conditioning: {wire}"
+        );
+        assert_eq!(tokens, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn computed_audio_contextual_regex_second_forward_cancel_discards_pending_history_and_retries()
+     {
+        let package = computed_audio_package(true);
+        set_fixture_decoder(package.path(), true, false);
+        let path = package.path().join("tokenizer.json");
+        let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        tokenizer["decoder"]["decoders"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"Replace","pattern":{"Regex":r"(hello)\1"},"content":"X"}));
+        std::fs::write(&path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+        let oracle = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
+        assert_eq!(oracle.decode(&[4], true).unwrap(), "hello");
+        assert_eq!(oracle.decode(&[4, 4], true).unwrap(), "X");
+        // The first selection has retained an unresolved canonical match. Pause
+        // after the second real forward, before its provisional selection.
+        let (shared, gate) = gate(1);
+        let router = gated_router(package.path(), gate);
+        let _release = Release(Arc::clone(&shared));
+        let (stream, id, prefix) = begin(router.clone()).await;
+        wait(Arc::clone(&shared), false).await;
+        assert!(
+            !prefix.contains("hello") && !prefix.contains("X"),
+            "pending regex text must not escape: {prefix}"
+        );
+        drop(stream);
+        wait(Arc::clone(&shared), true).await;
+        {
+            let state = shared.0.lock().unwrap();
+            assert!(
+                !state.release && !state.timed_out,
+                "actual cancellation, not timeout/release, must abort the provisional second forward"
+            );
+        }
+        assert_eq!(control(router.clone(), &id).await["success"], false);
+        let (status, _, wire) = request(router, super::body(true, false)).await;
+        assert_eq!(status, StatusCode::OK, "{wire}");
+        let (reasoning, content, tokens) = result(&wire, false);
+        assert_eq!(
+            format!("{reasoning}{content}").trim(),
+            "hello",
+            "same-owner changed-WAV retry must contain one canonical hello, never the cancelled pending pair: {wire}"
         );
         assert_eq!(tokens, 1);
     }
@@ -851,5 +898,120 @@ async fn computed_audio_multitoken_constraints_match_final_http_content_and_raw_
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn computed_audio_contextual_regex_tool_lark_masks_actual_hosted_selection_and_retries() {
+    let package = computed_audio_package(true);
+    set_fixture_decoder(package.path(), true, false);
+    let envelope =
+        "<tool_call>\n{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}\n</tool_call>";
+    let path = package.path().join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    tokenizer["decoder"]["decoders"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"Replace","pattern":{"Regex":r"\A(?:hello)+\z"},"content":envelope}));
+    std::fs::write(&path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+    let oracle = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
+    assert_eq!(oracle.decode(&[4], true).unwrap(), envelope);
+    assert_eq!(oracle.decode(&[5], true).unwrap(), "world");
+    std::fs::write(
+        package.path().join("tokenizer_config.json"),
+        json!({"chat_template":"hello"}).to_string(),
+    )
+    .unwrap();
+    let path = package.path().join("inference_metadata.yaml");
+    let mut metadata: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    metadata["package"]["tool_protocol"] = json!({"identity":"tagged-json","version":"v1"});
+    std::fs::write(path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    let router = router(
+        package.path(),
+        EngineDecodeBackend::Native,
+        ReasoningDefaults::default(),
+    );
+    let mut unmasked = body(true, false);
+    unmasked["logit_bias"] = json!({"4":1000.,"5":2000.});
+    let (status, _, wire) = request(router.clone(), unmasked).await;
+    assert_eq!(status, StatusCode::OK, "{wire}");
+    assert_eq!(
+        result(&wire, false).1,
+        "world",
+        "actual higher-biased unmasked control: {wire}"
+    );
+    for stream in [false, true, false] {
+        let mut selected = body(true, stream);
+        selected["logit_bias"] = json!({"4":1000.,"5":2000.});
+        selected["tool_choice"] = json!("required");
+        selected["tools"] = json!([{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"const":"Paris"}},"required":["city"],"additionalProperties":false}}}]);
+        let mut invalid = selected.clone();
+        invalid["tools"][0]["function"]["parameters"] = json!({"type":"not-a-schema-type"});
+        let (status, content_type, wire) = request(router.clone(), invalid).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{wire}");
+        assert!(
+            content_type.starts_with("application/json") && !wire.contains("data:"),
+            "{wire}"
+        );
+        let (status, _, wire) = request(router.clone(), selected).await;
+        assert_eq!(status, StatusCode::OK, "{wire}");
+        let mut name = String::new();
+        let mut arguments = String::new();
+        let mut usage = None;
+        if stream {
+            assert_eq!(
+                wire.lines().filter(|line| *line == "data: [DONE]").count(),
+                1,
+                "{wire}"
+            );
+            for data in wire
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|line| *line != "[DONE]")
+            {
+                let event: Value = serde_json::from_str(data).unwrap();
+                assert!(event.get("error").is_none(), "{event}");
+                assert!(
+                    event["choices"][0]["delta"]["content"]
+                        .as_str()
+                        .is_none_or(str::is_empty),
+                    "raw tool envelope leaked: {event}"
+                );
+                if let Some(calls) = event["choices"][0]["delta"]["tool_calls"].as_array() {
+                    for call in calls {
+                        assert_eq!(call["index"], 0);
+                        if let Some(value) = call["function"]["name"].as_str() {
+                            name.push_str(value);
+                        }
+                        if let Some(value) = call["function"]["arguments"].as_str() {
+                            arguments.push_str(value);
+                        }
+                    }
+                }
+                if let Some(value) = event["usage"]["completion_tokens"].as_u64() {
+                    usage = Some(value);
+                }
+            }
+        } else {
+            let event: Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(event["choices"][0]["finish_reason"], "tool_calls", "{wire}");
+            assert!(
+                event["choices"][0]["message"]["content"].is_null(),
+                "{wire}"
+            );
+            let calls = event["choices"][0]["message"]["tool_calls"]
+                .as_array()
+                .unwrap();
+            assert_eq!(calls.len(), 1);
+            name = calls[0]["function"]["name"].as_str().unwrap().into();
+            arguments = calls[0]["function"]["arguments"].as_str().unwrap().into();
+            usage = event["usage"]["completion_tokens"].as_u64();
+        }
+        assert_eq!(name, "weather");
+        assert_eq!(
+            serde_json::from_str::<Value>(&arguments).unwrap(),
+            json!({"city":"Paris"})
+        );
+        assert_eq!(usage, Some(1));
     }
 }
