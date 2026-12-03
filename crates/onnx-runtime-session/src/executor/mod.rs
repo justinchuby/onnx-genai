@@ -182,8 +182,11 @@ fn cleanup_provider_call<T>(
     operation: &'static str,
     call: impl FnOnce() -> onnx_runtime_ep_api::Result<T>,
 ) -> onnx_runtime_ep_api::Result<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).unwrap_or_else(|_| {
-        Err(EpError::KernelFailed(format!("{} panicked while {operation}; keep unresolved ownership quarantined and reload this provider", ep.name())))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).unwrap_or_else(|payload| {
+        let reason = payload.downcast_ref::<String>().map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("non-string Rust panic payload");
+        Err(EpError::KernelFailed(format!("{} panicked while {operation}: {reason}; keep unresolved ownership quarantined and reload this provider", ep.name())))
     })
 }
 fn record_cleanup_error(first: &mut Option<EpError>, error: EpError) {
@@ -1008,7 +1011,8 @@ impl Executor {
             );
         }
         let mut first = None;
-        let mut safe_to_release = ownership != ExecutorArtifactOwnership::QuarantinedBuild;
+        let mut safe_to_release = ownership != ExecutorArtifactOwnership::QuarantinedBuild
+            && self.temporary_host_arena.is_none();
         if let Err(error) =
             cleanup_provider_call(self.ep.as_ref(), "synchronizing executor cleanup", || {
                 self.ep.sync()
@@ -1137,6 +1141,11 @@ impl Executor {
 }
 impl Drop for Executor {
     fn drop(&mut self) {
+        if let Err(error) = self.finish_private_host_arena() {
+            eprintln!(
+                "[onnx-runtime-session] private arena cleanup retained actual unresolved ownership: {error}"
+            );
+        }
         if let Err(error) = self.release_owned_resources() {
             eprintln!(
                 "[onnx-runtime-session] executor cleanup retained unresolved ownership: {error}; inspect the provider release/quarantine state before reusing it"
@@ -1211,7 +1220,9 @@ mod native_graph_tests;
 #[cfg(test)]
 mod routed_program_tests;
 
+mod host_arena;
 mod scoped_bindings;
+pub use host_arena::HostArenaTicket;
 
 mod node_state;
 use node_state::{NodeRunStateRegistry, NodeStateScope};

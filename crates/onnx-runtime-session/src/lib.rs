@@ -28,7 +28,6 @@ pub use epcontext::{
     CompiledPartition, EpContextPlacement, dump_session_ep_context, load_ep_context_nodes,
 };
 pub use error::SessionError;
-pub use executor::NativeGraphCompiler;
 pub use executor::{
     ActivationMemoryPlanStats, CacheStats, CaptureDecline, CaptureDeclineReport, CapturePathKind,
     ControlFlowStats, DENSE_WEIGHT_PREFETCH_LOOKAHEAD_ENV, DensePrefetchGapStats,
@@ -39,6 +38,7 @@ pub use executor::{
     exec_phase_stats, plan_double_buffer, print_exec_phase_profile, reset_dense_prefetch_gap_stats,
     reset_exec_phase_profile,
 };
+pub use executor::{HostArenaTicket, NativeGraphCompiler};
 pub use onnx_runtime_ep_api::DeviceBuffer;
 pub use onnx_runtime_ep_api::DeviceGraphSlot;
 pub use onnx_runtime_ep_api::WorkspaceRequirement;
@@ -1640,9 +1640,70 @@ impl InferenceSession {
     /// Run with contiguous host bytes whose owner remains borrowed until return.
     /// Applies the same alignment, immutable-use, dtype and shape guards as
     /// `run`; padding is excluded and input aliases are removed on unwind too.
+    /// Uses ordinary storage planning: executor-owned input staging may remain
+    /// allocated across calls. This differs from `run_scoped_host_inputs`, whose
+    /// eligible Host inputs enter the invocation-scoped external-binding path.
     /// Heterogeneous plans require owned Tensor inputs via `run`.
     pub fn run_host_inputs(&mut self, inputs: &[(&str, HostTensorRef<'_>)]) -> Result<Vec<Tensor>> {
         self.exec.run_host_inputs(inputs)
+    }
+
+    /// Execute with invocation-scoped Host inputs. Eligible aligned read-only
+    /// inputs become external loans and do not resize executor-owned input
+    /// staging. Inputs also published as graph outputs retain the existing
+    /// owned-staging fallback. Every loan ends on return, error or unwind;
+    /// scoped addresses cannot enter capture/replay or pinned workspace lanes.
+    /// Requires one Host provider and tensor graph outputs.
+    pub fn run_scoped_host_inputs(
+        &mut self,
+        inputs: &[(&str, HostTensorRef<'_>)],
+    ) -> Result<Vec<Tensor>> {
+        self.exec.run_scoped_host_inputs(inputs)
+    }
+
+    /// Check the loaded storage/inventory and exact Host funding without
+    /// executing inputs, allocating an arena or issuing a reservation.
+    pub fn validate_temporary_host_arena(
+        &self,
+        funding: &onnx_runtime_ep_api::resources::ResourceFunding,
+    ) -> Result<()> {
+        self.exec.validate_temporary_host_arena_funding(funding)
+    }
+    /// Prepare a bounded synchronous Host storage transaction. Unlike scoped
+    /// input loans, this preserves the original activation containers by move.
+    /// Semantic KV/RNG state must be restored separately by its complete owner.
+    pub fn begin_temporary_host_arena(
+        &mut self,
+        funding: &onnx_runtime_ep_api::resources::ResourceFunding,
+        maximum_runs: usize,
+    ) -> Result<HostArenaTicket> {
+        self.exec.begin_temporary_host_arena(funding, maximum_runs)
+    }
+    /// Retire transaction-issued backing and restore original live storage.
+    /// Unborrowed idle blocks may be reissued and physically released. A failed
+    /// provider cleanup permanently invalidates reuse and retains real ownership.
+    pub fn finish_temporary_host_arena(&mut self, ticket: HostArenaTicket) -> Result<()> {
+        self.exec.finish_temporary_host_arena(ticket)
+    }
+    pub fn run_in_temporary_host_arena(
+        &mut self,
+        ticket: &HostArenaTicket,
+        inputs: &[(&str, HostTensorRef<'_>)],
+    ) -> Result<Vec<Tensor>> {
+        self.exec.run_in_temporary_host_arena(ticket, inputs)
+    }
+    pub fn run_in_temporary_host_arena_with_device_bindings(
+        &mut self,
+        ticket: &HostArenaTicket,
+        inputs: &[(&str, HostTensorRef<'_>)],
+        bindings: &mut [DeviceIoBinding],
+    ) -> Result<DeviceBindingOutputs> {
+        self.exec
+            .run_in_temporary_host_arena_with_bindings(ticket, inputs, bindings)
+    }
+    /// Reject semantic writes while storage retirement is unresolved.
+    pub fn ensure_original_host_arena(&self) -> Result<()> {
+        self.exec.ensure_original_host_arena()
     }
 
     /// Attach the shared runtime trace context. When enabled, the executor opens

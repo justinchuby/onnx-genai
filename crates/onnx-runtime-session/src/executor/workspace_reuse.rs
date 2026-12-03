@@ -142,6 +142,34 @@ impl Default for WorkspaceLane {
 }
 
 impl WorkspaceLane {
+    pub(super) fn private() -> Self {
+        Self {
+            placement: WorkspacePlacement::Active(WorkspacePair::default()),
+            reuse: WorkspaceReuse::Disabled,
+        }
+    }
+    pub(super) fn retire_private(
+        &mut self,
+        provider: &dyn ExecutionProvider,
+    ) -> onnx_runtime_ep_api::Result<()> {
+        let mut first = None;
+        if let Some(pair) = self.take_active() {
+            for (_, mut owner) in pair.into_owners() {
+                owner.buffer.buffer_mut().require_backing_release();
+                if let Err(error) = super::cleanup_provider_call(
+                    provider,
+                    "retiring new private Host workspace",
+                    || provider.deallocate_workspace(owner.buffer),
+                ) {
+                    super::record_cleanup_error(&mut first, error);
+                }
+            }
+        }
+        match first {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
     /// Active hits do not inspect or lock the idle cell, even for an empty pair.
     pub(super) fn active_mut(&mut self) -> &mut WorkspacePair {
         if matches!(self.placement, WorkspacePlacement::Idle) {

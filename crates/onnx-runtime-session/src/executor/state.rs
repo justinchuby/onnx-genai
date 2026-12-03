@@ -398,6 +398,7 @@ impl ProviderArtifactReadiness {
 /// The compiled, runnable graph: buffers + plan + kernel cache. Owned by the
 /// public [`InferenceSession`](crate::InferenceSession).
 pub(crate) struct Executor {
+    pub(super) temporary_host_arena: Option<super::host_arena::HostArenaOwner>,
     pub(super) execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     /// Process-unique ownership scope for provider artifacts published while
     /// this executor compiles kernels.

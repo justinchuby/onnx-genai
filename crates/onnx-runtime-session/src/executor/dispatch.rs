@@ -682,6 +682,7 @@ impl Executor {
         let workspace_replacement = self.workspace_replacement();
         let owns_workspace_lane = self.parent_workspace_policy.is_none();
         let shape_facts = self.kernel_shape_facts[pi];
+        let private_host_arena = self.in_private_host_arena();
         let cache = &mut self.cache;
         let kernel_bindings = &mut self.kernel_bindings;
         let provider_artifact_readiness = &mut self.provider_artifact_readiness;
@@ -689,6 +690,7 @@ impl Executor {
         let weights = &self.weights;
         let workspace_owners = self.workspaces.active_mut();
         let mut ctx = KernelDispatchContext {
+            private_host_arena,
             execution_resources: self.execution_resources.as_ref(),
             retirement_scope: self
                 .workspace_collection_memo
@@ -1904,6 +1906,7 @@ fn materialize_strided_inputs(
 /// order without ever borrowing `self` whole (which would collide with the
 /// resolved kernel's borrow of `self.cache`). No field is cloned.
 struct KernelDispatchContext<'a> {
+    private_host_arena: bool,
     execution_resources: Option<&'a Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     retirement_scope: Option<&'a WorkspaceCollectionMemo>,
     executor: ExecutorInstanceId,
@@ -2108,9 +2111,12 @@ impl KernelDispatchContext<'_> {
                     self.ep.deallocate(old)?;
                 }
                 self.shared_buffers.remove(&ovid);
-                let buf = self
+                let mut buf = self
                     .ep
                     .allocate(need, TensorLayout::contiguous().alignment)?;
+                if self.private_host_arena {
+                    buf.require_backing_release();
+                }
                 self.buffers.insert(ovid, buf);
             }
         }
@@ -2292,6 +2298,11 @@ impl KernelDispatchContext<'_> {
                     attempts,
                 )?;
             }
+            if self.private_host_arena
+                && let Some(owner) = prepared.as_mut()
+            {
+                owner.buffer.buffer_mut().require_backing_release();
+            }
             let needs_replacement = prepared.as_ref().is_none_or(|workspace| {
                 required > workspace.bytes || requirement.alignment > workspace.alignment
             });
@@ -2312,6 +2323,11 @@ impl KernelDispatchContext<'_> {
                 // boundary and release transaction. It can refuse without
                 // consuming the previous owner or synchronizing a capture.
                 Executor::reserve_prepared_workspace(self.ep.as_ref(), prepared, requirement)?;
+            }
+            if self.private_host_arena
+                && let Some(owner) = prepared.as_mut()
+            {
+                owner.buffer.buffer_mut().require_backing_release();
             }
             let prepared = prepared.as_mut().ok_or_else(|| {
                 EpError::KernelFailed(format!(
