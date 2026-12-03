@@ -1444,7 +1444,7 @@ impl WorkflowRuntime {
                         memory_strategy_plan.f32_weight_cache_admitted,
                     );
                     match workflow.storage_policy {
-                        onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost => resource_governor.auxiliary_cpu_memory_resources(retention)
+                        onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost => resource_governor.managed_cpu_memory_resources(retention)
                             .context("bind declared private Host workflow payloads to the Engine Host/process authority")?,
                         onnx_genai_metadata::WorkflowStoragePolicy::Reusable => resource_governor.cpu_memory_resources(retention),
                     }
