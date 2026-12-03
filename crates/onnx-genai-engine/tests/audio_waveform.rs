@@ -630,7 +630,30 @@ fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_hea
     assert!(format!("{failed_repeat:#}").contains("actual global-grid sample"));
     assert_eq!(policy.manager.process_used(Tier::Host), before_bad_repeat);
     assert!(engine.take_committed_workflow_publications().is_empty());
-    let request_bytes = mp4_support::affine_edits(&source, &[(120, 960, 131072)], 48000, 960);
+    let before_bad_composition = policy.manager.process_used(Tier::Host);
+    let overlap = mp4_support::composition(
+        &mp4_support::edit(&source, 0, 11640),
+        1,
+        &[(1, 0), (1, -480), (11, 0)],
+    );
+    let failed_composition = engine
+        .run_pipeline_outputs(request(overlap))
+        .err()
+        .expect("ambiguous composition must fail before workflow semantic publication");
+    assert!(format!("{failed_composition:#}").contains("overlap"));
+    assert_eq!(
+        policy.manager.process_used(Tier::Host),
+        before_bad_composition
+    );
+    assert!(engine.take_committed_workflow_publications().is_empty());
+    // This positive composition origin is not a new decoder delay. The edit
+    // uses original CTS coordinates and the process/cancellation oracles below
+    // now exercise the actual composition mapping through the authored head.
+    let request_bytes = mp4_support::composition(
+        &mp4_support::affine_edits(&source, &[(240, 960, 131072)], 48000, 960),
+        0,
+        &[(13, 120)],
+    );
     let expected = mono[..1920].iter().step_by(2).copied().collect::<Vec<_>>();
     let warm = engine
         .run_pipeline_outputs(request(request_bytes.clone()))

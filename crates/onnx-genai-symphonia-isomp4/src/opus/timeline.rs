@@ -187,6 +187,167 @@ impl RepeatPeriod {
     }
 }
 
+/// One contiguous decode-order run translated into composition coordinates.
+/// Coordinates stay in media ticks until sampling, so sorting needs no rounded PCM grid.
+#[derive(Debug)]
+struct CompositionSpan {
+    begin: i128,
+    end: i128,
+    decode: u64,
+}
+#[derive(Debug)]
+pub(super) struct Composition {
+    spans: Vec<CompositionSpan>,
+    scale: u32,
+    bounds: Range<Position>,
+    declared_duration: Position,
+}
+impl Composition {
+    pub(super) fn compile(
+        stts: &crate::atoms::SttsAtom,
+        ctts: &crate::atoms::CttsAtom,
+        scale: u32,
+        declared_duration_ticks: u64,
+    ) -> Result<Self> {
+        // A run intersection is emitted per boundary, never per coded sample.
+        const MAX_SPANS: usize = 8192;
+        let bound = stts
+            .entries
+            .len()
+            .checked_add(ctts.runs.len())
+            .ok_or_else(Position::overflow)?
+            .min(MAX_SPANS);
+        let mut spans: Vec<CompositionSpan> = Vec::new();
+        spans.try_reserve_exact(bound).map_err(|_|invalid("MP4 Opus composition metadata allocation failed; reduce run count or free Host memory"))?;
+        let (mut run, mut left) = (0, ctts.runs.first().map_or(0, |r| r.sample_count));
+        let mut decode = 0u64;
+        let mut samples = 0u64;
+        for duration in &stts.entries {
+            let mut remaining = duration.sample_count;
+            if remaining != 0 && duration.sample_delta == 0 {
+                return Err(invalid(
+                    "MP4 Opus composition has a zero stts duration; repair the decode clock",
+                ));
+            }
+            while remaining != 0 {
+                let offset=ctts.runs.get(run).ok_or_else(||invalid("MP4 Opus composition/stts sample counts disagree; repair the canonical timing tables"))?.offset;
+                let count = remaining.min(left);
+                if count == 0 {
+                    return Err(invalid(
+                        "MP4 Opus composition run has no samples; repair CTTS",
+                    ));
+                }
+                let ticks = u64::from(count)
+                    .checked_mul(u64::from(duration.sample_delta))
+                    .ok_or_else(Position::overflow)?;
+                let end = decode.checked_add(ticks).ok_or_else(Position::overflow)?;
+                if let Some(offset) = offset {
+                    let begin = i128::from(decode) + i128::from(offset);
+                    let finish = i128::from(end) + i128::from(offset);
+                    if let Some(previous) = spans.last_mut().filter(|previous| {
+                        previous.end == begin
+                            && i128::from(previous.decode) + previous.end - previous.begin
+                                == i128::from(decode)
+                    }) {
+                        // Same offset across a decode-contiguous boundary: retain
+                        // interpolation continuity without expanding per sample.
+                        previous.end = finish;
+                    } else {
+                        if spans.len() == MAX_SPANS {
+                            return Err(invalid(
+                                "MP4 Opus composition exceeds the 8192 compressed-span metadata limit; coalesce timing runs",
+                            ));
+                        }
+                        spans.push(CompositionSpan {
+                            begin,
+                            end: finish,
+                            decode,
+                        });
+                    }
+                }
+                decode = end;
+                remaining -= count;
+                left -= count;
+                samples += u64::from(count);
+                if left == 0 {
+                    run += 1;
+                    left = ctts.runs.get(run).map_or(0, |r| r.sample_count);
+                }
+            }
+        }
+        if samples != ctts.sample_count || run != ctts.runs.len() || decode != stts.total_duration {
+            return Err(invalid(
+                "MP4 Opus composition/stts sample counts or decode duration disagree; repair the canonical timing tables",
+            ));
+        }
+        let minimum = spans.iter().map(|s| s.begin).min().unwrap_or(0);
+        let maximum = spans.iter().map(|s| s.end).max().unwrap_or(0);
+        if declared_duration_ticks == u64::MAX {
+            return Err(invalid(
+                "MP4 Opus mdhd duration is unknown; supply a complete finite media duration independently of composition coordinates",
+            ));
+        }
+        // Only nonnegative composition time is addressable by an edit. Keep
+        // every coded packet in the decode clock, but fully negative intervals
+        // cannot make any presented sample ambiguous. Intervals crossing zero
+        // remain candidates and must still reject overlap in the visible domain.
+        spans.retain(|s| s.end > 0);
+        spans.sort_unstable_by_key(|s| s.begin);
+        for pair in spans.windows(2) {
+            if pair[1].begin < pair[0].end {
+                return Err(invalid(
+                    "MP4 Opus composition intervals overlap and map one presentation time to multiple decoded samples; repair CTTS ordering or render an explicit mix before import",
+                ));
+            }
+        }
+        Ok(Self {
+            spans,
+            scale,
+            bounds: Position::new(minimum * SAMPLE_RATE, i128::from(scale))?
+                ..Position::new(maximum * SAMPLE_RATE, i128::from(scale))?,
+            declared_duration: Position::ticks(declared_duration_ticks, scale)?,
+        })
+    }
+    fn sample(&self, position: Position) -> Result<Option<(Position, usize)>> {
+        // Exact inverse lookup. Gaps are this runtime's silence policy, not
+        // an ISO guarantee. No decoder reordering or seek is performed.
+        if position.less(self.bounds.start)? || !position.less(self.bounds.end)? {
+            return Ok(None);
+        }
+        let mut lo = 0;
+        let mut hi = self.spans.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let end = Position::new(self.spans[mid].end * SAMPLE_RATE, i128::from(self.scale))?;
+            if position.less(end)? {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let Some(span) = self.spans.get(lo) else {
+            return Ok(None);
+        };
+        let begin = Position::new(span.begin * SAMPLE_RATE, i128::from(self.scale))?;
+        if position.less(begin)? {
+            return Ok(None);
+        }
+        let raw = Position::ticks(span.decode, self.scale)?.add(position.sub(begin)?)?;
+        let raw_end = Position::new(
+            (i128::from(span.decode) + span.end - span.begin) * SAMPLE_RATE,
+            i128::from(self.scale),
+        )?;
+        let last = usize::try_from(
+            raw_end
+                .ceil()?
+                .checked_sub(1)
+                .ok_or_else(Position::overflow)?,
+        )
+        .map_err(|_| Position::overflow())?;
+        Ok(Some((raw, last)))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct MediaRate(i32);
 impl MediaRate {
@@ -206,6 +367,7 @@ pub struct OpusTimeline {
     segments: Vec<Segment>,
     media_frames: u64,
     media_end: Position,
+    composition: Option<Composition>,
     output_frames: u64,
     repeat_period: Option<RepeatPeriod>,
 }
@@ -217,9 +379,25 @@ impl OpusTimeline {
         media_ticks: u64,
         movie_duration: Option<u64>,
         repeat: bool,
+        composition: Option<Composition>,
     ) -> Result<Self> {
-        let media_end = Position::ticks(media_ticks, media_scale)?;
-        let media_frames = media_end.ceil()?;
+        let decoded_end = Position::ticks(media_ticks, media_scale)?;
+        let media_frames = decoded_end.ceil()?;
+        // A duration is not an absolute CTS endpoint. The default edit uses
+        // declared media duration; explicit edits retain original CTS coordinates.
+        let (media_end, default_duration) = if let Some(c) = &composition {
+            (
+                if c.bounds.end.less(c.declared_duration)? {
+                    c.declared_duration
+                } else {
+                    c.bounds.end
+                },
+                c.declared_duration,
+            )
+        } else {
+            (decoded_end, decoded_end)
+        };
+        let default_edit = edits.is_none_or(|e| e.is_empty());
         let movie_end = movie_duration
             .filter(|n| *n != 0 && *n != u64::MAX)
             .map(|n| Position::ticks(n, movie_scale))
@@ -263,7 +441,14 @@ impl OpusTimeline {
                 Some(Position::ticks(edit.segment_duration, movie_scale)?)
             } else if let Some(start) = source.filter(|_| rate.0 != 0) {
                 if rate.0 > 0 {
-                    Some(media_end.sub(start)?.divide_rate(rate.0)?)
+                    Some(
+                        (if default_edit {
+                            default_duration
+                        } else {
+                            media_end.sub(start)?
+                        })
+                        .divide_rate(rate.0)?,
+                    )
                 } else {
                     if unresolved != 0 {
                         return Err(invalid(
@@ -372,12 +557,13 @@ impl OpusTimeline {
             segments,
             media_frames,
             media_end,
+            composition,
             output_frames: cursor.ceil()?,
             repeat_period,
         })
     }
     pub(super) fn unit_range(&self) -> Option<Range<u64>> {
-        if self.repeat_period.is_some() {
+        if self.repeat_period.is_some() || self.composition.is_some() {
             return None;
         }
         match self.segments.as_slice() {
@@ -449,13 +635,22 @@ impl OpusTimeline {
                         "MP4 Opus edit {edit} exceeds complete media range at an actual global-grid sample; shorten or shift the edit/repeated movie duration"
                     )));
                 }
+                let (position, last) = if let Some(composition) = &self.composition {
+                    let Some(sample) = composition.sample(position)? else {
+                        output.resize(output.len() + channels, 0.0);
+                        return Ok(());
+                    };
+                    sample
+                } else {
+                    (position, self.media_frames as usize - 1)
+                };
                 let (index, fraction) = position.sample()?;
                 if index >= self.media_frames as usize {
                     return Err(invalid(
                         "MP4 edit sample lies outside complete media; repair its clock/rate boundaries",
                     ));
                 }
-                let next = (index + 1).min(self.media_frames as usize - 1);
+                let next = (index + 1).min(last);
                 for channel in 0..channels {
                     let a = media[index * channels + channel];
                     output.push(if fraction == 0.0 {
@@ -546,6 +741,7 @@ mod tests {
             media_ticks,
             Some(movie_end),
             repeat,
+            None,
         )
         .unwrap()
     }
@@ -571,10 +767,18 @@ mod tests {
             media_rate_frac: 0,
         };
         assert!(
-            super::OpusTimeline::compile(Some(&[invalid]), 48000, 48000, 480, Some(481), false)
-                .unwrap_err()
-                .to_string()
-                .contains("actual global-grid sample")
+            super::OpusTimeline::compile(
+                Some(&[invalid]),
+                48000,
+                48000,
+                480,
+                Some(481),
+                false,
+                None
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("actual global-grid sample")
         );
         // Valid media ends at1.5, not the rounded owned-PCM length2.
         let invalid = crate::atoms::elst::ElstEntry {
@@ -584,7 +788,7 @@ mod tests {
             media_rate_frac: -32768,
         };
         assert!(
-            super::OpusTimeline::compile(Some(&[invalid]), 96000, 48000, 3, Some(2), false)
+            super::OpusTimeline::compile(Some(&[invalid]), 96000, 48000, 3, Some(2), false, None)
                 .unwrap_err()
                 .to_string()
                 .contains("actual global-grid sample")
@@ -616,5 +820,202 @@ mod tests {
             valid.render_interleaved(vec![10.0, 20.0], 1, 64).unwrap(),
             vec![20.0, 10.0, 14.0, 18.0]
         );
+    }
+    #[test]
+    fn compressed_composition_count_does_not_expand_into_per_sample_indices() {
+        let stts = crate::atoms::SttsAtom {
+            entries: vec![crate::atoms::stts::SampleDurationEntry {
+                sample_count: u32::MAX,
+                sample_delta: 1,
+            }],
+            total_duration: u64::from(u32::MAX),
+        };
+        let ctts = crate::atoms::CttsAtom {
+            sample_count: u64::from(u32::MAX),
+            has_nonzero_offsets: true,
+            runs: vec![crate::atoms::ctts::CompositionOffsetRun {
+                sample_count: u32::MAX,
+                offset: Some(1),
+            }],
+            exceeds_presentation_limit: false,
+        };
+        let composition =
+            super::Composition::compile(&stts, &ctts, 48000, u64::from(u32::MAX)).unwrap();
+        assert_eq!(composition.spans.len(), 1);
+        assert!(composition.sample(Position::ZERO).unwrap().is_none());
+        assert_eq!(
+            composition.sample(Position::integer(1)).unwrap().unwrap().0,
+            Position::ZERO
+        );
+        let timeline = super::OpusTimeline::compile(
+            None,
+            48000,
+            48000,
+            u64::from(u32::MAX),
+            Some(u64::from(u32::MAX)),
+            false,
+            Some(composition),
+        )
+        .unwrap();
+        assert_eq!(timeline.output_frames(), u64::from(u32::MAX));
+        // No enormous PCM/index allocation is required by compile; rendering
+        // rejects a missing complete backing before any publication.
+        assert!(timeline.render_interleaved(Vec::new(), 1, 64).is_err());
+    }
+    #[test]
+    fn reordered_composition_maps_distinct_pcm_and_preserves_gap_policy() {
+        let stts = crate::atoms::SttsAtom {
+            entries: vec![crate::atoms::stts::SampleDurationEntry {
+                sample_count: 2,
+                sample_delta: 2,
+            }],
+            total_duration: 4,
+        };
+        let make = |offsets: [i64; 2]| crate::atoms::CttsAtom {
+            sample_count: 2,
+            has_nonzero_offsets: true,
+            runs: offsets
+                .into_iter()
+                .map(|offset| crate::atoms::ctts::CompositionOffsetRun {
+                    sample_count: 1,
+                    offset: Some(offset),
+                })
+                .collect(),
+            exceeds_presentation_limit: false,
+        };
+        let composition = super::Composition::compile(&stts, &make([2, -2]), 48000, 4).unwrap();
+        let timeline =
+            super::OpusTimeline::compile(None, 48000, 48000, 4, Some(4), false, Some(composition))
+                .unwrap();
+        assert_eq!(
+            timeline
+                .render_interleaved(vec![10., 20., 30., 40.], 1, 64)
+                .unwrap(),
+            vec![30., 40., 10., 20.]
+        );
+        let composition = super::Composition::compile(&stts, &make([1, 1]), 48000, 4).unwrap();
+        let timeline =
+            super::OpusTimeline::compile(None, 48000, 48000, 4, Some(4), false, Some(composition))
+                .unwrap();
+        assert_eq!(
+            timeline
+                .render_interleaved(vec![10., 20., 30., 40.], 1, 64)
+                .unwrap(),
+            vec![0., 10., 20., 30.]
+        );
+        assert!(
+            super::Composition::compile(&stts, &make([0, -1]), 48000, 4)
+                .unwrap_err()
+                .to_string()
+                .contains("overlap")
+        );
+    }
+    #[test]
+    fn negative_only_composition_overlap_is_invisible_but_visible_overlap_rejects() {
+        let stts = crate::atoms::SttsAtom {
+            entries: vec![crate::atoms::stts::SampleDurationEntry {
+                sample_count: 3,
+                sample_delta: 2,
+            }],
+            total_duration: 6,
+        };
+        let make = |offsets: [i64; 3]| crate::atoms::CttsAtom {
+            sample_count: 3,
+            has_nonzero_offsets: true,
+            runs: offsets
+                .into_iter()
+                .map(|offset| crate::atoms::ctts::CompositionOffsetRun {
+                    sample_count: 1,
+                    offset: Some(offset),
+                })
+                .collect(),
+            exceeds_presentation_limit: false,
+        };
+        // Both first packets present on [-6,-4), but still occupy distinct
+        // decode positions. The later visible packet uses original PCM [4,6).
+        let composition = super::Composition::compile(&stts, &make([-6, -8, 0]), 48000, 6).unwrap();
+        assert_eq!(composition.spans.len(), 1);
+        let timeline =
+            super::OpusTimeline::compile(None, 48000, 48000, 6, Some(6), false, Some(composition))
+                .unwrap();
+        assert_eq!(
+            timeline
+                .render_interleaved(vec![10., 20., 30., 40., 50., 60.], 1, 64)
+                .unwrap(),
+            vec![0., 0., 0., 0., 50., 60.]
+        );
+        // An interval ending exactly at zero is also invisible, even if it
+        // overlaps the negative portion of another interval that crosses zero.
+        let composition = super::Composition::compile(&stts, &make([-2, -3, 0]), 48000, 6).unwrap();
+        let timeline =
+            super::OpusTimeline::compile(None, 48000, 48000, 6, Some(6), false, Some(composition))
+                .unwrap();
+        assert_eq!(
+            timeline
+                .render_interleaved(vec![10., 20., 30., 40., 50., 60.], 1, 64)
+                .unwrap(),
+            vec![40., 0., 0., 0., 50., 60.]
+        );
+        for offsets in [[-1, -2, 0], [0, -1, 0]] {
+            let error = super::Composition::compile(&stts, &make(offsets), 48000, 6).unwrap_err();
+            assert!(
+                error.to_string().contains("overlap"),
+                "{offsets:?}: {error}"
+            );
+        }
+    }
+    #[test]
+    fn fractional_composition_disconnected_boundaries_hold_distinct_tail_values() {
+        let stts = crate::atoms::SttsAtom {
+            entries: vec![crate::atoms::stts::SampleDurationEntry {
+                sample_count: 2,
+                sample_delta: 2,
+            }],
+            total_duration: 4,
+        };
+        for (offsets, duration, expected) in [
+            ([2, -2], 8, vec![30., 35., 40., 40., 10., 15., 20., 20.]),
+            (
+                [0, 1],
+                10,
+                vec![10., 15., 20., 20., 0., 0., 30., 35., 40., 40.],
+            ),
+        ] {
+            let ctts = crate::atoms::CttsAtom {
+                sample_count: 2,
+                has_nonzero_offsets: true,
+                runs: offsets
+                    .into_iter()
+                    .map(|offset| crate::atoms::ctts::CompositionOffsetRun {
+                        sample_count: 1,
+                        offset: Some(offset),
+                    })
+                    .collect(),
+                exceeds_presentation_limit: false,
+            };
+            let composition = super::Composition::compile(&stts, &ctts, 48000, 4).unwrap();
+            let edit = crate::atoms::elst::ElstEntry {
+                segment_duration: duration,
+                media_time: 0,
+                media_rate_int: 0,
+                media_rate_frac: -32768,
+            };
+            let timeline = super::OpusTimeline::compile(
+                Some(&[edit]),
+                48000,
+                48000,
+                4,
+                Some(duration),
+                false,
+                Some(composition),
+            )
+            .unwrap();
+            assert_eq!(
+                timeline
+                    .render_interleaved(vec![10., 20., 30., 40.], 1, 128)
+                    .unwrap(),
+                expected
+            );
+        }
     }
 }

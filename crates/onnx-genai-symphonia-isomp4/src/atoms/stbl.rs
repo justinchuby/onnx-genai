@@ -44,6 +44,11 @@ impl Atom for StblAtom {
                     stts = Some(it.read_atom::<SttsAtom>()?);
                 }
                 AtomType::CompositionTimeToSample => {
+                    if composition_offsets.is_some() {
+                        return decode_error(
+                            "isomp4 (stbl): duplicate ctts composition tables; retain one unambiguous sample timing inventory",
+                        );
+                    }
                     composition_offsets = Some(it.read_atom::<CttsAtom>()?);
                 }
                 AtomType::SyncSample => {

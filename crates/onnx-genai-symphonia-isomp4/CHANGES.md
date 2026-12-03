@@ -57,3 +57,12 @@
   Deferred repeated-phase checks run only after finite PCM peak admission;
   invalid late samples discard private PCM and remain retryable. Add complete
   reverse-to-zero, forward exclusive-end, later-cycle and huge-output oracles.
+
+- Retain bounded canonical signed/unsigned CTTS runs and map composition samples
+  back to fully decoded Opus PCM without reordering the stateful decoder. Keep
+  declared media duration separate from absolute composition coordinates; use
+  explicit silence for gaps and reject ambiguous overlapping PCM intervals at
+  nonnegative presentation time. Fully negative overlaps remain decode-only.
+  Reference-only packets remain in decode history. Source-stage regression
+  cases use unchanged actual coded packets and independent rational/libopus
+  references; this change requires fresh revision-bound execution.

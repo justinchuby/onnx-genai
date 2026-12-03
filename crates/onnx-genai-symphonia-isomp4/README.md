@@ -35,9 +35,34 @@ not a second decoder header skip, owns full-file presentation. Only the final
 sample may declare fewer frames than its raw TOC. Preprocessing still decodes
 and charges raw packets, including discarded priming and padding.
 
-Validated all-zero composition runs are equivalent to decode time. Nonzero
-composition offsets, fragmented/live movies and random-access pre-roll still
-reject actionably; their general presentation/reorder/pre-roll work remains open. Unselected
+Canonical CTTS retains at most 4096 compressed runs and compiles at most 8192
+STTS/CTTS intersection spans; advertised sample counts never allocate per-sample
+indices. Version 0 offsets are unsigned and version 1 offsets are signed; its
+INT32_MIN non-output marker retains decoder priming without exposing those PCM
+samples. Every packet is decoded in original decode order. Composition intervals
+are looked up only after an edit maps the exact global output-grid position.
+Negative composition time is excluded from the nonnegative output grid, not from
+decoder history. Intervals ending at or before zero are invisible and cannot
+make output ambiguous, even if they overlap each other. Reordered intervals are
+supported; intervals overlapping at nonnegative presentation time reject before
+output publication rather than choosing a source or mixing implicitly. Interpolation remains within a contiguous composition/decode
+span and holds its final valid sample instead of leaking into another span.
+At a disconnected/reordered boundary it does not blend into the following span;
+at a gap boundary it does not fade into silence.
+
+The declared mdhd media duration, actual composition start/end, and STTS decoded
+duration are independent facts. An absent/empty edit list maps from 0 to the
+declared media duration. Explicit edit media_time retains the original
+composition coordinate, including a nonzero origin; a duration is never treated
+as an absolute source endpoint. Gaps in this interval produce digital silence as
+this runtime's explicit PCM policy: ISO BMFF leaves presentation with no mapped
+sample unspecified. For nonzero composition offsets, unknown declared media duration rejects this
+complete-file profile; absent or zero-offset CTTS retains the decoded-duration path.
+Compressed-run limits and fallible bounded metadata allocations are independent
+of the PCM peak ceiling and encoded packet-copy quota; aggregate container/codec
+Host allocation accounting remains outside these per-request policies.
+
+Fragmented/live movies and random-access pre-roll still reject actionably. Unselected
 Opus timeline restrictions do not poison an existing legacy default audio track;
 AAC/ALAC/other codecs keep the upstream packet/seek path. This is a bounded
 waveform preprocessing profile, not full ISO BMFF/A/V playback.

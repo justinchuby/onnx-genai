@@ -272,3 +272,23 @@ pub fn first_packet_media(bytes: &[u8], valid: u32) -> Vec<u8> {
         p[16..20].copy_from_slice(&valid.to_be_bytes())
     })
 }
+
+/// Add canonical compressed CTTS runs to an unchanged real coded payload.
+pub fn composition(bytes: &[u8], version: u8, rows: &[(u32, i64)]) -> Vec<u8> {
+    // mdhd remains unchanged: duration is not an absolute CTS endpoint.
+    rewrite(bytes, b"stbl", |p| {
+        p.extend(u32::try_from(16 + rows.len() * 8).unwrap().to_be_bytes());
+        p.extend(b"ctts");
+        p.extend([version, 0, 0, 0]);
+        p.extend(u32::try_from(rows.len()).unwrap().to_be_bytes());
+        for (count, offset) in rows {
+            p.extend(count.to_be_bytes());
+            let encoded = if version == 0 {
+                u32::try_from(*offset).unwrap()
+            } else {
+                i32::try_from(*offset).unwrap() as u32
+            };
+            p.extend(encoded.to_be_bytes());
+        }
+    })
+}
