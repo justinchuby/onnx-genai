@@ -46,6 +46,36 @@ class EvidenceLocationContract(unittest.TestCase):
             self.assertFalse(requested.exists())
 
 
+class FailureSummaryContract(unittest.TestCase):
+    def summary(self, text, limit=12_000):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "failure.log"
+            log.write_text(text)
+            return entry.failure_summary(log, limit)
+
+    def test_cargo_rendered_error_keeps_code_and_source_location(self):
+        rendered = "error[E0004]: non-exhaustive patterns\n --> crates/capi/src/lib.rs:42:7\n"
+        text = json.dumps({"reason": "compiler-message", "message": {
+            "level": "error", "rendered": rendered}})
+        summary = self.summary(text)
+        self.assertIn(rendered.rstrip(), summary)
+        self.assertNotIn('"compiler-message"', summary)
+
+    def test_non_json_command_failure_keeps_actual_tail(self):
+        summary = self.summary("Compiling helper\nerror: linker failed with exit code 1\nld: missing symbol device_binding\n")
+        self.assertIn("linker failed with exit code 1", summary)
+        self.assertIn("missing symbol device_binding", summary)
+
+    def test_both_json_and_text_failure_excerpts_are_bounded(self):
+        rendered = "error[E0004]: missing match\n --> src/lib.rs:42:7\n" + "x" * 10_000
+        for text in [rendered, json.dumps({"reason": "compiler-message", "message": {
+                "level": "error", "rendered": rendered}})]:
+            with self.subTest(json=text.startswith("{")):
+                summary = self.summary(text, 512)
+                self.assertLessEqual(len(summary), 512)
+                self.assertIn("excerpt truncated", summary)
+
+
 class DiagnosticContract(unittest.TestCase):
     def signature(self, message, source="fn a() {}\nold\n"):
         return diagnostic_signature(message, lambda _: (PACKAGES[1], "src/lib.rs"),

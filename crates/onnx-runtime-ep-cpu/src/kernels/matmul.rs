@@ -1745,7 +1745,6 @@ fn gemm_bt_col_parallel(
 /// no two tasks touch the same element — the `Send`/`Sync` impls are sound
 /// given that invariant, which [`gemm_bt_panel_parallel`] upholds. Same pattern
 /// and same argument as `x86_sgemm::CPtr`.
-
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
 struct PanelCPtr(*mut f32);
@@ -1795,7 +1794,6 @@ impl PanelCPtr {
 ///
 /// Both remainders (`n % PNR` columns, `m % PMR` rows) are swept after the
 /// panels, in one parallel pass over output rows.
-
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn gemm_bt_panel_parallel(
     a: &[f32],
@@ -1882,7 +1880,6 @@ fn gemm_bt_panel_parallel(
 /// of parallelism, so a `b` that would be two L2-sized panels cannot occupy
 /// eight threads. Splitting `n16` evenly across the pool and taking whichever
 /// is narrower keeps both properties.
-
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn gemm_bt_panel_width(k: usize, n16: usize, threads: usize) -> usize {
     let pnr = gemm_bt_avx2::panel_stride();
@@ -1929,7 +1926,6 @@ fn gemm_bt_prefers_packed(rows: usize, k: usize, n: usize) -> bool {
 ///   grid geomean (1.194 vs 1.177) but turned `mixtral`'s first GEMM into a
 ///   consistent small loss, which is the wrong trade for a shape that is always
 ///   on the critical path.
-
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn gemm_bt_packed_mt_fits(m: usize, k: usize, threads: usize) -> bool {
     k >= gemm_bt_avx2::PANEL_BYTES / (gemm_bt_avx2::panel_stride() * 16)
@@ -2297,14 +2293,12 @@ mod gemm_bt_avx2 {
     /// Rows per micro-tile band, exposed so drivers can cut row blocks on a
     /// band boundary.
     #[inline]
-
     pub fn band_rows() -> usize {
         PMR
     }
 
     /// Columns per packed micro-panel, exposed for the same reason.
     #[inline]
-
     pub fn panel_stride() -> usize {
         PNR
     }
@@ -2353,9 +2347,7 @@ mod gemm_bt_avx2 {
     /// # Safety
     /// AVX2+FMA available. `a_row` is valid for `k` reads, `bt` for `n*k`
     /// reads, and `c_row` for `n` writes.
-
     #[target_feature(enable = "avx2,fma")]
-
     pub unsafe fn dot_row_tail(
         a_row: *const f32,
         bt: *const f32,
@@ -5777,7 +5769,6 @@ mod tests {
     }
 
     #[test]
-
     fn prepared_operands_keep_funded_readers_and_pack_identity_through_concurrent_compute() {
         use crate::kernels::testutil::RecordingGovernor;
         use onnx_runtime_memory_api::{MemoryRole, Tier};
@@ -10657,7 +10648,6 @@ mod tests {
     /// exercises the `4×2` interior tile, the `dot` edge/GEMV path, `k % 8`
     /// tails, odd `n`, leftover rows (`rows % 4`), the `m == 1` decode case and
     /// `n == 1`.
-
     #[test]
     fn gemm_bt_matches_naive_reference_across_shapes() {
         // (m, k, n): full tiles, tails, odd n, decode rows, single row/col.
@@ -10700,7 +10690,6 @@ mod tests {
     /// The zero-extent guards must leave a correctly sized result and never
     /// panic on the chunking math: `m == 0` and `n == 0` produce empty products
     /// and `k == 0` produces all-zero dot products.
-
     #[test]
     fn gemm_bt_handles_zero_extents() {
         // m == 0: nothing to write.
@@ -10746,7 +10735,6 @@ mod tests {
     /// weight layout must equal the *removed* production path — materialize the
     /// `[k][n]` transpose, then run the plain `gemm`. Values must match within a
     /// tight f32 tolerance (only the summation order differs).
-
     #[test]
     #[allow(clippy::needless_range_loop)]
     fn gemm_bt_matches_transpose_then_gemm() {
@@ -10794,7 +10782,6 @@ mod tests {
     /// `tile_4x2` regardless of the ambient pool width - the ambient pool would
     /// otherwise split small `m`/`n` into one-row / one-column tasks that never
     /// reach the tile. Checked against the independent naive oracle.
-
     #[test]
     fn gemm_bt_tile_kernel_matches_naive_single_threaded() {
         const SHAPES: &[(usize, usize, usize)] = &[
@@ -10854,7 +10841,6 @@ mod tests {
     /// is chosen by a *shape predicate*, so if that predicate is ever retuned
     /// these shapes could silently stop reaching the code under test and the
     /// oracle comparison would keep passing against the unpacked kernel.
-
     #[test]
     fn gemm_bt_packed_kernel_matches_naive_single_threaded() {
         const SHAPES: &[(usize, usize, usize)] = &[
