@@ -79,3 +79,13 @@ error. This reuses normalized URI resolution and caches, does not re-fetch schem
 references, and consumes the caller's actual builder/fuel limits. No second
 byte-token parser is constructed. Unsupported original cardinality combinations
 remain unsupported rather than being enabled by the policy.
+
+### Actual sampled model-token membership
+
+LexerSpec::restrict_model_token_ids intersects numeric model-token terminals
+with canonical occupied IDs from an explicitly admitted output projection before
+prefix/EOF recognizer-only cells are appended. Empty bytes do not prove presence:
+sparse holes and input-only IDs cannot witness generated continuations, while
+actual empty tokens and valid members of mixed numeric ranges retain identity.
+This is a narrow compile-boundary operation; it does not solve unrestricted
+global grammar satisfiability or change upstream TokEnv's membership-free trait.

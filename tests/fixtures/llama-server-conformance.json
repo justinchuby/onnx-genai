@@ -293,6 +293,9 @@
         "lora_startup_process_retry",
         "lora_startup_worker_identity",
         "lora_startup_header_budget",
+        "realtime_text_resources_native",
+        "realtime_contextual_unlimited_history",
+        "contextual_numeric_history_owner",
         "hosted_contextual_regex_cancel_http"
       ],
       "remaining": [
@@ -322,7 +325,9 @@
         "metrics_spec_stop",
         "metrics_spec_cancel",
         "metrics_spec_partial",
-        "metrics_mtp_seed"
+        "metrics_mtp_seed",
+        "sparse_native_probability_buffered",
+        "sparse_native_probability_sse"
       ],
       "remaining": [
         "Complete protocol/parameter/default/model/backend cross-product remains open. Linked synthetic Native CPU fixtures now cover PSM and SPM full extra-context prompts, successful SSE, file-order-dependent inference and producer cancellation. Broader tokenizer/model/device combinations and physical cancellation ownership need separate evidence. The authored file-context template belongs only to native /infill; OpenAI suffix and engine convenience framing omit that wire-specific template.",
@@ -614,10 +619,28 @@
         "contextual_regex_raw_grammars",
         "contextual_regex_lora_parameter_frames",
         "native_explicit_cold_control",
+        "legacy_frontier_resource_retry",
+        "realtime_text_resources_native",
+        "realtime_text_program_native",
+        "realtime_text_program_ws",
+        "realtime_contextual_unlimited_history",
+        "contextual_numeric_history_owner",
+        "constraint_output_domain",
+        "constraint_raw_output_domain",
+        "sparse_token_inventory",
+        "sparse_byte_queries",
+        "sparse_byte_grammar",
+        "sparse_output_selection",
+        "sparse_explicit_environment",
+        "sparse_lazy_grammar",
+        "sparse_plain_fused_literal",
+        "sparse_device_selection",
         "contextual_regex_native_backref_http",
         "contextual_regex_native_lookahead_http",
         "hosted_contextual_regex_tool_lark_http",
-        "hosted_contextual_regex_cancel_http"
+        "hosted_contextual_regex_cancel_http",
+        "sparse_native_probability_buffered",
+        "sparse_native_probability_sse"
       ],
       "remaining": [
         "Continuous batching progress and the full control/default/reporting cross-product remain open. These source definitions do not claim fresh complete-cohort execution.",
@@ -6524,7 +6547,7 @@
         "native-backend"
       ],
       "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
-      "assertions": "Real WAV→features→Neg→Neg→decoder forces computed-media interpretation in Native CPU and ORT reference; normal/transcription templates and buffered/SSE produce raw hello versus actual grammar-selected world with exact usage. Computed-media /props retains samplers and custom_sampler_order=true; public temperature sampler request executes on both Native and ORT.",
+      "assertions": "Real WAV\u2192features\u2192Neg\u2192Neg\u2192decoder forces computed-media interpretation in Native CPU and ORT reference; normal/transcription templates and buffered/SSE produce raw hello versus actual grammar-selected world with exact usage. Computed-media /props retains samplers and custom_sampler_order=true; public temperature sampler request executes on both Native and ORT.",
       "source_markers": [
         "computed_audio_native_and_ort_real_graphs_apply_grammar_before_buffered_or_sse_selection"
       ]
@@ -7158,7 +7181,7 @@
         "native-backend"
       ],
       "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
-      "assertions": "Real Native CPU/explicit ORT stateless providers distinguish full prefix recomputation3→4 (hello/world, complete context4) from forgotten history3→1 (hello/mismatch, unclassified/incomplete); actual provider invocation counts and physical token widths remain asserted.",
+      "assertions": "Real Native CPU/explicit ORT stateless providers distinguish full prefix recomputation3\u21924 (hello/world, complete context4) from forgotten history3\u21921 (hello/mismatch, unclassified/incomplete); actual provider invocation counts and physical token widths remain asserted.",
       "source_markers": [
         "stateless_full_prefix_and_single_token_forgetting_have_distinct_actual_coverage"
       ]
@@ -7174,7 +7197,7 @@
         "native-backend"
       ],
       "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
-      "assertions": "Actual Native CPU/explicit ORT full-prefix decoder→HiddenStates or declared Aux row→Hosted selection still emits hello/world and retains two real decoder forwards/cost/context4; actual Native5/7 component runs prove the paths execute. Incomplete coverage and zero logical-rate output steps prevent transparent-target claims; the separate prep→decoder Logits→selection case remains complete.",
+      "assertions": "Actual Native CPU/explicit ORT full-prefix decoder\u2192HiddenStates or declared Aux row\u2192Hosted selection still emits hello/world and retains two real decoder forwards/cost/context4; actual Native5/7 component runs prove the paths execute. Incomplete coverage and zero logical-rate output steps prevent transparent-target claims; the separate prep\u2192decoder Logits\u2192selection case remains complete.",
       "source_markers": [
         "real_hidden_or_auxiliary_target_rows_keep_work_without_forging_logical_rate"
       ]
@@ -8485,7 +8508,7 @@
       "target": "test:audio_feature_normalization",
       "test": "composed_preemphasis_log_mel_sample_statistics_match_independent_references",
       "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU DSP/Native workflow, not full frontend/stream/device/transport/memory-governance acceptance.",
-      "assertions": "Complete preemphasis→symmetric Hann/zero-centered FFT→natural log/additive floor→sample-variance normalization across three odd/even FFT/window/hop geometries and two clip lengths, independent NumPy preemphasis bits plus f64 direct DFT/Slaney/Welford references; unchanged raw branches, masks and counts.",
+      "assertions": "Complete preemphasis\u2192symmetric Hann/zero-centered FFT\u2192natural log/additive floor\u2192sample-variance normalization across three odd/even FFT/window/hop geometries and two clip lengths, independent NumPy preemphasis bits plus f64 direct DFT/Slaney/Welford references; unchanged raw branches, masks and counts.",
       "source_markers": []
     },
     "gguf_metadata_scalars": {
@@ -9347,7 +9370,7 @@
       "target": "lib",
       "test": "pipeline::state_file::tests::workflow_file_preserves_real_effect_and_output_protocol_continuations_across_workers",
       "execution_contract": "Canonical boundary harness over actual loaded ordinary Native CPU component packages; no external tool implementation, device, all-model or global RSS claim.",
-      "assertions": "Actual canonical transaction/publication boundary over loaded Native CPU workers preserves effect3→4, nontrivial revision head/cursor/lineage/retract/closure/payload, new-stream allocator and event sequence2→3. Checksummed malformed facts refuse before payloads and refund without publication. The harness implements no external service/tool effects.",
+      "assertions": "Actual canonical transaction/publication boundary over loaded Native CPU workers preserves effect3\u21924, nontrivial revision head/cursor/lineage/retract/closure/payload, new-stream allocator and event sequence2\u21923. Checksummed malformed facts refuse before payloads and refund without publication. The harness implements no external service/tool effects.",
       "source_markers": []
     },
     "workflow_file_legacy_allocators": {
@@ -10213,7 +10236,7 @@
       "assertions": "Raw spaces and control spellings are preserved; join byte fragments before UTF-8 projection, replace incomplete UTF-8, and default missing tokens to empty content.",
       "source_markers": [
         "<0x20>",
-        " é .",
+        " \u00e9 .",
         "std::fs::remove_file",
         "json!({})"
       ],
@@ -10901,6 +10924,209 @@
         "workflow-test-support"
       ]
     },
+    "legacy_frontier_resource_retry": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/response_constraint.rs",
+      "target": "lib",
+      "test": "response_constraint::tests::literal_and_strip_frontier_workspace_refusal_is_resource_unknown_and_same_language_retries",
+      "required_features": [],
+      "execution_contract": "Source-only pure canonical tokenizer/constraint search plus actual processor compiler seam. Requires revision-bound positive discovery/execution; no Native inference, HTTP or complete Host/RSS claim.",
+      "assertions": "Literal and trailing-Strip continuation searches reject one-byte workspace as typed retryable resource-unknown rather than mask=false; repeated refusal preserves retry state, a larger workspace admits the same grammar/history/candidate/output limit, and actual GenerateOptions-to-processor compilation carries the workspace policy.",
+      "source_markers": []
+    },
+    "realtime_text_resources_native": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/realtime.rs",
+      "target": "lib",
+      "test": "realtime::tests::native_realtime_text_resources_refuse_frontier_without_replacing_old_grammar_and_larger_session_retries",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source-defined actual synthetic Native CPU fixture requiring exact revision-bound positive discovery/execution. No fresh runtime, all-model, Unlimited contextual replay or complete Host/RSS claim.",
+      "assertions": "Immutable output/workspace policy reaches publication and literal constraint search; repeated one-byte frontier refusal retains actual prior terminal-mask/workspace/publication owners and Host charge while error lives, old grammar still selects a real Native token, and a new same-language session with explicitly larger workspace admits the prior unknown continuation.",
+      "source_markers": []
+    },
+    "realtime_text_program_native": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/realtime.rs",
+      "target": "lib",
+      "test": "realtime::tests::native_realtime_publication_uses_explicit_immutable_program_and_output_resource_policy",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source-defined actual synthetic Native CPU fixture requiring exact revision-bound positive discovery/execution. No fresh runtime, all-model, Unlimited contextual replay or complete Host/RSS claim.",
+      "assertions": "Actual Regex publication preparation rejects an insufficient immutable program allowance as typed resource-unknown; a new session with larger program policy prepares the same decoder with exact output/program and bounded stage-workspace limits. Not Unlimited constrained Regex execution.",
+      "source_markers": []
+    },
+    "realtime_text_program_ws": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/realtime/websocket.rs",
+      "target": "lib",
+      "test": "realtime::websocket::tests::websocket_operator_text_program_policy_refuses_before_response_and_larger_config_retries",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source-defined actual synthetic Native CPU fixture requiring exact revision-bound positive discovery/execution. No fresh runtime, all-model, Unlimited contextual replay or complete Host/RSS claim.",
+      "assertions": "Real WebSocket session receives the operator text-resource policy on its native worker; tiny immutable Regex program allowance fails before response.created, while a new larger-config server emits unchanged independent canonical Native text through a completed response. No new session.update wire fields.",
+      "source_markers": []
+    },
+    "realtime_contextual_unlimited_history": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/realtime.rs",
+      "target": "lib",
+      "test": "realtime::tests::native_realtime_unlimited_contextual_empty_tokens_use_funded_history_and_resource_retry",
+      "required_features": [
+        "native-backend"
+      ],
+      "execution_contract": "Source-defined exact tokenizer/Native fixture as stated; positive compiled discovery and revision-bound execution remain mandatory. No fresh pass, arbitrary-model or complete heap/RSS claim.",
+      "assertions": "Actual Native realtime Regex Replace starts under logical Unlimited with bounded layout-derived history; repeated zero-byte tokens cross the real ordinary default, then physical capacity refuses as typed resource-unknown before a Native quantum without replacing history owner or charge. Cancellation remains usable; larger explicit same-language session crosses the old capacity. No EOF at a resource boundary. Resource refusal preserves both governor and process ledgers while the error lives.",
+      "source_markers": []
+    },
+    "contextual_numeric_history_owner": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/contextual_decoder.rs",
+      "target": "lib",
+      "test": "contextual_decoder::tests::unlimited_contextual_numeric_history_is_funded_per_entity_and_empty_tokens_do_not_bypass_capacity",
+      "required_features": [],
+      "execution_contract": "Source-defined exact tokenizer/Native fixture as stated; positive compiled discovery and revision-bound execution remain mandatory. No fresh pass, arbitrary-model or complete heap/RSS claim.",
+      "assertions": "Nonstreaming canonical decoder history charges real ProcessorHistory numeric capacity independently of text bytes; denied fork preserves original owner/charges, successful fork owns separate funded payload and refunds at drop, empty-token history capacity remains typed resource-unknown and does not end the stream. In-place recovery at zero headroom preserves the actual original numeric pointer and charge and replays a full history before the same typed refusal.",
+      "source_markers": []
+    },
+    "constraint_output_domain": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::fixed_output_domain_excludes_dense_and_sparse_input_only_literal_witnesses_but_dynamic_keeps_admitted_future_width",
+      "required_features": [],
+      "execution_contract": "Source-defined actual PreparedTokenPolicy target-row processor and canonical tokenizer/grammar compilation. Requires exact compiled discovery and execution; no Native graph, embedding capacity, HTTP or all-sparse-byte-codec claim.",
+      "assertions": "Actual output row7 cannot use dense input-only7 or sparse input-only12 as a future b witness for ab\u2192JSON7. Prompt and ordinary encode/decode/pieces preserve input IDs. Dynamic admitted maximum8 accepts a on current row7, then actually processes/commits b on row8 and publishes7.",
+      "source_markers": []
+    },
+    "constraint_raw_output_domain": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::raw_model_token_grammar_cannot_name_input_only_ids_outside_admitted_output_domain",
+      "required_features": [],
+      "execution_contract": "Source-defined actual PreparedTokenPolicy target-row processor and canonical tokenizer/grammar compilation. Requires exact compiled discovery and execution; no Native graph, embedding capacity, HTTP or all-sparse-byte-codec claim.",
+      "assertions": "Raw Lark and GBNF model-token references to dense-tail7 and sparse12 fail against the admitted seven-entry output domain, while those IDs remain valid prompt/encode IDs. No claim that ordinary text raw grammars solve all tokenizer reachability.",
+      "source_markers": []
+    },
+    "sparse_token_inventory": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-tokenizers/src/id_inventory.rs",
+      "target": "lib",
+      "test": "id_inventory::tests::holes_aliases_and_high_input_ids_do_not_allocate_by_span",
+      "execution_contract": "Focused generic tokenizer/constraint source definition; not compiled or executed, not HTTP/frontend or arbitrary codec acceptance.",
+      "assertions": "Sorted occupied IDs preserve holes, aliases and u32MAX in O(defined IDs) storage without span allocation.",
+      "source_markers": [],
+      "package": "onnx-genai-tokenizers",
+      "package_manifest": "crates/onnx-genai-tokenizers/Cargo.toml"
+    },
+    "sparse_byte_queries": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/tokenization.rs",
+      "target": "lib",
+      "test": "tokenization::sparse_inventory_tests::sparse_byte_level_and_fallback_queries_preserve_original_ids_empty_tokens_and_fragments",
+      "execution_contract": "Focused generic tokenizer/constraint source definition; not compiled or executed, not HTTP/frontend or arbitrary codec acceptance.",
+      "assertions": "Real WordLevel byte decoder programs with ByteLevel/ByteFallback preserve input12, high40, invalid holes and legitimate empty pieces; exact fallback fragments and incremental publication reconstruct \u00e9; output7 projection leaves input tokenizer intact.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "sparse_byte_grammar": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/tokenization.rs",
+      "target": "lib",
+      "test": "tokenization::sparse_inventory_tests::sparse_byte_fallback_actual_grammar_accepts_high_id_sequence_and_excludes_holes",
+      "execution_contract": "Focused generic tokenizer/constraint source definition; not compiled or executed, not HTTP/frontend or arbitrary codec acceptance.",
+      "assertions": "Actual Lark/llguidance model-token compilation and masks accept sparse40\u21922 and a real empty token, exclude holes and reject raw references outside generated membership.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "sparse_output_selection": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/tokenization.rs",
+      "target": "lib",
+      "test": "tokenization::sparse_inventory_tests::sparse_actual_selection_masks_high_logit_holes_but_keeps_empty_and_high_defined_ids",
+      "execution_contract": "Focused generic tokenizer/constraint source definition; not compiled or executed, not HTTP/frontend or arbitrary codec acceptance.",
+      "assertions": "Actual ProcessorChain row processing masks highest-logit holes while preserving valid empty ID4; dynamic current row7 retains admitted future41 and selects defined40 on later row.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "sparse_explicit_environment": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-toktrie-hf-tokenizers/src/lib.rs",
+      "target": "lib",
+      "test": "tests::sparse_environment_requires_explicit_extent_and_roles_do_not_imply_row_count",
+      "execution_contract": "Focused public adapter source definition; not compiled/executed, not HTTP or general external TokEnv grammar acceptance.",
+      "assertions": "Explicit output41 preserves actual high40 through concrete and trait-erased byte environment; output7 retains empty4 and excludes absent5/input12 from generated membership without cropping input encoder. Compact six-row authoritative roles40/12 become truthful TokRxInfo41 and are filtered for extent7; zero output extent refuses.",
+      "source_markers": [],
+      "package": "onnx-genai-toktrie-hf-tokenizers",
+      "package_manifest": "crates/onnx-genai-toktrie-hf-tokenizers/Cargo.toml"
+    },
+    "sparse_lazy_grammar": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/gbnf/lazy.rs",
+      "target": "lib",
+      "test": "gbnf::lazy::tests::sparse_lazy_gbnf_replays_high_byte_tokens_and_rejects_input_only_activation",
+      "execution_contract": "Actual byte fallback/lazy GBNF source regression; fresh execution required on final integrated source.",
+      "assertions": "Explicit output41 activates sparse high40 C3, continues2 A9 and completes EOS3; hole5 is excluded, rewind restores/retries original history, output7 refuses input-only trigger40 before cursor publication while input encode12 remains correct.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "sparse_plain_fused_literal": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/byte_stream.rs",
+      "target": "lib",
+      "test": "byte_stream::tests::plain_fused_sparse_utf8_literal_and_empty_replace_match_independent_tokenizer",
+      "execution_contract": "Focused generic fused UTF8/tokenizer source definition; fresh execution required, not HTTP/frontend acceptance.",
+      "assertions": "Explicit Fuse without ByteLevel/ByteFallback admits sparse12/40 and empty4 through literal/empty Replace; Unicode and hex-looking ordinary token spellings stay text; incremental pieces plus EOF equal independent registry tokenizer output, and holes remain absent.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "sparse_device_selection": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/processors.rs",
+      "target": "lib",
+      "test": "processors::ordered_sampler_tests::sparse_defined_mask_disables_raw_greedy_and_fused_device_bypass_without_cropping_input",
+      "execution_contract": "Actual device-plan selection/optimizer/host sampler source regression; fresh execution required; does not execute a GPU kernel.",
+      "assertions": "Mandatory sparse membership disables empty/raw-argmax/raw-greedy-speculation bypass, real host selector chooses defined40 instead of high-logit hole39, TopK/TopP fusion cannot revive device sampling, and dense admitted prefix5 keeps original greedy/categorical fast paths despite high input-only IDs. A row finite only at missing IDs rejects before an infallible sampler can invent token zero.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "sparse_probability_report": {
+      "package": "onnx-genai-engine",
+      "test": "decode_loop::tests::sparse_high_id_probability_reports_filter_holes_preserve_model_mass_and_funded_seeded_retry",
+      "execution_contract": "Source definition; runtime receipt required. Actual physical41 row, defined high40, dominant undefined39, real ProcessorChain and ProbabilitySnapshot. No HTTP or device execution claim.",
+      "assertions": "Alternatives include only actual defined IDs even top41; selected40 once; Model preserves raw physical denominator including hole mass while Processed scores actual masked distribution. Quota refusal refunds and precedes RNG; explicit funded retry preserves seeded selection. Undefined selected39 rejects. Real sparse WordLevel/Fuse tokenizer resolves every returned alternative to its actual spelling, retains explicit empty4, and decodes high40 as forty; hole39 has no piece.",
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/decode_loop.rs",
+      "target": "lib",
+      "source_markers": [],
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
     "hosted_contextual_regex_tool_lark_http": {
       "kind": "rust",
       "package": "onnx-genai-server",
@@ -10957,6 +11183,94 @@
       "execution_contract": "Source definition requiring exact revision-bound positive discovery and execution. Explicit Native CPU through actual in-process HTTP; no broader backend/model or fresh runtime claim.",
       "assertions": "Existing Native nonregular backreference HTTP case compares buffered/SSE/probability content against independent canonical tokenizer output and retries; requires fresh execution.",
       "source_markers": []
+    },
+    "managed_history_pending_retirement": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/processor_history.rs",
+      "target": "lib",
+      "test": "processor_history::tests::managed_history_unpublished_replacements_restore_physical_baseline_and_retry_without_trimming",
+      "execution_contract": "Actual managed Native CPU Host allocator and process manager regression source. Runtime receipt required; no standalone-only or HTTP inference.",
+      "assertions": "Dropped, later callback Err/unwind, stale/wrong-owner/oversized token commit retire only newly admitted replacement; old pointer/allocation identity/history and both physical ledgers stay exact with idle0 while errors live. Same-history successful retry keeps committed idle128 distinctly, last allocator teardown releases all funding. No trim and no retirement of published history. Checked logical revisions reject clear-and-reappend equal-length ABA and intervening text writes; stale rejection preserves the new current prefix before a fresh retry.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "sparse_padded_output_tail": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/pipeline/token_policy.rs",
+      "target": "lib",
+      "test": "pipeline::token_policy::tests::explicit_padded_output_extent_runs_authored_native_policy_without_prefix_or_max_input_inference",
+      "execution_contract": "Actual Native CPU authored64-row hosted policy and two real ONNX Neg forwards; real sparse WordLevel/Fuse inventories including noID0 and input200. Fresh runtime receipt required; not a manual-chain-only acceptance.",
+      "assertions": "Actual interpreted generation resolves declared64 extent independently of membership, masks dominant padding63 and publishes token40. Model/Processed independent numeric oracles omit holes and input200. Compact contract stores only occupied rows; rawLark40 accepts/63 rejects. Explicit Dynamic64 accepts current41/future64, Fixed7/actual8 rejects; undeclared no-prefix fallback never invents cap from input200.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "history_revision_exhaustion": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/processor_history.rs",
+      "target": "lib",
+      "test": "processor_history::tests::history_checked_revision_exhaustion_never_wraps_or_revalidates_old_preparation",
+      "execution_contract": "Behavioral test source; fresh runtime receipt required. Managed allocator applies only to managed_content_capacity case.",
+      "assertions": "Checked revision exhaustion cannot wrap, mutate history, or revalidate a stale proof; clear enters permanently exhausted state and subsequent preparation/mutations refuse.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "managed_content_capacity_pending_retirement": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/response_constraint.rs",
+      "target": "lib",
+      "test": "response_constraint::tests::managed_content_capacity_candidates_retire_on_drop_error_poison_and_overshadow_without_retiring_committed_history",
+      "execution_contract": "Behavioral test source; fresh runtime receipt required. Managed allocator applies only to managed_content_capacity case.",
+      "assertions": "Actual managed CPU Host+process ledgers, old pointer/allocation identity and idle0 survive uncommitted candidate drop, later Err/unwind, wrong identity and actual mutex poison. Fresh retry copies current prefix. Overshadowed smaller candidate retires without changing the larger committed owner; ordinary committed idle remains distinct and allocator teardown releases funding; no trim. Actual outer ContentConstraint.prepare and nested lazy PreparedConstraint retain pending capacity through transport; abandoned outer proof and wrong-context refusal scope drop return exact physical baseline while errors remain alive.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "sparse_grammar_capacity_preflight": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/logits.rs",
+      "target": "lib",
+      "test": "logits::tests::grammar_backend_extent_refuses_huge_compact_domains_before_dense_expansion",
+      "execution_contract": "Actual tiny3-ID tokenizer and huge explicit extent refusal before any dense projection/row expansion, observed with private per-test-thread allocation-boundary counters. Fresh runtime receipt required; Engine uses an actual1-byte scope.",
+      "assertions": "Same toktrie24-bit format capacity is checked before dense expansion for public environment/projection and Engine tokenizer/compact rows. Prefix/EOF cells are checked with actual extra count. Huge u32MAX refuses actionably with no dense call; adapter41/64 real projections remain valid.",
+      "source_markers": [],
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
+    },
+    "sparse_adapter_capacity_preflight": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-toktrie-hf-tokenizers/src/lib.rs",
+      "target": "lib",
+      "test": "tests::backend_extent_preflight_refuses_huge_compact_projection_before_dense_headers",
+      "execution_contract": "Actual tiny3-ID tokenizer and huge explicit extent refusal before any dense projection/row expansion, observed with private per-test-thread allocation-boundary counters. Fresh runtime receipt required; Engine uses an actual1-byte scope.",
+      "assertions": "Same toktrie24-bit format capacity is checked before dense expansion for public environment/projection and Engine tokenizer/compact rows. Prefix/EOF cells are checked with actual extra count. Huge u32MAX refuses actionably with no dense call; adapter41/64 real projections remain valid.",
+      "source_markers": [],
+      "package": "onnx-genai-toktrie-hf-tokenizers",
+      "package_manifest": "crates/onnx-genai-toktrie-hf-tokenizers/Cargo.toml"
+    },
+    "sparse_native_probability_buffered": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/sparse_probability_http.rs",
+      "target": "test:sparse_probability_http",
+      "test": "native_completion_sparse_probabilities_buffered_preserve_ids_empty_pieces_and_model_mass",
+      "execution_contract": "Actual native completion router HTTP buffered/SSE handlers and Native CPU authored64-row two-Neg graph. Tiny6-ID and noID0/3-ID inventories; no helper-only, browser or GPU claim. Fresh runtime receipt required.",
+      "assertions": "Both /completion aliases accept n_probs64, preserve high40 and empty4 bytes with original IDs, omit holes63 and input200, retain honest raw Model mass and Sampling pointmass; actual /tokenize and /detokenize preserve high input ID. Buffered/SSE content/tokens/probability events checked including empty output.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "sparse_native_probability_sse": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-server/tests/sparse_probability_http.rs",
+      "target": "test:sparse_probability_http",
+      "test": "native_completion_sparse_probabilities_sse_preserve_ids_empty_pieces_and_model_mass",
+      "execution_contract": "Actual native completion router HTTP buffered/SSE handlers and Native CPU authored64-row two-Neg graph. Tiny6-ID and noID0/3-ID inventories; no helper-only, browser or GPU claim. Fresh runtime receipt required.",
+      "assertions": "Both /completion aliases accept n_probs64, preserve high40 and empty4 bytes with original IDs, omit holes63 and input200, retain honest raw Model mass and Sampling pointmass; actual /tokenize and /detokenize preserve high input ID. Buffered/SSE content/tokens/probability events checked including empty output.",
+      "source_markers": [],
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml"
     }
   },
   "routes": [
@@ -11339,9 +11653,11 @@
         "ngram_mod_http_disconnect",
         "request_repetition_alias",
         "request_repetition_alias_http",
-        "request_repetition_alias_wire_validation"
+        "request_repetition_alias_wire_validation",
+        "sparse_native_probability_buffered",
+        "sparse_native_probability_sse"
       ],
-      "assertions": "Actual completion output tokens/counts, stop state and progress. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset.",
+      "assertions": "Actual completion output tokens/counts, stop state and progress. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset. Sparse Native probability wire definitions use actual inventory positions and preserve high/empty IDs and input tokenization; fresh final-source execution is required.",
       "remaining": [
         "Continuous batching progress and full parameter/backend acceptance.",
         "Reasoning-default Native CPU and explicit ORT HTTP tests passed on the prior frozen integration source; repeat final-source acceptance after runtime integration changes. Source linkage alone is not a general parity claim.",
@@ -11355,9 +11671,11 @@
       "evidence": [
         "native_completion",
         "progress",
-        "sampling"
+        "sampling",
+        "sparse_native_probability_buffered",
+        "sparse_native_probability_sse"
       ],
-      "assertions": "Actual completion output tokens/counts, stop state and progress.",
+      "assertions": "Actual completion output tokens/counts, stop state and progress. Sparse Native probability wire definitions use actual inventory positions and preserve high/empty IDs and input tokenization; fresh final-source execution is required.",
       "remaining": [
         "Continuous batching progress and full parameter/backend acceptance."
       ]
@@ -11380,9 +11698,11 @@
       "scope": "server",
       "evidence": [
         "tokenizer",
-        "native_raw_detokenize"
+        "native_raw_detokenize",
+        "sparse_native_probability_buffered",
+        "sparse_native_probability_sse"
       ],
-      "assertions": "Raw lexical pieces concatenate before UTF-8 projection; spaces/control spellings and absent-token defaults match the native contract, with actionable unknown-ID errors.",
+      "assertions": "Raw lexical pieces concatenate before UTF-8 projection; spaces/control spellings and absent-token defaults match the native contract, with actionable unknown-ID errors. Sparse Native probability wire definitions use actual inventory positions and preserve high/empty IDs and input tokenization; fresh final-source execution is required.",
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity."
       ]
@@ -11640,9 +11960,11 @@
       "scope": "server",
       "evidence": [
         "tokenizer",
-        "native_tokenize_missing_content"
+        "native_tokenize_missing_content",
+        "sparse_native_probability_buffered",
+        "sparse_native_probability_sse"
       ],
-      "assertions": "Actual tokenizer round trip/pieces and unknown-ID errors. Missing content returns an empty list without adding special tokens; explicit null is rejected.",
+      "assertions": "Actual tokenizer round trip/pieces and unknown-ID errors. Missing content returns an empty list without adding special tokens; explicit null is rejected. Sparse Native probability wire definitions use actual inventory positions and preserve high/empty IDs and input tokenization; fresh final-source execution is required.",
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity."
       ]
@@ -11982,11 +12304,13 @@
         "realtime",
         "realtime_duplex",
         "literal_ws_empty_priority",
-        "literal_ws_transfer"
+        "literal_ws_transfer",
+        "realtime_text_program_ws"
       ],
       "assertions": "Real Native websocket text/duplex cancellation and budget behavior.",
       "remaining": [
-        "Forcing beyond declared turn-based tagged-json token-mask workflows, duplex tools, pressure/overlap and device wire acceptance."
+        "Forcing beyond declared turn-based tagged-json token-mask workflows, duplex tools, pressure/overlap and device wire acceptance.",
+        "Fresh shared text-resource-policy tests are required; the Native Unlimited contextual history tests are separate source definitions and do not establish fresh WebSocket acceptance."
       ]
     }
   ]
