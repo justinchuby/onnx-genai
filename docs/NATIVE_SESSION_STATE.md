@@ -377,3 +377,68 @@ its reservation, so closing an unused session permits a later retry.
 Portable workflow support does not require extra intermediate ONNX `value_info` declarations. For example, explicit `Squeeze` axes can infer `Bool [batch]` to scalar `Bool []` even when `batch` is symbolic. The actual squeezed extent must still be one at execution: a zero retained dimension does not waive this requirement. Both ordinary execution and cross-worker file continuation are checked with the original unannotated seeded If fixture; deterministic If and Loop fixtures also have independent official ONNX checking, shape inference and reference values.
 
 An unresolved element type now names the actual value and `Undefined` dtype and explains the type-inference remedy. It is distinct from an unrepresentable tensor size or storage geometry.
+
+### MTP original physical-owner publication
+
+A Native MTP Model prepares its funded original physical owner before the
+Model is published. The head receives the target's actual Host/process scope
+before that preparation. It creates only the declared initial kernel capsule,
+empty private KV and cold fixed-cell backing; it does not forward the head or
+execute a target conditioning seed. Import preflight, validation and restore
+borrow this existing participant and cannot lazily allocate a replacement.
+
+Consequently the loaded Model's actual budget includes this initial owner.
+Proposal and import pressure tests must establish that real loaded baseline
+before applying pressure, then preserve the original owner and exact ledger on
+failure. This publication rule applies to Local and capability-validated
+literal-initialized AcceptedPrefix profiles; both include the actual cold owner
+in their load-time budget without executing a head step.
+
+### MTP conditioning-state initialization
+
+`target_hidden` seeds the first head input of each proposal when MTP retains
+only its KV cells. KV retention alone does not retain conditioning across
+proposal boundaries.
+
+A recurrent binding that owns `target_hidden_input` must declare its one
+conditioning owner and the cold/reset initialization event explicitly. This new
+`conditioning` field requires `schema_version: v1.24` on the containing metadata
+document; KV-only documents that omit it retain their original schema floor:
+
+```yaml
+state:
+  kind: accepted_prefix
+  recurrent:
+    - state: mtp.conditioning
+      input: hidden_states
+      output: state.next
+  conditioning:
+    state: mtp.conditioning
+    initialization: target_hidden_on_cold_or_reset
+```
+
+The workflow cell's literal initializer creates the declared cold/reset backing.
+On the first actual head input after that event, its single conditioning owner
+adopts the real target seed for that input position, even when the literal has a
+different value. Subsequent aligned inputs consume that cell's actual output.
+The runtime does not feed it a second time as an extra fixed-cell input. Reset
+returns the owner to cold, so the next input again adopts its matching target
+seed. Snapshots and accepted replay must preserve both the payload and this
+phase. Catch-up obtains historical target seeds by actual target replay from a
+retained anchor; the current final hidden row is not a seed for older positions.
+
+The Native CPU constructor admits literal-initialized AcceptedPrefix only after checking
+its actual target undo/replay capability, every loaded head input/cache binding,
+and successful construction of the funded complete physical participant. The
+result is bound to that target's physical origin, loaded identity and exact
+Host/process scope; execution and portable preflight consume the same proof.
+The complete participant owns private KV, fixed cells, conditioning/carry,
+semantic kernels, accepted-input provenance and the complete target replay
+anchor. Omitted lifetime metadata keeps its declared accepted-prefix meaning;
+request mode `none` defers head work and reenabling catches up with actual
+historical target seeds. Result errors and caught panics attempt both independent
+undo participants; failed restoration poisons that generation instead of reusing
+partial state. Portable import stages every participant through checksum, EOF
+and installation before publication. Reference/standalone count-rewind execution
+remains rejected. Indexed/dynamic updates and nonliteral initializers still need
+their complete owned participants and remain part of the unfinished implementation.
