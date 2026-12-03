@@ -282,6 +282,149 @@ impl GrammarByteCursor {
         )
     }
 
+    /// Compile independent parameter documents in one linked grammar. Generated
+    /// ordinal selectors cannot collide with schema names or user function names.
+    /// Limits are cumulative across roots; this is not full Host accounting.
+    pub(crate) fn json_schema_catalog(
+        schemas: &[serde_json::Value],
+        max_argument_bytes: usize,
+    ) -> anyhow::Result<(
+        Option<Self>,
+        Vec<onnx_genai_llguidance::api::GrammarRootStatus>,
+    )> {
+        use onnx_genai_llguidance::api::GrammarWithLexer;
+        ensure!(
+            !schemas.is_empty(),
+            "tool parameter catalog requires at least one offered schema"
+        );
+        Self::byte_limit(max_argument_bytes)?;
+        let alternatives = (0..schemas.len())
+            .map(|index| format!("\"selector_{index}:\" @parameter_{index}"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let mut grammars = vec![GrammarWithLexer::from_lark(format!(
+            "start: {alternatives}"
+        ))];
+        grammars.extend(schemas.iter().enumerate().map(|(index, schema)| {
+            let mut grammar = GrammarWithLexer::from_json_schema(schema.clone());
+            grammar.name = Some(format!("parameter_{index}"));
+            grammar
+        }));
+        let selector_bytes = format!("selector_{}:", schemas.len() - 1).len();
+        let max_bytes = max_argument_bytes.checked_add(selector_bytes)
+            .context("tool argument limit plus internal selector exceeds addressable bytes; reduce max_constraint_bytes")?;
+        let (grammar, mut statuses) =
+            onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                TopLevelGrammar { grammars, max_tokens: None }
+                    .compile_with_empty_json_roots(None, ParserLimits::default())
+            })).context("compile offered tool parameter catalog before generation; repair invalid schemas or increase explicit compiler limits")?;
+        ensure!(
+            statuses.len() == schemas.len() + 1,
+            "tool parameter compiler returned inconsistent root status count"
+        );
+        statuses.remove(0);
+        if statuses.iter().all(|status| {
+            matches!(
+                status,
+                onnx_genai_llguidance::api::GrammarRootStatus::NoInstances
+            )
+        }) {
+            return Ok((None, statuses));
+        }
+        Ok((
+            Some(Self::compile(
+                grammar,
+                Self::byte_limit(max_bytes)?,
+                "tool parameter catalog",
+            )?),
+            statuses,
+        ))
+    }
+
+    /// Compile a wire envelope and independent parameter documents together.
+    /// `wire_grammar` references generated `@parameter_N` roots instead of
+    /// embedding or relocating the documents. The returned cursor exposes
+    /// internal `wire:` and `selector_N:` branches of this same compiled graph.
+    pub(crate) fn wire_schema_catalog(
+        wire_grammar: &str,
+        schemas: &[serde_json::Value],
+        max_argument_bytes: usize,
+    ) -> anyhow::Result<(
+        Option<Self>,
+        Vec<onnx_genai_llguidance::api::GrammarRootStatus>,
+    )> {
+        use onnx_genai_llguidance::api::{GrammarRootStatus, GrammarWithLexer};
+        ensure!(
+            !schemas.is_empty(),
+            "wire parameter catalog requires offered parameter documents"
+        );
+        Self::byte_limit(max_argument_bytes)?;
+        let alternatives = std::iter::once("\"wire:\" @wire".to_owned())
+            .chain(
+                (0..schemas.len()).map(|index| format!("\"selector_{index}:\" @parameter_{index}")),
+            )
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let mut wire = GrammarWithLexer::from_lark(wire_grammar.to_owned());
+        wire.name = Some("wire".to_owned());
+        let mut grammars = vec![
+            GrammarWithLexer::from_lark(format!("start: {alternatives}")),
+            wire,
+        ];
+        grammars.extend(schemas.iter().enumerate().map(|(index, schema)| {
+            let mut root = GrammarWithLexer::from_json_schema(schema.clone());
+            root.name = Some(format!("parameter_{index}"));
+            root
+        }));
+        let (grammar, statuses) = onnx_genai_llguidance::panic_utils::catch_unwind(
+            std::panic::AssertUnwindSafe(|| TopLevelGrammar { grammars, max_tokens: None }
+                .compile_with_empty_json_roots(None, ParserLimits::default()))
+        ).context("compile wire and argument roots with one cumulative builder; repair malformed/unsupported schemas instead of dropping tools")?;
+        ensure!(
+            statuses.len() == schemas.len() + 2,
+            "wire catalog compiler returned inconsistent root count"
+        );
+        let statuses = statuses.into_iter().skip(2).collect::<Vec<_>>();
+        if statuses
+            .iter()
+            .all(|status| matches!(status, GrammarRootStatus::NoInstances))
+        {
+            return Ok((None, statuses));
+        }
+        let overhead = format!("selector_{}:", schemas.len() - 1)
+            .len()
+            .max("wire:".len());
+        let max_bytes = max_argument_bytes
+            .checked_add(overhead)
+            .context("wire/argument byte limit plus internal selector exceeds addressable bytes")?;
+        Ok((
+            Some(Self::compile(
+                grammar,
+                Self::byte_limit(max_bytes)?,
+                "wire and tool parameters",
+            )?),
+            statuses,
+        ))
+    }
+
+    /// Anchor a view at one internal branch without compiling another graph.
+    /// Reset and escape-search forks retain this branch, while byte counts
+    /// describe only the caller's subsequent model text.
+    pub(crate) fn selected_root(&self, selector: &str, max_bytes: usize) -> anyhow::Result<Self> {
+        ensure!(
+            max_bytes
+                .checked_add(selector.len())
+                .is_some_and(|size| size <= self.max_bytes.get()),
+            "selected grammar view exceeds its admitted raw/selector byte capacity"
+        );
+        let mut selected = self.empty_fork()?;
+        selected.commit(selector.as_bytes())?;
+        selected.initial = selected.matcher.deep_clone();
+        selected.committed.clear();
+        selected.max_bytes = Self::byte_limit(max_bytes)?;
+        Ok(selected)
+    }
+
     /// Compile a text regular expression independently of model vocabulary IDs.
     pub fn regex(pattern: &str, max_bytes: usize) -> anyhow::Result<Self> {
         Self::compile(
@@ -568,7 +711,30 @@ impl GrammarByteCursor {
             }
             .into());
         }
-        let normalized = crate::json_prefix::JsonPrefix::parse(text)?;
+        self.preview_selected_json_root("", text)
+    }
+
+    /// Preview a catalog root whose generated selector precedes the JSON
+    /// document. Only argument text is normalized: selector bytes are internal
+    /// grammar syntax, never model output. The cursor limit includes selector
+    /// overhead; callers separately enforce the raw argument limit.
+    pub(crate) fn preview_selected_json_root(
+        &self,
+        selector: &str,
+        text: &str,
+    ) -> anyhow::Result<GrammarCandidate> {
+        let size = selector.len().checked_add(text.len());
+        if !size.is_some_and(|size| size <= self.max_bytes.get()) {
+            return Err(GrammarByteBudgetExceeded {
+                limit: self.max_bytes.get(),
+                offset: 0,
+            }
+            .into());
+        }
+        let mut normalized = crate::json_prefix::JsonPrefix::parse(text)?;
+        // Prefix the canonical representation rather than committing a selector
+        // to a temporary cursor: unfinished escape searches fork from the root.
+        normalized.canonical.insert_str(0, selector);
         normalized.preview(&mut self.empty_fork()?, "", b"")
     }
 
@@ -675,6 +841,128 @@ mod tests {
             "x-guidance":{"coerce_one_of":true}
         });
         assert!(json_schema_is_satisfiable(&schema).unwrap());
+    }
+
+    #[test]
+    fn parameter_catalog_keeps_documents_local_and_empty_roots_unmatchable() {
+        use onnx_genai_llguidance::api::GrammarRootStatus::{Compiled, NoInstances};
+        let (cursor, statuses) = GrammarByteCursor::json_schema_catalog(&[
+            json!(false),
+            json!({"$id":"urn:shared","$defs":{"Args":{"const":{"x":1}}},"$ref":"#/$defs/Args"}),
+            json!({"$id":"urn:shared","$defs":{"Args":{"const":{"x":2}}},"$ref":"#/$defs/Args"}),
+        ], 128).unwrap();
+        assert_eq!(statuses, [NoInstances, Compiled, Compiled]);
+        let cursor = cursor.expect("nonempty catalog needs its one shared parser");
+        for (selector, text, accepted) in [
+            ("selector_0:", "{}", false),
+            ("selector_0:", "null", false),
+            ("selector_1:", r#"{"x":1}"#, true),
+            ("selector_1:", r#"{"x":2}"#, false),
+            ("selector_2:", r#"{"x":2}"#, true),
+        ] {
+            assert_eq!(
+                matches!(
+                    cursor.preview_selected_json_root(selector, text).unwrap(),
+                    GrammarCandidate::Viable { complete: true }
+                ),
+                accepted,
+                "{selector}{text}"
+            );
+        }
+        assert_eq!(cursor.committed_bytes(), 0);
+    }
+
+    #[test]
+    fn wire_and_argument_views_share_catalog_with_empty_branch_pruning() {
+        use onnx_genai_llguidance::api::GrammarRootStatus::{Compiled, NoInstances};
+        let (cursor, statuses) = GrammarByteCursor::wire_schema_catalog(
+            r#"start: "call:" ( @parameter_0 | @parameter_1 )"#,
+            &[json!(false), json!({"const":{"city":"Paris"}})],
+            256,
+        )
+        .unwrap();
+        assert_eq!(statuses, [NoInstances, Compiled]);
+        let cursor = cursor.unwrap();
+        let mut wire = cursor.selected_root("wire:", 256).unwrap();
+        assert!(matches!(
+            wire.preview_root(br#"call:{"city":"Paris"}"#).unwrap(),
+            GrammarCandidate::Viable { complete: true }
+        ));
+        wire.commit(b"call:").unwrap();
+        wire.reset();
+        assert!(matches!(
+            wire.preview_root(br#"call:{"city":"Paris"}"#).unwrap(),
+            GrammarCandidate::Viable { complete: true }
+        ));
+        assert!(matches!(
+            cursor
+                .preview_selected_json_root("selector_1:", r#"{"city":"Pa\u007"#)
+                .unwrap(),
+            GrammarCandidate::Viable { complete: false }
+        ));
+        assert!(matches!(
+            cursor
+                .preview_selected_json_root("selector_0:", "{}")
+                .unwrap(),
+            GrammarCandidate::Rejected { .. }
+        ));
+    }
+
+    #[test]
+    fn all_empty_parameter_catalog_has_no_parser_or_dummy_language() {
+        use onnx_genai_llguidance::api::GrammarRootStatus::NoInstances;
+        let (cursor, statuses) = GrammarByteCursor::json_schema_catalog(
+            &[
+                json!(false),
+                json!({"type":"object","properties":{"x":false},"required":["x"]}),
+            ],
+            128,
+        )
+        .unwrap();
+        assert!(cursor.is_none());
+        assert_eq!(statuses, [NoInstances, NoInstances]);
+    }
+
+    #[test]
+    fn parameter_catalog_empty_root_does_not_hide_invalid_later_document() {
+        assert!(
+            GrammarByteCursor::json_schema_catalog(
+                &[json!(false), json!({"$ref":"#/$defs/missing"}),],
+                128
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn selected_json_root_preserves_selector_during_unicode_escape_search() {
+        let cursor = GrammarByteCursor::lark(
+            r#"start: "selector_0:" args
+args: %json {"const":{"city":"Paris"}}"#,
+            256,
+        )
+        .unwrap();
+        for text in [r#"{"c\u0069ty":"Pa\u007"#, r#"{"city":"Paris"}"#] {
+            assert!(matches!(
+                cursor
+                    .preview_selected_json_root("selector_0:", text)
+                    .unwrap(),
+                GrammarCandidate::Viable { .. }
+            ));
+        }
+        assert!(matches!(
+            cursor
+                .preview_selected_json_root("selector_1:", r#"{"city":"Paris"}"#)
+                .unwrap(),
+            GrammarCandidate::Rejected { .. }
+        ));
+        assert!(matches!(
+            cursor
+                .preview_selected_json_root("selector_0:", r#"{"city":"Rome"}"#)
+                .unwrap(),
+            GrammarCandidate::Rejected { .. }
+        ));
+        assert_eq!(cursor.committed_bytes(), 0);
     }
 
     #[test]

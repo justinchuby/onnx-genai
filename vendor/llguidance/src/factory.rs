@@ -115,6 +115,20 @@ impl ParserFactory {
         self.create_parser_from_init_default(GrammarInit::Serialized(grammar))
     }
 
+    /// Opt-in named-root catalog compilation. Empty JSON languages are retained
+    /// as nonproductive roots, with status entries in the original root order.
+    /// Both catalog compilation and parser creation use this factory's limits.
+    /// To inspect an all-empty catalog without instantiating a token parser,
+    /// call `TopLevelGrammar::compile_with_empty_json_roots` first instead.
+    pub fn create_parser_with_empty_json_roots(
+        &self,
+        grammar: TopLevelGrammar,
+    ) -> Result<(TokenParser, Vec<crate::api::GrammarRootStatus>)> {
+        let (init, statuses) = grammar
+            .compile_with_empty_json_roots(Some(self.tok_env.clone()), self.limits.clone())?;
+        Ok((self.create_parser_from_init_default(init)?, statuses))
+    }
+
     pub fn create_parser_from_init_default(&self, init: GrammarInit) -> Result<TokenParser> {
         self.create_parser_from_init(init, self.buffer_log_level, self.stderr_log_level)
     }

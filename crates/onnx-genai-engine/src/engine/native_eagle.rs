@@ -14,6 +14,8 @@ use crate::{
 };
 use anyhow::Context;
 mod artifact;
+mod shared_owner;
+use shared_owner::EagleRc;
 mod portable;
 use onnx_genai_ort::{Eagle3DecodeOptions, Eagle3DecodeSession, Eagle3PastSnapshot};
 use portable::EaglePortableMetadata;
@@ -31,13 +33,12 @@ struct EagleHeadSteps(usize);
 // Snapshot headers may share storage; each pays only its own boundary metadata.
 struct EagleCacheMapOwner {
     backing: Eagle3PastSnapshot,
-    _descriptors: ProcessorExternalAdmission,
     _portable_metadata: Option<Rc<EaglePortableMetadata>>,
 }
 #[derive(Clone)]
 struct OwnedEagleCache {
     snapshot: Eagle3PastSnapshot,
-    owner: Rc<EagleCacheMapOwner>,
+    owner: EagleRc<EagleCacheMapOwner>,
 }
 impl std::ops::Deref for OwnedEagleCache {
     type Target = Eagle3PastSnapshot;
@@ -46,7 +47,7 @@ impl std::ops::Deref for OwnedEagleCache {
     }
 }
 #[derive(Clone)]
-pub(crate) struct NativeEagleState(Rc<EagleBoundary>);
+pub(crate) struct NativeEagleState(EagleRc<EagleBoundary>);
 struct EagleBoundary {
     artifact: Option<[u8; 32]>,
     origin: Arc<()>,
@@ -58,7 +59,6 @@ struct EagleBoundary {
     recycled: Option<crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>>,
     logits: Option<crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>>,
     // All actual backing precedes its metadata grant.
-    _descriptors: ProcessorExternalAdmission,
     _portable_metadata: Option<Rc<EaglePortableMetadata>>,
 }
 struct PendingEagleBoundary {
@@ -152,8 +152,8 @@ impl NativeEagleState {
                 .context("Native EAGLE retained payload byte count overflows; reduce its prefix")?;
         }
         bytes
-            .checked_add(self.0.cache.owner._descriptors.bytes())
-            .and_then(|n| n.checked_add(self.0._descriptors.bytes()))
+            .checked_add(self.0.cache.owner.descriptor_bytes())
+            .and_then(|n| n.checked_add(self.0.descriptor_bytes()))
             .context("Native EAGLE descriptor byte count overflows; reduce its prefix")
     }
 }
@@ -291,19 +291,21 @@ impl EaglePhysical {
             self.boundary_descriptors,
             ProcessorAllocationRole::SemanticState,
         )?;
-        let state = NativeEagleState(Rc::new(EagleBoundary {
-            artifact: self.artifact,
-            origin: self.origin.clone(),
-            graph: self.head.capture_execution_state()?,
-            cache: self.live_cache.clone(),
-            history: self.current.0.history.clone(),
-            anchor: self.current.0.anchor.clone(),
-            fused: self.current.0.fused.clone(),
-            recycled: self.current.0.recycled.clone(),
-            logits: self.current.0.logits.clone(),
-            _descriptors: descriptors,
-            _portable_metadata: self.current.0._portable_metadata.clone(),
-        }));
+        let state = NativeEagleState(EagleRc::new(
+            descriptors,
+            EagleBoundary {
+                artifact: self.artifact,
+                origin: self.origin.clone(),
+                graph: self.head.capture_execution_state()?,
+                cache: self.live_cache.clone(),
+                history: self.current.0.history.clone(),
+                anchor: self.current.0.anchor.clone(),
+                fused: self.current.0.fused.clone(),
+                recycled: self.current.0.recycled.clone(),
+                logits: self.current.0.logits.clone(),
+                _portable_metadata: self.current.0._portable_metadata.clone(),
+            },
+        )?);
         self.validate(&state)?;
         Ok(state)
     }
@@ -317,11 +319,13 @@ impl EaglePhysical {
             self.pending_cache_descriptors.take();
         } else {
             let descriptors=self.pending_cache_descriptors.take().context("Native EAGLE new cache map lost its original pre-admitted descriptor owner; restore a complete boundary")?;
-            let owner = Rc::new(EagleCacheMapOwner {
-                backing: snapshot.clone(),
-                _descriptors: descriptors,
-                _portable_metadata: None,
-            });
+            let owner = EagleRc::new(
+                descriptors,
+                EagleCacheMapOwner {
+                    backing: snapshot.clone(),
+                    _portable_metadata: None,
+                },
+            )?;
             self.live_cache = OwnedEagleCache { snapshot, owner };
         }
         Ok(())
@@ -401,23 +405,25 @@ impl EaglePhysical {
         next_logits.as_mut_slice().copy_from_slice(&output.logits);
         next_hidden.as_mut_slice().copy_from_slice(&output.hidden);
         self.own_live_cache()?;
-        let candidate = NativeEagleState(Rc::new(EagleBoundary {
-            artifact: self.artifact,
-            origin: self.origin.clone(),
-            graph: self.head.capture_execution_state()?,
-            cache: self.live_cache.clone(),
-            history: history.publish(),
-            anchor: current.0.anchor.clone(),
-            fused: current.0.fused.clone(),
-            recycled: Some(crate::native_file_publication::NativeFileShared::completed(
-                next_hidden.publish(),
-            )),
-            logits: Some(crate::native_file_publication::NativeFileShared::completed(
-                next_logits.publish(),
-            )),
-            _descriptors: boundary_descriptors,
-            _portable_metadata: current.0._portable_metadata.clone(),
-        }));
+        let candidate = NativeEagleState(EagleRc::new(
+            boundary_descriptors,
+            EagleBoundary {
+                artifact: self.artifact,
+                origin: self.origin.clone(),
+                graph: self.head.capture_execution_state()?,
+                cache: self.live_cache.clone(),
+                history: history.publish(),
+                anchor: current.0.anchor.clone(),
+                fused: current.0.fused.clone(),
+                recycled: Some(crate::native_file_publication::NativeFileShared::completed(
+                    next_hidden.publish(),
+                )),
+                logits: Some(crate::native_file_publication::NativeFileShared::completed(
+                    next_logits.publish(),
+                )),
+                _portable_metadata: current.0._portable_metadata.clone(),
+            },
+        )?);
         let candidate = PendingEagleBoundary::new(candidate, current);
         self.validate(candidate.state())?;
         self.current = candidate.publish();
@@ -473,38 +479,42 @@ impl NativeEagleExecutor {
             &scope,
         )?;
         let origin = Arc::new(());
+        let cache_map_counters =
+            u64::try_from(std::alloc::Layout::array::<std::sync::atomic::AtomicUsize>(2)?.size())?;
         let cache_descriptors = session
             .cache_descriptor_bytes()?
-            .checked_add(u64::try_from(
-                std::mem::size_of::<EagleCacheMapOwner>() + 4 * std::mem::size_of::<usize>(),
-            )?)
+            .checked_add(EagleRc::<EagleCacheMapOwner>::allocation_bytes()?)
+            .and_then(|bytes| bytes.checked_add(cache_map_counters))
             .context("Native EAGLE cache owner descriptor size overflows")?;
-        let boundary_descriptors =
-            u64::try_from(std::mem::size_of::<EagleBoundary>() + 2 * std::mem::size_of::<usize>())?;
+        let boundary_descriptors = EagleRc::<EagleBoundary>::allocation_bytes()?;
         let map_grant =
             scope.reserve_external(cache_descriptors, ProcessorAllocationRole::SemanticState)?;
         let snapshot = session.snapshot_past();
-        let owner = Rc::new(EagleCacheMapOwner {
-            backing: snapshot.clone(),
-            _descriptors: map_grant,
-            _portable_metadata: None,
-        });
+        let owner = EagleRc::new(
+            map_grant,
+            EagleCacheMapOwner {
+                backing: snapshot.clone(),
+                _portable_metadata: None,
+            },
+        )?;
         let live_cache = OwnedEagleCache { snapshot, owner };
         let descriptors =
             scope.reserve_external(boundary_descriptors, ProcessorAllocationRole::SemanticState)?;
-        let initial = NativeEagleState(Rc::new(EagleBoundary {
-            artifact,
-            origin: origin.clone(),
-            graph: head.initial_execution_state()?,
-            cache: live_cache.clone(),
-            history: TokenIds::empty(),
-            anchor: TokenIds::empty(),
-            fused: None,
-            recycled: None,
-            logits: None,
-            _descriptors: descriptors,
-            _portable_metadata: None,
-        }));
+        let initial = NativeEagleState(EagleRc::new(
+            descriptors,
+            EagleBoundary {
+                artifact,
+                origin: origin.clone(),
+                graph: head.initial_execution_state()?,
+                cache: live_cache.clone(),
+                history: TokenIds::empty(),
+                anchor: TokenIds::empty(),
+                fused: None,
+                recycled: None,
+                logits: None,
+                _portable_metadata: None,
+            },
+        )?);
         Ok(Self {
             initial: initial.clone(),
             physical: RefCell::new(EaglePhysical {
@@ -746,19 +756,21 @@ impl NativeEagleProposal<'_, '_> {
             fused,
             recycled,
         } = inputs.into_parts();
-        let candidate = NativeEagleState(Rc::new(EagleBoundary {
-            artifact: self.physical.artifact,
-            origin: self.physical.origin.clone(),
-            graph,
-            cache: self.physical.live_cache.clone(),
-            history: anchor.clone(),
-            anchor,
-            fused: Some(fused),
-            recycled: Some(recycled),
-            logits: None,
-            _descriptors: boundary_descriptors,
-            _portable_metadata: self.physical.current.0._portable_metadata.clone(),
-        }));
+        let candidate = NativeEagleState(EagleRc::new(
+            boundary_descriptors,
+            EagleBoundary {
+                artifact: self.physical.artifact,
+                origin: self.physical.origin.clone(),
+                graph,
+                cache: self.physical.live_cache.clone(),
+                history: anchor.clone(),
+                anchor,
+                fused: Some(fused),
+                recycled: Some(recycled),
+                logits: None,
+                _portable_metadata: self.physical.current.0._portable_metadata.clone(),
+            },
+        )?);
         let candidate = match I::OWNERSHIP {
             EagleAnchorOwnership::New => {
                 let candidate = PendingEagleBoundary::new(candidate, self.physical.current.clone());

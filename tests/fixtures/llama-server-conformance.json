@@ -307,7 +307,9 @@
         "hosted_contextual_regex_cancel_http",
         "native_cold_host_arena_first_run",
         "native_initial_host_artifact_boundary",
-        "native_graph_original_arena_boundary"
+        "native_graph_original_arena_boundary",
+        "eagle_rc_last_owner_credit",
+        "eagle_rc_denial_retry"
       ],
       "remaining": [
         "Finish destructive native-cache rollback audit for device-owned state; refresh full expiry/pressure/cancellation acceptance.",
@@ -11763,6 +11765,34 @@
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "eagle_rc_last_owner_credit": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/engine/native_eagle/tests.rs",
+      "target": "lib",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "required_features": [
+        "native-backend"
+      ],
+      "source_markers": [],
+      "test": "engine::native_eagle::tests::eagle_shared_credit_outlives_actual_last_strong_and_weak_backing_drop",
+      "execution_contract": "Actual managed Host/process admission around aligned Eagle Rc backing and sealed strong/weak aliases",
+      "assertions": "Aligned backing is destroyed/deallocated before original metadata credit refunds; surviving weak control block keeps the credit; exact dual ledgers return only after the last handle, distinct from activation idle."
+    },
+    "eagle_rc_denial_retry": {
+      "kind": "rust",
+      "source": "crates/onnx-genai-engine/src/engine/native_eagle/tests.rs",
+      "target": "lib",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "required_features": [
+        "native-backend"
+      ],
+      "source_markers": [],
+      "test": "engine::native_eagle::tests::eagle_shared_owner_admission_denial_preserves_old_alias_and_retries_in_same_scope",
+      "execution_contract": "Actual same-domain Host process limit denial and successful retry with original live Rc data",
+      "assertions": "Admission rejection preserves original live alias values, allocation/capacity identities and both ledgers; retry succeeds in the same scope; clones do not issue another credit and last drop refunds exactly."
     },
     "jinja_generation_blocks": {
       "kind": "rust",

@@ -137,9 +137,37 @@ pub struct StagedOutputCheckpoint {
 
 enum ToolArgumentGrammar {
     NoInstances,
-    Compiled(crate::byte_grammar::GrammarByteCursor),
+    Compiled { selector: String },
 }
-struct ToolArgumentCursors(std::collections::BTreeMap<String, ToolArgumentGrammar>);
+struct ToolArgumentCursors(
+    std::collections::BTreeMap<String, ToolArgumentGrammar>,
+    Option<crate::byte_grammar::GrammarByteCursor>,
+    usize,
+);
+impl ToolArgumentCursors {
+    fn preview(
+        &self,
+        name: &str,
+        arguments: &str,
+    ) -> anyhow::Result<Option<crate::byte_grammar::GrammarCandidate>> {
+        anyhow::ensure!(
+            arguments.len() <= self.2,
+            "tool {name:?} argument spelling contains {} bytes, exceeding the {}-byte argument limit; shorten arguments or increase max_constraint_bytes",
+            arguments.len(),
+            self.2
+        );
+        match self.0.get(name) {
+            Some(ToolArgumentGrammar::Compiled { selector }) => {
+                let cursor = self.1.as_ref().ok_or_else(|| anyhow::anyhow!(
+                    "admitted tool {name:?} has no compiled parameter catalog; rebuild request admission"))?;
+                cursor
+                    .preview_selected_json_root(selector, arguments)
+                    .map(Some)
+            }
+            Some(ToolArgumentGrammar::NoInstances) | None => Ok(None),
+        }
+    }
+}
 impl std::fmt::Debug for ToolArgumentCursors {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ToolArgumentCursors")
@@ -206,28 +234,59 @@ impl ToolCallStagedOutputObserver {
                 max_argument_bytes > 0,
                 "tool argument byte limit must be positive; increase max_constraint_bytes"
             );
-            let mut compiled = std::collections::BTreeMap::new();
-            for (name, schema) in schemas {
-                if !crate::byte_grammar::json_schema_is_satisfiable(schema).map_err(|error| {
-                    anyhow::anyhow!(
-                        "resolve offered tool {name:?} parameter satisfiability: {error:#}"
-                    )
-                })? {
-                    compiled.insert(name.clone(), ToolArgumentGrammar::NoInstances);
-                    continue;
-                }
-                let cursor = crate::byte_grammar::GrammarByteCursor::json_schema(
-                    schema,
-                    max_argument_bytes,
+            let documents = schemas.values().cloned().collect::<Vec<_>>();
+            let (cursor, statuses) = crate::byte_grammar::GrammarByteCursor::json_schema_catalog(
+                &documents,
+                max_argument_bytes,
+            )
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "compile offered tool parameter catalog before generation: {error:#}"
                 )
-                .map_err(|error| {
-                    anyhow::anyhow!(
-                        "compile offered tool {name:?} parameters before generation: {error:#}"
-                    )
-                })?;
-                compiled.insert(name.clone(), ToolArgumentGrammar::Compiled(cursor));
+            })?;
+            anyhow::ensure!(
+                statuses.len() == schemas.len(),
+                "offered tool catalog root count changed during compilation"
+            );
+            let compiled: std::collections::BTreeMap<String, ToolArgumentGrammar> = schemas
+                .keys()
+                .enumerate()
+                .zip(statuses)
+                .map(|((index, name), status)| {
+                    let root = match status {
+                        onnx_genai_llguidance::api::GrammarRootStatus::Compiled => {
+                            ToolArgumentGrammar::Compiled {
+                                selector: format!("selector_{index}:"),
+                            }
+                        }
+                        onnx_genai_llguidance::api::GrammarRootStatus::NoInstances => {
+                            ToolArgumentGrammar::NoInstances
+                        }
+                    };
+                    (name.clone(), root)
+                })
+                .collect();
+            // Reject a forced selection with no admitted language before any
+            // observation or model execution. Auto still permits ordinary text.
+            match self.policy.requirement() {
+                ToolCallPolicy::Required => anyhow::ensure!(
+                    cursor.is_some(),
+                    "required tool-call policy has no usable parameter schema: every offered tool is compiler-proven empty; repair a parameter schema or allow automatic tool choice"
+                ),
+                ToolCallPolicy::Specific { function } => anyhow::ensure!(
+                    matches!(
+                        compiled.get(function),
+                        Some(ToolArgumentGrammar::Compiled { .. })
+                    ),
+                    "specific tool {function:?} is absent or its parameter schema is compiler-proven empty; offer a satisfiable schema or choose another tool"
+                ),
+                _ => {}
             }
-            self.argument_cursors = Some(std::sync::Arc::new(ToolArgumentCursors(compiled)));
+            self.argument_cursors = Some(std::sync::Arc::new(ToolArgumentCursors(
+                compiled,
+                cursor,
+                max_argument_bytes,
+            )));
         }
         Ok(self)
     }
@@ -528,15 +587,7 @@ impl ToolCallStagedOutputObserver {
             if let Some(cursors) = &self.argument_cursors {
                 for fragment in &fragments {
                     let admitted = cursors
-                        .0
-                        .get(&fragment.name)
-                        .and_then(|grammar| match grammar {
-                            ToolArgumentGrammar::Compiled(cursor) => {
-                                Some(cursor.preview_json_root(&fragment.arguments))
-                            }
-                            ToolArgumentGrammar::NoInstances => None,
-                        })
-                        .transpose()
+                        .preview(&fragment.name, &fragment.arguments)
                         .map_err(|error| {
                             self.argument_error(format!(
                                 "function {:?} argument prefix: {error:#}",
@@ -636,22 +687,15 @@ impl ToolCallStagedOutputObserver {
             self.validate_call_count(calls.len(), boundary)?;
             if let Some(cursors) = &self.argument_cursors {
                 for call in calls {
-                    let admitted = cursors
-                        .0
-                        .get(&call.name)
-                        .and_then(|grammar| match grammar {
-                            ToolArgumentGrammar::Compiled(cursor) => {
-                                Some(cursor.preview_json_root(&call.arguments))
-                            }
-                            ToolArgumentGrammar::NoInstances => None,
-                        })
-                        .transpose()
-                        .map_err(|error| {
-                            self.argument_error(format!(
-                                "function {:?} complete arguments: {error:#}",
-                                call.name
-                            ))
-                        })?;
+                    let admitted =
+                        cursors
+                            .preview(&call.name, &call.arguments)
+                            .map_err(|error| {
+                                self.argument_error(format!(
+                                    "function {:?} complete arguments: {error:#}",
+                                    call.name
+                                ))
+                            })?;
                     if !matches!(
                         admitted,
                         Some(crate::byte_grammar::GrammarCandidate::Viable { complete: true })
@@ -1428,6 +1472,44 @@ mod tests {
                 Ok(StagedOutputObservation::CompleteSoFar(_))
             ));
         }
+    }
+
+    #[test]
+    fn forced_tool_catalog_refuses_proven_empty_selection_at_cold_admission() {
+        let schemas =
+            std::collections::BTreeMap::from([("impossible".into(), serde_json::json!(false))]);
+        for requirement in [
+            ToolCallPolicy::Required,
+            ToolCallPolicy::Specific {
+                function: "impossible".into(),
+            },
+        ] {
+            let result = ToolCallStagedOutputObserver::new(
+                ToolProtocol::FunctionKeyJsonV1,
+                requirement.with_parameter_schemas(schemas.clone()),
+                Default::default(),
+            )
+            .compile_parameter_schemas(128);
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("compiler-proven empty")
+            );
+        }
+        let schemas = std::collections::BTreeMap::from([
+            ("impossible".into(), serde_json::json!(false)),
+            ("usable".into(), serde_json::json!({"type":"object"})),
+        ]);
+        assert!(
+            ToolCallStagedOutputObserver::new(
+                ToolProtocol::FunctionKeyJsonV1,
+                ToolCallPolicy::Required.with_parameter_schemas(schemas),
+                Default::default(),
+            )
+            .compile_parameter_schemas(128)
+            .is_ok()
+        );
     }
 
     #[test]
