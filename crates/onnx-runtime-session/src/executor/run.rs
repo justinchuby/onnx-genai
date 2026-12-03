@@ -128,6 +128,7 @@ impl Executor {
         validation_submission: Option<DeviceValidationSubmission>,
         artifact_requirement: Option<CapturedProviderArtifactRequirement>,
     ) -> Result<ScopedRunResult> {
+        self.ensure_arena_execution_access()?;
         if external.lifetime == RunBindingLifetime::Scoped {
             if mode != RunMode::Eager
                 || self.pin_workspace_lane
@@ -1188,7 +1189,9 @@ impl Executor {
                         .try_clone()
                         .map_err(SessionError::from)
                 })?;
-                results.push(Some(SessionOutput::Tensor(tensor)));
+                results.push(Some(SessionOutput::Tensor(
+                    self.mark_private_tensor(tensor),
+                )));
                 continue;
             }
             if let Some(ext) = external.outputs.get(&vid) {
@@ -1242,7 +1245,8 @@ impl Executor {
                             .and_then(|value| value.strides.as_deref())
                             .is_some_and(|strides| !onnx_runtime_ir::is_contiguous(shape, strides))
                         {
-                            let tensor = self.value_tensor(vid, resolved, external)?;
+                            let tensor = self
+                                .mark_private_tensor(self.value_tensor(vid, resolved, external)?);
                             self.ep.copy_from_host(tensor.as_bytes(), &mut dst)?;
                         } else {
                             self.ep.copy(src, &mut dst, size)?;
@@ -1270,7 +1274,9 @@ impl Executor {
             // otherwise pays every step). Child (subgraph) outputs are copied
             // back into the parent scope, so keep them on the copy path.
             if !nested && let Some(tensor) = self.try_move_host_output(vid, &shape, dtype)? {
-                results.push(Some(SessionOutput::Tensor(tensor)));
+                results.push(Some(SessionOutput::Tensor(
+                    self.mark_private_tensor(tensor),
+                )));
                 continue;
             }
             let root = self.root_of(vid);
@@ -1283,7 +1289,9 @@ impl Executor {
                     self.contiguous_output_tensor(vid, &shape, dtype)?
                 };
             host_output_bytes += bytes;
-            results.push(Some(SessionOutput::Tensor(tensor)));
+            results.push(Some(SessionOutput::Tensor(
+                self.mark_private_tensor(tensor),
+            )));
         }
         // Attribution aid: at the top level, the number of graph-output bytes
         // materialized to host each run is the per-step cost of *not* keeping

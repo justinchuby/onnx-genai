@@ -1849,6 +1849,7 @@ impl Executor {
         let node_run_states = Arc::clone(&node_state_scope.registry);
         let (buffers, artifact_transaction) = pending_buffers.into_parts();
         let mut exec = Self {
+            temporary_host_arena: None,
             execution_resources,
             instance_id,
             artifact_config,
@@ -2761,9 +2762,12 @@ impl Executor {
         // Admission must cover the real old+new peak. In particular, a failed
         // growth must not discard the old backing, shared owner or shape and
         // then treat stale shape metadata as a live allocation on retry.
-        let replacement = self
+        let mut replacement = self
             .ep
             .allocate(allocation_bytes, TensorLayout::contiguous().alignment)?;
+        if self.in_private_host_arena() {
+            replacement.require_backing_release();
+        }
         let old = self.buffers.insert(vid, replacement);
         self.buffer_shapes.insert(vid, replacement_shape);
         // Keep a former alias's actual owner alive through deallocation of its

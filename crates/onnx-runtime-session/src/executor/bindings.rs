@@ -1283,6 +1283,7 @@ impl Executor {
         peak_persistent: WorkspaceRequirement,
         peak_step: WorkspaceRequirement,
     ) -> Result<()> {
+        let private = self.in_private_host_arena();
         let replacement = self.workspace_replacement();
         let owners = self.workspaces.active_mut();
         replacement.check(owners.persistent.as_ref(), peak_persistent)?;
@@ -1292,7 +1293,13 @@ impl Executor {
             &mut owners.persistent,
             peak_persistent,
         )?;
+        if private && let Some(owner) = owners.persistent.as_mut() {
+            owner.buffer.buffer_mut().require_backing_release();
+        }
         Self::reserve_prepared_workspace(self.ep.as_ref(), &mut owners.step, peak_step)?;
+        if private && let Some(owner) = owners.step.as_mut() {
+            owner.buffer.buffer_mut().require_backing_release();
+        }
 
         Ok(())
     }
@@ -1557,7 +1564,13 @@ impl Executor {
                 return Ok(());
             }
         }
-        if self.workspace_completion == WorkspaceCompletion::Completed {
+        if self.in_private_host_arena()
+            && self.workspace_completion == WorkspaceCompletion::Completed
+        {
+            self.workspaces
+                .retire_private(self.ep.as_ref())
+                .map_err(Into::into)
+        } else if self.workspace_completion == WorkspaceCompletion::Completed {
             self.workspaces.recycle_completed(&self.ep)
         } else {
             self.workspaces.retire_step(self.ep.as_ref())

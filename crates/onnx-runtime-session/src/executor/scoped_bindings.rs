@@ -225,7 +225,7 @@ impl Executor {
         self.pinned.clear();
     }
 
-    pub(super) fn run_scoped_host_inputs(
+    pub(crate) fn run_scoped_host_inputs(
         &mut self,
         inputs: &[(&str, crate::HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
