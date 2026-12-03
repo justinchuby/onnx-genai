@@ -1678,6 +1678,58 @@ This server currently supplies these exact v1 adapters:
 | `tagged-json@v1` | Supplies the offered OpenAI `tools` JSON value to a chat template; without a template, prefixes it with `<\|tools\|>\n`. It emits the caller's `tool_choice` after `<\|tool_choice\|>\n`. | One or more adjacent `<tool_call>{...}</tool_call>` envelopes, separated only by whitespace. Every object has `name`, optionally `id`, and `arguments` or `parameters`. |
 | `atem-xml@v1` | Supplies the same `tools` JSON template value; without a template, prefixes it with `<atem:tools>\n`. It uses the same explicit `tool_choice` placement. | One or more adjacent `<atem:invoke name="...">...</atem:invoke>` envelopes. Each argument is `<atem:parameter name="...">JSON-or-text</atem:parameter>`; `&quot;`, `&apos;`, `&lt;`, `&gt;`, and `&amp;` are unescaped exactly once. |
 
+### Function-name-as-key JSON (`function-key-json@v1`)
+
+This exact extension identity selects syntax, history representation and request
+policy; it never selects a model family. The source implementation is a
+validation candidate until its exact registry row is admitted by a release.
+Packages use the existing `package.tool_protocol` surface (schema floor v1.3),
+not a new core capability flag. An older runtime that lacks this exact identity
+must reject it before execution.
+
+The content channel may contain text before and after one
+`<|tools_prefix|>[{"function_name": { ... }}, ...]<|tools_suffix|>` section.
+Each array entry has exactly one function key and object arguments. Multiple or
+duplicate keys in an entry are invalid; separate entries may invoke the same
+function more than once. A complete JSON array may end at EOG without its suffix.
+The JSON lexical boundary owns the array end; marker-looking argument strings
+are ordinary data. Independent EOG, not a chunk boundary or a suffix token,
+commits the complete call batch. Generated call identifiers are stable
+`call_<index>` values because this encoding carries no call-id field.
+
+Assistant history is an explicitly selected `content.blocks` value: ordered
+`thoughts`/`response` text and `tool_calls` containing the original function-call
+objects. API call/result IDs remain outside this model spelling and must retain
+their relationship. Pure text content parts may be joined in order; assistant
+media/tool-reference parts cannot be silently flattened. Already structured
+blocks and flat reasoning/tool fields cannot be mixed. Rendering and continuation
+use the actual authored chat template, not model-name detection or text probing.
+
+`parallel_tool_calls:false` adds a transaction-wide maximum of one call; omitted
+or true uses the protocol's bounded batch maximum. Anthropic's
+`tool_choice.disable_parallel_tool_use` lowers to that same count policy.
+Conflicting wire controls are rejected. The same bound is used in the grammar,
+provisional argument publication and complete Engine batch admission. Complete
+JSON names and their colon are an atomic provisional identity: a shared-prefix
+function name is not published early. Parameter schemas remain independent
+compiler roots with their original dialect, URI, definitions and references;
+unsupported compiler policy is an error, never a pruned branch. Backend-proven
+unsatisfiable alternatives may be excluded from forced generation and remain
+unusable in ordinary tool observation.
+
+This dialect follows its source oracle's response-JSON priority: a standalone
+`response_format`/`json_schema` selects JSON response parsing/constraints instead
+of tool-call interpretation, including when `tool_choice` is required. Therefore
+marker-looking JSON string values remain response data. Without a response JSON
+schema, required/specific choice constrains the exact call encoding; auto permits
+ordinary content, and none disables call interpretation while preserving history.
+Other protocol identities retain their independently defined precedence.
+
+Buffered content joins the text before and after the envelope. Streaming emits
+reasoning, preceding text, admitted function calls, following text, then the
+finish event. Transports never execute the emitted functions; an external harness
+owns that action. This extension adds no server task execution API.
+
 For complete model calls, tagged JSON explicit IDs are preserved; absent IDs
 (including XML invokes) become stable `call_<index>` values in envelope order. Duplicate IDs, empty/oversized names
 or IDs, excess calls, non-whitespace envelope interstitials, invalid JSON, and

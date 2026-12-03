@@ -309,10 +309,21 @@ impl ToolText {
         &mut self,
         parameters: &ToolArguments,
         renderer: &mut ResponseEvents,
+        text_enabled: bool,
     ) -> anyhow::Result<Vec<Value>> {
         let snapshots = self.stream.fragments(self.protocol)?;
         let admitted = parameters.admit_fragments(&snapshots)?;
         let mut events = Vec::new();
+        if let Some(prefix) = self.protocol.content_prefix_before_envelope(&self.raw) {
+            ensure!(
+                self.published <= prefix.len(),
+                "realtime function-key trigger was published as plain text before its identity completed; invalidate this response"
+            );
+            if text_enabled {
+                events.extend(renderer.text(&prefix[self.published..])?);
+            }
+            self.published = prefix.len();
+        }
         for proof in admitted {
             let fragment = proof.fragment();
             if self.bindings.len() == fragment.index {
@@ -1136,7 +1147,7 @@ impl Runner {
                     }
                     events.extend(
                         tools
-                            .fragments(&active.tool_arguments, renderer)
+                            .fragments(&active.tool_arguments, renderer, active.text_enabled)
                             .map_err(Failure::native)?,
                     );
                 } else if active.text_enabled {
@@ -1232,6 +1243,24 @@ impl Runner {
                             for event in call_events {
                                 self.emit(out, event).await.map_err(Failure::native)?;
                             }
+                            if active.text_enabled {
+                                if let Some(parts) = tools
+                                    .protocol
+                                    .surrounding_content_parts(&tools.raw)
+                                    .map_err(|error| Failure::native(error.into()))?
+                                {
+                                    if tools.published != parts.prefix.len() {
+                                        return Err(Failure::native(anyhow::anyhow!(
+                                            "realtime committed tool prefix differs from its published text; invalidate response before suffix publication"
+                                        )));
+                                    }
+                                    for event in
+                                        renderer.text(&parts.suffix).map_err(Failure::native)?
+                                    {
+                                        self.emit(out, event).await.map_err(Failure::native)?;
+                                    }
+                                }
+                            }
                         }
                         ToolParseOutcome::Incomplete if end.permits_unfinished_tools() => {}
                         other => {
@@ -1316,6 +1345,77 @@ mod tests {
             "{error}"
         );
     }
+
+    #[test]
+    fn function_key_realtime_split_trigger_never_leaks_markup_and_preserves_text_call_text() {
+        let protocol = onnx_genai_metadata::ToolProtocol::FunctionKeyJsonV1;
+        let arguments=ToolArguments::compile(&json!([{"name":"read","parameters":{"type":"object","properties":{"x":{"const":1}},"required":["x"],"additionalProperties":false}}]),16384).unwrap();
+        let (mut renderer, _) = ResponseEvents::new(
+            "response".into(),
+            "message".into(),
+            json!(["text"]),
+            NonZeroUsize::new(16384).unwrap(),
+            NonZeroUsize::new(160).unwrap(),
+        );
+        let mut tools = ToolText {
+            protocol,
+            stream: ToolCallStream::default(),
+            raw: String::new(),
+            published: 0,
+            bindings: Vec::new(),
+        };
+        let mut events = Vec::new();
+        for chunk in [
+            "before<|to",
+            "ols_prefix|>[{\"rea",
+            "d\":{\"x\":1}}]",
+            "<|tools_suffix|>after",
+        ] {
+            tools.raw.push_str(chunk);
+            let outcome = tools.stream.push(protocol, chunk);
+            assert!(!matches!(outcome, ToolParseOutcome::Malformed(_)));
+            events.extend(tools.fragments(&arguments, &mut renderer, true).unwrap());
+        }
+        let fragments = tools.stream.fragments(protocol).unwrap();
+        let ToolParseOutcome::TerminalComplete(calls) = tools.stream.clone().finish(protocol)
+        else {
+            panic!("complete array did not finish")
+        };
+        arguments.admit_projected(&calls, &fragments).unwrap();
+        for (call, binding) in calls.iter().zip(&tools.bindings) {
+            let call = onnx_genai_metadata::ToolCall {
+                id: binding.wire_id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            };
+            events.extend(renderer.tool_call(&call, binding.item_id.clone()).unwrap());
+        }
+        let parts = protocol
+            .surrounding_content_parts(&tools.raw)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tools.published, parts.prefix.len());
+        events.extend(renderer.text(&parts.suffix).unwrap());
+        let text: Vec<_> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e["type"] == "response.output_text.delta")
+            .collect();
+        assert_eq!(text.len(), 2);
+        assert_eq!(text[0].1["delta"], "before");
+        assert_eq!(text[1].1["delta"], "after");
+        let call = events
+            .iter()
+            .position(|e| e["type"] == "response.function_call_arguments.delta")
+            .unwrap();
+        assert!(text[0].0 < call && call < text[1].0);
+        assert!(
+            !text
+                .iter()
+                .any(|(_, e)| e["delta"].as_str().unwrap().contains("<|tools_"))
+        );
+    }
+
     type Client = WebSocketStream<TcpStream>;
     async fn event(client: &mut Client) -> Value {
         loop {

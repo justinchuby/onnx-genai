@@ -1314,7 +1314,7 @@ impl Engine {
         if !policy.observes_output() {
             return Ok(None);
         }
-        if let ToolCallPolicy::Specific { function } = policy {
+        if let ToolCallPolicy::Specific { function } = policy.requirement() {
             anyhow::ensure!(
                 !function.is_empty(),
                 "specific tool-call policy requires a non-empty function name"
@@ -1335,7 +1335,8 @@ impl Engine {
             protocol,
             policy.clone(),
             options.effective_preserved_tokens(),
-        );
+        )
+        .compile_parameter_schemas(options.max_constraint_bytes)?;
         Ok(Some(match options.response_projection.as_ref() {
             Some(projection) => {
                 observer.with_projection(projection.clone(), self.tokenizer.as_deref()).map_err(|source| crate::logits::ConstraintPrefixError {

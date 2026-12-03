@@ -418,12 +418,34 @@
         "preset_output_native_protocols",
         "hosted_policy_budget",
         "hosted_policy_http_budget",
-        "hosted_policy_http_live"
+        "hosted_policy_http_live",
+        "function_key_chunks",
+        "function_key_malformed",
+        "function_key_eos_history",
+        "function_key_blocks",
+        "function_key_content",
+        "function_key_partial_trigger",
+        "function_key_grammar",
+        "function_key_choice",
+        "function_key_policy",
+        "function_key_language",
+        "function_key_abort",
+        "function_key_terminal_policy",
+        "function_key_single_schema",
+        "function_key_cold_catalog",
+        "function_key_template",
+        "function_key_continuation",
+        "function_key_responses_parallel",
+        "function_key_anthropic_parallel",
+        "function_key_realtime",
+        "function_key_native_http",
+        "function_key_native_json_none"
       ],
       "remaining": [
         "Linked canonical Responses/Anthropic cases cover required/auto tools, reasoning/text, active cancellation and execution-error recovery on synthetic Native CPU graphs. Broader model/device, reconnect, tool-result and generation-control combinations remain open; declared speculative blocks and whole-pass workflow state require their own complete streaming participants.",
         "Focused Native CPU/ORT reasoning-default HTTP cases and Native audio inheritance/conditioning have revision-bound validation in [PR #2913](https://github.com/justinchuby/onnx-genai/pull/2913); the encoded-audio HTTP matrix and invalid-input retry have validation in [PR #2922](https://github.com/justinchuby/onnx-genai/pull/2922). Fresh final-source CLI/Native/ORT/transport/grammar/control cross-products and broader model/device acceptance remain open; those focused receipts do not establish general parity.",
-        "External tool-result text/images and deferred definition/reference additions have source-linked unit and Native text/VLM HTTP definitions. Fresh revision-bound execution and broader model/device/reconnect combinations remain required; external harnesses own all tool execution."
+        "External tool-result text/images and deferred definition/reference additions have source-linked unit and Native text/VLM HTTP definitions. Fresh revision-bound execution and broader model/device/reconnect combinations remain required; external harnesses own all tool execution.",
+        "The function-key source candidate still requires registry activation, generated registry refresh, exact-source type/runtime/strict and applicable cancellation/resource acceptance; source definitions are not passes."
       ]
     },
     {
@@ -11796,6 +11818,243 @@
       "execution_contract": "Source definition until actual revision-bound ORT execution. Text-rendering only; no assistant masks, token-origin provenance, channel parsing or model HTTP inference claim.",
       "assertions": "Exact frozen original upstream template preserves tool call ID, object JSON arguments and result name/ID history without double encoding.",
       "source_markers": []
+    },
+    "function_key_chunks": {
+      "kind": "rust",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "source": "crates/onnx-genai-metadata/src/tool_protocol/function_key.rs",
+      "target": "lib",
+      "test": "tool_protocol::function_key::tests::function_key_chunk_boundaries_preserve_atomic_names_and_arguments",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "All UTF8 chunk splits preserve complete key identity and cumulative object arguments; shared-prefix names are not emitted early.",
+      "source_markers": []
+    },
+    "function_key_malformed": {
+      "kind": "rust",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "source": "crates/onnx-genai-metadata/src/tool_protocol/function_key.rs",
+      "target": "lib",
+      "test": "tool_protocol::function_key::tests::function_key_duplicate_multikey_empty_scalar_and_trailing_comma_are_terminal",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Duplicate/multiple function keys, empty entries, scalar arguments, malformed JSON and trailing commas are terminal failures, including sticky stream errors.",
+      "source_markers": []
+    },
+    "function_key_eos_history": {
+      "kind": "rust",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "source": "crates/onnx-genai-metadata/src/tool_protocol/function_key.rs",
+      "target": "lib",
+      "test": "tool_protocol::function_key::tests::function_key_eos_recovery_requires_complete_array_and_history_roundtrips",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Complete array may finish without suffix; names/argument values roundtrip independently of API ids; incomplete array remains incomplete.",
+      "source_markers": []
+    },
+    "function_key_blocks": {
+      "kind": "rust",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "source": "crates/onnx-genai-metadata/src/tool_protocol/function_key.rs",
+      "target": "lib",
+      "test": "tool_protocol::function_key::tests::function_key_history_blocks_keep_call_result_ids_and_reject_mixed_or_media",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Typed assistant history blocks retain call/result ids and reject conflicting flat/structured or unrepresentable media input.",
+      "source_markers": []
+    },
+    "function_key_content": {
+      "kind": "rust",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "source": "crates/onnx-genai-metadata/src/tool_protocol/function_key.rs",
+      "target": "lib",
+      "test": "tool_protocol::function_key::tests::function_key_content_projection_keeps_surrounding_text_and_uses_json_boundary",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Surrounding text is retained and marker-looking JSON argument bytes do not close the envelope.",
+      "source_markers": []
+    },
+    "function_key_partial_trigger": {
+      "kind": "rust",
+      "package": "onnx-genai-metadata",
+      "package_manifest": "crates/onnx-genai-metadata/Cargo.toml",
+      "source": "crates/onnx-genai-metadata/src/tool_protocol/function_key.rs",
+      "target": "lib",
+      "test": "tool_protocol::function_key::tests::function_key_partial_trigger_is_withheld_incrementally_but_literal_at_eos",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Partial opener is withheld incrementally and becomes ordinary content if no complete trigger exists at EOS.",
+      "source_markers": []
+    },
+    "function_key_grammar": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/tool_protocol/function_key.rs",
+      "target": "lib",
+      "test": "tool_protocol::function_key::tests::function_key_grammar_preserves_root_refs_atomic_keys_and_exact_batch_bound",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Independent parameter roots and shared-prefix name constants remain distinct; one-key entries and exact1/2 call maximum are enforced.",
+      "source_markers": []
+    },
+    "function_key_choice": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/tool_protocol/function_key.rs",
+      "target": "lib",
+      "test": "tool_protocol::function_key::tests::function_key_auto_none_preserve_response_format_and_specific_selects_one_root",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Auto/none retain response constraint; specific selection uses the selected independent root.",
+      "source_markers": []
+    },
+    "function_key_policy": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/tool_protocol/function_key.rs",
+      "target": "lib",
+      "test": "tool_protocol::function_key::tests::function_key_response_schema_priority_and_parallel_request_share_exact_policy",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Typed parallel flag selects the same policy/catalog maximum; response JSON has exact dialect priority and unknown specific function refuses.",
+      "source_markers": []
+    },
+    "function_key_language": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/tool_protocol/function_key.rs",
+      "target": "lib",
+      "test": "tool_protocol::function_key::tests::function_key_grammar_content_and_optional_suffix_agree_with_authoritative_parser",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Canonical grammar and authoritative parser agree on mixed content, optional suffix, shared function invocation and required no-call prefix incompleteness.",
+      "source_markers": []
+    },
+    "function_key_abort": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/tool_protocol.rs",
+      "target": "lib",
+      "test": "pipeline::tool_protocol::tests::function_key_staged_split_turn_abort_and_same_observer_retry_preserve_parser_baseline",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Actual staged observer abort restores complete parser checkpoint and retry commits the correct two-call batch.",
+      "source_markers": []
+    },
+    "function_key_terminal_policy": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/tool_protocol.rs",
+      "target": "lib",
+      "test": "pipeline::tool_protocol::tests::function_key_staged_required_specific_and_auto_keep_existing_policy_boundaries",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Required/specific no-call and wrong-function outputs reject at terminal admission; auto ordinary text remains legal.",
+      "source_markers": []
+    },
+    "function_key_single_schema": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/tool_protocol.rs",
+      "target": "lib",
+      "test": "pipeline::tool_protocol::tests::function_key_single_call_bound_refuses_second_fragment_before_commit_and_retry_restores_baseline",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Second provisional identity and schema-invalid arguments refuse before commit; abort/retry preserves the original observer checkpoint.",
+      "source_markers": []
+    },
+    "function_key_cold_catalog": {
+      "kind": "rust",
+      "package": "onnx-genai-engine",
+      "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
+      "source": "crates/onnx-genai-engine/src/pipeline/tool_protocol.rs",
+      "target": "lib",
+      "test": "pipeline::tool_protocol::tests::function_key_cold_catalog_refuses_uncompiled_use_and_keeps_false_schema_unusable",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Uncompiled catalog cannot be bypassed; backend-proven false schema cannot be invoked while auto ordinary text remains legal.",
+      "source_markers": []
+    },
+    "function_key_template": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/src/chat_template.rs",
+      "target": "lib",
+      "test": "chat_template::tests::function_key_real_upstream_template_renders_typed_history_and_tool_result_roundtrip",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Actual frozen official template produces the upstream two-call/two-result history oracle, with reasoning and unchanged caller ids.",
+      "source_markers": []
+    },
+    "function_key_continuation": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/src/chat_template.rs",
+      "target": "lib",
+      "test": "chat_template::tests::function_key_real_template_keeps_reasoning_and_content_continuation_prefixes",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Actual official template and typed blocks retain exact source-oracle reasoning/content continuation prefixes.",
+      "source_markers": []
+    },
+    "function_key_responses_parallel": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "target": "lib",
+      "test": "routes::transports::transport_tests::responses_parallel_call_flag_is_typed_and_preserved_for_canonical_policy",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Responses preserves typed boolean/null call-count control; malformed string flag is rejected.",
+      "source_markers": []
+    },
+    "function_key_anthropic_parallel": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/routes/transports.rs",
+      "target": "lib",
+      "test": "routes::transports::transport_tests::anthropic_disable_parallel_maps_one_canonical_count_policy_and_rejects_conflict",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Anthropic parallel disable lowers to canonical count policy, with malformed/conflicting controls rejected.",
+      "source_markers": []
+    },
+    "function_key_realtime": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/src/realtime/websocket.rs",
+      "target": "lib",
+      "test": "realtime::websocket::tests::function_key_realtime_split_trigger_never_leaks_markup_and_preserves_text_call_text",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Actual realtime renderer/compiled argument catalog withholds split control marker, keeps prefix→arguments→suffix ordering and never leaks raw opener.",
+      "source_markers": []
+    },
+    "function_key_native_http": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/function_key_protocol_http.rs",
+      "target": "test:function_key_protocol_http",
+      "test": "native_function_key_wrong_schema_is_masked_and_content_call_content_publish_in_order",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Authored actual Native CPU fixture buffered/SSE,1/2 calls, wrong-schema higher-biased candidate mask, before/calls/after/finish order, invalid-schema pre-SSE refusal and same-router retry.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
+    },
+    "function_key_native_json_none": {
+      "kind": "rust",
+      "package": "onnx-genai-server",
+      "package_manifest": "crates/onnx-genai-server/Cargo.toml",
+      "source": "crates/onnx-genai-server/tests/function_key_protocol_http.rs",
+      "target": "test:function_key_protocol_http",
+      "test": "native_function_key_none_and_response_json_keep_markup_as_ordinary_data",
+      "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
+      "assertions": "Authored actual Native CPU fixture keeps tool_choice none markup and response-JSON marker strings as ordinary data without semantic calls.",
+      "source_markers": [],
+      "required_features": [
+        "native-backend"
+      ]
     }
   },
   "routes": [
@@ -12625,7 +12884,9 @@
         "contextual_regex_native_backref_http",
         "contextual_regex_native_lookahead_http",
         "hosted_contextual_regex_tool_lark_http",
-        "hosted_contextual_regex_cancel_http"
+        "hosted_contextual_regex_cancel_http",
+        "function_key_native_http",
+        "function_key_native_json_none"
       ],
       "assertions": "Actual streamed generation/usage, tools and raw constrained output. Source-defined Native CPU/ORT operator reasoning-default cases distinguish raw and chat budget/message precedence and preserve the upstream props field subset. Bare GGUF Native CPU smoke case checks status200 only; it does not establish chat-content or full-schema parity.",
       "remaining": [
@@ -12633,7 +12894,8 @@
         "Fresh final-source reasoning/default/media cross-product acceptance remains required; source linkage is not a passing receipt or general parity claim.",
         "Fresh exact-source ABI3 multiple-image Native HTTP and official chooser execution remains required; source-linked contracts and synthetic reference execution are not runtime acceptance.",
         "The repetition_penalty alias case is source-defined and still requires fresh execution on this integration revision.",
-        "Broader hosted-policy/contextual Regex/tool-Lark/cancellation cross-products and unsupported response-boundary capabilities remain open."
+        "Broader hosted-policy/contextual Regex/tool-Lark/cancellation cross-products and unsupported response-boundary capabilities remain open.",
+        "Function-key candidate has no runtime proof until the frozen source and activation delta are compiled/executed; do not transfer b12887 or Native MTP evidence."
       ]
     },
     {

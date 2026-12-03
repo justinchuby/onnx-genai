@@ -135,12 +135,26 @@ pub struct StagedOutputCheckpoint {
     terminal: Option<Vec<ToolCall>>,
 }
 
+enum ToolArgumentGrammar {
+    NoInstances,
+    Compiled(crate::byte_grammar::GrammarByteCursor),
+}
+struct ToolArgumentCursors(std::collections::BTreeMap<String, ToolArgumentGrammar>);
+impl std::fmt::Debug for ToolArgumentCursors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolArgumentCursors")
+            .field("functions", &self.0.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
 /// Shared-protocol observer owned by a generation host while its turn is
 /// provisional.
 #[derive(Debug, Clone)]
 pub struct ToolCallStagedOutputObserver {
     protocol: ToolProtocol,
     policy: ToolCallPolicy,
+    argument_cursors: Option<std::sync::Arc<ToolArgumentCursors>>,
     tokens: Vec<TokenId>,
     text: String,
     raw: Vec<u8>,
@@ -163,6 +177,7 @@ impl ToolCallStagedOutputObserver {
         Self {
             protocol,
             policy,
+            argument_cursors: None,
             tokens: Vec::new(),
             text: String::new(),
             raw: Vec::new(),
@@ -176,6 +191,47 @@ impl ToolCallStagedOutputObserver {
         }
     }
 
+    /// Cold compilation precedes prefix observation and any model execution.
+    /// Documents remain independent roots. `max_argument_bytes` limits each
+    /// observed argument spelling; unrelated offered tools must not change it.
+    /// Backend parser limits govern compilation separately. This text bound
+    /// does not describe aggregate compiler allocation or Host residency.
+    pub fn compile_parameter_schemas(mut self, max_argument_bytes: usize) -> anyhow::Result<Self> {
+        if let Some(schemas) = self.policy.parameter_schemas() {
+            anyhow::ensure!(
+                !schemas.is_empty(),
+                "tool parameter catalog must contain an offered function"
+            );
+            anyhow::ensure!(
+                max_argument_bytes > 0,
+                "tool argument byte limit must be positive; increase max_constraint_bytes"
+            );
+            let mut compiled = std::collections::BTreeMap::new();
+            for (name, schema) in schemas {
+                if !crate::byte_grammar::json_schema_is_satisfiable(schema).map_err(|error| {
+                    anyhow::anyhow!(
+                        "resolve offered tool {name:?} parameter satisfiability: {error:#}"
+                    )
+                })? {
+                    compiled.insert(name.clone(), ToolArgumentGrammar::NoInstances);
+                    continue;
+                }
+                let cursor = crate::byte_grammar::GrammarByteCursor::json_schema(
+                    schema,
+                    max_argument_bytes,
+                )
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "compile offered tool {name:?} parameters before generation: {error:#}"
+                    )
+                })?;
+                compiled.insert(name.clone(), ToolArgumentGrammar::Compiled(cursor));
+            }
+            self.argument_cursors = Some(std::sync::Arc::new(ToolArgumentCursors(compiled)));
+        }
+        Ok(self)
+    }
+
     /// Apply an already validated response channel definition before observation
     /// starts. Tools are parsed only from its content, including assistant prefill.
     /// Bind the model tokenizer for token observation; None is for text hosts.
@@ -186,6 +242,7 @@ impl ToolCallStagedOutputObserver {
         projection: crate::response_template::ResponseProjection,
         tokenizer: Option<&Tokenizer>,
     ) -> Result<Self, StagedOutputObservationError> {
+        self.require_parameter_admission()?;
         if !self.raw.is_empty()
             || !self.tokens.is_empty()
             || self.baseline.is_some()
@@ -307,12 +364,13 @@ impl ToolCallStagedOutputObserver {
     /// Observe a text chunk already canonicalized by the generation runtime.
     ///
     /// This is useful to a host whose generation unit is text rather than one
-    /// token. A complete envelope remains nonterminal because both supported v1
-    /// protocols allow another adjacent call and declare no sequence marker.
+    /// token. Complete calls remain provisional until an independent generation
+    /// boundary; another adjacent call or surrounding content may still follow.
     pub fn observe_text(
         &mut self,
         chunk: &str,
     ) -> Result<StagedOutputObservation, StagedOutputObservationError> {
+        self.require_parameter_admission()?;
         if self.projection.is_some() && matches!(self.input, ProjectedInput::Tokens) {
             return Err(self.projection_error(anyhow::anyhow!("cannot mix text and token observation in one projected turn; use one input representation")));
         }
@@ -340,6 +398,7 @@ impl ToolCallStagedOutputObserver {
         tokenizer: &Tokenizer,
         tokens: &[TokenId],
     ) -> Result<StagedOutputObservation, StagedOutputObservationError> {
+        self.require_parameter_admission()?;
         if self.projection.is_some() && matches!(self.input, ProjectedInput::Text) {
             return Err(self.projection_error(anyhow::anyhow!("cannot mix text and token observation in one projected turn; use one input representation")));
         }
@@ -370,6 +429,7 @@ impl ToolCallStagedOutputObserver {
         &mut self,
         boundary: &'static str,
     ) -> Result<StagedOutputObservation, StagedOutputObservationError> {
+        self.require_parameter_admission()?;
         if matches!(self.input, ProjectedInput::Tokens) && self.projection.is_some() {
             self.raw = self
                 .projected_token_bytes(true)?
@@ -454,7 +514,43 @@ impl ToolCallStagedOutputObserver {
         &mut self,
         chunk: &str,
     ) -> Result<StagedOutputObservation, StagedOutputObservationError> {
-        match self.stream.push(self.protocol, chunk) {
+        let outcome = self.stream.push(self.protocol, chunk);
+        if !matches!(outcome, ToolParseOutcome::Malformed(_)) {
+            let fragments = self.stream.fragments(self.protocol).map_err(|error| {
+                let (identity, version) = self.protocol.declaration();
+                StagedOutputObservationError::Malformed {
+                    identity,
+                    version,
+                    reason: error.to_string(),
+                }
+            })?;
+            self.validate_call_count(fragments.len(), "provisional argument publication")?;
+            if let Some(cursors) = &self.argument_cursors {
+                for fragment in &fragments {
+                    let admitted = cursors
+                        .0
+                        .get(&fragment.name)
+                        .and_then(|grammar| match grammar {
+                            ToolArgumentGrammar::Compiled(cursor) => {
+                                Some(cursor.preview_json_root(&fragment.arguments))
+                            }
+                            ToolArgumentGrammar::NoInstances => None,
+                        })
+                        .transpose()
+                        .map_err(|error| {
+                            self.argument_error(format!(
+                                "function {:?} argument prefix: {error:#}",
+                                fragment.name
+                            ))
+                        })?;
+                    if !matches!(admitted, Some(crate::byte_grammar::GrammarCandidate::Viable {complete}) if !fragment.envelope_complete || complete)
+                    {
+                        return Err(self.argument_error(format!("function {:?} arguments do not satisfy its offered schema prefix, or function was not offered", fragment.name)));
+                    }
+                }
+            }
+        }
+        match outcome {
             ToolParseOutcome::NoCall | ToolParseOutcome::Incomplete => {
                 Ok(StagedOutputObservation::Continue)
             }
@@ -492,12 +588,80 @@ impl ToolCallStagedOutputObserver {
         }
     }
 
+    fn require_parameter_admission(&self) -> Result<(), StagedOutputObservationError> {
+        if self.policy.parameter_schemas().is_some() && self.argument_cursors.is_none() {
+            return Err(self.argument_error("parameter schemas have not been compiled at cold admission; call compile_parameter_schemas before observing or executing a generation".into()));
+        }
+        Ok(())
+    }
+
+    fn argument_error(&self, reason: String) -> StagedOutputObservationError {
+        let (identity, version) = self.protocol.declaration();
+        StagedOutputObservationError::Policy {
+            identity,
+            version,
+            boundary: "tool argument admission before publication",
+            reason,
+        }
+    }
+
+    fn validate_call_count(
+        &self,
+        count: usize,
+        boundary: &'static str,
+    ) -> Result<(), StagedOutputObservationError> {
+        if count <= self.policy.maximum_calls() {
+            return Ok(());
+        }
+        let (identity, version) = self.protocol.declaration();
+        Err(StagedOutputObservationError::Policy {
+            identity,
+            version,
+            boundary,
+            reason: format!(
+                "generated {count} calls exceeds this request's maximum {}; parallel_tool_calls:false permits exactly one call",
+                self.policy.maximum_calls()
+            ),
+        })
+    }
+
     fn validate_policy(
         &self,
         outcome: &ToolParseOutcome,
         boundary: &'static str,
     ) -> Result<(), StagedOutputObservationError> {
-        let reason = match (&self.policy, outcome) {
+        if let ToolParseOutcome::CompleteSoFar(calls) | ToolParseOutcome::TerminalComplete(calls) =
+            outcome
+        {
+            self.validate_call_count(calls.len(), boundary)?;
+            if let Some(cursors) = &self.argument_cursors {
+                for call in calls {
+                    let admitted = cursors
+                        .0
+                        .get(&call.name)
+                        .and_then(|grammar| match grammar {
+                            ToolArgumentGrammar::Compiled(cursor) => {
+                                Some(cursor.preview_json_root(&call.arguments))
+                            }
+                            ToolArgumentGrammar::NoInstances => None,
+                        })
+                        .transpose()
+                        .map_err(|error| {
+                            self.argument_error(format!(
+                                "function {:?} complete arguments: {error:#}",
+                                call.name
+                            ))
+                        })?;
+                    if !matches!(
+                        admitted,
+                        Some(crate::byte_grammar::GrammarCandidate::Viable { complete: true })
+                    ) {
+                        return Err(self.argument_error(format!("function {:?} completed arguments do not satisfy its offered schema, or function was not offered", call.name)));
+                    }
+                }
+            }
+        }
+        let reason = match (self.policy.requirement(), outcome) {
             (ToolCallPolicy::Required, ToolParseOutcome::NoCall) => {
                 Some("the model produced no tool call, but at least one was required".to_string())
             }
@@ -1102,5 +1266,207 @@ mod tests {
             Some(GenerationStopReason::ToolCallsReady(ref calls)) if calls.len() == 2
         ));
         Ok(())
+    }
+    #[test]
+    fn function_key_staged_split_turn_abort_and_same_observer_retry_preserve_parser_baseline() {
+        let mut observer = ToolCallStagedOutputObserver::new(
+            ToolProtocol::FunctionKeyJsonV1,
+            ToolCallPolicy::Required,
+            Default::default(),
+        );
+        let before = format!("{:?}", observer.checkpoint());
+        observer.begin_turn();
+        observer
+            .observe_text("<|tools_prefix|>[{\"read_more\":{\"x\":")
+            .unwrap();
+        assert!(matches!(
+            observer.finish("failed provisional turn"),
+            Err(StagedOutputObservationError::Incomplete { .. })
+        ));
+        observer.abort_turn();
+        assert_eq!(format!("{:?}", observer.checkpoint()), before);
+        observer.begin_turn();
+        for chunk in [
+            "<|tools_prefix|>[{\"rea",
+            "d\":{\"x\":1}},{\"read_more\":",
+            "{\"x\":2}}]",
+        ] {
+            observer.observe_text(chunk).unwrap();
+        }
+        let StagedOutputObservation::TerminalComplete(calls) = observer.finish("EOS").unwrap()
+        else {
+            panic!("EOS did not admit complete function-key sequence")
+        };
+        assert_eq!(
+            calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["read", "read_more"]
+        );
+        observer.commit_turn();
+    }
+
+    #[test]
+    fn function_key_staged_required_specific_and_auto_keep_existing_policy_boundaries() {
+        for policy in [
+            ToolCallPolicy::Required,
+            ToolCallPolicy::Specific {
+                function: "read".into(),
+            },
+        ] {
+            let mut observer = ToolCallStagedOutputObserver::new(
+                ToolProtocol::FunctionKeyJsonV1,
+                policy,
+                Default::default(),
+            );
+            observer.observe_text("ordinary response").unwrap();
+            assert!(matches!(
+                observer.finish("EOS"),
+                Err(StagedOutputObservationError::Policy { .. })
+            ));
+        }
+        let mut observer = ToolCallStagedOutputObserver::new(
+            ToolProtocol::FunctionKeyJsonV1,
+            ToolCallPolicy::Specific {
+                function: "read_more".into(),
+            },
+            Default::default(),
+        );
+        observer
+            .observe_text("<|tools_prefix|>[{\"read\":{}}]")
+            .unwrap();
+        assert!(matches!(
+            observer.finish("EOS"),
+            Err(StagedOutputObservationError::Policy { .. })
+        ));
+        let mut observer = ToolCallStagedOutputObserver::new(
+            ToolProtocol::FunctionKeyJsonV1,
+            ToolCallPolicy::Auto,
+            Default::default(),
+        );
+        observer.observe_text("ordinary response").unwrap();
+        assert_eq!(
+            observer.finish("EOS").unwrap(),
+            StagedOutputObservation::Continue
+        );
+    }
+
+    #[test]
+    fn function_key_single_call_bound_refuses_second_fragment_before_commit_and_retry_restores_baseline()
+     {
+        let schemas = std::collections::BTreeMap::from([
+            (
+                "read".into(),
+                serde_json::json!({"type":"object","properties":{"x":{"const":1}},"required":["x"],"additionalProperties":false}),
+            ),
+            (
+                "read_more".into(),
+                serde_json::json!({"type":"object","properties":{"x":{"const":2}},"required":["x"],"additionalProperties":false}),
+            ),
+        ]);
+        let policy = ToolCallPolicy::Required
+            .bounded(std::num::NonZeroUsize::new(1).unwrap())
+            .with_parameter_schemas(schemas);
+        let mut observer = ToolCallStagedOutputObserver::new(
+            ToolProtocol::FunctionKeyJsonV1,
+            policy,
+            Default::default(),
+        )
+        .compile_parameter_schemas(32768)
+        .unwrap();
+        let before = format!("{:?}", observer.checkpoint());
+        observer.begin_turn();
+        observer
+            .observe_text("before<|tools_prefix|>[{\"read\":{\"x\":1}},")
+            .unwrap();
+        let error = observer.observe_text("{\"read_more\":{").unwrap_err();
+        assert!(error.to_string().contains("maximum 1"), "{error}");
+        observer.abort_turn();
+        assert_eq!(format!("{:?}", observer.checkpoint()), before);
+        observer.begin_turn();
+        assert!(
+            observer
+                .observe_text("<|tools_prefix|>[{\"read\":{\"x\":2}}]")
+                .is_err(),
+            "offered schema is enforced in auto/forced paths alike"
+        );
+        observer.abort_turn();
+        assert_eq!(format!("{:?}", observer.checkpoint()), before);
+        observer.begin_turn();
+        observer
+            .observe_text("before<|tools_prefix|>[{\"read_more\":{\"x\":2}}]<|tools_suffix|>after")
+            .unwrap();
+        assert!(
+            matches!(observer.finish("semantic commit").unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls.len()==1 && calls[0].name=="read_more")
+        );
+        observer.commit_turn();
+    }
+    #[test]
+    fn function_key_unrelated_offered_tools_preserve_argument_byte_limit() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+            "additionalProperties": false
+        });
+        let arguments = r#"{"text":"abcdefghijklmnop"}"#;
+        assert!(arguments.len() > 16 && arguments.len() <= 32);
+        let output = format!("<|tools_prefix|>[{{\"read\":{arguments}}}]");
+        for unrelated in [false, true] {
+            let mut schemas = std::collections::BTreeMap::from([("read".into(), schema.clone())]);
+            if unrelated {
+                schemas.insert("unrelated".into(), schema.clone());
+            }
+            let policy = ToolCallPolicy::Auto.with_parameter_schemas(schemas);
+            let mut observer = ToolCallStagedOutputObserver::new(
+                ToolProtocol::FunctionKeyJsonV1,
+                policy,
+                std::collections::BTreeSet::new(),
+            )
+            .compile_parameter_schemas(32)
+            .unwrap();
+            assert!(matches!(
+                observer.observe_text(&output),
+                Ok(StagedOutputObservation::CompleteSoFar(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn function_key_cold_catalog_refuses_uncompiled_use_and_keeps_false_schema_unusable() {
+        let policy = ToolCallPolicy::Auto.with_parameter_schemas(std::collections::BTreeMap::from(
+            [("impossible".into(), serde_json::json!(false))],
+        ));
+        let mut uncompiled = ToolCallStagedOutputObserver::new(
+            ToolProtocol::FunctionKeyJsonV1,
+            policy.clone(),
+            Default::default(),
+        );
+        let baseline = format!("{:?}", uncompiled.checkpoint());
+        assert!(
+            uncompiled
+                .observe_text("ordinary")
+                .unwrap_err()
+                .to_string()
+                .contains("cold admission")
+        );
+        assert_eq!(format!("{:?}", uncompiled.checkpoint()), baseline);
+        let mut compiled = ToolCallStagedOutputObserver::new(
+            ToolProtocol::FunctionKeyJsonV1,
+            policy,
+            Default::default(),
+        )
+        .compile_parameter_schemas(16384)
+        .unwrap();
+        compiled.observe_text("ordinary response").unwrap();
+        assert_eq!(
+            compiled.finish("EOS").unwrap(),
+            StagedOutputObservation::Continue
+        );
+        compiled.begin_turn();
+        assert!(
+            compiled
+                .observe_text("<|tools_prefix|>[{\"impossible\":{")
+                .is_err()
+        );
+        compiled.abort_turn();
     }
 }

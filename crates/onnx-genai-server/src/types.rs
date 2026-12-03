@@ -313,6 +313,9 @@ pub struct ChatCompletionRequest {
     pub tools: Option<Vec<ChatTool>>,
     #[serde(default)]
     pub tool_choice: Option<ToolChoice>,
+    /// None/true permits the bounded protocol batch; false permits one call.
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
     #[serde(default)]
     pub logprobs: bool,
     #[serde(default)]

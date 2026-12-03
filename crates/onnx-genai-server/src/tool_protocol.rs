@@ -19,6 +19,8 @@ pub use onnx_genai_metadata::ToolProtocolError;
 
 use crate::types::{ChatCompletionRequest, ChatTool, ToolChoice, ToolChoiceMode};
 
+mod function_key;
+
 /// How a protocol's forced tool choice changes normal response-format
 /// constraints. This is adapter-owned because the tool-call envelope is part
 /// of the protocol, not an OpenAI request's JSON representation.
@@ -59,6 +61,10 @@ impl ToolProtocol {
         match self.0 {
             ParsedToolProtocol::TaggedJsonV1 => render_tagged_json_request(request),
             ParsedToolProtocol::AtemXmlV1 => render_atem_xml_request(request),
+            ParsedToolProtocol::FunctionKeyJsonV1 => {
+                function_key::validate_request(request)?;
+                render_request(request, "<|tools|>", "<|tool_choice|>")
+            }
         }
     }
 
@@ -67,6 +73,14 @@ impl ToolProtocol {
         request: &ChatCompletionRequest,
     ) -> Result<ToolOutputConstraint, ToolProtocolError> {
         match self.0 {
+            ParsedToolProtocol::FunctionKeyJsonV1 => function_key::constraint(
+                request,
+                if request.parallel_tool_calls == Some(false) {
+                    1
+                } else {
+                    MAX_TOOL_CALLS
+                },
+            ),
             ParsedToolProtocol::TaggedJsonV1 | ParsedToolProtocol::AtemXmlV1 => {
                 let Some(mut schemas) = forced_tool_choice_schemas(request)? else {
                     return Ok(ToolOutputConstraint::Unchanged);
@@ -298,7 +312,20 @@ pub(crate) fn validate_request(
 
 /// Translate OpenAI request vocabulary into the engine's transport-neutral
 /// observation policy for this turn.
-pub(crate) fn request_policy(request: &ChatCompletionRequest) -> ToolCallPolicy {
+pub(crate) fn request_policy(
+    request: &ChatCompletionRequest,
+    protocol: Option<&ToolProtocol>,
+) -> Result<ToolCallPolicy, ToolProtocolError> {
+    if protocol.is_some_and(|p| p.parsed() == ParsedToolProtocol::FunctionKeyJsonV1) {
+        function_key::validate_request(request)?;
+    }
+    if protocol.is_some_and(|p| p.parsed() == ParsedToolProtocol::FunctionKeyJsonV1)
+        && request.response_schema().is_some()
+    {
+        // This exact dialect's response JSON grammar/parser branch has priority
+        // over the tools branch, as its normative source oracle specifies.
+        return Ok(ToolCallPolicy::Disabled);
+    }
     let has_tools = request
         .tools
         .as_ref()
@@ -309,15 +336,32 @@ pub(crate) fn request_policy(request: &ChatCompletionRequest) -> ToolCallPolicy 
             Some(ToolChoice::Mode(ToolChoiceMode::None))
         )
     {
-        return ToolCallPolicy::Disabled;
+        return Ok(ToolCallPolicy::Disabled);
     }
-    match &request.tool_choice {
+    let policy = match &request.tool_choice {
         Some(ToolChoice::Mode(ToolChoiceMode::Required)) => ToolCallPolicy::Required,
         Some(ToolChoice::Specific(choice)) => ToolCallPolicy::Specific {
             function: choice.function.name.clone(),
         },
         Some(ToolChoice::Mode(ToolChoiceMode::Auto)) | None => ToolCallPolicy::Auto,
         Some(ToolChoice::Mode(ToolChoiceMode::None)) => ToolCallPolicy::Disabled,
+    };
+    let policy = if request.parallel_tool_calls == Some(false) {
+        policy.bounded(std::num::NonZeroUsize::new(1).expect("one is nonzero"))
+    } else {
+        policy
+    };
+    if protocol.is_some_and(|p| p.parsed() == ParsedToolProtocol::FunctionKeyJsonV1) {
+        let schemas = request
+            .tools
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|tool| Ok((tool.function.name.clone(), tool_argument_schema(tool)?)))
+            .collect::<Result<BTreeMap<_, _>, ToolProtocolError>>()?;
+        Ok(policy.with_parameter_schemas(schemas))
+    } else {
+        Ok(policy)
     }
 }
 
@@ -1025,29 +1069,33 @@ mod tests {
         };
 
         assert_eq!(
-            request_policy(&request(serde_json::json!("auto"), true)),
+            request_policy(&request(serde_json::json!("auto"), true), None).unwrap(),
             ToolCallPolicy::Auto
         );
         assert_eq!(
-            request_policy(&request(serde_json::json!("required"), true)),
+            request_policy(&request(serde_json::json!("required"), true), None).unwrap(),
             ToolCallPolicy::Required
         );
         assert_eq!(
-            request_policy(&request(serde_json::json!("none"), true)),
+            request_policy(&request(serde_json::json!("none"), true), None).unwrap(),
             ToolCallPolicy::Disabled
         );
         assert_eq!(
-            request_policy(&request(serde_json::json!("auto"), false)),
+            request_policy(&request(serde_json::json!("auto"), false), None).unwrap(),
             ToolCallPolicy::Disabled
         );
         assert_eq!(
-            request_policy(&request(
-                serde_json::json!({
-                    "type": "function",
-                    "function": {"name": "weather"}
-                }),
-                true,
-            )),
+            request_policy(
+                &request(
+                    serde_json::json!({
+                        "type": "function",
+                        "function": {"name": "weather"}
+                    }),
+                    true,
+                ),
+                None
+            )
+            .unwrap(),
             ToolCallPolicy::Specific {
                 function: "weather".to_string()
             }
@@ -1261,7 +1309,10 @@ mod tests {
             let protocol = protocol(identity);
             let request: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
             validate_request(&request, Some(&protocol), None).unwrap();
-            assert_eq!(request_policy(&request), ToolCallPolicy::Disabled);
+            assert_eq!(
+                request_policy(&request, None).unwrap(),
+                ToolCallPolicy::Disabled
+            );
             let tools: serde_json::Value = serde_json::from_str(
                 protocol
                     .render(&request)

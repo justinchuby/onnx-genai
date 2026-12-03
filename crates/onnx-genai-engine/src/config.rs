@@ -2565,11 +2565,78 @@ pub enum ToolCallPolicy {
     Required,
     /// Every generated call must name this exact function.
     Specific { function: String },
+    /// An additional immutable transaction-wide count bound. The requirement
+    /// remains one existing mode; nesting intersects bounds rather than
+    /// creating a second policy meaning.
+    Bounded {
+        maximum: std::num::NonZeroUsize,
+        requirement: Box<ToolCallPolicy>,
+    },
+    /// Immutable independently-rooted parameter schemas, compiled at cold
+    /// request admission and checked before provisional/final publication.
+    ParameterSchemas {
+        schemas: std::sync::Arc<std::collections::BTreeMap<String, serde_json::Value>>,
+        requirement: Box<ToolCallPolicy>,
+    },
 }
 
 impl ToolCallPolicy {
     pub fn observes_output(&self) -> bool {
-        !matches!(self, Self::Disabled)
+        !matches!(self.requirement(), Self::Disabled)
+    }
+    pub fn bounded(self, maximum: std::num::NonZeroUsize) -> Self {
+        Self::Bounded {
+            maximum,
+            requirement: Box::new(self),
+        }
+    }
+    pub fn requirement(&self) -> &Self {
+        let mut policy = self;
+        while let Self::Bounded { requirement, .. } | Self::ParameterSchemas { requirement, .. } =
+            policy
+        {
+            policy = requirement;
+        }
+        policy
+    }
+    pub fn with_parameter_schemas(
+        self,
+        schemas: std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> Self {
+        Self::ParameterSchemas {
+            schemas: std::sync::Arc::new(schemas),
+            requirement: Box::new(self),
+        }
+    }
+    pub fn parameter_schemas(
+        &self,
+    ) -> Option<&std::collections::BTreeMap<String, serde_json::Value>> {
+        let mut policy = self;
+        loop {
+            match policy {
+                Self::ParameterSchemas { schemas, .. } => return Some(schemas),
+                Self::Bounded { requirement, .. } => policy = requirement,
+                _ => return None,
+            }
+        }
+    }
+    pub fn maximum_calls(&self) -> usize {
+        let mut maximum = onnx_genai_metadata::MAX_TOOL_CALLS;
+        let mut policy = self;
+        loop {
+            match policy {
+                Self::Bounded {
+                    maximum: bound,
+                    requirement,
+                } => {
+                    maximum = maximum.min(bound.get());
+                    policy = requirement;
+                }
+                Self::ParameterSchemas { requirement, .. } => policy = requirement,
+                _ => break,
+            }
+        }
+        maximum
     }
 }
 
