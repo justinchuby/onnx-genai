@@ -143,7 +143,12 @@
         "tokenizer_unicode_lu_ll",
         "tokenizer_unicode_case_properties",
         "native_raw_detokenize",
-        "native_tokenize_missing_content"
+        "native_tokenize_missing_content",
+        "jinja_generation_blocks",
+        "jinja_generation_lexical_context",
+        "jinja_generation_invalid",
+        "jinja_generation_original_template",
+        "jinja_generation_original_tool_history"
       ],
       "remaining": [
         "Fresh full frontend/schema/default/error and cross-capability acceptance; linked fixtures do not establish general parity.",
@@ -11736,6 +11741,61 @@
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
+    },
+    "jinja_generation_blocks": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/src/chat_template.rs",
+      "target": "lib",
+      "test": "chat_template::generation_block_tests::generation_blocks_preserve_whitespace_and_rendered_text",
+      "execution_contract": "Source definition until actual revision-bound ORT execution. Text-rendering only; no assistant masks, token-origin provenance, channel parsing or model HTTP inference claim.",
+      "assertions": "Lexical generation/endgeneration blocks render transparently and preserve Jinja whitespace trimming.",
+      "source_markers": []
+    },
+    "jinja_generation_lexical_context": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/src/chat_template.rs",
+      "target": "lib",
+      "test": "chat_template::generation_block_tests::generation_spelling_in_raw_comments_and_strings_is_not_a_statement",
+      "execution_contract": "Source definition until actual revision-bound ORT execution. Text-rendering only; no assistant masks, token-origin provenance, channel parsing or model HTTP inference claim.",
+      "assertions": "Raw text, comments, quoted expressions and ordinary generation identifier values are not rewritten as statements.",
+      "source_markers": []
+    },
+    "jinja_generation_invalid": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/src/chat_template.rs",
+      "target": "lib",
+      "test": "chat_template::generation_block_tests::malformed_generation_arguments_and_unclosed_blocks_still_fail",
+      "execution_contract": "Source definition until actual revision-bound ORT execution. Text-rendering only; no assistant masks, token-origin provenance, channel parsing or model HTTP inference claim.",
+      "assertions": "Arguments, missing/end-only blocks, crossed original delimiters and generation else clauses remain syntax failures.",
+      "source_markers": []
+    },
+    "jinja_generation_original_template": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/src/chat_template.rs",
+      "target": "lib",
+      "test": "chat_template::upstream_generation_tests::original_channel_template_renders_open_and_disabled_generation_prefix",
+      "execution_contract": "Source definition until actual revision-bound ORT execution. Text-rendering only; no assistant masks, token-origin provenance, channel parsing or model HTTP inference claim.",
+      "assertions": "Exact frozen original upstream template renders user history and open or disabled reasoning prefix through production ChatTemplate.",
+      "source_markers": []
+    },
+    "jinja_generation_original_tool_history": {
+      "kind": "rust",
+      "package": "onnx-genai-ort",
+      "package_manifest": "crates/onnx-genai-ort/Cargo.toml",
+      "source": "crates/onnx-genai-ort/src/chat_template.rs",
+      "target": "lib",
+      "test": "chat_template::upstream_generation_tests::original_channel_template_preserves_tool_id_object_arguments_and_result_history",
+      "execution_contract": "Source definition until actual revision-bound ORT execution. Text-rendering only; no assistant masks, token-origin provenance, channel parsing or model HTTP inference claim.",
+      "assertions": "Exact frozen original upstream template preserves tool call ID, object JSON arguments and result name/ID history without double encoding.",
+      "source_markers": []
     }
   },
   "routes": [

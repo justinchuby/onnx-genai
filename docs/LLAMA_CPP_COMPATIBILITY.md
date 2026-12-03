@@ -306,6 +306,13 @@ no-template fallback. `/props` reports an explicit tool source as
 `chat_template_tool_use`; that source does not create tool execution capability
 without a registered model protocol.
 
+HuggingFace `{% generation %}` / `{% endgeneration %}` blocks render their
+contents transparently, preserving whitespace trimming. Real lexer statements
+are distinguished from raw text, comments and quoted strings. Invalid arguments,
+crossed blocks and generation `else` clauses remain template errors. This is
+text-rendering support; assistant masks, token-origin tracking and model channel
+parsing require their own capabilities.
+
 The production renderer supports Python `str.replace(old, new, count)` and
 `str.replace(old, new, count=...)`: zero preserves the input, omitted or negative
 counts replace every occurrence, and positive counts replace at most that many.
