@@ -164,6 +164,24 @@ pub struct ResourceFunding {
     source: Arc<FundingInner>,
 }
 impl ResourceFunding {
+    /// Compare physical books and process policy independently of model-domain
+    /// and holder labels. This does not issue memory or prove allocation completion.
+    pub fn shares_physical_authority(&self, other: &Self) -> bool {
+        self.source.manager.is_same_instance(&other.source.manager)
+            && self.device() == other.device()
+            && self.source.authority.memory_authority_id()
+                == other.source.authority.memory_authority_id()
+    }
+    /// Match the actual ordinary Host allocator before admitting cold metadata.
+    /// Borrowed kernel execution scopes receive no new issuer from this proof.
+    pub fn matches_host_payload(&self, proof: &crate::HostPayloadFunding) -> bool {
+        self.device() == onnx_runtime_memory_api::DeviceKey::HOST
+            && self
+                .source
+                .authority
+                .memory_authority_id()
+                .is_some_and(|authority| proof.matches(authority, &self.source.manager))
+    }
     /// The actual registered physical source; independent of execution target.
     pub fn device(&self) -> onnx_runtime_memory_api::DeviceKey {
         self.source.authority.device()
@@ -379,6 +397,36 @@ impl<'a> KernelExecutionContext<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cold_funding_matches_physical_books_and_process_across_model_domains() {
+        let manager = ProcessMemoryManager::new().unwrap();
+        let other_manager = ProcessMemoryManager::new().unwrap();
+        let shared = books(64);
+        let other = books(64);
+        let first_domain = domain(&manager, shared.clone());
+        let second_domain = domain(&manager, shared.clone());
+        let first = first_domain.funding(DeviceKey::HOST).unwrap();
+        let second = second_domain.funding(DeviceKey::HOST).unwrap();
+        assert!(!first_domain.is_same_domain(&second_domain));
+        assert!(first.shares_physical_authority(&second));
+        let foreign_books = domain(&manager, other.clone())
+            .funding(DeviceKey::HOST)
+            .unwrap();
+        let foreign_process = domain(&other_manager, shared.clone())
+            .funding(DeviceKey::HOST)
+            .unwrap();
+        assert!(!first.shares_physical_authority(&foreign_books));
+        assert!(!first.shares_physical_authority(&foreign_process));
+        let proof =
+            crate::HostPayloadFunding::new(shared.authority_id(Tier::Host), manager.clone());
+        assert!(first.matches_host_payload(&proof));
+        assert!(second.matches_host_payload(&proof));
+        assert!(!foreign_books.matches_host_payload(&proof));
+        assert!(!foreign_process.matches_host_payload(&proof));
+        assert_eq!(shared.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+        assert_eq!(other_manager.process_used(Tier::Host), 0);
+    }
     use onnx_runtime_memory_api::{DeviceKey, Tier};
     use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor};
     const KIND: ResourceBinding = ResourceBinding([1; 16]);

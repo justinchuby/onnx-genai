@@ -239,6 +239,55 @@ impl ProcessorAllocationScope {
             _scope: self.clone(),
         })
     }
+    /// Cold metadata admission in this scope's original Host/process domain.
+    /// Callers binding this capability to an EP must match its actual ordinary
+    /// Host allocation proof before allocating backing. This is not a complete
+    /// allocator/RSS receipt or an issuer carried by a borrowed EP kernel scope.
+    #[cfg(feature = "native-backend")]
+    pub fn host_resource_funding(
+        &self,
+    ) -> anyhow::Result<onnx_runtime_ep_api::resources::ResourceFunding> {
+        let manager = self.inner.manager.as_ref().context(
+            "cold Host metadata requires the owning Host/process manager; use the Engine processor scope rather than a standalone or device-only budget",
+        )?;
+        let source = self.process_fallback_domain(manager)?;
+        let domain = onnx_runtime_ep_api::resources::ResourceDomain::new(manager);
+        domain.register_funding(source.authority.clone(), "cold Host metadata backing")
+            .context("register metadata backing against the original processor Host authority and process policy")
+    }
+    fn process_fallback_domain(
+        &self,
+        manager: &ProcessMemoryManager,
+    ) -> anyhow::Result<Arc<ProcessFallbackDomain>> {
+        let existing = self
+            .inner
+            .external
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let domain = if let Some(existing) = existing {
+            existing
+        } else {
+            // Canonical authority lookup and governor callbacks run outside
+            // the Scope mutex. Concurrent initializers share one winner;
+            // losing temporary holders retire after releasing every lock.
+            let candidate = Arc::new(ProcessFallbackDomain::new(
+                Arc::clone(&self.inner.memory),
+                manager,
+            )?);
+            let winner = {
+                let mut external = self
+                    .inner
+                    .external
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                Arc::clone(external.get_or_insert_with(|| Arc::clone(&candidate)))
+            };
+            drop(candidate);
+            winner
+        };
+        Ok(domain)
+    }
     fn reserve_payload_capacity(
         &self,
         bytes: u64,
@@ -248,33 +297,7 @@ impl ProcessorAllocationScope {
             return Ok(None);
         }
         let grant = if let Some(manager) = &self.inner.manager {
-            let existing = self
-                .inner
-                .external
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            let domain = if let Some(existing) = existing {
-                existing
-            } else {
-                // Canonical authority lookup and governor callbacks run outside
-                // the Scope mutex. Concurrent initializers share one winner;
-                // losing temporary holders retire after releasing every lock.
-                let candidate = Arc::new(ProcessFallbackDomain::new(
-                    Arc::clone(&self.inner.memory),
-                    manager,
-                )?);
-                let winner = {
-                    let mut external = self
-                        .inner
-                        .external
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    Arc::clone(external.get_or_insert_with(|| Arc::clone(&candidate)))
-                };
-                drop(candidate);
-                winner
-            };
+            let domain = self.process_fallback_domain(manager)?;
             domain.reserve(bytes, role)?
         } else {
             let holder = role.holder();
@@ -557,6 +580,53 @@ impl<T: ProcessorElement> AsRef<[T]> for ProcessorArray<T> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn cold_scope_metadata_keeps_actual_host_quota_and_rejects_standalone_issuance() {
+        struct Metadata {
+            bytes: Box<[u8; 8]>,
+            _funding: onnx_runtime_ep_api::resources::ResourceGrant,
+        }
+        let standalone = super::ProcessorAllocationScope::standalone(4096);
+        let error = standalone
+            .host_resource_funding()
+            .err()
+            .expect("standalone has no process authority");
+        assert!(format!("{error:#}").contains("owning Host/process manager"));
+        let manager = ProcessMemoryManager::new().unwrap();
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            16,
+            0,
+        )));
+        let context = allocator(&manager, books.clone());
+        let scope =
+            ProcessorAllocationScope::host(books.clone(), &manager, context.clone()).unwrap();
+        let funding = scope.host_resource_funding().unwrap();
+        assert!(funding.matches_host_payload(&context.host_payload_funding().unwrap()));
+        let metadata = Metadata {
+            _funding: funding
+                .reserve(
+                    onnx_runtime_ep_api::resources::ResourceClass::SessionWorkspace,
+                    8,
+                )
+                .unwrap(),
+            bytes: Box::new([7; 8]),
+        };
+        let array = context.array::<u8>(8).unwrap();
+        assert_eq!(books.used(Tier::Host), 16);
+        assert_eq!(manager.process_used(Tier::Host), 16);
+        assert!(context.array::<u8>(1).is_err());
+        assert_eq!(metadata.bytes.as_slice(), &[7; 8]);
+        array.require_backing_release();
+        drop(array);
+        assert_eq!(books.used(Tier::Host), 8);
+        assert_eq!(manager.process_used(Tier::Host), 8);
+        drop(metadata);
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
     use super::*;
     #[cfg(feature = "native-backend")]
     fn assert_engine_scope_process_quota_and_last_owner(
@@ -876,10 +946,12 @@ pipeline:
             32,
             0,
         )));
+        let memory =
+            onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone()).unwrap();
         let scope = ProcessorAllocationScope::host(
             books.clone(),
             &manager,
-            allocator(&manager, books.clone()),
+            allocator_in_memory(memory.clone()),
         )
         .unwrap();
         assert!(
@@ -920,6 +992,11 @@ pipeline:
         assert_eq!(manager.process_used(Tier::Host), 8);
         drop(scope);
         drop(array);
+        assert_eq!(output.data, "text");
+        assert_eq!(books.used(Tier::Host), 8);
+        assert_eq!(manager.process_used(Tier::Host), 8);
+        assert_eq!(memory.retained_bytes(), 4);
+        assert_eq!(memory.trim_idle(u64::MAX).unwrap(), 4);
         assert_eq!(output.data, "text");
         assert_eq!(books.used(Tier::Host), 4);
         assert_eq!(manager.process_used(Tier::Host), 4);
@@ -1001,8 +1078,13 @@ pipeline:
         manager: &onnx_runtime_memory_governor::ProcessMemoryManager,
         books: Arc<LedgerGovernor>,
     ) -> onnx_runtime_session::HostTensorAllocator {
-        use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
-        let memory = CpuBufferMemory::governed(manager, books).unwrap();
+        allocator_in_memory(onnx_runtime_ep_cpu::CpuBufferMemory::governed(manager, books).unwrap())
+    }
+    #[cfg(feature = "native-backend")]
+    fn allocator_in_memory(
+        memory: onnx_runtime_ep_cpu::CpuBufferMemory,
+    ) -> onnx_runtime_session::HostTensorAllocator {
+        use onnx_runtime_ep_cpu::{CpuExecutionProvider, CpuMemoryResources};
         let cpu = Arc::new(
             CpuExecutionProvider::initialized_with_resources(
                 CpuMemoryResources::default()
