@@ -2761,6 +2761,8 @@ impl TokenLogprob {
         scores: crate::ProcessorArray<f32>,
         top_len: usize,
     ) -> anyhow::Result<Self> {
+        let ids = crate::processor_memory::PendingProcessorArray::new(ids);
+        let scores = crate::processor_memory::PendingProcessorArray::new(scores);
         anyhow::ensure!(
             ids.len() == scores.len() && top_len < ids.len(),
             "probability arrays contain {} IDs and {} scores for {top_len} alternatives; preserve one selected slot and matching primitive storage before publication",
@@ -2769,8 +2771,8 @@ impl TokenLogprob {
         );
         Ok(Self {
             numeric: std::sync::Arc::new(TokenProbabilityValues {
-                ids,
-                scores,
+                ids: ids.publish(),
+                scores: scores.publish(),
                 top_len,
             }),
             prepared_top: None,

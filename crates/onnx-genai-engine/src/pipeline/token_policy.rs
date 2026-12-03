@@ -1414,6 +1414,139 @@ impl GenerationCore for HostedTokenPolicy<'_> {
     }
 }
 
+/// Run the same admitted token-policy host while retaining all authored media
+/// outputs. Selection and output validation stay inside the interpreter turn.
+pub(crate) fn run_structured_generation(
+    runtime: &super::WorkflowRuntime,
+    request: PipelineGenerateRequest,
+    scope: ProcessorAllocationScope,
+) -> anyhow::Result<super::PipelineOutputs> {
+    let options = &request.request.options;
+    options
+        .validate()
+        .map_err(crate::ProcessorConfigurationError::classify)?;
+    if options.top_logprobs.is_some()
+        || options.num_speculative_tokens.is_some()
+        || options.speculative_mode.is_some()
+    {
+        return Err(crate::ProcessorConfigurationError::classify(
+            anyhow::anyhow!(
+                "structured generation returns declared workflow outputs, not a probability report or speculative execution product; omit top_logprobs/num_speculative_tokens/speculative_mode or use the corresponding declared generation API"
+            ),
+        ));
+    }
+    let tokenizer = runtime.package_tokenizer();
+    let policies = declared_policies(runtime.workflow_spec())?;
+    if policies.len() > 1 {
+        return Err(crate::ProcessorConfigurationError::classify(
+            anyhow::anyhow!(
+                "structured generation has {} delegated token policies; this request supplies one sampling/history policy, so author one causal selection stream or an explicit per-policy control contract instead of sharing its RNG and history across independent samplers",
+                policies.len()
+            ),
+        ));
+    }
+    if policies.is_empty() {
+        require_hostable_controls(
+            &request.request.options,
+            false,
+            crate::RuntimeSamplingUnavailableReason::GraphOwnedSampler,
+        )?;
+        let o = &request.request.options;
+        let defaults = GenerateOptions::default();
+        let unsupported = [
+            ("temperature", o.temperature != defaults.temperature),
+            ("top_k", o.top_k != defaults.top_k),
+            ("top_p", o.top_p != defaults.top_p),
+            ("seed", o.seed.is_some()),
+            (
+                "repetition_penalty",
+                o.repetition_penalty != defaults.repetition_penalty,
+            ),
+            (
+                "frequency_penalty",
+                o.frequency_penalty != defaults.frequency_penalty,
+            ),
+            (
+                "presence_penalty",
+                o.presence_penalty != defaults.presence_penalty,
+            ),
+            ("penalty_window", o.penalty_window.is_some()),
+            ("dry", o.dry.is_some()),
+            ("mirostat", o.mirostat.is_some()),
+            ("xtc", o.xtc.is_some()),
+            ("min_p", o.min_p != defaults.min_p),
+            ("top_a", o.top_a != defaults.top_a),
+            ("typical_p", o.typical_p != defaults.typical_p),
+            ("top_n_sigma", o.top_n_sigma > 0.0),
+            (
+                "dynamic_temperature",
+                o.dynamic_temperature.is_some_and(|v| v.range > 0.0),
+            ),
+            ("stop_sequences", !o.stop_sequences.is_empty()),
+            (
+                "max_prediction_time",
+                o.max_prediction_time.is_some_and(|v| !v.is_zero()),
+            ),
+            ("minimum_indent", o.minimum_indent > 0),
+            ("preserved_tokens", !o.preserved_tokens.is_empty()),
+            ("response_projection", o.response_projection.is_some()),
+            ("greedy", o.greedy != defaults.greedy),
+        ]
+        .into_iter()
+        .find_map(|(field, changed)| changed.then_some(field));
+        if let Some(field) = unsupported {
+            return Err(crate::PackageExecutionError::RuntimeSamplingUnavailable {
+                field: field.into(),
+                reason: crate::RuntimeSamplingUnavailableReason::GraphOwnedSampler,
+            }
+            .into());
+        }
+        return runtime.run_workflow_outputs(request);
+    }
+    validate_structured_selection_edges(runtime.workflow_spec(), &policies)
+        .map_err(crate::ProcessorConfigurationError::classify)?;
+    let PreparedInterpretedGeneration {
+        request,
+        policy,
+        scope,
+    } = prepare_interpreted_generation(runtime, tokenizer, request, scope)?;
+    let mut host = policy
+        .context("declared token-policy preparation returned no host")?
+        .bind(
+            tokenizer.context("runtime token-policy requires the package tokenizer")?,
+            None,
+        );
+    let mut plan = super::workflow::WorkflowExecutionPlan::new_hosted(runtime, request, &[])?;
+    plan.ensure_single_stream_generation()?;
+    let output_name = runtime
+        .workflow_spec()
+        .outputs
+        .iter()
+        .find(|(_, output)| output.role == onnx_genai_metadata::WorkflowOutputRole::Tokens)
+        .map(|(name, _)| name)
+        .context("structured generation requires a declared tokens output")?;
+    let (values, rows) = plan.execute_retained_with_host_before_commit(
+        &mut Some(&mut host),
+        |values, rows, _, host| {
+            let tokens =
+                super::generation::prepare_generation_token_output(runtime, values, rows, &scope)?;
+            host.context("structured token-policy lost its execution host")?
+                .validate_generation_tokens(output_name, &tokens)
+        },
+    )?;
+    let publications = std::mem::take(&mut *runtime.worker.last_output_publications.borrow_mut());
+    Ok(runtime.package_outputs(values, rows, publications))
+}
+
+/// Media follows authored SSA transformation edges; this is not a proof of
+/// numerical dependence inside an opaque ONNX component.
+fn validate_structured_selection_edges(
+    workflow: &WorkflowSpec,
+    policies: &std::collections::BTreeSet<String>,
+) -> anyhow::Result<()> {
+    validate_selection_edges(workflow, policies, SelectionEdgeMode::MediaDependency)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3020,139 +3153,6 @@ graph {{name: "explicit_other_vocabulary"
             }
         }
     }
-}
-
-/// Run the same admitted token-policy host while retaining all authored media
-/// outputs. Selection and output validation stay inside the interpreter turn.
-pub(crate) fn run_structured_generation(
-    runtime: &super::WorkflowRuntime,
-    request: PipelineGenerateRequest,
-    scope: ProcessorAllocationScope,
-) -> anyhow::Result<super::PipelineOutputs> {
-    let options = &request.request.options;
-    options
-        .validate()
-        .map_err(crate::ProcessorConfigurationError::classify)?;
-    if options.top_logprobs.is_some()
-        || options.num_speculative_tokens.is_some()
-        || options.speculative_mode.is_some()
-    {
-        return Err(crate::ProcessorConfigurationError::classify(
-            anyhow::anyhow!(
-                "structured generation returns declared workflow outputs, not a probability report or speculative execution product; omit top_logprobs/num_speculative_tokens/speculative_mode or use the corresponding declared generation API"
-            ),
-        ));
-    }
-    let tokenizer = runtime.package_tokenizer();
-    let policies = declared_policies(runtime.workflow_spec())?;
-    if policies.len() > 1 {
-        return Err(crate::ProcessorConfigurationError::classify(
-            anyhow::anyhow!(
-                "structured generation has {} delegated token policies; this request supplies one sampling/history policy, so author one causal selection stream or an explicit per-policy control contract instead of sharing its RNG and history across independent samplers",
-                policies.len()
-            ),
-        ));
-    }
-    if policies.is_empty() {
-        require_hostable_controls(
-            &request.request.options,
-            false,
-            crate::RuntimeSamplingUnavailableReason::GraphOwnedSampler,
-        )?;
-        let o = &request.request.options;
-        let defaults = GenerateOptions::default();
-        let unsupported = [
-            ("temperature", o.temperature != defaults.temperature),
-            ("top_k", o.top_k != defaults.top_k),
-            ("top_p", o.top_p != defaults.top_p),
-            ("seed", o.seed.is_some()),
-            (
-                "repetition_penalty",
-                o.repetition_penalty != defaults.repetition_penalty,
-            ),
-            (
-                "frequency_penalty",
-                o.frequency_penalty != defaults.frequency_penalty,
-            ),
-            (
-                "presence_penalty",
-                o.presence_penalty != defaults.presence_penalty,
-            ),
-            ("penalty_window", o.penalty_window.is_some()),
-            ("dry", o.dry.is_some()),
-            ("mirostat", o.mirostat.is_some()),
-            ("xtc", o.xtc.is_some()),
-            ("min_p", o.min_p != defaults.min_p),
-            ("top_a", o.top_a != defaults.top_a),
-            ("typical_p", o.typical_p != defaults.typical_p),
-            ("top_n_sigma", o.top_n_sigma > 0.0),
-            (
-                "dynamic_temperature",
-                o.dynamic_temperature.is_some_and(|v| v.range > 0.0),
-            ),
-            ("stop_sequences", !o.stop_sequences.is_empty()),
-            (
-                "max_prediction_time",
-                o.max_prediction_time.is_some_and(|v| !v.is_zero()),
-            ),
-            ("minimum_indent", o.minimum_indent > 0),
-            ("preserved_tokens", !o.preserved_tokens.is_empty()),
-            ("response_projection", o.response_projection.is_some()),
-            ("greedy", o.greedy != defaults.greedy),
-        ]
-        .into_iter()
-        .find_map(|(field, changed)| changed.then_some(field));
-        if let Some(field) = unsupported {
-            return Err(crate::PackageExecutionError::RuntimeSamplingUnavailable {
-                field: field.into(),
-                reason: crate::RuntimeSamplingUnavailableReason::GraphOwnedSampler,
-            }
-            .into());
-        }
-        return runtime.run_workflow_outputs(request);
-    }
-    validate_structured_selection_edges(runtime.workflow_spec(), &policies)
-        .map_err(crate::ProcessorConfigurationError::classify)?;
-    let PreparedInterpretedGeneration {
-        request,
-        policy,
-        scope,
-    } = prepare_interpreted_generation(runtime, tokenizer, request, scope)?;
-    let mut host = policy
-        .context("declared token-policy preparation returned no host")?
-        .bind(
-            tokenizer.context("runtime token-policy requires the package tokenizer")?,
-            None,
-        );
-    let mut plan = super::workflow::WorkflowExecutionPlan::new_hosted(runtime, request, &[])?;
-    plan.ensure_single_stream_generation()?;
-    let output_name = runtime
-        .workflow_spec()
-        .outputs
-        .iter()
-        .find(|(_, output)| output.role == onnx_genai_metadata::WorkflowOutputRole::Tokens)
-        .map(|(name, _)| name)
-        .context("structured generation requires a declared tokens output")?;
-    let (values, rows) = plan.execute_retained_with_host_before_commit(
-        &mut Some(&mut host),
-        |values, rows, _, host| {
-            let tokens =
-                super::generation::prepare_generation_token_output(runtime, values, rows, &scope)?;
-            host.context("structured token-policy lost its execution host")?
-                .validate_generation_tokens(output_name, &tokens)
-        },
-    )?;
-    let publications = std::mem::take(&mut *runtime.worker.last_output_publications.borrow_mut());
-    Ok(runtime.package_outputs(values, rows, publications))
-}
-
-/// Media follows authored SSA transformation edges; this is not a proof of
-/// numerical dependence inside an opaque ONNX component.
-fn validate_structured_selection_edges(
-    workflow: &WorkflowSpec,
-    policies: &std::collections::BTreeSet<String>,
-) -> anyhow::Result<()> {
-    validate_selection_edges(workflow, policies, SelectionEdgeMode::MediaDependency)
 }
 
 #[cfg(all(test, feature = "native-backend"))]
