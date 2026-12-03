@@ -1429,17 +1429,33 @@ pub struct HostTensorAllocator {
 }
 /// Until publication, errors and unwind must release the exact provisional
 /// allocation rather than turn a failed constructor into funded idle storage.
-pub(crate) struct PendingHostTensor(Option<Tensor>);
+#[must_use = "publish only after the complete owning constructor has validated"]
+pub struct PendingHostTensor(Option<Tensor>);
 impl PendingHostTensor {
-    pub(crate) fn new(tensor: Tensor) -> Self {
+    pub fn new(tensor: Tensor) -> Self {
         Self(Some(tensor))
+    }
+    /// Inspect the candidate without transferring or replacing its payload.
+    pub fn tensor(&self) -> &Tensor {
+        self.0
+            .as_ref()
+            .expect("pending tensor has not been published")
+    }
+    /// Compact only shape/stride descriptor capacities before an external
+    /// metadata audit. The original payload and allocator cannot be replaced.
+    pub fn shrink_metadata_to_fit(&mut self) {
+        let tensor = self.tensor_mut();
+        tensor.shape.shrink_to_fit();
+        if let Some(strides) = tensor.layout.strides.as_mut() {
+            strides.shrink_to_fit();
+        }
     }
     pub(crate) fn tensor_mut(&mut self) -> &mut Tensor {
         self.0
             .as_mut()
             .expect("pending tensor has not been published")
     }
-    pub(crate) fn publish(mut self) -> Tensor {
+    pub fn publish(mut self) -> Tensor {
         self.0
             .take()
             .expect("pending tensor publishes exactly once")
@@ -1447,9 +1463,17 @@ impl PendingHostTensor {
 }
 impl Drop for PendingHostTensor {
     fn drop(&mut self) {
-        if let Some(tensor) = &mut self.0
-            && let Some(buffer) = tensor.storage.raw_mut()
-        {
+        if let Some(tensor) = &mut self.0 {
+            tensor.require_backing_release();
+        }
+    }
+}
+
+impl Tensor {
+    // A monotonic retirement request, not completion or ownership of borrowed
+    // bytes. The original provider still performs fences/quarantine/release.
+    pub(crate) fn require_backing_release(&mut self) {
+        if let Some(buffer) = self.storage.raw_mut() {
             buffer.require_backing_release();
         }
     }
