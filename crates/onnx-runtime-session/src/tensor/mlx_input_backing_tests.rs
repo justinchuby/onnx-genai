@@ -314,3 +314,402 @@ fn mlx_compiled_session_registered_input_retains_original_funding_and_reads_muta
 fn mlx_eager_session_registered_input_retains_original_funding_and_reads_mutations() {
     check(false);
 }
+
+/// Explicit feature-built fixture API. Ordinary production plugins omit these
+/// symbols. Keeping this loader alive also keeps every probe callback resident.
+struct CompletionProbe {
+    image: usize,
+    raw: usize,
+    encoded: unsafe extern "C" fn(*const std::ffi::c_void) -> i32,
+    output_donatable: unsafe extern "C" fn(*const std::ffi::c_void) -> i32,
+    donation_reused: unsafe extern "C" fn(*const std::ffi::c_void) -> i32,
+    open: unsafe extern "C" fn(*const std::ffi::c_void),
+    result: unsafe extern "C" fn(*const std::ffi::c_void, *mut f32) -> i32,
+    release: unsafe extern "C" fn(*const std::ffi::c_void),
+}
+impl CompletionProbe {
+    fn install(path: &std::path::Path, mode: u32) -> Self {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: fixture symbols have the exact signatures below. The image
+        // and unique owned probe handle remain live through worker completion.
+        unsafe {
+            let image = libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            assert!(
+                !image.is_null(),
+                "load the explicit completion-test-probe plugin"
+            );
+            macro_rules! symbol {
+                ($name:literal, $ty:ty) => {{
+                    let pointer = libc::dlsym(image, $name.as_ptr().cast());
+                    assert!(!pointer.is_null(), "plugin omits test-only probe symbol");
+                    std::mem::transmute::<*mut std::ffi::c_void, $ty>(pointer)
+                }};
+            }
+            let storage_contract = symbol!(
+                b"nxrt_mlx_completion_probe_storage_contract\0",
+                unsafe extern "C" fn(*mut std::ffi::c_char, usize) -> i32
+            );
+            let mut error = [0 as std::ffi::c_char; 1024];
+            let status = storage_contract(error.as_mut_ptr(), error.len());
+            assert_eq!(
+                status,
+                0,
+                "physical storage alias/epoch/move contract: {}",
+                std::ffi::CStr::from_ptr(error.as_ptr()).to_string_lossy()
+            );
+            let install = symbol!(
+                b"nxrt_mlx_completion_probe_install\0",
+                unsafe extern "C" fn(u32, *mut *const std::ffi::c_void) -> i32
+            );
+            let mut raw = std::ptr::null();
+            assert_eq!(install(mode, &mut raw), 0, "install Metal completion probe");
+            assert!(!raw.is_null());
+            Self {
+                image: image as usize,
+                raw: raw as usize,
+                encoded: symbol!(
+                    b"nxrt_mlx_completion_probe_encoded\0",
+                    unsafe extern "C" fn(*const std::ffi::c_void) -> i32
+                ),
+                output_donatable: symbol!(
+                    b"nxrt_mlx_completion_probe_output_donatable\0",
+                    unsafe extern "C" fn(*const std::ffi::c_void) -> i32
+                ),
+                donation_reused: symbol!(
+                    b"nxrt_mlx_completion_probe_donation_reused\0",
+                    unsafe extern "C" fn(*const std::ffi::c_void) -> i32
+                ),
+                open: symbol!(
+                    b"nxrt_mlx_completion_probe_open\0",
+                    unsafe extern "C" fn(*const std::ffi::c_void)
+                ),
+                result: symbol!(
+                    b"nxrt_mlx_completion_probe_result\0",
+                    unsafe extern "C" fn(*const std::ffi::c_void, *mut f32) -> i32
+                ),
+                release: symbol!(
+                    b"nxrt_mlx_completion_probe_release\0",
+                    unsafe extern "C" fn(*const std::ffi::c_void)
+                ),
+            }
+        }
+    }
+    fn encoded(&self) -> bool {
+        // SAFETY: this fixture retains its unique live native control.
+        unsafe { (self.encoded)(self.raw as *const _) != 0 }
+    }
+    fn output_donatable(&self) -> Option<bool> {
+        // SAFETY: fixture control remains live, and its query reads an atomic.
+        match unsafe { (self.output_donatable)(self.raw as *const _) } {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+    fn donation_reused(&self) -> Option<bool> {
+        // SAFETY: fixture control remains live and the query reads an atomic.
+        match unsafe { (self.donation_reused)(self.raw as *const _) } {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+    fn open(&self) {
+        // SAFETY: shared-event signaling is explicitly safe from the controller.
+        unsafe { (self.open)(self.raw as *const _) };
+    }
+    fn value(&self) -> Option<f32> {
+        let mut value = 0.;
+        // SAFETY: native control and output remain live for the call.
+        (unsafe { (self.result)(self.raw as *const _, &mut value) } != 0).then_some(value)
+    }
+}
+impl Drop for CompletionProbe {
+    fn drop(&mut self) {
+        // Always unblock GPU work, including assertion/timeout unwinding.
+        self.open();
+        // SAFETY: this is the one release of this owned fixture handle. Normal
+        // test flow joins the run worker before releasing code or control.
+        unsafe {
+            (self.release)(self.raw as *const _);
+            libc::dlclose(self.image as *mut _);
+        }
+    }
+}
+fn completion_gate(mode: u32, scoped: bool) {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    let path = std::path::PathBuf::from(
+        std::env::var_os("NXRT_MLX_PLUGIN_PATH")
+            .expect("select the explicit completion-test-probe plugin"),
+    );
+    let worker_path = path.clone();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let (returned_tx, returned_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let manager = ProcessMemoryManager::new().unwrap();
+        let books = Arc::new(Books {
+            inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+                DeviceKey::HOST,
+                0,
+                64 << 20,
+                0,
+            )),
+            requests: AtomicUsize::new(0),
+        });
+        let memory = CpuBufferMemory::governed(&manager, books.clone()).unwrap();
+        let cpu = Arc::new(
+            CpuExecutionProvider::initialized_with_resources(
+                CpuMemoryResources::default()
+                    .with_buffer_memory(memory.clone())
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        let plugin = Arc::new(
+            crate::PluginExecutionProvider::new(
+                worker_path.clone(),
+                None,
+                "completion_gate_fixture",
+                "mlx",
+                cpu.clone(),
+            )
+            .unwrap(),
+        );
+        let mut builder = crate::InferenceSession::builder()
+            .model_graph(graph(), Arc::new(WeightStore::new()))
+            .execution_provider(plugin);
+        if scoped {
+            let factory = NativeArenaFactory::load(&worker_path).unwrap();
+            let domain = cpu.resource_domain().unwrap().clone();
+            let funding = domain.funding(DeviceKey::HOST).unwrap();
+            let scopes = [
+                ResourceClass::Weights,
+                ResourceClass::SessionWorkspace,
+                ResourceClass::StepWorkspace,
+            ]
+            .into_iter()
+            .map(|class| factory.prepare_scope(&funding, class, 8 << 20).unwrap())
+            .collect();
+            builder = builder
+                .execution_resources(Arc::new(ExecutionResources::new(domain, scopes).unwrap()));
+        }
+        let mut session = builder.build().unwrap();
+        let mut input = binding(cpu.clone(), &memory, page, true);
+        run(&mut session, &mut input, 7.);
+        let identity = input.borrowed_input_backing().unwrap().identity();
+        ready_tx
+            .send((
+                manager.clone(),
+                memory.clone(),
+                books.clone(),
+                identity,
+                page * 2,
+                Arc::downgrade(&input.retained_owner.as_ref().unwrap().0),
+            ))
+            .unwrap_or_else(|_| panic!("completion controller closed before the worker was ready"));
+        go_rx.recv().unwrap();
+        let failure = session
+            .run_with_device_bindings(&[], std::slice::from_mut(&mut input))
+            .expect_err("probe must fail the actual native Compute")
+            .to_string();
+        returned_tx.send(()).unwrap();
+        let mut refusals = Vec::new();
+        if mode == 3 {
+            refusals.push(input.write_bytes(0, &[0]).unwrap_err().to_string());
+            refusals.push(
+                session
+                    .run_with_device_bindings(&[], std::slice::from_mut(&mut input))
+                    .expect_err("poisoned binding must refuse the next dispatch")
+                    .to_string(),
+            );
+            // A fresh valid original allocation must not revive the failed Plan.
+            let mut replacement = binding(cpu.clone(), &memory, page, true);
+            refusals.push(
+                session
+                    .run_with_device_bindings(&[], std::slice::from_mut(&mut replacement))
+                    .expect_err("failed compiled state must reject replacement inputs")
+                    .to_string(),
+            );
+            drop(replacement);
+        }
+        drop(input);
+        drop(session);
+        drop(cpu);
+        memory.trim_idle(u64::MAX).unwrap();
+        // Send only after both caller and native cache were dropped: the blocked
+        // GPU read must retain the actual original owner independently.
+        done_tx.send((failure, refusals)).unwrap();
+    });
+    let (manager, memory, books, identity, bytes, original_owner) =
+        ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let probe = CompletionProbe::install(&path, mode);
+    go_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !probe.encoded() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let encoded = probe.encoded();
+    // Observe Compute itself, before any caller/session destructor could add a
+    // second synchronization and conceal a missing production error barrier.
+    let returned_early = returned_rx.recv_timeout(Duration::from_millis(150)).is_ok();
+    let early = if mode == 3 {
+        done_rx.recv_timeout(Duration::from_secs(1)).ok()
+    } else {
+        done_rx.try_recv().ok()
+    };
+    let output_donatable = probe.output_donatable();
+    let donation_reused = probe.donation_reused();
+    let original_owner_count = original_owner.strong_count();
+    let before = manager.snapshot().unwrap();
+    let original_charge = before
+        .allocations
+        .iter()
+        .find(|a| a.identity == identity)
+        .map(|a| a.charged_bytes);
+    // Cleanup before assertions: even a broken barrier must not hang the host.
+    probe.open();
+    let done = early
+        .clone()
+        .or_else(|| done_rx.recv_timeout(Duration::from_secs(10)).ok());
+    let joined = worker.join();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe.value().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let read_value = probe.value();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while original_owner.strong_count() != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let final_owner_count = original_owner.strong_count();
+    drop(probe);
+    assert!(
+        encoded,
+        "actual Metal primitive did not encode its blocked original-input read"
+    );
+    assert_eq!(
+        original_charge,
+        Some(bytes as u64),
+        "GPU work must retain the exact original funded allocation"
+    );
+    assert!(
+        joined.is_ok(),
+        "native Run worker failed outside the expected error boundary"
+    );
+    let (failure, refusals) =
+        done.expect("Compute did not return after the controller opened its gate");
+    assert_eq!(
+        read_value,
+        Some(if mode == 5 { -7. } else { 7. }),
+        "GPU must produce the final observation from the actual original input"
+    );
+    if mode != 4 {
+        assert_eq!(
+            output_donatable,
+            Some(true),
+            "completion retention must preserve ordinary output donation while GPU work is pending"
+        );
+    }
+    if mode == 5 {
+        assert_eq!(
+            donation_reused,
+            Some(true),
+            "the actual next negative primitive must reuse the first output buffer while GPU work is pending"
+        );
+    }
+    if mode == 3 {
+        assert!(
+            returned_early,
+            "injected failed join must return so the host can quarantine"
+        );
+        assert!(
+            early.is_some(),
+            "caller and native cache must retire while the GPU read remains blocked"
+        );
+        assert!(
+            original_owner_count > 0,
+            "native completion must retain the original owner object, not merely rely on manager quarantine"
+        );
+        assert_eq!(
+            final_owner_count, 0,
+            "actual completion must retire the last native original-owner reference"
+        );
+        assert!(failure.contains("join failure"), "{failure}");
+        assert!(
+            refusals.iter().all(|error| error.contains("quarantined")),
+            "{refusals:?}"
+        );
+        memory.trim_idle(u64::MAX).unwrap();
+        assert!(
+            contains(&manager, identity),
+            "failed completion must never refund its original grant"
+        );
+        assert!(books.used(Tier::Host) >= bytes as u64);
+    } else {
+        assert!(
+            !returned_early,
+            "Compute returned before the actual GPU input read completed"
+        );
+        let expected = if mode == 2 {
+            "panic"
+        } else if mode == 4 {
+            "primitive error"
+        } else {
+            "completion error"
+        };
+        assert!(failure.contains(expected), "{failure}");
+        released(&manager, &memory, identity);
+        memory.trim_idle(u64::MAX).unwrap();
+        assert_eq!(books.used(Tier::Host), 0);
+        assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+}
+macro_rules! completion_gate_test {
+    ($name:ident, $mode:expr, $scoped:expr) => {
+        #[test]
+        #[ignore = "requires the explicit completion-test-probe plugin and actual Metal; run each in a fresh process"]
+        fn $name() { completion_gate($mode, $scoped); }
+    };
+}
+completion_gate_test!(mlx_error_waits_for_original_gpu_read_scoped, 1, true);
+completion_gate_test!(mlx_error_waits_for_original_gpu_read_unscoped, 1, false);
+completion_gate_test!(mlx_panic_waits_for_original_gpu_read_scoped, 2, true);
+completion_gate_test!(mlx_panic_waits_for_original_gpu_read_unscoped, 2, false);
+completion_gate_test!(
+    mlx_failed_join_quarantines_original_and_compiled_state_scoped,
+    3,
+    true
+);
+completion_gate_test!(
+    mlx_failed_join_quarantines_original_and_compiled_state_unscoped,
+    3,
+    false
+);
+completion_gate_test!(
+    mlx_primitive_error_retains_original_gpu_read_scoped,
+    4,
+    true
+);
+completion_gate_test!(
+    mlx_primitive_error_retains_original_gpu_read_unscoped,
+    4,
+    false
+);
+
+completion_gate_test!(
+    mlx_next_primitive_reuses_pending_output_storage_scoped,
+    5,
+    true
+);
+completion_gate_test!(
+    mlx_next_primitive_reuses_pending_output_storage_unscoped,
+    5,
+    false
+);
