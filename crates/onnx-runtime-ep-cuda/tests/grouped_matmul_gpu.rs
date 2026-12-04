@@ -28,7 +28,7 @@ fn test_provider(ep: Option<&CudaExecutionProvider>, origin_offset: usize) {
             }
             .map(|mut y| y.remove(0))
         };
-    let cpu = CpuExecutionProvider::new();
+    let cpu = CpuExecutionProvider::new().unwrap();
     let provider: &dyn ExecutionProvider = ep.map_or(&cpu, |ep| ep as _);
     let dtypes = [BFloat16, BFloat16, Int32];
     let shapes = [

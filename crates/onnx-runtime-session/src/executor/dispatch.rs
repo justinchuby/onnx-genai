@@ -1592,7 +1592,17 @@ impl Executor {
                         .graph
                         .initializers
                         .get(&root)
-                        .filter(|_| buf.is_borrowed())
+                        // Mutable inputs and private-arena aliases of owned copies
+                        // may also be borrowed. Only the exact original storage
+                        // alias carries this initializer's mapped provenance.
+                        .filter(|weight| {
+                            buf.is_borrowed()
+                                && is_immutable_initializer(&self.graph, root)
+                                && self.weights.bytes(weight).is_some_and(|original| {
+                                    std::ptr::eq(original.as_ptr().cast(), buf.as_ptr())
+                                        && original.len() == buf.len()
+                                })
+                        })
                         .and_then(|weight| self.weights.external_mmap_provenance(weight))
                         .map(|(mapping_id, offset, len)| {
                             TensorBacking::ExternalMmap(ExternalMmapRegion {

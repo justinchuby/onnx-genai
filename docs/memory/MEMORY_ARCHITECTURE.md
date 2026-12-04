@@ -7647,6 +7647,66 @@ original map/grant/policy owner plus a code-image pin. Lookup and retain never
 map another file, copy payload bytes, or issue another payload grant.
 
 
+### Engine Host mappings and CPU session domains
+
+Engine Host planning creates one `NativeHostSources` pair before the first
+external mapping: its resource domain and exact mapping-admission allocation
+remain together through the final governor and shared workers. The original
+mapping receives its source-aware grant directly from the existing Host books.
+Sharing that same live mapping retains its original capacity owner without
+adopting an old receipt or reserving the same backing again. Planning may release
+its mapping before final loading opens a new actual mapping; that new lifetime
+is admitted normally and receives its own capacity owner. CPU resource attachment
+verifies the actual process manager and registered Host authority once during
+construction.
+
+CPU Native decoder and component sessions receive this domain before model
+loading, allowing the common Session source catalog to retain the real mapped
+owners. This adds no per-token admission or domain checks. Unknown custom
+mapping receipts remain eligible only for the copying path.
+
+Rust `EngineConfig.native_device` can explicitly supply
+`NativeDecodeDevice::Plugin { host_arenas: Some(NativePluginHostArenaCapacities { .. }), .. }`
+for Weights, SessionWorkspace and StepWorkspace. Each actual decoder/component
+session prepares all three scopes once, before model compilation, using the CPU
+provider's same model domain and original Host funding. The plugin reports its
+actual rounded capacities; these reservations use the existing books, not a new
+ledger. Missing governed Host resources, an unavailable native factory, or failed
+capacity admission aborts cold loading with an error. Standalone decoder loading
+without governed Host resources rejects `Some`; use the governed Engine load path.
+No capacities are guessed.
+Cloning the configuration creates independent arenas for each new session.
+`host_arenas: None` preserves unscoped plugin execution and never passes an empty
+plugin resource envelope. Resource preparation adds no warm-run quota calls.
+CUDA resource setup is unchanged. Composite workflow planning with its separate
+fixed-reservation profile is not yet a certified Engine source path; explicit
+plugin arenas alone do not certify an otherwise unadmitted mapping receipt.
+
+### Plugin semantic inventory and compiled ownership
+
+`nxrt_semantic_state.h` defines an optional cold query on the actual
+`OrtNodeComputeInfo` returned by the selected plugin image. A complete
+`STATELESS` declaration certifies that output-affecting mutable state is explicit
+in graph inputs/outputs and any retained caches are discardable and recomputable.
+Missing interfaces, unknown declarations, invalid tables and query errors retain
+the portable snapshot/restore refusal with their original cause. Arena support
+or a provider name cannot certify semantic state. Queries run once after Compile;
+execution and repeated inventory use the cached declaration.
+
+Each plugin-fused IR node retains its actual compiled kernel and a private
+provider identity through an opaque runtime artifact. This replaces the shared
+mutable provider compilation slot. Different graphs can reuse a provider without
+overwriting each other's plans. IR cloning shares the actual artifact; ONNX
+serialization cannot carry or reconstruct it, and numeric fusion attributes
+cannot select executable code. Full graphs still reach GetCapability. Existing
+opaque artifacts are not compiled again; a claim mixing an existing artifact
+with fresh nodes must be split at that runtime boundary.
+
+A stateless declaration does not certify original mmap sources or create an
+independent mutable plugin state participant. RNG, hidden recurrent state and
+unaudited cross-run cache modes require a complete participant before portable
+snapshot/restore can admit them.
+
 ### Original initializer ownership during plugin compilation
 
 Plugin graph projection borrows the model's explicit `InitializerResolver` only

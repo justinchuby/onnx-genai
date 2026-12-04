@@ -46,7 +46,7 @@ fn run<T>(
     shape: &[usize],
     output: &mut [T],
 ) -> onnx_runtime_ep_api::Result<()> {
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let kernel = ep.get_kernel(node, &[], opset)?;
     let strides = compute_contiguous_strides(shape)
         .expect("NegativeLogLikelihoodLoss fixture output shape must have contiguous strides");
@@ -153,7 +153,7 @@ fn rank_two_i64_with_optional_weight_omitted_and_wide_ignore() {
 
 #[test]
 fn half_accumulation_and_bf16_admission() {
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let node = node(None, None);
     let shapes = [static_shape([1, 1]), static_shape([1])];
     let dtypes = [DataType::BFloat16, DataType::Int64];

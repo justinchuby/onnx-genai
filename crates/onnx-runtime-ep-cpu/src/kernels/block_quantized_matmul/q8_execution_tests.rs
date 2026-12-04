@@ -20,7 +20,11 @@ fn node(format: &str) -> Node {
 
 #[test]
 fn q8_factory_claim_and_create_enforce_the_same_numerical_contract() {
-    let factory = BlockQuantizedMatMulFactory::new(Default::default(), 1 << 20);
+    let factory = BlockQuantizedMatMulFactory::new(
+        Default::default(),
+        1 << 20,
+        crate::backend::CpuBackend::from_env().unwrap(),
+    );
     for format in ["q8_0", "gguf:q4_0"] {
         let mut n = node(format);
         assert!(factory.unsupported_reason(&n, 1, &[], &[]).is_none());
@@ -69,6 +73,7 @@ fn explicit_q8_changes_the_real_kernel_result_for_all_storage_and_stride_forms()
             let bias = Repacked::new(&bias, mode);
             for arithmetic in [ActivationArithmetic::Float32, ActivationArithmetic::Q8_0] {
                 let kernel = BlockQuantizedMatMulKernel {
+                    backend: crate::backend::CpuBackend::from_env().unwrap(),
                     arithmetic,
                     k: 32,
                     n: 2,
@@ -112,6 +117,7 @@ fn explicit_q8_changes_the_real_kernel_result_for_all_storage_and_stride_forms()
 #[test]
 fn q8_rejects_missing_short_or_misaligned_workspace_before_payload_and_can_retry() {
     let kernel = BlockQuantizedMatMulKernel {
+        backend: crate::backend::CpuBackend::from_env().unwrap(),
         arithmetic: ActivationArithmetic::Q8_0,
         k: 32,
         n: 2,

@@ -54,6 +54,7 @@ struct ExpertBodyTarget {
 /// One immutable resource family shared by the facade and every native leaf.
 /// In particular the lazy local workspace belongs here, not to each fork.
 struct CpuExecutionContext {
+    backend: crate::CpuBackend,
     registry: OpRegistry,
     resources: CpuMemoryResources,
     local_workspace: std::sync::OnceLock<
@@ -75,15 +76,10 @@ impl std::fmt::Debug for CpuExecutionProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CpuExecutionProvider")
             .field("device", &self.device)
+            .field("backend", &self.context.backend)
             .field("initialized", &self.initialized)
             .field("registered_ops", &self.context.registry.len())
             .finish()
-    }
-}
-
-impl Default for CpuExecutionProvider {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -121,27 +117,55 @@ fn default_cpu_memory() -> std::sync::Arc<dyn onnx_runtime_memory_api::DeviceAll
 
 impl CpuExecutionProvider {
     /// Construct a CPU EP bound to `CPU:0` with all Phase-1 kernels registered.
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self> {
         Self::with_resources(CpuMemoryResources::default())
     }
 
     /// Construct all CPU factories with the same immutable session resources.
-    pub fn with_resources(resources: CpuMemoryResources) -> Self {
-        Self::shared_kernels(resources, true)
+    pub fn with_resources(resources: CpuMemoryResources) -> Result<Self> {
+        Ok(Self::with_resources_and_backend(
+            resources,
+            crate::CpuBackend::from_env()?,
+        ))
+    }
+
+    /// Construct an explicitly configured CPU EP without reading process settings.
+    pub fn with_resources_and_backend(
+        resources: CpuMemoryResources,
+        backend: crate::CpuBackend,
+    ) -> Self {
+        Self::shared_kernels(resources, true, backend)
     }
 
     /// CPU provider for ORT: retain legacy Celu and omit standalone-only kernels and passes.
-    pub fn for_ort_plugin() -> Self {
-        Self::shared_kernels(CpuMemoryResources::default(), false)
+    pub fn for_ort_plugin() -> Result<Self> {
+        Ok(Self::for_ort_plugin_with_backend(
+            crate::CpuBackend::from_env()?,
+        ))
     }
 
-    fn shared_kernels(resources: CpuMemoryResources, standalone: bool) -> Self {
+    /// Construct an ORT CPU EP with an already resolved immutable backend.
+    pub fn for_ort_plugin_with_backend(backend: crate::CpuBackend) -> Self {
+        Self::shared_kernels(CpuMemoryResources::default(), false, backend)
+    }
+
+    /// The immutable backend used by this provider and its native forks.
+    pub fn backend(&self) -> crate::CpuBackend {
+        self.context.backend
+    }
+
+    fn shared_kernels(
+        resources: CpuMemoryResources,
+        standalone: bool,
+        backend: crate::CpuBackend,
+    ) -> Self {
         Self {
             standalone,
             device: DeviceId::cpu(),
             initialized: false,
             context: std::sync::Arc::new(CpuExecutionContext {
-                registry: build_cpu_registry_with_resources(resources.clone(), standalone),
+                registry: build_cpu_registry_with_resources(resources.clone(), standalone, backend),
+                backend,
                 resources,
                 local_workspace: std::sync::OnceLock::new(),
                 memory: default_cpu_memory(),
@@ -263,7 +287,7 @@ impl CpuExecutionProvider {
 
     /// Construct and initialize a CPU EP with explicit session memory resources.
     pub fn initialized_with_resources(resources: CpuMemoryResources) -> Result<Self> {
-        let mut ep = Self::with_resources(resources);
+        let mut ep = Self::with_resources(resources)?;
         ep.initialize(&Default::default())?;
         Ok(ep)
     }
@@ -1559,7 +1583,7 @@ mod host_copy_tests {
     /// land every byte in the destination buffer.
     #[test]
     fn a_large_upload_through_the_provider_lands_every_byte() {
-        let ep = super::CpuExecutionProvider::new();
+        let ep = super::CpuExecutionProvider::new().unwrap();
         assert_eq!(ep.device_type(), DeviceType::Cpu);
         let len = (HOST_COPY_PARALLEL_MIN_BYTES) + 4097;
         let src = ramp(len);
@@ -1575,7 +1599,7 @@ mod host_copy_tests {
     /// larger than the destination must be rejected rather than overrun it.
     #[test]
     fn a_short_upload_leaves_the_tail_alone_and_an_oversized_one_is_rejected() {
-        let ep = super::CpuExecutionProvider::new();
+        let ep = super::CpuExecutionProvider::new().unwrap();
         let cap = 1 << 12;
         let mut buf = ep.allocate(cap, 64).expect("allocate");
         // SAFETY: `buf` is a live host allocation of `cap` bytes.
@@ -1597,6 +1621,77 @@ mod host_copy_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_configuration_is_frozen_across_environment_changes_and_native_forks() {
+        const CHILD: &str = "NXRT_CPU_BACKEND_CONTEXT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["provider::tests::backend_configuration_is_frozen_across_environment_changes_and_native_forks", "--exact", "--test-threads=1"])
+                .env(CHILD, "1")
+                .env("NXRT_CPU_GEMM_BACKEND", "generic")
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed; 0 ignored;")
+            );
+            return;
+        }
+        let mut provider = CpuExecutionProvider::new().unwrap();
+        provider.initialize(&Default::default()).unwrap();
+        assert_eq!(provider.backend(), crate::CpuBackend::Generic);
+        // SAFETY: only this exact test runs in this isolated child process;
+        // the mutation happens before any numerical execution starts workers.
+        unsafe { std::env::set_var("NXRT_CPU_GEMM_BACKEND", "invalid-backend") };
+        assert!(CpuExecutionProvider::new().is_err());
+        assert!(CpuExecutionProvider::with_resources(Default::default()).is_err());
+        assert!(CpuExecutionProvider::for_ort_plugin().is_err());
+        assert!(crate::kernels::build_cpu_registry().is_err());
+        let fork = provider.fork_for_native_execution().unwrap();
+        for ep in [&provider, fork.as_ref()] {
+            assert_eq!(ep.backend(), crate::CpuBackend::Generic);
+            let a = [2.0f32, 3.0];
+            let b = [4.0f32, 5.0];
+            let mut output = [f32::NAN];
+            let inputs = [
+                onnx_runtime_ep_api::TensorView::new(
+                    onnx_runtime_ep_api::DevicePtr(a.as_ptr().cast()),
+                    DataType::Float32,
+                    &[1, 2],
+                    &[2, 1],
+                    DeviceId::cpu(),
+                ),
+                onnx_runtime_ep_api::TensorView::new(
+                    onnx_runtime_ep_api::DevicePtr(b.as_ptr().cast()),
+                    DataType::Float32,
+                    &[2, 1],
+                    &[1, 1],
+                    DeviceId::cpu(),
+                ),
+            ];
+            let mut outputs = [onnx_runtime_ep_api::TensorMut::new(
+                onnx_runtime_ep_api::DevicePtrMut(output.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[1, 1],
+                &[1, 1],
+                DeviceId::cpu(),
+            )];
+            let kernel = ep
+                .get_kernel(
+                    &Node::new(onnx_runtime_ir::NodeId(0), "MatMul", vec![], vec![]),
+                    &[vec![1, 2], vec![2, 1]],
+                    13,
+                )
+                .unwrap();
+            kernel.execute(&inputs, &mut outputs).unwrap();
+            assert_eq!(output, [23.]);
+        }
+    }
 
     #[test]
     fn static_constant_preparation_uses_versioned_factory_without_creating_kernel() {
@@ -1630,7 +1725,7 @@ mod tests {
                 panic!("a factory with no preparation capability must not be created")
             }
         }
-        let mut provider = CpuExecutionProvider::new();
+        let mut provider = CpuExecutionProvider::new().unwrap();
         let registry = &mut std::sync::Arc::get_mut(&mut provider.context)
             .unwrap()
             .registry;
@@ -1706,7 +1801,7 @@ mod tests {
 
     #[test]
     fn logarithmic_reductions_apply_opset_28_float_boundary_at_admission() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         for op_type in ["ReduceLogSum", "ReduceLogSumExp"] {
             let node = Node::new(NodeId(0), op_type, vec![], vec![]);
             assert!(
@@ -1744,7 +1839,7 @@ mod tests {
     fn workspace_context_is_lazy_and_distinguishes_selected_pool_widths() {
         const CHILD: &str = "NXRT_WORKSPACE_CONTEXT_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            let ep = CpuExecutionProvider::with_resources(Default::default());
+            let ep = CpuExecutionProvider::with_resources(Default::default()).unwrap();
             assert_eq!(
                 ep.workspace_preparation_context().read(),
                 onnx_runtime_ep_api::WorkspaceContextKey::STABLE
@@ -1850,8 +1945,8 @@ mod tests {
         .unwrap()
         .with_workspace_pool(pool.clone())
         .unwrap();
-        let first = CpuExecutionProvider::with_resources(resources.clone());
-        let second = CpuExecutionProvider::with_resources(resources);
+        let first = CpuExecutionProvider::with_resources(resources.clone()).unwrap();
+        let second = CpuExecutionProvider::with_resources(resources).unwrap();
         let role = MemoryRole::Workspace { step_scoped: true };
         let slot = first
             .allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(64), 16, role)
@@ -1908,7 +2003,7 @@ mod tests {
         .unwrap()
         .with_workspace_pool(pool.clone())
         .unwrap();
-        let ep = CpuExecutionProvider::with_resources(resources);
+        let ep = CpuExecutionProvider::with_resources(resources).unwrap();
         let role = MemoryRole::Workspace { step_scoped: true };
         let mut current = Some(
             ep.allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(16), 16, role)
@@ -2019,7 +2114,7 @@ mod tests {
         .unwrap()
         .with_workspace_pool(pool.clone())
         .unwrap();
-        let ep = CpuExecutionProvider::with_resources(resources);
+        let ep = CpuExecutionProvider::with_resources(resources).unwrap();
         let role = MemoryRole::Workspace { step_scoped: true };
         let mut old = Some(
             ep.allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(64), 64, role)
@@ -2052,7 +2147,7 @@ mod tests {
     #[test]
     fn cold_host_workspace_preflight_preserves_invalid_borrowed_and_foreign_owners() {
         use onnx_runtime_memory_api::MemoryRole;
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let role = MemoryRole::Workspace { step_scoped: true };
         let mut old = Some(
             ep.allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(32), 16, role)
@@ -2099,7 +2194,7 @@ mod tests {
             identity
         );
         drop(view);
-        let other = CpuExecutionProvider::new();
+        let other = CpuExecutionProvider::new().unwrap();
         assert!(
             other
                 .synchronous_host_workspace()
@@ -2138,7 +2233,7 @@ mod tests {
             Default::default(),
         )
         .unwrap();
-        let ep = CpuExecutionProvider::with_resources(resources.clone());
+        let ep = CpuExecutionProvider::with_resources(resources.clone()).unwrap();
         assert!(
             ep.allocate_workspace(
                 onnx_runtime_ep_api::CapacityRange::exact(16),
@@ -2169,7 +2264,7 @@ mod tests {
 
     #[test]
     fn ungoverned_cpu_workspace_reuses_real_backing_without_inventing_a_budget() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let role = onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: true };
         let first = ep
             .allocate_workspace(onnx_runtime_ep_api::CapacityRange::exact(64), 16, role)
@@ -2186,7 +2281,7 @@ mod tests {
 
     #[test]
     fn identity_and_lifecycle() {
-        let mut ep = CpuExecutionProvider::new();
+        let mut ep = CpuExecutionProvider::new().unwrap();
         assert_eq!(ep.name(), "cpu_ep");
         assert_eq!(ep.device_type(), DeviceType::Cpu);
         assert_eq!(ep.device_id(), DeviceId::cpu());
@@ -2227,7 +2322,7 @@ mod tests {
 
         let frozen = FrozenGraph::build(graph).unwrap();
         let view = frozen.view();
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let claims = OrtGraphView::new(&view).query_capabilities(&ep).unwrap();
         assert_eq!(claims.len(), 2);
         assert_eq!(claims[0].node_ids, vec![add]);
@@ -2240,7 +2335,7 @@ mod tests {
 
     #[test]
     fn gemm_29_claim_is_strict_without_changing_legacy_widening() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let node = Node::new(NodeId(0), "Gemm", vec![], vec![]);
         let shapes = [static_shape([2, 3]), static_shape([3, 4])];
         let mixed = [DataType::Float64, DataType::Float32];
@@ -2266,7 +2361,7 @@ mod tests {
 
     #[test]
     fn allocate_deallocate_single_free_and_aligned() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let buf = ep.allocate(256, 64).unwrap();
         assert_eq!(buf.len(), 256);
         assert_eq!(buf.alignment(), 64);
@@ -2279,7 +2374,7 @@ mod tests {
 
     #[test]
     fn allocate_zero_size_is_nonnull() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let buf = ep.allocate(0, 16).unwrap();
         assert_eq!(buf.len(), 0);
         assert!(!buf.as_ptr().is_null());
@@ -2291,7 +2386,7 @@ mod tests {
     /// After deallocation the backing must remain fully valid.
     #[test]
     fn deallocate_borrowed_buffer_is_a_noop_free() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let mut backing = vec![42u8; 128];
         let ptr = backing.as_mut_ptr() as *mut c_void;
         // SAFETY: `ptr`/`len` name `backing`'s live allocation; `backing`
@@ -2308,7 +2403,7 @@ mod tests {
 
     #[test]
     fn allocate_rejects_bad_alignment() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         assert!(matches!(ep.allocate(16, 0), Err(EpError::AlignmentError)));
         assert!(matches!(
             ep.allocate(16, 24), // not a power of two
@@ -2318,7 +2413,7 @@ mod tests {
 
     #[test]
     fn copy_moves_bytes_and_checks_size() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let mut src = ep.allocate(16, 16).unwrap();
         let mut dst = ep.allocate(16, 16).unwrap();
         // Write a pattern into src.
@@ -2345,7 +2440,7 @@ mod tests {
 
     #[test]
     fn deallocate_rejects_cross_device_buffer() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         // Fabricate a buffer tagged with a CUDA device to trip invariant #3.
         let boxed = vec![0u8; 8].into_boxed_slice();
         let ptr = Box::into_raw(boxed) as *mut c_void;
@@ -2383,7 +2478,7 @@ mod tests {
 
     #[test]
     fn get_kernel_dispatches_phase1_ops() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         for (i, op) in crate::kernels::PHASE1_OPS.iter().enumerate() {
             let random = matches!(
                 *op,
@@ -2456,7 +2551,7 @@ mod tests {
     /// so a regression is caught even where ORT is unavailable.
     #[test]
     fn every_factory_attribute_rejection_is_mirrored_at_claim_time() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         /// `(op, domain, opset, rejecting attribute, prerequisite attributes)`.
         type FactoryRejection = (
             &'static str,
@@ -2684,7 +2779,7 @@ mod tests {
                 panic!("default metadata query must not construct a kernel")
             }
         }
-        let mut ep = CpuExecutionProvider::new();
+        let mut ep = CpuExecutionProvider::new().unwrap();
         let created = Arc::new(AtomicUsize::new(0));
         let queried = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
         for (revision, since) in [(0, 1), (1, 13)] {
@@ -2732,7 +2827,7 @@ mod tests {
     #[cfg(feature = "ops-cnn")]
     #[test]
     fn conv_claim_and_factory_share_the_registered_rank_boundary() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let node = Node::new(NodeId(0), "Conv", vec![], vec![]);
         for rank in [2, 5] {
             let shapes = vec![onnx_runtime_ir::static_shape(vec![2; rank]); 2];
@@ -2788,7 +2883,7 @@ mod tests {
 
     #[test]
     fn supports_op_reflects_selected_operator_groups() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let mm = Node::new(onnx_runtime_ir::NodeId(0), "MatMul", vec![], vec![]);
         assert!(ep.supports_op(&mm, 17, &[], &[], &[]).is_supported());
         let conv = Node::new(onnx_runtime_ir::NodeId(1), "Conv", vec![], vec![]);
@@ -2800,7 +2895,7 @@ mod tests {
 
     #[test]
     fn transpose_packed_cpu_claim_respects_onnx_type_versions() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let node = Node::new(onnx_runtime_ir::NodeId(0), "Transpose", vec![], vec![]);
         let shapes = [onnx_runtime_ir::static_shape([3, 5])];
         for (dtype, since) in [
@@ -2823,7 +2918,7 @@ mod tests {
 
     #[test]
     fn supports_op_is_opset_aware_for_standard_gelu() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let gelu = Node::new(onnx_runtime_ir::NodeId(0), "Gelu", vec![], vec![]);
 
         let rejected = ep.supports_op(&gelu, 19, &[], &[], &[]);
@@ -2839,7 +2934,7 @@ mod tests {
 
     #[test]
     fn activation_bf16_claims_start_at_opset_22() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         for op_type in ["Elu", "HardSigmoid", "Selu", "Softplus", "Softsign"] {
             let node = Node::new(onnx_runtime_ir::NodeId(0), op_type, vec![], vec![]);
             let rejected = ep.supports_op(&node, 21, &[], &[DataType::BFloat16], &[]);
@@ -2860,7 +2955,7 @@ mod tests {
     #[test]
     fn registered_kernel_limits_cover_both_default_domain_spellings() {
         for domain in ["", "ai.onnx"] {
-            let ep = CpuExecutionProvider::new();
+            let ep = CpuExecutionProvider::new().unwrap();
             let mut node = Node::new(NodeId(0), "STFT", vec![], vec![]);
             node.domain = domain.into();
             let unsupported =
@@ -2908,7 +3003,7 @@ mod tests {
 
     #[test]
     fn ort_plugin_keeps_official_einsum_dtype_boundary() {
-        let ep = CpuExecutionProvider::for_ort_plugin();
+        let ep = CpuExecutionProvider::for_ort_plugin().unwrap();
         let mut node = Node::new(NodeId(0), "Einsum", vec![], vec![]);
         node.attributes.insert(
             "equation".into(),
@@ -2929,7 +3024,7 @@ mod tests {
     #[cfg(feature = "ops-cnn")]
     #[test]
     fn deform_conv_claim_preserves_schema_versions_and_unknown_rank() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let mut node = Node::new(
             NodeId(0),
             "DeformConv",
@@ -2971,7 +3066,7 @@ mod tests {
 
     #[test]
     fn stft_claims_only_the_kernel_compute_dtypes() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let stft = Node::new(onnx_runtime_ir::NodeId(0), "STFT", vec![], vec![]);
         for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
             assert!(
@@ -3009,8 +3104,8 @@ mod tests {
 
     #[test]
     fn qlinear_matmul_claim_gate_checks_quantized_dtypes() {
-        let ep = CpuExecutionProvider::new();
-        let ort = CpuExecutionProvider::for_ort_plugin();
+        let ep = CpuExecutionProvider::new().unwrap();
+        let ort = CpuExecutionProvider::for_ort_plugin().unwrap();
         let node = Node::new(onnx_runtime_ir::NodeId(0), "QLinearMatMul", vec![], vec![]);
         let valid = [
             DataType::Uint8,
@@ -3027,7 +3122,7 @@ mod tests {
             "valid QLinearMatMul types should be claimed"
         );
         assert!(ort.supports_op(&node, 21, &[], &valid, &[]).is_supported());
-        let (_, descriptors) = crate::build_cpu_registry_with_descriptors();
+        let (_, descriptors) = crate::build_cpu_registry_with_descriptors().unwrap();
         let versions: Vec<_> = descriptors
             .iter()
             .filter(|op| op.op_type == "QLinearMatMul" && op.domain.is_empty())
@@ -3124,7 +3219,7 @@ mod tests {
 
     #[test]
     fn scatter_nd_claim_gate_only_accepts_executable_dtypes() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let node = Node::new(onnx_runtime_ir::NodeId(0), "ScatterND", vec![], vec![]);
 
         for dtype in [
@@ -3165,7 +3260,7 @@ mod tests {
 
     #[test]
     fn supports_op_rejects_malformed_csa_ratio_specific_arity() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let mut ratio4_missing_index = stateful_csa_node(4, 19, 5);
         ratio4_missing_index.inputs[17] = None;
         for (node, expected) in [
@@ -3236,7 +3331,7 @@ mod tests {
 
     #[test]
     fn dsa_index_select_claim_gate_accepts_a_compatible_node() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let (node, shapes, dtypes) = dsa_index_select_baseline();
         let claim = ep.supports_op(&node, 1, &shapes, &dtypes, &[]);
         assert!(
@@ -3259,7 +3354,7 @@ mod tests {
         // which is only meaningful at Float32 precision; the kernel and the
         // claim gate both hard-require Float32 for input 3 regardless of the
         // query/key/weights element type.
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let (node, shapes, mut dtypes) = dsa_index_select_baseline();
         dtypes[3] = DataType::Float16;
         let rejected = ep.supports_op(&node, 1, &shapes, &dtypes, &[]);
@@ -3286,7 +3381,7 @@ mod tests {
     fn dsa_index_select_claim_gate_rejects_incompatible_shape() {
         // query/key head_dim mismatch (query D=4, key D=5): a cross-input
         // shape contract violation, not a rank or dtype issue.
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let (node, mut shapes, dtypes) = dsa_index_select_baseline();
         shapes[1] = static_shape([1, 3, 5]);
         let rejected = ep.supports_op(&node, 1, &shapes, &dtypes, &[]);
@@ -3301,7 +3396,7 @@ mod tests {
     fn dsa_index_select_claim_gate_rejects_bad_bias_head_broadcast() {
         // `attention_bias` dim 1 must be exactly 1 (head-broadcast); a wider
         // dim 1 is a distinct rejection axis from rank or cross-seq mismatches.
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let (node, mut shapes, dtypes) = dsa_index_select_baseline();
         shapes[3] = static_shape([1, 2, 2, 3]);
         let rejected = ep.supports_op(&node, 1, &shapes, &dtypes, &[]);
@@ -3314,7 +3409,7 @@ mod tests {
 
     #[test]
     fn dsa_index_select_claim_gate_rejects_non_positive_top_k() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let (mut node, shapes, dtypes) = dsa_index_select_baseline();
         node.attributes.insert("top_k".into(), Attribute::Int(0));
         let rejected = ep.supports_op(&node, 1, &shapes, &dtypes, &[]);
@@ -3334,7 +3429,7 @@ mod tests {
 
     #[test]
     fn supports_fused_contrib_domain_layernorm() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         // The optimizer emits fused LayerNormalization in `com.microsoft`; the
         // EP must accept it (bound to the same kernel as the standard op).
         let mut fused = Node::new(
@@ -3389,7 +3484,7 @@ mod tests {
     }
     #[test]
     fn copy_handles_identical_and_shifted_borrowed_buffer_ranges() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         for destination in [0usize, 4, 8] {
             let mut backing = (0..24).map(|v| v as u8).collect::<Vec<_>>();
             let mut expected = backing.clone();
@@ -3508,7 +3603,7 @@ mod graph_execution_context_tests {
 
     #[test]
     fn fork_requires_initialization_and_rejects_allocator_splitting() {
-        let root = CpuExecutionProvider::new();
+        let root = CpuExecutionProvider::new().unwrap();
         let error = root.fork_for_native_execution().unwrap_err().to_string();
         assert!(error.contains("initialize the provider"), "{error}");
         let mut root = root;
@@ -3528,7 +3623,9 @@ mod graph_execution_context_tests {
 
     #[test]
     fn discovery_and_compilation_receive_hook_free_leaf_contexts() {
-        let mut root = CpuExecutionProvider::new().with_graph_compiler(Arc::new(ProbeCompiler));
+        let mut root = CpuExecutionProvider::new()
+            .unwrap()
+            .with_graph_compiler(Arc::new(ProbeCompiler));
         root.initialize(&Default::default()).unwrap();
         let mut graph = Graph::new();
         let id = graph.insert_node(Node::new(NodeId(0), "If", vec![], vec![]));

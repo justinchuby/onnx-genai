@@ -2451,7 +2451,7 @@ mod tests {
         // means the registry failed to build rather than that the gap closed.
         const MIN_PLAUSIBLE_CPU_OPS: usize = 100;
 
-        let cpu_registry = onnx_runtime_ep_cpu::kernels::build_cpu_registry();
+        let cpu_registry = onnx_runtime_ep_cpu::kernels::build_cpu_registry().unwrap();
         let mut cpu_ops: Vec<String> = cpu_registry.keys().map(|key| key.op_type.clone()).collect();
         cpu_ops.sort();
         cpu_ops.dedup();
@@ -2607,6 +2607,7 @@ mod tests {
 
         let cpu_pairs: BTreeSet<(String, String)> =
             onnx_runtime_ep_cpu::kernels::build_cpu_registry()
+                .unwrap()
                 .keys()
                 .map(|key| (key.domain.clone(), key.op_type.clone()))
                 .collect();

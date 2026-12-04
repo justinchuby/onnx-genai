@@ -2322,6 +2322,7 @@ mod tests {
     fn kernel(graph: &Graph, node: NodeId) -> Box<dyn Kernel> {
         let model = Model::new(graph);
         CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .unwrap()
     }
@@ -2590,7 +2591,8 @@ mod tests {
                 crate::CpuMemoryResources::default()
                     .with_workspace_pool(pool.clone())
                     .unwrap(),
-            );
+            )
+            .unwrap();
             let mut identity = None;
             for _ in 0..3 {
                 let mut owner = cpu
@@ -2675,7 +2677,8 @@ mod tests {
                 crate::CpuMemoryResources::default()
                     .with_workspace_pool(pool.clone())
                     .unwrap(),
-            );
+            )
+            .unwrap();
             let mut counts = None;
             for router_values in [
                 [4., 4., 0., 0., 0., 0., 4., 4., 4., 0., 0., 4.],
@@ -3012,7 +3015,8 @@ mod tests {
                             crate::CpuMemoryResources::default()
                                 .with_workspace_pool(backing_pool.clone())
                                 .unwrap(),
-                        );
+                        )
+                        .unwrap();
                         let mut output = Owned::zeros_f32(&[rows, hidden]);
                         let mut callbacks = None;
                         for _ in 0..3 {

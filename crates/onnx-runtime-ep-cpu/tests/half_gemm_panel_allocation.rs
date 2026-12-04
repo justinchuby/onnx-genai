@@ -56,7 +56,7 @@ fn gemm_half_panels_borrow_one_operation_lane_across_row_callbacks() {
                         DeviceId::cpu(),
                     ),
                 ];
-                let provider = CpuExecutionProvider::new();
+                let provider = CpuExecutionProvider::new().unwrap();
                 let mut node = Node::new(NodeId(0), "Gemm", vec![], vec![]);
                 node.attributes.insert("transA".into(), Attribute::Int(1));
                 let kernel = provider.get_kernel(&node, &[], 13).unwrap();

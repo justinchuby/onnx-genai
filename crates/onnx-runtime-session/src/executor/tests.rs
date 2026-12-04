@@ -328,7 +328,7 @@ fn baked_requirement_rejects_another_private_session_generation() {
 
 impl DeferredValidationEp {
     fn new() -> Self {
-        let mut cpu = CpuExecutionProvider::new();
+        let mut cpu = CpuExecutionProvider::new().unwrap();
         cpu.initialize(&EpConfig::default()).unwrap();
         Self {
             cpu,
@@ -1002,7 +1002,7 @@ fn private_identity_exhaustion_is_checked_sticky_and_non_reusing() {
 
 #[test]
 fn readiness_exhaustion_rejects_before_kernel_publication_and_stays_exhausted() {
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let config = ExecutorArtifactConfig::issue(
         ep.executor_artifact_policy()
             .expect("resolve artifact policy"),
@@ -4776,7 +4776,7 @@ struct KvCapacityAppendTestEp {
 
 impl KvCapacityAppendTestEp {
     fn new(accept_capacity_append: bool) -> Self {
-        let mut cpu = CpuExecutionProvider::new();
+        let mut cpu = CpuExecutionProvider::new().unwrap();
         cpu.initialize(&EpConfig::default()).unwrap();
         Self {
             cpu,
@@ -5695,7 +5695,7 @@ impl WeightDeliveryEp {
         allocations: Arc<AtomicUsize>,
         host_uploads: Arc<AtomicUsize>,
     ) -> Self {
-        let mut cpu = CpuExecutionProvider::new();
+        let mut cpu = CpuExecutionProvider::new().unwrap();
         cpu.initialize(&EpConfig::default()).unwrap();
         Self {
             cpu,
@@ -7003,7 +7003,7 @@ fn public_block_moe_accepts_preserved_trailing_optional_inputs() {
             let built = crate::InferenceSession::builder()
                 .model_bytes(&bytes)
                 .option("optimization", "none")
-                .execution_provider(Arc::new(CpuExecutionProvider::new()))
+                .execution_provider(Arc::new(CpuExecutionProvider::new().unwrap()))
                 .build();
             if trailing == 5 {
                 let Err(error) = built else {
@@ -7379,7 +7379,7 @@ fn sealed_bqmoe_executes_through_production_session_path() {
     let mut cpu = Executor::build(
         sealed_bqmoe_session_graph(),
         Arc::new(WeightStore::new()),
-        Arc::new(CpuExecutionProvider::new()),
+        Arc::new(CpuExecutionProvider::new().unwrap()),
         None,
         None,
     )
@@ -9356,7 +9356,7 @@ fn coverage_collector_surfaces_ep_decline_reason() {
         vec![output],
     ));
 
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let artifact_config = ExecutorArtifactConfig::issue(
         ep.executor_artifact_policy().unwrap(),
         issue_executor_instance_id().unwrap(),
@@ -15497,7 +15497,7 @@ fn check_sequential_nbits_funded_peak() {
     )
     .unwrap();
     let inputs = [("a", &a), ("b", &b), ("c", &c), ("s", &s), ("t", &t)];
-    let sizing = CpuExecutionProvider::new();
+    let sizing = CpuExecutionProvider::new().unwrap();
     let intermediate = Tensor::from_raw(DataType::Float16, vec![2, 8], &[0; 32]).unwrap();
     let mut peak = WorkspaceRequirement::NONE;
     for requirement in [
@@ -16046,6 +16046,7 @@ fn dropping_an_executor_with_a_parked_input_buffer_leaks_nothing() {
 
     let counting = Arc::new(CountingAllocator::default());
     let mut ep = CpuExecutionProvider::new()
+        .unwrap()
         .with_memory(counting.clone())
         .unwrap();
     ep.initialize(&Default::default()).unwrap();
@@ -16904,7 +16905,8 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
             // or let a denied optional pack evict another node's idle dense payload.
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             let retains_transpose = weight_dtype != DataType::Float64
-                && onnx_runtime_ep_cpu::backend::CpuBackend::auto_detect()
+                && onnx_runtime_ep_cpu::backend::CpuBackend::from_env()
+                    .expect("resolve CPU GEMM backend")
                     == onnx_runtime_ep_cpu::backend::CpuBackend::Accelerate;
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             let retains_transpose = false;
@@ -16925,7 +16927,7 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
                 },
             )
             .unwrap();
-            let sizing = CpuExecutionProvider::new();
+            let sizing = CpuExecutionProvider::new().unwrap();
             let mut workspace = WorkspaceRequirement::NONE;
             for m in [3, 1, 5, 2, 4, 1] {
                 let input = Tensor::from_raw(
@@ -19390,6 +19392,7 @@ fn output_backings_survive_workspace_planning_admission_execution_errors_and_unw
     for stage in 1..=4 {
         let allocations = Arc::new(Allocations::default());
         let mut cpu = CpuExecutionProvider::new()
+            .unwrap()
             .with_memory(allocations.clone())
             .unwrap();
         cpu.initialize(&EpConfig::default()).unwrap();
@@ -19731,7 +19734,7 @@ fn capacity_pinning_changes_shape_facts_without_changing_concrete_shapes() {
 
 #[test]
 fn kernel_cache_and_prebinding_require_exact_cold_shape_facts() {
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let config = ExecutorArtifactConfig::issue(
         ep.executor_artifact_policy().unwrap(),
         issue_executor_instance_id().unwrap(),
@@ -20347,7 +20350,7 @@ fn input_loan_cleanup_drains_all_aliases_even_after_provider_deallocation_error(
 #[test]
 fn temporary_external_inputs_forget_addresses_after_planning_execution_errors_and_panic() {
     for stage in [1, 2, 3, 4] {
-        let mut cpu = CpuExecutionProvider::new();
+        let mut cpu = CpuExecutionProvider::new().unwrap();
         cpu.initialize(&EpConfig::default()).unwrap();
         let failure = Arc::new(AtomicU8::new(stage));
         let ep = Arc::new(OutputWorkspaceProbeEp {

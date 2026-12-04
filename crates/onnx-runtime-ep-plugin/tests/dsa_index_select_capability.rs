@@ -173,7 +173,7 @@ struct Capability {
 }
 
 fn make_cpu_ep() -> CpuExecutionProvider {
-    let mut ep = CpuExecutionProvider::new();
+    let mut ep = CpuExecutionProvider::new().unwrap();
     ep.initialize(&EpConfig::default()).unwrap();
     ep
 }

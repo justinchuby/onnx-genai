@@ -204,7 +204,7 @@ fn run_cpu(
     output_specs: &[OutputSpec],
 ) -> onnx_runtime_ep_api::Result<Vec<Vec<u8>>> {
     let model = Model::new(graph);
-    let kernel = CpuExecutionProvider::new().get_kernel(
+    let kernel = CpuExecutionProvider::new().unwrap().get_kernel(
         model.graph.node(node),
         &concrete_shapes(inputs),
         1,

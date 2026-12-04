@@ -1439,11 +1439,16 @@ impl WorkflowRuntime {
                 &directory.model_paths,
                 &graph_weights,
                 device,
-                resource_governor.cpu_memory_resources(
-                    onnx_runtime_ep_cpu::CpuCacheRetention::new(
+                {
+                    let retention = onnx_runtime_ep_cpu::CpuCacheRetention::new(
                         memory_strategy_plan.f32_weight_cache_admitted,
-                    ),
-                ),
+                    );
+                    match workflow.storage_policy {
+                        onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost => resource_governor.managed_cpu_memory_resources(retention)
+                            .context("bind declared private Host workflow payloads to the Engine Host/process authority")?,
+                        onnx_genai_metadata::WorkflowStoragePolicy::Reusable => resource_governor.cpu_memory_resources(retention),
+                    }
+                },
                 // Composite pipeline planning ownership is a separate profile;
                 // preserve its existing behavior until pre-admission is wired.
                 None,

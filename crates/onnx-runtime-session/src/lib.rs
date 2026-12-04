@@ -719,6 +719,14 @@ impl SessionBuilder {
     /// Retain explicitly prepared native arenas throughout this session.
     /// Child plans borrow these same scopes without per-run/expert admission.
     /// This is retained capacity, not an automatic idle-return policy.
+    ///
+    /// Cold executor construction binds the final loaded `WeightStore` sources
+    /// into a fresh context while preserving this context and its existing
+    /// sources. Every mapped source with a recognized `ResourceMappingAdmission`
+    /// receipt must share this resource domain, even if unused by the graph;
+    /// foreign-domain receipts fail construction. Unknown/custom receipts are
+    /// not certified and remain eligible for copying. Binding does not repeat
+    /// mapping funding or add per-run admission.
     pub fn execution_resources(
         mut self,
         resources: std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
@@ -3353,3 +3361,6 @@ mod host_tensor_tests;
 
 mod owned_host_array;
 pub use owned_host_array::{HostElement, OwnedHostArray, PendingHostArray};
+
+#[cfg(all(test, target_os = "macos"))]
+mod mlx_controlflow_semantic_tests;

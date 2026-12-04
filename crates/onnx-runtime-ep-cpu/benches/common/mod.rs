@@ -371,6 +371,7 @@ pub fn make_kernel(
         node.attributes.insert(name.into(), value);
     }
     CpuExecutionProvider::new()
+        .unwrap()
         .get_kernel(&node, input_shapes, opset)
         .unwrap()
 }
@@ -482,6 +483,7 @@ pub fn process_cpu_time() -> Option<CpuTime> {
 
 pub fn init_decode_topology() {
     CpuExecutionProvider::new()
+        .unwrap()
         .initialize(&Default::default())
         .expect("the CPU EP must initialize");
 }

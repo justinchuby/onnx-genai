@@ -739,7 +739,7 @@ mod tests {
 
     #[test]
     fn celu_ort_cpu_preserves_legacy_registration_and_routing() {
-        let (_, descriptors) = crate::build_cpu_registry_with_descriptors();
+        let (_, descriptors) = crate::build_cpu_registry_with_descriptors().unwrap();
         let entries: Vec<_> = descriptors
             .iter()
             .filter(|entry| entry.domain.is_empty() && entry.op_type == "Celu")
@@ -760,7 +760,7 @@ mod tests {
         );
         assert!(entry.supports_raw_tensor_abi);
 
-        let ep = crate::CpuExecutionProvider::for_ort_plugin();
+        let ep = crate::CpuExecutionProvider::for_ort_plugin().unwrap();
         let node = Node::new(NodeId(0), "Celu", vec![Some(ValueId(0))], vec![ValueId(1)]);
         let x = Owned::f64(&[2], &[-2.0, -0.0]);
         for opset in [12, 27, 28, 29] {
@@ -785,7 +785,7 @@ mod tests {
 
     #[test]
     fn celu28_native_cpu_matches_typed_schema() {
-        let ep = crate::CpuExecutionProvider::new();
+        let ep = crate::CpuExecutionProvider::new().unwrap();
         let mut node = Node::new(NodeId(0), "Celu", vec![Some(ValueId(0))], vec![ValueId(1)]);
         let run = |node: &Node, opset, x: Owned| {
             let claim = ep.supports_op(node, opset, &[static_shape([x.shape[0]])], &[x.dtype], &[]);
@@ -874,7 +874,7 @@ mod tests {
 
     #[test]
     fn celu12_native_cpu_preserves_legacy_float_dtypes() {
-        let ep = crate::CpuExecutionProvider::new();
+        let ep = crate::CpuExecutionProvider::new().unwrap();
         let mut node = Node::new(NodeId(0), "Celu", vec![Some(ValueId(0))], vec![ValueId(1)]);
         node.attributes
             .insert("alpha".into(), Attribute::Float(-2.0));

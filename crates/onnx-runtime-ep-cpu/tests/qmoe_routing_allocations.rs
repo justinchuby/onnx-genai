@@ -90,7 +90,8 @@ fn qmoe_topk_and_softmax_storage_reuse_the_admitted_arena() {
                         },
                     )
                     .unwrap(),
-                );
+                )
+                .unwrap();
                 let kernel = cpu.get_kernel(&node, &[], 1).unwrap();
                 let mut y = Tensor::zeros(FloatDType::F32, &[R, H]);
                 let mut prepared = PreparedKernel::new(&cpu, kernel, &inputs, &[y.view_mut()]);

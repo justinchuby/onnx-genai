@@ -151,7 +151,7 @@ pub enum SchemaVersionError {
 pub const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 0);
 
 /// The newest version this build can read.
-pub const SUPPORTED_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 24);
+pub const SUPPORTED_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 25);
 
 /// Every inference-metadata schema version this build reads.
 pub const SUPPORTED_SCHEMA_VERSIONS: SupportedSchemaVersions = SupportedSchemaVersions {
@@ -233,6 +233,8 @@ pub const INFILL_CONTEXT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 1
 
 /// Explicit tokenizer container representations.
 pub const TOKENIZER_ARTIFACT_FORMAT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 23);
+/// Authored joint/packed decision-head recipes and typed set ports.
+pub const DECISION_SET_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 25);
 
 /// Explicit cold/reset ownership for a recurrent MTP target-conditioning port.
 pub const MTP_CONDITIONING_STATE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 24);
@@ -252,6 +254,8 @@ pub enum SchemaFeature {
     RealtimeSessions,
     MultimodalDecisions,
     DecisionAudio,
+    DecisionSets,
+    PrivateHostWorkflows,
     AudioFeatureInputs,
     GraphWeights,
     InfillContext,
@@ -277,6 +281,8 @@ impl SchemaFeature {
             Self::RealtimeSessions => REALTIME_SCHEMA_VERSION,
             Self::MultimodalDecisions => MULTIMODAL_DECISION_SCHEMA_VERSION,
             Self::DecisionAudio => DECISION_AUDIO_SCHEMA_VERSION,
+            Self::DecisionSets => DECISION_SET_SCHEMA_VERSION,
+            Self::PrivateHostWorkflows => SchemaVersion::new(1, 25),
             Self::AudioFeatureInputs => AUDIO_FEATURE_INPUT_SCHEMA_VERSION,
             Self::GraphWeights => GRAPH_WEIGHTS_SCHEMA_VERSION,
             Self::InfillContext => INFILL_CONTEXT_SCHEMA_VERSION,
@@ -305,6 +311,8 @@ impl SchemaFeature {
             Self::RealtimeSessions => "session-scoped realtime audio/text quanta",
             Self::MultimodalDecisions => "ordered decision image inputs and authoritative usage",
             Self::DecisionAudio => "typed mixed decision media and spoken instructions",
+            Self::DecisionSets => "typed joint/packed decision sets and head bindings",
+            Self::PrivateHostWorkflows => "explicit private synchronous Host workflow storage",
             Self::InfillContext => "explicit FIM control tokens and caller-supplied file context",
             Self::GgufAdapter => "explicit GGUF LoRA adapter factor bindings",
             Self::GgufFactorStorage => "per-binding GGUF scalar and packed factor storage",
@@ -370,6 +378,12 @@ impl SchemaFeature {
                 "Declare decision v2 image endpoints and prompt_tokens output explicitly"
             }
             Self::DecisionInputPolicies => "Declare decision.input_policy explicitly",
+            Self::PrivateHostWorkflows => {
+                "Declare pipeline.workflow.storage_policy: private_host and use a synchronous governed Host executor"
+            }
+            Self::DecisionSets => {
+                "Declare decision v4 set recipe, attention, labels and actual head outputs explicitly"
+            }
             Self::DecisionAudio => {
                 "Declare decision v3 media kinds/endpoints and spoken-instruction audio explicitly"
             }
@@ -459,6 +473,12 @@ pub fn gate_feature_use(
         )),
         SchemaFeature::AudioFeatureInputs => Err(format!(
             "{path} requires minimum schema version {required}; declare the named external audio feature binding in schema_version '{required}', or use an encoded-input workflow adapter"
+        )),
+        SchemaFeature::PrivateHostWorkflows => Err(format!(
+            "{path} requires minimum schema version {required}; declare private Host workflow storage in schema_version '{required}', or keep the ordinary reusable workflow contract"
+        )),
+        SchemaFeature::DecisionSets => Err(format!(
+            "{path} requires minimum schema version {required}; author a decision v4 set recipe with typed spans, explicit attention/label ports and real head-logit output, or keep the independent v1-v3 contract"
         )),
         SchemaFeature::DecisionAudio => Err(format!(
             "{path} requires minimum schema version {required}; declare typed decision v3 media/spoken inputs in schema_version '{required}', or omit the audio contract"

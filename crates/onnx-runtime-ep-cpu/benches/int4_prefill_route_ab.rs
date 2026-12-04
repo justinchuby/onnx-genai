@@ -154,7 +154,7 @@ fn build_kernel(
 }
 
 fn main() {
-    let provider = CpuExecutionProvider::new();
+    let provider = CpuExecutionProvider::new().unwrap();
     // Match the decode thread topology a served session runs in (#1749).
     common::init_decode_topology();
     // Opened before anything else runs, so the window covers warmup too: a

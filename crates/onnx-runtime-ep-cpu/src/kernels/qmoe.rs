@@ -2892,7 +2892,8 @@ mod tests {
                     crate::CpuMemoryResources::default()
                         .with_workspace_pool(pool.clone())
                         .unwrap(),
-                );
+                )
+                .unwrap();
                 let shapes = [
                     Some((DataType::Float32, &[rows, H][..])),
                     Some((DataType::Float32, &[rows, E])),
@@ -3707,7 +3708,7 @@ mod tests {
             .with_workspace_pool(pool.clone())
             .unwrap();
             let cache = resources.expert_cache().clone();
-            let cpu = CpuExecutionProvider::with_resources(resources);
+            let cpu = CpuExecutionProvider::with_resources(resources).unwrap();
             let shapes = [
                 Some((DataType::Float32, &[R, H][..])),
                 Some((DataType::Float32, &[R, E])),
@@ -4220,11 +4221,9 @@ mod tests {
 
     fn kernel(graph: &Graph, node: NodeId) -> Result<Box<dyn Kernel>> {
         let model = Model::new(graph);
-        CpuExecutionProvider::with_resources(test_resources()).get_kernel(
-            model.graph.node(node),
-            &[],
-            1,
-        )
+        CpuExecutionProvider::with_resources(test_resources())
+            .unwrap()
+            .get_kernel(model.graph.node(node), &[], 1)
     }
 
     fn attributes(
@@ -5643,7 +5642,8 @@ mod tests {
                     crate::CpuWeightCacheLimits::default(),
                 )
                 .unwrap(),
-            );
+            )
+            .unwrap();
             let governed = provider.get_kernel(q_graph.node(q_node), &[], 1).unwrap();
             governed
                 .execute_prepared(&q_inputs, &mut [q_output.view_mut()])
@@ -8244,7 +8244,7 @@ mod tests {
                 Default::default(),
             )
             .unwrap();
-            let provider = CpuExecutionProvider::with_resources(resources);
+            let provider = CpuExecutionProvider::with_resources(resources).unwrap();
             let compiled = provider.get_kernel(graph.node(node), &[], 1).unwrap();
             // Governed construction mints a zero-byte authority anchor. Count
             // only this execution's payload attempts and physical returns.

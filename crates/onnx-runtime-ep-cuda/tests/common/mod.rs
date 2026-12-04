@@ -554,7 +554,7 @@ pub fn try_run_cpu(
     outputs: &[(DataType, Vec<usize>)],
     attrs: &[(&str, Attribute)],
 ) -> onnx_runtime_ep_api::Result<Vec<Vec<u8>>> {
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let (graph, node_id) = build_graph(op, domain, opset, inputs, outputs, attrs);
     let model = Model::new(&graph);
     let concrete_shapes = inputs

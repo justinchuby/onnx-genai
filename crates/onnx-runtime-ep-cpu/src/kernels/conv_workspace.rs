@@ -65,7 +65,7 @@ impl Plan {
             BnnsAttempt::Ineligible
         };
         Ok(Self::Gemm {
-            matrix: GemmPlan::new(g, kernel.group)?,
+            matrix: GemmPlan::new(g, kernel.group, kernel.backend)?,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             bnns,
         })
@@ -99,7 +99,11 @@ pub(super) struct BoundGemm<'p, 's> {
     phase: BoundOperation<'p, 's>,
 }
 impl GemmPlan {
-    pub(super) fn new(g: &Conv2dGeometry, group: usize) -> Result<Self> {
+    pub(super) fn new(
+        g: &Conv2dGeometry,
+        group: usize,
+        backend: crate::backend::CpuBackend,
+    ) -> Result<Self> {
         let input_len = count(&g.x, "input")?;
         let weight_len = count(&g.w, "weights")?;
         let output_len = count(&g.output, "output")?;
@@ -115,8 +119,6 @@ impl GemmPlan {
         } else {
             count(&[k, n], "im2col")?
         };
-
-        let backend = crate::backend::CpuBackend::auto_detect();
 
         let phase = if output_len == 0 {
             OperationPlan::EMPTY

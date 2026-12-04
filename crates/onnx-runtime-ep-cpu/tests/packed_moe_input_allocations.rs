@@ -76,7 +76,7 @@ fn packed_moe_inputs_borrow_or_convert_inside_admitted_regions() {
                     ("activation_arithmetic",Attribute::String(arithmetic.as_bytes().to_vec())),
                     ("block_layout_version",Attribute::Int(if arithmetic=="q8_0" {2}else{1})),
                 ] { node.attributes.insert(name.into(),value); }
-                let cpu = CpuExecutionProvider::with_resources(CpuMemoryResources::new(Default::default(), CpuWeightCacheLimits { dense_bytes: if streamed {0} else {1 << 20}, expert_bytes:0 }).unwrap());
+                let cpu = CpuExecutionProvider::with_resources(CpuMemoryResources::new(Default::default(), CpuWeightCacheLimits { dense_bytes: if streamed {0} else {1 << 20}, expert_bytes:0 }).unwrap()).unwrap();
                 let before = (BLOCK_QUANT_MOE_DENSE_EXPANSIONS.load(Ordering::Relaxed), BLOCK_QUANT_MOE_CACHED_DENSE_TEST_HITS.load(Ordering::Relaxed));
                 let mut kernel=cpu.get_kernel(&node,&[],1).unwrap();
                 kernel.set_constant_inputs(&[false,false,true,false,true,false,true,false,false]);
@@ -221,7 +221,8 @@ fn packed_moe_strided_experts_use_admitted_lane_without_payload_allocations() {
                             },
                         )
                         .unwrap(),
-                    );
+                    )
+                    .unwrap();
                     let mut kernel = cpu.get_kernel(&node, &[], 1).unwrap();
                     kernel.set_constant_inputs(&[false, false, true, false, true, false, true]);
                     let mut y = Tensor::zeros(FloatDType::F32, &[R, H]);
@@ -338,7 +339,8 @@ fn packed_moe_routing_uses_admitted_expert_and_route_storage() {
                         },
                     )
                     .unwrap(),
-                );
+                )
+                .unwrap();
                 let kernel = cpu.get_kernel(&node, &[], 1).unwrap();
                 let mut y = Tensor::zeros(FloatDType::F32, &[R, H]);
                 let mut prepared = PreparedKernel::new(&cpu, kernel, &inputs, &[y.view_mut()]);

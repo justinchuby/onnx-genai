@@ -338,7 +338,7 @@ fn run_cpu(case: Case, inputs: &[Option<HostTensor>]) -> Vec<f32> {
     let output_shape = [case.rows, case.hidden];
     let (graph, node) = model_node(inputs, DataType::Float32, &output_shape, case);
     let model = Model::new(&graph);
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let kernel = ep.get_kernel(model.graph.node(node), &[], 1).unwrap();
     let strides: Vec<_> = inputs
         .iter()

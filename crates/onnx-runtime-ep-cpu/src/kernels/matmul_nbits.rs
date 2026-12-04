@@ -324,6 +324,7 @@ impl WeightCacheKey for NBitsDenseKey {
 }
 
 pub struct MatMulNBitsKernel {
+    backend: crate::backend::CpuBackend,
     k: usize,
     n: usize,
     bits: usize,
@@ -942,11 +943,12 @@ struct PackedU8Weight {
 
 #[derive(Default)]
 pub struct MatMulNBitsFactory {
+    backend: crate::backend::CpuBackend,
     resources: CpuMemoryResources,
 }
 impl MatMulNBitsFactory {
-    pub fn new(resources: CpuMemoryResources) -> Self {
-        Self { resources }
+    pub fn new(resources: CpuMemoryResources, backend: crate::backend::CpuBackend) -> Self {
+        Self { backend, resources }
     }
 }
 
@@ -990,6 +992,7 @@ impl KernelFactory for MatMulNBitsFactory {
         let flops = super::flops::matmul_nbits_flops(rows, n as u64, k as u64);
 
         Ok(Box::new(MatMulNBitsKernel {
+            backend: self.backend,
             k,
             n,
             bits: bits as usize,
@@ -2083,9 +2086,10 @@ impl MatMulNBitsKernel {
         m: usize,
         result: &mut [f32],
     ) -> Result<bool> {
+        #[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
         use crate::backend::CpuBackend;
 
-        let backend = CpuBackend::auto_detect();
+        let backend = self.backend;
         #[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
         if backend == CpuBackend::Accelerate && tests::legacy_apple_kn_forced() {
             return Ok(false);
@@ -9921,7 +9925,7 @@ mod tests {
             &(0..k).map(|i| (i % 7) as f32 / 7.0).collect::<Vec<_>>(),
         );
         let (governor, resources) = governed_dense_resources(bytes, bytes);
-        let provider = crate::CpuExecutionProvider::with_resources(resources);
+        let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
         let mut kernel = provider
             .get_kernel(&governed_dense_node(k, n, 4, block), &[], 1)
             .unwrap();
@@ -10039,9 +10043,12 @@ mod tests {
                         [(k * n * 4, k * n * 4), (0, k * n * 4), (k * n * 4, 0)]
                     {
                         let (governor, resources) = governed_dense_resources(capacity, retention);
-                        let mut kernel = MatMulNBitsFactory::new(resources)
-                            .create(&governed_dense_node(k, n, bits, block), &[])
-                            .unwrap();
+                        let mut kernel = MatMulNBitsFactory::new(
+                            resources,
+                            crate::backend::CpuBackend::from_env().unwrap(),
+                        )
+                        .create(&governed_dense_node(k, n, bits, block), &[])
+                        .unwrap();
                         kernel.set_constant_inputs(&[false, true, true, true, true]);
                         let mut y = Owned::zeros_f32(&[m, n]);
                         kernel
@@ -10136,9 +10143,12 @@ mod tests {
                 let mut reference = None;
                 for capacity in [k * n * 4, 0] {
                     let (_, resources) = governed_dense_resources(capacity, k * n * 4);
-                    let mut kernel = MatMulNBitsFactory::new(resources)
-                        .create(&governed_dense_node(k, n, 4, block), &[])
-                        .unwrap();
+                    let mut kernel = MatMulNBitsFactory::new(
+                        resources,
+                        crate::backend::CpuBackend::from_env().unwrap(),
+                    )
+                    .create(&governed_dense_node(k, n, 4, block), &[])
+                    .unwrap();
                     kernel.set_constant_inputs(&[false, true, true, true, true]);
                     let mut y = make(dtype, &[m, n], &vec![0.0; m * n]);
                     kernel
@@ -10176,9 +10186,10 @@ mod tests {
         use onnx_runtime_memory_governor::MemoryGovernor;
         for capacity in [k * n * 4, 0] {
             let (governor, resources) = governed_dense_resources(capacity, k * n * 4);
-            let mut kernel = MatMulNBitsFactory::new(resources)
-                .create(&governed_dense_node(k, n, 4, block), &[])
-                .unwrap();
+            let mut kernel =
+                MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap())
+                    .create(&governed_dense_node(k, n, 4, block), &[])
+                    .unwrap();
             kernel.set_constant_inputs(&[false, true, true, true, true]);
             for invalid in [-1, blocks as i32] {
                 let mut indices = vec![0; k];
@@ -10235,9 +10246,10 @@ mod tests {
         let b = Owned::u8(&[n, blocks, block], &packed);
         let scales = Owned::f32(&[n, blocks], &scales);
         let (_, resources) = governed_dense_resources(0, k * n * 4);
-        let mut kernel = MatMulNBitsFactory::new(resources)
-            .create(&governed_dense_node(k, n, 8, block), &[])
-            .unwrap();
+        let mut kernel =
+            MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap())
+                .create(&governed_dense_node(k, n, 8, block), &[])
+                .unwrap();
         kernel.set_constant_inputs(&[false, true, true]);
         let before = INT8_PREFILL_GEBP_TEST_CALLS.load(Ordering::Relaxed);
         let mut y = Owned::zeros_f32(&[m, n]);
@@ -10378,7 +10390,7 @@ mod tests {
         use std::hint::black_box;
         use std::time::Instant;
         assert_eq!(
-            crate::backend::CpuBackend::auto_detect(),
+            crate::backend::CpuBackend::from_env().unwrap(),
             crate::backend::CpuBackend::Accelerate
         );
         assert!(numa_decode_active().is_none() && spmd_decode_active().is_none());
@@ -10450,12 +10462,18 @@ mod tests {
                 let (old_books, old_resources) = governed_dense_resources(bytes * 2, limit);
                 let (new_books, new_resources) = governed_dense_resources(bytes * 2, limit);
                 let node = governed_dense_node(k, n, 4, block);
-                let mut old = MatMulNBitsFactory::new(old_resources)
-                    .create(&node, &[vec![m, k]])
-                    .unwrap();
-                let mut native = MatMulNBitsFactory::new(new_resources)
-                    .create(&node, &[vec![m, k]])
-                    .unwrap();
+                let mut old = MatMulNBitsFactory::new(
+                    old_resources,
+                    crate::backend::CpuBackend::from_env().unwrap(),
+                )
+                .create(&node, &[vec![m, k]])
+                .unwrap();
+                let mut native = MatMulNBitsFactory::new(
+                    new_resources,
+                    crate::backend::CpuBackend::from_env().unwrap(),
+                )
+                .create(&node, &[vec![m, k]])
+                .unwrap();
                 old.set_constant_inputs(&[false, true, true, false, true]);
                 native.set_constant_inputs(&[false, true, true, false, true]);
                 let mut outputs = [
@@ -10566,14 +10584,15 @@ mod tests {
         use onnx_runtime_memory_api::Tier;
         use onnx_runtime_memory_governor::MemoryGovernor;
         assert_eq!(
-            crate::backend::CpuBackend::auto_detect(),
+            crate::backend::CpuBackend::from_env().unwrap(),
             crate::backend::CpuBackend::Accelerate
         );
         for (limit, constant_groups) in [(0, true), (395, true), (396, false)] {
             let (books, resources) = governed_dense_resources(792, limit);
-            let mut kernel = MatMulNBitsFactory::new(resources)
-                .create(&governed_dense_node(33, 3, 4, 16), &[vec![3, 33]])
-                .unwrap();
+            let mut kernel =
+                MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap())
+                    .create(&governed_dense_node(33, 3, 4, 16), &[vec![3, 33]])
+                    .unwrap();
             kernel.set_constant_inputs(&[false, true, true, false, constant_groups]);
             let a = Owned::f32(&[3, 33], &[0.25; 99]);
             let b = Owned::u8(&[3, 3, 8], &[0x98; 72]);
@@ -10616,13 +10635,14 @@ mod tests {
         use onnx_runtime_memory_api::Tier;
         use onnx_runtime_memory_governor::MemoryGovernor;
         assert_eq!(
-            crate::backend::CpuBackend::auto_detect(),
+            crate::backend::CpuBackend::from_env().unwrap(),
             crate::backend::CpuBackend::Accelerate
         );
         let (books, resources) = governed_dense_resources(396, 396);
-        let mut kernel = MatMulNBitsFactory::new(resources)
-            .create(&governed_dense_node(33, 3, 4, 16), &[vec![3, 33]])
-            .unwrap();
+        let mut kernel =
+            MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap())
+                .create(&governed_dense_node(33, 3, 4, 16), &[vec![3, 33]])
+                .unwrap();
         kernel.set_constant_inputs(&[false, true, true, false, true]);
         let b = Owned::u8(&[3, 3, 8], &[0x98; 72]);
         let scales = Owned::f32(&[3, 3], &[0.125; 9]);
@@ -10664,7 +10684,8 @@ mod tests {
         use onnx_runtime_memory_api::{MemoryRole, Tier};
         use onnx_runtime_memory_governor::{HolderId, MemoryGovernor};
         let (books, resources) = governed_dense_resources(396, 396);
-        let factory = MatMulNBitsFactory::new(resources);
+        let factory =
+            MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap());
         let node = governed_dense_node(33, 3, 4, 16);
         let mut producer = factory.create(&node, &[vec![1, 33]]).unwrap();
         producer.set_constant_inputs(&[false, true, true]);
@@ -10758,7 +10779,8 @@ mod tests {
         use onnx_runtime_memory_api::Tier;
         use onnx_runtime_memory_governor::MemoryGovernor;
         let (books, resources) = governed_dense_resources(64, 64);
-        let factory = MatMulNBitsFactory::new(resources);
+        let factory =
+            MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap());
         let node = governed_dense_node(16, 1, 4, 16);
         let mut owner = factory.create(&node, &[vec![1, 16]]).unwrap();
         owner.set_constant_inputs(&[false, true, true]);
@@ -10826,7 +10848,8 @@ mod tests {
         for constant_group in [false, true] {
             let (books, resources) =
                 governed_dense_resources(132, if constant_group { 0 } else { 132 });
-            let factory = MatMulNBitsFactory::new(resources);
+            let factory =
+                MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap());
             let node = governed_dense_node(33, 1, 4, 16);
             let mut owner = factory.create(&node, &[]).unwrap();
             owner.set_constant_inputs(&[false, true, true, false, constant_group]);
@@ -10880,7 +10903,8 @@ mod tests {
                 .native_preparation_bytes(T::LAYOUT, &b.view(), &scales.view(), None, false)
                 .unwrap();
             let (books, resources) = governed_dense_resources(peak, 0);
-            let factory = MatMulNBitsFactory::new(resources);
+            let factory =
+                MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap());
             let node = governed_dense_node(16, 1, bits, 16);
             let mut producer = factory.create(&node, &[]).unwrap();
             producer.set_constant_inputs(&[false, true, true]);
@@ -10959,7 +10983,8 @@ mod tests {
         use onnx_runtime_memory_api::Tier;
         use onnx_runtime_memory_governor::MemoryGovernor;
         let (books, resources) = governed_dense_resources(12, 0);
-        let factory = MatMulNBitsFactory::new(resources);
+        let factory =
+            MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap());
         let node = governed_dense_node(16, 1, 4, 16);
         let mut owner = factory.create(&node, &[]).unwrap();
         owner.set_constant_inputs(&[false, true, true]);
@@ -11110,7 +11135,8 @@ mod tests {
         use onnx_runtime_memory_api::Tier;
         use onnx_runtime_memory_governor::MemoryGovernor;
         let (books, resources) = governed_dense_resources(11, 0);
-        let factory = MatMulNBitsFactory::new(resources);
+        let factory =
+            MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap());
         let node = governed_dense_node(16, 1, 2, 16);
         let mut owner = factory.create(&node, &[]).unwrap();
         owner.set_constant_inputs(&[false, true, true, false]);
@@ -11158,9 +11184,10 @@ mod tests {
                 .native_preparation_bytes(T::LAYOUT, &b.view(), &scales.view(), None, false)
                 .unwrap();
             let (governor, resources) = governed_dense_resources(peak, 0);
-            let owner = MatMulNBitsFactory::new(resources)
-                .create(&governed_dense_node(k, n, bits, block), &[])
-                .unwrap();
+            let owner =
+                MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap())
+                    .create(&governed_dense_node(k, n, bits, block), &[])
+                    .unwrap();
             let kernel = owner.as_any().downcast_ref::<MatMulNBitsKernel>().unwrap();
             let active = kernel
                 .load_native_weight(slot(kernel), true, &b.view(), &scales.view(), None)
@@ -11426,9 +11453,12 @@ mod tests {
         for retained in [false, true] {
             for capacity in [peak - 1, peak] {
                 let (governor, resources) = governed_dense_resources(capacity, 0);
-                let mut kernel = MatMulNBitsFactory::new(resources)
-                    .create(&governed_dense_node(k, n, 8, block), &[])
-                    .unwrap();
+                let mut kernel = MatMulNBitsFactory::new(
+                    resources,
+                    crate::backend::CpuBackend::from_env().unwrap(),
+                )
+                .create(&governed_dense_node(k, n, 8, block), &[])
+                .unwrap();
                 kernel.set_constant_inputs(&[false, retained, retained, retained]);
                 let mut blocker = None;
                 for _ in 0..3 {
@@ -11566,9 +11596,10 @@ mod tests {
             assert_eq!(bytes, n * blocks * (block / 4 + 4) + n * blocks.div_ceil(4));
             assert_eq!(peak, bytes + n * blocks * 2);
             let (governor, resources) = governed_dense_resources(peak, 0);
-            let owner = MatMulNBitsFactory::new(resources)
-                .create(&governed_dense_node(k, n, 2, block), &[])
-                .unwrap();
+            let owner =
+                MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap())
+                    .create(&governed_dense_node(k, n, 2, block), &[])
+                    .unwrap();
             let kernel = owner.as_any().downcast_ref::<MatMulNBitsKernel>().unwrap();
             let dynamic = kernel
                 .resolve_nbits_operand(&b.view(), &scales.view(), Some(&points.view()), false)
@@ -11626,9 +11657,10 @@ mod tests {
         let (bytes, peak) =
             nbits_preparation_bytes(&b.view(), &scales.view(), None, false).unwrap();
         let (governor, resources) = governed_dense_resources(peak, 0);
-        let owner = MatMulNBitsFactory::new(resources)
-            .create(&governed_dense_node(33, 3, 2, 16), &[])
-            .unwrap();
+        let owner =
+            MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap())
+                .create(&governed_dense_node(33, 3, 2, 16), &[])
+                .unwrap();
         let kernel = owner.as_any().downcast_ref::<MatMulNBitsKernel>().unwrap();
         let start = std::sync::Barrier::new(16);
         let pointers = std::thread::scope(|scope| {
@@ -11669,9 +11701,10 @@ mod tests {
         );
         let bad = Owned::i32(&[3, 3], &[1; 9]);
         let (governor, resources) = governed_dense_resources(0, 0);
-        let owner = MatMulNBitsFactory::new(resources)
-            .create(&governed_dense_node(33, 3, 2, 16), &[])
-            .unwrap();
+        let owner =
+            MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap())
+                .create(&governed_dense_node(33, 3, 2, 16), &[])
+                .unwrap();
         let kernel = owner.as_any().downcast_ref::<MatMulNBitsKernel>().unwrap();
         let failure = kernel
             .resolve_nbits_operand(&b.view(), &bad.view(), None, true)
@@ -11717,9 +11750,10 @@ mod tests {
         let (bytes, peak) = nbits_preparation_bytes(&b.view(), &half.view(), None, false).unwrap();
         assert!(peak > bytes);
         let (governor, resources) = governed_dense_resources(peak - 1, 0);
-        let owner = MatMulNBitsFactory::new(resources)
-            .create(&governed_dense_node(k, n, 2, block), &[])
-            .unwrap();
+        let owner =
+            MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap())
+                .create(&governed_dense_node(k, n, 2, block), &[])
+                .unwrap();
         let kernel = owner.as_any().downcast_ref::<MatMulNBitsKernel>().unwrap();
         for retained in [false, true] {
             assert!(matches!(
@@ -11756,9 +11790,12 @@ mod tests {
         for retained in [false, true] {
             for capacity in [peak - 1, peak] {
                 let (governor, resources) = governed_dense_resources(capacity, 0);
-                let mut kernel = MatMulNBitsFactory::new(resources)
-                    .create(&governed_dense_node(k, n, 2, block), &[])
-                    .unwrap();
+                let mut kernel = MatMulNBitsFactory::new(
+                    resources,
+                    crate::backend::CpuBackend::from_env().unwrap(),
+                )
+                .create(&governed_dense_node(k, n, 2, block), &[])
+                .unwrap();
                 kernel.set_constant_inputs(&[false, retained, retained]);
                 for m in [1, 4] {
                     let a = Owned::f32(&[m, k], &vec![0.25; m * k]);
@@ -12009,6 +12046,7 @@ mod tests {
 
     fn test_kernel(k: usize, n: usize, block_size: usize) -> MatMulNBitsKernel {
         MatMulNBitsKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             k,
             n,
             bits: 4,
@@ -12028,6 +12066,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn test_kernel_8bit(k: usize, n: usize, block_size: usize) -> MatMulNBitsKernel {
         MatMulNBitsKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             bits: 8,
             ..test_kernel(k, n, block_size)
         }
@@ -12163,6 +12202,7 @@ mod tests {
         let mut reduced_took_kai_sdot = false;
         for accuracy_level in [0i64, 4] {
             let mut kernel = MatMulNBitsKernel {
+                backend: crate::backend::CpuBackend::from_env().unwrap(),
                 accuracy_level,
                 ..test_kernel(k, n, block_size)
             };
@@ -12223,6 +12263,7 @@ mod tests {
 
     fn accuracy4_kernel(k: usize, n: usize, block_size: usize) -> MatMulNBitsKernel {
         MatMulNBitsKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             accuracy_level: 4,
             ..test_kernel(k, n, block_size)
         }
@@ -12280,6 +12321,7 @@ mod tests {
                     let (b, scales_t, a_t, zp_t) =
                         cache_probe_inputs(&weights, &a, n, k, block_size, asymmetric);
                     let mut kernel = MatMulNBitsKernel {
+                        backend: crate::backend::CpuBackend::from_env().unwrap(),
                         accuracy_level,
                         ..test_kernel(k, n, block_size)
                     };
@@ -12431,6 +12473,7 @@ mod tests {
                     crate::CpuMemoryResources::default()
                         .with_cache_retention(crate::CpuCacheRetention::new(admitted)),
                 )
+                .unwrap()
             };
             let first = make(admitted_first);
             let second = make(!admitted_first);
@@ -13618,6 +13661,7 @@ mod tests {
         }
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .unwrap();
         let a = Owned::f32(&[1, k], activations);
@@ -13666,6 +13710,7 @@ mod tests {
         }
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .unwrap();
         let a = Owned::f32(&[1, k], activations);
@@ -13763,6 +13808,7 @@ mod tests {
             .insert("accuracy_level".into(), Attribute::Int(4));
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .unwrap();
         let a = Owned::f32(&[m, k], &activations);
@@ -13845,6 +13891,7 @@ mod tests {
         let (graph, node) = accuracy4_model(m, k, n, block_size);
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .unwrap();
         let a = Owned::f32(&[m, k], &a_values);
@@ -13897,6 +13944,7 @@ mod tests {
             // Contiguous f32 activation -> zero-copy borrow path.
             let a_contig = Owned::f32(&[m, k], &a_values);
             let kernel = CpuExecutionProvider::new()
+                .unwrap()
                 .get_kernel(model.graph.node(node), &[], 1)
                 .unwrap();
             let mut y_borrow = Owned::zeros_f32(&[m, n]);
@@ -13922,6 +13970,7 @@ mod tests {
                 "strided activation must be non-contiguous to exercise the copy path"
             );
             let kernel = CpuExecutionProvider::new()
+                .unwrap()
                 .get_kernel(model.graph.node(node), &[], 1)
                 .unwrap();
             let mut y_copy = Owned::zeros_f32(&[m, n]);
@@ -13972,6 +14021,7 @@ mod tests {
                 .insert("accuracy_level".into(), Attribute::Int(4));
             let model = Model::new(&graph);
             let kernel = CpuExecutionProvider::new()
+                .unwrap()
                 .get_kernel(model.graph.node(node), &[], 1)
                 .unwrap();
             let a = Owned::f32(&[m, k], &a_values);
@@ -15677,6 +15727,7 @@ mod tests {
                 .insert("accuracy_level".into(), Attribute::Int(accuracy_level));
             let model = Model::new(&graph);
             let kernel = CpuExecutionProvider::new()
+                .unwrap()
                 .get_kernel(model.graph.node(node), &[], 1)
                 .unwrap();
             let a = Owned::f32(&[1, k], &activations);
@@ -15782,6 +15833,7 @@ mod tests {
             .insert("bits".into(), Attribute::Int(8));
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .expect("bits=8 block-128 kernel must build");
 
@@ -15855,6 +15907,7 @@ mod tests {
             .insert("accuracy_level".into(), Attribute::Int(accuracy_level));
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .expect("bits=8 kernel must build");
         let a = Owned::f32(&[1, k], &activations);
@@ -17773,6 +17826,7 @@ mod tests {
         );
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .unwrap();
         let a = Owned::f32(&[m, k], &a);
@@ -17913,6 +17967,7 @@ mod tests {
             .insert("bits".into(), Attribute::Int(2));
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .unwrap();
         let mut activation = vec![0.0; k];
@@ -18008,6 +18063,7 @@ mod tests {
                         .insert("bits".into(), Attribute::Int(8));
                     let model = Model::new(&graph);
                     let kernel = CpuExecutionProvider::new()
+                        .unwrap()
                         .get_kernel(model.graph.node(node), &[], 1)
                         .expect("bits=8 kernel must build");
                     let a = Owned::f32(&[m, k], &activations);
@@ -18086,6 +18142,7 @@ mod tests {
             .insert("bits".into(), Attribute::Int(8));
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .expect("bits=8 kernel must build");
         let a = Owned::f32(&[m, k], &activations);
@@ -18147,6 +18204,7 @@ mod tests {
             .insert("bits".into(), Attribute::Int(8));
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .expect("bits=8 kernel must build");
         let a = Owned::f32(&[m, k], &activations);
@@ -18267,6 +18325,7 @@ mod tests {
                         .insert("bits".into(), Attribute::Int(8));
                     let model = Model::new(&graph);
                     let kernel = CpuExecutionProvider::new()
+                        .unwrap()
                         .get_kernel(model.graph.node(node), &[], 1)
                         .expect("bits=8 kernel must build");
                     let a = Owned::f32(&[m, k], &activations);
@@ -18945,6 +19004,7 @@ mod tests {
         let (graph, node) = model_node(&[1, k], &[1, 1, 8], &[1], None, &[1, 1], k, 1, 16);
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .unwrap();
         let mut activation = vec![0.0; k];
@@ -19000,6 +19060,7 @@ mod tests {
 
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .unwrap();
         let mut activation = vec![1.0; k];
@@ -19030,6 +19091,7 @@ mod tests {
             .insert("bits".into(), Attribute::Int(3));
         let model = Model::new(&graph);
         let error = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .err()
             .expect("bits=3 must be rejected");
@@ -19046,6 +19108,7 @@ mod tests {
             .insert("bits".into(), Attribute::Int(8));
         let model = Model::new(&graph);
         CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .expect("bits=8 must be accepted");
     }
@@ -19059,6 +19122,7 @@ mod tests {
         graph.node_mut(node).attributes.remove("bits");
         let model = Model::new(&graph);
         let kernel = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .expect("missing bits must default to 4");
         let mut activation = vec![0.0; k];
@@ -19087,6 +19151,7 @@ mod tests {
                 .insert("weight_prepacked".into(), Attribute::Int(packed_layout));
             let model = Model::new(&graph);
             let error = CpuExecutionProvider::new()
+                .unwrap()
                 .get_kernel(model.graph.node(node), &[], 1)
                 .err()
                 .expect("external packed layouts must be rejected");
@@ -19192,9 +19257,10 @@ mod tests {
         let (k, n, block) = (33usize, 17usize, 16usize);
         let blocks = k.div_ceil(block);
         let (_, resources) = governed_dense_resources(0, k * n * 4);
-        let mut kernel = MatMulNBitsFactory::new(resources)
-            .create(&governed_dense_node(k, n, 4, block), &[])
-            .unwrap();
+        let mut kernel =
+            MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap())
+                .create(&governed_dense_node(k, n, 4, block), &[])
+                .unwrap();
         kernel.set_constant_inputs(&[false, true, true, true, true]);
         let a = Owned::f32(&[1, k], &vec![0.25; k]);
         let b = Owned::u8(&[n, blocks, block / 2], &vec![0x3c; n * blocks * block / 2]);

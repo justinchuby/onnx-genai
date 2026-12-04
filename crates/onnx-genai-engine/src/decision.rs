@@ -9,7 +9,12 @@ use onnx_genai_metadata::{
 use onnx_genai_ort::{ChatTemplate, TemplateLimits, Tokenizer, Value};
 use serde::Serialize;
 mod input;
+mod set;
+mod set_layout;
 pub use input::DecisionQuestion;
+pub use set::{
+    DecisionBatchAnswer, DecisionBatchQuestion, DecisionBatchRequest, DecisionBatchResult,
+};
 use std::{collections::BTreeMap, num::NonZeroUsize};
 
 /// Actual workflow media expansion exceeded the caller/model input allowance.
@@ -22,6 +27,11 @@ pub struct DecisionInputLimitError {
     pub used: usize,
     pub limit: usize,
 }
+
+/// Valid decision input was refused by its configured preparation limit or policy.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct DecisionPreparationError(pub String);
 
 /// Independent token, rendered-byte and template-execution admission limits.
 #[derive(Debug, Clone, Copy)]
@@ -122,6 +132,10 @@ impl PreparedDecision {
         let state = input.state;
         let max_input_tokens = limits.max_input_tokens;
         let contract = std::sync::Arc::clone(question.contract());
+        ensure!(
+            contract.spec().set.is_none(),
+            "decision v4 requires one joint/packed batch; use Engine::decide_batch instead of preparing independent per-question executions"
+        );
         contract
             .input_policy()
             .state
@@ -269,7 +283,6 @@ pub struct DecisionResult {
     options: input::QuestionOptions,
     probabilities: Vec<f64>,
     prompt_tokens: usize,
-    _credit: onnx_runtime_memory_governor::MemoryLease,
 }
 impl DecisionResult {
     pub fn answer(&self) -> &DecisionAnswer {
@@ -354,12 +367,6 @@ impl Engine {
             ..
         } = request;
         let count = question.option_values().len();
-        let holder = crate::engine::memory_plan::Holder::Activations;
-        let credit = onnx_runtime_memory_governor::MemoryGovernor::reserve(
-            self.governor.memory(), onnx_runtime_memory_api::Tier::Host,
-            u64::try_from(count)?.checked_mul(24).context("decision staging size overflow")?,
-            holder.role(),holder.id(),
-        ).context("reserve decision probability conversion/aggregation ownership; reduce options or increase host budget")?;
         let mut probabilities = Vec::new();
         probabilities
             .try_reserve_exact(count)
@@ -462,12 +469,7 @@ impl Engine {
             );
             let data=value.to_vec_f32_lossy().with_context(||format!("decision output '{}' must be host-readable floating probabilities; declare an explicit host boundary",contract.output()))?;
             let sum = data.iter().map(|x| f64::from(*x)).sum::<f64>();
-            let tolerance = match value.dtype() {
-                onnx_genai_ort::DataType::Float16 => f64::from(half::f16::EPSILON.to_f32()),
-                onnx_genai_ort::DataType::BFloat16 => f64::from(half::bf16::EPSILON.to_f32()),
-                _ => f64::from(f32::EPSILON),
-            }
-            .max(1e-5);
+            let tolerance = probability_tolerance(value.dtype());
             ensure!(
                 data.iter()
                     .all(|x| x.is_finite() && (0.0..=1.0).contains(x))
@@ -480,55 +482,73 @@ impl Engine {
                 probabilities[target] += f64::from(*p) / sum / (n as f64);
             }
         }
-        let answer = match question.kind() {
-            DecisionKind::Choice => {
-                let best = probabilities.iter().enumerate().fold(0, |best, (i, p)| {
-                    if *p > probabilities[best] { i } else { best }
-                });
-                DecisionAnswer::Choice {
-                    key: question.option_values()[best].key.clone(),
-                    confidence: confidence(contract.spec().choice_confidence, &probabilities),
-                }
-            }
-            DecisionKind::Score => {
-                let score = match contract.spec().score {
-                    DecisionScore::ExpectedLevel => probabilities
-                        .iter()
-                        .enumerate()
-                        .map(|(i, p)| (i as f64) * p)
-                        .sum(),
-                    DecisionScore::MedianLevel => {
-                        let mut mass = 0.0;
-                        probabilities
-                            .iter()
-                            .position(|p| {
-                                mass += p;
-                                mass >= 0.5
-                            })
-                            .unwrap_or(count - 1) as f64
-                    }
-                };
-                DecisionAnswer::Score {
-                    score,
-                    confidence: confidence(contract.spec().score_confidence, &probabilities),
-                }
-            }
-            DecisionKind::Noul => {
-                let index=question.option_values().iter().position(|o|o.key=="true").context("resolved boolean policy has no true option; repair the input policy interpreter")?;
-                DecisionAnswer::Noul {
-                    probability: probabilities[index],
-                }
-            }
-        };
-        Ok(DecisionResult {
-            answer,
-            options: question.into_options(),
-            probabilities,
-            prompt_tokens,
-            _credit: credit,
-        })
+        finish_result(&contract, question, probabilities, prompt_tokens)
     }
 }
+fn finish_result(
+    contract: &DecisionContract,
+    question: DecisionQuestion,
+    probabilities: Vec<f64>,
+    prompt_tokens: usize,
+) -> anyhow::Result<DecisionResult> {
+    let count = question.option_values().len();
+    let answer = match question.kind() {
+        DecisionKind::Choice => {
+            let best = probabilities.iter().enumerate().fold(0, |best, (i, p)| {
+                if *p > probabilities[best] { i } else { best }
+            });
+            DecisionAnswer::Choice {
+                key: question.option_values()[best].key.clone(),
+                confidence: confidence(contract.spec().choice_confidence, &probabilities),
+            }
+        }
+        DecisionKind::Score => {
+            let score = match contract.spec().score {
+                DecisionScore::ExpectedLevel => probabilities
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (i as f64) * p)
+                    .sum(),
+                DecisionScore::MedianLevel => {
+                    let mut mass = 0.0;
+                    probabilities
+                        .iter()
+                        .position(|p| {
+                            mass += p;
+                            mass >= 0.5
+                        })
+                        .unwrap_or(count - 1) as f64
+                }
+            };
+            DecisionAnswer::Score {
+                score,
+                confidence: confidence(contract.spec().score_confidence, &probabilities),
+            }
+        }
+        DecisionKind::Noul => {
+            let index=question.option_values().iter().position(|o|o.key=="true").context("resolved boolean policy has no true option; repair the input policy interpreter")?;
+            DecisionAnswer::Noul {
+                probability: probabilities[index],
+            }
+        }
+    };
+    Ok(DecisionResult {
+        answer,
+        options: question.into_options(),
+        probabilities,
+        prompt_tokens,
+    })
+}
+
+fn probability_tolerance(dtype: onnx_genai_ort::DataType) -> f64 {
+    match dtype {
+        onnx_genai_ort::DataType::Float16 => f64::from(half::f16::EPSILON.to_f32()),
+        onnx_genai_ort::DataType::BFloat16 => f64::from(half::bf16::EPSILON.to_f32()),
+        _ => f64::from(f32::EPSILON),
+    }
+    .max(1e-5)
+}
+
 fn confidence(policy: DecisionConfidence, p: &[f64]) -> f64 {
     if p.len() < 2 {
         return 1.0;

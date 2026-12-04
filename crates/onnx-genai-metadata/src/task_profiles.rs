@@ -10,7 +10,7 @@ pub(crate) fn skip_unsupported_version(profile: &crate::TaskProfile) -> bool {
         "embedding" | "realtime" => profile.version == "1",
         "reranking" => matches!(profile.version.as_str(), "1" | "2"),
         "transcription" => profile.version == "1.0",
-        "decision" => matches!(profile.version.as_str(), "1" | "2" | "3"),
+        "decision" => matches!(profile.version.as_str(), "1" | "2" | "3" | "4"),
         _ => return false,
     };
     profile.requirement == ProfileRequirement::Ignorable && !supported

@@ -2711,7 +2711,7 @@ mod tests {
         use onnx_runtime_ep_cpu::CpuExecutionProvider;
         use onnx_runtime_ir::{Graph, GraphView, GraphViewCache, Node, NodeId, static_shape};
 
-        let mut provider = CpuExecutionProvider::new();
+        let mut provider = CpuExecutionProvider::new().unwrap();
         provider
             .initialize(&onnx_runtime_ep_api::EpConfig::default())
             .unwrap();
@@ -2821,7 +2821,7 @@ mod tests {
         use onnx_runtime_ep_cpu::CpuExecutionProvider;
         use onnx_runtime_ir::{Attribute, Graph, GraphView, GraphViewCache, Node, NodeId, Shape};
 
-        let (_, descriptors) = onnx_runtime_ep_cpu::build_cpu_registry_with_descriptors();
+        let (_, descriptors) = onnx_runtime_ep_cpu::build_cpu_registry_with_descriptors().unwrap();
         let entries = ["BitShift", "Cast"].map(|op_type| {
             let descriptor = descriptors
                 .iter()
@@ -2866,7 +2866,7 @@ mod tests {
             graph.insert_node(bitshift(vec![Some(converted), Some(unsigned_count)], y));
         let cache = GraphViewCache::build(&graph).unwrap();
         let view = GraphView::new(&graph, &cache);
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let ort = OrtGraphView::new(&view);
 
         let native_claims = ort.query_capabilities_filtered(&ep, |_, _| true).unwrap();
@@ -2911,7 +2911,7 @@ mod tests {
         use onnx_runtime_ep_cpu::{CpuExecutionProvider, build_cpu_registry_with_descriptors};
         use onnx_runtime_ir::static_shape;
 
-        let (_, descriptors) = build_cpu_registry_with_descriptors();
+        let (_, descriptors) = build_cpu_registry_with_descriptors().unwrap();
         let cast_like = descriptors
             .iter()
             .filter(|d| d.op_type == "CastLike" && d.domain.is_empty() && d.supports_raw_tensor_abi)
@@ -2928,7 +2928,7 @@ mod tests {
             input_dtype_constraints: input_dtype_constraints_for_op("CastLike", ""),
             output_dtype_constraints: output_dtype_constraints_for_op("CastLike", ""),
         }];
-        let provider = CpuExecutionProvider::new();
+        let provider = CpuExecutionProvider::new().unwrap();
         let shapes = [static_shape([2]), static_shape([1])];
         for (opset, fp8) in [(19, DataType::Float8E4M3FN), (24, DataType::Float8E8M0)] {
             for (source, target, allowed) in [
@@ -3109,7 +3109,7 @@ mod tests {
 
     #[test]
     fn dtype_filter_keeps_standalone_pad_types_out_of_cpu_ort_claims() {
-        let (_, descriptors) = onnx_runtime_ep_cpu::build_cpu_registry_with_descriptors();
+        let (_, descriptors) = onnx_runtime_ep_cpu::build_cpu_registry_with_descriptors().unwrap();
         let pad = descriptors
             .iter()
             .find(|entry| entry.op_type == "Pad" && entry.domain.is_empty())

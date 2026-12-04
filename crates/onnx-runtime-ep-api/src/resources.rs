@@ -342,14 +342,23 @@ impl ExecutionResources {
             sources: crate::sources::SourceCatalog::default(),
         })
     }
-    /// Cold source admission is already complete in the loader. This only
-    /// verifies and retains its actual receipts; it never issues another grant.
+    /// Merge loader-admitted immutable sources into a fresh cold context.
+    ///
+    /// Checks every mapped source in `store`, including mappings unused by the
+    /// graph. Recognized [`crate::ResourceMappingAdmission`] receipts must belong
+    /// to this context's resource domain; a foreign domain fails preparation.
+    /// Unknown/custom receipts are not certified and remain eligible for copying.
+    /// The original context and its scopes remain unchanged. Existing sources
+    /// are preserved without repeating funding or creating grants or arenas.
     pub fn with_initializer_sources(
-        mut self,
+        &self,
         store: &onnx_runtime_loader::WeightStore,
     ) -> Result<Self> {
-        self.sources = crate::sources::SourceCatalog::from_store(&self.domain, store)?;
-        Ok(self)
+        Ok(Self {
+            domain: self.domain.clone(),
+            scopes: self.scopes.clone(),
+            sources: self.sources.merged_from_store(&self.domain, store)?,
+        })
     }
     pub fn input_source(
         &self,

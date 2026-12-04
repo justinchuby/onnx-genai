@@ -289,6 +289,7 @@ mod tests {
         let mut unused = Owned::zeros_f32(&[1, 1, 3, 4]);
         let mut yh = Owned::zeros_f32(&[1, 3, 4]);
         let k = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(&node(), &[], 19)
             .unwrap();
         k.execute(
@@ -326,6 +327,7 @@ mod tests {
         let mut unused = Owned::zeros_f32(&[1, 2, 1, 1]);
         let mut yh = Owned::zeros_f32(&[2, 1, 1]);
         let k = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(&node, &[], 22)
             .unwrap();
         k.execute(
@@ -338,7 +340,7 @@ mod tests {
 
     #[test]
     fn rnn_bf16_recurrence_accepts_rnn14() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let mut node = node();
         node.attributes.insert(
             "activations".into(),
@@ -375,7 +377,7 @@ mod tests {
 
     #[test]
     fn rnn_rejects_int32_data_inputs() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let shapes = [
             static_shape([1, 1, 1]),
             static_shape([1, 1, 1]),
@@ -387,7 +389,7 @@ mod tests {
 
     #[test]
     fn rnn_bf16_zero_time_clears_final_state() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let mut node = node();
         node.attributes
             .insert("hidden_size".into(), Attribute::Int(1));

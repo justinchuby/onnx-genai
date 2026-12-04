@@ -177,6 +177,7 @@ fn run_cpu_result(
 ) -> onnx_runtime_ep_api::Result<Vec<u8>> {
     let model = Model::new(graph);
     let kernel = CpuExecutionProvider::new()
+        .unwrap()
         .get_kernel(model.graph.node(node), &[], 1)
         .unwrap();
     let strides: Vec<_> = inputs

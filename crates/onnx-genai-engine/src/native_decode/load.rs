@@ -321,8 +321,19 @@ impl NativeDecodeSession {
         );
         builder = builder.fallback_execution_provider(Arc::clone(&cpu));
         if device == NativeDecodeDevice::Cpu {
+            if let Some(domain) = cpu.resource_domain() {
+                builder = builder.execution_resources(Arc::new(
+                    onnx_runtime_ep_api::resources::ExecutionResources::new(
+                        domain.clone(),
+                        vec![],
+                    )?,
+                ));
+            }
             builder = builder.execution_provider(Arc::clone(&cpu));
         }
+        // A Plugin installs an envelope only after all its explicit native
+        // arenas are prepared below; None retains its unscoped execution path.
+
         #[cfg(feature = "native-cuda")]
         if let NativeDecodeDevice::Cuda { index } = device {
             let policy = options
@@ -342,8 +353,16 @@ impl NativeDecodeSession {
             library,
             registration_name,
             provider_name,
+            host_arenas,
         } = device
         {
+            if let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
+                cpu.as_ref(),
+                &library,
+                host_arenas,
+            )? {
+                builder = builder.execution_resources(Arc::new(resources));
+            }
             let ep = onnx_runtime_session::PluginExecutionProvider::new(
                 library,
                 registration_name,
@@ -613,8 +632,19 @@ impl NativeDecodeSession {
         );
         builder = builder.fallback_execution_provider(Arc::clone(&cpu));
         if device == NativeDecodeDevice::Cpu {
+            if let Some(domain) = cpu.resource_domain() {
+                builder = builder.execution_resources(Arc::new(
+                    onnx_runtime_ep_api::resources::ExecutionResources::new(
+                        domain.clone(),
+                        vec![],
+                    )?,
+                ));
+            }
             builder = builder.execution_provider(Arc::clone(&cpu));
         }
+        // A Plugin installs an envelope only after all its explicit native
+        // arenas are prepared below; None retains its unscoped execution path.
+
         #[cfg(feature = "native-cuda")]
         if let (NativeDecodeDevice::Cuda { index }, Some(governor)) = (&device, cuda_governor) {
             let policy = cuda_offload_policy
@@ -641,8 +671,16 @@ impl NativeDecodeSession {
             library,
             registration_name,
             provider_name,
+            host_arenas,
         } = device
         {
+            if let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
+                cpu.as_ref(),
+                &library,
+                host_arenas,
+            )? {
+                builder = builder.execution_resources(Arc::new(resources));
+            }
             let ep = onnx_runtime_session::PluginExecutionProvider::new(
                 library,
                 registration_name,

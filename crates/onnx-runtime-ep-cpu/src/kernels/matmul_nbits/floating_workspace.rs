@@ -169,7 +169,7 @@ impl<'a> FloatingWorkspace<'a> {
                 None
             } else {
                 crate::kernels::matmul::dense_workspace::Plan::optional(
-                    crate::backend::CpuBackend::auto_detect(),
+                    kernel.backend,
                     output_elements / n,
                     k,
                     n,

@@ -15,7 +15,7 @@ struct PatternGraphEp {
 }
 impl PatternGraphEp {
     fn new(malformed: bool) -> Self {
-        let mut cpu = CpuExecutionProvider::new();
+        let mut cpu = CpuExecutionProvider::new().unwrap();
         cpu.initialize(&EpConfig::default()).unwrap();
         Self {
             cpu,
@@ -433,7 +433,7 @@ fn whole_graph_claim_executes_if_pattern_with_captures_and_changing_output_shape
         None,
     )
     .unwrap();
-    let mut cpu = CpuExecutionProvider::new();
+    let mut cpu = CpuExecutionProvider::new().unwrap();
     cpu.initialize(&EpConfig::default()).unwrap();
     let mut reference = Executor::build(
         graph,
@@ -711,7 +711,7 @@ fn whole_graph_claim_executes_loop_and_scan_without_host_control_flow() {
                 None,
             )
             .unwrap();
-            let mut cpu = CpuExecutionProvider::new();
+            let mut cpu = CpuExecutionProvider::new().unwrap();
             cpu.initialize(&EpConfig::default()).unwrap();
             let mut reference = Executor::build(
                 graph,
@@ -883,7 +883,7 @@ fn whole_graph_unknown_rank_inputs_follow_runtime_rank_changes() {
         None,
     )
     .unwrap();
-    let mut cpu = CpuExecutionProvider::new();
+    let mut cpu = CpuExecutionProvider::new().unwrap();
     cpu.initialize(&EpConfig::default()).unwrap();
     let mut reference = Executor::build(
         graph,

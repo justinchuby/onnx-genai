@@ -4,7 +4,7 @@
 //!
 //! ## Perf seam (Phase-1.5)
 //!
-//! The 2-D tile GEMM ([`gemm`]) dispatches on [`CpuBackend::auto_detect`]
+//! The 2-D tile GEMM ([`gemm_with_backend`]) consumes an explicitly resolved [`CpuBackend`]
 //! (`docs/architecture/ORT2.md` §25.2):
 //!
 //! * **Generic** (default fallback, always compiled, offline): a blocked,
@@ -1138,26 +1138,33 @@ impl MatMulPrepack {
 }
 
 /// f32 MatMul kernel with initializer-only operand prepacking.
-#[derive(Default)]
 pub struct MatMulKernel {
+    backend: CpuBackend,
     prepack: MatMulPrepack,
     /// Structural FLOPs (`2*batch*M*N*K`) when both operand shapes were static
     /// at build time; `None` otherwise (issue #995 — never fabricated).
     flops: Option<u64>,
 }
 
+impl Default for MatMulKernel {
+    fn default() -> Self {
+        Self::new(CpuMemoryResources::default(), None, CpuBackend::detect())
+    }
+}
+
 /// Factory for [`MatMulKernel`] (no attributes).
 pub struct MatMulFactory {
+    backend: CpuBackend,
     resources: CpuMemoryResources,
 }
 impl MatMulFactory {
-    pub fn new(resources: CpuMemoryResources) -> Self {
-        Self { resources }
+    pub fn new(resources: CpuMemoryResources, backend: CpuBackend) -> Self {
+        Self { resources, backend }
     }
 }
 impl Default for MatMulFactory {
     fn default() -> Self {
-        Self::new(CpuMemoryResources::default())
+        Self::new(CpuMemoryResources::default(), CpuBackend::detect())
     }
 }
 
@@ -1176,26 +1183,12 @@ impl KernelFactory for MatMulFactory {
             (Some(a), Some(b)) => super::flops::matmul_flops(a, b),
             _ => None,
         };
-        Ok(Box::new(MatMulKernel::new(self.resources.clone(), flops)))
+        Ok(Box::new(MatMulKernel::new(
+            self.resources.clone(),
+            flops,
+            self.backend,
+        )))
     }
-}
-
-/// 2-D tile GEMM dispatch: `c[m,n] = sum_k a[m,k] * b[k,n]` (overwrite).
-///
-/// `a` is `m*k` row-major, `b` is `k*n` row-major, `c` is `m*n` row-major.
-/// Picks the backend via [`CpuBackend::auto_detect`] (`docs/architecture/ORT2.md` §25.2):
-/// `SimdX86` when supported by the host, otherwise the pure-Rust blocked GEMM.
-/// The result is bit-plausible across backends within f32 tolerance.
-#[cfg(test)]
-pub(crate) fn gemm(
-    a: &[f32],
-    b: &[f32],
-    c: &mut [f32],
-    m: usize,
-    k: usize,
-    n: usize,
-) -> Result<()> {
-    gemm_with_backend(CpuBackend::auto_detect(), a, b, c, m, k, n)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1239,8 +1232,6 @@ fn record_gemm(backend: CpuBackend, m: usize, k: usize, n: usize) {
     dispatch_ledger::record_with(|| {
         let isa = match backend {
             CpuBackend::Generic => dispatch_ledger::Isa::Scalar,
-            #[cfg(target_os = "android")]
-            CpuBackend::Xnnpack => dispatch_ledger::Isa::Scalar,
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             CpuBackend::SimdX86 => {
                 if m > 0 && k > 0 && n > 0 && crate::backend::has_simd_x86() {
@@ -1639,7 +1630,7 @@ pub fn gemm_bt_serial_with_backend(
 /// `a` is `m*k` row-major, **`bt` is `n*k` row-major** — B stored transposed as
 /// `[n][k]` — and `c` is `m*n` row-major. This is exactly the layout MoE expert
 /// weights already have (`[out_features][in_features]`), so the caller never has
-/// to materialize the `[k][n]` copy that plain [`gemm`] would need. It is also a
+/// to materialize the `[k][n]` copy that plain [`gemm_with_backend`] would need. It is also a
 /// *better* layout for the dot-product formulation: both operands are contiguous
 /// along `k`, so the inner loop is a pure contiguous dot product.
 ///
@@ -2636,7 +2627,7 @@ impl Kernel for MatMulKernel {
             wide::workspace(inputs, outputs, true)?
         } else {
             let geom = matmul_geometry(&inputs[0], &inputs[1])?;
-            self.result_plan(inputs, outputs, &geom, CpuBackend::auto_detect())?
+            self.result_plan(inputs, outputs, &geom, self.backend)?
                 .requirement()
         };
         Ok(onnx_runtime_ep_api::WorkspaceExecutionPreparation::Ready(
@@ -2685,8 +2676,13 @@ impl Kernel for MatMulKernel {
 }
 
 impl MatMulKernel {
-    pub(crate) fn new(resources: CpuMemoryResources, flops: Option<u64>) -> Self {
+    pub(crate) fn new(
+        resources: CpuMemoryResources,
+        flops: Option<u64>,
+        backend: CpuBackend,
+    ) -> Self {
         Self {
+            backend,
             prepack: MatMulPrepack::new(resources),
             flops,
         }
@@ -2723,7 +2719,7 @@ impl MatMulKernel {
             b_shape,
             output,
             execution,
-            CpuBackend::auto_detect(),
+            self.backend,
         )
     }
 
@@ -2771,14 +2767,7 @@ impl MatMulKernel {
         b_shape: &[usize],
         output: &mut [f32],
     ) -> Result<()> {
-        self.execute_prepared_fixture_with_backend(
-            a,
-            a_shape,
-            b,
-            b_shape,
-            output,
-            CpuBackend::auto_detect(),
-        )
+        self.execute_prepared_fixture_with_backend(a, a_shape, b, b_shape, output, self.backend)
     }
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -2860,7 +2849,7 @@ impl MatMulKernel {
                 backing.len() * 16,
             )
         });
-        self.run_with_backend(inputs, outputs, || backend, workspace)
+        self.run_with_backend(inputs, outputs, backend, workspace)
             .map(|_| ())
     }
 
@@ -2873,13 +2862,13 @@ impl MatMulKernel {
         outputs: &mut [TensorMut],
         workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
     ) -> Result<Option<usize>> {
-        self.run_with_backend(inputs, outputs, CpuBackend::auto_detect, workspace)
+        self.run_with_backend(inputs, outputs, self.backend, workspace)
     }
     fn run_with_backend(
         &self,
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
-        backend: impl FnOnce() -> CpuBackend,
+        backend: CpuBackend,
         workspace: Option<onnx_runtime_ep_api::WorkspaceView>,
     ) -> Result<Option<usize>> {
         check_arity("MatMul", inputs, outputs, 2, 2, 1)?;
@@ -2888,9 +2877,8 @@ impl MatMulKernel {
                 .map(|_| None);
         }
 
-        // F64 consumes the original views and never chooses a widened/half
-        // backend. Preserve that short circuit without an eager config query.
-        let backend = backend();
+        // F64 consumed the original views above; the resolved backend only
+        // selects arithmetic for the remaining f32/half paths.
         let geom = matmul_geometry(&inputs[0], &inputs[1])?;
         let result_plan = self.result_plan(inputs, outputs, &geom, backend)?;
         // SAFETY: executor lends exclusive Host storage, disjoint from tensors,
@@ -3822,6 +3810,7 @@ pub(crate) fn matmul_dense_into(
     b: &TensorView,
     out: &mut [f32],
     execution: &mut operation::BoundOperation<'_, '_>,
+    backend: CpuBackend,
 ) -> Result<()> {
     let geom = matmul_geometry(a, b)?;
     if out.len() != geom.result_len {
@@ -3842,15 +3831,7 @@ pub(crate) fn matmul_dense_into(
     let a_dense = to_dense_f32_widen("MatMul", a)?;
     let b_dense = to_dense_f32_widen("MatMul", b)?;
 
-    matmul_dense_into_with_backend(
-        &a_dense,
-        &b_dense,
-        &geom,
-        CpuBackend::auto_detect(),
-        None,
-        out,
-        execution,
-    )
+    matmul_dense_into_with_backend(&a_dense, &b_dense, &geom, backend, None, out, execution)
 }
 
 pub(crate) fn matmul_projection_into(
@@ -3859,20 +3840,13 @@ pub(crate) fn matmul_projection_into(
     prepack: &MatMulPrepack,
     out: &mut [f32],
     execution: &mut operation::BoundOperation<'_, '_>,
+    backend: CpuBackend,
 ) -> Result<()> {
     let geom = matmul_geometry(a, b)?;
     if try_matmul_half_into(a, b, &geom, execution.half_tile(), out)? {
         return Ok(());
     }
-    matmul_prepacked_into(
-        a,
-        b,
-        &geom,
-        CpuBackend::auto_detect(),
-        prepack,
-        out,
-        execution,
-    )
+    matmul_prepacked_into(a, b, &geom, backend, prepack, out, execution)
 }
 
 /// Compute `MatMul(A, B)` into the complete caller-supplied output buffer,
@@ -3883,6 +3857,7 @@ pub(crate) fn matmul_dense_prepacked_into(
     prepack: &MatMulPrepack,
     out: &mut [f32],
     execution: &mut operation::BoundOperation<'_, '_>,
+    backend: CpuBackend,
 ) -> Result<()> {
     let geom = matmul_geometry(a, b)?;
     if out.len() != geom.result_len {
@@ -3897,15 +3872,7 @@ pub(crate) fn matmul_dense_prepacked_into(
         validate_f32_widen_input("MatMul prepared B", b)?;
         return Ok(());
     }
-    matmul_prepacked_into(
-        a,
-        b,
-        &geom,
-        CpuBackend::auto_detect(),
-        prepack,
-        out,
-        execution,
-    )
+    matmul_prepacked_into(a, b, &geom, backend, prepack, out, execution)
 }
 
 fn matmul_prepacked_into(
@@ -4285,10 +4252,10 @@ fn try_matmul_half_fixture(
 #[cfg(test)]
 fn matmul_dense_fixture(a: &TensorView, b: &TensorView) -> Result<Vec<f32>> {
     let geom = matmul_geometry(a, b)?;
-    let plan = operation::OperationPlan::dense(a, b, &geom, CpuBackend::auto_detect())?;
+    let plan = operation::OperationPlan::dense(a, b, &geom, CpuBackend::from_env().unwrap())?;
     with_operation_fixture(&plan, |tile| {
         let mut result = vec![0.; geom.result_len];
-        matmul_dense_into(a, b, &mut result, tile)?;
+        matmul_dense_into(a, b, &mut result, tile, CpuBackend::from_env().unwrap())?;
         Ok(result)
     })
 }
@@ -4302,15 +4269,15 @@ mod result_workspace_tests;
 mod tests {
     use super::*;
     #[test]
-    fn f64_projection_does_not_query_the_unused_f32_half_backend() {
+    fn f64_projection_preserves_original_views_with_resolved_backend() {
         let a = crate::kernels::testutil::Owned::f64(&[1, 1], &[2.0]);
         let b = crate::kernels::testutil::Owned::f64(&[1, 1], &[3.0]);
         let mut y = crate::kernels::testutil::Owned::f64(&[1, 1], &[f64::NAN]);
-        MatMulKernel::new(Default::default(), None)
+        MatMulKernel::new(Default::default(), None, CpuBackend::from_env().unwrap())
             .run_with_backend(
                 &[a.view(), b.view()],
                 &mut [y.view_mut()],
-                || panic!("F64 must not choose an unused backend"),
+                CpuBackend::Generic,
                 None,
             )
             .unwrap();
@@ -4328,7 +4295,7 @@ mod tests {
         let b = Owned::f64(&[2, 1], &[1e200, 3e200]);
         let bias = Owned::f64(&[1], &[0.5]);
         for op in ["MatMul", "Gemm", "FusedMatMulBias", "FusedGemm"] {
-            let provider = crate::CpuExecutionProvider::with_resources(Default::default());
+            let provider = crate::CpuExecutionProvider::with_resources(Default::default()).unwrap();
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
             if matches!(op, "FusedMatMulBias" | "FusedGemm") {
                 node.domain = "com.microsoft".into();
@@ -4657,7 +4624,7 @@ mod tests {
     fn provider_decode_uses_only_final_transpose_before_and_after_source_reclamation() {
         if retention_control_in_child(
             "kernels::matmul::tests::provider_decode_uses_only_final_transpose_before_and_after_source_reclamation",
-            Some("accelerate"),
+            Some("auto"),
         ) {
             return;
         }
@@ -4676,7 +4643,8 @@ mod tests {
                     Default::default(),
                 )
                 .unwrap();
-                let provider = crate::CpuExecutionProvider::with_resources(resources);
+                let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
+                assert_eq!(provider.backend(), CpuBackend::Accelerate);
                 let mut node = Node::new(NodeId(0), op, vec![], vec![]);
                 if fused {
                     node.domain = "com.microsoft".into();
@@ -4778,7 +4746,7 @@ mod tests {
             let resources =
                 CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
                     .unwrap();
-            let provider = crate::CpuExecutionProvider::with_resources(resources);
+            let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
             if fused {
                 node.domain = "com.microsoft".into();
@@ -4960,7 +4928,7 @@ mod tests {
     fn provider_f32_transposes_are_funded_and_warm_without_accounting() {
         if retention_control_in_child(
             "kernels::matmul::tests::provider_f32_transposes_are_funded_and_warm_without_accounting",
-            Some("accelerate"),
+            Some("auto"),
         ) {
             return;
         }
@@ -4986,7 +4954,8 @@ mod tests {
             let resources =
                 CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
                     .unwrap();
-            let provider = crate::CpuExecutionProvider::with_resources(resources);
+            let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
+            assert_eq!(provider.backend(), CpuBackend::Accelerate);
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
             if fused {
                 node.domain = "com.microsoft".into();
@@ -5259,7 +5228,7 @@ mod tests {
     fn provider_half_transpose_is_funded_and_falls_back_after_host_reclamation() {
         if retention_control_in_child(
             "kernels::matmul::tests::provider_half_transpose_is_funded_and_falls_back_after_host_reclamation",
-            Some("accelerate"),
+            Some("auto"),
         ) {
             return;
         }
@@ -5273,7 +5242,8 @@ mod tests {
             let resources =
                 CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
                     .unwrap();
-            let provider = crate::CpuExecutionProvider::with_resources(resources);
+            let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
+            assert_eq!(provider.backend(), CpuBackend::Accelerate);
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
             if op == "FusedMatMulBias" {
                 node.domain = "com.microsoft".into();
@@ -5351,7 +5321,7 @@ mod tests {
             let resources = CpuMemoryResources::new(source, Default::default())
                 .unwrap()
                 .with_cache_retention(crate::CpuCacheRetention::new(retained));
-            let provider = crate::CpuExecutionProvider::with_resources(resources);
+            let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
             let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
             let mut kernel = provider
                 .get_kernel(&node, &[vec![2, 3], vec![3, 2]], 17)
@@ -5542,7 +5512,8 @@ mod tests {
         let shape = [2, 3];
         for op in ["MatMul", "Gemm", "FusedMatMulBias", "FusedGemm"] {
             for slot in [0, 1] {
-                let provider = crate::CpuExecutionProvider::with_resources(Default::default());
+                let provider =
+                    crate::CpuExecutionProvider::with_resources(Default::default()).unwrap();
                 let mut node = Node::new(NodeId(0), op, vec![], vec![]);
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
                     node.domain = "com.microsoft".into();
@@ -5646,7 +5617,7 @@ mod tests {
                     crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap();
                 assert!(!memory.supports_pressure_reclaim());
                 let resources = CpuMemoryResources::new(memory, Default::default()).unwrap();
-                let provider = crate::CpuExecutionProvider::with_resources(resources);
+                let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
                 let mut node = Node::new(NodeId(0), op, vec![], vec![]);
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
                     node.domain = "com.microsoft".into();
@@ -5773,7 +5744,7 @@ mod tests {
         use crate::kernels::testutil::RecordingGovernor;
         use onnx_runtime_memory_api::{MemoryRole, Tier};
         use onnx_runtime_memory_governor::{HolderId, MemoryGovernor};
-        let backends = vec![CpuBackend::Generic, CpuBackend::auto_detect()];
+        let backends = vec![CpuBackend::Generic, CpuBackend::from_env().unwrap()];
 
         for backend in backends {
             const CAP: u64 = 1 << 20;
@@ -5781,7 +5752,7 @@ mod tests {
             let resources =
                 CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
                     .unwrap();
-            let mut kernel = MatMulKernel::new(resources, None);
+            let mut kernel = MatMulKernel::new(resources, None, CpuBackend::from_env().unwrap());
             kernel.set_constant_inputs(&[false, true]);
             let a_values = [1f32; 85];
             let a = DenseOperand::borrowed(&a_values);
@@ -5910,7 +5881,7 @@ mod tests {
         let resources =
             CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
                 .unwrap();
-        let mut kernel = MatMulKernel::new(resources, None);
+        let mut kernel = MatMulKernel::new(resources, None, CpuBackend::from_env().unwrap());
         kernel.set_constant_inputs(&[false, true]);
         let empty = DenseOperand::borrowed(&[]);
         let b = DenseOperand::borrowed(&[1.; 153]);
@@ -6155,7 +6126,7 @@ mod tests {
             )
             .unwrap()
             .with_cache_retention(crate::CpuCacheRetention::new(retained));
-            let provider = crate::CpuExecutionProvider::with_resources(resources);
+            let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
             let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
             let mut kernel = provider
                 .get_kernel(&node, &[vec![m, k], vec![k, n]], 17)
@@ -6573,7 +6544,7 @@ mod tests {
                 )
                 .unwrap()
                 .with_cache_retention(crate::CpuCacheRetention::new(retained));
-                let provider = crate::CpuExecutionProvider::with_resources(resources);
+                let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
                 let mut node = Node::new(NodeId(0), op, vec![], vec![]);
                 if matches!(op, "FusedMatMulBias" | "FusedGemm") {
                     node.domain = "com.microsoft".into();
@@ -6771,6 +6742,7 @@ mod tests {
                     &[m, n],
                 );
                 let mut kernel = MatMulKernel {
+                    backend: CpuBackend::from_env().unwrap(),
                     prepack: MatMulPrepack::new(resources.clone()),
                     flops: None,
                 };
@@ -6841,6 +6813,7 @@ mod tests {
                 CpuMemoryResources::default()
                     .with_cache_retention(crate::CpuCacheRetention::new(enabled)),
                 None,
+                CpuBackend::from_env().unwrap(),
             );
             kernel.set_constant_inputs(&[false, true]);
             kernel
@@ -6885,7 +6858,8 @@ mod tests {
             for (admitted, constant_a) in [(false, false), (true, false), (true, true)] {
                 let resources = crate::CpuMemoryResources::default()
                     .with_cache_retention(crate::CpuCacheRetention::new(admitted));
-                let provider = crate::CpuExecutionProvider::with_resources(resources.clone());
+                let provider =
+                    crate::CpuExecutionProvider::with_resources(resources.clone()).unwrap();
                 let b = Owned::f16(&[5, 7], &[0.25; 35]);
                 let state = provider
                     .prepare_static_constants(
@@ -6960,6 +6934,7 @@ mod tests {
                     crate::CpuMemoryResources::default()
                         .with_cache_retention(crate::CpuCacheRetention::new(admitted)),
                 )
+                .unwrap()
             };
             let first = make(first_admitted);
             let second = make(!first_admitted);
@@ -7416,7 +7391,7 @@ mod tests {
                     &a.view(),
                     &b.view(),
                     &geometry,
-                    CpuBackend::auto_detect(),
+                    CpuBackend::from_env().unwrap(),
                 )
                 .unwrap()
                 .is_some();
@@ -7833,13 +7808,14 @@ mod tests {
                 let a_dense = to_dense_f32_widen("MatMul", &av).unwrap();
                 let b_dense = to_dense_f32_widen("MatMul", &bv).unwrap();
 
-                let plan = operation::OperationPlan::f32(&geom, CpuBackend::auto_detect()).unwrap();
+                let plan =
+                    operation::OperationPlan::f32(&geom, CpuBackend::from_env().unwrap()).unwrap();
                 let out = with_operation_fixture(&plan, |execution| {
                     matmul_result_fixture_with_geom(
                         a_dense,
                         b_dense,
                         &geom,
-                        CpuBackend::auto_detect(),
+                        CpuBackend::from_env().unwrap(),
                         None,
                         execution,
                     )
@@ -7933,7 +7909,8 @@ mod tests {
                         .map(|&x| half::bf16::from_bits(x).to_f32())
                         .collect();
                     let mut c = vec![0.0f32; m * n];
-                    gemm(&a_f, &b_f, &mut c, m, k, n).unwrap();
+                    gemm_with_backend(CpuBackend::from_env().unwrap(), &a_f, &b_f, &mut c, m, k, n)
+                        .unwrap();
                     std::hint::black_box(&c);
                     t.elapsed().as_secs_f64() * 1e3
                 }))
@@ -8113,6 +8090,7 @@ mod tests {
             .unwrap()
             .with_cache_retention(crate::CpuCacheRetention::new(admitted));
             let mut kernel = MatMulKernel {
+                backend: CpuBackend::from_env().unwrap(),
                 prepack: MatMulPrepack::new(resources),
                 flops: None,
             };
@@ -10763,7 +10741,16 @@ mod tests {
                 }
             }
             let mut reference = vec![0.0f32; m * n];
-            gemm(&a, &b_kn, &mut reference, m, k, n).unwrap();
+            gemm_with_backend(
+                CpuBackend::from_env().unwrap(),
+                &a,
+                &b_kn,
+                &mut reference,
+                m,
+                k,
+                n,
+            )
+            .unwrap();
 
             let mut got = vec![f32::NAN; m * n];
             gemm_bt(&a, &bt, &mut got, m, k, n).unwrap();
@@ -11329,7 +11316,7 @@ mod weight_cache_accounting {
     /// cannot be added without a deliberate accounting decision.
     #[test]
     fn every_registered_cpu_op_is_classified_for_weight_cache_accounting() {
-        let registry = crate::kernels::build_cpu_registry();
+        let registry = crate::kernels::build_cpu_registry().unwrap();
         let mut unclassified: Vec<String> = registry
             .keys()
             .map(|key| key.op_type.clone())
@@ -11403,7 +11390,7 @@ mod weight_cache_accounting {
         // Distinctive geometry so a stray same-shaped entry cannot alias it,
         // and an odd `k` so a tail-handling bug cannot hide.
         let (k, n) = (83usize, 41usize);
-        let registry = crate::kernels::build_cpu_registry();
+        let registry = crate::kernels::build_cpu_registry().unwrap();
 
         let mut checked = 0usize;
         for key in registry.keys() {
@@ -11471,7 +11458,7 @@ mod weight_cache_accounting {
     #[test]
     fn no_predictor_zeroes_a_caching_op_because_of_its_shipping_domain() {
         let (k, n) = (12usize, 9usize);
-        let registry = crate::kernels::build_cpu_registry();
+        let registry = crate::kernels::build_cpu_registry().unwrap();
         let mut checked = 0usize;
 
         for key in registry.keys() {

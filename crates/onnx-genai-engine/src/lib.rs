@@ -161,7 +161,7 @@ pub use native_decode::{
     NativeStateOperation, NativeStateOperationRefusal, compressed_state_map_lookups,
     native_cuda_provider_construction_attempts,
 };
-pub use native_decode_device::NativeDecodeDevice;
+pub use native_decode_device::{NativeDecodeDevice, NativePluginHostArenaCapacities};
 pub use onnx_genai_kv::{
     Applicability, CachePriority, KvDType, KvNotApplicable, KvTelemetry, KvTelemetrySnapshot,
     LocalTieredConfig,

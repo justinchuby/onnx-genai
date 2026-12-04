@@ -70,7 +70,7 @@ pub use binding::IoBinding;
 pub use chat_template::{
     ChatMessage, ChatRole, ChatTemplate, TemplateAssistantBlock, TemplateContent,
     TemplateContentBlocks, TemplateContentPart, TemplateFunction, TemplateFunctionCall,
-    TemplateLimits, TemplateToolOutput,
+    TemplateLimitError, TemplateLimits, TemplateToolOutput,
 };
 pub use decode::{
     BatchStepLogits, BatchedDecodeSession, BatchedSharedBufferDecodeSession,

@@ -423,6 +423,9 @@ pub enum DeviceKind {
 #[derive(Debug, Clone, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowSpec {
+    /// Explicit storage lifetime required by private tensor-only invocations.
+    #[serde(default)]
+    pub storage_policy: WorkflowStoragePolicy,
     pub manifest: WorkflowManifest,
     #[serde(default)]
     pub inputs: BTreeMap<String, WorkflowInput>,
@@ -458,6 +461,8 @@ fn workflow_publication_is_commit_only(mode: &WorkflowPublicationMode) -> bool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorkflowSpecWire {
+    #[serde(default)]
+    storage_policy: WorkflowStoragePolicy,
     manifest: WorkflowManifest,
     #[serde(default)]
     inputs: BTreeMap<String, WorkflowInput>,
@@ -500,6 +505,7 @@ impl<'de> Deserialize<'de> for WorkflowSpec {
     {
         let wire = WorkflowSpecWire::deserialize(deserializer)?;
         Ok(Self {
+            storage_policy: wire.storage_policy,
             manifest: wire.manifest,
             inputs: wire.inputs,
             outputs: wire.outputs,
@@ -521,9 +527,14 @@ impl Serialize for WorkflowSpec {
     {
         use serde::ser::SerializeStruct as _;
 
-        let fields =
-            7 + usize::from(self.publication_mode_authored) + usize::from(self.serving.is_some());
+        let fields = 7
+            + usize::from(self.storage_policy != WorkflowStoragePolicy::Reusable)
+            + usize::from(self.publication_mode_authored)
+            + usize::from(self.serving.is_some());
         let mut workflow = serializer.serialize_struct("WorkflowSpec", fields)?;
+        if self.storage_policy != WorkflowStoragePolicy::Reusable {
+            workflow.serialize_field("storage_policy", &self.storage_policy)?;
+        }
         workflow.serialize_field("manifest", &self.manifest)?;
         workflow.serialize_field("inputs", &self.inputs)?;
         workflow.serialize_field("outputs", &self.outputs)?;
@@ -2232,4 +2243,14 @@ pub enum StatePortRole {
     IndexKey,
     /// Fixed-size learned-index compressor carry.
     IndexCarry,
+}
+
+/// Storage capability selected independently of the task/model identity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowStoragePolicy {
+    #[default]
+    Reusable,
+    /// Synchronous Host-only tensor workspace with original-owner restoration.
+    PrivateHost,
 }

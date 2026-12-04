@@ -157,6 +157,7 @@ fn packed_projection_payloads_reuse_one_lane_for_all_supported_input_layouts() {
         Attribute::Ints(vec![e as i64, n as i64, k as i64]),
     );
     let kernel = CpuExecutionProvider::new()
+        .unwrap()
         .get_kernel(&node, &[], 1)
         .unwrap();
     assert!(kernel.supports_strided_input(0) && kernel.supports_strided_input(2));

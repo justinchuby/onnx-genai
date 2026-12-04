@@ -55,7 +55,7 @@ impl Case {
         let resources = CpuMemoryResources::new(memory, Default::default())
             .unwrap()
             .with_cache_retention(CpuCacheRetention::new(retained));
-        let provider = CpuExecutionProvider::with_resources(resources);
+        let provider = CpuExecutionProvider::with_resources(resources).unwrap();
         let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
         let mut kernel = provider
             .get_kernel(&node, &[vec![m, k], vec![k, n]], 17)
@@ -100,7 +100,8 @@ impl Case {
             && retained
             && expect_transpose
             && m == 1
-            && onnx_runtime_ep_cpu::backend::CpuBackend::auto_detect()
+            && onnx_runtime_ep_cpu::backend::CpuBackend::from_env()
+                .expect("resolve CPU GEMM backend")
                 == onnx_runtime_ep_cpu::backend::CpuBackend::Accelerate
         {
             (k * n * 4) as u64
@@ -126,7 +127,8 @@ impl Case {
         let direct_decode = constant
             && retained
             && m == 1
-            && onnx_runtime_ep_cpu::backend::CpuBackend::auto_detect()
+            && onnx_runtime_ep_cpu::backend::CpuBackend::from_env()
+                .expect("resolve CPU GEMM backend")
                 == onnx_runtime_ep_cpu::backend::CpuBackend::Accelerate;
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let direct_decode = false;
@@ -216,7 +218,7 @@ fn main() {
     };
     println!(
         "context\tweight_format={format:?}\tbackend={:?}",
-        onnx_runtime_ep_cpu::backend::CpuBackend::auto_detect()
+        onnx_runtime_ep_cpu::backend::CpuBackend::from_env().expect("resolve CPU GEMM backend")
     );
     println!(
         "m\tk\tn\tretained\tarm\titerations\twall_ns_median\twall_ns_min\twall_ns_max\tcpu_ns_median"

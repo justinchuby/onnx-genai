@@ -1790,7 +1790,7 @@ mod tests {
         let b = i8(&[1, 2], &[2, -2]);
         let b_zero = i8(&[2], &[1, -1]);
         let y_zero = Owned::u8(&[], &[10]);
-        let registry = crate::kernels::build_cpu_registry();
+        let registry = crate::kernels::build_cpu_registry().unwrap();
         let node = Node::new(onnx_runtime_ir::NodeId(0), "QLinearMatMul", vec![], vec![]);
         for (opset, scale) in [
             (10, Owned::f32 as fn(&[usize], &[f32]) -> Owned),

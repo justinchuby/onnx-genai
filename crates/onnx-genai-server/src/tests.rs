@@ -1,4 +1,9 @@
 #[cfg(feature = "native-backend")]
+mod systemone_sets {
+    include!("tests_systemone_sets.rs");
+}
+
+#[cfg(feature = "native-backend")]
 mod speech_sampling {
     include!("tests_speech_sampling.rs");
 }

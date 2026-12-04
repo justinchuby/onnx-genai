@@ -1317,6 +1317,7 @@ mod tests {
             },
             publication_mode,
             publication_mode_authored: true,
+            storage_policy: Default::default(),
             inputs: Default::default(),
             outputs: ["answer", "tool"]
                 .into_iter()
@@ -2580,6 +2581,7 @@ mod tests {
             },
             publication_mode: Default::default(),
             publication_mode_authored: false,
+            storage_policy: Default::default(),
             inputs: Default::default(),
             outputs: BTreeMap::from([(
                 "answer".to_string(),
@@ -2631,6 +2633,7 @@ mod tests {
             },
             publication_mode: Default::default(),
             publication_mode_authored: false,
+            storage_policy: Default::default(),
             inputs: Default::default(),
             outputs: BTreeMap::from([(
                 "answer".to_string(),
@@ -2710,6 +2713,7 @@ mod tests {
             },
             publication_mode: Default::default(),
             publication_mode_authored: false,
+            storage_policy: Default::default(),
             inputs: Default::default(),
             outputs: BTreeMap::from([(
                 "answer".to_string(),
@@ -2905,6 +2909,7 @@ mod tests {
             },
             publication_mode: Default::default(),
             publication_mode_authored: false,
+            storage_policy: Default::default(),
             inputs: Default::default(),
             // Deliberately insert in a different order from publication. The
             // journal follows authored emits, not map traversal.
@@ -3006,6 +3011,7 @@ mod tests {
             },
             publication_mode: Default::default(),
             publication_mode_authored: false,
+            storage_policy: Default::default(),
             inputs: Default::default(),
             outputs: BTreeMap::from([
                 ("legacy_event".to_string(), output()),

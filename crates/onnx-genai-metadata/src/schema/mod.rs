@@ -16,6 +16,7 @@ where
     Ok(value)
 }
 
+mod decision_set;
 mod decoder_abi;
 mod generation;
 mod hardware;
@@ -26,6 +27,7 @@ mod weights;
 
 pub use schema_vocabulary::{LENGTH_CONTENT_ROLES, PACK_OFFSETS_CONTENT, PACK_OWNER_CONTENT};
 
+pub use decision_set::*;
 pub use decoder_abi::*;
 pub use generation::*;
 pub use hardware::*;

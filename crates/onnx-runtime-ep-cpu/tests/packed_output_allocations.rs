@@ -32,7 +32,7 @@ fn packed_matmul_reuses_output_staging_and_borrows_contiguous_f32_bias() {
             black_box(vec![0.0f32; black_box(N)]);
         });
         assert_eq!(control, [1, 1]);
-        let cpu = CpuExecutionProvider::new();
+        let cpu = CpuExecutionProvider::new().unwrap();
         let mut packed = vec![1u8; N * 2 * 34];
         for block in packed.chunks_exact_mut(34) {
             block[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());

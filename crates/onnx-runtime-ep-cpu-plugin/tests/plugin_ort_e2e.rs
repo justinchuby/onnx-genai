@@ -350,6 +350,73 @@ fn ort_register_ep_library() {
     }
 }
 
+/// A cold constructor failure must be a real ORT error, not a null success.
+/// The isolated process guarantees no earlier plugin load initialized its API.
+#[test]
+fn cold_invalid_backend_is_an_ort_error_and_can_be_repaired() {
+    const CHILD: &str = "NXRT_CPU_PLUGIN_BACKEND_ERROR_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "cold_invalid_backend_is_an_ort_error_and_can_be_repaired",
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("NXRT_REQUIRE_ORT_TESTS", "1")
+            .env("NXRT_CPU_GEMM_BACKEND", "invalid-cold-backend")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed; 0 ignored;"));
+        return;
+    }
+    let ep_lib_path = find_ep_cdylib().expect("real plugin library is required");
+    let process = shared_ort_process().expect("real ORT is required");
+    let api = process.api();
+    let env = process.environment();
+    let name = CString::new("cpu_ep_cold_backend").unwrap();
+    let path = ort_path::OrtPathBuf::new(&ep_lib_path);
+    unsafe {
+        let register = (*api).RegisterExecutionProviderLibrary.unwrap();
+        let status = register(env, name.as_ptr(), path.as_ptr());
+        assert!(
+            !status.is_null(),
+            "invalid backend was reported to ORT as success"
+        );
+        let code = ((*api).GetErrorCode.unwrap())(status);
+        let message = CStr::from_ptr(((*api).GetErrorMessage.unwrap())(status))
+            .to_string_lossy()
+            .into_owned();
+        ((*api).ReleaseStatus.unwrap())(status);
+        assert_ne!(code, ort::ORT_OK, "{message}");
+        assert!(message.contains("invalid-cold-backend"), "{message}");
+        assert!(message.contains("NXRT_CPU_GEMM_BACKEND"), "{message}");
+        assert!(
+            message.contains("generic"),
+            "must include a repair hint: {message}"
+        );
+        // SAFETY: this exact child is the only test running. The failed cold
+        // constructor created no providers or host workers.
+        std::env::set_var("NXRT_CPU_GEMM_BACKEND", "generic");
+        check_status(
+            api,
+            register(env, name.as_ptr(), path.as_ptr()),
+            "register repaired backend",
+        );
+        check_status(
+            api,
+            ((*api).UnregisterExecutionProviderLibrary.unwrap())(env, name.as_ptr()),
+            "unregister repaired backend",
+        );
+    }
+}
+
 // ─── L3 — Full end-to-end ────────────────────────────────────────────────────
 
 /// Full end-to-end: Register → GetEpDevices → CreateSession → Run → verify output.

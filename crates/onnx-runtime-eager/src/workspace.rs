@@ -1187,7 +1187,7 @@ mod host_admission_tests {
             .with_workspace_pool(pool.clone())
             .unwrap();
             let provider =
-                SynchronousProvider::cpu(CpuExecutionProvider::with_resources(resources));
+                SynchronousProvider::cpu(CpuExecutionProvider::with_resources(resources).unwrap());
             let executed_bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
             let mut prepared = PreparedKernel::new(Box::new(HostProbe {
                 books: books.clone(),
@@ -1232,7 +1232,7 @@ mod host_admission_tests {
             .with_workspace_pool(pool.clone())
             .unwrap();
             let provider =
-                SynchronousProvider::cpu(CpuExecutionProvider::with_resources(resources));
+                SynchronousProvider::cpu(CpuExecutionProvider::with_resources(resources).unwrap());
             let peak = provider
                 .0
                 .allocate_workspace(

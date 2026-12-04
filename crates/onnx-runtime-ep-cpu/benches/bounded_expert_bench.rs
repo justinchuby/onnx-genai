@@ -115,7 +115,7 @@ fn main() {
     ] {
         node.attributes.insert(name.into(), value);
     }
-    let provider = CpuExecutionProvider::new();
+    let provider = CpuExecutionProvider::new().unwrap();
     let mut kernel = provider.get_kernel(&node, &[], 1).unwrap();
     let compiled_peak = usage().1;
     if mode == "warm" {

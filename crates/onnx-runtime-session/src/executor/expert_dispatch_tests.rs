@@ -1262,6 +1262,7 @@ fn routed_expert_target_is_strict_and_does_not_change_default_cpu_encoding_suppo
         );
     }
     let message = CpuExecutionProvider::new()
+        .unwrap()
         .fork_with_expert_body_provider(target, vec![1])
         .err()
         .unwrap()
@@ -1358,3 +1359,9 @@ fn routed_expert_empty_batch_uses_no_workspace_or_body_calls() {
         0
     );
 }
+
+#[path = "expert_source_import_tests.rs"]
+mod source_import_tests;
+
+#[path = "loaded_expert_source_tests.rs"]
+mod loaded_source_tests;

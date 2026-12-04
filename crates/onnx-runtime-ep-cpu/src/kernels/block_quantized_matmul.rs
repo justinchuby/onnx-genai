@@ -31,7 +31,7 @@ use super::check_arity;
 use super::decoded_projection::ProjectionScratch;
 use super::matmul::dense_workspace;
 #[cfg(test)]
-use super::matmul::gemm;
+use super::matmul::gemm_with_backend;
 use super::packed_bytes::{PackedByteDigest, PackedByteSource};
 use super::packed_projection::{PackedProjectionPlan, validate_format};
 use super::projection_input::ProjectionInput;
@@ -308,6 +308,7 @@ struct SharedBlockWeightState {
 }
 
 pub struct BlockQuantizedMatMulKernel {
+    backend: crate::backend::CpuBackend,
     k: usize,
     n: usize,
     format: BlockFormat,
@@ -318,6 +319,7 @@ pub struct BlockQuantizedMatMulKernel {
 }
 
 pub struct BlockQuantizedMatMulFactory {
+    backend: crate::backend::CpuBackend,
     memory: crate::DerivedWeightMemory,
     cache_bytes: usize,
 }
@@ -328,8 +330,13 @@ pub(crate) fn packed_matmul_layout(name: &str) -> Option<(usize, usize)> {
 }
 
 impl BlockQuantizedMatMulFactory {
-    pub(super) fn new(memory: crate::DerivedWeightMemory, cache_bytes: usize) -> Self {
+    pub(super) fn new(
+        memory: crate::DerivedWeightMemory,
+        cache_bytes: usize,
+        backend: crate::backend::CpuBackend,
+    ) -> Self {
         Self {
+            backend,
             memory,
             cache_bytes,
         }
@@ -353,6 +360,7 @@ impl KernelFactory for BlockQuantizedMatMulFactory {
         let (format, arithmetic) = packed_configuration(node)?;
 
         Ok(Box::new(BlockQuantizedMatMulKernel {
+            backend: self.backend,
             k,
             n,
             format,
@@ -509,7 +517,7 @@ impl Kernel for BlockQuantizedMatMulKernel {
         };
         prepared.matrix = if matches!(dense, DenseAdmission::Required { .. }) {
             Some(dense_workspace::Plan::tiered(
-                crate::backend::CpuBackend::auto_detect(),
+                self.backend,
                 rows,
                 self.k,
                 self.n,
@@ -691,7 +699,7 @@ impl BlockQuantizedMatMulKernel {
             preparation,
             onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(_)
         )
-        .then(crate::CpuExecutionProvider::new);
+        .then(|| crate::CpuExecutionProvider::new().unwrap());
         let host = provider
             .as_ref()
             .and_then(|p| p.synchronous_host_workspace())
@@ -2163,6 +2171,7 @@ mod tests {
     fn kernel(graph: &Graph, node: NodeId) -> Box<dyn Kernel> {
         let model = Model::new(graph);
         CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 1)
             .expect("CPU EP must register BlockQuantizedMatMul")
     }
@@ -2182,6 +2191,7 @@ mod tests {
             .build()
             .unwrap();
         let mut kernel = one.install(|| BlockQuantizedMatMulKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             arithmetic: ActivationArithmetic::Float32,
             k: K,
             n: N,
@@ -2461,6 +2471,7 @@ mod tests {
         packed.extend((0u8..16).map(|code| code | (code << 4)));
         let view = Owned::u8(&[1, 1, 17], &packed);
         let kernel = BlockQuantizedMatMulKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             arithmetic: ActivationArithmetic::Float32,
             k: 32,
             n: 1,
@@ -2616,6 +2627,7 @@ mod tests {
         }
         let packed_weight = Owned::u8(&[n, 1, MXFP4_BLOCK_BYTES], &packed);
         let kernel = BlockQuantizedMatMulKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             arithmetic: ActivationArithmetic::Float32,
             k,
             n,
@@ -2674,6 +2686,7 @@ mod tests {
         packed.extend((0u8..16).map(|code| code | ((15 - code) << 4)));
         let view = Owned::u8(&[1, 1, IQ4_NL_BLOCK_BYTES], &packed);
         let decoder = BlockQuantizedMatMulKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             arithmetic: ActivationArithmetic::Float32,
             k: 32,
             n: 1,
@@ -2715,6 +2728,7 @@ mod tests {
         packed.extend([0x98; 128]);
         let view = Owned::u8(&[1, 1, IQ4_XS_BLOCK_BYTES], &packed);
         let decoder = BlockQuantizedMatMulKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             arithmetic: ActivationArithmetic::Float32,
             k: IQ_SUPER_QK,
             n: 1,
@@ -2744,6 +2758,7 @@ mod tests {
         packed[106..110].fill(0x10);
         let view = Owned::u8(&[1, 1, IQ3_S_BLOCK_BYTES], &packed);
         let decoder = BlockQuantizedMatMulKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             arithmetic: ActivationArithmetic::Float32,
             k: IQ_SUPER_QK,
             n: 1,
@@ -2778,6 +2793,7 @@ mod tests {
         }
         let view = Owned::u8(&[1, 1, IQ3_XXS_BLOCK_BYTES], &packed);
         let decoder = BlockQuantizedMatMulKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             arithmetic: ActivationArithmetic::Float32,
             k: IQ_SUPER_QK,
             n: 1,
@@ -2812,6 +2828,7 @@ mod tests {
         }
         let view = Owned::u8(&[1, 1, IQ2_S_BLOCK_BYTES], &packed);
         let decoder = BlockQuantizedMatMulKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             arithmetic: ActivationArithmetic::Float32,
             k: IQ_SUPER_QK,
             n: 1,
@@ -2847,6 +2864,7 @@ mod tests {
         }
         let view = Owned::u8(&[1, 1, IQ2_XS_BLOCK_BYTES], &packed);
         let decoder = BlockQuantizedMatMulKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             arithmetic: ActivationArithmetic::Float32,
             k: IQ_SUPER_QK,
             n: 1,
@@ -2880,6 +2898,7 @@ mod tests {
         }
         let view = Owned::u8(&[1, 1, IQ2_XXS_BLOCK_BYTES], &packed);
         let decoder = BlockQuantizedMatMulKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             arithmetic: ActivationArithmetic::Float32,
             k: IQ_SUPER_QK,
             n: 1,
@@ -2923,6 +2942,7 @@ mod tests {
         packed[34..36].copy_from_slice(&0xa1c0u16.to_le_bytes());
         let view = Owned::u8(&[1, 1, IQ1_S_BLOCK_BYTES], &packed);
         let decoder = BlockQuantizedMatMulKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             arithmetic: ActivationArithmetic::Float32,
             k: IQ_SUPER_QK,
             n: 1,
@@ -2951,6 +2971,7 @@ mod tests {
         packed[48..56].copy_from_slice(&[0x1a, 0, 0, 0, 0, 0, 0, 0x40]);
         let view = Owned::u8(&[1, 1, IQ1_M_BLOCK_BYTES], &packed);
         let decoder = BlockQuantizedMatMulKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             arithmetic: ActivationArithmetic::Float32,
             k: IQ_SUPER_QK,
             n: 1,
@@ -3068,6 +3089,7 @@ mod tests {
             );
             let model = Model::new(&graph);
             CpuExecutionProvider::new()
+                .unwrap()
                 .get_kernel(model.graph.node(node), &[], 1)
                 .expect("implemented IQ format must create a CPU kernel");
         }
@@ -3178,6 +3200,7 @@ mod tests {
                 .unwrap();
             let cpu = crate::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
             let kernel = BlockQuantizedMatMulKernel {
+                backend: crate::backend::CpuBackend::from_env().unwrap(),
                 arithmetic,
                 k,
                 n,
@@ -3405,6 +3428,7 @@ mod tests {
                                 crate::DerivedWeightMemory::governed(&governor, HolderId::new(13))
                                     .unwrap();
                             let actual = BlockQuantizedMatMulKernel {
+                                backend: crate::backend::CpuBackend::from_env().unwrap(),
                                 arithmetic: ActivationArithmetic::Float32,
                                 k,
                                 n,
@@ -3416,6 +3440,7 @@ mod tests {
                                 ),
                             };
                             let streamed = BlockQuantizedMatMulKernel {
+                                backend: crate::backend::CpuBackend::from_env().unwrap(),
                                 arithmetic: ActivationArithmetic::Float32,
                                 k,
                                 n,
@@ -3498,7 +3523,8 @@ mod tests {
                 },
             )
             .unwrap(),
-        );
+        )
+        .unwrap();
         let (graph, node) = model_node("mxfp4", &[1, k], &[n, 1, 17], &[1, n], k, n, false);
         let input = Owned::f32(&[1, k], &vec![0.0625; k]);
         let weights = Owned::u8(&[n, 1, 17], &packed_for_format(BlockFormat::Mxfp4, 1, n, k));
@@ -3601,6 +3627,7 @@ mod tests {
             let bias = Owned::f32(&[n], &biases);
             let bytes = k * n * std::mem::size_of::<f32>();
             let make = |budget| BlockQuantizedMatMulKernel {
+                backend: crate::backend::CpuBackend::from_env().unwrap(),
                 arithmetic: ActivationArithmetic::Float32,
                 k,
                 n,
@@ -3666,6 +3693,7 @@ mod tests {
                 _ => unreachable!(),
             };
             let kernel = BlockQuantizedMatMulKernel {
+                backend: crate::backend::CpuBackend::from_env().unwrap(),
                 arithmetic: ActivationArithmetic::Float32,
                 k: 32,
                 n: 2,
@@ -3728,6 +3756,7 @@ mod tests {
     #[test]
     fn bounded_projection_empty_rows_skip_expansion_and_preserve_bias_validation() {
         let kernel = BlockQuantizedMatMulKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             arithmetic: ActivationArithmetic::Float32,
             k: 32,
             n: 2,
@@ -3787,6 +3816,7 @@ mod tests {
                     _ => unreachable!(),
                 };
                 let uncached = BlockQuantizedMatMulKernel {
+                    backend: crate::backend::CpuBackend::from_env().unwrap(),
                     arithmetic: ActivationArithmetic::Float32,
                     k,
                     n,
@@ -3804,6 +3834,7 @@ mod tests {
                     .unwrap();
 
                 let mut cached = BlockQuantizedMatMulKernel {
+                    backend: crate::backend::CpuBackend::from_env().unwrap(),
                     arithmetic: ActivationArithmetic::Float32,
                     k,
                     n,
@@ -3869,6 +3900,7 @@ mod tests {
         let b = Owned::u8(&[n, 1, MXFP4_BLOCK_BYTES], &packed);
         let mut y = Owned::zeros_f32(&[m, n]);
         let mut kernel = BlockQuantizedMatMulKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             arithmetic: ActivationArithmetic::Float32,
             k,
             n,
@@ -4172,6 +4204,7 @@ mod tests {
             }
             let packed = Owned::u8(&[N, blocks, block_bytes], &packed);
             let kernel = BlockQuantizedMatMulKernel {
+                backend: crate::backend::CpuBackend::from_env().unwrap(),
                 arithmetic: ActivationArithmetic::Float32,
                 k: K,
                 n: N,
@@ -4189,7 +4222,8 @@ mod tests {
                 .collect();
             let mut result = vec![0.0f32; M * N];
             let gemm_start = Instant::now();
-            gemm(
+            gemm_with_backend(
+                crate::backend::CpuBackend::from_env().unwrap(),
                 black_box(&activations),
                 black_box(&weight),
                 black_box(&mut result),
@@ -4223,7 +4257,7 @@ mod tests {
             },
         )
         .unwrap();
-        let provider = CpuExecutionProvider::with_resources(resources);
+        let provider = CpuExecutionProvider::with_resources(resources).unwrap();
         let (graph, node) = model_node("mxfp4", &[1, k], &[n, 1, 17], &[1, n], k, n, false);
         assert!(
             provider
@@ -4280,7 +4314,8 @@ mod tests {
                 },
             )
             .unwrap(),
-        );
+        )
+        .unwrap();
         let mut foreign_kernel = foreign.get_kernel(graph.node(node), &[], 1).unwrap();
         let error = foreign_kernel
             .adopt_shareable_constant_state(owner.shareable_constant_state().unwrap())

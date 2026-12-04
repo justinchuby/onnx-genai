@@ -63,6 +63,7 @@ pub(crate) fn resolve_native_decode_device(
                 library: bridge.lib,
                 registration_name: Some(bridge.registration_name),
                 provider_name: bridge.provider_name,
+                host_arenas: None,
             })?;
             log_resolved_native_decode_device(
                 &device,
@@ -195,6 +196,8 @@ pub struct EngineResourceGovernor {
     plan: Arc<std::sync::Mutex<ModelMemoryPlan>>,
     #[cfg(feature = "native-backend")]
     cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
+    #[cfg(feature = "native-backend")]
+    host_sources: super::fixed_weights::NativeHostSources,
     // Capability-selected consumers share one actual managed Host domain.
     // Ordinary loads do not opt into it merely by using a Native backend.
     #[cfg(feature = "native-backend")]
@@ -209,6 +212,8 @@ pub(crate) struct HostPlanningDomain {
     resolved: onnx_genai_scheduler::ResolvedLimits,
     local: onnx_runtime_memory_governor::LedgerGovernor,
     manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+    #[cfg(feature = "native-backend")]
+    host_sources: super::fixed_weights::NativeHostSources,
 }
 impl HostPlanningDomain {
     /// Import scratch is admitted against the exact local/process books later
@@ -271,11 +276,14 @@ impl HostPlanningDomain {
             Some(provider) => provider.process_memory_manager(),
             None => onnx_runtime_memory_governor::ProcessMemoryManager::new()?,
         };
+        let host_sources =
+            super::fixed_weights::NativeHostSources::new(&manager, Arc::new(local.clone()))?;
         Ok(Self {
             capacities,
             resolved,
             local,
             manager,
+            host_sources,
         })
     }
     #[cfg(feature = "native-backend")]
@@ -332,11 +340,8 @@ impl HostPlanningDomain {
     #[cfg(feature = "native-backend")]
     pub(super) fn mapping_admission(
         &self,
-    ) -> anyhow::Result<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>> {
-        super::fixed_weights::fixed_host_mapping_admission(
-            self.manager.clone(),
-            Arc::new(self.local.clone()),
-        )
+    ) -> Arc<dyn onnx_runtime_loader::ExternalMappingAdmission> {
+        self.host_sources.mapping_admission()
     }
 }
 
@@ -367,6 +372,8 @@ enum GovernorMemorySource<'a> {
     Shared {
         memory: EngineMemoryGovernor,
         manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+        #[cfg(feature = "native-backend")]
+        host_sources: super::fixed_weights::NativeHostSources,
     },
 }
 
@@ -446,6 +453,7 @@ impl EngineResourceGovernor {
         cuda_device_index: Option<u32>,
         memory: EngineMemoryGovernor,
         process_memory_manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+        #[cfg(feature = "native-backend")] host_sources: super::fixed_weights::NativeHostSources,
     ) -> Result<Self, ResourceError> {
         let capacities = capacity_providers_for_device(&limits, cuda_device_index);
         Self::new_with_capacities_and_authority(
@@ -457,6 +465,8 @@ impl EngineResourceGovernor {
             GovernorMemorySource::Shared {
                 memory,
                 manager: process_memory_manager,
+                #[cfg(feature = "native-backend")]
+                host_sources,
             },
         )
     }
@@ -607,8 +617,17 @@ impl EngineResourceGovernor {
                 ..
             } | GovernorMemorySource::Shared { .. }
         );
+        #[cfg(feature = "native-backend")]
+        let planned_host_sources = match &source {
+            GovernorMemorySource::Resolve { host_planning, .. } => host_planning
+                .as_ref()
+                .map(|planning| planning.host_sources.clone()),
+            GovernorMemorySource::Shared { host_sources, .. } => Some(host_sources.clone()),
+        };
         let (memory, process_memory_manager) = match source {
-            GovernorMemorySource::Shared { memory, manager } => (memory, manager),
+            GovernorMemorySource::Shared {
+                memory, manager, ..
+            } => (memory, manager),
             GovernorMemorySource::Resolve {
                 provider,
                 domain,
@@ -743,6 +762,20 @@ impl EngineResourceGovernor {
                 0
             };
         #[cfg(feature = "native-backend")]
+        let host_sources = match planned_host_sources {
+            Some(sources) => sources,
+            None => super::fixed_weights::NativeHostSources::new(
+                &process_memory_manager,
+                Arc::new(memory.clone()),
+            )
+            .map_err(|error| {
+                ResourceError::initialization(
+                    "prepare original Host mapping domain",
+                    error.into_boxed_dyn_error(),
+                )
+            })?,
+        };
+        #[cfg(feature = "native-backend")]
         let derived_weight_memory = onnx_runtime_ep_cpu::DerivedWeightMemory::governed(
             &memory,
             Holder::CpuDerivedWeights.id(),
@@ -778,6 +811,13 @@ impl EngineResourceGovernor {
         )
         .map_err(|source| {
             ResourceError::memory_grant("attach shared Host execution workspace resources", source)
+        })?
+        .with_resource_domain(host_sources.domain().clone())
+        .map_err(|source| {
+            ResourceError::memory_grant(
+                "bind original Host mapping domain to CPU resources",
+                source,
+            )
         })?;
         Ok(Self {
             inner,
@@ -787,6 +827,8 @@ impl EngineResourceGovernor {
             plan: Arc::new(std::sync::Mutex::new(plan)),
             #[cfg(feature = "native-backend")]
             cpu_resources,
+            #[cfg(feature = "native-backend")]
+            host_sources,
             #[cfg(feature = "native-backend")]
             managed_host_buffers: std::sync::Mutex::new(None),
         })
@@ -957,6 +999,18 @@ impl EngineResourceGovernor {
                 kv_pool_bytes,
             },
         ))
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn host_sources(&self) -> super::fixed_weights::NativeHostSources {
+        self.host_sources.clone()
+    }
+
+    #[cfg(feature = "native-backend")]
+    pub(crate) fn mapping_admission(
+        &self,
+    ) -> Arc<dyn onnx_runtime_loader::ExternalMappingAdmission> {
+        self.host_sources.mapping_admission()
     }
 
     /// Cold managed payload resources over the exact existing Host books and
@@ -1550,7 +1604,7 @@ mod tests {
         let planning = HostPlanningDomain::resolve(&limits, None, None)?;
         let books = planning.local.clone();
         let manager = planning.manager.clone();
-        let policy = planning.mapping_admission()?;
+        let policy = planning.mapping_admission();
         let root = tempfile::tempdir()?;
         let path = root.path().join("payload.bin");
         std::fs::write(&path, [1_u8; 16])?;
@@ -1699,11 +1753,21 @@ mod tests {
             None,
             root.memory.clone(),
             root.process_memory_manager.clone(),
+            root.host_sources(),
         )
         .unwrap();
+        assert!(Arc::ptr_eq(
+            &root.mapping_admission(),
+            &worker.mapping_admission()
+        ));
         let resources =
             worker.cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(true));
-        let ep = onnx_runtime_ep_cpu::CpuExecutionProvider::with_resources(resources);
+        let ep = onnx_runtime_ep_cpu::CpuExecutionProvider::with_resources(resources).unwrap();
+        assert!(
+            root.host_sources
+                .domain()
+                .is_same_domain(ep.resource_domain().unwrap())
+        );
         let workspace = ep
             .allocate_workspace(
                 onnx_runtime_ep_api::CapacityRange::exact(64),
@@ -2192,3 +2256,7 @@ mod tests {
         assert_eq!(kv_config.bytes_per_token(), None);
     }
 }
+
+#[cfg(all(test, feature = "native-backend"))]
+#[path = "native_host_source_tests.rs"]
+mod native_host_source_tests;

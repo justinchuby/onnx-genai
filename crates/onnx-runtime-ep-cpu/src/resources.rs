@@ -132,6 +132,47 @@ impl CpuMemoryResources {
         self
     }
 
+    /// Bind an early loader's model domain to these actual governed resources.
+    /// This cold operation checks the registered process/authority, never quota
+    /// numbers, and neither reserves capacity nor changes backing ownership.
+    pub fn with_resource_domain(
+        mut self,
+        domain: onnx_runtime_ep_api::resources::ResourceDomain,
+    ) -> std::result::Result<Self, MemoryError> {
+        let source = self
+            .buffers
+            .as_ref()
+            .map(|memory| memory.registered_funding())
+            .or_else(|| {
+                self.workspace
+                    .as_ref()
+                    .map(|pool| pool.registered_funding())
+            });
+        let Some((manager, authority)) = source else {
+            return Err(MemoryError::InvalidRequest {
+                tier: Tier::Host.name(),
+                requested: 0,
+                reason: "binding a loader resource domain requires actual governed CPU buffers or workspace",
+            });
+        };
+        if !domain
+            .uses_registered_funding(manager, authority)
+            .map_err(|error| MemoryError::AllocationFailed {
+                tier: Tier::Host.name(),
+                requested: 0,
+                reason: format!("verify loader resource domain: {error}"),
+            })?
+        {
+            return Err(MemoryError::InvalidRequest {
+                tier: Tier::Host.name(),
+                requested: 0,
+                reason: "loader domain and CPU resources require the same actual process manager and registered Host authority",
+            });
+        }
+        self.native_domain = Some(domain);
+        Ok(self)
+    }
+
     /// Supply one coarse Host workspace domain over the model's actual books.
     /// Clones share its idle execution slots, without creating another budget.
     pub fn with_workspace_pool(
@@ -501,6 +542,65 @@ mod tests {
         LeaseAccounting, LeaseLedger, LedgerGovernor, MemoryAuthorityId,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn early_resource_domain_requires_actual_process_and_authority() {
+        use onnx_runtime_ep_api::resources::ResourceDomain;
+        use onnx_runtime_memory_api::DeviceKey;
+        use onnx_runtime_memory_governor::{HostWorkspacePool, ProcessMemoryManager};
+        let manager = ProcessMemoryManager::new().unwrap();
+        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            128,
+            0,
+        )));
+        let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
+        let (actual_manager, authority) = pool.registered_funding();
+        let domain = ResourceDomain::new(actual_manager);
+        domain
+            .register_funding(authority.clone(), "early mapped source")
+            .unwrap();
+        let resources = CpuMemoryResources::default()
+            .with_workspace_pool(pool)
+            .unwrap()
+            .with_resource_domain(domain.clone())
+            .unwrap();
+        let buffers = crate::CpuBufferMemory::governed(&manager, books.clone()).unwrap();
+        let resources = resources.with_buffer_memory(buffers).unwrap();
+        assert!(resources.resource_domain().unwrap().is_same_domain(&domain));
+        let other_manager = ProcessMemoryManager::new().unwrap();
+        let other_pool = HostWorkspacePool::governed(&other_manager, books.clone()).unwrap();
+        let (other_manager, authority) = other_pool.registered_funding();
+        let foreign_process = ResourceDomain::new(other_manager);
+        foreign_process
+            .register_funding(authority.clone(), "same books different process")
+            .unwrap();
+        assert!(
+            resources
+                .clone()
+                .with_resource_domain(foreign_process)
+                .is_err()
+        );
+        let different_books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            128,
+            0,
+        )));
+        let other_pool = HostWorkspacePool::governed(&manager, different_books).unwrap();
+        let (manager, authority) = other_pool.registered_funding();
+        let foreign_authority = ResourceDomain::new(manager);
+        foreign_authority
+            .register_funding(authority.clone(), "different books same process")
+            .unwrap();
+        assert!(resources.with_resource_domain(foreign_authority).is_err());
+        assert!(
+            CpuMemoryResources::default()
+                .with_resource_domain(domain)
+                .is_err()
+        );
+    }
 
     #[test]
     fn native_domains_keep_actual_books_and_provider_forks_in_both_attachment_orders() {

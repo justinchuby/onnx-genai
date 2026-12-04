@@ -464,6 +464,26 @@ impl NativeComponentSet {
         (self.device_input_bindings, self.device_outputs)
     }
 
+    /// Cold readiness for actual stateless private graph invocations. This
+    /// validates the original Host authority/capability without model work or
+    /// creating an arena/ticket. Non-ONNX primitive components have no session.
+    pub(crate) fn validate_private_host_components(
+        &self,
+        names: &std::collections::BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.cuda_ordinal.is_none(),
+            "private tensor-workflow storage currently requires the explicit synchronous Host capability; select a supported Host placement rather than silently falling back from CUDA"
+        );
+        for name in names {
+            if let Some(native) = self.components.get(name) {
+                let funding=native.private_host_funding.as_ref().with_context(||format!("Native component '{name}' has no governed ordinary Host funding for private invocation storage; load with the Engine Host/process authority"))?;
+                native.session.validate_temporary_host_arena(funding).with_context(||format!("validate private working storage for Native component '{name}' before model execution"))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Run one declared ONNX component over resolved input values, returning
     /// every declared graph output as a workflow value — the same
     /// `(name, Value)` contract the ORT plain-run path returns, so the caller's
@@ -609,7 +629,7 @@ fn run_native_component_host(
             anyhow::ensure!(u64::try_from(actual)? <= loan_credit.bytes(),
                 "private Native input descriptor capacity exceeds its original Host admission; preserve the original session and correct its inventory");
             let ticket = native.session.begin_temporary_host_arena(funding, 1)
-                .with_context(|| format!("admit private working storage for Native proposer component '{component}'"))?;
+                .with_context(|| format!("admit private working storage for Native component '{component}'"))?;
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 native.session.run_in_temporary_host_arena(&ticket, &borrowed)
                     .map_err(anyhow::Error::new)
@@ -618,7 +638,7 @@ fn run_native_component_host(
             match outcome {
                 Ok(result) => {
                     if let Err(error) = cleanup {
-                        return Err(error).with_context(|| format!("retire private working storage for Native proposer component '{component}'; provider cleanup permanently poisoned the original session; reload its model before another proposal (run outcome: {})", match &result { Ok(_) => "completed".to_owned(), Err(error) => format!("{error:#}") }));
+                        return Err(error).with_context(|| format!("retire private working storage for Native component '{component}'; provider cleanup permanently poisoned the original session; reload its model before another private invocation (run outcome: {})", match &result { Ok(_) => "completed".to_owned(), Err(error) => format!("{error:#}") }));
                     }
                     result
                 }
@@ -627,7 +647,7 @@ fn run_native_component_host(
                         let cause = payload.downcast_ref::<String>().map(String::as_str)
                             .or_else(|| payload.downcast_ref::<&str>().copied())
                             .unwrap_or("non-string panic payload");
-                        return Err(error).with_context(|| format!("retire private Native proposer component '{component}' after execution panic: {cause}; provider storage remains quarantined"));
+                        return Err(error).with_context(|| format!("retire private Native component '{component}' after execution panic: {cause}; provider storage remains quarantined"));
                     }
                     std::panic::resume_unwind(payload)
                 }
@@ -1097,6 +1117,14 @@ fn load_native_component(
     }
     match device {
         NativeDecodeDevice::Cpu => {
+            if let Some(domain) = cpu.resource_domain() {
+                builder = builder.execution_resources(Arc::new(
+                    onnx_runtime_ep_api::resources::ExecutionResources::new(
+                        domain.clone(),
+                        vec![],
+                    )?,
+                ));
+            }
             builder = builder
                 .device(DevicePreference::Cpu)
                 .execution_provider(Arc::clone(&cpu));
@@ -1129,7 +1157,15 @@ fn load_native_component(
             library,
             registration_name,
             provider_name,
+            host_arenas,
         } => {
+            if let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
+                cpu.as_ref(),
+                library,
+                *host_arenas,
+            )? {
+                builder = builder.execution_resources(Arc::new(resources));
+            }
             let ep = onnx_runtime_session::PluginExecutionProvider::new(
                 library.clone(),
                 registration_name.clone(),
@@ -1478,12 +1514,12 @@ impl onnx_genai_ort::ProposerGraphExecution for NativeProposerExecution {
         let component = &self.head.component_name;
         let mut components = self.head.components.lock().map_err(|_| {
             onnx_genai_ort::OrtError::InvalidArgument(format!(
-                "Native proposer component '{component}' workspace lock was poisoned; rebuild its head session"
+                "Native component '{component}' workspace lock was poisoned; rebuild its head session"
             ))
         })?;
         if let Some(reason) = &components.semantic_owners.poisoned {
             return Err(onnx_genai_ort::OrtError::InvalidArgument(format!(
-                "Native proposer component '{component}' physical state is poisoned after rollback failure: {reason}; reload the model before executing another proposal"
+                "Native component '{component}' physical state is poisoned after rollback failure: {reason}; reload the model before executing another proposal"
             )));
         }
         components.at_declared_initial = false;
@@ -1501,7 +1537,7 @@ impl onnx_genai_ort::ProposerGraphExecution for NativeProposerExecution {
             .map_err(|error| proposer_backend_error(component, "execute graph", error))?;
         components.completed_executions = next_execution;
         let mut by_name: HashMap<_, _> = produced.into_iter().collect();
-        self.output_names().iter().map(|name| by_name.remove(name).ok_or_else(|| onnx_genai_ort::OrtError::InvalidArgument(format!("Native proposer component '{component}' did not produce declared output '{name}'; repair the graph output mapping")))).collect()
+        self.output_names().iter().map(|name| by_name.remove(name).ok_or_else(|| onnx_genai_ort::OrtError::InvalidArgument(format!("Native component '{component}' did not produce declared output '{name}'; repair the graph output mapping")))).collect()
     }
     fn materialize_f32_on_host(&self, value: &Value) -> onnx_genai_ort::Result<Vec<f32>> {
         let component = &self.head.component_name;
@@ -1524,7 +1560,7 @@ impl onnx_genai_ort::ProposerGraphExecution for NativeProposerExecution {
         if let Some(ordinal) = self.head.cuda_ordinal {
             let device = i32::try_from(ordinal).map_err(|_| {
                 onnx_genai_ort::OrtError::InvalidArgument(format!(
-                    "Native proposer component '{component}' CUDA ordinal {ordinal} exceeds i32; select a valid device"
+                    "Native component '{component}' CUDA ordinal {ordinal} exceeds i32; select a valid device"
                 ))
             })?;
             return value
@@ -1539,7 +1575,7 @@ impl onnx_genai_ort::ProposerGraphExecution for NativeProposerExecution {
                 });
         }
         Err(onnx_genai_ort::OrtError::InvalidArgument(format!(
-            "Native proposer component '{component}' requested a Host hidden/state vector from a device tensor on {:?}, but no matching host-transfer adapter is available; use its declared native device",
+            "Native component '{component}' requested a Host hidden/state vector from a device tensor on {:?}, but no matching host-transfer adapter is available; use its declared native device",
             self.head.cuda_ordinal
         )))
     }
@@ -1753,10 +1789,7 @@ mod mtp_execution_tests {
         let manager = governor.process_memory_manager();
         let resources =
             governor.cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(false));
-        let admission = crate::engine::fixed_weights::fixed_host_mapping_admission(
-            manager.clone(),
-            Arc::new(books.clone()),
-        )?;
+        let admission = governor.mapping_admission();
         manager.set_process_limit(Tier::Host, mapped - 1)?;
         let failure = match NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
             component_name: "mtp_head",
@@ -2194,3 +2227,7 @@ mod mtp_execution_tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "native_plugin_arena_tests.rs"]
+mod native_plugin_arena_tests;

@@ -8,7 +8,7 @@ use onnx_runtime_ir::{
 
 #[test]
 fn cpu_dequantize_packed_conformance() {
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     oracle::check_conformance(|name, packed, shape, dtype| {
         let mut node = Node::new(
             NodeId(0),

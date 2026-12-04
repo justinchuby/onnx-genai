@@ -697,7 +697,7 @@ fn native_no_workspace_nodes_keep_original_unmemoized_dispatch() {
 
 #[test]
 fn workspace_metadata_memo_hits_allocate_no_host_storage() {
-    let cpu = CpuExecutionProvider::new();
+    let cpu = CpuExecutionProvider::new().unwrap();
     let metadata_queries = Arc::new(AtomicUsize::new(0));
     let node = Node::new(NodeId(0), "Relu", vec![Some(ValueId(0))], vec![ValueId(1)]);
     let compiled = CachedKernel::new(Box::new(ContextCountingKernel {
@@ -897,7 +897,7 @@ fn partial_collection_memo_skips_deferred_queries_until_execution_context_change
     let calls = Arc::new(WorkspaceCallCounts::default());
     let provider = Arc::new(ContextCountingCpu {
         host_probe: None,
-        cpu: CpuExecutionProvider::new(),
+        cpu: CpuExecutionProvider::new().unwrap(),
         metadata_queries: queries.clone(),
         workspace_calls: calls.clone(),
     });

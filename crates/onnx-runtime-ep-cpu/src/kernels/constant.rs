@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn constant_fp8_tensor_opsets_preserve_exact_storage() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let payload = [0x01, 0x7f, 0xff];
         for (opset, dtype) in [
             (19, DataType::Float8E4M3FN),
@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn constant_packed_tensor_opsets_preserve_exact_storage() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         // First Constant schema admitting each dtype at the pinned ONNX commit.
         let cases: &[(u64, DataType, &[usize], &[u8])] = &[
             (21, DataType::Int4, &[3], &[0x78, 0x0f]),

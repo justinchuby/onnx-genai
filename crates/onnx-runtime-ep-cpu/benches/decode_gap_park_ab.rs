@@ -680,7 +680,7 @@ fn main() {
                        decode: bool,
                        barrier: &std::sync::Barrier|
      -> (Vec<f64>, f64, u64) {
-        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::new();
+        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::new().unwrap();
         let mut kernels: Vec<Box<dyn Kernel>> = Vec::new();
         let mut activations: Vec<Tensor> = Vec::new();
         let mut outputs: Vec<Tensor> = Vec::new();

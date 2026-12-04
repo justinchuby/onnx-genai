@@ -217,6 +217,7 @@ fn gqa_kernel(
     node.attributes
         .insert("kv_num_heads".into(), Attribute::Int(kv_num_heads as i64));
     CpuExecutionProvider::new()
+        .unwrap()
         .get_kernel(&node, input_shapes, 1)
         .expect("CPU EP must register com.microsoft::GroupQueryAttention")
 }

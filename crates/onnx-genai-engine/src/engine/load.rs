@@ -172,6 +172,8 @@ pub struct OrtEngineWorkerFactory {
     tokenizer: Arc<Tokenizer>,
     memory_authority: EngineMemoryGovernor,
     process_memory_manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+    #[cfg(feature = "native-backend")]
+    host_sources: super::fixed_weights::NativeHostSources,
     shared_memory_plan: Arc<std::sync::Mutex<crate::engine::memory_plan::ModelMemoryPlan>>,
     fim_config: Option<FimConfig>,
     num_speculative_tokens: usize,
@@ -188,6 +190,8 @@ impl OrtEngineWorkerFactory {
             &self.decode_path,
             self.memory_authority.clone(),
             self.process_memory_manager.clone(),
+            #[cfg(feature = "native-backend")]
+            self.host_sources.clone(),
         )?);
         let kv_cache = allocate_kv_cache(&self.config, self.kv_model.as_ref(), &governor)?;
         let scheduler = build_worker_scheduler(
@@ -433,6 +437,8 @@ impl Engine {
             tokenizer: Arc::clone(tokenizer),
             memory_authority: self.governor.memory().clone(),
             process_memory_manager: self.governor.process_memory_manager(),
+            #[cfg(feature = "native-backend")]
+            host_sources: self.governor.host_sources(),
             shared_memory_plan: self.governor.plan_keepalive(),
             fim_config: self.fim_config.clone(),
             num_speculative_tokens: self.num_speculative_tokens,
@@ -1393,9 +1399,7 @@ impl Engine {
             Some(imported) => Some(Arc::clone(&imported.mapping)),
             None => host_planning
                 .as_ref()
-                .map(|planning| planning.mapping_admission())
-                .transpose()
-                .context("register Native fixed Host mappings before decoder planning")?,
+                .map(|planning| planning.mapping_admission()),
         };
         let model_weight_bytes = match prepared.import() {
             // The original admitted file already includes every keyed region.
@@ -2054,10 +2058,7 @@ impl Engine {
                     &config,
                     super::native_proposer::NativeDraftLoadResources {
                         cpu: governor.managed_cpu_memory_resources(cache_retention.clone())?,
-                        mapping: Some(crate::engine::fixed_weights::fixed_host_mapping_admission(
-                            governor.process_memory_manager(),
-                            Arc::new(governor.memory().clone()),
-                        )?),
+                        mapping: Some(governor.mapping_admission()),
                         scope,
                         #[cfg(feature = "native-cuda")]
                         governor: Arc::new(governor.memory().clone()),
@@ -2085,10 +2086,7 @@ impl Engine {
                             != crate::NativeStateFilePolicy::Disabled,
                         target_output_vocabulary,
                         cpu: governor.managed_cpu_memory_resources(cache_retention.clone())?,
-                        mapping: Some(crate::engine::fixed_weights::fixed_host_mapping_admission(
-                            governor.process_memory_manager(),
-                            Arc::new(governor.memory().clone()),
-                        )?),
+                        mapping: Some(governor.mapping_admission()),
                         scope: crate::ProcessorAllocationScope::external_host(
                             Arc::new(governor.memory().clone()),
                             &governor.process_memory_manager(),
@@ -2575,6 +2573,7 @@ fn build_worker_governor(
     decode_path: &ModelDecodePath,
     memory_authority: EngineMemoryGovernor,
     process_memory_manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+    #[cfg(feature = "native-backend")] host_sources: super::fixed_weights::NativeHostSources,
 ) -> anyhow::Result<EngineResourceGovernor> {
     let governor_kv_config = match (kv_model, decode_path) {
         (None, ModelDecodePath::StaticCache { .. } | ModelDecodePath::Generic) => {
@@ -2589,6 +2588,8 @@ fn build_worker_governor(
         None,
         memory_authority,
         process_memory_manager,
+        #[cfg(feature = "native-backend")]
+        host_sources,
     )
     .map_err(|error| anyhow::anyhow!("Failed to initialize worker Resource Governor: {error}"))
 }

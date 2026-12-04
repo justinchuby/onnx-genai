@@ -368,6 +368,7 @@ mod tests {
             "SkipSimplifiedLayerNormalization"
         );
         CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node_id), &[], 1)
             .unwrap()
     }

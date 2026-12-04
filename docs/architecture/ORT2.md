@@ -3154,50 +3154,38 @@ session = ort.InferenceSession("model.onnx")  # uses our runtime transparently
 | macOS arm64 | cpu, mlx, coreml, webgpu | ✅ | ❌ | MLX for GPU |
 | Windows x64 | cpu, cuda, openvino, webgpu | ✅ | ✅ | |
 | Linux arm64 | cpu, qnn, webgpu | ✅ | ❌ | Edge / server |
-| Android (ARM) | cpu-mobile, qnn, webgpu | ✅ | ❌ | XNNPACK backend |
+| Android (ARM) | cpu-mobile, qnn, webgpu | ✅ | ❌ | Native Generic CPU backend |
 | iOS (ARM) | cpu-apple, coreml, metal | ✅ | ❌ | Accelerate + Metal |
 | Web (WASM) | webgpu | ❌ (fetch) | ❌ | wasm-bindgen |
 
 ### 25.2 CPU Backend Strategy
 
-| Target | Backend | Rationale |
-|--------|---------|----------|
-| x86 (Intel/AMD) | **oneDNN** | Best-in-class. AMX/AVX-512/VNNI. Battle-tested. |
-| ARM server (Neoverse) | **oneDNN** | Has NEON/SVE paths. Single dep covers x86+ARM server. |
-| ARM mobile (Android) | **XNNPACK** | Lightweight (~1MB), int8 optimized, low startup. oneDNN too heavy for mobile. |
-| Apple Silicon | **Accelerate** (vDSP/BNNS) | System framework, zero-dep, Apple-tuned. |
-| Fallback | **Generic Rust** | Pure Rust kernels. Slow but compiles anywhere. Correctness baseline. |
+The implemented f32 GEMM backends are capability-driven:
 
-**oneDNN scope:** Covers x86 + ARM server (Linux/Windows). We link it statically in the
-cpu EP crate. Mobile and Apple go through separate lighter backends.
+| Target | Default backend | Implementation |
+|--------|-----------------|----------------|
+| x86 with AVX2 + FMA, excluding Apple/Android defaults | `SimdX86` | Native packed SIMD GEMM |
+| macOS / iOS | `Accelerate` | Native decode GEMV where supported; system SGEMM otherwise |
+| Android and other targets | `Generic` | Portable Rust arithmetic |
 
-**XNNPACK scope:** Android only. Google-maintained, TFLite's CPU backend.
-Small binary, fast startup, excellent int8/fp16 on Cortex-A cores.
+`CpuBackend::detect()` selects from hardware and target capabilities without
+reading environment configuration. Android uses the implemented `Generic`
+backend; there is no placeholder XNNPACK or oneDNN variant.
 
-```rust
-// crates/onnx-runtime-ep-cpu/src/backend.rs
-pub enum CpuBackend {
-    OneDnn,       // x86 + ARM server
-    Xnnpack,      // Android mobile
-    Accelerate,   // macOS / iOS
-    Generic,      // fallback
-}
+`CpuBackend::from_env()` resolves `NXRT_CPU_GEMM_BACKEND` once at a cold
+provider/registry construction boundary and returns a `Result`. Unset or
+`auto` uses detection; `generic` selects portable arithmetic; `simd` requests
+native AVX2+FMA and falls back to `Generic` if unavailable. Values are ASCII
+case-insensitive. Unknown, empty and non-Unicode values fail with an actionable
+configuration error instead of silently switching implementations.
 
-impl CpuBackend {
-    pub fn auto_detect() -> Self {
-        #[cfg(target_os = "android")]
-        { Self::Xnnpack }
-        #[cfg(target_os = "macos")]
-        { Self::Accelerate }
-        #[cfg(target_os = "ios")]
-        { Self::Accelerate }
-        #[cfg(all(not(target_os = "android"), not(target_os = "macos"), not(target_os = "ios")))]
-        {
-            if has_onednn() { Self::OneDnn } else { Self::Generic }
-        }
-    }
-}
-```
+Providers and prepared kernels retain the resolved `Copy` backend. Compute
+must consume that value rather than reread configuration or redetect backend
+selection per GEMM. Explicit constructors can receive a resolved backend;
+`Default` is pure capability detection and does not interpret environment
+configuration. Half-precision and quantized kernels retain their own numerical
+and ISA contracts; the f32 backend enum is not a claim that every operator uses
+the same kernel or thread pool.
 
 ### 25.3 GPU Backend Strategy
 

@@ -5,7 +5,7 @@
 #[test]
 fn default_registry_keeps_its_native_conv() {
     use onnx_runtime_ir::{Node, NodeId};
-    let registry = onnx_runtime_ep_cpu::kernels::build_cpu_registry();
+    let registry = onnx_runtime_ep_cpu::kernels::build_cpu_registry().unwrap();
     let kernel = registry
         .lookup("Conv", "", 18)
         .unwrap()
@@ -237,7 +237,9 @@ mod numeric {
 
     #[test]
     fn native_conv_matches_f64_on_real_execute() {
-        let factory = ConvFactory;
+        let factory = ConvFactory::new(
+            onnx_runtime_ep_cpu::CpuBackend::from_env().expect("resolve CPU GEMM backend"),
+        );
         let cases = [
             Case {
                 x: [2, 4, 7, 9],
@@ -321,7 +323,7 @@ mod numeric {
                 rank3: true,
             },
         ];
-        let registry = onnx_runtime_ep_cpu::kernels::build_cpu_registry();
+        let registry = onnx_runtime_ep_cpu::kernels::build_cpu_registry().unwrap();
         let witness = &cases[0];
         let registered = registry
             .lookup("Conv", "", 18)

@@ -4,12 +4,26 @@
 mod common;
 use common::{FloatDType, Tensor};
 use onnx_runtime_ep_api::{
-    DevicePtrMut, ExecutionProvider, KernelMatch, TensorMetadata, WorkspacePlanning,
-    WorkspacePreparation, WorkspaceView,
+    DevicePtrMut, ExecutionProvider, KernelMatch, TensorMetadata, WorkspaceLayout,
+    WorkspacePlanning, WorkspacePreparation, WorkspaceView,
 };
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{Attribute, Node, NodeId, static_shape};
+use std::alloc::Layout;
 use std::mem::MaybeUninit;
+
+// One worker packs dense half A[2,3] and B[3,2]: 6+6 f32 values.
+// A complete staged Y[2,2] adds four values. Attention additionally retains
+// four score/probability values while reusing the phase lane; its f32 PV
+// multiplication can use the zero-panel minimum, so it adds no second lane.
+fn complete_projection_layout(attention: bool) -> WorkspaceLayout<3> {
+    WorkspaceLayout::new([
+        Layout::array::<f32>(if attention { 2 * 2 } else { 0 }).unwrap(),
+        Layout::array::<f32>(2 * 2).unwrap(),
+        Layout::array::<f32>(2 * 3 + 3 * 2).unwrap(),
+    ])
+    .unwrap()
+}
 
 #[test]
 fn half_projection_factories_declare_and_require_their_complete_operation_lane() {
@@ -18,7 +32,7 @@ fn half_projection_factories_declare_and_require_their_complete_operation_lane()
         .build()
         .unwrap()
         .install(|| {
-            let provider = CpuExecutionProvider::new();
+            let provider = CpuExecutionProvider::new().unwrap();
             for name in ["MatMul", "FusedMatMulBias", "FusedGemm", "FusedAttention"] {
                 let a = Tensor::floats(FloatDType::F16, &[2, 3], &[1.; 6]);
                 let b = Tensor::floats(
@@ -92,14 +106,18 @@ fn half_projection_factories_declare_and_require_their_complete_operation_lane()
                     .unwrap()
                     .require_ready()
                     .unwrap();
+                let layout = complete_projection_layout(name == "FusedAttention");
+                let minimum = layout.bytes();
                 assert_eq!(
                     (req.capacity.minimum(), req.alignment),
-                    (48, 4),
-                    "{name}: one 2x3 / 3x2 blocked-half fallback lane"
+                    (minimum as u64, layout.alignment()),
+                    "{name}: complete result/scores and one shared half-panel phase"
                 );
-                let mut backing = [MaybeUninit::<u128>::uninit(); 4];
-                backing[3].write(0xfeed);
-                let short = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 47);
+                let mut backing = [MaybeUninit::<u128>::uninit(); 6];
+                let guard_index = minimum.div_ceil(size_of::<u128>());
+                backing[guard_index].write(0xfeed);
+                let short =
+                    WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), minimum - 1);
                 for loan in [None, Some(short)] {
                     let error = kernel
                         .execute_in_context(
@@ -110,7 +128,7 @@ fn half_projection_factories_declare_and_require_their_complete_operation_lane()
                         .unwrap_err()
                         .to_string();
                     assert!(
-                        error.contains("workspace needs 48 bytes"),
+                        error.contains(&format!("workspace needs {minimum} bytes")),
                         "{name}: {error}"
                     );
                     assert_eq!(
@@ -118,9 +136,9 @@ fn half_projection_factories_declare_and_require_their_complete_operation_lane()
                         [73.; 4],
                         "{name}: refused loan must not publish Y"
                     );
-                    assert_eq!(unsafe { backing[3].assume_init() }, 0xfeed);
+                    assert_eq!(unsafe { backing[guard_index].assume_init() }, 0xfeed);
                 }
-                let lane = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), 48);
+                let lane = WorkspaceView::new(DevicePtrMut(backing.as_mut_ptr().cast()), minimum);
                 let expected = match name {
                     "MatMul" => [3., 6., 3., 6.],
                     "FusedMatMulBias" => [-2., 5., -2., 5.],
@@ -145,7 +163,7 @@ fn half_projection_factories_declare_and_require_their_complete_operation_lane()
                         expected,
                         "{name}: complete/dirty operation lane"
                     );
-                    assert_eq!(unsafe { backing[3].assume_init() }, 0xfeed);
+                    assert_eq!(unsafe { backing[guard_index].assume_init() }, 0xfeed);
                 }
             }
         });
@@ -158,7 +176,7 @@ fn half_inputs_with_direct_f32_bias_output_need_no_half_lane() {
         .build()
         .unwrap()
         .install(|| {
-            let provider = CpuExecutionProvider::new();
+            let provider = CpuExecutionProvider::new().unwrap();
             let mut node = Node::new(NodeId(0), "FusedMatMulBias", vec![], vec![]);
             node.domain = "com.microsoft".into();
             let kernel = provider.get_kernel(&node, &[], 1).unwrap();
@@ -210,7 +228,7 @@ fn bias_aliasing_f32_output_uses_staging_and_keeps_original_bias_readable() {
         .build()
         .unwrap()
         .install(|| {
-            let provider = CpuExecutionProvider::new();
+            let provider = CpuExecutionProvider::new().unwrap();
             let mut node = Node::new(NodeId(0), "FusedMatMulBias", vec![], vec![]);
             node.domain = "com.microsoft".into();
             let kernel = provider.get_kernel(&node, &[], 1).unwrap();
@@ -240,10 +258,11 @@ fn bias_aliasing_f32_output_uses_staging_and_keeps_original_bias_readable() {
                 .unwrap()
                 .require_ready()
                 .unwrap();
+            let minimum = complete_projection_layout(false).bytes();
             assert_eq!(
                 req.capacity.minimum(),
-                48,
-                "bias/output alias must exclude the zero-half-lane direct branch"
+                minimum as u64,
+                "bias/output alias requires the complete result plus half-panel phase"
             );
             let error = kernel
                 .execute_in_context(
@@ -253,10 +272,13 @@ fn bias_aliasing_f32_output_uses_staging_and_keeps_original_bias_readable() {
                 )
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("workspace needs 48 bytes"), "{error}");
+            assert!(
+                error.contains(&format!("workspace needs {minimum} bytes")),
+                "{error}"
+            );
             assert_eq!(y, [-5., -1., 73., 73.]);
-            let mut storage = [MaybeUninit::<u128>::uninit(); 3];
-            let lane = WorkspaceView::new(DevicePtrMut(storage.as_mut_ptr().cast()), 48);
+            let mut storage = [MaybeUninit::<u128>::uninit(); 4];
+            let lane = WorkspaceView::new(DevicePtrMut(storage.as_mut_ptr().cast()), minimum);
             kernel
                 .execute_in_context(
                     &inputs,
@@ -270,7 +292,7 @@ fn bias_aliasing_f32_output_uses_staging_and_keeps_original_bias_readable() {
 
 #[test]
 fn direct_f32_output_rejects_oversized_buffer_before_writing() {
-    let provider = CpuExecutionProvider::new();
+    let provider = CpuExecutionProvider::new().unwrap();
     let mut node = Node::new(NodeId(0), "FusedMatMulBias", vec![], vec![]);
     node.domain = "com.microsoft".into();
     let kernel = provider.get_kernel(&node, &[], 1).unwrap();
@@ -286,13 +308,19 @@ fn direct_f32_output_rejects_oversized_buffer_before_writing() {
         )
         .unwrap_err()
         .to_string();
-    assert!(error.contains("6 elements, expected 4"), "{error}");
+    assert!(
+        error.contains("FusedMatMulBias")
+            && error.contains("output element count 6")
+            && error.contains("result length 4")
+            && error.contains("bind the complete result shape"),
+        "{error}"
+    );
     assert_eq!(y.to_f32(), [73.; 6]);
 }
 
 #[test]
 fn empty_direct_f32_output_accepts_zero_width_bias_without_workspace() {
-    let provider = CpuExecutionProvider::new();
+    let provider = CpuExecutionProvider::new().unwrap();
     let mut node = Node::new(NodeId(0), "FusedMatMulBias", vec![], vec![]);
     node.domain = "com.microsoft".into();
     let kernel = provider.get_kernel(&node, &[], 1).unwrap();

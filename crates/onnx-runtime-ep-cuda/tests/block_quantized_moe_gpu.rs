@@ -483,7 +483,7 @@ fn run_cpu_node(
     node: NodeId,
 ) -> Vec<f32> {
     let model = Model::new(graph);
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let kernel = ep.get_kernel(model.graph.node(node), &[], 1).unwrap();
     let strides: Vec<_> = inputs
         .iter()

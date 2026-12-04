@@ -67,6 +67,7 @@ impl DeviceAllocator for CountingAllocator {
 fn the_execution_provider_allocates_through_a_caller_supplied_allocator() {
     let counters = Arc::new(CountingAllocator::default());
     let ep = CpuExecutionProvider::new()
+        .unwrap()
         .with_memory(Arc::clone(&counters) as Arc<dyn DeviceAllocator>)
         .unwrap();
 
@@ -108,7 +109,10 @@ fn the_execution_provider_allocates_through_a_caller_supplied_allocator() {
 fn erased_arc_device_allocator_remains_a_working_with_memory_input() {
     let counters = Arc::new(CountingAllocator::default());
     let erased: Arc<dyn DeviceAllocator> = counters.clone();
-    let ep = CpuExecutionProvider::new().with_memory(erased).unwrap();
+    let ep = CpuExecutionProvider::new()
+        .unwrap()
+        .with_memory(erased)
+        .unwrap();
 
     let buffer = ep.allocate(256, 64).expect("erased allocator serves EP");
     assert_eq!(counters.allocations.load(Ordering::Relaxed), 1);
@@ -118,7 +122,7 @@ fn erased_arc_device_allocator_remains_a_working_with_memory_input() {
 
 #[test]
 fn eager_allocator_partial_decommit_is_actionably_unsupported() {
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let buffer = ep.allocate(256, 64).expect("eager allocation");
     let error = ep
         .decommit_allocation_range(&buffer, 0, 64)
@@ -142,6 +146,7 @@ fn a_borrowed_buffer_is_not_returned_to_the_allocator() {
 
     let counters = Arc::new(CountingAllocator::default());
     let ep = CpuExecutionProvider::new()
+        .unwrap()
         .with_memory(Arc::clone(&counters) as Arc<dyn DeviceAllocator>)
         .unwrap();
 
@@ -169,7 +174,7 @@ fn a_borrowed_buffer_is_not_returned_to_the_allocator() {
 /// The default is unchanged for callers who supply nothing.
 #[test]
 fn the_default_execution_provider_still_allocates() {
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let buffer = ep.allocate(128, 64).expect("granted");
     ep.deallocate(buffer).expect("returned");
 }
@@ -211,6 +216,7 @@ fn a_refusal_from_the_supplied_allocator_keeps_its_reason() {
     }
 
     let ep = CpuExecutionProvider::new()
+        .unwrap()
         .with_memory(Arc::new(AlwaysRefuses))
         .unwrap();
     let error = ep
@@ -299,7 +305,7 @@ fn a_provider_without_a_standing_pool_adopts_nothing() {
     use onnx_runtime_memory_api::Tier;
     use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
 
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let governor = LedgerGovernor::new(LeaseLedger::new(0, 1000, 0));
     let governed = ep
         .adopt_memory_governor(&governor, Tier::Host, HolderId::new(4))

@@ -552,7 +552,7 @@ fn workspace_replacement_consuming_failure_never_restores_or_retries_the_old_own
 
 #[test]
 fn tight_workspace_slot_preserves_refused_owner_and_installs_exact_completed_backing() {
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let mut slot = None;
     let peak = WorkspaceRequirement {
         capacity: onnx_runtime_ep_api::CapacityRange::exact(64),
