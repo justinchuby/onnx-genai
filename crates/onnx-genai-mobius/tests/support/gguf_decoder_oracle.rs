@@ -7,6 +7,8 @@ pub struct Fixture {
     pub hidden: usize,
     pub vocab: usize,
     pub head_dims: Vec<usize>,
+    /// Independent scalar pairing; existing callers retain adjacent pairs.
+    pub rotary_split_half: bool,
     pub weights: BTreeMap<String, Vec<f32>>,
     pub wire: Vec<wire::Tensor>,
 }
@@ -19,6 +21,7 @@ impl Fixture {
             hidden,
             vocab,
             head_dims,
+            rotary_split_half: false,
             weights: BTreeMap::new(),
             wire: vec![],
         };
@@ -66,8 +69,18 @@ impl Fixture {
     fn linear(&self, x: &[f32], name: &str, rows: usize) -> Vec<f32> {
         let w = &self.weights[name];
         let cols = x.len();
+        let bias = name
+            .strip_suffix(".weight")
+            .and_then(|stem| self.weights.get(&format!("{stem}.bias")));
         (0..rows)
-            .map(|r| (0..cols).map(|c| w[r * cols + c] * x[c]).sum())
+            .map(|r| {
+                let value = (0..cols).map(|c| w[r * cols + c] * x[c]).sum::<f32>();
+                if let Some(bias) = bias {
+                    value + bias[r]
+                } else {
+                    value
+                }
+            })
             .collect()
     }
     fn norm(x: &[f32]) -> Vec<f32> {
@@ -104,10 +117,15 @@ impl Fixture {
                                 * 10000f32.powf(-2.0 * pair as f32 / d as f32)
                                 / factor;
                             let (sin, cos) = angle.sin_cos();
-                            let a = head[2 * pair];
-                            let b = head[2 * pair + 1];
-                            head[2 * pair] = a * cos - b * sin;
-                            head[2 * pair + 1] = a * sin + b * cos;
+                            let (left, right) = if self.rotary_split_half {
+                                (pair, pair + d / 2)
+                            } else {
+                                (2 * pair, 2 * pair + 1)
+                            };
+                            let a = head[left];
+                            let b = head[right];
+                            head[left] = a * cos - b * sin;
+                            head[right] = a * sin + b * cos;
                         }
                     }
                 }

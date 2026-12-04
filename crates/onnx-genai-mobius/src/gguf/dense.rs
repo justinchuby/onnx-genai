@@ -3,7 +3,7 @@
 //! No graph operation construction lives in this input frontend.
 use crate::models::dense::{
     self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights, LinearWeights,
-    ResolvedDenseModel, TensorBinding,
+    ResolvedDenseModel, RotaryLayout, TensorBinding,
 };
 use crate::{MobiusError, Result};
 use onnx_runtime_ir::DataType;
@@ -100,37 +100,59 @@ fn number(index: &GgufIndex<'_>, key: &str, default: Option<f64>) -> Result<f64>
 // Every accepted key below is actually read/validated during resolution. Adding
 // a new architecture fact requires implementing its graph behavior or an
 // explicit supported-value check, not silently extending this list.
-const LLAMA_DENSE_FACT_KEYS: &[&str] = &[
-    "llama.block_count",
-    "llama.embedding_length",
-    "llama.context_length",
-    "llama.vocab_size",
-    "llama.feed_forward_length",
-    "llama.attention.causal",
-    "llama.attention.layer_norm_rms_epsilon",
-    "llama.attention.head_count",
-    "llama.attention.head_count_kv",
-    "llama.attention.key_length",
-    "llama.attention.value_length",
-    "llama.attention.scale",
-    "llama.attention.sliding_window",
-    "llama.attention.sliding_window_pattern",
-    "llama.expert_count",
-    "llama.rope.freq_base",
-    "llama.rope.dimension_count",
-    "llama.rope.scaling.type",
-    "llama.rope.scaling.factor",
-    "llama.rope.scale_linear",
+const DENSE_FACT_SUFFIXES: &[&str] = &[
+    "block_count",
+    "embedding_length",
+    "context_length",
+    "vocab_size",
+    "feed_forward_length",
+    "attention.causal",
+    "attention.layer_norm_rms_epsilon",
+    "attention.head_count",
+    "attention.head_count_kv",
+    "attention.key_length",
+    "attention.value_length",
+    "attention.scale",
+    "attention.sliding_window",
+    "attention.sliding_window_pattern",
+    "expert_count",
+    "rope.freq_base",
+    "rope.dimension_count",
+    "rope.scaling.type",
+    "rope.scaling.factor",
+    "rope.scale_linear",
 ];
-fn validate_dense_fact_closure(index: &GgufIndex<'_>) -> Result<()> {
+fn validate_dense_fact_closure(index: &GgufIndex<'_>, namespace: &str) -> Result<()> {
+    let prefix = format!("{namespace}.");
     for key in index.metadata.keys() {
-        require(
-            key,
-            !key.starts_with("llama.") || LLAMA_DENSE_FACT_KEYS.contains(key),
-            "architecture metadata is not consumed by this dense topology; implement its declared semantics in the architecture frontend or select a matching builder, rather than dropping the field",
-        )?;
+        if let Some(suffix) = key.strip_prefix(&prefix) {
+            require(
+                key,
+                DENSE_FACT_SUFFIXES.contains(&suffix),
+                "architecture metadata is not consumed by this dense topology; implement its declared semantics in the architecture frontend or select a matching builder, rather than dropping the field",
+            )?;
+        }
     }
     Ok(())
+}
+#[derive(Clone, Copy)]
+pub(super) enum DenseProfile {
+    Llama,
+    Qwen2,
+}
+impl DenseProfile {
+    fn namespace(self) -> &'static str {
+        match self {
+            Self::Llama => "llama",
+            Self::Qwen2 => "qwen2",
+        }
+    }
+    fn rotary_layout(self) -> RotaryLayout {
+        match self {
+            Self::Llama => RotaryLayout::AdjacentPairs,
+            Self::Qwen2 => RotaryLayout::SplitHalves,
+        }
+    }
 }
 
 fn optional_layer_integer(
@@ -153,12 +175,14 @@ fn projection(tensors: &BTreeMap<String, TensorBinding>, stem: &str) -> LinearWe
         bias: tensors.contains_key(&bias).then_some(bias),
     }
 }
-pub(crate) fn resolve_llama(
+pub(super) fn resolve_dense(
     index: &GgufIndex<'_>,
+    profile: DenseProfile,
     cache_dtype: DataType,
     max_layers: usize,
     max_tensors: usize,
 ) -> Result<ResolvedDenseModel> {
+    let key = |suffix: &str| format!("{}.{}", profile.namespace(), suffix);
     require(
         "tensor inventory",
         index.tensors.len() <= max_tensors,
@@ -168,9 +192,9 @@ pub(crate) fn resolve_llama(
         "general.architecture",
         matches!(
             index.metadata.get("general.architecture"),
-            Some(M::String("llama"))
+            Some(M::String(actual)) if *actual == profile.namespace()
         ),
-        "frontend selection requires actual declared llama architecture",
+        "frontend selection must match the actual declared architecture",
     )?;
     require(
         "general.type",
@@ -181,37 +205,38 @@ pub(crate) fn resolve_llama(
         "adapter containers are not base models",
     )?;
     require(
-        "llama.attention.causal",
+        &key("attention.causal"),
         matches!(
-            index.metadata.get("llama.attention.causal"),
+            index.metadata.get(key("attention.causal").as_str()),
             None | Some(M::Bool(true))
         ),
         "noncausal topology requires its actual structural builder",
     )?;
-    validate_dense_fact_closure(index)?;
-    let count = scalar(index, "llama.block_count")?;
+    validate_dense_fact_closure(index, profile.namespace())?;
+    let count = scalar(index, &key("block_count"))?;
     require(
-        "llama.block_count",
+        &key("block_count"),
         count <= max_layers,
         "layer inventory exceeds configured construction bound",
     )?;
-    for field in [
-        "llama.expert_count",
-        "llama.attention.sliding_window",
-        "llama.attention.sliding_window_pattern",
+    for suffix in [
+        "expert_count",
+        "attention.sliding_window",
+        "attention.sliding_window_pattern",
     ] {
-        if let Some(value) = index.metadata.get(field) {
+        let field = key(suffix);
+        if let Some(value) = index.metadata.get(field.as_str()) {
             require(
-                field,
-                integer(*value, field)? == 0,
+                &field,
+                integer(*value, &field)? == 0,
                 "routed experts/sliding-window topology is not implemented by this profile",
             )?;
         }
     }
     require(
-        "llama.rope.scaling.type",
+        &key("rope.scaling.type"),
         matches!(
-            index.metadata.get("llama.rope.scaling.type"),
+            index.metadata.get(key("rope.scaling.type").as_str()),
             None | Some(M::String("none" | "linear"))
         ),
         "rotary-scaling topology needs its actual structural implementation",
@@ -236,27 +261,27 @@ pub(crate) fn resolve_llama(
     let mut layers = Vec::with_capacity(count);
     for i in 0..count {
         let stem = format!("blk.{i}");
-        let qh = layer_integer(index, "llama.attention.head_count", i, count, None)?;
-        let kh = layer_integer(index, "llama.attention.head_count_kv", i, count, Some(qh))?;
+        let qh = layer_integer(index, &key("attention.head_count"), i, count, None)?;
+        let kh = layer_integer(index, &key("attention.head_count_kv"), i, count, Some(qh))?;
         layers.push(DenseLayerDefinition {
             query_heads: qh,
             kv_heads: kh,
-            rotary_width: optional_layer_integer(index, "llama.rope.dimension_count", i, count)?,
+            rotary_width: optional_layer_integer(index, &key("rope.dimension_count"), i, count)?,
             declared_key_width: optional_layer_integer(
                 index,
-                "llama.attention.key_length",
+                &key("attention.key_length"),
                 i,
                 count,
             )?,
             declared_value_width: optional_layer_integer(
                 index,
-                "llama.attention.value_length",
+                &key("attention.value_length"),
                 i,
                 count,
             )?,
             declared_feed_forward: optional_layer_integer(
                 index,
-                "llama.feed_forward_length",
+                &key("feed_forward_length"),
                 i,
                 count,
             )?,
@@ -294,27 +319,28 @@ pub(crate) fn resolve_llama(
             .then(|| "rope_freqs.weight".into()),
     };
     let def = DenseDefinition {
-        hidden: scalar(index, "llama.embedding_length")?,
-        max_sequence_length: scalar(index, "llama.context_length")?,
+        hidden: scalar(index, &key("embedding_length"))?,
+        max_sequence_length: scalar(index, &key("context_length"))?,
         declared_input_vocab: index
             .metadata
-            .get("llama.vocab_size")
-            .map(|v| integer(*v, "llama.vocab_size"))
+            .get(key("vocab_size").as_str())
+            .map(|v| integer(*v, &key("vocab_size")))
             .transpose()?,
-        epsilon: number(index, "llama.attention.layer_norm_rms_epsilon", None)? as f32,
-        rotary_base: number(index, "llama.rope.freq_base", Some(10000.))?,
+        epsilon: number(index, &key("attention.layer_norm_rms_epsilon"), None)? as f32,
+        rotary_base: number(index, &key("rope.freq_base"), Some(10000.))?,
         rotary_scale: number(
             index,
-            "llama.rope.scaling.factor",
-            Some(number(index, "llama.rope.scale_linear", Some(1.))?),
+            &key("rope.scaling.factor"),
+            Some(number(index, &key("rope.scale_linear"), Some(1.))?),
         )? as f32,
         attention_scale: index
             .metadata
-            .get("llama.attention.scale")
-            .map(|v| numeric(*v, "llama.attention.scale").map(|n| n as f32))
+            .get(key("attention.scale").as_str())
+            .map(|v| numeric(*v, &key("attention.scale")).map(|n| n as f32))
             .transpose()?
             .filter(|v| *v != 0.),
         cache_dtype,
+        rotary_layout: profile.rotary_layout(),
         weights,
         layers,
         tensors,
@@ -385,7 +411,7 @@ mod tests {
     fn direct_dense_builds_real_gqa_cache_bias_and_output_vocabulary_contracts() -> Result<()> {
         for cache in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
             let index = fixture(false, true);
-            let config = resolve_llama(&index, cache, 4, 64)?;
+            let config = resolve_dense(&index, DenseProfile::Llama, cache, 4, 64)?;
             let model = dense::build(&config, 1024, 4096)?;
             assert_eq!((model.input_vocab, model.output_vocab), (13, 7));
             assert_eq!(model.cache_bindings.len(), 2);
@@ -434,7 +460,7 @@ mod tests {
     #[test]
     fn direct_dense_tied_output_keeps_single_original_embedding_source() -> Result<()> {
         let index = fixture(true, false);
-        let config = resolve_llama(&index, DataType::Float32, 4, 64)?;
+        let config = resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64)?;
         let model = dense::build(&config, 1024, 4096)?;
         assert_eq!(model.output_vocab, 13);
         assert_eq!(
@@ -459,18 +485,18 @@ mod tests {
         index
             .metadata
             .insert("llama.attention.head_count", M::Bool(true));
-        assert!(resolve_llama(&index, DataType::Float32, 4, 64).is_err());
+        assert!(resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64).is_err());
         let mut index = fixture(false, false);
         index
             .metadata
             .insert("llama.rope.dimension_count", M::Uint32(2));
-        assert!(resolve_llama(&index, DataType::Float32, 4, 64).is_err());
+        assert!(resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64).is_err());
         index.metadata.remove("llama.rope.dimension_count");
         let extra = index.tensors.remove("output.weight").unwrap();
         index
             .tensors
             .insert("unmodeled.branch.weight".into(), extra);
-        assert!(resolve_llama(&index, DataType::Float32, 4, 64).is_err());
+        assert!(resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64).is_err());
     }
     #[test]
     fn direct_dense_unknown_architecture_facts_refuse_then_same_index_retries() -> Result<()> {
@@ -481,7 +507,7 @@ mod tests {
             "llama.new_residual_semantics",
         ] {
             index.metadata.insert(field, M::Float32(30.));
-            let error = match resolve_llama(&index, DataType::Float32, 4, 64) {
+            let error = match resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64) {
                 Ok(_) => panic!("unimplemented architecture field {field} unexpectedly admitted"),
                 Err(error) => error,
             };
@@ -491,7 +517,7 @@ mod tests {
                 "{message}"
             );
             index.metadata.remove(field);
-            let config = resolve_llama(&index, DataType::Float32, 4, 64)?;
+            let config = resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64)?;
             let model = dense::build(&config, 1024, 4096)?;
             assert!(
                 model
@@ -506,10 +532,61 @@ mod tests {
     #[test]
     fn direct_dense_expansion_is_bounded_before_graph_construction() {
         let index = fixture(false, false);
-        let config = resolve_llama(&index, DataType::Float32, 4, 64).unwrap();
+        let config = resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64).unwrap();
         assert!(dense::build(&config, 1, 4096).is_err());
         assert!(dense::build(&config, 1024, 4).is_err());
-        assert!(resolve_llama(&index, DataType::Float32, 0, 64).is_err());
-        assert!(resolve_llama(&index, DataType::Float32, 4, 1).is_err());
+        assert!(resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 0, 64).is_err());
+        assert!(resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 1).is_err());
+    }
+    #[test]
+    fn qwen2_frontend_resolves_actual_namespace_biases_and_split_half_then_retries() -> Result<()> {
+        let mut index = fixture(false, true);
+        index.metadata = BTreeMap::from([
+            ("general.architecture", M::String("qwen2")),
+            ("qwen2.block_count", M::Uint32(1)),
+            ("qwen2.embedding_length", M::Uint32(16)),
+            ("qwen2.context_length", M::Uint32(64)),
+            ("qwen2.attention.head_count", M::Uint32(4)),
+            ("qwen2.attention.head_count_kv", M::Uint32(2)),
+            ("qwen2.attention.layer_norm_rms_epsilon", M::Float32(1e-5)),
+        ]);
+        let model = dense::build(
+            &resolve_dense(&index, DenseProfile::Qwen2, DataType::Float32, 4, 64)?,
+            1024,
+            4096,
+        )?;
+        let rotary = model
+            .graph
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.op_type == "RotaryEmbedding")
+            .collect::<Vec<_>>();
+        assert_eq!(rotary.len(), 2);
+        assert!(
+            rotary
+                .iter()
+                .all(|(_, n)| matches!(n.attributes["interleaved"], Attribute::Int(0)))
+        );
+        assert!(
+            model
+                .source_bindings
+                .iter()
+                .any(|t| t.name == "blk.0.attn_q.bias")
+        );
+        index
+            .metadata
+            .insert("qwen2.attention.logit_softcap", M::Float32(30.));
+        let error =
+            resolve_dense(&index, DenseProfile::Qwen2, DataType::Float32, 4, 64).unwrap_err();
+        assert!(error.to_string().contains("qwen2.attention.logit_softcap"));
+        index.metadata.remove("qwen2.attention.logit_softcap");
+        assert!(resolve_dense(&index, DenseProfile::Qwen2, DataType::Float32, 4, 64).is_ok());
+        // Declaring qwen2 must not search a reconstructed/aliased llama map.
+        index.metadata.remove("qwen2.embedding_length");
+        index
+            .metadata
+            .insert("llama.embedding_length", M::Uint32(16));
+        assert!(resolve_dense(&index, DenseProfile::Qwen2, DataType::Float32, 4, 64).is_err());
+        Ok(())
     }
 }

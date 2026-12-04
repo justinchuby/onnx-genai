@@ -17,15 +17,19 @@ pub struct BuildOptions {
     pub max_inline_bytes: usize,
 }
 /// Build the architecture actually declared by this admitted GGUF index.
-/// Current direct production coverage is the dense causal LLAMA profile. Other
+/// Current direct production coverage is explicit dense causal LLAMA/Qwen2 profiles. Other
 /// Mobius architecture routes remain explicit work, not a generic fallback.
 pub fn build(index: &GgufIndex<'_>, options: BuildOptions) -> Result<BuiltModel> {
     match index.metadata.get("general.architecture") {
         Some(GgufMetadataValue::String("llama")) => {
-            let config = dense::resolve_llama(
-                index, options.cache_dtype, options.max_layers, options.max_tensors,
+            let config = dense::resolve_dense(
+                index, dense::DenseProfile::Llama, options.cache_dtype, options.max_layers, options.max_tensors,
             )?;
             model::build(&config, options.max_nodes, options.max_inline_bytes)
+        }
+        Some(GgufMetadataValue::String("qwen2")) => {
+            let config=dense::resolve_dense(index,dense::DenseProfile::Qwen2,options.cache_dtype,options.max_layers,options.max_tensors)?;
+            model::build(&config,options.max_nodes,options.max_inline_bytes)
         }
         Some(GgufMetadataValue::String(architecture)) => Err(MobiusError::InvalidArgument(format!(
             "GGUF architecture {architecture:?} has no direct typed builder in this revision; implement its complete declared topology, tensor transforms and state contract rather than treating it as LLAMA"

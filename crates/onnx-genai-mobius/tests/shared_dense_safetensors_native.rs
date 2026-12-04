@@ -109,6 +109,7 @@ fn definition(
         epsilon: 1e-5,
         rotary_base: 10000.,
         rotary_scale: 1.,
+        rotary_layout: dense::RotaryLayout::AdjacentPairs,
         attention_scale: None,
         cache_dtype: DataType::Float32,
         weights: DenseWeights {

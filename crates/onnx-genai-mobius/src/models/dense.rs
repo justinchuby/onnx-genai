@@ -1,6 +1,6 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 //! Shared typed dense causal topology, independent of input container/name scheme.
-//! Current structural contract is causal RMS/full adjacent-pair RoPE/SwiGLU.
+//! Current structural contract is causal RMS/full declared-pairing RoPE/SwiGLU.
 use crate::{MobiusError, Result, graph_builder::GraphBuilder};
 use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Shape, WeightRef};
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,6 +50,22 @@ pub struct DenseLayerWeights {
     pub up: LinearWeights,
     pub down: LinearWeights,
 }
+/// Mathematical pairing of features inside each rotary head. Input frontends
+/// choose this from their actual source contract; model builders/kernels do not
+/// infer it from architecture names or tensor-name spelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RotaryLayout {
+    AdjacentPairs,
+    SplitHalves,
+}
+impl RotaryLayout {
+    fn interleaved(self) -> i64 {
+        match self {
+            Self::AdjacentPairs => 1,
+            Self::SplitHalves => 0,
+        }
+    }
+}
 /// Input to the validated constructor, not an executable capability.
 #[derive(Clone, Debug)]
 pub struct DenseLayerDefinition {
@@ -69,6 +85,7 @@ pub struct DenseDefinition {
     pub epsilon: f32,
     pub rotary_base: f64,
     pub rotary_scale: f32,
+    pub rotary_layout: RotaryLayout,
     pub attention_scale: Option<f32>,
     pub cache_dtype: DataType,
     pub weights: DenseWeights,
@@ -94,6 +111,7 @@ pub struct ResolvedDenseModel {
     epsilon: f32,
     rotary_base: f64,
     rotary_scale: f32,
+    rotary_layout: RotaryLayout,
     attention_scale: Option<f32>,
     cache_dtype: DataType,
     weights: DenseWeights,
@@ -335,6 +353,7 @@ pub fn resolve(
         epsilon: def.epsilon,
         rotary_base: def.rotary_base,
         rotary_scale: def.rotary_scale,
+        rotary_layout: def.rotary_layout,
         attention_scale: def.attention_scale,
         cache_dtype: def.cache_dtype,
         weights: def.weights,
@@ -688,7 +707,10 @@ pub fn build(
                 vec![
                     ("num_heads", Attribute::Int(heads as i64)),
                     ("rotary_embedding_dim", Attribute::Int(l.head_width as i64)),
-                    ("interleaved", Attribute::Int(1)),
+                    (
+                        "interleaved",
+                        Attribute::Int(config.rotary_layout.interleaved()),
+                    ),
                 ],
             )?;
         }
@@ -950,6 +972,7 @@ mod tests {
             epsilon: 1e-5,
             rotary_base: 10000.,
             rotary_scale: 1.,
+            rotary_layout: RotaryLayout::AdjacentPairs,
             attention_scale: None,
             cache_dtype: DataType::Float32,
             weights: DenseWeights {
