@@ -5696,6 +5696,7 @@ struct WeightDeliveryEp {
     lazy: bool,
     // Some runs real CPU kernels; bool controls only cold metadata observation.
     native_metadata_observer: Option<bool>,
+    native_delivery_queries: Arc<std::sync::Mutex<Vec<(String, String, u64, usize)>>>,
     optional_input_contract: bool,
     host_mapping_slots: Vec<(NodeId, usize)>,
     deliveries: Arc<std::sync::Mutex<Vec<&'static str>>>,
@@ -5752,6 +5753,7 @@ impl WeightDeliveryEp {
             cpu,
             lazy,
             native_metadata_observer: None,
+            native_delivery_queries: Arc::new(std::sync::Mutex::new(Vec::new())),
             optional_input_contract: false,
             host_mapping_slots: Vec::new(),
             deliveries,
@@ -5811,6 +5813,12 @@ impl ExecutionProvider for WeightDeliveryEp {
         input_idx: usize,
     ) -> onnx_runtime_ep_api::LazyWeightDelivery {
         if self.native_metadata_observer.is_some() {
+            self.native_delivery_queries.lock().unwrap().push((
+                node.name.clone(),
+                node.op_type.clone(),
+                _opset,
+                input_idx,
+            ));
             return self.cpu.lazy_weight_delivery(node, _opset, input_idx);
         }
         let Some(boundary) = LazyWeightBoundary::for_op(&node.domain, &node.op_type) else {
@@ -6861,6 +6869,265 @@ fn atomic_qmoe_shared_source_conflict_keeps_complete_bank_resident_and_executes_
         assert_eq!(actual, expected);
     }
     assert_eq!(observer.routed_residency_calls.load(Ordering::Relaxed), 0);
+}
+
+/// This intentionally exercises the host ChildExecutor. Whole-graph EP claim
+/// execution is a separate mandatory graph_kernel_tests acceptance boundary.
+#[test]
+fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/model.onnx.textproto");
+    let (flat, weights) = onnx_runtime_loader::load_model_with_weights(
+        &fixture,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let original = flat
+        .nodes
+        .values()
+        .find(|node| node.op_type == "QMoE")
+        .unwrap()
+        .clone();
+    let scales = original.inputs[3].unwrap();
+    let scale_metadata = flat.value(scales).clone();
+    let expected_echo: Vec<f32> = weights
+        .bytes(&flat.initializers[&scales])
+        .unwrap()
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect();
+    let mut graph = Graph::new();
+    graph.ir_version = flat.ir_version;
+    graph.opset_imports = flat.opset_imports.clone();
+    graph.opset_imports.insert(String::new(), 18);
+    graph.opset_imports.insert("com.microsoft".into(), 1);
+    let condition = graph.create_named_value("condition", DataType::Bool, vec![]);
+    let x = graph.create_named_value("X", DataType::Float32, static_shape([4, 16]));
+    let router = graph.create_named_value("router", DataType::Float32, static_shape([4, 4]));
+    graph.set_inputs(vec![condition, x, router]);
+    let mut root_banks = HashMap::new();
+    for (&value, weight) in &flat.initializers {
+        let name = flat.value(value).name.as_ref().unwrap().clone();
+        let root = graph.create_named_value(
+            &name,
+            weight.dtype(),
+            static_shape(weight.dims().iter().copied()),
+        );
+        graph.set_initializer(root, weight.clone());
+        root_banks.insert(name, root);
+    }
+    let y = graph.create_named_value("selected", DataType::Float32, static_shape([4, 16]));
+    let echo = graph.create_named_value(
+        "scale_echo",
+        scale_metadata.dtype,
+        scale_metadata.shape.clone(),
+    );
+    graph.set_outputs(vec![y, echo]);
+    let owner = graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![y, echo],
+    ));
+    for (attribute, negative) in [("then_branch", false), ("else_branch", true)] {
+        let mut body = flat.clone();
+        // GraphProto bodies inherit imports; no made-up body-level model table.
+        body.opset_imports.clear();
+        while !body.inputs.is_empty() {
+            body.remove_input(0);
+        }
+        body.initializers.clear();
+        let qmoe = body.nodes.keys().next().unwrap();
+        assert_eq!(qmoe, owner, "overlapping local NodeIds must not mix scopes");
+        body.node_mut(qmoe).version = None; // inherit real com.microsoft revision 1
+        let source_y = body.node(qmoe).outputs[0].unwrap();
+        let scale_echo = body.create_named_value(
+            "nested_scale_echo_value",
+            scale_metadata.dtype,
+            scale_metadata.shape.clone(),
+        );
+        let mut identity = Node::new(NodeId(0), "Identity", vec![Some(scales)], vec![scale_echo]);
+        identity.name = "nested_scale_echo".into();
+        identity.version = Some(13); // effective node revision overrides parent standard 18
+        body.insert_node(identity);
+        let result = if negative {
+            let result =
+                body.create_named_value("negative_y", DataType::Float32, static_shape([4, 16]));
+            body.insert_node(Node::new(
+                NodeId(0),
+                "Neg",
+                vec![Some(source_y)],
+                vec![result],
+            ));
+            result
+        } else {
+            source_y
+        };
+        body.set_outputs(vec![result, scale_echo]);
+        assert!(!body.required_outer_names().is_empty());
+        graph
+            .node_mut(owner)
+            .attributes
+            .insert(attribute.into(), Attribute::Graph(Box::new(body.clone())));
+        graph.subgraphs.insert((owner, attribute.into()), body);
+    }
+    let mut reference = Executor::build(
+        flat,
+        weights.clone(),
+        auto_detect_cpu_ep().unwrap(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    let mut observer = WeightDeliveryEp::new(true, Arc::new(std::sync::Mutex::new(Vec::new())));
+    observer.native_metadata_observer = Some(true);
+    let observer = Arc::new(observer);
+    let mut exec = Executor::build(
+        graph,
+        weights.clone(),
+        observer.clone(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    let assert_run = |exec: &mut Executor, reference: &mut Executor, selected: bool, shift: f32| {
+        let values: Vec<f32> = (0..64).map(|i| i as f32 * 0.03125 - 1. + shift).collect();
+        let input = Tensor::from_f32(&[4, 16], &values).unwrap();
+        let router = Tensor::from_f32(
+            &[4, 4],
+            &[
+                9., 0., 0., 0., 0., 9., 0., 0., 0., 0., 9., 0., 0., 0., 0., 9.,
+            ],
+        )
+        .unwrap();
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[u8::from(selected)]).unwrap();
+        let expected = reference
+            .run(&[("X", &input), ("router", &router)])
+            .unwrap()[0]
+            .to_vec_f32();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|v| if selected { v } else { -v })
+            .collect();
+        assert!(expected.iter().all(|v| v.is_finite()));
+        assert!(expected.iter().any(|v| v.abs() > 1e-5));
+        let actual = exec
+            .run(&[
+                ("condition", &condition),
+                ("X", &input),
+                ("router", &router),
+            ])
+            .unwrap();
+        assert_eq!(actual[0].to_vec_f32(), expected);
+        assert_eq!(actual[1].to_vec_f32(), expected_echo);
+        expected
+    };
+    let a = assert_run(&mut exec, &mut reference, true, 0.);
+    let b = assert_run(&mut exec, &mut reference, false, 0.5);
+    let invalid = Tensor::from_f32(&[4, 15], &[0.25; 60]).unwrap();
+    let router_input = Tensor::from_f32(&[4, 4], &[1.; 16]).unwrap();
+    let condition_input = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    assert!(
+        exec.run(&[
+            ("condition", &condition_input),
+            ("X", &invalid),
+            ("router", &router_input)
+        ])
+        .is_err()
+    );
+    let again = assert_run(&mut exec, &mut reference, true, 0.25);
+    assert!(a.iter().zip(&b).any(|(a, b)| (a - b).abs() > 1e-4));
+    assert!(
+        a.iter().zip(&again).any(|(a, b)| (a - b).abs() > 1e-4),
+        "last A must rebind its current values, not replay first A"
+    );
+    assert_eq!(observer.routed_residency_calls.load(Ordering::Relaxed), 0);
+    for attribute in ["then_branch", "else_branch"] {
+        let child = &exec.subgraph_execs[&(owner, attribute.into())];
+        assert!(child.runs > 0 && !child.compiled.is_empty());
+        for compiled in &child.compiled {
+            let child_exec = &compiled.exec;
+            assert!(Arc::ptr_eq(&child_exec.weights, &weights));
+            assert_eq!(child_exec.graph.opset_imports[""], 18);
+            assert_eq!(child_exec.graph.opset_imports["com.microsoft"], 1);
+            assert_eq!(
+                child_exec.graph.initializers.len(),
+                root_banks.len(),
+                "every external bank must really close as an immutable child initializer"
+            );
+            assert_eq!(child_exec.expert_region_candidates.len(), root_banks.len());
+            assert!(
+                child_exec
+                    .expert_region_candidates
+                    .values()
+                    .all(|catalog| catalog.is_pageable()),
+                "fallback must be caused by the shared consumer, not missing geometry/backing"
+            );
+            assert!(
+                child_exec.graph.initializers.keys().any(|local| *local
+                    != root_banks[child_exec.graph.value(*local).name.as_ref().unwrap()])
+            );
+            assert!(child_exec.weight_handles.is_empty());
+            assert!(child_exec.residency_plan().is_empty());
+            assert!(
+                child_exec
+                    .plan
+                    .iter()
+                    .all(|plan| !plan.has_lazy_bindings && !plan.routed_residency)
+            );
+            let banks = super::build::finalized_expert_banks(
+                &child_exec.graph,
+                observer.as_ref(),
+                &child_exec.weight_handles,
+                &child_exec.expert_region_candidates,
+            )
+            .unwrap();
+            assert_eq!(banks.len(), 1);
+            assert_eq!(
+                banks[0].group().members.len(),
+                root_banks.len(),
+                "activation/router captures are not weight members"
+            );
+            assert!(matches!(
+                banks[0].delivery(),
+                onnx_runtime_ep_api::ExpertBankDelivery::Resident
+            ));
+            assert!(banks[0].lazy_members().is_none());
+            for (&local, weight) in &child_exec.graph.initializers {
+                let name = child_exec.graph.value(local).name.as_ref().unwrap();
+                let parent = root_banks[name];
+                assert_eq!(weight, &exec.graph.initializers[&parent]);
+                let provenance = weights
+                    .external_mmap_provenance(&exec.graph.initializers[&parent])
+                    .expect("real external parent mapping remains live");
+                assert_eq!(
+                    child_exec.weights.external_mmap_provenance(weight),
+                    Some(provenance)
+                );
+                assert!(banks[0].group().members.contains(&local));
+            }
+        }
+    }
+    let queries = observer.native_delivery_queries.lock().unwrap();
+    assert!(
+        queries
+            .iter()
+            .any(|(name, op, version, _)| name == "nested_scale_echo"
+                && op == "Identity"
+                && *version == 13)
+    );
+    assert!(
+        !queries
+            .iter()
+            .any(|(name, _, version, _)| name == "nested_scale_echo" && *version != 13)
+    );
+    assert!(
+        queries
+            .iter()
+            .any(|(_, op, version, _)| op == "QMoE" && *version == 1)
+    );
 }
 
 #[test]
