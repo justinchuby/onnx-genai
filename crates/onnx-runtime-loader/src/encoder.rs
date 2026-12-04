@@ -794,6 +794,37 @@ mod node_version_tests {
         graph
     }
 
+    #[test]
+    fn runtime_artifact_is_shared_by_clone_but_never_encoded_in_onnx() {
+        struct NativeOwner;
+        let mut graph = graph_with_node_version(None);
+        let id = graph.nodes.keys().next().unwrap();
+        graph.node_mut(id).op_type = "Identity".into();
+        let original = encode_model(&Model::new(&graph)).unwrap();
+        graph
+            .node_mut(id)
+            .set_runtime_artifact(std::sync::Arc::new(NativeOwner));
+        assert!(
+            graph
+                .clone()
+                .node(id)
+                .runtime_artifact::<NativeOwner>()
+                .is_some()
+        );
+        let encoded = encode_model(&Model::new(&graph)).unwrap();
+        assert_eq!(
+            encoded, original,
+            "native owners are never model attributes or serialized handles"
+        );
+        let loaded = crate::load_model_ir_bytes(&encoded).unwrap();
+        assert!(
+            loaded
+                .nodes
+                .values()
+                .all(|node| !node.has_runtime_artifact())
+        );
+    }
+
     /// Writing a node whose opset disagrees with the graph must fail loudly.
     ///
     /// ONNX's protobuf has nowhere to record a per-node version, so the value

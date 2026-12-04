@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use onnx_runtime_ep_api::{
     CaptureRegionShapeStatus, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence,
@@ -30,7 +30,6 @@ const UNKNOWN_PLUGIN_DEVICE: DeviceType = DeviceType::Custom(0);
 /// collide the moment they define something by this name.
 pub(crate) const PLUGIN_FUSED_DOMAIN: &str = onnx_runtime_ir::RUNTIME_DOMAIN;
 const FUSION_ID_ATTR: &str = "native_plugin_fusion_id";
-pub(crate) const FUSION_SHAPE_GRAPH_ATTR: &str = "native_plugin_shape_graph";
 
 /// A native execution provider that dispatches plugin-claimed fused subgraphs
 /// through ORT's plugin-EP ABI and delegates all unclaimed nodes to the CPU EP.
@@ -40,7 +39,43 @@ pub struct PluginExecutionProvider {
     provider_name: String,
     device_label: String,
     cpu: Arc<dyn ExecutionProvider>,
-    compiled: Arc<Mutex<Option<PluginExecutionPlan>>>,
+    identity: Arc<PluginIdentity>,
+}
+
+struct PluginIdentity;
+// A node retains only its actual kernel/runtime/image and a private identity,
+// never the enclosing provider. Separate graphs cannot overwrite this owner.
+struct PluginArtifact {
+    kernel: PluginCompiledKernel,
+    provider: Arc<PluginIdentity>,
+    shape_graph: Arc<Graph>,
+}
+/// Shape replay is runtime metadata bound to the same actual compiled kernel,
+/// never a model-supplied executable Graph attribute.
+pub(crate) fn plugin_shape_graph(node: &Node) -> Option<&Graph> {
+    Some(
+        node.runtime_artifact::<PluginArtifact>()?
+            .shape_graph
+            .as_ref(),
+    )
+}
+
+fn require_provider_identity(
+    actual: &Arc<PluginIdentity>,
+    expected: &Arc<PluginIdentity>,
+) -> onnx_runtime_ep_api::Result<()> {
+    if !Arc::ptr_eq(actual, expected) {
+        return Err(EpError::KernelFailed("plugin runtime artifact belongs to a different provider instance; preserve its actual compiled provider when cloning a runtime graph".into()));
+    }
+    Ok(())
+}
+fn artifact_kernel(
+    node: &Node,
+    provider: &Arc<PluginIdentity>,
+) -> onnx_runtime_ep_api::Result<PluginCompiledKernel> {
+    let artifact = node.runtime_artifact::<PluginArtifact>().ok_or_else(|| EpError::KernelFailed("plugin fused node has no actual native runtime artifact; model-supplied fusion attributes cannot select a compiled kernel".into()))?;
+    require_provider_identity(&artifact.provider, provider)?;
+    Ok(artifact.kernel.clone())
 }
 
 impl PluginExecutionProvider {
@@ -66,7 +101,7 @@ impl PluginExecutionProvider {
             provider_name: provider_name.into(),
             device_label: device_label.into(),
             cpu,
-            compiled: Arc::new(Mutex::new(None)),
+            identity: Arc::new(PluginIdentity),
         })
     }
 }
@@ -251,28 +286,14 @@ impl ExecutionProvider for PluginExecutionProvider {
 
     fn claim_graph(&self, graph: &Graph) -> onnx_runtime_ep_api::Result<Vec<NodeId>> {
         use onnx_runtime_ep_api::Kernel;
-        let guard = self.compiled.lock().map_err(|_| {
-            EpError::KernelFailed(
-                "plugin compiled-plan lock was poisoned; recreate the session".into(),
-            )
-        })?;
-        let Some(plan) = guard.as_ref() else {
-            return Ok(Vec::new());
-        };
         graph
             .nodes
             .iter()
             .filter(|(_, node)| is_plugin_fused(node))
-            .filter_map(|(id, node)| {
-                match fusion_id(node).and_then(|index| {
-                    plan.kernel(index).ok_or_else(|| {
-                        EpError::KernelFailed(format!("missing compiled plugin fusion {index}"))
-                    })
-                }) {
-                    Ok(kernel) if kernel.has_kernel_sized_outputs() => Some(Ok(id)),
-                    Ok(_) => None,
-                    Err(error) => Some(Err(error)),
-                }
+            .filter_map(|(id, node)| match artifact_kernel(node, &self.identity) {
+                Ok(kernel) if kernel.has_kernel_sized_outputs() => Some(Ok(id)),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
             })
             .collect()
     }
@@ -337,6 +358,17 @@ impl ExecutionProvider for PluginExecutionProvider {
         }))
     }
 
+    fn create_node_run_state(
+        &self,
+        op: &Node,
+        opset: u64,
+    ) -> onnx_runtime_ep_api::Result<Option<Box<dyn onnx_runtime_ep_api::NodeRunState>>> {
+        if !is_plugin_fused(op) {
+            return self.cpu.create_node_run_state(op, opset);
+        }
+        artifact_kernel(op, &self.identity)?.require_stateless_semantic_inventory()?;
+        Ok(None)
+    }
     fn get_kernel(
         &self,
         op: &Node,
@@ -344,23 +376,7 @@ impl ExecutionProvider for PluginExecutionProvider {
         opset: u64,
     ) -> onnx_runtime_ep_api::Result<Box<dyn onnx_runtime_ep_api::Kernel>> {
         if is_plugin_fused(op) {
-            let id = fusion_id(op)?;
-            let guard = self.compiled.lock().map_err(|_| {
-                EpError::KernelFailed(
-                    "plugin compiled-plan lock was poisoned; recreate the session".into(),
-                )
-            })?;
-            let plan = guard.as_ref().ok_or_else(|| {
-                EpError::KernelFailed(
-                    "plugin fused node has no compiled OrtNodeComputeInfo; fix by running the plugin fusion pass before execution".into(),
-                )
-            })?;
-            let kernel: PluginCompiledKernel = plan.kernel(id).ok_or_else(|| {
-                EpError::KernelFailed(format!(
-                    "plugin fused node references missing fusion id {id}; fix the plugin fusion pass"
-                ))
-            })?;
-            return Ok(Box::new(kernel));
+            return Ok(Box::new(artifact_kernel(op, &self.identity)?));
         }
         self.cpu.get_kernel(op, shapes, opset)
     }
@@ -443,7 +459,7 @@ impl ExecutionProvider for PluginExecutionProvider {
             library: self.library.clone(),
             registration_name: self.registration_name.clone(),
             device_label: self.device_label.clone(),
-            compiled: Arc::clone(&self.compiled),
+            identity: self.identity.clone(),
             cpu: self.cpu.clone(),
         })]
     }
@@ -454,7 +470,7 @@ struct PluginFusionPass {
     library: PathBuf,
     registration_name: Option<String>,
     device_label: String,
-    compiled: Arc<Mutex<Option<PluginExecutionPlan>>>,
+    identity: Arc<PluginIdentity>,
 }
 
 #[derive(Clone, Debug)]
@@ -583,6 +599,13 @@ impl OptimizationPass for PluginFusionPass {
     }
 
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> onnx_runtime_optimizer::Result<()> {
+        // Validate existing lowered nodes without withholding any graph nodes
+        // from GetCapability. The ABI bridge excludes reclaims of artifacts
+        // before Compile, while independent new source claims still compile.
+        for node in graph.nodes.values().filter(|node| is_plugin_fused(node)) {
+            artifact_kernel(node, &self.identity)
+                .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
+        }
         let registration = self
             .registration_name
             .as_ref()
@@ -635,14 +658,21 @@ impl OptimizationPass for PluginFusionPass {
                 claim.input_values.iter().copied().map(Some).collect(),
                 claim.output_values.clone(),
             );
+            let kernel = plan.kernel(index).ok_or_else(|| {
+                OptimizerError::Fusion(format!(
+                    "plugin claim {index} has no actual compiled kernel"
+                ))
+            })?;
+            node.set_runtime_artifact(Arc::new(PluginArtifact {
+                kernel,
+                provider: self.identity.clone(),
+                shape_graph: Arc::new(shape_graph),
+            }));
             node.domain = PLUGIN_FUSED_DOMAIN.to_string();
             node.name = format!("native_plugin_fused_{index}");
             node.attributes
                 .insert(FUSION_ID_ATTR.to_string(), Attribute::Int(index as i64));
-            node.attributes.insert(
-                FUSION_SHAPE_GRAPH_ATTR.to_string(),
-                Attribute::Graph(Box::new(shape_graph)),
-            );
+
             // Placed on the plugin's device, so a trace attributes this work to
             // the accelerator that did it. Left unset, the executor records no
             // device at all and the whole fused subgraph -- which is most of
@@ -665,13 +695,6 @@ impl OptimizationPass for PluginFusionPass {
         }
         annotate_plugin_fusion_decisions(&accepted, &declined, min_net_score);
         if groups.is_empty() {
-            let mut guard = self.compiled.lock().map_err(|_| {
-                OptimizerError::Fusion(
-                    "plugin compiled-plan lock was poisoned while recording no accepted fused groups"
-                        .into(),
-                )
-            })?;
-            *guard = None;
             return Ok(());
         }
         let graph_outputs = graph.outputs.iter().copied().collect::<HashSet<_>>();
@@ -685,12 +708,6 @@ impl OptimizationPass for PluginFusionPass {
             .entry(PLUGIN_FUSED_DOMAIN.to_string())
             .or_insert(1);
         graph.replace_node_groups(groups, &graph_outputs);
-        let mut guard = self.compiled.lock().map_err(|_| {
-            OptimizerError::Fusion(
-                "plugin compiled-plan lock was poisoned while installing fused groups".into(),
-            )
-        })?;
-        *guard = Some(plan);
         Ok(())
     }
 }
@@ -838,22 +855,92 @@ fn is_plugin_fused(node: &Node) -> bool {
     is_plugin_fused_node(node)
 }
 
-fn fusion_id(node: &Node) -> onnx_runtime_ep_api::Result<usize> {
-    node.attr(FUSION_ID_ATTR)
-        .and_then(Attribute::as_int)
-        .and_then(|id| usize::try_from(id).ok())
-        .ok_or_else(|| {
-            EpError::KernelFailed(
-                "plugin fused node is missing a valid native_plugin_fusion_id attribute; fix the plugin fusion pass".into(),
-            )
-        })
-}
-
 #[cfg(test)]
 mod domain_tests {
     use super::*;
     use onnx_runtime_ep_api::{EpId, SubgraphClaim};
     use onnx_runtime_ir::{DataType, ValueId, static_shape};
+
+    #[test]
+    fn model_attributes_and_foreign_provider_identity_cannot_authorize_a_kernel() {
+        let provider = Arc::new(PluginIdentity);
+        let cloned_provider_identity = provider.clone();
+        let other_provider = Arc::new(PluginIdentity);
+        assert!(require_provider_identity(&cloned_provider_identity, &provider).is_ok());
+        assert!(require_provider_identity(&other_provider, &provider).is_err());
+        let mut forged = Node::new(NodeId(0), PLUGIN_FUSED_OP, vec![], vec![]);
+        forged.domain = PLUGIN_FUSED_DOMAIN.into();
+        forged
+            .attributes
+            .insert(FUSION_ID_ATTR.into(), Attribute::Int(0));
+        assert!(artifact_kernel(&forged, &provider).is_err());
+        forged.set_runtime_artifact(Arc::new(17usize));
+        assert!(
+            artifact_kernel(&forged, &provider).is_err(),
+            "wrong opaque implementation type is not authority"
+        );
+    }
+
+    #[test]
+    fn model_shape_graph_attribute_without_actual_artifact_is_not_runtime_metadata() {
+        let mut graph = Graph::new();
+        graph.opset_imports.insert(PLUGIN_FUSED_DOMAIN.into(), 1);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+        graph.add_input(x);
+        graph.add_output(y);
+        let mut forged = Node::new(NodeId(0), PLUGIN_FUSED_OP, vec![Some(x)], vec![y]);
+        forged.domain = PLUGIN_FUSED_DOMAIN.into();
+        forged
+            .attributes
+            .insert(FUSION_ID_ATTR.into(), Attribute::Int(0));
+        forged.attributes.insert(
+            "native_plugin_shape_graph".into(),
+            Attribute::Graph(Box::default()),
+        );
+        assert!(
+            plugin_shape_graph(&forged).is_none(),
+            "model Graph attributes cannot select private shape replay metadata"
+        );
+        graph.insert_node(forged);
+        let error = onnx_runtime_loader::validate_model_for_native_execution(&graph).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                onnx_runtime_loader::LoaderError::UnsupportedControlFlow { .. }
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn semantic_inventory_delegates_cpu_nodes_and_refuses_uncompiled_fused_nodes() {
+        let cpu = Arc::new(
+            onnx_runtime_ep_cpu::CpuExecutionProvider::with_resources_and_backend(
+                onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+                onnx_runtime_ep_cpu::CpuBackend::Generic,
+            ),
+        );
+        let provider = PluginExecutionProvider::new(
+            PathBuf::from("not-loaded-plugin.dylib"),
+            None,
+            "unknown",
+            "unknown",
+            cpu,
+        )
+        .unwrap();
+        let add = Node::new(NodeId(1), "Add", vec![], vec![]);
+        assert!(provider.create_node_run_state(&add, 13).unwrap().is_none());
+        let mut custom = Node::new(NodeId(2), "UnregisteredStatefulOp", vec![], vec![]);
+        custom.domain = "unknown.test".into();
+        assert!(provider.create_node_run_state(&custom, 1).is_err());
+        let mut forged = Node::new(NodeId(3), PLUGIN_FUSED_OP, vec![], vec![]);
+        forged.domain = PLUGIN_FUSED_DOMAIN.into();
+        forged
+            .attributes
+            .insert(FUSION_ID_ATTR.into(), Attribute::Int(0));
+        assert!(provider.create_node_run_state(&forged, 1).is_err());
+    }
 
     /// The fused operator must live in our domain, not someone else's.
     ///

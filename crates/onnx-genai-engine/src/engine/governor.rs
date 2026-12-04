@@ -63,6 +63,7 @@ pub(crate) fn resolve_native_decode_device(
                 library: bridge.lib,
                 registration_name: Some(bridge.registration_name),
                 provider_name: bridge.provider_name,
+                host_arenas: None,
             })?;
             log_resolved_native_decode_device(
                 &device,

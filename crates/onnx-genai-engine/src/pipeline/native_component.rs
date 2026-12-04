@@ -1157,7 +1157,15 @@ fn load_native_component(
             library,
             registration_name,
             provider_name,
+            host_arenas,
         } => {
+            if let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
+                cpu.as_ref(),
+                library,
+                *host_arenas,
+            )? {
+                builder = builder.execution_resources(Arc::new(resources));
+            }
             let ep = onnx_runtime_session::PluginExecutionProvider::new(
                 library.clone(),
                 registration_name.clone(),
@@ -2219,3 +2227,7 @@ mod mtp_execution_tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "native_plugin_arena_tests.rs"]
+mod native_plugin_arena_tests;

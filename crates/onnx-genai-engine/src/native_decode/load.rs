@@ -331,8 +331,8 @@ impl NativeDecodeSession {
             }
             builder = builder.execution_provider(Arc::clone(&cpu));
         }
-        // Plugin resource mode requires its explicit native arenas. Preserve
-        // its existing unscoped path until those scopes are prepared together.
+        // A Plugin installs an envelope only after all its explicit native
+        // arenas are prepared below; None retains its unscoped execution path.
 
         #[cfg(feature = "native-cuda")]
         if let NativeDecodeDevice::Cuda { index } = device {
@@ -353,8 +353,16 @@ impl NativeDecodeSession {
             library,
             registration_name,
             provider_name,
+            host_arenas,
         } = device
         {
+            if let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
+                cpu.as_ref(),
+                &library,
+                host_arenas,
+            )? {
+                builder = builder.execution_resources(Arc::new(resources));
+            }
             let ep = onnx_runtime_session::PluginExecutionProvider::new(
                 library,
                 registration_name,
@@ -634,8 +642,8 @@ impl NativeDecodeSession {
             }
             builder = builder.execution_provider(Arc::clone(&cpu));
         }
-        // Plugin resource mode requires its explicit native arenas. Preserve
-        // its existing unscoped path until those scopes are prepared together.
+        // A Plugin installs an envelope only after all its explicit native
+        // arenas are prepared below; None retains its unscoped execution path.
 
         #[cfg(feature = "native-cuda")]
         if let (NativeDecodeDevice::Cuda { index }, Some(governor)) = (&device, cuda_governor) {
@@ -663,8 +671,16 @@ impl NativeDecodeSession {
             library,
             registration_name,
             provider_name,
+            host_arenas,
         } = device
         {
+            if let Some(resources) = crate::native_decode_device::prepare_plugin_host_arenas(
+                cpu.as_ref(),
+                &library,
+                host_arenas,
+            )? {
+                builder = builder.execution_resources(Arc::new(resources));
+            }
             let ep = onnx_runtime_session::PluginExecutionProvider::new(
                 library,
                 registration_name,
