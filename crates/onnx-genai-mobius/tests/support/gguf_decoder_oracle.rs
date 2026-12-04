@@ -9,6 +9,8 @@ pub struct Fixture {
     pub head_dims: Vec<usize>,
     /// Independent scalar pairing; existing callers retain adjacent pairs.
     pub rotary_split_half: bool,
+    /// Independent structural oracle switch. Existing callers have no Q/K norms.
+    pub per_head_qk_norm: bool,
     pub weights: BTreeMap<String, Vec<f32>>,
     pub wire: Vec<wire::Tensor>,
 }
@@ -22,6 +24,7 @@ impl Fixture {
             vocab,
             head_dims,
             rotary_split_half: false,
+            per_head_qk_norm: false,
             weights: BTreeMap::new(),
             wire: vec![],
         };
@@ -110,6 +113,20 @@ impl Fixture {
                 let mut q = self.linear(&normalized, &format!("{stem}.attn_q.weight"), h);
                 let mut k = self.linear(&normalized, &format!("{stem}.attn_k.weight"), d);
                 let v = self.linear(&normalized, &format!("{stem}.attn_v.weight"), d);
+                if self.per_head_qk_norm {
+                    for (values, kind) in [(&mut q, "q"), (&mut k, "k")] {
+                        let scales = &self.weights[&format!("{stem}.attn_{kind}_norm.weight")];
+                        assert_eq!(scales.len(), d);
+                        for head in values.chunks_exact_mut(d) {
+                            let normalized = Self::norm(head);
+                            for ((value, unit), scale) in
+                                head.iter_mut().zip(normalized).zip(scales)
+                            {
+                                *value = unit * scale;
+                            }
+                        }
+                    }
+                }
                 for values in [&mut q, &mut k] {
                     for head in values.chunks_exact_mut(d) {
                         for pair in 0..d / 2 {

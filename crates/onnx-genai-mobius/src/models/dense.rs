@@ -38,8 +38,20 @@ pub struct DenseWeights {
     pub output: LinearWeights,
     pub rotary_factors: Option<String>,
 }
+/// Explicit per-head preprocessing of query/key projections, before RoPE.
+/// Scales refer to original source tensors, never transformed or inferred names.
+#[derive(Clone, Debug)]
+pub enum QueryKeyNorm {
+    None,
+    PerHeadRms {
+        query: String,
+        key: String,
+        epsilon: f32,
+    },
+}
 #[derive(Clone, Debug)]
 pub struct DenseLayerWeights {
+    pub query_key_norm: QueryKeyNorm,
     pub attention_norm: String,
     pub query: LinearWeights,
     pub key: LinearWeights,
@@ -283,6 +295,26 @@ pub fn resolve(
             width > 0 && width % 2 == 0 && k / kh == width && v / kh == width,
             "complete Q/K/V head widths must match and be positive/even",
         )?;
+        if let QueryKeyNorm::PerHeadRms {
+            query,
+            key,
+            epsilon,
+        } = &w.query_key_norm
+        {
+            require(
+                "query/key norm epsilon",
+                epsilon.is_finite() && *epsilon > 0.,
+                "per-head RMS epsilon must be finite and positive",
+            )?;
+            for role in [query, key] {
+                require(
+                    role,
+                    shape(&def.tensors, role)? == [width],
+                    "per-head query/key RMS scale must have exactly one value per head feature",
+                )?;
+                used.insert(role.clone());
+            }
+        }
         require(
             "rotary width",
             layer.rotary_width.is_none_or(|n| n == width),
@@ -500,7 +532,19 @@ pub fn build(
     let inline_bytes = config.layers.iter().try_fold(12usize, |total, layer| {
         (layer.head_width / 2)
             .checked_mul(4)
-            .and_then(|bytes| total.checked_add(bytes))
+            .and_then(|bytes| {
+                let shapes = if matches!(
+                    layer.weights.query_key_norm,
+                    QueryKeyNorm::PerHeadRms { .. }
+                ) {
+                    112
+                } else {
+                    0
+                };
+                bytes
+                    .checked_add(shapes)
+                    .and_then(|bytes| total.checked_add(bytes))
+            })
             .ok_or_else(|| invalid("rotary constants", "numeric scratch size overflows"))
     })?;
     require(
@@ -696,9 +740,69 @@ pub fn build(
             )?;
         }
         for (kind, heads) in [("q", l.query_heads), ("k", l.kv_heads)] {
+            let rotary_input = if let QueryKeyNorm::PerHeadRms {
+                query,
+                key,
+                epsilon,
+            } = &l.weights.query_key_norm
+            {
+                let scale = if kind == "q" { query } else { key };
+                let heads_shape = name(&format!("{kind}.heads_shape"));
+                b.constant(
+                    &heads_shape,
+                    DataType::Int64,
+                    vec![4],
+                    [0i64, 0, heads as i64, l.head_width as i64]
+                        .into_iter()
+                        .flat_map(i64::to_le_bytes)
+                        .collect(),
+                )?;
+                let shaped = name(&format!("{kind}.heads"));
+                let head_shape = vec![batch, tokens, heads.into(), l.head_width.into()];
+                b.op(
+                    "Reshape",
+                    &[&name(kind), &heads_shape],
+                    &[(&shaped, DataType::Float32, head_shape.clone())],
+                    vec![],
+                )?;
+                let normalized = name(&format!("{kind}.head_norm"));
+                b.op(
+                    "RMSNormalization",
+                    &[&shaped, &wref(config, scale)],
+                    &[(&normalized, DataType::Float32, head_shape)],
+                    vec![
+                        ("axis", Attribute::Int(-1)),
+                        ("epsilon", Attribute::Float(*epsilon)),
+                    ],
+                )?;
+                let flat_shape = name(&format!("{kind}.flat_shape"));
+                b.constant(
+                    &flat_shape,
+                    DataType::Int64,
+                    vec![3],
+                    [0i64, 0, (heads * l.head_width) as i64]
+                        .into_iter()
+                        .flat_map(i64::to_le_bytes)
+                        .collect(),
+                )?;
+                let flat = name(&format!("{kind}.head_norm_flat"));
+                b.op(
+                    "Reshape",
+                    &[&normalized, &flat_shape],
+                    &[(
+                        &flat,
+                        DataType::Float32,
+                        vec![batch, tokens, (heads * l.head_width).into()],
+                    )],
+                    vec![],
+                )?;
+                flat
+            } else {
+                name(kind)
+            };
             b.op(
                 "RotaryEmbedding",
-                &[&name(kind), &name("cos"), &name("sin")],
+                &[&rotary_input, &name("cos"), &name("sin")],
                 &[(
                     &name(&format!("{kind}.rotated")),
                     DataType::Float32,
@@ -955,6 +1059,7 @@ mod tests {
         let output_norm = tensor(&mut tensors, "final scale", &[16]);
         let output = projection(&mut tensors, "language projection", 7, 16);
         let w = DenseLayerWeights {
+            query_key_norm: QueryKeyNorm::None,
             attention_norm: tensor(&mut tensors, "attention scale", &[16]),
             query: projection(&mut tensors, "query matrix", 16, 16),
             key: projection(&mut tensors, "key matrix", 8, 16),

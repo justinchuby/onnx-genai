@@ -2,7 +2,7 @@
 //! roles and SafeTensors. This is not a complete Hugging Face input frontend.
 use onnx_genai_mobius::models::dense::{
     self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights, LinearWeights,
-    TensorBinding,
+    QueryKeyNorm, TensorBinding,
 };
 use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::{KeyedWeightFile, safetensors_index};
@@ -90,6 +90,7 @@ fn definition(
             declared_value_width: Some(width),
             declared_feed_forward: Some(2 * fixture.hidden),
             weights: DenseLayerWeights {
+                query_key_norm: QueryKeyNorm::None,
                 attention_norm: roles[&key("attn_norm")].clone(),
                 feed_forward_norm: roles[&key("ffn_norm")].clone(),
                 query: projection(roles, &key("attn_q")),

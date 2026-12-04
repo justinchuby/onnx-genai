@@ -14,11 +14,11 @@ conversion does not copy model weights or emit an ONNX file.
 
 The current GGUF routes are bounded full-causal dense profiles: LLAMA uses full
 adjacent-pair RoPE; Qwen2 uses full split-half RoPE and actual optional Q/K/V
-bias tensors. Both share RMSNorm/SwiGLU, split projections, GQA, per-layer
+bias tensors. Qwen3 adds actual per-head Q/K RMS normalization before full
+split-half RoPE. These profiles share RMSNorm/SwiGLU, split projections, GQA, per-layer
 geometry, tied output weights and declared F32/F16/BF16 KV storage.
 Packed weights retain their physical encoding for Native operators. Unsupported
-architecture, source fields and tensor semantics fail explicitly. Qwen3 is a
-source-only candidate, not a supported frontend. Other GGUF architectures,
+architecture, source fields and tensor semantics fail explicitly. Other GGUF architectures,
 mmproj components and additional input frontends remain work.
 
 The previous `graph_recipe` implementation is a transitional regression oracle.
@@ -35,6 +35,12 @@ GGUF also has independently executed Python Mobius/NumPy references; see
 read-only source/no-Disk loading and real-forward cancellation with owner-local
 rollback and healthy retry. These are small authored CPU cohorts, not arbitrary
 real-weight, CLI, device or complete-family acceptance.
+
+Qwen3 has separate full-output Native scalar/Q4 tests, a same-original-GGUF
+Python/NumPy comparison and public Engine owner/cancellation acceptance. Its
+[provenance](tests/fixtures/QWEN3_PROVENANCE.md) distinguishes the exported
+primitive fixture with biases from the separate bias-free Engine fixture.
+Neither is evidence of arbitrary Qwen3-family, CLI or device parity.
 
 The SafeTensors case supplies its structural definition explicitly; automated
 checkpoint configuration import is separate work.

@@ -46,7 +46,7 @@ standard or a limit on the port's scope.
 | LLAMA dense decoder | Direct typed IR: causal RMSNorm, full adjacent-pair RoPE, SwiGLU and GQA; declared geometry, optional bias/tied output, supported scale/frequency factors and source storage remain validated |
 | Shared dense topology | Also exercised with arbitrary semantic bindings and SafeTensors; this demonstrates format-independent topology, not a completed Hugging Face frontend |
 | Qwen2 dense decoder | Bounded full-causal split-half RoPE, actual optional Q/K/V biases and shared RMSNorm/SwiGLU/GQA; explicit field/tensor closure, original keyed backing, F32/representative Q4 weights and F32/F16/BF16 KV numeric acceptance |
-| Qwen3 | Source-only candidate; not supported or runtime-accepted by this revision |
+| Qwen3 dense decoder | Bounded full-causal split-half profile with actual per-head Q/K RMS scales before RoPE, GQA and explicit field/tensor closure; full Native outputs, same-GGUF Python/NumPy comparison and separate Engine cancellation/read-only/no-Disk acceptance |
 | mmproj and other companion components | Not implemented by the current Rust builder |
 | Other architectures/variants | Remaining work; no LLAMA fallback or family-name alias constitutes support |
 
@@ -67,8 +67,19 @@ cancellation after actual forward, followed by healthy retry. This does not
 claim Qwen2 CLI acceptance.
 
 Their small numerical fixtures do not establish real-weight parity for every
-LLAMA/Qwen2 variant or every quantization format. Unsupported architecture fields and
+LLAMA/Qwen2/Qwen3 variant or every quantization format. Unsupported architecture fields and
 state/topology variants must continue to fail explicitly.
+
+Qwen3's [Native primitive tests](../../crates/onnx-genai-mobius/tests/qwen3_native.rs)
+exercise F32/representative Q4 and F32/F16/BF16 KV, including actual execution of
+a structurally valid wrong-no-QK-normalization graph that must disagree. The
+[same-GGUF Python/NumPy provenance](../../crates/onnx-genai-mobius/tests/fixtures/QWEN3_PROVENANCE.md)
+records the exported source identity, all logits/hidden/KV arrays and scope.
+The bias-bearing primitive fixture and bias-free public Engine fixture are
+separate artifacts; do not transfer a same-byte claim between them. Public
+Engine tests cover real-forward cancellation and owner-local healthy retry,
+not CLI/device/complete-family parity. MoE, other state/rope layouts and mmproj
+remain separate capabilities.
 
 ## Reproducible source anchors
 

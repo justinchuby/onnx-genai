@@ -43,7 +43,7 @@ Verify local Mobius revision a311ab3f00462ad49c1f57228b145c5851fe369e before exe
 Source attribution: Python Mobius, Microsoft Corporation, MIT, above revision;
 pinned llama.cpp b12974 qwen2.cpp and llama_model_rope_type NEOX declarations.
 This extends the split-QKV dense Qwen2 profile only. Fused projections, sliding
-attention, unsupported rope variants, Qwen3 QK normalization and the rest of the
+attention, unsupported rope/normalization variants and the rest of the
 full architecture inventory (148 canonical Python registry routes plus 6 aliases; 185 canonical primary b12974 names, all revision-specific) remain explicit later work, not name aliases.
 
 ## Explicit FFN geometry correction (r3)
@@ -66,3 +66,7 @@ writers now explicitly encode qwen2.rope.freq_base F32=10000; all matrices remai
 unchanged. The subsequent actual Python run passed, confirming this activation difference. The separate
 Engine fixture intentionally retains the absent fact to test Rust's real GGUF
 default. Neither prior failed attempt is relabeled as numeric acceptance.
+
+The separately accepted bounded Qwen3 per-head Q/K RMS profile has its own
+[provenance](QWEN3_PROVENANCE.md); Qwen2's same-source results do not establish
+Qwen3 numerics or broader architecture support.

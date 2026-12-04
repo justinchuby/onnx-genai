@@ -3,7 +3,7 @@
 //! No graph operation construction lives in this input frontend.
 use crate::models::dense::{
     self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights, LinearWeights,
-    ResolvedDenseModel, RotaryLayout, TensorBinding,
+    QueryKeyNorm, ResolvedDenseModel, RotaryLayout, TensorBinding,
 };
 use crate::{MobiusError, Result};
 use onnx_runtime_ir::DataType;
@@ -139,18 +139,20 @@ fn validate_dense_fact_closure(index: &GgufIndex<'_>, namespace: &str) -> Result
 pub(super) enum DenseProfile {
     Llama,
     Qwen2,
+    Qwen3,
 }
 impl DenseProfile {
     fn namespace(self) -> &'static str {
         match self {
             Self::Llama => "llama",
             Self::Qwen2 => "qwen2",
+            Self::Qwen3 => "qwen3",
         }
     }
     fn rotary_layout(self) -> RotaryLayout {
         match self {
             Self::Llama => RotaryLayout::AdjacentPairs,
-            Self::Qwen2 => RotaryLayout::SplitHalves,
+            Self::Qwen2 | Self::Qwen3 => RotaryLayout::SplitHalves,
         }
     }
 }
@@ -286,6 +288,15 @@ pub(super) fn resolve_dense(
                 count,
             )?,
             weights: DenseLayerWeights {
+                query_key_norm: match profile {
+                    DenseProfile::Qwen3 => QueryKeyNorm::PerHeadRms {
+                        query: format!("{stem}.attn_q_norm.weight"),
+                        key: format!("{stem}.attn_k_norm.weight"),
+                        epsilon: number(index, &key("attention.layer_norm_rms_epsilon"), None)?
+                            as f32,
+                    },
+                    DenseProfile::Llama | DenseProfile::Qwen2 => QueryKeyNorm::None,
+                },
                 attention_norm: format!("{stem}.attn_norm.weight"),
                 feed_forward_norm: format!("{stem}.ffn_norm.weight"),
                 query: projection(&tensors, &format!("{stem}.attn_q")),
@@ -587,6 +598,101 @@ mod tests {
             .metadata
             .insert("llama.embedding_length", M::Uint32(16));
         assert!(resolve_dense(&index, DenseProfile::Qwen2, DataType::Float32, 4, 64).is_err());
+        Ok(())
+    }
+    #[test]
+    fn qwen3_requires_both_actual_per_head_scales_and_owns_its_namespace() -> Result<()> {
+        let mut index = fixture(false, true);
+        index.metadata = BTreeMap::from([
+            ("general.architecture", M::String("qwen3")),
+            ("qwen3.block_count", M::Uint32(1)),
+            ("qwen3.embedding_length", M::Uint32(16)),
+            ("qwen3.context_length", M::Uint32(64)),
+            ("qwen3.attention.head_count", M::Uint32(4)),
+            ("qwen3.attention.head_count_kv", M::Uint32(2)),
+            ("qwen3.attention.layer_norm_rms_epsilon", M::Float32(1e-5)),
+        ]);
+        let scale = || GgufTensorMetadata {
+            storage: KeyedTensorMetadata {
+                dtype: DataType::Float32,
+                shape: vec![4],
+                offset: 0,
+                bytes: 16,
+            },
+            packed_format: None,
+            decoded_shape: None,
+        };
+        assert!(
+            resolve_dense(&index, DenseProfile::Qwen3, DataType::Float32, 4, 64)
+                .unwrap_err()
+                .to_string()
+                .contains("attn_q_norm.weight")
+        );
+        index
+            .tensors
+            .insert("blk.0.attn_q_norm.weight".into(), scale());
+        assert!(
+            resolve_dense(&index, DenseProfile::Qwen3, DataType::Float32, 4, 64)
+                .unwrap_err()
+                .to_string()
+                .contains("attn_k_norm.weight")
+        );
+        index
+            .tensors
+            .insert("blk.0.attn_k_norm.weight".into(), scale());
+        let model = dense::build(
+            &resolve_dense(&index, DenseProfile::Qwen3, DataType::Float32, 4, 64)?,
+            1024,
+            4096,
+        )?;
+        for role in ["blk.0.attn_q_norm.weight", "blk.0.attn_k_norm.weight"] {
+            assert!(model.source_bindings.iter().any(|t| t.name == role));
+        }
+        for node in model
+            .graph
+            .nodes
+            .values()
+            .filter(|n| n.op_type == "RotaryEmbedding")
+        {
+            let input = node.inputs[0].unwrap();
+            assert!(
+                model
+                    .graph
+                    .values
+                    .get(input)
+                    .unwrap()
+                    .name
+                    .as_deref()
+                    .unwrap()
+                    .ends_with(".head_norm_flat")
+            );
+            assert!(matches!(node.attributes["interleaved"], Attribute::Int(0)));
+        }
+        index
+            .tensors
+            .get_mut("blk.0.attn_k_norm.weight")
+            .unwrap()
+            .storage
+            .shape = vec![8];
+        let error =
+            resolve_dense(&index, DenseProfile::Qwen3, DataType::Float32, 4, 64).unwrap_err();
+        assert!(error.to_string().contains("per-head query/key RMS"));
+        index
+            .tensors
+            .insert("blk.0.attn_k_norm.weight".into(), scale());
+        assert!(resolve_dense(&index, DenseProfile::Qwen3, DataType::Float32, 4, 64).is_ok());
+        assert!(resolve_dense(&index, DenseProfile::Qwen2, DataType::Float32, 4, 64).is_err());
+        index
+            .metadata
+            .insert("qwen3.attention.logit_softcap", M::Float32(30.));
+        assert!(
+            resolve_dense(&index, DenseProfile::Qwen3, DataType::Float32, 4, 64)
+                .unwrap_err()
+                .to_string()
+                .contains("qwen3.attention.logit_softcap")
+        );
+        index.metadata.remove("qwen3.attention.logit_softcap");
+        assert!(resolve_dense(&index, DenseProfile::Qwen3, DataType::Float32, 4, 64).is_ok());
         Ok(())
     }
 }
