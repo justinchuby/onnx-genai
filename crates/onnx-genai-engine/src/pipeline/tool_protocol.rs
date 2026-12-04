@@ -142,54 +142,14 @@ pub struct StagedOutputCheckpoint {
     terminal: Option<Vec<ToolCall>>,
 }
 
-enum ToolArgumentGrammar {
-    NoInstances,
-    Compiled { selector: String },
-}
-struct ToolArgumentCursors(
-    std::collections::BTreeMap<String, ToolArgumentGrammar>,
-    Option<crate::byte_grammar::GrammarByteCursor>,
-    usize,
-);
-impl ToolArgumentCursors {
-    fn preview(
-        &self,
-        name: &str,
-        arguments: &str,
-    ) -> anyhow::Result<Option<crate::byte_grammar::GrammarCandidate>> {
-        anyhow::ensure!(
-            arguments.len() <= self.2,
-            "tool {name:?} argument spelling contains {} bytes, exceeding the {}-byte argument limit; shorten arguments or increase max_constraint_bytes",
-            arguments.len(),
-            self.2
-        );
-        match self.0.get(name) {
-            Some(ToolArgumentGrammar::Compiled { selector }) => {
-                let cursor = self.1.as_ref().ok_or_else(|| anyhow::anyhow!(
-                    "admitted tool {name:?} has no compiled parameter catalog; rebuild request admission"))?;
-                cursor
-                    .preview_selected_json_root(selector, arguments)
-                    .map(Some)
-            }
-            Some(ToolArgumentGrammar::NoInstances) | None => Ok(None),
-        }
-    }
-}
-impl std::fmt::Debug for ToolArgumentCursors {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ToolArgumentCursors")
-            .field("functions", &self.0.keys().collect::<Vec<_>>())
-            .finish()
-    }
-}
-
 /// Shared-protocol observer owned by a generation host while its turn is
 /// provisional.
 #[derive(Debug, Clone)]
 pub struct ToolCallStagedOutputObserver {
     protocol: ToolProtocol,
     policy: ToolCallPolicy,
-    argument_cursors: Option<std::sync::Arc<ToolArgumentCursors>>,
+    text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
+    argument_cursors: Option<std::sync::Arc<crate::tool_catalog::PreparedToolArgumentCatalog>>,
     tokens: Vec<TokenId>,
     text: String,
     raw: Vec<u8>,
@@ -212,6 +172,7 @@ impl ToolCallStagedOutputObserver {
         Self {
             protocol,
             policy,
+            text_execution: None,
             argument_cursors: None,
             tokens: Vec::new(),
             text: String::new(),
@@ -226,74 +187,36 @@ impl ToolCallStagedOutputObserver {
         }
     }
 
-    /// Cold compilation precedes prefix observation and any model execution.
-    /// Documents remain independent roots. `max_argument_bytes` limits each
-    /// observed argument spelling; unrelated offered tools must not change it.
-    /// Backend parser limits govern compilation separately. This text bound
-    /// does not describe aggregate compiler allocation or Host residency.
-    pub fn compile_parameter_schemas(mut self, max_argument_bytes: usize) -> anyhow::Result<Self> {
-        if let Some(schemas) = self.policy.parameter_schemas() {
-            anyhow::ensure!(
-                !schemas.is_empty(),
-                "tool parameter catalog must contain an offered function"
-            );
-            anyhow::ensure!(
-                max_argument_bytes > 0,
-                "tool argument byte limit must be positive; increase max_constraint_bytes"
-            );
-            let documents = schemas.values().cloned().collect::<Vec<_>>();
-            let (cursor, statuses) = crate::byte_grammar::GrammarByteCursor::json_schema_catalog(
-                &documents,
-                max_argument_bytes,
-            )
-            .map_err(|error| {
-                error.context("compile offered tool parameter catalog before generation")
-            })?;
-            anyhow::ensure!(
-                statuses.len() == schemas.len(),
-                "offered tool catalog root count changed during compilation"
-            );
-            let compiled: std::collections::BTreeMap<String, ToolArgumentGrammar> = schemas
-                .keys()
-                .enumerate()
-                .zip(statuses)
-                .map(|((index, name), status)| {
-                    let root = match status {
-                        onnx_genai_llguidance::api::GrammarRootStatus::Compiled => {
-                            ToolArgumentGrammar::Compiled {
-                                selector: format!("selector_{index}:"),
-                            }
-                        }
-                        onnx_genai_llguidance::api::GrammarRootStatus::NoInstances => {
-                            ToolArgumentGrammar::NoInstances
-                        }
-                    };
-                    (name.clone(), root)
-                })
-                .collect();
-            // Reject a forced selection with no admitted language before any
-            // observation or model execution. Auto still permits ordinary text.
-            match self.policy.requirement() {
-                ToolCallPolicy::Required => anyhow::ensure!(
-                    cursor.is_some(),
-                    "required tool-call policy has no usable parameter schema: every offered tool is compiler-proven empty; repair a parameter schema or allow automatic tool choice"
-                ),
-                ToolCallPolicy::Specific { function } => anyhow::ensure!(
-                    matches!(
-                        compiled.get(function),
-                        Some(ToolArgumentGrammar::Compiled { .. })
-                    ),
-                    "specific tool {function:?} is absent or its parameter schema is compiler-proven empty; offer a satisfiable schema or choose another tool"
-                ),
-                _ => {}
-            }
-            self.argument_cursors = Some(std::sync::Arc::new(ToolArgumentCursors(
-                compiled,
-                cursor,
-                max_argument_bytes,
-            )));
+    /// Consume the actual request's already prepared graph, never compile a second one.
+    pub(crate) fn bind_parameter_catalog(
+        mut self,
+        execution: Option<&std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
+    ) -> anyhow::Result<Self> {
+        if self.policy.parameter_schemas().is_some() {
+            let execution = execution.ok_or_else(|| anyhow::anyhow!("tool argument observer requires the actual request text execution owner; prepare its catalog before constructing the observer"))?;
+            let catalog = execution.prepared_tool_catalog()?;
+            catalog.validate_requirement(&self.policy)?;
+            self.argument_cursors = Some(catalog);
         }
+        self.text_execution = execution.cloned();
         Ok(self)
+    }
+
+    #[cfg(test)]
+    fn prepare_test_catalog(self, max_argument_bytes: usize) -> anyhow::Result<Self> {
+        let scope = crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024);
+        let options = crate::GenerateOptions {
+            max_constraint_bytes: max_argument_bytes,
+            ..Default::default()
+        };
+        let execution = crate::text_execution::PreparedTextExecution::prepare(
+            None,
+            None,
+            options.text_resources()?,
+            &scope,
+        )?;
+        execution.prepare_tool_catalog(&options, &self.policy)?;
+        self.bind_parameter_catalog(Some(&execution))
     }
 
     /// Apply an already validated response channel definition before observation
@@ -306,6 +229,7 @@ impl ToolCallStagedOutputObserver {
         projection: crate::response_template::ResponseProjection,
         tokenizer: Option<&Tokenizer>,
     ) -> Result<Self, StagedOutputObservationError> {
+        let _execution = self.text_execution.as_ref().map(|owner| owner.enter());
         self.require_parameter_admission()?;
         if !self.raw.is_empty()
             || !self.tokens.is_empty()
@@ -434,6 +358,7 @@ impl ToolCallStagedOutputObserver {
         &mut self,
         chunk: &str,
     ) -> Result<StagedOutputObservation, StagedOutputObservationError> {
+        let _execution = self.text_execution.as_ref().map(|owner| owner.enter());
         self.require_parameter_admission()?;
         if self.projection.is_some() && matches!(self.input, ProjectedInput::Tokens) {
             return Err(self.projection_error(anyhow::anyhow!("cannot mix text and token observation in one projected turn; use one input representation")));
@@ -462,6 +387,7 @@ impl ToolCallStagedOutputObserver {
         tokenizer: &Tokenizer,
         tokens: &[TokenId],
     ) -> Result<StagedOutputObservation, StagedOutputObservationError> {
+        let _execution = self.text_execution.as_ref().map(|owner| owner.enter());
         self.require_parameter_admission()?;
         if self.projection.is_some() && matches!(self.input, ProjectedInput::Text) {
             return Err(self.projection_error(anyhow::anyhow!("cannot mix text and token observation in one projected turn; use one input representation")));
@@ -493,6 +419,7 @@ impl ToolCallStagedOutputObserver {
         &mut self,
         boundary: &'static str,
     ) -> Result<StagedOutputObservation, StagedOutputObservationError> {
+        let _execution = self.text_execution.as_ref().map(|owner| owner.enter());
         self.require_parameter_admission()?;
         if matches!(self.input, ProjectedInput::Tokens) && self.projection.is_some() {
             self.raw = self
@@ -647,7 +574,7 @@ impl ToolCallStagedOutputObserver {
 
     fn require_parameter_admission(&self) -> Result<(), StagedOutputObservationError> {
         if self.policy.parameter_schemas().is_some() && self.argument_cursors.is_none() {
-            return Err(self.argument_error("parameter schemas have not been compiled at cold admission; call compile_parameter_schemas before observing or executing a generation".into()));
+            return Err(self.argument_error("parameter schemas have not been compiled at cold admission; bind the prepared request catalog before observing or executing a generation".into()));
         }
         Ok(())
     }
@@ -759,6 +686,29 @@ impl ToolCallStagedOutputObserver {
 
 #[cfg(test)]
 mod tests {
+    fn admit_projection_for_test(
+        mut projection: crate::response_template::ResponseProjection,
+        tokenizer: Option<&Tokenizer>,
+    ) -> anyhow::Result<(
+        crate::response_template::ResponseProjection,
+        std::sync::Arc<crate::text_execution::PreparedTextExecution>,
+    )> {
+        let scope = crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024);
+        let options = crate::GenerateOptions {
+            max_constraint_bytes: projection.max_bytes(),
+            ..Default::default()
+        };
+        let resources = options.text_resources()?;
+        let execution = crate::text_execution::PreparedTextExecution::prepare(
+            Some(projection.template().clone()),
+            tokenizer,
+            resources,
+            &scope,
+        )?;
+        projection.prepare_request(tokenizer, resources, &scope, execution.clone())?;
+        Ok((projection, execution))
+    }
+
     use super::*;
     use std::path::Path;
 
@@ -785,11 +735,14 @@ mod tests {
             None,
         )
         .unwrap();
+        let (projection, execution) = admit_projection_for_test(projection, None).unwrap();
         ToolCallStagedOutputObserver::new(
             protocol("tagged-json"),
             ToolCallPolicy::Auto,
             Default::default(),
         )
+        .bind_parameter_catalog(Some(&execution))
+        .unwrap()
         .with_projection(projection, None)
         .unwrap()
     }
@@ -852,11 +805,26 @@ mod tests {
             Some(&tokenizer),
         )
         .unwrap();
+        let pending = ToolCallStagedOutputObserver::new(
+            protocol("tagged-json"),
+            ToolCallPolicy::Auto,
+            Default::default(),
+        )
+        .with_projection(projection.clone(), Some(&tokenizer))
+        .unwrap_err();
+        assert!(
+            format!("{pending:#}").contains("pending actual Engine request admission"),
+            "{pending:#}"
+        );
+        let (projection, execution) =
+            admit_projection_for_test(projection, Some(&tokenizer)).unwrap();
         let mut observer = ToolCallStagedOutputObserver::new(
             protocol("tagged-json"),
             ToolCallPolicy::Auto,
             Default::default(),
         )
+        .bind_parameter_catalog(Some(&execution))
+        .unwrap()
         .with_projection(projection, Some(&tokenizer))
         .unwrap();
         assert_eq!(
@@ -947,11 +915,15 @@ mod tests {
                     Some(&tokenizer),
                 )
                 .unwrap();
+                let (projection, execution) =
+                    admit_projection_for_test(projection, Some(&tokenizer)).unwrap();
                 let mut observer = ToolCallStagedOutputObserver::new(
                     protocol("tagged-json"),
                     ToolCallPolicy::Auto,
                     Default::default(),
                 )
+                .bind_parameter_catalog(Some(&execution))
+                .unwrap()
                 .with_projection(projection, Some(&tokenizer))
                 .unwrap();
                 let observed = observer.observe_tokens(&tokenizer, &[7]).unwrap();
@@ -1001,13 +973,14 @@ mod tests {
             &serde_json::json!({"start_anchor":"A","fields":{"content":{"open":"x"}}}),
         )
         .unwrap();
-        let error = crate::response_template::ResponseProjection::resolve(
+        let pending = crate::response_template::ResponseProjection::resolve(
             broken_frame,
             "A".to_owned(),
             4096,
             Some(&tokenizer),
         )
-        .unwrap_err();
+        .unwrap();
+        let error = admit_projection_for_test(pending, Some(&tokenizer)).unwrap_err();
         assert!(
             format!("{error:#}").contains("tokenizer.decoder"),
             "{error:#}"
@@ -1034,11 +1007,15 @@ mod tests {
             Some(&tokenizer),
         )
         .unwrap();
+        let (projection, execution) =
+            admit_projection_for_test(projection, Some(&tokenizer)).unwrap();
         let mut observer = ToolCallStagedOutputObserver::new(
             protocol("tagged-json"),
             ToolCallPolicy::Auto,
             Default::default(),
         )
+        .bind_parameter_catalog(Some(&execution))
+        .unwrap()
         .with_projection(projection.clone(), Some(&tokenizer))
         .unwrap();
         let error = observer.observe_tokens(&tokenizer, &[4]).unwrap_err();
@@ -1429,7 +1406,7 @@ mod tests {
             policy,
             Default::default(),
         )
-        .compile_parameter_schemas(32768)
+        .prepare_test_catalog(32768)
         .unwrap();
         let before = format!("{:?}", observer.checkpoint());
         observer.begin_turn();
@@ -1480,7 +1457,7 @@ mod tests {
                 policy,
                 std::collections::BTreeSet::new(),
             )
-            .compile_parameter_schemas(32)
+            .prepare_test_catalog(32)
             .unwrap();
             assert!(matches!(
                 observer.observe_text(&output),
@@ -1503,7 +1480,7 @@ mod tests {
             ToolCallPolicy::Required.with_parameter_schemas(schemas),
             Default::default(),
         )
-        .compile_parameter_schemas(128)
+        .prepare_test_catalog(128)
         .unwrap_err();
         assert!(
             error.is::<onnx_genai_llguidance::RootObjectKeyPolicyError>(),
@@ -1528,7 +1505,7 @@ mod tests {
                 requirement.with_parameter_schemas(schemas.clone()),
                 Default::default(),
             )
-            .compile_parameter_schemas(128);
+            .prepare_test_catalog(128);
             assert!(
                 result
                     .unwrap_err()
@@ -1546,7 +1523,7 @@ mod tests {
                 ToolCallPolicy::Required.with_parameter_schemas(schemas),
                 Default::default(),
             )
-            .compile_parameter_schemas(128)
+            .prepare_test_catalog(128)
             .is_ok()
         );
     }
@@ -1575,7 +1552,7 @@ mod tests {
             policy,
             Default::default(),
         )
-        .compile_parameter_schemas(16384)
+        .prepare_test_catalog(16384)
         .unwrap();
         compiled.observe_text("ordinary response").unwrap();
         assert_eq!(

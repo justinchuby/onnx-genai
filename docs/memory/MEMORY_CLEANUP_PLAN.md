@@ -242,10 +242,13 @@ Y only after all bodies succeed. Its gathered inputs, tile outputs, contribution
 and target Host scratch share one operation loan; the expert loop adds no Host
 quota checkout. This does not govern a plugin's internal device allocator.
 
-Softmax-first routed MoE already fuses GroupedMatMul and reuses decoded expert
-blocks, but its private grouping path does not yet expose the shared consumed
-route snapshot or an expert-program exporter. Generalize those boundaries while
-preserving that source pattern's probabilities, Exp/SIMD tail and slot order.
+Softmax-first routed MoE fuses GroupedMatMul and reuses decoded expert blocks.
+Its native `RoutedProgram` now exposes and consumes the same immutable route
+snapshot, with every original probability and occurrence preserved. All first
+projections precede one complete activation phase, followed by down projections
+and original-slot reduction. A complete expert-program exporter and Session
+expert-region catalog integration remain separate work; smaller per-expert Exp
+arrays cannot silently replace the source CPU implementation's length choice.
 Dynamic placement must reuse complete provider-local bodies and existing
 transfer/compute fences, rather than acquire an exact-set guard and then reroute
 inside an unrelated kernel. Admit physical Host/device storage coarsely and

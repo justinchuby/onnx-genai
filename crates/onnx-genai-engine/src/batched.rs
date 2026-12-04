@@ -464,9 +464,19 @@ impl<'a> ContinuousBatchManager<'a> {
             .prepare_text_execution(
                 Some(self.tokenizer),
                 &self.allocation_scope,
-                crate::text_execution::TextExecutionDemand::IfProjected,
+                if matches!(
+                    options.constraint,
+                    Some(crate::GenerateConstraint::LarkCatalog { .. })
+                ) {
+                    crate::text_execution::TextExecutionDemand::Required
+                } else {
+                    crate::text_execution::TextExecutionDemand::IfProjected
+                },
             )
             .map_err(crate::ProcessorConfigurationError::classify)?;
+        if let Some(execution) = &text_execution {
+            execution.prepare_tool_catalog(&options, &crate::ToolCallPolicy::Disabled)?;
+        }
         let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
             self.tokenizer,
             &options,
@@ -481,6 +491,7 @@ impl<'a> ContinuousBatchManager<'a> {
             preparation.clone(),
             self.allocation_scope.clone(),
             Some(self.vocabulary),
+            text_execution.clone(),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
         chain.bind_publication_preparation(preparation)?;

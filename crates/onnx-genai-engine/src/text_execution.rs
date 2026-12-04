@@ -17,6 +17,7 @@ pub(crate) enum TextExecutionDemand {
 pub struct PreparedTextExecution {
     // Private fresh index columns retire before their original providers. They
     // are never exposed as model/source memory or a published output buffer.
+    tool_catalog: std::sync::Mutex<Option<Arc<crate::tool_catalog::PreparedToolArgumentCatalog>>>,
     imports: Arc<crate::regex_program::ProgramImports>,
     template: Option<Arc<ResponseTemplate>>,
     budget: Arc<ExecutionBudget>,
@@ -73,12 +74,30 @@ impl PreparedTextExecution {
             "prepare one actual response/tokenizer import authority before request admission",
         )?;
         Ok(Arc::new(Self {
+            tool_catalog: std::sync::Mutex::new(None),
             imports: Arc::new(imports),
             template,
             budget,
             scope: scope.clone(),
             resources,
         }))
+    }
+    pub(crate) fn tool_catalog_cache(
+        &self,
+    ) -> &std::sync::Mutex<Option<Arc<crate::tool_catalog::PreparedToolArgumentCatalog>>> {
+        &self.tool_catalog
+    }
+    pub(crate) fn prepare_tool_catalog(
+        &self,
+        options: &crate::GenerateOptions,
+        policy: &crate::ToolCallPolicy,
+    ) -> anyhow::Result<Option<Arc<crate::tool_catalog::PreparedToolArgumentCatalog>>> {
+        crate::tool_catalog::PreparedToolArgumentCatalog::prepare(self, options, policy)
+    }
+    pub(crate) fn prepared_tool_catalog(
+        &self,
+    ) -> anyhow::Result<Arc<crate::tool_catalog::PreparedToolArgumentCatalog>> {
+        self.tool_catalog.lock().map_err(|_| anyhow::anyhow!("tool catalog preparation interrupted; prepare a new request"))?.clone().context("tool catalog was not prepared before the processor/observer; admit the request once before generation")
     }
     pub(crate) fn validate_template(&self, template: &Arc<ResponseTemplate>) -> anyhow::Result<()> {
         ensure!(

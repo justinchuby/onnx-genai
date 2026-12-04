@@ -578,6 +578,8 @@ struct CandidateTreeWorkflowHost<'a> {
     token_text: Option<crate::TokenTextFragments>,
     result_tokens: crate::TokenIds,
     allocation_scope: crate::ProcessorAllocationScope,
+    publication_preparation:
+        Option<std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
     replay_callbacks: bool,
     commit_started: bool,
     loop_stop: Option<super::GenerationStopReason>,
@@ -1078,7 +1080,10 @@ impl super::workflow::WorkflowNodeHost for CandidateTreeWorkflowHost<'_> {
                 tokenizer,
                 &self.authoritative_tokens,
                 self.options,
-                crate::publication_decoder::PublicationContext::scoped(&self.allocation_scope),
+                crate::publication_decoder::PublicationContext {
+                    scope: &self.allocation_scope,
+                    prepared: self.publication_preparation.as_ref(),
+                },
             )?,
             None => crate::Utf8Text::empty(),
         };
@@ -1087,7 +1092,10 @@ impl super::workflow::WorkflowNodeHost for CandidateTreeWorkflowHost<'_> {
                 self.tokenizer,
                 self.result_tokens.clone(),
                 &self.options.effective_preserved_tokens(),
-                crate::publication_decoder::PublicationContext::scoped(&self.allocation_scope),
+                crate::publication_decoder::PublicationContext {
+                    scope: &self.allocation_scope,
+                    prepared: self.publication_preparation.as_ref(),
+                },
             )?);
         }
         self.finalize_staged_output("candidate-tree semantic commit")?;
@@ -1677,6 +1685,7 @@ impl WorkflowRuntime {
         mut callback: Option<&mut GenerateTokenCallback<'_>>,
         allocation_scope: crate::ProcessorAllocationScope,
         prepared_policy: Option<super::token_policy::PreparedTokenPolicy>,
+        text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
     ) -> anyhow::Result<GenerateResult> {
         // These graph-native speculative drivers retain real execution and
         // token-policy semantics, but do not yet own complete llama physical-
@@ -1714,6 +1723,13 @@ impl WorkflowRuntime {
             )?
             .clone();
         let token_policy = prepared_policy;
+        let publication_preparation = prepare_speculative_publication(
+            tokenizer,
+            options,
+            &allocation_scope,
+            text_execution.clone(),
+            token_policy.as_ref(),
+        )?;
         let sampling = !options.selects_greedily();
         if sampling {
             contract
@@ -1771,6 +1787,7 @@ impl WorkflowRuntime {
                 tokenizer,
                 super::generation::OutputObservationMode::AcceptedPrefix,
                 allocation_scope.clone(),
+                text_execution.clone(),
             )
             .context("admit candidate-tree generation output controls")?
         };
@@ -1795,6 +1812,7 @@ impl WorkflowRuntime {
             token_text: None,
             result_tokens: crate::TokenIds::empty(),
             allocation_scope,
+            publication_preparation,
             replay_callbacks: callback.is_some(),
             commit_started: false,
             loop_stop: None,
@@ -2528,6 +2546,7 @@ impl WorkflowRuntime {
         mut callback: Option<&mut GenerateTokenCallback<'_>>,
         allocation_scope: crate::ProcessorAllocationScope,
         prepared_policy: Option<super::token_policy::PreparedTokenPolicy>,
+        text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
     ) -> anyhow::Result<GenerateResult> {
         // These graph-native speculative drivers retain real execution and
         // token-policy semantics, but do not yet own complete llama physical-
@@ -2548,6 +2567,13 @@ impl WorkflowRuntime {
             )?;
         let plan = DFlashPlan::resolve(contract, &self.plan.workflow)?;
         let mut token_policy = prepared_policy;
+        let publication_preparation = prepare_speculative_publication(
+            tokenizer,
+            options,
+            &allocation_scope,
+            text_execution.clone(),
+            token_policy.as_ref(),
+        )?;
         let sampling = !options.selects_greedily();
         if sampling {
             anyhow::ensure!(
@@ -2672,6 +2698,7 @@ impl WorkflowRuntime {
                 tokenizer,
                 super::generation::OutputObservationMode::AcceptedPrefix,
                 allocation_scope.clone(),
+                text_execution.clone(),
             )
             .context("admit DFlash generation output controls")?
         };
@@ -3020,7 +3047,10 @@ impl WorkflowRuntime {
                 tokenizer,
                 &generated,
                 options,
-                crate::publication_decoder::PublicationContext::scoped(&allocation_scope),
+                crate::publication_decoder::PublicationContext {
+                    scope: &allocation_scope,
+                    prepared: publication_preparation.as_ref(),
+                },
             )?,
             None => crate::Utf8Text::empty(),
         };
@@ -3031,7 +3061,10 @@ impl WorkflowRuntime {
                     tokenizer,
                     result_tokens.clone(),
                     &options.effective_preserved_tokens(),
-                    crate::publication_decoder::PublicationContext::scoped(&allocation_scope),
+                    crate::publication_decoder::PublicationContext {
+                        scope: &allocation_scope,
+                        prepared: publication_preparation.as_ref(),
+                    },
                 )
             })
             .transpose()?;
@@ -6155,6 +6188,145 @@ mod named_version_driver_tests {
         atomic::{AtomicBool, Ordering},
     };
 
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn dflash_none_policy_final_publication_keeps_actual_text_budget_and_named_retry()
+    -> anyhow::Result<()> {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/dflash-session-version");
+        let root = tempfile::tempdir()?;
+        for entry in std::fs::read_dir(&fixture)? {
+            let entry = entry?;
+            std::fs::copy(entry.path(), root.path().join(entry.file_name()))?;
+        }
+        let path = root.path().join("inference_metadata.yaml");
+        let mut metadata: serde_json::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+        metadata["package"]["tokenizer"]["algorithm"] = serde_json::json!("word_level");
+        metadata["package"]["tokenizer"]["vocab_size"] = serde_json::json!(4);
+        metadata["package"]["tokenizer"]["artifacts"] =
+            serde_json::json!([{"location":"tokenizer.json"}]);
+        std::fs::write(&path, serde_json::to_vec_pretty(&metadata)?)?;
+        std::fs::write(
+            root.path().join("tokenizer.json"),
+            serde_json::to_vec_pretty(
+                &serde_json::json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{"type":"Fuse"},"model":{"type":"WordLevel","vocab":{"zero":0,"one":1,"two":2,"three":3},"unk_token":"zero"}}),
+            )?,
+        )?;
+        let mut engine = crate::Engine::from_dir(
+            root.path(),
+            crate::EngineConfig {
+                decode_backend: crate::EngineDecodeBackend::Ort,
+                ..Default::default()
+            },
+        )?;
+        let session = engine.create_session()?.to_string();
+        let runtime = engine.workflow_runtime();
+        let tokenizer = runtime
+            .package_tokenizer()
+            .context("DFlash test must use the authored package tokenizer")?;
+        let forwarded = Arc::new(AtomicBool::new(false));
+        let prepare = |work, exhaust_after_verifier| -> anyhow::Result<_> {
+            let mut options = crate::GenerateOptions {
+                max_new_tokens: 4,
+                stop_on_eos: false,
+                max_decoder_work_units: Some(work),
+                ..Default::default()
+            };
+            let scope = engine.processor_allocation_scope()?;
+            let owner = options
+                .prepare_text_execution(
+                    Some(tokenizer),
+                    &scope,
+                    crate::text_execution::TextExecutionDemand::Required,
+                )?
+                .unwrap();
+            assert!(options.response_projection.is_none());
+            let witness = Arc::clone(&forwarded);
+            let budget = owner.budget().clone();
+            let limit = owner.resources().work_units();
+            let control = super::super::GenerationControl::new().with_checkpoint(move |boundary| {
+                if boundary == super::super::GenerationBoundary::AfterVerifier {
+                    let first = !witness.swap(true, Ordering::SeqCst);
+                    if exhaust_after_verifier && first {
+                        budget.charge_work(limit - budget.snapshot().charged_work)?;
+                    }
+                }
+                Ok(())
+            });
+            let request = crate::PipelineGenerateRequest::new(crate::GenerateRequest {
+                prompt: crate::GeneratePrompt::TokenIds(vec![1, 2]),
+                options,
+            })
+            .with_session_id(session.clone())
+            .with_generation_control(control);
+            Ok((request, scope, owner))
+        };
+        let (request, scope, owner) = prepare(1_000_000, true)?;
+        let mut delivered = 0;
+        let error = runtime
+            .run_dflash_generation(
+                request,
+                Some(tokenizer),
+                None,
+                Some(&mut |_| {
+                    delivered += 1;
+                    Ok(())
+                }),
+                scope,
+                None,
+                Some(owner.clone()),
+            )
+            .unwrap_err();
+        assert!(
+            crate::decoded_text_control::decoded_text_resource_limit(&error),
+            "late DFlash publication must retain the actual exhausted owner: {error:#}"
+        );
+        assert_eq!(delivered, 0);
+        assert_eq!(
+            runtime.session_turn_version(&session),
+            0,
+            "failed final materialization must not publish the named version"
+        );
+        assert!(
+            forwarded.load(Ordering::SeqCst),
+            "refusal must follow the actual successful verifier invocation"
+        );
+        assert_eq!(
+            owner.budget().snapshot().charged_work,
+            owner.resources().work_units()
+        );
+        forwarded.store(false, Ordering::SeqCst);
+        let (request, scope, renewed) = prepare(2_000_000, false)?;
+        assert!(!Arc::ptr_eq(&owner, &renewed));
+        let before = renewed.budget().snapshot().charged_work;
+        let result = runtime.run_dflash_generation(
+            request,
+            Some(tokenizer),
+            None,
+            Some(&mut |_| {
+                delivered += 1;
+                Ok(())
+            }),
+            scope,
+            None,
+            Some(renewed.clone()),
+        )?;
+        assert_eq!(
+            result.token_ids.as_slice(),
+            [2, 2, 2, 2],
+            "real published target/proposer fixture oracle"
+        );
+        assert_eq!(result.text.as_str(), "twotwotwotwo");
+        assert_eq!(delivered, 4);
+        assert_eq!(runtime.session_turn_version(&session), 1);
+        assert!(
+            renewed.budget().snapshot().charged_work > before,
+            "actual final text/replay must consume the same request counter"
+        );
+        Ok(())
+    }
+
     #[test]
     fn dflash_named_versions_are_admitted_before_forward_and_publish_only_on_commit()
     -> anyhow::Result<()> {
@@ -6190,6 +6362,7 @@ mod named_version_driver_tests {
                     None,
                     None,
                     scope.clone(),
+                    None,
                     None,
                 )
             };
@@ -6299,4 +6472,42 @@ mod named_version_driver_tests {
         assert!(engine.session_token_count(owner).is_err());
         Ok(())
     }
+}
+
+/// Preserve the single actual request authority even without a hosted sampler.
+fn prepare_speculative_publication(
+    tokenizer: Option<&onnx_genai_ort::Tokenizer>,
+    options: &GenerateOptions,
+    scope: &crate::ProcessorAllocationScope,
+    execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
+    policy: Option<&super::token_policy::PreparedTokenPolicy>,
+) -> anyhow::Result<Option<std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>>>
+{
+    if let Some(owner) = &execution {
+        owner.validate_scope(scope)?;
+        owner.validate_resources(options.text_resources()?)?;
+    }
+    if let Some(policy) = policy {
+        anyhow::ensure!(
+            match (policy.text_execution(), execution.as_ref()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                _ => false,
+            },
+            "speculative sampler and publication carry different request text authorities; propagate the existing admitted owner instead of issuing or omitting a budget"
+        );
+        if let Some(prepared) = policy.publication_preparation() {
+            anyhow::ensure!(
+                prepared.allocation_scope().same_scope(scope),
+                "speculative publication belongs to another processor scope; retain the actual request's prepared decoder"
+            );
+            return Ok(Some(prepared.clone()));
+        }
+    }
+    let Some(tokenizer) = tokenizer else {
+        return Ok(None);
+    };
+    crate::publication_decoder::PreparedPublicationDecoder::prepare(
+        tokenizer, options, scope, execution,
+    )
 }

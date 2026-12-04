@@ -71,6 +71,7 @@ struct RealtimeGrammar {
     endings: Vec<u32>,
     text_ended: bool,
     _decoder_workspace: Option<crate::ProcessorExternalAdmission>,
+    text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
 }
 enum RealtimeConstraint {
     Logical(Box<crate::response_constraint::ContentConstraint>),
@@ -82,6 +83,7 @@ struct PreparedRealtimeFinish {
 }
 impl RealtimeGrammar {
     fn mask(&self) -> anyhow::Result<RealtimeMask> {
+        let _execution = self.text_execution.as_ref().map(|owner| owner.enter());
         if self.text_ended {
             return self.terminal_mask.try_clone();
         }
@@ -134,6 +136,7 @@ impl RealtimeGrammar {
         RealtimeMask::finish(allowed, bytes)
     }
     fn prepare_finish(&self) -> anyhow::Result<PreparedRealtimeFinish> {
+        let _execution = self.text_execution.as_ref().map(|owner| owner.enter());
         use crate::logits::Constraint as _;
         let context = self.history.view(&[], self.history.tokens().len());
         match &self.constraint {
@@ -154,6 +157,7 @@ impl RealtimeGrammar {
         }
     }
     fn finish_prepared(&self, prepared: &mut PreparedRealtimeFinish) -> anyhow::Result<bool> {
+        let _execution = self.text_execution.as_ref().map(|owner| owner.enter());
         if self.text_ended {
             return Ok(true);
         }
@@ -320,11 +324,21 @@ impl RealtimeSession<'_> {
             let decoder_workspace = self
                 .engine
                 .reserve_literal_decoder_workspace(tokenizer, &options)?;
+            let request_scope = self.engine.processor_allocation_scope()?;
+            let text_execution = options.prepare_text_execution(
+                Some(tokenizer),
+                &request_scope,
+                crate::text_execution::TextExecutionDemand::Required,
+            )?;
+            if let Some(execution) = &text_execution {
+                execution.prepare_tool_catalog(&options, &crate::ToolCallPolicy::Disabled)?;
+            }
+            let _execution = text_execution.as_ref().map(|owner| owner.enter());
             let decoder = crate::publication_decoder::PreparedPublicationDecoder::prepare(
                 tokenizer,
                 &options,
-                &self.engine.processor_allocation_scope()?,
-                None,
+                &request_scope,
+                text_execution.clone(),
             )
             .map_err(crate::ProcessorConfigurationError::classify)?;
             let text = |grammar: &crate::config::TextGrammar, prefix: &str| {
@@ -362,23 +376,32 @@ impl RealtimeSession<'_> {
                 )
             };
             let logical = match options.constraint.as_ref() {
-                Some(crate::GenerateConstraint::XmlToolCall { grammar, prefix }) => Some(
-                    crate::response_constraint::ContentConstraint::xml_tool_call(
-                        tokenizer,
-                        grammar,
-                        crate::text_projection::ProjectionKind::Plain,
-                        prefix,
-                        options.max_constraint_bytes,
-                        crate::response_constraint::ConstraintTokens::decoded(
-                            endings.clone(),
-                            &options.effective_preserved_tokens(),
-                            decoder.clone(),
-                            options.max_new_tokens,
-                        )
-                        .with_search_workspace(options.max_decoder_workspace_bytes)?
-                        .with_sampling_vocabulary(vocabulary)?,
-                    )?,
-                ),
+                Some(crate::GenerateConstraint::LarkCatalog {
+                    spelling, prefix, ..
+                }) => {
+                    let execution = text_execution
+                        .as_ref()
+                        .context("realtime catalog lost its actual request execution owner")?;
+                    let catalog = execution.prepared_tool_catalog()?;
+                    Some(
+                        crate::response_constraint::ContentConstraint::prepared_catalog(
+                            tokenizer,
+                            catalog.wire_view(options.max_constraint_bytes)?,
+                            *spelling,
+                            crate::text_projection::ProjectionKind::Plain,
+                            prefix,
+                            options.max_constraint_bytes,
+                            crate::response_constraint::ConstraintTokens::decoded(
+                                endings.clone(),
+                                &options.effective_preserved_tokens(),
+                                decoder.clone(),
+                                options.max_new_tokens,
+                            )
+                            .with_search_workspace(options.max_decoder_workspace_bytes)?
+                            .with_sampling_vocabulary(vocabulary)?,
+                        )?,
+                    )
+                }
                 Some(crate::GenerateConstraint::Regex { pattern, prefix }) => Some(text(
                     &crate::config::TextGrammar::Regex(pattern.clone()),
                     prefix,
@@ -412,6 +435,7 @@ impl RealtimeSession<'_> {
                         None,
                         &self.engine.processor_allocation_scope()?,
                         Some(vocabulary),
+                        text_execution.clone(),
                     )?
                     .constraint,
                 )
@@ -423,6 +447,7 @@ impl RealtimeSession<'_> {
                 allocation_scope: allocation_scope.clone(),
                 terminal_mask,
                 _decoder_workspace: decoder_workspace,
+                text_execution: text_execution.clone(),
                 constraint,
                 history: crate::processor_history::ProcessorHistory::new(
                     allocation_scope,
@@ -455,6 +480,11 @@ impl RealtimeSession<'_> {
         budget: RealtimeTokenBudget,
         control: crate::GenerationControl,
     ) -> anyhow::Result<RealtimeOutput> {
+        let _execution = self
+            .grammar
+            .as_ref()
+            .and_then(|grammar| grammar.text_execution.as_ref())
+            .map(|owner| owner.enter());
         let (operation, audio, tokens) = match input {
             RealtimeInput::Audio(audio) => {
                 ensure!(
@@ -2336,6 +2366,75 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
             )?;
             assert_eq!(recovered.tokens, [31]);
         }
+        Ok(())
+    }
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn native_realtime_shared_catalog_keeps_plain_wire_beside_empty_args_and_refuses_forced_empty_before_replacing_owner()
+    -> anyhow::Result<()> {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
+        let mut engine = Engine::from_dir(&root, crate::fixture_engine_config())?;
+        let (mut session, _) = engine.open_realtime_session(
+            RealtimeMode::Realtime,
+            &[],
+            TextResources::default(),
+            crate::GenerationControl::new(),
+        )?;
+        let parameters =
+            std::collections::BTreeMap::from([("empty".to_owned(), serde_json::json!(false))]);
+        session.set_constraint(Some(crate::GenerateConstraint::LarkCatalog {
+            grammar: "start: \"hello\"".into(),
+            parameters: parameters.clone(),
+            selected: None,
+            prefix: String::new(),
+            spelling: crate::GrammarSpelling::Literal,
+        }))?;
+        let owner = std::sync::Arc::downgrade(
+            session
+                .grammar
+                .as_ref()
+                .unwrap()
+                .text_execution
+                .as_ref()
+                .unwrap(),
+        );
+        let error = session
+            .set_constraint(Some(crate::GenerateConstraint::LarkCatalog {
+                grammar: "start: @parameter_0".into(),
+                parameters,
+                selected: Some(std::collections::BTreeSet::from(["empty".to_owned()])),
+                prefix: String::new(),
+                spelling: crate::GrammarSpelling::Literal,
+            }))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("empty"), "{error:#}");
+        assert!(
+            std::sync::Arc::ptr_eq(
+                &owner.upgrade().unwrap(),
+                session
+                    .grammar
+                    .as_ref()
+                    .unwrap()
+                    .text_execution
+                    .as_ref()
+                    .unwrap()
+            ),
+            "failed cold replacement must retain the already admitted owner"
+        );
+        let output = session.step(
+            RealtimeInput::Generate(&[7]),
+            RealtimeTokenBudget::Unlimited,
+            crate::GenerationControl::new(),
+        )?;
+        assert_eq!(output.tokens, [4]);
+        assert!(output.done);
+        assert_eq!(output.output_tokens, 1);
+        assert!(session.grammar.is_none());
+        assert!(
+            owner.upgrade().is_none(),
+            "completed realtime response must release its request cache and owner"
+        );
         Ok(())
     }
 }

@@ -500,9 +500,21 @@ impl Engine {
             .prepare_text_execution(
                 runtime.package_tokenizer(),
                 &allocation_scope,
-                crate::text_execution::TextExecutionDemand::IfProjected,
+                if request.tool_call_policy.observes_output()
+                    || matches!(
+                        request.request.options.constraint,
+                        Some(crate::GenerateConstraint::LarkCatalog { .. })
+                    )
+                {
+                    crate::text_execution::TextExecutionDemand::Required
+                } else {
+                    crate::text_execution::TextExecutionDemand::IfProjected
+                },
             )
             .map_err(crate::ProcessorConfigurationError::classify)?;
+        if let Some(execution) = &text_execution {
+            execution.prepare_tool_catalog(&request.request.options, &request.tool_call_policy)?;
+        }
         let options = request.request.options.clone();
         let tokenizer = runtime.package_tokenizer();
         if !options.effective_preserved_tokens().is_empty() || options.response_projection.is_some()
@@ -512,8 +524,11 @@ impl Engine {
             )?;
         }
 
-        let observer =
-            self.tool_call_observer(&request.tool_call_policy, &request.request.options)?;
+        let observer = self.tool_call_observer(
+            &request.tool_call_policy,
+            &request.request.options,
+            text_execution.as_ref(),
+        )?;
         let prepared = crate::pipeline::token_policy::prepare_workflow_generation(
             runtime,
             tokenizer,

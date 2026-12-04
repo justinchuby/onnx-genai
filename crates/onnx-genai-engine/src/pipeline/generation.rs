@@ -826,6 +826,7 @@ impl GenerationOutputObserver {
         tokenizer: Option<&Tokenizer>,
         mode: OutputObservationMode,
         scope: crate::ProcessorAllocationScope,
+        text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
     ) -> anyhow::Result<Option<Self>> {
         use crate::logits::{ProcessorChain, StopSequence};
         let text_budget = GenerationOutputTextBudget::for_controls(options);
@@ -845,19 +846,15 @@ impl GenerationOutputObserver {
             "text stops, indentation and prediction time limits require the package tokenizer; declare one before requesting these controls"
         );
         let mut chain = ProcessorChain::new(scope.clone());
+        chain.bind_text_execution(text_execution.clone())?;
         crate::processors::append_output_observers(&mut chain, options);
         let decoder = if needs_text {
             let tokenizer = tokenizer.context("text publication requires the package tokenizer")?;
             let prepared = crate::publication_decoder::PreparedPublicationDecoder::prepare(
                 tokenizer,
-                &crate::GenerateOptions {
-                    // Retain the actual request clock and declared decoder
-                    // policy. Only this observer's historical raw byte guard differs.
-                    max_constraint_bytes: crate::tokenization::DEFAULT_STREAM_BYTE_LIMIT,
-                    ..options.clone()
-                },
+                options,
                 &scope,
-                None,
+                text_execution.clone(),
             )
             .map_err(crate::ProcessorConfigurationError::classify)?;
             let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(
@@ -1111,6 +1108,7 @@ pub(crate) fn run_declared_generation(
     staged_output_observer: Option<&mut ToolCallStagedOutputObserver>,
     mut callback: Option<&mut GenerateTokenCallback<'_>>,
     scope: crate::ProcessorAllocationScope,
+    text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
 ) -> anyhow::Result<GenerateResult> {
     if core.is_none() {
         let hostable = !super::token_policy::declared_policies(runtime.workflow_spec())?.is_empty();
@@ -1120,13 +1118,15 @@ pub(crate) fn run_declared_generation(
             crate::RuntimeSamplingUnavailableReason::GraphOwnedSampler,
         )?;
         if hostable {
-            let text_execution = request
-                .request
-                .options
-                .response_projection
-                .as_ref()
-                .and_then(|projection| projection.prepared())
-                .cloned();
+            let text_execution = text_execution.or_else(|| {
+                request
+                    .request
+                    .options
+                    .response_projection
+                    .as_ref()
+                    .and_then(|projection| projection.prepared())
+                    .cloned()
+            });
             let prepared = super::token_policy::prepare_interpreted_generation(
                 runtime,
                 tokenizer,
@@ -1173,8 +1173,9 @@ pub(crate) fn run_declared_generation(
         .map(crate::contextual_decoder::ContextualDecoderPlan::required)
         .transpose()?
         .unwrap_or(false);
-    let output_options = (request.request.options.minimum_indent > 0 || contextual)
-        .then(|| request.request.options.clone());
+    let output_options =
+        (request.request.options.minimum_indent > 0 || contextual || text_execution.is_some())
+            .then(|| request.request.options.clone());
     let preserved_tokens = request.request.options.effective_preserved_tokens();
     let output = if core.is_none() {
         GenerationOutputObserver::new(
@@ -1182,6 +1183,7 @@ pub(crate) fn run_declared_generation(
             tokenizer,
             OutputObservationMode::GenericLoop,
             scope.clone(),
+            text_execution.clone(),
         )?
         .map(|output| (output, request.request.options.clone()))
     } else {
@@ -1205,7 +1207,7 @@ pub(crate) fn run_declared_generation(
             tokenizer,
             &request.request.options,
             &scope,
-            None,
+            text_execution.clone(),
         )?;
     }
     let prepare_probability_text = core
@@ -1545,6 +1547,7 @@ pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend
                 None,
                 callback,
                 allocation_scope,
+                request.chain.text_execution().cloned(),
             )
         }
         None => {
@@ -1557,6 +1560,7 @@ pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend
                 None,
                 None,
                 allocation_scope,
+                request.chain.text_execution().cloned(),
             )
         }
     }
@@ -2048,6 +2052,7 @@ mod publication_clock_tests {
             Some(&tokenizer),
             OutputObservationMode::GenericLoop,
             scope,
+            None,
         )?
         .unwrap();
         let ids: Vec<_> = (0..options.max_new_tokens)

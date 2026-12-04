@@ -2526,7 +2526,7 @@ fn prepare_generate_request(
             | GenerateConstraint::JsonSchema { prefix, .. }
             | GenerateConstraint::Regex { prefix, .. }
             | GenerateConstraint::Lark { prefix, .. }
-            | GenerateConstraint::XmlToolCall { prefix, .. },
+            | GenerateConstraint::LarkCatalog { prefix, .. },
         ) = options.constraint.as_mut()
         {
             prefix.clear();
@@ -4052,7 +4052,7 @@ mod prompt_rendering_tests {
 
         assert!(matches!(
             prepared.request.options.constraint,
-            Some(GenerateConstraint::XmlToolCall { .. })
+            Some(GenerateConstraint::LarkCatalog { .. })
         ));
         assert_eq!(
             tool_protocol::request_policy(&request, Some(&protocol)).unwrap(),

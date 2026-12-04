@@ -577,6 +577,17 @@ pub(crate) struct PreparedTokenPolicy {
     control: Option<super::GenerationControl>,
 }
 impl PreparedTokenPolicy {
+    pub(super) fn text_execution(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::text_execution::PreparedTextExecution>> {
+        self.chain.text_execution()
+    }
+    pub(super) fn publication_preparation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>> {
+        self.chain.publication_preparation()
+    }
+
     fn prepare(
         runtime: &super::WorkflowRuntime,
         request: &PipelineGenerateRequest,
@@ -637,6 +648,7 @@ impl PreparedTokenPolicy {
             preparation,
             scope.clone(),
             Some(vocabulary),
+            text_execution.clone(),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
         chain.bind_text_execution(text_execution)?;
@@ -1030,11 +1042,13 @@ enum PreparedWorkflowSelection {
         request: PipelineGenerateRequest,
         policy: Option<PreparedTokenPolicy>,
         scope: ProcessorAllocationScope,
+        text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
     },
     DFlash {
         request: PipelineGenerateRequest,
         policy: Option<PreparedTokenPolicy>,
         scope: ProcessorAllocationScope,
+        text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
     },
 }
 /// Entire request/selection/observer preparation is owned before admission is
@@ -1109,6 +1123,7 @@ pub(crate) fn prepare_workflow_generation(
             request,
             policy,
             scope,
+            text_execution,
         }
     } else if let Some(diagnostic) = runtime.dflash_diagnostic() {
         if !request.request.options.selects_greedily() && !diagnostic.proposal_probabilities {
@@ -1127,6 +1142,7 @@ pub(crate) fn prepare_workflow_generation(
             request,
             policy,
             scope,
+            text_execution,
         }
     } else {
         PreparedWorkflowSelection::Interpreted(prepare_interpreted_generation(
@@ -1160,6 +1176,7 @@ pub(crate) fn run_prepared_workflow_generation(
             request,
             policy,
             scope,
+            text_execution,
         } => runtime.run_candidate_tree_generation(
             request,
             tokenizer,
@@ -1167,11 +1184,13 @@ pub(crate) fn run_prepared_workflow_generation(
             callback,
             scope,
             policy,
+            text_execution,
         ),
         PreparedWorkflowSelection::DFlash {
             request,
             policy,
             scope,
+            text_execution,
         } => runtime.run_dflash_generation(
             request,
             tokenizer,
@@ -1179,6 +1198,7 @@ pub(crate) fn run_prepared_workflow_generation(
             callback,
             scope,
             policy,
+            text_execution,
         ),
     }
 }
@@ -1189,6 +1209,7 @@ pub(crate) struct PreparedInterpretedGeneration {
     request: PipelineGenerateRequest,
     policy: Option<PreparedTokenPolicy>,
     scope: ProcessorAllocationScope,
+    text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
 }
 pub(crate) fn prepare_interpreted_generation(
     runtime: &super::WorkflowRuntime,
@@ -1221,6 +1242,7 @@ pub(crate) fn prepare_interpreted_generation(
         request,
         policy,
         scope,
+        text_execution,
     })
 }
 pub(crate) fn run_prepared_interpreted_generation(
@@ -1234,6 +1256,7 @@ pub(crate) fn run_prepared_interpreted_generation(
         request,
         policy,
         scope,
+        text_execution,
     } = prepared;
     match policy {
         Some(policy) => {
@@ -1249,10 +1272,18 @@ pub(crate) fn run_prepared_interpreted_generation(
                 None,
                 callback,
                 scope,
+                text_execution,
             )
         }
         None => super::generation::run_declared_generation(
-            runtime, tokenizer, request, None, observer, callback, scope,
+            runtime,
+            tokenizer,
+            request,
+            None,
+            observer,
+            callback,
+            scope,
+            text_execution,
         ),
     }
 }
@@ -1623,6 +1654,7 @@ pub(crate) fn run_structured_generation(
         request,
         policy,
         scope,
+        text_execution: _text_execution,
     } = prepare_interpreted_generation(runtime, tokenizer, request, scope, text_execution)?;
     let mut host = policy
         .context("declared token-policy preparation returned no host")?
@@ -2451,6 +2483,124 @@ graph {name:"actual_post_decoder_target_adapter"
         }
     }
 
+    #[cfg(feature = "native-backend")]
+    #[test]
+    fn graph_owned_none_policy_retains_actual_text_owner_and_refuses_without_reset_then_retries()
+    -> anyhow::Result<()> {
+        let root = copied_fixture();
+        let path = root.path().join("inference_metadata.yaml");
+        let mut metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let sampler = &mut metadata["pipeline"]["workflow"]["components"]["select"];
+        sampler.as_object_mut().unwrap().remove("contract");
+        sampler["implementation"] =
+            serde_json::json!({"kind":"onnx","artifact":"sampler.onnx.textproto"});
+        std::fs::write(&path, serde_json::to_vec_pretty(&metadata)?)?;
+        write_graph_sampler(root.path());
+        let engine = Engine::from_dir(
+            root.path(),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(crate::NativeDecodeDevice::Cpu),
+                ..Default::default()
+            },
+        )?;
+        assert!(!engine.supports_runtime_sampling());
+        let tokenizer = engine
+            .workflow_runtime()
+            .package_tokenizer()
+            .context("authored generic fixture must declare its package tokenizer")?;
+        let prepare = |work| -> anyhow::Result<_> {
+            let mut input = request(GenerateOptions {
+                max_new_tokens: 1,
+                max_constraint_bytes: 4096,
+                max_decoder_work_units: Some(work),
+                stop_sequences: vec![crate::StopSequence::Text("unreachable-stop".into())],
+                ..Default::default()
+            });
+            assert!(input.request.options.response_projection.is_none());
+            let scope = engine.processor_allocation_scope()?;
+            let owner = input
+                .request
+                .options
+                .prepare_text_execution(
+                    Some(tokenizer),
+                    &scope,
+                    crate::text_execution::TextExecutionDemand::Required,
+                )?
+                .unwrap();
+            let prepared = prepare_interpreted_generation(
+                engine.workflow_runtime(),
+                Some(tokenizer),
+                input,
+                scope,
+                Some(owner.clone()),
+            )?;
+            assert!(
+                prepared.policy.is_none(),
+                "actual authored ONNX sampler must exercise the None-policy branch"
+            );
+            assert!(std::sync::Arc::ptr_eq(
+                prepared.text_execution.as_ref().unwrap(),
+                &owner
+            ));
+            Ok((prepared, owner))
+        };
+        let (prepared, owner) = prepare(1_000_000)?;
+        let remaining = owner.resources().work_units() - owner.budget().snapshot().charged_work;
+        owner.budget().charge_work(remaining)?;
+        let mut published = 0;
+        let error = run_prepared_interpreted_generation(
+            engine.workflow_runtime(),
+            Some(tokenizer),
+            prepared,
+            None,
+            Some(&mut |_| {
+                published += 1;
+                Ok(())
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(
+            published, 0,
+            "shared authority refusal must precede committed output delivery"
+        );
+        assert!(
+            crate::decoded_text_control::decoded_text_resource_limit(&error),
+            "shared exhausted owner must stay a typed retryable resource refusal: {error:#}"
+        );
+        assert_eq!(
+            owner.budget().snapshot().charged_work,
+            owner.resources().work_units()
+        );
+        let (retry, renewed) = prepare(2_000_000)?;
+        assert!(!std::sync::Arc::ptr_eq(&owner, &renewed));
+        assert!(owner.validate_scope(renewed.scope()).is_err());
+        let before = renewed.budget().snapshot().charged_work;
+        let result = run_prepared_interpreted_generation(
+            engine.workflow_runtime(),
+            Some(tokenizer),
+            retry,
+            None,
+            None,
+        )?;
+        assert_eq!(result.token_ids.as_slice(), [4]);
+        assert_eq!(result.text.as_str(), "hello");
+        assert!(
+            renewed.budget().snapshot().charged_work > before,
+            "actual generic publication must charge the same issued counter"
+        );
+        assert!(
+            engine
+                .component_invocations()
+                .get("select")
+                .copied()
+                .unwrap_or(0)
+                > 0,
+            "retry must run the actual graph sampler"
+        );
+        Ok(())
+    }
+
     #[test]
     fn graph_owned_sampler_runs_its_authored_graph_and_refuses_rust_masks_before_admission() {
         for backend in [EngineDecodeBackend::Ort, EngineDecodeBackend::Native] {
@@ -3016,6 +3166,7 @@ graph {name:"actual_post_decoder_target_adapter"
                 None,
                 crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
                 Some(dynamic),
+                None,
             )?;
             for width in [41, 64] {
                 let mut row = raw[..width].to_vec();

@@ -1756,8 +1756,15 @@ mod tests {
             ..Default::default()
         };
         let scope = crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024);
-        let chain =
-            build_processor_chain(&options, Some(&tokenizer), false, None, scope.clone(), None)?;
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            scope.clone(),
+            None,
+            None,
+        )?;
         let mut state = DecodeLoopState::new(0, None, Some(1), scope);
         let before = crate::canonical_decode_bound::bound_lookup_count();
         for _ in 0..128 {
@@ -1812,6 +1819,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )?;
         let mut state = DecodeLoopState::new(
@@ -1889,6 +1897,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )?;
         let tokenizer = tokenizer()?;
 
@@ -1960,6 +1969,7 @@ mod tests {
                 None,
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
                 None,
+                None,
             )?;
             let mut backend = MockBackend::with_logits(
                 false,
@@ -2027,6 +2037,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )?;
         let tokenizer = tokenizer()?;
@@ -2110,6 +2121,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )?;
         let tokenizer = tokenizer()?;
 
@@ -2157,6 +2169,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )?;
         assert!(chain.is_empty());
@@ -2270,6 +2283,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )?;
         let mut backend =
             MockBackend::with_logits(false, SampledOutcome::HardError, logits_for_tokens(&tokens));
@@ -2334,6 +2348,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )?;
         let mut backend =
             MockBackend::with_logits(false, SampledOutcome::HardError, logits_for_tokens(&tokens));
@@ -2391,6 +2406,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )?;
         let mut backend =

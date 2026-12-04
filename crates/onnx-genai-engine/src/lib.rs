@@ -95,6 +95,7 @@ mod task_inputs;
 pub mod text_execution;
 mod text_projection;
 pub mod tokenization;
+mod tool_catalog;
 pub mod transcription;
 
 #[cfg(feature = "native-backend")]
@@ -123,11 +124,11 @@ pub use engine::{
     EngineDecodeBackend, EngineGovernorError, EngineResourceGovernor, FinishReason,
     GenerateConstraint, GenerateOptions, GeneratePrompt, GenerateRequest, GenerateResult,
     GenerateToken, GenerateTokenCallback, GenerationBudgetCap, GenerationTimings,
-    GrammarActivation, GrammarCollation, GrammarTrigger, KvConnectorBackend, KvConnectorConfig,
-    LayerWeightBytes, LimitParseError, LogprobSource, MemoryPolicyApplication, MemoryStrategy,
-    MemoryStrategyDecision, MemoryStrategyPlan, MirostatConfig, MirostatVersion, MtpCacheScope,
-    MtpConfig, MtpHiddenLayout, MtpWeightSource, NativeCpuEngineWorkerFactory, NgramDraftWidth,
-    NgramKeyWidth, NgramMapConfig, NgramMapKind, NgramMapMinHits, NgramModConfig,
+    GrammarActivation, GrammarCollation, GrammarSpelling, GrammarTrigger, KvConnectorBackend,
+    KvConnectorConfig, LayerWeightBytes, LimitParseError, LogprobSource, MemoryPolicyApplication,
+    MemoryStrategy, MemoryStrategyDecision, MemoryStrategyPlan, MirostatConfig, MirostatVersion,
+    MtpCacheScope, MtpConfig, MtpHiddenLayout, MtpWeightSource, NativeCpuEngineWorkerFactory,
+    NgramDraftWidth, NgramKeyWidth, NgramMapConfig, NgramMapKind, NgramMapMinHits, NgramModConfig,
     NgramModMatchWidth, NgramModMaximumDraft, NgramModMinimumDraft, NgramSimpleConfig,
     OrtEngineWorkerFactory, OrtSessionWorkerLoadError, PackageExecutionError, PrefillRequest,
     PrefillResult, PrioritizedGenerateRequest, PrioritizedGenerateResult, RewindTokenCount,

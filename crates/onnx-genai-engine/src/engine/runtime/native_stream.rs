@@ -140,8 +140,10 @@ impl Engine {
             &mut options,
             false,
             crate::text_execution::TextExecutionDemand::IfProjected,
+            &tool_call_policy,
         )?;
-        let observer = self.tool_call_observer(&tool_call_policy, &options)?;
+        let observer =
+            self.tool_call_observer(&tool_call_policy, &options, chain.text_execution())?;
         // Legacy per-token callbacks retain their single-token durable boundary.
         let plan = if matches!(delivery, NativeStreamDelivery::Batches(_)) && observer.is_none() {
             native_speculation_plan(&options, &chain)
@@ -567,6 +569,7 @@ mod tests {
                                 &mut request.options,
                                 false,
                                 crate::text_execution::TextExecutionDemand::IfProjected,
+                                &crate::ToolCallPolicy::Disabled,
                             )?;
                             let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
                             engine.generate_native_from_token_ids(
@@ -2274,6 +2277,7 @@ mod tests {
             &mut options,
             false,
             crate::text_execution::TextExecutionDemand::IfProjected,
+            &crate::ToolCallPolicy::Disabled,
         )?;
         let runtime = engine.workflow.iteration_runtime(
             onnx_genai_metadata::decoder_workflow::IterationPolicy::SpeculativeBlock,
@@ -2350,6 +2354,7 @@ mod tests {
                 &mut generation.options,
                 false,
                 crate::text_execution::TextExecutionDemand::IfProjected,
+                &crate::ToolCallPolicy::Disabled,
             )?;
             let initial = engine.admit_native_token_history(
                 engine.processor_allocation_scope()?,
@@ -2448,6 +2453,7 @@ mod tests {
                 &mut generation.options,
                 false,
                 crate::text_execution::TextExecutionDemand::IfProjected,
+                &crate::ToolCallPolicy::Disabled,
             )?;
             let runtime = engine.workflow.iteration_runtime(
                 onnx_genai_metadata::decoder_workflow::IterationPolicy::SpeculativeBlock,

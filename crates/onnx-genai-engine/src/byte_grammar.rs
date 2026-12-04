@@ -1,6 +1,5 @@
 //! Reversible byte-oriented grammar recognition for projected response text.
 use anyhow::{Context, ensure};
-use fancy_regex::budget::ExecutionBudget;
 pub use onnx_genai_llguidance::api::GrammarRootStatus;
 use onnx_genai_llguidance::api::{GrammarInit, ParserLimits, TopLevelGrammar};
 use onnx_genai_llguidance::earley::{BiasComputer, ParserRecognizer};
@@ -9,6 +8,24 @@ use onnx_genai_llguidance::toktrie::{
 };
 use onnx_genai_llguidance::{ParserFactory, TokenParser};
 use std::{fmt, num::NonZeroUsize, sync::Arc};
+
+/// Captures cancellation only; native parser limits bound grammar work.
+#[derive(Clone)]
+struct CancellationProbe(Arc<dyn Fn() -> bool + Send + Sync>);
+impl CancellationProbe {
+    fn capture() -> Self {
+        Self(crate::decoded_text_control::probe())
+    }
+    fn check(&self) -> anyhow::Result<()> {
+        if (self.0)() {
+            return Err(crate::pipeline::GenerationCancelled {
+                boundary: crate::pipeline::GenerationBoundary::BeforeOutputPublication,
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
 
 /// Recognition of a candidate after the committed logical grammar bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,8 +110,36 @@ pub struct GrammarByteCursor {
     committed: Vec<u32>,
     max_bytes: NonZeroUsize,
     failure: Option<CursorFailure>,
-    // Shared request work authority; checkpoints never snapshot/refund its state.
-    budget: Option<Arc<ExecutionBudget>>,
+    cancelled: CancellationProbe,
+}
+
+/// One linked wire/parameter graph before byte-parser initialization.
+/// Inspect JSON root status before selecting a forced tool; an empty selection
+/// must not require a dummy productive branch merely to obtain diagnostics.
+pub struct LinkedGrammarCatalog {
+    grammar: GrammarInit,
+    statuses: Vec<GrammarRootStatus>,
+    max_bytes: NonZeroUsize,
+    cancelled: CancellationProbe,
+}
+impl LinkedGrammarCatalog {
+    /// Status of each independent parameter document in its original order.
+    /// `Compiled` is not a complete satisfiability proof of the document.
+    pub fn root_statuses(&self) -> &[GrammarRootStatus] {
+        &self.statuses
+    }
+    /// Initialize exactly this linked graph with the captured cancellation control.
+    /// This does not compile the source documents again.
+    pub fn instantiate(self) -> anyhow::Result<(GrammarByteCursor, Vec<GrammarRootStatus>)> {
+        self.cancelled.check()?;
+        let cursor = GrammarByteCursor::compile_with_control(
+            self.grammar,
+            self.max_bytes,
+            "wire and tool parameters",
+            self.cancelled,
+        )?;
+        Ok((cursor, self.statuses))
+    }
 }
 
 /// A model vocabulary walked against the cursor's already compiled grammar.
@@ -155,9 +200,9 @@ impl std::error::Error for ByteMatcherFailure {
 }
 
 impl ByteMatcher {
-    fn new(parser: TokenParser, budget: Option<&Arc<ExecutionBudget>>) -> anyhow::Result<Self> {
+    fn new(parser: TokenParser, cancelled: &CancellationProbe) -> anyhow::Result<Self> {
         let mut matcher = Self::Ready(Box::new(parser));
-        matcher.run_budgeted(budget, |parser| {
+        matcher.run_checked(cancelled, |parser| {
             parser.start_without_prompt();
             Ok(())
         })?;
@@ -169,52 +214,17 @@ impl ByteMatcher {
             Self::Failed(failure) => Self::Failed(failure.clone()),
         }
     }
-    fn deep_clone_budgeted(&self, budget: Option<&Arc<ExecutionBudget>>) -> anyhow::Result<Self> {
-        if let Some(budget) = budget {
-            let units = match self {
-                Self::Ready(parser) => {
-                    let stats = parser.parser_stats();
-                    u64::try_from(stats.rows)?
-                        .saturating_add(u64::try_from(stats.all_items)?)
-                        .saturating_add(1)
-                }
-                Self::Failed(_) => 1,
-            };
-            budget.charge_work(units)?;
-        }
+    fn checked_clone(&self, cancelled: &CancellationProbe) -> anyhow::Result<Self> {
+        cancelled.check()?;
         Ok(self.deep_clone())
     }
-    fn run_budgeted<T>(
+    fn run_checked<T>(
         &mut self,
-        budget: Option<&Arc<ExecutionBudget>>,
+        cancelled: &CancellationProbe,
         operation: impl FnOnce(&mut TokenParser) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        self.run(|parser| {
-            let Some(budget) = budget else {
-                return operation(parser);
-            };
-            budget.charge_work(1)?;
-            let before = parser.parser_stats().clone();
-            let result = onnx_genai_llguidance::panic_utils::catch_unwind(
-                std::panic::AssertUnwindSafe(|| operation(parser)),
-            );
-            let delta = parser.parser_stats().delta(&before);
-            // Actual reported lexer/item/trie work, not an allocator/RSS or
-            // complete backend instruction accounting claim. Charges survive
-            // rejected candidates, backend errors, panics and later rollback.
-            let units = delta
-                .lexer_cost
-                .saturating_add(u64::try_from(delta.all_items)?)
-                .saturating_add(u64::try_from(delta.lexer_ops)?)
-                .saturating_add(u64::try_from(delta.trie_nodes_walked)?);
-            match (result, budget.charge_work(units)) {
-                (Ok(value), Ok(())) => Ok(value),
-                (Err(error), Ok(())) => Err(error),
-                (Ok(_), Err(error)) => Err(error.into()),
-                (Err(operation), Err(budget)) => Err(anyhow::Error::new(budget)
-                    .context(format!("grammar operation also failed: {operation:#}"))),
-            }
-        })
+        cancelled.check()?;
+        self.run(operation)
     }
     fn get_error(&mut self) -> Option<ByteMatcherFailure> {
         let _ = self.run(|parser| {
@@ -256,10 +266,13 @@ impl ByteMatcher {
     fn try_consume_tokens(
         &mut self,
         tokens: &[u32],
-        budget: Option<&Arc<ExecutionBudget>>,
+        cancelled: &CancellationProbe,
     ) -> anyhow::Result<usize> {
         for (index, &token) in tokens.iter().enumerate() {
-            let accepted = self.run_budgeted(budget, |parser| {
+            if index % 256 == 0 {
+                cancelled.check()?;
+            }
+            let accepted = self.run(|parser| {
                 if !parser.validate_token(token)? { return Ok(false); }
                 let backtrack = parser.consume_token(token)?;
                 parser.check_stop()?;
@@ -272,25 +285,18 @@ impl ByteMatcher {
         }
         Ok(tokens.len())
     }
-    fn rollback(
-        &mut self,
-        count: usize,
-        budget: Option<&Arc<ExecutionBudget>>,
-    ) -> anyhow::Result<()> {
-        if let Some(budget) = budget {
-            budget.charge_work(u64::try_from(count)?)?;
-        }
-        self.run_budgeted(budget, |parser| parser.rollback(count))
+    fn rollback(&mut self, count: usize, cancelled: &CancellationProbe) -> anyhow::Result<()> {
+        self.run_checked(cancelled, |parser| parser.rollback(count))
     }
-    fn is_accepting(&mut self, budget: Option<&Arc<ExecutionBudget>>) -> anyhow::Result<bool> {
-        self.run_budgeted(budget, |parser| Ok(parser.is_accepting()))
+    fn is_accepting(&mut self, cancelled: &CancellationProbe) -> anyhow::Result<bool> {
+        self.run_checked(cancelled, |parser| Ok(parser.is_accepting()))
     }
     fn vocabulary_mask(
         &mut self,
         vocabulary: &GrammarTokenVocabulary,
-        budget: Option<&Arc<ExecutionBudget>>,
+        cancelled: &CancellationProbe,
     ) -> anyhow::Result<SimpleVob> {
-        self.run_budgeted(budget, |parser| {
+        self.run_checked(cancelled, |parser| {
             if parser.stopped() { return Ok(vocabulary.trie().alloc_token_set()); }
             let forced_prefix = parser.force_bytes();
             // The backend cache keys grammar state, not vocabulary identity.
@@ -346,9 +352,6 @@ struct Trial {
 impl GrammarByteCursor {
     /// Compile one schema with an explicit bound on committed and candidate bytes.
     pub fn json_schema(schema: &serde_json::Value, max_bytes: usize) -> anyhow::Result<Self> {
-        if let Some(budget) = fancy_regex::budget::current_execution_budget() {
-            budget.charge_work(1)?;
-        }
         Self::compile(
             GrammarInit::Serialized(TopLevelGrammar::from_json_schema(schema.clone())),
             Self::byte_limit(max_bytes)?,
@@ -366,9 +369,6 @@ impl GrammarByteCursor {
         Option<Self>,
         Vec<onnx_genai_llguidance::api::GrammarRootStatus>,
     )> {
-        if let Some(budget) = fancy_regex::budget::current_execution_budget() {
-            budget.charge_work(u64::try_from(schemas.len())?.saturating_add(1))?;
-        }
         use onnx_genai_llguidance::api::GrammarWithLexer;
         ensure!(
             !schemas.is_empty(),
@@ -394,7 +394,7 @@ impl GrammarByteCursor {
             onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 TopLevelGrammar { grammars, max_tokens: None }
                     .compile_with_empty_json_roots(None, ParserLimits::default())
-            })).context("compile offered tool parameter catalog before generation; repair invalid schemas or increase explicit compiler limits")?;
+            })).context("compile offered tool parameter catalog before generation; repair invalid/unsupported schemas or reduce aggregate schema complexity")?;
         ensure!(
             statuses.len() == schemas.len() + 1,
             "tool parameter compiler returned inconsistent root status count"
@@ -427,10 +427,22 @@ impl GrammarByteCursor {
         schemas: &[serde_json::Value],
         max_wire_bytes: usize,
         max_argument_bytes: usize,
-    ) -> anyhow::Result<(Self, Vec<onnx_genai_llguidance::api::GrammarRootStatus>)> {
-        if let Some(budget) = fancy_regex::budget::current_execution_budget() {
-            budget.charge_work(u64::try_from(schemas.len())?.saturating_add(1))?;
-        }
+    ) -> anyhow::Result<(Self, Vec<GrammarRootStatus>)> {
+        Self::link_wire_schema_catalog(wire_grammar, schemas, max_wire_bytes, max_argument_bytes)?
+            .instantiate()
+    }
+
+    /// Link once and inspect selected JSON roots before creating a byte parser.
+    /// Required/Specific tool policies validate their selected roots here; a
+    /// generic wire may still admit plain text with every argument root empty.
+    pub fn link_wire_schema_catalog(
+        wire_grammar: &str,
+        schemas: &[serde_json::Value],
+        max_wire_bytes: usize,
+        max_argument_bytes: usize,
+    ) -> anyhow::Result<LinkedGrammarCatalog> {
+        let cancelled = CancellationProbe::capture();
+        cancelled.check()?;
         use onnx_genai_llguidance::api::GrammarWithLexer;
         ensure!(
             !schemas.is_empty(),
@@ -438,6 +450,16 @@ impl GrammarByteCursor {
         );
         Self::byte_limit(max_argument_bytes)?;
         Self::byte_limit(max_wire_bytes)?;
+        let overhead = format!("selector_{}:", schemas.len() - 1)
+            .len()
+            .max("wire:".len());
+        let argument_capacity = max_argument_bytes
+            .checked_add(overhead)
+            .context("argument limit plus internal selector exceeds addressable bytes")?;
+        let wire_capacity = max_wire_bytes
+            .checked_add("wire:".len())
+            .context("wire limit plus internal selector exceeds addressable bytes")?;
+        let max_bytes = argument_capacity.max(wire_capacity);
         let alternatives = std::iter::once("\"wire:\" @wire".to_owned())
             .chain(
                 (0..schemas.len()).map(|index| format!("\"selector_{index}:\" @parameter_{index}")),
@@ -464,24 +486,12 @@ impl GrammarByteCursor {
             "wire catalog compiler returned inconsistent root count"
         );
         let statuses = statuses.into_iter().skip(2).collect::<Vec<_>>();
-        let overhead = format!("selector_{}:", schemas.len() - 1)
-            .len()
-            .max("wire:".len());
-        let argument_capacity = max_argument_bytes
-            .checked_add(overhead)
-            .context("argument limit plus internal selector exceeds addressable bytes")?;
-        let wire_capacity = max_wire_bytes
-            .checked_add("wire:".len())
-            .context("wire limit plus internal selector exceeds addressable bytes")?;
-        let max_bytes = argument_capacity.max(wire_capacity);
-        Ok((
-            Self::compile(
-                grammar,
-                Self::byte_limit(max_bytes)?,
-                "wire and tool parameters",
-            )?,
+        Ok(LinkedGrammarCatalog {
+            grammar,
             statuses,
-        ))
+            max_bytes: Self::byte_limit(max_bytes)?,
+            cancelled,
+        })
     }
 
     /// Anchor a view at one internal branch without compiling another graph.
@@ -496,9 +506,7 @@ impl GrammarByteCursor {
         );
         let mut selected = self.empty_fork()?;
         selected.commit(selector.as_bytes())?;
-        selected.initial = selected
-            .matcher
-            .deep_clone_budgeted(selected.budget.as_ref())?;
+        selected.initial = selected.matcher.checked_clone(&selected.cancelled)?;
         selected.committed.clear();
         selected.max_bytes = Self::byte_limit(max_bytes)?;
         Ok(selected)
@@ -506,9 +514,6 @@ impl GrammarByteCursor {
 
     /// Compile a text regular expression independently of model vocabulary IDs.
     pub fn regex(pattern: &str, max_bytes: usize) -> anyhow::Result<Self> {
-        if let Some(budget) = fancy_regex::budget::current_execution_budget() {
-            budget.charge_work(1)?;
-        }
         Self::compile(
             GrammarInit::Serialized(TopLevelGrammar::from_regex(pattern)),
             Self::byte_limit(max_bytes)?,
@@ -519,9 +524,6 @@ impl GrammarByteCursor {
     /// Compile a text Lark grammar. Model-token directives cannot be evaluated
     /// as byte IDs and are rejected from the compiled grammar, including nested rules.
     pub fn lark(grammar: &str, max_bytes: usize) -> anyhow::Result<Self> {
-        if let Some(budget) = fancy_regex::budget::current_execution_budget() {
-            budget.charge_work(u64::try_from(grammar.len())?.saturating_add(1))?;
-        }
         let max_bytes = Self::byte_limit(max_bytes)?;
         // Classify the parsed language before binding a vocabulary. A byte
         // environment cannot validate real model IDs or named special tokens.
@@ -546,10 +548,16 @@ impl GrammarByteCursor {
     }
 
     fn compile(grammar: GrammarInit, max_bytes: NonZeroUsize, kind: &str) -> anyhow::Result<Self> {
-        let budget = fancy_regex::budget::current_execution_budget();
-        if let Some(budget) = &budget {
-            budget.charge_work(1)?;
-        }
+        Self::compile_with_control(grammar, max_bytes, kind, CancellationProbe::capture())
+    }
+
+    fn compile_with_control(
+        grammar: GrammarInit,
+        max_bytes: NonZeroUsize,
+        kind: &str,
+        cancelled: CancellationProbe,
+    ) -> anyhow::Result<Self> {
+        cancelled.check()?;
 
         // Each real token is one byte. 0xff can never occur in valid UTF-8 and
         // is rejected before recognition; its empty cell is never consumed.
@@ -596,9 +604,6 @@ impl GrammarByteCursor {
             if !seen.insert(symbol) {
                 continue;
             }
-            if let Some(budget) = &budget {
-                budget.charge_work(1)?;
-            }
             let data = compiled.sym_data(symbol);
             ensure!(
                 data.props.max_tokens == usize::MAX && data.props.temperature == 0.0,
@@ -607,37 +612,18 @@ impl GrammarByteCursor {
             );
             for rule in compiled.rules_of(symbol) {
                 let (rhs, _, _) = compiled.rule_rhs(*rule);
-                if let Some(budget) = &budget {
-                    budget.charge_work(u64::try_from(rhs.len())?.saturating_add(1))?;
-                }
                 pending.extend_from_slice(rhs);
             }
         }
-        let matcher = ByteMatcher::new(parser, budget.as_ref())?;
+        let matcher = ByteMatcher::new(parser, &cancelled)?;
         Ok(Self {
-            initial: matcher.deep_clone_budgeted(budget.as_ref())?,
+            initial: matcher.checked_clone(&cancelled)?,
             matcher,
             committed: Vec::new(),
             max_bytes,
             failure: None,
-            budget,
+            cancelled,
         })
-    }
-
-    /// Attach only the same actual request authority captured during preparation.
-    pub(crate) fn bind_execution_budget(
-        &mut self,
-        budget: Arc<ExecutionBudget>,
-    ) -> anyhow::Result<()> {
-        ensure!(
-            self.budget
-                .as_ref()
-                .is_none_or(|actual| Arc::ptr_eq(actual, &budget)),
-            "grammar cursor belongs to another request work authority; prepare its catalog against the actual Engine request"
-        );
-        budget.check_cancelled()?;
-        self.budget = Some(budget);
-        Ok(())
     }
 
     fn check_input(&self, bytes: &[u8]) -> anyhow::Result<()> {
@@ -656,10 +642,7 @@ impl GrammarByteCursor {
             }
             .into());
         }
-        if let Some(budget) = &self.budget {
-            budget.charge_work(u64::try_from(bytes.len())?.saturating_add(1))?;
-        }
-        Ok(())
+        self.cancelled.check()
     }
 
     fn trial(&mut self, bytes: &[u8]) -> anyhow::Result<Trial> {
@@ -678,14 +661,14 @@ impl GrammarByteCursor {
                 .position(|byte| *byte == 0xff)
                 .unwrap_or(bytes.len());
             self.matcher
-                .try_consume_tokens(&tokens[..valid_utf8_part], self.budget.as_ref())
+                .try_consume_tokens(&tokens[..valid_utf8_part], &self.cancelled)
                 .context("check candidate bytes against the compiled grammar")?
         };
         let status = if accepted == bytes.len() {
             GrammarCandidate::Viable {
                 complete: self
                     .matcher
-                    .is_accepting(self.budget.as_ref())
+                    .is_accepting(&self.cancelled)
                     .context("check grammar grammar EOF eligibility")?,
             }
         } else {
@@ -701,9 +684,9 @@ impl GrammarByteCursor {
     }
 
     fn restore_committed(&mut self) -> anyhow::Result<()> {
-        let mut fresh = self.initial.deep_clone_budgeted(self.budget.as_ref())?;
+        let mut fresh = self.initial.checked_clone(&self.cancelled)?;
         let accepted = fresh
-            .try_consume_tokens(&self.committed, self.budget.as_ref())
+            .try_consume_tokens(&self.committed, &self.cancelled)
             .context("replay committed grammar bytes after a backend failure")?;
         ensure!(
             accepted == self.committed.len(),
@@ -733,7 +716,7 @@ impl GrammarByteCursor {
 
     fn rollback(&mut self, accepted: usize) -> anyhow::Result<()> {
         self.matcher
-            .rollback(accepted, self.budget.as_ref())
+            .rollback(accepted, &self.cancelled)
             .context("restore grammar grammar state after candidate inspection")
             .map_err(|error| self.recover(error))
     }
@@ -762,10 +745,7 @@ impl GrammarByteCursor {
                 "committed grammar UTF-8 tail cannot continue the grammar; rebuild the projection before computing model candidates"
             );
         }
-        match self
-            .matcher
-            .vocabulary_mask(vocabulary, self.budget.as_ref())
-        {
+        match self.matcher.vocabulary_mask(vocabulary, &self.cancelled) {
             Ok(mask) => {
                 self.rollback(trial.accepted)?;
                 Ok(mask)
@@ -796,7 +776,7 @@ impl GrammarByteCursor {
 
     /// Discard the current prefix and begin again with the already compiled grammar.
     pub fn reset(&mut self) -> anyhow::Result<()> {
-        let fresh = self.initial.deep_clone_budgeted(self.budget.as_ref())?;
+        let fresh = self.initial.checked_clone(&self.cancelled)?;
         self.matcher = fresh;
         self.committed.clear();
         self.failure = None;
@@ -808,12 +788,12 @@ impl GrammarByteCursor {
             return Err(failure.clone().into());
         }
         Ok(Self {
-            matcher: self.initial.deep_clone_budgeted(self.budget.as_ref())?,
-            initial: self.initial.deep_clone_budgeted(self.budget.as_ref())?,
+            matcher: self.initial.checked_clone(&self.cancelled)?,
+            initial: self.initial.checked_clone(&self.cancelled)?,
             committed: Vec::new(),
             max_bytes: self.max_bytes,
             failure: None,
-            budget: self.budget.clone(),
+            cancelled: self.cancelled.clone(),
         })
     }
 
@@ -852,9 +832,6 @@ impl GrammarByteCursor {
                 offset: 0,
             }
             .into());
-        }
-        if let Some(budget) = &self.budget {
-            budget.charge_work(u64::try_from(text.len())?.saturating_add(1))?;
         }
         let mut normalized = crate::json_prefix::JsonPrefix::parse(text)?;
         // Prefix the canonical representation rather than committing a selector
@@ -1034,50 +1011,78 @@ mod tests {
     }
 
     #[test]
-    fn shared_grammar_work_budget_covers_prepare_preview_reset_and_refusal() {
-        use std::sync::atomic::AtomicBool;
-        let budget = ExecutionBudget::accounting(
-            1_000_000,
-            32 * 1024 * 1024,
-            Arc::new(AtomicBool::new(false)),
-        );
-        let binding = budget.enter();
+    fn grammar_preview_and_reset_use_native_limits_without_a_shared_work_ledger() {
         let mut cursor = GrammarByteCursor::json_schema(&json!({"const":{"x":1}}), 128).unwrap();
-        drop(binding);
-        assert!(Arc::ptr_eq(cursor.budget.as_ref().unwrap(), &budget));
-        let prepared = budget.snapshot().charged_work;
-        assert!(prepared > 0);
-        cursor.preview_json_root(r#"{"x":1}"#).unwrap();
-        let previewed = budget.snapshot().charged_work;
-        assert!(previewed > prepared);
+        assert!(matches!(
+            cursor.preview_json_root(r#"{"x":1}"#).unwrap(),
+            GrammarCandidate::Viable { complete: true }
+        ));
+        cursor.commit(b"{").unwrap();
         cursor.reset().unwrap();
-        assert!(budget.snapshot().charged_work > previewed);
-        let other = ExecutionBudget::accounting(
-            1_000_000,
-            32 * 1024 * 1024,
-            Arc::new(AtomicBool::new(false)),
-        );
-        assert!(cursor.bind_execution_budget(other).is_err());
-        budget
-            .charge_work(1_000_000 - budget.snapshot().charged_work)
-            .unwrap();
-        let error = cursor.preview_json_root(r#"{"x":1}"#).unwrap_err();
-        assert!(error.is::<fancy_regex::Error>(), "{error:#}");
         assert_eq!(cursor.committed_bytes(), 0);
+        assert!(matches!(
+            cursor.preview_json_root(r#"{"x":2}"#).unwrap(),
+            GrammarCandidate::Rejected { .. }
+        ));
     }
 
     #[test]
     fn grammar_preparation_and_existing_views_keep_the_original_cancel_probe() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let budget = ExecutionBudget::accounting(1_000_000, 32 * 1024 * 1024, cancelled.clone());
-        let binding = budget.enter();
+        let control = crate::GenerationControl::new();
+        let binding = crate::decoded_text_control::bind(Some(&control));
         let cursor = GrammarByteCursor::json_schema(&json!(true), 128).unwrap();
-        cancelled.store(true, Ordering::Release);
-        let error = cursor.preview_json_root("{}").unwrap_err();
-        assert!(error.is::<fancy_regex::Error>(), "{error:#}");
-        assert!(GrammarByteCursor::json_schema(&json!(true), 128).is_err());
         drop(binding);
+        assert!(control.cancel());
+        let error = cursor.preview_json_root("{}").unwrap_err();
+        assert!(
+            error.is::<crate::pipeline::GenerationCancelled>(),
+            "{error:#}"
+        );
+        let _binding = crate::decoded_text_control::bind(Some(&control));
+        assert!(GrammarByteCursor::json_schema(&json!(true), 128).is_err());
+    }
+
+    #[test]
+    fn linked_catalog_initialization_uses_its_original_request_control() {
+        let original = crate::GenerationControl::new();
+        let binding = crate::decoded_text_control::bind(Some(&original));
+        let linked = GrammarByteCursor::link_wire_schema_catalog(
+            "start: \"plain\"",
+            &[json!({"type":"object"})],
+            128,
+            128,
+        )
+        .unwrap();
+        drop(binding);
+        let other = crate::GenerationControl::new();
+        assert!(other.cancel());
+        let _other_binding = crate::decoded_text_control::bind(Some(&other));
+        let (cursor, _) = linked.instantiate().unwrap();
+        let mut wire = cursor.selected_root("wire:", 128).unwrap();
+        assert!(matches!(
+            wire.preview(b"plain").unwrap(),
+            GrammarCandidate::Viable { complete: true }
+        ));
+        assert!(original.cancel());
+        assert!(
+            wire.preview(b"plain")
+                .unwrap_err()
+                .is::<crate::pipeline::GenerationCancelled>()
+        );
+    }
+
+    #[test]
+    fn forced_empty_wire_can_report_root_status_without_a_dummy_language() {
+        let linked = GrammarByteCursor::link_wire_schema_catalog(
+            "start: @parameter_0",
+            &[json!(false)],
+            128,
+            128,
+        )
+        .unwrap();
+        assert_eq!(linked.root_statuses(), &[GrammarRootStatus::NoInstances]);
+        // The policy rejects this selection before instantiate: no sentinel,
+        // epsilon argument, second parser or standalone SAT probe is needed.
     }
 
     #[test]

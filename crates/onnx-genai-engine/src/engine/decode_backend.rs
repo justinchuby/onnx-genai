@@ -348,6 +348,7 @@ mod prediction_limit_tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )?;
         assert!(native_speculation_plan(&options, &chain).is_some());
         chain.add(Box::new(crate::logits::StopSequenceProcessor::new(vec![
@@ -381,6 +382,7 @@ mod prediction_limit_tests {
             false,
             None,
             scope.clone(),
+            None,
             None,
         )?;
         assert!(
@@ -524,6 +526,7 @@ mod prediction_limit_tests {
                 false,
                 None,
                 scope.clone(),
+                None,
                 None,
             )?;
             assert!(native_speculation_plan(&changed, &chain).is_none());

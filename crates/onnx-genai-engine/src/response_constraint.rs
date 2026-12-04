@@ -606,25 +606,6 @@ impl ContentConstraint {
         )
     }
 
-    pub(crate) fn xml_tool_call(
-        tokenizer: &Tokenizer,
-        grammar: &str,
-        projection_kind: ProjectionKind,
-        prefix: &str,
-        max_bytes: usize,
-        tokens: ConstraintTokens,
-    ) -> anyhow::Result<Self> {
-        Self::new(
-            tokenizer,
-            GrammarByteCursor::lark(grammar, max_bytes)?,
-            Normalization::CanonicalXml,
-            projection_kind,
-            prefix,
-            max_bytes,
-            tokens,
-        )
-    }
-
     pub(crate) fn text(
         tokenizer: &Tokenizer,
         grammar: &crate::config::TextGrammar,
@@ -649,6 +630,32 @@ impl ContentConstraint {
             tokens,
         )
     }
+    /// Consume a branch view from the actual Engine-prepared grammar catalog.
+    /// This path never recompiles source or creates a second parser factory.
+    pub(crate) fn prepared_catalog(
+        tokenizer: &Tokenizer,
+        cursor: GrammarByteCursor,
+        spelling: crate::config::GrammarSpelling,
+        projection_kind: ProjectionKind,
+        prefix: &str,
+        max_bytes: usize,
+        tokens: ConstraintTokens,
+    ) -> anyhow::Result<Self> {
+        let normalization = match spelling {
+            crate::config::GrammarSpelling::Literal => Normalization::Literal,
+            crate::config::GrammarSpelling::CanonicalXml => Normalization::CanonicalXml,
+        };
+        Self::new(
+            tokenizer,
+            cursor,
+            normalization,
+            projection_kind,
+            prefix,
+            max_bytes,
+            tokens,
+        )
+    }
+
     fn new(
         tokenizer: &Tokenizer,
         mut json: GrammarByteCursor,
@@ -841,7 +848,7 @@ impl ContentConstraint {
         state.history.clear();
         state.raw = state.projection.content(false)?;
         state.normalized = self.normalization.parse(&state.raw)?;
-        state.json.reset();
+        state.json.reset()?;
         state.json.commit(state.normalized.canonical().as_bytes())?;
         state.ended = false;
         Ok(())
@@ -3118,7 +3125,8 @@ mod tests {
                         false,
                         None,
                         crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
-                        None
+                        None,
+                        None,
                     )
                     .err()
                     .unwrap()
@@ -3131,6 +3139,7 @@ mod tests {
                     false,
                     None,
                     crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                    None,
                     None,
                 )
                 .unwrap();
@@ -3570,6 +3579,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .err()
         .unwrap();
@@ -3654,6 +3664,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .unwrap();
         for opening in [22u32, 23] {
@@ -3690,6 +3701,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )
         .unwrap();
@@ -3829,6 +3841,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .unwrap();
         assert!(mask(&chain, &[])[4].is_finite());
@@ -3849,6 +3862,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .unwrap();
         assert!(
@@ -3864,6 +3878,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )
         .unwrap();
@@ -3899,6 +3914,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )
         .unwrap();
@@ -3945,6 +3961,7 @@ mod tests {
                 None,
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
                 None,
+                None,
             )
             .unwrap();
             let mut history = Vec::new();
@@ -3975,6 +3992,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )
         .unwrap();
@@ -4021,6 +4039,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .unwrap();
         assert!(mask(&chain, &[22])[4].is_finite());
@@ -4043,6 +4062,7 @@ mod tests {
                 false,
                 None,
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                None,
                 None,
             )
             .unwrap();
@@ -4078,6 +4098,7 @@ mod tests {
                 false,
                 None,
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                None,
                 None,
             )
             .unwrap();
@@ -4118,6 +4139,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .unwrap();
         let initial = mask(&chain, &[]);
@@ -4155,6 +4177,7 @@ mod tests {
                     false,
                     None,
                     crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                    None,
                     None,
                 )
                 .unwrap();
@@ -4200,6 +4223,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .unwrap();
         for ids in [vec![], vec![25], vec![22], vec![25], vec![], vec![22]] {
@@ -4216,6 +4240,7 @@ mod tests {
                 false,
                 None,
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                None,
                 None,
             )
             .unwrap()
@@ -4344,7 +4369,7 @@ mod tests {
                         ..Default::default()
                     };
                     let compiled = crate::processors::build_constraint(
-                        &options, &tokenizer, None, &scope, None,
+                        &options, &tokenizer, None, &scope, None, None,
                     )
                     .unwrap();
                     let mut prepared = compiled.constraint.prepare(&context, &scope).unwrap();
@@ -4557,6 +4582,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )
         .unwrap();

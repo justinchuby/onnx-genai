@@ -1083,7 +1083,7 @@ pub(crate) fn workspace_bytes(
                 | crate::GenerateConstraint::JsonSchema { .. }
                 | crate::GenerateConstraint::Regex { .. }
                 | crate::GenerateConstraint::Lark { .. }
-                | crate::GenerateConstraint::XmlToolCall { .. }
+                | crate::GenerateConstraint::LarkCatalog { .. }
         )
     );
     let buffers = u64::try_from(options.max_constraint_bytes)?

@@ -82,84 +82,23 @@ impl ToolProtocol {
                 },
             ),
             ParsedToolProtocol::TaggedJsonV1 | ParsedToolProtocol::AtemXmlV1 => {
-                let Some(mut schemas) = forced_tool_choice_schemas(request)? else {
+                let Some(schemas) = forced_tool_choice_schemas(request)? else {
                     return Ok(ToolOutputConstraint::Unchanged);
                 };
-                if self.0 == ParsedToolProtocol::AtemXmlV1 {
-                    for (tool, schema) in &mut schemas {
-                        if tool.function.name.is_empty()
-                            || tool.function.name.len() > onnx_genai_metadata::MAX_TOOL_NAME_BYTES
-                        {
-                            return Err(ToolProtocolError("canonical XML generation requires nonempty function names within the UTF-8 byte limit".into()));
-                        }
-                        // Preserve the actual standalone root, including its
-                        // URI/dialect and existing compiler options. This owned
-                        // option only restricts root keys to the inbound XML
-                        // attribute encoding capability; nested JSON is intact.
-                        if schema == &serde_json::Value::Bool(false) {
-                            continue;
-                        }
-                        let root = schema.as_object_mut().ok_or_else(|| {
-                            ToolProtocolError("XML argument schema must have an object root".into())
-                        })?;
-                        let options = root
-                            .entry("x-guidance")
-                            .or_insert_with(|| serde_json::json!({}));
-                        let options = options.as_object_mut().ok_or_else(|| {
-                            ToolProtocolError(
-                                "XML argument schema x-guidance must be an options object".into(),
-                            )
-                        })?;
-                        for (key, standard) in [("item_separator", ","), ("key_separator", ":")] {
-                            if options
-                                .get(key)
-                                .is_some_and(|value| value.as_str() != Some(standard))
-                            {
-                                return Err(ToolProtocolError(format!(
-                                    "canonical XML generation requires standard JSON {key}; remove its x-guidance lexical override"
-                                )));
-                            }
-                        }
-                        if options
-                            .get("whitespace_pattern")
-                            .is_some_and(|value| !value.is_null())
-                        {
-                            return Err(ToolProtocolError("canonical XML generation requires the default JSON whitespace language; remove x-guidance.whitespace_pattern".into()));
-                        }
-                        options.insert("root_object_key_policy".into(), serde_json::json!({"min":1,"max":onnx_genai_metadata::MAX_TOOL_NAME_BYTES}));
-                    }
-                }
-                // JSON anyOf prunes backend-proven impossible branches. Retain
-                // that behavior when each alternative owns a standalone root.
-                // A single selected tool keeps its direct compilation path.
-                if schemas.len() > 1 || self.0 == ParsedToolProtocol::AtemXmlV1 {
-                    let mut viable = Vec::with_capacity(schemas.len());
-                    for (tool, schema) in schemas {
-                        let satisfiable =
-                            onnx_genai_engine::byte_grammar::json_schema_is_satisfiable(&schema)
-                                .map_err(|error| {
-                                    ToolProtocolError(format!(
-                                        "function {:?} parameters: {error:#}",
-                                        tool.function.name
-                                    ))
-                                })?;
-                        if satisfiable {
-                            viable.push((tool, schema));
-                        }
-                    }
-                    if viable.is_empty() {
-                        let reason = if self.0 == ParsedToolProtocol::AtemXmlV1 {
-                            "all required XML tool schemas have no instances within the named-parameter generation key-encoding capability (declared nonempty parameter names within the UTF-8 byte limit); revise tools[*].function.parameters or select a usable function"
-                        } else {
-                            "all required tool parameter schemas are unsatisfiable; revise tools[*].function.parameters or select a usable function"
-                        };
-                        return Err(ToolProtocolError(reason.into()));
-                    }
-                    schemas = viable;
-                }
-                // Every parameter document is compiled as its own %json root.
-                // Its dialect, base URI, pointers, anchors and registry remain
-                // exactly those of standalone parameter admission.
+                // Keep each normalized policy-bearing document independent.
+                // Compile/prune only inside the actual Engine request owner.
+                let parameters = parameter_documents(request, self.0)?;
+                let selected = Some(
+                    schemas
+                        .iter()
+                        .map(|(tool, _)| tool.function.name.clone())
+                        .collect(),
+                );
+                let ordinals = parameters
+                    .keys()
+                    .enumerate()
+                    .map(|(index, name)| (name.as_str(), index))
+                    .collect::<BTreeMap<_, _>>();
                 let names = (0..schemas.len())
                     .map(|index| format!("tool_{index}"))
                     .collect::<Vec<_>>();
@@ -178,7 +117,7 @@ impl ToolProtocol {
                     "call_id: %json {}\n",
                     serde_json::json!({"type":"string","minLength":1,"maxLength":onnx_genai_metadata::MAX_TOOL_CALL_ID_BYTES})
                 ));
-                for (rule, (tool, schema)) in names.iter().zip(schemas) {
+                for (rule, (tool, _schema)) in names.iter().zip(schemas) {
                     let fields = [
                         format!("{rule}_name"),
                         "id_field".into(),
@@ -200,27 +139,23 @@ impl ToolProtocol {
                             }
                         }
                     }
-                    let schema = serde_json::to_string(&schema).map_err(|error| {
-                        ToolProtocolError(format!(
-                            "tagged-json@v1 cannot encode function {:?} parameter schema: {error}",
-                            tool.function.name
-                        ))
-                    })?;
+                    let root_index = ordinals.get(tool.function.name.as_str()).ok_or_else(||
+                        ToolProtocolError(format!("selected function {:?} has no declared parameter root; repair tools/tool_choice", tool.function.name)))?;
                     grammar.push_str(&format!(
-                        "{rule}: \"{{\" ws ({}) ws \"}}\"\n{rule}_name: name_key ws \":\" ws {rule}_name_value\n{rule}_arguments: arguments_key ws \":\" ws {rule}_arguments_value\n{rule}_name_value: %json {}\n{rule}_arguments_value: %json {schema}\n",
+                        "{rule}: \"{{\" ws ({}) ws \"}}\"\n{rule}_name: name_key ws \":\" ws {rule}_name_value\n{rule}_arguments: arguments_key ws \":\" ws {rule}_arguments_value\n{rule}_name_value: %json {}\n{rule}_arguments_value: @parameter_{root_index}\n",
                         alternatives.join(" | "), serde_json::json!({"enum":[tool.function.name]})
                     ));
                 }
-                let constraint = if self.0 == ParsedToolProtocol::AtemXmlV1 {
-                    GenerateConstraint::XmlToolCall {
-                        grammar,
-                        prefix: String::new(),
-                    }
-                } else {
-                    GenerateConstraint::Lark {
-                        grammar,
-                        prefix: String::new(),
-                    }
+                let constraint = GenerateConstraint::LarkCatalog {
+                    grammar,
+                    parameters,
+                    selected,
+                    prefix: String::new(),
+                    spelling: if self.0 == ParsedToolProtocol::AtemXmlV1 {
+                        onnx_genai_engine::GrammarSpelling::CanonicalXml
+                    } else {
+                        onnx_genai_engine::GrammarSpelling::Literal
+                    },
                 };
                 Ok(ToolOutputConstraint::Set(Some(constraint)))
             }
@@ -351,15 +286,8 @@ pub(crate) fn request_policy(
     } else {
         policy
     };
-    if protocol.is_some_and(|p| p.parsed() == ParsedToolProtocol::FunctionKeyJsonV1) {
-        let schemas = request
-            .tools
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(|tool| Ok((tool.function.name.clone(), tool_argument_schema(tool)?)))
-            .collect::<Result<BTreeMap<_, _>, ToolProtocolError>>()?;
-        Ok(policy.with_parameter_schemas(schemas))
+    if let Some(protocol) = protocol {
+        Ok(policy.with_parameter_schemas(parameter_documents(request, protocol.parsed())?))
     } else {
         Ok(policy)
     }
@@ -767,8 +695,246 @@ fn tool_choice_prompt(choice: &ToolChoice) -> String {
     }
 }
 
+/// The same standalone documents feed wire generation and argument observation.
+fn parameter_documents(
+    request: &ChatCompletionRequest,
+    protocol: ParsedToolProtocol,
+) -> Result<BTreeMap<String, serde_json::Value>, ToolProtocolError> {
+    request
+        .tools
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|tool| {
+            let schema = tool_argument_schema(tool)?;
+            // The finite named-key policy belongs to forced generation. Auto
+            // observes original argument schemas and retains the inbound XML
+            // parser's valid dynamic parameter names and ordinary-text branch.
+            let forced = matches!(
+                &request.tool_choice,
+                Some(ToolChoice::Mode(ToolChoiceMode::Required)) | Some(ToolChoice::Specific(_))
+            );
+            let schema = if protocol == ParsedToolProtocol::AtemXmlV1 && forced {
+                xml_argument_document(tool, schema)?
+            } else {
+                schema
+            };
+            Ok((tool.function.name.clone(), schema))
+        })
+        .collect()
+}
+fn xml_argument_document(
+    tool: &ChatTool,
+    mut schema: serde_json::Value,
+) -> Result<serde_json::Value, ToolProtocolError> {
+    if tool.function.name.is_empty()
+        || tool.function.name.len() > onnx_genai_metadata::MAX_TOOL_NAME_BYTES
+    {
+        return Err(ToolProtocolError(
+            "canonical XML generation requires nonempty function names within the UTF-8 byte limit"
+                .into(),
+        ));
+    }
+    // Preserve the actual standalone root, including its
+    // URI/dialect and existing compiler options. This owned
+    // option only restricts root keys to the inbound XML
+    // attribute encoding capability; nested JSON is intact.
+    if schema == serde_json::Value::Bool(false) {
+        return Ok(schema);
+    }
+    let root = schema
+        .as_object_mut()
+        .ok_or_else(|| ToolProtocolError("XML argument schema must have an object root".into()))?;
+    let options = root
+        .entry("x-guidance")
+        .or_insert_with(|| serde_json::json!({}));
+    let options = options.as_object_mut().ok_or_else(|| {
+        ToolProtocolError("XML argument schema x-guidance must be an options object".into())
+    })?;
+    for (key, standard) in [("item_separator", ","), ("key_separator", ":")] {
+        if options
+            .get(key)
+            .is_some_and(|value| value.as_str() != Some(standard))
+        {
+            return Err(ToolProtocolError(format!(
+                "canonical XML generation requires standard JSON {key}; remove its x-guidance lexical override"
+            )));
+        }
+    }
+    if options
+        .get("whitespace_pattern")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(ToolProtocolError("canonical XML generation requires the default JSON whitespace language; remove x-guidance.whitespace_pattern".into()));
+    }
+    let (minimum, maximum) = match options.get("root_object_key_policy") {
+        None | Some(serde_json::Value::Null) => (1, onnx_genai_metadata::MAX_TOOL_NAME_BYTES),
+        Some(authored) => {
+            let bounds = authored.as_object().ok_or_else(|| ToolProtocolError(
+                                    "XML argument x-guidance.root_object_key_policy must be an object with integer min/max; repair the authored policy instead of replacing it".into()))?;
+            if bounds.len() != 2 || !bounds.contains_key("min") || !bounds.contains_key("max") {
+                return Err(ToolProtocolError("XML argument root_object_key_policy requires exactly min and max; remove unknown fields or supply both bounds".into()));
+            }
+            let read = |name: &str| {
+                bounds[name].as_u64().and_then(|value| usize::try_from(value).ok())
+                                    .ok_or_else(|| ToolProtocolError(format!("XML argument root_object_key_policy.{name} must be a nonnegative addressable integer; repair the authored policy")))
+            };
+            let lo = read("min")?;
+            let hi = read("max")?;
+            if lo > hi {
+                return Err(ToolProtocolError("XML argument root_object_key_policy.min exceeds max; repair the authored bounds".into()));
+            }
+            let intersection = (lo.max(1), hi.min(onnx_genai_metadata::MAX_TOOL_NAME_BYTES));
+            if intersection.0 > intersection.1 {
+                return Err(ToolProtocolError("XML generation cannot compose disjoint authored root-name bounds with its nonempty UTF-8 name capability; remove the root_object_key_policy override or supply compatible bounds (this is a capability refusal, not schema unsatisfiability)".into()));
+            }
+            intersection
+        }
+    };
+    options.insert(
+        "root_object_key_policy".into(),
+        serde_json::json!({"min":minimum,"max":maximum}),
+    );
+
+    Ok(schema)
+}
+
+#[cfg(test)]
+impl ToolProtocol {
+    // Test the new source-only serving boundary together with the actual
+    // generic catalog linker, without adding a production Server compiler.
+    fn admitted_output_constraint(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<ToolOutputConstraint, ToolProtocolError> {
+        let output = self.output_constraint(request)?;
+        if let ToolOutputConstraint::Set(Some(GenerateConstraint::LarkCatalog {
+            grammar,
+            parameters,
+            selected,
+            ..
+        })) = &output
+        {
+            let documents = parameters.values().cloned().collect::<Vec<_>>();
+            let linked =
+                onnx_genai_engine::byte_grammar::GrammarByteCursor::link_wire_schema_catalog(
+                    grammar, &documents, 32768, 32768,
+                )
+                .map_err(|error| {
+                    ToolProtocolError(format!(
+                        "compile offered function parameters before request admission: {error:#}"
+                    ))
+                })?;
+            let statuses = linked.root_statuses();
+            if let Some(selected) = selected {
+                let usable = parameters
+                    .keys()
+                    .zip(statuses.iter())
+                    .any(|(name, status)| {
+                        selected.contains(name)
+                            && matches!(
+                                status,
+                                onnx_genai_engine::byte_grammar::GrammarRootStatus::Compiled
+                            )
+                    });
+                if !usable {
+                    return Err(ToolProtocolError("all selected tool parameter schemas are unsatisfiable; repair parameters or choose automatic tool calls".into()));
+                }
+            }
+            linked
+                .instantiate()
+                .map_err(|error| {
+                    ToolProtocolError(format!("initialize admitted tool wire: {error:#}"))
+                })?
+                .0
+                .selected_root("wire:", 32768)
+                .map_err(|error| {
+                    ToolProtocolError(format!("admit selected tool wire: {error:#}"))
+                })?;
+        }
+        Ok(output)
+    }
+}
+
+#[cfg(test)]
+fn catalog_cursor_for_test(
+    grammar: &str,
+    documents: &BTreeMap<String, serde_json::Value>,
+    maximum: usize,
+) -> anyhow::Result<onnx_genai_engine::byte_grammar::GrammarByteCursor> {
+    let documents = documents.values().cloned().collect::<Vec<_>>();
+    let (master, _) = onnx_genai_engine::byte_grammar::GrammarByteCursor::wire_schema_catalog(
+        grammar, &documents, maximum, maximum,
+    )?;
+    master.selected_root("wire:", maximum)
+}
+
 #[cfg(test)]
 mod tests {
+    use onnx_genai_engine::byte_grammar::GrammarByteCursor;
+
+    #[test]
+    fn serving_catalog_preserves_all_offered_roots_without_compiling_and_shares_observer_documents()
+    {
+        for identity in ["function-key-json", "tagged-json", "atem-xml"] {
+            let protocol = protocol(identity);
+            let request: ChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({"messages":[], "tools":[
+                {"type":"function","function":{"name":"z","parameters":{"$ref":"#/$defs/missing"}}},
+                {"type":"function","function":{"name":"a","parameters":false}}],
+                "tool_choice":{"type":"function","function":{"name":"z"}}}))
+                .unwrap();
+            let ToolOutputConstraint::Set(Some(GenerateConstraint::LarkCatalog {
+                parameters,
+                selected,
+                grammar,
+                ..
+            })) = protocol.output_constraint(&request).unwrap()
+            else {
+                panic!("forced selection lost source");
+            };
+            assert_eq!(
+                parameters.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["a", "z"]
+            );
+            assert_eq!(
+                selected.unwrap(),
+                std::collections::BTreeSet::from(["z".to_owned()])
+            );
+            assert!(grammar.contains("@parameter_1"));
+            let policy = request_policy(&request, Some(&protocol)).unwrap();
+            assert_eq!(policy.parameter_schemas().unwrap(), &parameters);
+        }
+    }
+    #[test]
+    fn xml_authored_root_policy_preserves_narrow_bound_and_rejects_malformed_or_disjoint() {
+        let xml = protocol("atem-xml");
+        for (policy, accepted) in [
+            (serde_json::json!({"min":2,"max":3}), true),
+            (serde_json::json!({"min":0,"max":0}), false),
+            (serde_json::json!({"min":4,"max":2}), false),
+            (serde_json::json!({"min":1,"max":4,"unknown":true}), false),
+            (serde_json::json!({"min":"1","max":4}), false),
+        ] {
+            let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({"messages":[],"tool_choice":"required","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","x-guidance":{"root_object_key_policy":policy.clone()}}}}]})).unwrap();
+            let output = xml.output_constraint(&request);
+            assert_eq!(output.is_ok(), accepted, "{policy}: {output:?}");
+            if accepted {
+                let ToolOutputConstraint::Set(Some(GenerateConstraint::LarkCatalog {
+                    parameters,
+                    ..
+                })) = output.unwrap()
+                else {
+                    panic!("missing XML catalog");
+                };
+                assert_eq!(
+                    parameters["f"]["x-guidance"]["root_object_key_policy"],
+                    policy
+                );
+            }
+        }
+    }
+
     use super::*;
 
     fn protocol(identity: &str) -> ToolProtocol {
@@ -784,7 +950,7 @@ mod tests {
 
     #[test]
     fn argument_object_domain_retains_union_constraints_and_root_definitions() {
-        use onnx_genai_engine::byte_grammar::{GrammarByteCursor, GrammarCandidate};
+        use onnx_genai_engine::byte_grammar::GrammarCandidate;
         for schema in [
             None,
             Some(serde_json::Value::Null),
@@ -828,7 +994,6 @@ mod tests {
 
     #[test]
     fn argument_object_domain_does_not_turn_impossible_or_invalid_schemas_into_valid_tools() {
-        use onnx_genai_engine::byte_grammar::GrammarByteCursor;
         for schema in [
             serde_json::json!(false),
             serde_json::json!({"type":"string"}),
@@ -851,7 +1016,7 @@ mod tests {
 
     #[test]
     fn forced_argument_resources_preserve_reference_scope_and_tool_isolation() {
-        use onnx_genai_engine::byte_grammar::{GrammarByteCursor, GrammarCandidate};
+        use onnx_genai_engine::byte_grammar::GrammarCandidate;
         use serde_json::json;
         let object = |city: &str| json!({"type":"object","properties":{"city":{"const":city}},"required":["city"],"additionalProperties":false});
         let schemas = [
@@ -873,13 +1038,18 @@ mod tests {
                          {"type":"function","function":{"name":"other","parameters":{"$id":"https://example.invalid/args","allOf":[object("Rome")]}}}],
                 "tool_choice":"required"
             })).unwrap();
-            let ToolOutputConstraint::Set(Some(GenerateConstraint::Lark { grammar, .. })) =
-                protocol("tagged-json").output_constraint(&request).unwrap()
+            let ToolOutputConstraint::Set(Some(GenerateConstraint::LarkCatalog {
+                grammar,
+                parameters,
+                ..
+            })) = protocol("tagged-json")
+                .admitted_output_constraint(&request)
+                .unwrap()
             else {
                 panic!("missing forced grammar")
             };
-            let cursor = GrammarByteCursor::lark(&grammar, 16384)
-                .unwrap_or_else(|e| panic!("{parameters}: {e:#}"));
+            let cursor = catalog_cursor_for_test(&grammar, &parameters, 16384)
+                .unwrap_or_else(|e| panic!("{parameters:?}: {e:#}"));
             for (name, city, valid) in [
                 ("lookup", "Paris", true),
                 ("lookup", "Rome", false),
@@ -894,14 +1064,14 @@ mod tests {
                 assert_eq!(
                     matches!(result, GrammarCandidate::Viable { complete: true }),
                     valid,
-                    "{parameters}: {text}: {result:?}"
+                    "{parameters:?}: {text}: {result:?}"
                 );
             }
             let spaced = "<tool_call>\n{ \"arguments\" : { \"city\" : \"Paris\" } , \"id\" : \"call_1\" , \"name\" : \"lookup\" }\n</tool_call>";
             let spaced_result = cursor.preview_root(spaced.as_bytes()).unwrap();
             assert!(
                 matches!(spaced_result, GrammarCandidate::Viable { complete: true }),
-                "{parameters}: {spaced_result:?}: {spaced}"
+                "{parameters:?}: {spaced_result:?}: {spaced}"
             );
             for body in [
                 r#"{"name":"lookup","arguments":[],"id":"call_1"}"#.to_owned(),
@@ -928,7 +1098,7 @@ mod tests {
 
     #[test]
     fn required_tool_choice_retains_viable_tools_beside_impossible_schemas() {
-        use onnx_genai_engine::byte_grammar::{GrammarByteCursor, GrammarCandidate};
+        use onnx_genai_engine::byte_grammar::GrammarCandidate;
         use serde_json::json;
         for impossible in [
             json!(false),
@@ -940,12 +1110,17 @@ mod tests {
                 "tools":[{"type":"function","function":{"name":"impossible","parameters":impossible}},
                          {"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"const":"Paris"}},"required":["city"],"additionalProperties":false}}}]
             })).unwrap();
-            let ToolOutputConstraint::Set(Some(GenerateConstraint::Lark { grammar, .. })) =
-                protocol("tagged-json").output_constraint(&request).unwrap()
+            let ToolOutputConstraint::Set(Some(GenerateConstraint::LarkCatalog {
+                grammar,
+                parameters,
+                ..
+            })) = protocol("tagged-json")
+                .admitted_output_constraint(&request)
+                .unwrap()
             else {
                 panic!("missing forced constraint")
             };
-            let cursor = GrammarByteCursor::lark(&grammar, 4096)
+            let cursor = catalog_cursor_for_test(&grammar, &parameters, 4096)
                 .unwrap_or_else(|error| panic!("{impossible}: {error:#}"));
             assert!(matches!(cursor.preview_root(b"<tool_call>\n{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}\n</tool_call>").unwrap(),GrammarCandidate::Viable{complete:true}));
         }
@@ -953,7 +1128,6 @@ mod tests {
 
     #[test]
     fn required_tool_schema_pruning_preserves_invalid_and_impossible_failures() {
-        use onnx_genai_engine::byte_grammar::GrammarByteCursor;
         use serde_json::json;
         let request = |parameters: serde_json::Value,
                        choice: serde_json::Value,
@@ -967,12 +1141,12 @@ mod tests {
             .unwrap()
         };
         let error = protocol("tagged-json")
-            .output_constraint(&request(json!(false), json!("required"), json!(false)))
+            .admitted_output_constraint(&request(json!(false), json!("required"), json!(false)))
             .unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("all required tool parameter schemas are unsatisfiable"),
+                .contains("all selected tool parameter schemas are unsatisfiable"),
             "{error}"
         );
         for invalid in [
@@ -981,16 +1155,13 @@ mod tests {
             json!({"oneOf":[{"type":"object"},{"type":"object"}]}),
         ] {
             let error = protocol("tagged-json")
-                .output_constraint(&request(
+                .admitted_output_constraint(&request(
                     invalid,
                     json!("required"),
                     json!({"type":"object"}),
                 ))
                 .unwrap_err();
-            assert!(
-                error.to_string().contains("function \"broken\" parameters"),
-                "{error}"
-            );
+            assert!(error.to_string().contains("function parameters"), "{error}");
             assert!(!error.to_string().contains("all required"), "{error}");
         }
         let selected = request(
@@ -998,14 +1169,26 @@ mod tests {
             json!({"type":"function","function":{"name":"broken"}}),
             json!({"type":"object"}),
         );
-        let ToolOutputConstraint::Set(Some(GenerateConstraint::Lark { grammar, .. })) =
-            protocol("tagged-json")
-                .output_constraint(&selected)
-                .unwrap()
+        let ToolOutputConstraint::Set(Some(GenerateConstraint::LarkCatalog {
+            grammar,
+            parameters,
+            ..
+        })) = protocol("tagged-json")
+            .output_constraint(&selected)
+            .unwrap()
         else {
             panic!("missing specific-tool constraint")
         };
-        assert!(GrammarByteCursor::lark(&grammar, 4096).is_err());
+        let error = protocol("tagged-json")
+            .admitted_output_constraint(&selected)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("selected tool parameter schemas are unsatisfiable"),
+            "{error}"
+        );
+        assert!(catalog_cursor_for_test(&grammar, &parameters, 4096).is_err());
     }
 
     #[test]
@@ -1158,8 +1341,8 @@ mod tests {
         assert!(rendered.fallback_prefix.contains("<|tools|>"));
         assert!(rendered.fallback_prefix.contains("<|tool_choice|>"));
         assert!(matches!(
-            tagged.output_constraint(&request).unwrap(),
-            ToolOutputConstraint::Set(Some(GenerateConstraint::Lark { .. }))
+            tagged.admitted_output_constraint(&request).unwrap(),
+            ToolOutputConstraint::Set(Some(GenerateConstraint::LarkCatalog { .. }))
         ));
 
         let atem = protocol("atem-xml");
@@ -1167,9 +1350,44 @@ mod tests {
         assert!(rendered.fallback_prefix.contains("<atem:tools>"));
         assert!(rendered.fallback_prefix.contains("<|tool_choice|>"));
         assert!(matches!(
-            atem.output_constraint(&request).unwrap(),
-            ToolOutputConstraint::Set(Some(GenerateConstraint::XmlToolCall { .. }))
+            atem.admitted_output_constraint(&request).unwrap(),
+            ToolOutputConstraint::Set(Some(GenerateConstraint::LarkCatalog { .. }))
         ));
+    }
+
+    #[test]
+    fn xml_auto_observation_preserves_dynamic_keys_and_true_argument_schema() {
+        use onnx_genai_engine::byte_grammar::{GrammarByteCursor, GrammarCandidate};
+        let xml = protocol("atem-xml");
+        for schema in [
+            serde_json::json!(true),
+            serde_json::json!({"type":"object","additionalProperties":true}),
+        ] {
+            let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "messages":[],"tool_choice":"auto","tools":[{"type":"function","function":{"name":"lookup","parameters":schema}}]
+            })).unwrap();
+            assert!(matches!(
+                xml.output_constraint(&request).unwrap(),
+                ToolOutputConstraint::Unchanged
+            ));
+            let policy = request_policy(&request, Some(&xml)).unwrap();
+            let admitted = &policy.parameter_schemas().unwrap()["lookup"];
+            assert_eq!(
+                admitted,
+                &object_argument_schema(Some(&schema)).unwrap(),
+                "observation must not inherit a forced-generation key policy"
+            );
+            let cursor = GrammarByteCursor::json_schema(admitted, 1024).unwrap();
+            assert!(matches!(
+                cursor.preview_json_root(r#"{"dynamic":1}"#).unwrap(),
+                GrammarCandidate::Viable { complete: true }
+            ));
+            let parsed = xml.parsed().parse("<atem:invoke name=\"lookup\"><atem:parameter name=\"dynamic\">1</atem:parameter></atem:invoke>");
+            let onnx_genai_metadata::ToolParseOutcome::CompleteSoFar(calls) = parsed else {
+                panic!("valid inbound dynamic XML argument was rejected");
+            };
+            assert_eq!(calls[0].arguments, r#"{"dynamic":1}"#);
+        }
     }
 
     #[test]
@@ -1180,7 +1398,7 @@ mod tests {
         let xml = protocol("atem-xml");
         let schema = serde_json::json!({"$defs":{"Args":{"const":{"":1}}},"$ref":"#/$defs/Args"});
         let error = xml
-            .output_constraint(&request(schema.clone(), "required"))
+            .admitted_output_constraint(&request(schema.clone(), "required"))
             .unwrap_err();
         assert!(
             error
@@ -1189,13 +1407,14 @@ mod tests {
             "{error}"
         );
         assert!(matches!(
-            xml.output_constraint(&request(schema, "auto")).unwrap(),
+            xml.admitted_output_constraint(&request(schema, "auto"))
+                .unwrap(),
             ToolOutputConstraint::Unchanged
         ));
         for minimum in [1, 2] {
             let dynamic = serde_json::json!({"type":"object","patternProperties":{"^a$":{"type":"integer"}},"additionalProperties":false,"minProperties":minimum});
             let error = xml
-                .output_constraint(&request(dynamic, "required"))
+                .admitted_output_constraint(&request(dynamic, "required"))
                 .unwrap_err();
             assert!(
                 error
@@ -1206,12 +1425,12 @@ mod tests {
         }
         let lexical = serde_json::json!({"type":"object","x-guidance":{"key_separator":"="}});
         let error = xml
-            .output_constraint(&request(lexical, "required"))
+            .admitted_output_constraint(&request(lexical, "required"))
             .unwrap_err();
         assert!(error.to_string().contains("standard JSON"), "{error}");
         let invalid = serde_json::json!({"$ref":"#/$defs/missing"});
         let error = xml
-            .output_constraint(&request(invalid, "required"))
+            .admitted_output_constraint(&request(invalid, "required"))
             .unwrap_err();
         assert!(
             !error
@@ -1244,9 +1463,11 @@ mod tests {
                     schema["required"] = serde_json::json!([""]);
                 }
                 let single = xml
-                    .output_constraint(&request(schema.clone(), false))
+                    .admitted_output_constraint(&request(schema.clone(), false))
                     .unwrap_err();
-                let mixed = xml.output_constraint(&request(schema, true)).unwrap_err();
+                let mixed = xml
+                    .admitted_output_constraint(&request(schema, true))
+                    .unwrap_err();
                 assert_eq!(single.to_string(), mixed.to_string());
                 assert!(
                     !mixed
@@ -1258,10 +1479,10 @@ mod tests {
         }
         let policy_only = serde_json::json!({"type":"object","properties":{"":{"type":"integer"}},"required":[""],"additionalProperties":false});
         let single = xml
-            .output_constraint(&request(policy_only.clone(), false))
+            .admitted_output_constraint(&request(policy_only.clone(), false))
             .unwrap_err();
         let mixed = xml
-            .output_constraint(&request(policy_only, true))
+            .admitted_output_constraint(&request(policy_only, true))
             .unwrap_err();
         assert_eq!(single.to_string(), mixed.to_string());
         assert!(
@@ -1271,9 +1492,9 @@ mod tests {
             "{mixed}"
         );
         assert!(matches!(
-            xml.output_constraint(&request(serde_json::Value::Bool(false), true))
+            xml.admitted_output_constraint(&request(serde_json::Value::Bool(false), true))
                 .unwrap(),
-            ToolOutputConstraint::Set(Some(GenerateConstraint::XmlToolCall { .. }))
+            ToolOutputConstraint::Set(Some(GenerateConstraint::LarkCatalog { .. }))
         ));
     }
 
@@ -1287,14 +1508,24 @@ mod tests {
             serde_json::json!({"anyOf":[false,{"type":"object","additionalProperties":false,"minProperties":1}]}),
         ] {
             let request = serde_json::from_value::<ChatCompletionRequest>(serde_json::json!({"messages":[],"tools":[{"type":"function","function":{"name":"impossible","parameters":schema}},{"type":"function","function":{"name":"usable","parameters":{"type":"object"}}}],"tool_choice":"required"})).unwrap();
-            let ToolOutputConstraint::Set(Some(GenerateConstraint::XmlToolCall {
-                grammar, ..
-            })) = xml.output_constraint(&request).unwrap()
+            let ToolOutputConstraint::Set(Some(GenerateConstraint::LarkCatalog {
+                grammar,
+                parameters,
+                ..
+            })) = xml.admitted_output_constraint(&request).unwrap()
             else {
                 panic!("usable tool was not retained");
             };
             assert!(grammar.contains("usable"));
-            assert!(!grammar.contains("impossible"));
+            let cursor = catalog_cursor_for_test(&grammar, &parameters, 16384).unwrap();
+            assert!(matches!(
+                cursor
+                    .preview_root(
+                        b"<tool_call>\n{\"name\":\"impossible\",\"arguments\":{}}\n</tool_call>"
+                    )
+                    .unwrap(),
+                onnx_genai_engine::byte_grammar::GrammarCandidate::Rejected { .. }
+            ));
         }
     }
 

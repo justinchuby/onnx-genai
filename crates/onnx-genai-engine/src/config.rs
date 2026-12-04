@@ -2098,11 +2098,34 @@ impl GenerateOptions {
         // Standalone preflight owns its allocations under an explicit finite
         // request-derived bound. Engine execution supplies its actual domain.
         let bytes=self.max_constraint_bytes.checked_add(self.max_new_tokens.checked_mul(16).context("processor validation history bound overflow; shorten max_new_tokens")?).and_then(|bytes|bytes.checked_add(tokenizer.inner().get_vocab_size(true).checked_mul(64)?)).context("processor validation payload bound overflow; shorten generation or tokenizer vocabulary")?;
-        crate::processors::build_processor_chain(self, Some(tokenizer), false, None, crate::ProcessorAllocationScope::standalone(
-                u64::try_from(bytes)?.checked_add(
-                    crate::contextual_decoder::ContextualDecoderPlan::validation_bytes(tokenizer, self)?
-                ).context("processor validation including contextual decoder exceeds addressable host budget")?
-            ), None)
+        let scope = crate::ProcessorAllocationScope::standalone(
+            u64::try_from(bytes)?.checked_add(crate::contextual_decoder::ContextualDecoderPlan::validation_bytes(tokenizer, self)?)
+                .context("processor validation including contextual decoder exceeds addressable host budget")?);
+        let mut options = self.clone();
+        let execution = if matches!(
+            options.constraint,
+            Some(crate::GenerateConstraint::LarkCatalog { .. })
+        ) {
+            options.prepare_text_execution(
+                Some(tokenizer),
+                &scope,
+                crate::text_execution::TextExecutionDemand::Required,
+            )?
+        } else {
+            None
+        };
+        if let Some(execution) = &execution {
+            execution.prepare_tool_catalog(&options, &crate::ToolCallPolicy::Disabled)?;
+        }
+        crate::processors::build_processor_chain(
+            &options,
+            Some(tokenizer),
+            false,
+            None,
+            scope,
+            None,
+            execution,
+        )
         .map(drop)
     }
 
@@ -2394,13 +2417,28 @@ impl GrammarActivation {
     }
 }
 
+/// Logical spelling consumed by a prepared multi-root grammar view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrammarSpelling {
+    Literal,
+    CanonicalXml,
+}
+
 /// Built-in constrained decoding grammars. Prefix fields apply to raw text;
 /// leave them empty when response_projection owns the declared assistant prefill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenerateConstraint {
-    /// Generate one canonical JSON-valued Atem XML call. The grammar describes
-    /// its logical tagged-JSON projection, with standalone parameter schemas.
-    XmlToolCall { grammar: String, prefix: String },
+    /// A Lark envelope referencing independent `@parameter_N` JSON roots.
+    /// This carries source, not a precompiled graph or a request authority.
+    /// The Engine compiles and admits it once together with tool observation.
+    LarkCatalog {
+        grammar: String,
+        parameters: std::collections::BTreeMap<String, serde_json::Value>,
+        /// None is an unrestricted generic wire; Some requires one usable selected root.
+        selected: Option<BTreeSet<String>>,
+        prefix: String,
+        spelling: GrammarSpelling,
+    },
     /// llama.cpp GBNF over the raw newly generated stream, including channel
     /// markers and model-token references. Assistant prefill is not consumed.
     Gbnf {

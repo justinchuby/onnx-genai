@@ -1389,6 +1389,7 @@ impl Engine {
         &self,
         policy: &ToolCallPolicy,
         options: &GenerateOptions,
+        execution: Option<&Arc<crate::text_execution::PreparedTextExecution>>,
     ) -> anyhow::Result<Option<crate::pipeline::ToolCallStagedOutputObserver>> {
         let Some(protocol) = self.resolve_tool_call_protocol(policy)? else {
             return Ok(None);
@@ -1398,7 +1399,7 @@ impl Engine {
             policy.clone(),
             options.effective_preserved_tokens(),
         )
-        .compile_parameter_schemas(options.max_constraint_bytes)?;
+        .bind_parameter_catalog(execution)?;
         Ok(Some(match options.response_projection.as_ref() {
             Some(projection) => {
                 observer.with_projection(projection.clone(), self.tokenizer.as_deref()).map_err(|source| crate::logits::ConstraintPrefixError {
@@ -1425,12 +1426,25 @@ impl Engine {
         options: &mut GenerateOptions,
         custom_sampler: bool,
         demand: crate::text_execution::TextExecutionDemand,
+        policy: &ToolCallPolicy,
     ) -> anyhow::Result<crate::ProcessorChain> {
         let tokenizer = self.require_tokenizer()?;
         let issued_scope = self.processor_allocation_scope()?;
+        let demand = if policy.observes_output()
+            || matches!(
+                options.constraint,
+                Some(crate::GenerateConstraint::LarkCatalog { .. })
+            ) {
+            crate::text_execution::TextExecutionDemand::Required
+        } else {
+            demand
+        };
         let text_execution = options
             .prepare_text_execution(Some(tokenizer), &issued_scope, demand)
             .map_err(crate::ProcessorConfigurationError::classify)?;
+        if let Some(execution) = &text_execution {
+            execution.prepare_tool_catalog(options, policy)?;
+        }
         let scope = match &options.response_projection {
             Some(projection) => projection.prepared().context("actual Engine request response matcher was not issued before decoder preparation")?.scope().clone(),
             None => issued_scope,
@@ -1461,6 +1475,7 @@ impl Engine {
                         .context("declared model output vocabulary is not addressable")?,
                 )?,
             ),
+            text_execution.clone(),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
         chain.bind_publication_preparation(preparation)?;
@@ -1579,8 +1594,10 @@ impl Engine {
             &mut options,
             false,
             crate::text_execution::TextExecutionDemand::IfProjected,
+            &tool_call_policy,
         )?;
-        let mut tool_observer = self.tool_call_observer(&tool_call_policy, &options)?;
+        let mut tool_observer =
+            self.tool_call_observer(&tool_call_policy, &options, chain.text_execution())?;
         // Speculation is an optimization. Until its accepted-token callback can
         // carry a normal host stop, tool-aware requests use the ordinary
         // declared loop rather than losing transactional observation.
@@ -3259,8 +3276,10 @@ impl Engine {
             &mut options,
             custom_sampler.is_some(),
             crate::text_execution::TextExecutionDemand::IfProjected,
+            &tool_call_policy,
         )?;
-        let mut tool_observer = self.tool_call_observer(&tool_call_policy, &options)?;
+        let mut tool_observer =
+            self.tool_call_observer(&tool_call_policy, &options, chain.text_execution())?;
 
         let scheduled = self.admit_generate_request_with_scheduler(
             session_id,
@@ -4456,6 +4475,7 @@ impl Engine {
             &mut options,
             false,
             crate::text_execution::TextExecutionDemand::IfProjected,
+            &ToolCallPolicy::Disabled,
         )?;
         crate::pipeline::WorkflowGenerationCursor::validate_per_token_capability(&self.workflow)?;
         let mut state = self
@@ -5521,8 +5541,10 @@ impl Engine {
             &mut options,
             false,
             crate::text_execution::TextExecutionDemand::IfProjected,
+            &tool_call_policy,
         )?;
-        let mut tool_observer = self.tool_call_observer(&tool_call_policy, &options)?;
+        let mut tool_observer =
+            self.tool_call_observer(&tool_call_policy, &options, chain.text_execution())?;
         let speculation = tool_observer
             .is_none()
             .then(|| native_speculation_plan(&options, &chain))
@@ -10097,6 +10119,7 @@ mod catalog_text_execution_tests {
             &mut options,
             false,
             TextExecutionDemand::Required,
+            &ToolCallPolicy::Disabled,
         )?;
         let execution = chain
             .text_execution()
@@ -10157,6 +10180,7 @@ mod catalog_text_execution_tests {
             &mut options,
             false,
             TextExecutionDemand::Required,
+            &ToolCallPolicy::Disabled,
         )?;
         let execution = chain.text_execution().unwrap();
         let contextual = chain
@@ -10181,6 +10205,7 @@ mod catalog_text_execution_tests {
             &mut larger,
             false,
             TextExecutionDemand::Required,
+            &ToolCallPolicy::Disabled,
         )?;
         let renewed = retried.text_execution().unwrap();
         assert!(!Arc::ptr_eq(execution, renewed));

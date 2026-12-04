@@ -48,29 +48,40 @@ pub(super) fn constraint(
     let Some(schemas) = forced_tool_choice_schemas(request)? else {
         return Ok(ToolOutputConstraint::Unchanged);
     };
+    // Source-only preparation: schema compilation belongs to the actual
+    // Engine request owner. One ordered document map fixes root ordinals for
+    // both envelope generation and parameter observation.
+    let parameters = request
+        .tools
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|tool| Ok((tool.function.name.clone(), tool_argument_schema(tool)?)))
+        .collect::<Result<BTreeMap<_, _>, ToolProtocolError>>()?;
+    let ordinals = parameters
+        .keys()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index))
+        .collect::<BTreeMap<_, _>>();
+    let selected = Some(
+        schemas
+            .iter()
+            .map(|(tool, _)| tool.function.name.clone())
+            .collect(),
+    );
     let mut alternatives = Vec::new();
     let mut rules = String::new();
-    for (index, (tool, schema)) in schemas.into_iter().enumerate() {
-        if !onnx_genai_engine::byte_grammar::json_schema_is_satisfiable(&schema).map_err(
-            |error| {
-                ToolProtocolError(format!(
-                    "function {:?} parameters: {error:#}",
-                    tool.function.name
-                ))
-            },
-        )? {
-            continue;
-        }
+    for (index, (tool, _schema)) in schemas.into_iter().enumerate() {
+        let root_index = ordinals.get(tool.function.name.as_str()).ok_or_else(||
+            ToolProtocolError(format!("selected function {:?} has no offered parameter document; repair tools/tool_choice", tool.function.name)))?;
         let rule = format!("function_{index}");
         alternatives.push(rule.clone());
         let name = serde_json::to_string(&serde_json::json!({"const":tool.function.name}))
             .map_err(|error| ToolProtocolError(error.to_string()))?;
-        let schema =
-            serde_json::to_string(&schema).map_err(|error| ToolProtocolError(error.to_string()))?;
-        rules.push_str(&format!("{rule}: \"{{\" ws {rule}_name ws \":\" ws {rule}_arguments ws \"}}\"\n{rule}_name: %json {name}\n{rule}_arguments: %json {schema}\n"));
+        rules.push_str(&format!("{rule}: \"{{\" ws {rule}_name ws \":\" ws {rule}_arguments ws \"}}\"\n{rule}_name: %json {name}\n{rule}_arguments: @parameter_{root_index}\n"));
     }
     if alternatives.is_empty() {
-        return Err(ToolProtocolError("function-key-json@v1 all selected argument schemas are unsatisfiable; repair tools[*].function.parameters or select a usable function".into()));
+        return Err(ToolProtocolError("function-key-json@v1 forced choice has no selected offered functions; provide tools or choose automatic/none".into()));
     }
     // before_N recognizes exactly strings not containing the trigger: a
     // deterministic regular prefix automaton, without unsupported lookahead.
@@ -107,16 +118,21 @@ pub(super) fn constraint(
         }
     }
     grammar.push_str(&rules);
-    Ok(ToolOutputConstraint::Set(Some(GenerateConstraint::Lark {
-        grammar,
-        prefix: String::new(),
-    })))
+    Ok(ToolOutputConstraint::Set(Some(
+        GenerateConstraint::LarkCatalog {
+            grammar,
+            parameters,
+            selected,
+            spelling: onnx_genai_engine::GrammarSpelling::Literal,
+            prefix: String::new(),
+        },
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_genai_engine::byte_grammar::{GrammarByteCursor, GrammarCandidate};
+    use onnx_genai_engine::byte_grammar::GrammarCandidate;
     use serde_json::json;
     #[test]
     fn function_key_grammar_preserves_root_refs_atomic_keys_and_exact_batch_bound() {
@@ -127,12 +143,16 @@ mod tests {
             "tool_choice":"required"
         })).unwrap();
         for maximum in [1, 2] {
-            let ToolOutputConstraint::Set(Some(GenerateConstraint::Lark { grammar, .. })) =
-                constraint(&request, maximum).unwrap()
+            let ToolOutputConstraint::Set(Some(GenerateConstraint::LarkCatalog {
+                grammar,
+                parameters,
+                ..
+            })) = constraint(&request, maximum).unwrap()
             else {
                 panic!("forced choice lost its envelope")
             };
-            let cursor = GrammarByteCursor::lark(&grammar, 16384).unwrap();
+            let cursor =
+                super::super::catalog_cursor_for_test(&grammar, &parameters, 16384).unwrap();
             for (body, expected) in [
                 (r#"[{"read":{"x":1}}]"#, true),
                 (r#"[{"read_more":{"x":2}}]"#, true),
@@ -163,12 +183,15 @@ mod tests {
             ));
         }
         let request: ChatCompletionRequest = serde_json::from_value(json!({"model":"fixture","messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f"}},{"type":"function","function":{"name":"f_more"}}],"tool_choice":{"type":"function","function":{"name":"f_more"}}})).unwrap();
-        let ToolOutputConstraint::Set(Some(GenerateConstraint::Lark { grammar, .. })) =
-            constraint(&request, 1).unwrap()
+        let ToolOutputConstraint::Set(Some(GenerateConstraint::LarkCatalog {
+            grammar,
+            parameters,
+            ..
+        })) = constraint(&request, 1).unwrap()
         else {
             panic!("specific choice lost grammar")
         };
-        let cursor = GrammarByteCursor::lark(&grammar, 16384).unwrap();
+        let cursor = super::super::catalog_cursor_for_test(&grammar, &parameters, 16384).unwrap();
         assert!(matches!(
             cursor
                 .preview_root(b"<|tools_prefix|>[{\"f_more\":{}}]<|tools_suffix|>")
@@ -215,12 +238,15 @@ mod tests {
     #[test]
     fn function_key_grammar_content_and_optional_suffix_agree_with_authoritative_parser() {
         let request:ChatCompletionRequest=serde_json::from_value(json!({"model":"fixture","messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"const":1}},"required":["x"],"additionalProperties":false}}}],"tool_choice":"required"})).unwrap();
-        let ToolOutputConstraint::Set(Some(GenerateConstraint::Lark { grammar, .. })) =
-            constraint(&request, 2).unwrap()
+        let ToolOutputConstraint::Set(Some(GenerateConstraint::LarkCatalog {
+            grammar,
+            parameters,
+            ..
+        })) = constraint(&request, 2).unwrap()
         else {
             panic!("missing grammar")
         };
-        let cursor = GrammarByteCursor::lark(&grammar, 32768).unwrap();
+        let cursor = super::super::catalog_cursor_for_test(&grammar, &parameters, 32768).unwrap();
         for text in [
             "before<|tools_prefix|>[{\"f\":{\"x\":1}}]<|tools_suffix|>after",
             "<x<|tools_prefix|>[{\"f\":{\"x\":1}}]after",

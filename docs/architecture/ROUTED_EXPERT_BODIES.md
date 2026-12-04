@@ -115,3 +115,27 @@ NXRT_MLX_PLUGIN_PATH=/path/to/libonnxruntime_mlx_ep.dylib \
 Use a plugin built against the configured ORT ABI and an environment with access
 to the real Apple GPU. A missing library/device is an explicit test failure, not
 a skipped numerical comparison or CPU fallback.
+
+## Softmax-first consumed routes
+
+The native CPU SoftmaxFirst pattern exposes a `RoutedProgram` over the same
+`ExpertRoutes` snapshot consumed by its expert projections. TopK selects from
+the original full-axis FLOAT probabilities once; grouping preserves every
+occurrence and probability bit, including zero and non-finite weights. There is
+no SelectedLogits activity mask or selected-only probability normalization.
+
+One operation workspace owns the route decisions, grouping and projection
+staging. A complete coarse partition schedule runs all first projections, then
+one full occurrence-ordered activation phase, then all down projections and
+original-slot reduction. Exp sees the original complete tensor length: splitting
+it into smaller expert groups could change the CPU scalar/SIMD implementation
+choice. The driver must successfully execute its supplied operation before Y
+is published; refusal, incomplete execution or unwinding leaves caller Y intact.
+The existing SelectedLogits native execution remains separate and unchanged.
+
+This is a synchronous CPU routing capability, not a SoftmaxFirst expert-body
+exporter. The existing Session catalog builder currently creates exact expert
+region catalogs for QMoE, not this private pattern. Exposing consumed routes
+therefore does not by itself add residency guards, selective bank paging,
+device placement or overlap. Those steps must preserve the same probability,
+activation and reduction contracts without a second routing authority.
