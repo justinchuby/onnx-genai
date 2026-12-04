@@ -43,6 +43,18 @@ fn direct_ir_native_qwen2_split_half_bias_matches_same_python_gguf_all_outputs()
     );
 }
 
+#[test]
+fn direct_ir_native_qwen3_per_head_rms_matches_same_python_gguf_all_outputs() {
+    assert_same_python_source(
+        include_bytes!("fixtures/qwen3_per_head_rms_f32.gguf"),
+        include_str!("fixtures/qwen3_per_head_rms_f32_golden.json"),
+        "original GGUF split-half Q/K with per-head RMS; no basis permutation",
+        1,
+        4,
+        7,
+    );
+}
+
 fn assert_same_python_source(
     bytes: &[u8],
     golden_json: &str,

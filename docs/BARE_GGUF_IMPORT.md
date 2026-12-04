@@ -6,16 +6,17 @@ Rust builders live in `onnx-genai-mobius`; GGUF is an input frontend. This path
 uses neither a generated ONNX file nor a writable conversion-cache directory.
 Ordinary ONNX/package resolution retains its existing confinement rules.
 
-The first admitted profile is dense causal RMS/full interleaved RoPE/SwiGLU.
-Additional architectures, experts, sliding-window/rotary modes and companion
-components require complete typed implementations. Unsupported source semantics
+The [architecture coverage inventory](genai/MOBIUS_ARCHITECTURE_COVERAGE.md) lists
+the accepted structural profiles and their numerical evidence. Additional
+architectures, experts, sliding-window/rotary modes and companion components
+require complete typed implementations. Unsupported source semantics
 fail with their actual field. The former bounded graph recipes remain regression
 oracles, rather than the production architecture expansion mechanism.
 
 Native placement resolves once from actual session options and explicit device
 overrides. An unset device is admitted when the canonical resolver selects CPU;
 the prepared capability retains that placement for loading and worker reuse.
-A resolved/explicit accelerator remains outside this first profile and refuses
+A resolved/explicit accelerator remains outside the current direct-import CPU integration and refuses
 before source admission, without silently selecting CPU.
 
 ## Resources
