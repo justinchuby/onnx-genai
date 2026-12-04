@@ -1359,3 +1359,6 @@ fn routed_expert_empty_batch_uses_no_workspace_or_body_calls() {
         0
     );
 }
+
+#[path = "expert_source_import_tests.rs"]
+mod source_import_tests;
