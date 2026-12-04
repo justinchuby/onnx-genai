@@ -619,6 +619,14 @@ pub const CORE_CONFORMANCE: &[(SchemaVersion, &str)] = &[
             "Prepared visual decoder inputs declare the image_features PortRole explicitly; tensor geometry and dtype remain runtime facts, while opaque carried state cannot be inferred from port names or treated as image features.",
         ),
     ),
+    (
+        crate::version::TOKENIZER_ARTIFACT_FORMAT_SCHEMA_VERSION,
+        "Tokenizer artifact formats explicitly select standalone Hugging Face JSON, GGUF embedded Hugging Face JSON, or GGUF vocabulary without filename inference; omitted format retains standalone JSON semantics, and container formats require v1.23 with unknown formats and selector fields rejected.",
+    ),
+    (
+        crate::version::MTP_CONDITIONING_STATE_SCHEMA_VERSION,
+        "Accepted-prefix MTP recurrence owning target_hidden_input declares exactly one conditioning.state owner and target_hidden_on_cold_or_reset initialization; cold/reset uses the matching-position target seed and aligned steps use actual carried output, while KV-only state cannot imply conditioning ownership. Typed validation and model/pipeline loaders enforce the v1.24 feature floor.",
+    ),
 ];
 
 /// Look up a built-in extension by its exact declared identity and version.
