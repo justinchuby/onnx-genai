@@ -1803,6 +1803,7 @@ mod tests {
     fn expert_layout() -> ExpertTensorLayout {
         ExpertTensorLayout {
             version: 1,
+            source_shape: vec![3, 2, 4],
             experts: 3,
             rows_per_expert: 2,
             storage_elements_per_row: 4,

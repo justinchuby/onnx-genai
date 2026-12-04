@@ -324,6 +324,7 @@ fn make_aligned_catalog(n_experts: usize, gran: usize, file_offset: usize) -> We
     let cols = gran / rows;
     let layout = ExpertTensorLayout {
         version: 1,
+        source_shape: vec![n_experts, rows, cols],
         experts: n_experts,
         rows_per_expert: rows,
         storage_elements_per_row: cols,
@@ -350,6 +351,7 @@ fn make_aligned_catalog(n_experts: usize, gran: usize, file_offset: usize) -> We
 fn make_sub_granule_catalog(file_offset: usize) -> WeightRegionCatalog {
     let layout = ExpertTensorLayout {
         version: 1,
+        source_shape: vec![4, 8, 16],
         experts: 4,
         rows_per_expert: 8,
         storage_elements_per_row: 16,

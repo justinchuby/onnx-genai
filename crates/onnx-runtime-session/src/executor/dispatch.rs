@@ -22,6 +22,7 @@ struct SnapshotResidencyDriver<'a> {
     executor: onnx_runtime_ep_api::ExecutorInstanceId,
     inputs: &'a [Option<ValueId>],
     catalogs: &'a HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
+    handles: &'a HashMap<ValueId, WeightHandle>,
 }
 impl onnx_runtime_ep_api::routed_execution::RoutedDriver for SnapshotResidencyDriver<'_> {
     fn execute(
@@ -30,6 +31,11 @@ impl onnx_runtime_ep_api::routed_execution::RoutedDriver for SnapshotResidencyDr
     ) -> onnx_runtime_ep_api::Result<()> {
         let mut guard = None;
         for value in self.inputs.iter().flatten() {
+            // Cold metadata is not a runtime residency request. Only the
+            // existing capability-negotiated lazy delivery protocol opts in.
+            if !matches!(self.handles.get(value), Some(WeightHandle::Lazy(_))) {
+                continue;
+            }
             let Some(catalog) = self.catalogs.get(value) else {
                 continue;
             };
@@ -2447,6 +2453,9 @@ impl KernelDispatchContext<'_> {
         {
             let mut guard = None;
             for value in inputs.iter().flatten() {
+                if !matches!(self.weight_handles.get(value), Some(WeightHandle::Lazy(_))) {
+                    continue;
+                }
                 let Some(catalog) = self.expert_region_candidates.get(value) else {
                     continue;
                 };
@@ -2497,6 +2506,7 @@ impl KernelDispatchContext<'_> {
                             executor: self.executor,
                             inputs,
                             catalogs: self.expert_region_candidates,
+                            handles: self.weight_handles,
                         },
                     ),
                     None => kernel.execute_in_context(

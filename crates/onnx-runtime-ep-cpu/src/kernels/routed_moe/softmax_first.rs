@@ -12,6 +12,14 @@ use std::{alloc::Layout, mem::MaybeUninit, num::NonZeroUsize};
 
 pub(crate) struct Factory;
 impl KernelFactory for Factory {
+    fn expert_bank_metadata(
+        &self,
+        graph: &onnx_runtime_ir::Graph,
+        node: &Node,
+    ) -> Result<Vec<onnx_runtime_ep_api::ExpertBankMetadata>> {
+        metadata::discover(graph, node, &RoutedMoe::<SoftmaxFirst>::parse(node)?)
+    }
+
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         RoutedMoe::<SoftmaxFirst>::parse(node).map(|k| Box::new(k) as Box<dyn Kernel>)
     }

@@ -136,6 +136,16 @@ fn quantized_moe_attributes(node: &Node) -> Result<(MoeAttributes, usize, usize)
 }
 
 impl KernelFactory for QMoEFactory {
+    fn expert_bank_metadata(
+        &self,
+        graph: &onnx_runtime_ir::Graph,
+        node: &Node,
+    ) -> Result<Vec<onnx_runtime_ep_api::ExpertBankMetadata>> {
+        Ok(onnx_runtime_ep_api::expert_banks::qmoe_metadata(
+            graph, node,
+        ))
+    }
+
     fn lazy_weight_delivery(
         &self,
         _node: &Node,
@@ -2396,6 +2406,7 @@ impl QuantizedExpertMetadata {
                 tensor_len,
                 ExpertTensorLayout {
                     version: 1,
+                    source_shape: vec![experts, rows_per_expert, elements_per_row],
                     experts,
                     rows_per_expert,
                     storage_elements_per_row: elements_per_row,
@@ -4493,6 +4504,7 @@ mod tests {
         };
         let layout = |rows_per_expert, storage_elements_per_row| ExpertTensorLayout {
             version: 1,
+            source_shape: vec![EXPERTS, rows_per_expert, storage_elements_per_row],
             experts: EXPERTS,
             rows_per_expert,
             storage_elements_per_row,
@@ -4703,6 +4715,7 @@ mod tests {
         let layout =
             |rows_per_expert, storage_elements_per_row, blocks_per_row| ExpertTensorLayout {
                 version: 1,
+                source_shape: vec![experts, rows_per_expert, storage_elements_per_row],
                 experts,
                 rows_per_expert,
                 storage_elements_per_row,

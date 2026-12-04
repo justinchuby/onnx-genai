@@ -319,7 +319,7 @@ impl WeightStore {
 }
 
 /// Quantization geometry needed to interpret one expert's packed tensor slice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ExpertQuantization {
     /// Number of quantized weight bits per logical value.
     pub bits: usize,
@@ -330,7 +330,7 @@ pub struct ExpertQuantization {
 }
 
 /// Physical storage order declared by the model/package layout descriptor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ExpertStorageOrder {
     /// All rows for expert 0, then all rows for expert 1, and so on.
     ExpertMajor,
@@ -339,10 +339,12 @@ pub enum ExpertStorageOrder {
 }
 
 /// Compact layout descriptor used to derive expert byte ranges.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ExpertTensorLayout {
     /// Mandatory layout contract version. Phase 1 supports version 1.
     pub version: u32,
+    /// Exact stored tensor shape; physical partitioning does not imply rank three.
+    pub source_shape: Vec<usize>,
     pub experts: usize,
     pub rows_per_expert: usize,
     /// Stored elements per row (packed bytes for a `Uint8` weight tensor).
@@ -354,6 +356,11 @@ pub struct ExpertTensorLayout {
 /// Why an external tensor cannot use the expert paging path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NonPageableReason {
+    /// Conflicting consumers do not establish one physical partition contract.
+    AmbiguousLayouts(Vec<ExpertTensorLayout>),
+    /// The declaration has no live mapping covering its entire declared extent.
+    UnavailableBacking,
+
     InlineTensor,
     UnresolvedInitializer,
     UnsupportedLayoutVersion(u32),
@@ -388,7 +395,10 @@ pub struct ExpertWeightRegion {
     pub len: usize,
 }
 
-/// Validated expert-region catalog over a [`WeightRef`] in a [`WeightStore`].
+/// Validated uniform expert geometry over a weight declaration.
+/// [`Self::for_backed_layouts`] additionally validates the backing extent at
+/// discovery. This metadata retains no mapping owner, residency or admission;
+/// range consumers must retain their actual WeightStore/WeightHandle owners.
 ///
 /// A pageable catalog guarantees that each expert is represented by one
 /// overflow-checked external byte range. The quantization metadata is retained
@@ -400,12 +410,36 @@ pub struct WeightRegionCatalog {
     tensor_len: usize,
     dtype: DataType,
     layout: ExpertTensorLayout,
-    regions: Vec<ExpertWeightRegion>,
+    bytes_per_expert: usize,
     pageability: Pageability,
 }
 
 impl WeightRegionCatalog {
-    /// Classify a weight using an explicit model/package layout descriptor.
+    /// Merge cold consumer declarations deterministically, then require an
+    /// actual mapping extent at discovery. Only a pageable result passed both
+    /// checks. The returned metadata retains no owner, residency or admission.
+    pub fn for_backed_layouts(
+        weight: &WeightRef,
+        mut layouts: Vec<ExpertTensorLayout>,
+        store: &WeightStore,
+    ) -> Option<Self> {
+        layouts.sort();
+        layouts.dedup();
+        let layout = layouts.first()?.clone();
+        let mut catalog = Self::classify(weight, layout);
+        if layouts.len() > 1 {
+            catalog.bytes_per_expert = 0;
+            catalog.pageability =
+                Pageability::NonPageable(NonPageableReason::AmbiguousLayouts(layouts));
+        } else if catalog.is_pageable() && store.external_mmap_provenance(weight).is_none() {
+            catalog.bytes_per_expert = 0;
+            catalog.pageability = Pageability::NonPageable(NonPageableReason::UnavailableBacking);
+        }
+        Some(catalog)
+    }
+
+    /// Classify a declaration using an explicit model/package layout descriptor.
+    /// This does not establish a live backing owner or mapping extent.
     ///
     /// Invalid or non-expert-major layouts produce a non-pageable catalog rather
     /// than failing model load; callers must fall back to the resident path.
@@ -462,11 +496,7 @@ impl WeightRegionCatalog {
                 NonPageableReason::NotExpertMajor,
             );
         }
-        let expected_shape = vec![
-            layout.experts,
-            layout.rows_per_expert,
-            layout.storage_elements_per_row,
-        ];
+        let expected_shape = layout.source_shape.clone();
         if dims != expected_shape {
             return Self::non_pageable(
                 path,
@@ -514,6 +544,54 @@ impl WeightRegionCatalog {
                 );
             }
         };
+        // Independently addressable experts must start at real byte boundaries.
+        // Whole-byte length equality alone misses six-bit formats (two one-
+        // element experts occupy two bytes but expert 1 starts at bit six).
+        if layout.experts > 1
+            && dtype.is_sub_byte()
+            && !((elements_per_expert % 8) * dtype.bit_size()).is_multiple_of(8)
+        {
+            return Self::non_pageable(path, tensor_offset, tensor_len, dtype, layout,
+                NonPageableReason::Range("expert partitions do not align with the source tensor's physical byte boundaries".into()));
+        }
+        let source_elements = match checked_product(dims, "source shape element count") {
+            Ok(value) => value,
+            Err(error) => {
+                return Self::non_pageable(
+                    path,
+                    tensor_offset,
+                    tensor_len,
+                    dtype,
+                    layout,
+                    NonPageableReason::Range(error.to_string()),
+                );
+            }
+        };
+        let partition_elements = match layout.experts.checked_mul(elements_per_expert) {
+            Some(value) => value,
+            None => {
+                return Self::non_pageable(
+                    path,
+                    tensor_offset,
+                    tensor_len,
+                    dtype,
+                    layout,
+                    NonPageableReason::Range("expert tensor element count overflow".into()),
+                );
+            }
+        };
+        if source_elements != partition_elements {
+            return Self::non_pageable(
+                path,
+                tensor_offset,
+                tensor_len,
+                dtype,
+                layout,
+                NonPageableReason::Range(
+                    "source shape element count contradicts expert partition geometry".into(),
+                ),
+            );
+        }
         let bytes_per_expert =
             match checked_storage_byte_count(dtype, elements_per_expert, "per-expert byte count") {
                 Ok(value) => value,
@@ -545,6 +623,24 @@ impl WeightRegionCatalog {
                 );
             }
         };
+        let source_bytes =
+            match checked_storage_byte_count(dtype, source_elements, "source tensor byte count") {
+                Ok(value) => value,
+                Err(error) => {
+                    return Self::non_pageable(
+                        path,
+                        tensor_offset,
+                        tensor_len,
+                        dtype,
+                        layout,
+                        NonPageableReason::Range(error.to_string()),
+                    );
+                }
+            };
+        if source_bytes != expected_len {
+            return Self::non_pageable(path, tensor_offset, tensor_len, dtype, layout,
+                NonPageableReason::Range("expert partitions do not align with the source tensor's physical byte boundaries".into()));
+        }
         if expected_len != tensor_len {
             return Self::non_pageable(
                 path,
@@ -558,7 +654,7 @@ impl WeightRegionCatalog {
                 },
             );
         }
-        let tensor_end = match tensor_offset.checked_add(tensor_len) {
+        let _tensor_end = match tensor_offset.checked_add(tensor_len) {
             Some(end) if end <= isize::MAX as usize => end,
             Some(_) => {
                 return Self::non_pageable(
@@ -584,83 +680,13 @@ impl WeightRegionCatalog {
             }
         };
 
-        let mut regions = Vec::new();
-        if let Err(error) = regions.try_reserve_exact(layout.experts) {
-            return Self::non_pageable(
-                path,
-                tensor_offset,
-                tensor_len,
-                dtype,
-                layout,
-                NonPageableReason::Range(format!("expert region allocation failed: {error}")),
-            );
-        }
-        for expert in 0..layout.experts {
-            let relative = match checked_range(expert, bytes_per_expert, "expert byte range") {
-                Ok(value) => value,
-                Err(error) => {
-                    return Self::non_pageable(
-                        path,
-                        tensor_offset,
-                        tensor_len,
-                        dtype,
-                        layout,
-                        NonPageableReason::Range(error.to_string()),
-                    );
-                }
-            };
-            let offset = match tensor_offset.checked_add(relative.start) {
-                Some(value) => value,
-                None => {
-                    return Self::non_pageable(
-                        path,
-                        tensor_offset,
-                        tensor_len,
-                        dtype,
-                        layout,
-                        NonPageableReason::Range("expert absolute offset overflow".into()),
-                    );
-                }
-            };
-            let _end = match offset.checked_add(bytes_per_expert) {
-                Some(end) if end <= isize::MAX as usize && end <= tensor_end => end,
-                Some(_) => {
-                    return Self::non_pageable(
-                        path,
-                        tensor_offset,
-                        tensor_len,
-                        dtype,
-                        layout,
-                        NonPageableReason::Range(
-                            "expert absolute endpoint exceeds validated tensor range".into(),
-                        ),
-                    );
-                }
-                None => {
-                    return Self::non_pageable(
-                        path,
-                        tensor_offset,
-                        tensor_len,
-                        dtype,
-                        layout,
-                        NonPageableReason::Range("expert absolute endpoint overflow".into()),
-                    );
-                }
-            };
-            regions.push(ExpertWeightRegion {
-                expert,
-                offset,
-                len: bytes_per_expert,
-            });
-        }
-
         Self {
             path,
             tensor_offset,
             tensor_len,
             dtype,
             layout,
-            regions,
+            bytes_per_expert,
             pageability: Pageability::Pageable,
         }
     }
@@ -703,7 +729,7 @@ impl WeightRegionCatalog {
             tensor_len,
             dtype,
             layout,
-            regions: Vec::new(),
+            bytes_per_expert: 0,
             pageability: Pageability::NonPageable(reason),
         }
     }
@@ -748,8 +774,19 @@ impl WeightRegionCatalog {
         }
     }
 
-    pub fn region(&self, expert: usize) -> Option<&ExpertWeightRegion> {
-        self.regions.get(expert)
+    pub fn region(&self, expert: usize) -> Option<ExpertWeightRegion> {
+        if !self.is_pageable() || expert >= self.layout.experts {
+            return None;
+        }
+        // The complete E*stride span and absolute endpoint were checked cold.
+        let offset = self
+            .tensor_offset
+            .checked_add(expert.checked_mul(self.bytes_per_expert)?)?;
+        Some(ExpertWeightRegion {
+            expert,
+            offset,
+            len: self.bytes_per_expert,
+        })
     }
 
     pub fn relative_range(&self, expert: usize) -> Option<Range<usize>> {
@@ -789,6 +826,7 @@ pub fn qmoe_expert_tensor_layout(
     }
     Some(ExpertTensorLayout {
         version: 1,
+        source_shape: vec![dims[0], dims[1], dims[2]],
         experts: dims[0],
         rows_per_expert: dims[1],
         storage_elements_per_row: dims[2],
@@ -2249,9 +2287,200 @@ mod tests {
         }
     }
 
+    #[test]
+    fn expert_catalog_uniform_ranges_preserve_flat_shape_and_bound_expansion() {
+        let experts = 1_000_000usize;
+        let layout = ExpertTensorLayout {
+            version: 1,
+            source_shape: vec![experts * 2],
+            experts,
+            rows_per_expert: 1,
+            storage_elements_per_row: 2,
+            order: ExpertStorageOrder::ExpertMajor,
+            quantization: None,
+        };
+        let weight = external_weight(
+            PathBuf::from("declaration-only.bin"),
+            experts * 2,
+            vec![experts * 2],
+        );
+        let catalog = WeightRegionCatalog::classify(&weight, layout.clone());
+        assert!(catalog.is_pageable());
+        assert_eq!(
+            catalog.region(experts - 1),
+            Some(ExpertWeightRegion {
+                expert: experts - 1,
+                offset: 16 + (experts - 1) * 2,
+                len: 2,
+            })
+        );
+        assert!(catalog.region(experts).is_none());
+        let overflow = ExpertTensorLayout {
+            source_shape: vec![usize::MAX, 2],
+            experts: usize::MAX,
+            rows_per_expert: 1,
+            storage_elements_per_row: 2,
+            ..layout.clone()
+        };
+        let overflow_weight =
+            external_weight("overflow.bin".into(), 0, overflow.source_shape.clone());
+        assert!(
+            matches!(WeightRegionCatalog::classify(&overflow_weight, overflow).pageability(),
+            Pageability::NonPageable(NonPageableReason::Range(message)) if message.contains("overflow"))
+        );
+        // Both logical products overflow while physical UINT2 bytes still fit.
+        // This specifically rejects treating None == None as equal geometry;
+        // later byte-count/endpoint checks alone would accept this declaration.
+        let experts = 1usize << (usize::BITS - 2);
+        let narrow_overflow = ExpertTensorLayout {
+            source_shape: vec![experts, 4],
+            experts,
+            rows_per_expert: 1,
+            storage_elements_per_row: 4,
+            ..layout.clone()
+        };
+        let narrow_weight = WeightRef::External {
+            path: "uint2-overflow.bin".into(),
+            offset: 0,
+            length: experts,
+            dtype: DataType::Uint2,
+            dims: narrow_overflow.source_shape.clone(),
+        };
+        assert!(
+            matches!(WeightRegionCatalog::classify(&narrow_weight, narrow_overflow).pageability(),
+            Pageability::NonPageable(NonPageableReason::Range(message)) if message.contains("overflow"))
+        );
+        let mut inconsistent = layout;
+        inconsistent.rows_per_expert = 2;
+        assert!(matches!(
+            WeightRegionCatalog::classify(&weight, inconsistent).pageability(),
+            Pageability::NonPageable(NonPageableReason::Range(_))
+        ));
+    }
+
+    #[test]
+    fn expert_catalog_subbyte_partition_requires_actual_byte_boundaries() {
+        let layout = ExpertTensorLayout {
+            version: 1,
+            source_shape: vec![6],
+            experts: 2,
+            rows_per_expert: 1,
+            storage_elements_per_row: 3,
+            order: ExpertStorageOrder::ExpertMajor,
+            quantization: None,
+        };
+        // Two three-nibble experts share a byte. Even a padded declaration or
+        // oversized mapped view cannot turn that nibble boundary into a byte.
+        for length in [3, 4] {
+            let weight = WeightRef::External {
+                path: "u4.bin".into(),
+                offset: 0,
+                length,
+                dtype: DataType::Uint4,
+                dims: vec![6],
+            };
+            assert!(
+                matches!(WeightRegionCatalog::classify(&weight, layout.clone()).pageability(),
+                Pageability::NonPageable(NonPageableReason::Range(message)) if message.contains("byte boundaries"))
+            );
+            assert!(
+                !WeightRegionCatalog::for_mapped_tensor_view(
+                    DataType::Uint4,
+                    &[6],
+                    length,
+                    layout.clone()
+                )
+                .is_pageable()
+            );
+        }
+        let single = ExpertTensorLayout {
+            source_shape: vec![3],
+            experts: 1,
+            ..layout
+        };
+        assert!(
+            WeightRegionCatalog::for_mapped_tensor_view(DataType::Uint4, &[3], 2, single)
+                .is_pageable()
+        );
+        for dtype in [DataType::Float6E2M3, DataType::Float6E3M2] {
+            for experts in [2, 3] {
+                let shape = vec![experts];
+                let layout = ExpertTensorLayout {
+                    version: 1,
+                    source_shape: shape.clone(),
+                    experts,
+                    rows_per_expert: 1,
+                    storage_elements_per_row: 1,
+                    order: ExpertStorageOrder::ExpertMajor,
+                    quantization: None,
+                };
+                let bytes = dtype.checked_storage_bytes(experts).unwrap();
+                assert!(
+                    matches!(WeightRegionCatalog::for_mapped_tensor_view(dtype, &shape, bytes, layout).pageability(),
+                    Pageability::NonPageable(NonPageableReason::Range(message)) if message.contains("byte boundaries"))
+                );
+            }
+            for (experts, elements) in [(1, 1), (2, 4)] {
+                let shape = vec![experts, elements];
+                let layout = ExpertTensorLayout {
+                    version: 1,
+                    source_shape: shape.clone(),
+                    experts,
+                    rows_per_expert: 1,
+                    storage_elements_per_row: elements,
+                    order: ExpertStorageOrder::ExpertMajor,
+                    quantization: None,
+                };
+                assert!(
+                    WeightRegionCatalog::for_mapped_tensor_view(
+                        dtype,
+                        &shape,
+                        dtype.checked_storage_bytes(experts * elements).unwrap(),
+                        layout
+                    )
+                    .is_pageable()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn expert_catalog_backing_and_ambiguity_are_independent_ordered_proofs() {
+        let layout = expert_layout(ExpertStorageOrder::ExpertMajor);
+        let weight = external_weight(PathBuf::from("unmapped-bank.bin"), 24, vec![3, 2, 4]);
+        let store = WeightStore::new();
+        let absent =
+            WeightRegionCatalog::for_backed_layouts(&weight, vec![layout.clone()], &store).unwrap();
+        assert_eq!(
+            absent.pageability(),
+            &Pageability::NonPageable(NonPageableReason::UnavailableBacking)
+        );
+        let mut other = layout.clone();
+        other.quantization = Some(ExpertQuantization {
+            bits: 4,
+            block_size: 32,
+            blocks_per_row: 1,
+        });
+        let a = WeightRegionCatalog::for_backed_layouts(
+            &weight,
+            vec![layout.clone(), other.clone(), layout.clone()],
+            &store,
+        )
+        .unwrap();
+        let b =
+            WeightRegionCatalog::for_backed_layouts(&weight, vec![other, layout], &store).unwrap();
+        assert_eq!(a.layout(), b.layout());
+        assert_eq!(a.pageability(), b.pageability());
+        assert!(
+            matches!(a.pageability(), Pageability::NonPageable(NonPageableReason::AmbiguousLayouts(facts)) if facts.len() == 2)
+        );
+        assert!(a.region(0).is_none());
+    }
+
     fn expert_layout(order: ExpertStorageOrder) -> ExpertTensorLayout {
         ExpertTensorLayout {
             version: 1,
+            source_shape: vec![3, 2, 4],
             experts: 3,
             rows_per_expert: 2,
             storage_elements_per_row: 4,
@@ -2291,7 +2520,7 @@ mod tests {
         assert_eq!(catalog.mapped_bytes(), 24);
         assert_eq!(
             catalog.region(1),
-            Some(&ExpertWeightRegion {
+            Some(ExpertWeightRegion {
                 expert: 1,
                 offset: 24,
                 len: 8,
@@ -2321,6 +2550,7 @@ mod tests {
     fn catalog_range_math_rejects_zero_masked_overflow_and_isize_excess() {
         let overflow = ExpertTensorLayout {
             version: 1,
+            source_shape: vec![0, usize::MAX, 2],
             experts: 0,
             rows_per_expert: usize::MAX,
             storage_elements_per_row: 2,
@@ -2350,6 +2580,7 @@ mod tests {
         };
         let layout = ExpertTensorLayout {
             version: 1,
+            source_shape: vec![1, 1, 1],
             experts: 1,
             rows_per_expert: 1,
             storage_elements_per_row: 1,

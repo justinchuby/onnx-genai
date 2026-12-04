@@ -1550,6 +1550,16 @@ impl WorkspaceUpgradeAttempts {
 
 /// The core EP interface. Every backend crate implements this (§4.1).
 pub trait ExecutionProvider: Send + Sync {
+    /// Cold query forwarded to the factory selected for this graph/node.
+    /// Geometry alone supplies neither immutable backing proof nor residency.
+    fn expert_bank_metadata(
+        &self,
+        _graph: &Graph,
+        _node: &Node,
+    ) -> Result<Vec<crate::ExpertBankMetadata>> {
+        Ok(Vec::new())
+    }
+
     /// The actual model funding domain, shared by provider forks. Ungoverned
     /// providers expose no issuer; native-resource users must reject its absence.
     fn resource_domain(&self) -> Option<&crate::resources::ResourceDomain> {

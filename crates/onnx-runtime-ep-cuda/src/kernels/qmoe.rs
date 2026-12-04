@@ -1529,6 +1529,16 @@ pub struct QMoEFactory {
 }
 
 impl KernelFactory for QMoEFactory {
+    fn expert_bank_metadata(
+        &self,
+        graph: &onnx_runtime_ir::Graph,
+        node: &Node,
+    ) -> Result<Vec<onnx_runtime_ep_api::ExpertBankMetadata>> {
+        Ok(onnx_runtime_ep_api::expert_banks::qmoe_metadata(
+            graph, node,
+        ))
+    }
+
     fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         let routes_per_row = MoeAttributes::from_node(node)?.k;
         let telemetry = self.telemetry_registry.source_for_current(

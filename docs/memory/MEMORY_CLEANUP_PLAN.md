@@ -4744,3 +4744,35 @@ handle has independent lifetime, and lookup uses the caller's allocator. The
 small default metadata allocator implements paired Alloc/Reserve/Free without a
 pointer registry. Inference scratch retains the existing funded HostScratch
 route; no metadata lookup or new quota request is added to routed execution.
+
+
+### Cold expert-bank source geometry
+
+Selected CPU factories expose expert-bank geometry through
+`KernelFactory::expert_bank_metadata`; providers forward the cold query to their
+versioned registry. Session discovers these declarations after final graph
+placement and before initializer materialization or kernel/body compilation.
+The routed SelectedLogits and SoftmaxFirst factories reuse their runtime bank
+metadata validators, rather than the narrower affine expert-body exporter.
+Canonical packed banks retain their real stored shape and opaque format; their
+byte partition is not an affine quantization decoder contract.
+
+Discovery does not require the weight-paging capability. Session only records
+immutable, producer-free initializer sources and checks their entire live mmap
+extent at discovery separately from layout declarations. The metadata does not
+retain that mapping owner; actual WeightStore/WeightHandle lifetime and admission
+contracts remain mandatory. Only a pageable result offers checked ranges.
+Conflicting consumer layouts produce
+one deterministic explicit non-pageable diagnostic. Unknown QMoE source geometry
+is omitted rather than labeled interleaved; a real invalid declared byte extent
+still produces a non-pageable diagnostic. A catalog stores uniform
+expert stride/extent, deriving individual ranges without an O(experts) allocation.
+Inline/unresolved/unbacked declarations do not become pageable; dynamic operands,
+overridable defaults and value-changing producers do not mint source proofs.
+Actual lazy handles and delivery remain paging-capability gated. Runtime
+residency acquisition additionally requires an actual lazy handle; a discovered
+catalog alone never activates it. This also tightens the old declaration-only
+case: inline or unbacked sources without a lazy binding do not trigger residency
+callbacks. Existing externally backed lazy QMoE delivery retains that protocol.
+This metadata adds no residency, asynchronous transfer, admission, or performance
+guarantee.

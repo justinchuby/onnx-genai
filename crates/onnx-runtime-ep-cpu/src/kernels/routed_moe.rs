@@ -9,6 +9,7 @@ use onnx_runtime_ir::routed_moe::{BankEncoding as BankFormat, OP, THRESHOLD};
 use onnx_runtime_ir::{DataType, Node, Shape};
 
 mod banks;
+mod metadata;
 use banks::{Bank, Dot, Prepared};
 mod dispatch;
 mod geometry;
@@ -38,6 +39,14 @@ struct RoutedMoe<S = SelectedLogits> {
 }
 
 impl KernelFactory for Factory {
+    fn expert_bank_metadata(
+        &self,
+        graph: &onnx_runtime_ir::Graph,
+        node: &Node,
+    ) -> Result<Vec<onnx_runtime_ep_api::ExpertBankMetadata>> {
+        metadata::discover(graph, node, &RoutedMoe::<SelectedLogits>::parse(node)?)
+    }
+
     fn expert_program(
         &self,
         graph: &onnx_runtime_ir::Graph,

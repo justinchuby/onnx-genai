@@ -220,6 +220,18 @@ impl onnx_runtime_ep_api::Kernel for TensorBodyKernel {
 }
 
 impl ExecutionProvider for PluginExecutionProvider {
+    fn expert_bank_metadata(
+        &self,
+        graph: &Graph,
+        node: &Node,
+    ) -> onnx_runtime_ep_api::Result<Vec<onnx_runtime_ep_api::ExpertBankMetadata>> {
+        if is_plugin_fused(node) {
+            Ok(Vec::new())
+        } else {
+            self.cpu.expert_bank_metadata(graph, node)
+        }
+    }
+
     fn resource_domain(&self) -> Option<&onnx_runtime_ep_api::resources::ResourceDomain> {
         self.cpu.resource_domain()
     }
