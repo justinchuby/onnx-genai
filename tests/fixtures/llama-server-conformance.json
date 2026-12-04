@@ -12203,7 +12203,7 @@
       "source": "crates/onnx-genai-engine/tests/session_prompt_mode.rs",
       "target": "test:session_prompt_mode",
       "test": "native_session_prompt_boundaries_and_transactional_replacement",
-      "execution_contract": "Source definition pending actual revision-bound Native CPU execution; explicit Append/Full decoder session contract.",
+      "execution_contract": "Actual Native CPU fixture regression for explicit Append/Full decoder session inputs; source identity and execution scope belong to the revision-bound runtime receipt, not this inventory.",
       "assertions": "Real Native append, coincidental-prefix delta, authoritative full replacement, pending token, cancellation/fault rollback and independent same-session continuation.",
       "source_markers": [],
       "required_features": [

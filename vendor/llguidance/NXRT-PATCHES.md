@@ -116,3 +116,7 @@ using the existing parser token limit. The low-level Internal grammar contains
 compiled language only; callers using that lower-level API must carry outer
 generation policy separately. A registry test compares masks, token consumption
 and stop reasons against ordinary serialized creation at limits zero, one and two.
+
+The opt-in catalog API is proposed upstream in
+[llguidance #469](https://github.com/guidance-ai/llguidance/pull/469), a draft
+stacked on the existing typed-error and root-key-policy contributions #460/#461.
