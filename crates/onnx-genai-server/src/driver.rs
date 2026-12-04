@@ -4629,9 +4629,12 @@ mod admission_tests {
             },
         )
         .expect("load declared audio decoder fixture");
-        let directory = onnx_genai_ort::PipelineModelDirectory::load_if_declared(&model_dir)
-            .unwrap()
-            .unwrap();
+        let directory = onnx_genai_ort::PipelineModelDirectory::load_if_declared(
+            &model_dir,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .unwrap()
+        .unwrap();
         let spec = crate::multimodal::build(&directory).unwrap().audio.unwrap();
         let make_input = || {
             MultimodalInput::from_samples(

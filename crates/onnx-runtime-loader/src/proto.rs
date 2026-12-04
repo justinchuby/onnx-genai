@@ -19,8 +19,18 @@ pub use onnx::ModelProto;
 /// future field in the bound proto is handled from one source of truth.
 pub const FILE_DESCRIPTOR_SET: &[u8] = onnx_runtime_ir::ONNX_FILE_DESCRIPTOR_SET;
 
-/// Decode a [`ModelProto`] from serialized protobuf bytes.
-pub fn decode_model(bytes: &[u8]) -> Result<ModelProto, LoaderError> {
+/// Admit serialized ONNX structure without allocating its decoded messages.
+/// Inspection/projection readers must call this before their own protobuf decode.
+pub fn admit_model(bytes: &[u8], limits: &crate::OnnxLoadLimits) -> Result<(), LoaderError> {
+    crate::limits::admit_wire(bytes, limits)
+}
+
+/// Decode a [`ModelProto`] from serialized protobuf bytes after admission.
+pub fn decode_model(
+    bytes: &[u8],
+    limits: &crate::OnnxLoadLimits,
+) -> Result<ModelProto, LoaderError> {
+    admit_model(bytes, limits)?;
     ModelProto::decode(bytes).map_err(|e| LoaderError::ProtobufParse(e.to_string()))
 }
 
@@ -36,7 +46,11 @@ pub fn decode_model(bytes: &[u8]) -> Result<ModelProto, LoaderError> {
 ///
 /// This conversion preserves external-data descriptors. Path-based loader
 /// entry points resolve them relative to the TextFormat file's directory.
-pub fn textproto_to_binary(text: &str) -> Result<Vec<u8>, LoaderError> {
+pub fn textproto_to_binary(
+    text: &str,
+    limits: &crate::OnnxLoadLimits,
+) -> Result<Vec<u8>, LoaderError> {
+    crate::limits::admit_text(text, limits)?;
     use prost_reflect::{DescriptorPool, DynamicMessage};
     use std::sync::OnceLock;
 
@@ -50,5 +64,12 @@ pub fn textproto_to_binary(text: &str) -> Result<Vec<u8>, LoaderError> {
         .expect("the ONNX descriptor set must define onnx.ModelProto");
     let dynamic = DynamicMessage::parse_text_format(descriptor, text)
         .map_err(|e| LoaderError::TextProtoParse(e.to_string()))?;
-    Ok(dynamic.encode_to_vec())
+    crate::limits::check(
+        "binary_bytes",
+        dynamic.encoded_len(),
+        limits.binary_bytes.get(),
+    )?;
+    let binary = dynamic.encode_to_vec();
+    admit_model(&binary, limits)?;
+    Ok(binary)
 }

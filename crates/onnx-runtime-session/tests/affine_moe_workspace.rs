@@ -88,7 +88,7 @@ fn governed_moe_uses_one_exact_execution_lane_and_reuses_dynamic_peak() {
         let cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)
             .unwrap();
         let mut session = InferenceSession::builder()
-            .model_bytes(&model())
+            .model_bytes(model())
             .execution_provider(Arc::new(cpu))
             .build()
             .unwrap();

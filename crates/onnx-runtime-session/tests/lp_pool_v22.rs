@@ -115,7 +115,7 @@ fn check_cases(device: DevicePreference, expected_device: DeviceId) {
         for &opset in opsets {
             let label = format!("{} at opset {opset} on {expected_device:?}", case.name);
             let mut session = InferenceSession::builder()
-                .model_bytes(&model(case, opset))
+                .model_bytes(model(case, opset))
                 .device(device.clone())
                 .option("optimization", "none")
                 .build()
@@ -179,7 +179,7 @@ fn lp_pool_v22_cpu_matches_onnx_reference() {
 fn lp_pool_v18_cpu_rejects_bf16() {
     let [case, ..] = cases();
     let err = InferenceSession::builder()
-        .model_bytes(&model(&case, 18))
+        .model_bytes(model(&case, 18))
         .device(DevicePreference::Cpu)
         .option("optimization", "none")
         .build()

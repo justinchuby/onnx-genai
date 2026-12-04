@@ -131,7 +131,7 @@ fn gelu_parity_and_fusion_fires() {
 
     // (a) Unfused reference: Mul + Div + Erf + Add + Mul standalone kernels.
     let mut unfused = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .option("optimization", "none")
         .build()
         .expect("build unfused session");
@@ -139,7 +139,7 @@ fn gelu_parity_and_fusion_fires() {
 
     // (b) Fused: the full pipeline emits a single Gelu.
     let mut fused = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .option("optimization", "all")
         .build()
         .expect("build fused session");

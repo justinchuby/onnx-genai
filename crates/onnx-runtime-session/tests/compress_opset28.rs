@@ -38,7 +38,7 @@ fn model_with_dtypes(
 
 fn load(bytes: &[u8], device: DeviceId) -> Result<InferenceSession, Box<SessionError>> {
     InferenceSession::builder()
-        .model_bytes(bytes)
+        .model_bytes(bytes.to_vec())
         .device(DevicePreference::Explicit {
             device_type: device.device_type,
             index: device.index,

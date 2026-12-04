@@ -12,33 +12,12 @@ enum MetadataDevice {
 
 /// Load and validate embedded `onnx_runtime.*` hints without materializing the
 /// model's initializer payloads.
-pub(crate) fn load_model_metadata_hints(model_path: &Path) -> anyhow::Result<MetadataHints> {
-    use prost::Message;
-
-    let model = if onnx_runtime_loader::is_textproto_path(model_path) {
-        let bytes = onnx_runtime_loader::read_model_binary(model_path)
-            .map_err(|error| anyhow::anyhow!("Failed to read ONNX metadata hints: {error}"))?;
-        ScanModelProto::decode(bytes.as_slice())
-            .map_err(|error| anyhow::anyhow!("Failed to decode ONNX metadata hints: {error}"))?
-    } else {
-        let file = std::fs::File::open(model_path).with_context(|| {
-            format!(
-                "Failed to open ONNX model '{}' for metadata-hint scanning",
-                model_path.display()
-            )
-        })?;
-        // SAFETY: model packages are immutable while loaded. The minimal protobuf
-        // projection skips initializer bytes, so even large inline models are not
-        // copied merely to inspect metadata.
-        let mmap = unsafe { memmap2::Mmap::map(&file) }.with_context(|| {
-            format!(
-                "Failed to memory-map ONNX model '{}' for metadata-hint scanning",
-                model_path.display()
-            )
-        })?;
-        ScanModelProto::decode(&mmap[..])
-            .map_err(|error| anyhow::anyhow!("Failed to decode ONNX metadata hints: {error}"))?
-    };
+pub(crate) fn load_model_metadata_hints(
+    model_path: &Path,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
+) -> anyhow::Result<MetadataHints> {
+    let model =
+        scan_model_proto(model_path, limits).context("read admitted ONNX metadata hints")?;
 
     let mut entries = model
         .metadata_props
@@ -54,6 +33,37 @@ pub(crate) fn load_model_metadata_hints(model_path: &Path) -> anyhow::Result<Met
         collect_scan_graph_hint_entries(graph, &mut entries);
     }
     Ok(MetadataHints::scan(entries))
+}
+
+/// Scan metadata without copying inline payloads. The canonical wire admission
+/// runs before the selective prost projection and checks every skipped payload.
+fn scan_model_proto(
+    path: &Path,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
+) -> anyhow::Result<ScanModelProto> {
+    use prost::Message;
+    if onnx_runtime_loader::is_textproto_path(path) {
+        let bytes = onnx_runtime_loader::read_model_binary(path, limits)?;
+        onnx_runtime_loader::proto::admit_model(&bytes, limits)?;
+        return Ok(ScanModelProto::decode(bytes.as_slice())?);
+    }
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("open ONNX metadata '{}'", path.display()))?;
+    let requested = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+    if requested > limits.binary_bytes.get() {
+        return Err(onnx_runtime_loader::LoaderError::LoadLimit {
+            limit: "binary_bytes",
+            requested,
+            maximum: limits.binary_bytes.get(),
+        }
+        .into());
+    }
+    // SAFETY: packages are immutable while loaded. Mapping is retained through
+    // admission and selective decoding; no payload owner or pointer escapes.
+    let bytes = unsafe { memmap2::Mmap::map(&file) }
+        .with_context(|| format!("map ONNX metadata '{}'", path.display()))?;
+    onnx_runtime_loader::proto::admit_model(&bytes, limits)?;
+    Ok(ScanModelProto::decode(&bytes[..])?)
 }
 
 fn collect_scan_graph_hint_entries(root: ScanGraphProto, entries: &mut Vec<onnx_std::HintEntry>) {
@@ -391,8 +401,9 @@ pub(crate) fn default_inference_metadata() -> InferenceMetadata {
 pub(crate) fn genai_config_compat_metadata_from_model_path(
     genai_config_path: Option<&Path>,
     model_path: &Path,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<Option<InferenceMetadata>> {
-    let decoder_graph = decoder_graph_info_from_model_path(model_path)?;
+    let decoder_graph = decoder_graph_info_from_model_path(model_path, limits)?;
     let kv_native_dtype = decoder_graph.as_ref().and_then(|graph| {
         graph
             .inputs
@@ -448,10 +459,13 @@ pub(crate) fn genai_config_compat_metadata_from_model_path(
 /// — external weight data is never read.
 pub(crate) fn decoder_graph_info_from_model_path(
     model_path: &Path,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<Option<onnx_genai_genai_config::ModelGraphInfo>> {
     use onnx_runtime_ir::Dim;
-    let Ok(graph) = onnx_runtime_loader::load_model(model_path) else {
-        return Ok(None);
+    let graph = match onnx_runtime_loader::load_model(model_path, limits) {
+        Ok(graph) => graph,
+        Err(error @ onnx_runtime_loader::LoaderError::LoadLimit { .. }) => return Err(error.into()),
+        Err(_) => return Ok(None),
     };
     let tensor_info = |direction: &str,
                        id: &onnx_runtime_ir::ValueId|
@@ -527,13 +541,21 @@ pub(crate) fn ir_dtype_name(dtype: onnx_runtime_ir::DataType) -> &'static str {
 }
 
 /// Preserve explicit ORT graph settings and warn about known-unsafe opt-ins.
-pub(crate) fn configure_ort_cuda_graph(options: &mut SessionOptions, model_path: &Path) {
-    if options.selects_cuda() && options.graph_capture && model_has_control_flow_nodes(model_path) {
+pub(crate) fn configure_ort_cuda_graph(
+    options: &mut SessionOptions,
+    model_path: &Path,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
+) -> anyhow::Result<()> {
+    if options.selects_cuda()
+        && options.graph_capture
+        && model_has_control_flow_nodes(model_path, limits)?
+    {
         tracing::warn!(
             "ORT CUDA graph capture was explicitly enabled for model '{}', but it contains control-flow nodes (If/Loop/Scan); capture may fail or run substantially slower",
             model_path.display()
         );
     }
+    Ok(())
 }
 
 /// Whether the ONNX model at `model_path` contains top-level control-flow nodes
@@ -545,8 +567,11 @@ pub(crate) fn configure_ort_cuda_graph(options: &mut SessionOptions, model_path:
 /// Returns `true` whenever the model cannot be inspected. CUDA graph capture is
 /// an optional optimization, so uncertain models conservatively skip it rather
 /// than risking ORT's pathological uncaptured per-Run path.
-pub(crate) fn model_has_control_flow_nodes(model_path: &Path) -> bool {
-    scan_top_level_control_flow(model_path).unwrap_or(true)
+pub(crate) fn model_has_control_flow_nodes(
+    model_path: &Path,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
+) -> anyhow::Result<bool> {
+    Ok(scan_top_level_control_flow(model_path, limits)?.unwrap_or(true))
 }
 
 /// Control-flow op names that block CUDA graph capture, in the default ONNX
@@ -641,24 +666,27 @@ struct ScanStringEntryProto {
 /// path. An earlier revision gave up on any file over 512 MB and conservatively
 /// reported "has control flow", which wrongly disabled CUDA graph capture for
 /// large inline-weight models (a ~20% decode-throughput loss).
-pub(crate) fn scan_top_level_control_flow(model_path: &Path) -> Option<bool> {
-    use prost::Message;
-
-    let model = if onnx_runtime_loader::is_textproto_path(model_path) {
-        let bytes = onnx_runtime_loader::read_model_binary(model_path).ok()?;
-        ScanModelProto::decode(bytes.as_slice()).ok()?
-    } else {
-        let file = std::fs::File::open(model_path).ok()?;
-        // SAFETY: the model file is treated as immutable for the brief lifetime of
-        // this scan. Model files are not rewritten in place while their directory is
-        // in use, so no concurrent truncation (which could raise SIGBUS) is expected.
-        let mmap = unsafe { memmap2::Mmap::map(&file).ok()? };
-        ScanModelProto::decode(&mmap[..]).ok()?
+pub(crate) fn scan_top_level_control_flow(
+    model_path: &Path,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
+) -> anyhow::Result<Option<bool>> {
+    let model = match scan_model_proto(model_path, limits) {
+        Ok(model) => model,
+        Err(error)
+            if matches!(
+                error.downcast_ref::<onnx_runtime_loader::LoaderError>(),
+                Some(onnx_runtime_loader::LoaderError::LoadLimit { .. })
+            ) =>
+        {
+            return Err(error);
+        }
+        Err(_) => return Ok(None),
     };
-    let graph = model.graph?;
-    Some(graph.node.iter().any(|node| {
-        matches!(node.domain.as_str(), "" | "ai.onnx")
-            && CONTROL_FLOW_OPS.contains(&node.op_type.as_str())
+    Ok(model.graph.map(|graph| {
+        graph.node.iter().any(|node| {
+            matches!(node.domain.as_str(), "" | "ai.onnx")
+                && CONTROL_FLOW_OPS.contains(&node.op_type.as_str())
+        })
     }))
 }
 
@@ -670,8 +698,9 @@ pub(crate) fn scan_top_level_control_flow(model_path: &Path) -> Option<bool> {
 /// strictly worse than not converting.
 pub fn graph_port_contracts(
     model_path: &Path,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<std::collections::BTreeMap<String, onnx_genai_metadata::TensorContract>> {
-    let graph = onnx_runtime_loader::load_model(model_path).with_context(|| {
+    let graph = onnx_runtime_loader::load_model(model_path, limits).with_context(|| {
         format!(
             "Failed to inspect ONNX graph ports in '{}'",
             model_path.display()
@@ -739,6 +768,62 @@ mod graph_port_contract_tests {
     use super::*;
     use onnx_runtime_loader::proto::onnx;
     use prost::Message;
+
+    #[test]
+    fn selective_metadata_and_optional_planning_propagate_load_limits() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("model.onnx");
+        std::fs::write(&path, port_model(false).encode_to_vec())?;
+        let limits = onnx_runtime_loader::OnnxLoadLimits {
+            binary_bytes: std::num::NonZeroUsize::new(1).unwrap(),
+            ..Default::default()
+        };
+        let errors = [
+            load_model_metadata_hints(&path, &limits).unwrap_err(),
+            decoder_graph_info_from_model_path(&path, &limits).unwrap_err(),
+            model_has_control_flow_nodes(&path, &limits).unwrap_err(),
+            super::super::memory_strategy::analyze_model_memory(&path, &limits).unwrap_err(),
+        ];
+        for error in errors {
+            assert!(
+                matches!(
+                    error.downcast_ref::<onnx_runtime_loader::LoaderError>(),
+                    Some(onnx_runtime_loader::LoaderError::LoadLimit { .. })
+                ),
+                "{error:#}"
+            );
+        }
+        let mut model = port_model(false);
+        model
+            .graph
+            .as_mut()
+            .unwrap()
+            .initializer
+            .push(onnx::TensorProto {
+                name: "unused_inline_payload".into(),
+                data_type: 1,
+                dims: vec![16],
+                raw_data: vec![0; 64],
+                ..Default::default()
+            });
+        std::fs::write(&path, model.encode_to_vec())?;
+        let limits = onnx_runtime_loader::OnnxLoadLimits {
+            inline_tensor_bytes: std::num::NonZeroUsize::new(32).unwrap(),
+            ..Default::default()
+        };
+        let error = load_model_metadata_hints(&path, &limits).unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<onnx_runtime_loader::LoaderError>(),
+                Some(onnx_runtime_loader::LoaderError::LoadLimit {
+                    limit: "inline_tensor_bytes",
+                    ..
+                })
+            ),
+            "selective projection must admit even skipped initializer payloads: {error:#}"
+        );
+        Ok(())
+    }
 
     fn value_info(name: &str, dimensions: Option<&[i64]>) -> onnx::ValueInfoProto {
         let shape = dimensions.map(|dimensions| onnx::TensorShapeProto {
@@ -848,7 +933,7 @@ mod graph_port_contract_tests {
     fn graph_port_contracts_preserves_known_shapes_and_rejects_unknown_rank() -> anyhow::Result<()>
     {
         let contracts = with_port_model("graph_port_contracts_known.onnx", false, |path| {
-            graph_port_contracts(path)
+            graph_port_contracts(path, &onnx_runtime_loader::OnnxLoadLimits::default())
         })?;
         assert!(contracts["scalar_input"].shape.is_empty());
         assert!(contracts["scalar_output"].shape.is_empty());
@@ -869,8 +954,11 @@ mod graph_port_contract_tests {
 
         let (path, message) = with_port_model("graph_port_contracts_unknown.onnx", true, |path| {
             let path = path.display().to_string();
-            let error = graph_port_contracts(Path::new(&path))
-                .expect_err("unknown rank must not become scalar metadata");
+            let error = graph_port_contracts(
+                Path::new(&path),
+                &onnx_runtime_loader::OnnxLoadLimits::default(),
+            )
+            .expect_err("unknown rank must not become scalar metadata");
             Ok((path, format!("{error:#}")))
         })?;
         assert_unknown_shape_error(&message, &path);
@@ -880,8 +968,11 @@ mod graph_port_contract_tests {
     #[test]
     fn decoder_graph_info_preserves_known_shapes_and_rejects_unknown_rank() -> anyhow::Result<()> {
         let graph = with_port_model("decoder_graph_info_known.onnx", false, |path| {
-            decoder_graph_info_from_model_path(path)?
-                .ok_or_else(|| anyhow::anyhow!("known test model must produce graph information"))
+            decoder_graph_info_from_model_path(
+                path,
+                &onnx_runtime_loader::OnnxLoadLimits::default(),
+            )?
+            .ok_or_else(|| anyhow::anyhow!("known test model must produce graph information"))
         })?;
         assert!(
             graph
@@ -922,8 +1013,11 @@ mod graph_port_contract_tests {
 
         let (path, message) = with_port_model("decoder_graph_info_unknown.onnx", true, |path| {
             let path = path.display().to_string();
-            let error = decoder_graph_info_from_model_path(Path::new(&path))
-                .expect_err("unknown rank must not become scalar graph information");
+            let error = decoder_graph_info_from_model_path(
+                Path::new(&path),
+                &onnx_runtime_loader::OnnxLoadLimits::default(),
+            )
+            .expect_err("unknown rank must not become scalar graph information");
             Ok((path, format!("{error:#}")))
         })?;
         assert_unknown_shape_error(&message, &path);
@@ -991,7 +1085,8 @@ mod metadata_hint_tests {
         let path = directory.join("metadata_hints_scan.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
 
-        let hints = load_model_metadata_hints(&path)?;
+        let hints =
+            load_model_metadata_hints(&path, &onnx_runtime_loader::OnnxLoadLimits::default())?;
         std::fs::remove_file(path)?;
 
         assert!(hints.warnings.is_empty());
@@ -1040,7 +1135,8 @@ mod metadata_hint_tests {
         let path = directory.join("metadata_hints_subgraph_scan.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
 
-        let hints = load_model_metadata_hints(&path)?;
+        let hints =
+            load_model_metadata_hints(&path, &onnx_runtime_loader::OnnxLoadLimits::default())?;
         std::fs::remove_file(path)?;
 
         assert!(hints.warnings.is_empty());
@@ -1101,7 +1197,8 @@ mod metadata_hint_tests {
         let path = directory.join("metadata_hints_collision.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
 
-        let hints = load_model_metadata_hints(&path)?;
+        let hints =
+            load_model_metadata_hints(&path, &onnx_runtime_loader::OnnxLoadLimits::default())?;
         std::fs::remove_file(path)?;
 
         assert_eq!(hints.nodes.len(), 2);
@@ -1149,7 +1246,8 @@ mod metadata_hint_tests {
         let path = directory.join("metadata_hints_warnings.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
 
-        let hints = load_model_metadata_hints(&path)?;
+        let hints =
+            load_model_metadata_hints(&path, &onnx_runtime_loader::OnnxLoadLimits::default())?;
         std::fs::remove_file(path)?;
 
         assert!(hints.warnings.iter().any(|warning| matches!(
@@ -1198,7 +1296,8 @@ mod metadata_hint_tests {
         let path = directory.join("metadata_hints_anonymous.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
 
-        let hints = load_model_metadata_hints(&path)?;
+        let hints =
+            load_model_metadata_hints(&path, &onnx_runtime_loader::OnnxLoadLimits::default())?;
         std::fs::remove_file(path)?;
 
         assert_eq!(hints.nodes.len(), 2);

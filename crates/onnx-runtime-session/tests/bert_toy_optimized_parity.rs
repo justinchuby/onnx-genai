@@ -274,7 +274,11 @@ fn full_optimization_actually_fuses_layernorm_and_matmul_bias() {
     };
 
     let model_path = fixture_dir().join("model.onnx.textproto");
-    let mut graph = onnx_runtime_loader::load_model(&model_path).expect("load bert_toy");
+    let mut graph = onnx_runtime_loader::load_model(
+        &model_path,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .expect("load bert_toy");
 
     let count = |g: &onnx_runtime_ir::Graph, op: &str| -> usize {
         g.nodes.values().filter(|n| n.op_type == op).count()

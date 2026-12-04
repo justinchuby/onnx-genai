@@ -164,8 +164,12 @@ fn stock_export_keeps_linear_attention_as_fused_op_with_zero_scans() -> anyhow::
     let keep = |node: &onnx_runtime_ir::Node, opset: u64, dtypes: &[onnx_runtime_ir::DataType]| {
         ep.supports_op(node, opset, &[], dtypes, &[]).is_supported()
     };
-    let (graph, _weights) =
-        onnx_runtime_loader::load_model_bytes_with_weights_filtered(&bytes, &dir, &keep)?;
+    let (graph, _weights) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
+        &bytes,
+        &dir,
+        &keep,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )?;
 
     let mut linear_attention = 0usize;
     let mut scans = 0usize;

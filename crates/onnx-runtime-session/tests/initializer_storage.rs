@@ -51,8 +51,13 @@ fn metadata_only_initializer_cannot_execute_until_storage_is_bound() {
     );
     let bytes =
         onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
-    let mut session =
-        InferenceSession::from_graph(onnx_runtime_loader::load_model_bytes(&bytes).unwrap())
-            .unwrap();
+    let mut session = InferenceSession::from_graph(
+        onnx_runtime_loader::load_model_bytes(
+            &bytes,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     assert_eq!(session.run(&[]).unwrap()[0].to_vec_f32(), [1., 2.]);
 }

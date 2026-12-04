@@ -25,6 +25,8 @@ pub fn ep_selection(name: impl Into<String>) -> EpSelection {
 /// Session configuration options.
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
+    /// Cold ONNX decoding bounds, including GraphIO and textproto preflight.
+    pub onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
     /// Execution providers in priority order, resolved to capabilities.
     pub execution_providers: Vec<ResolvedEp>,
     /// Graph optimization level (0=none, 1=basic, 2=extended, 99=all).
@@ -72,6 +74,51 @@ pub struct SessionOptions {
 pub const USE_ENV_ALLOCATORS: &str = "session.use_env_allocators";
 
 impl SessionOptions {
+    /// Preserve path-relative resources when ORT consumes an admitted memory snapshot.
+    pub(super) fn for_model_snapshot(mut self, source: &std::path::Path) -> Result<Self> {
+        const FOLDER: &str = "session.model_external_initializers_file_folder_path";
+        const CONTEXT: &str = "ep.context_file_path";
+        if self.has_session_config(FOLDER) && self.has_session_config(CONTEXT) {
+            return Ok(self);
+        }
+        let absolute = if source.is_absolute() {
+            source.to_path_buf()
+        } else {
+            std::env::current_dir().map_err(|error| OrtError::InvalidArgument(format!(
+                "resolve ONNX model path '{}': {error}; restore an accessible current directory or use an absolute model path", source.display()
+            )))?.join(source)
+        };
+        let context = if self
+            .session_config_entries
+            .iter()
+            .any(|(key, value)| key.eq_ignore_ascii_case("ep.context_enable") && value == "1")
+        {
+            // Set a stable explicit generation path, preserving the complete
+            // source file name rather than stripping its extension.
+            let mut name = absolute.as_os_str().to_os_string();
+            name.push("_ctx.onnx");
+            std::path::PathBuf::from(name)
+        } else {
+            absolute.clone()
+        };
+        for (key, path) in [
+            (
+                FOLDER,
+                absolute.parent().unwrap_or(std::path::Path::new(".")),
+            ),
+            (CONTEXT, context.as_path()),
+        ] {
+            if self.has_session_config(key) {
+                continue;
+            }
+            let value = path.to_str().filter(|value| !value.contains('\0')).ok_or_else(|| OrtError::InvalidArgument(format!(
+                "cannot express ONNX model resource path '{}' as the UTF-8, NUL-free ORT config {key}; rename the source path or explicitly configure {key} with a representable resource location", path.display()
+            )))?;
+            self.push_session_config_if_absent(key, value);
+        }
+        Ok(self)
+    }
+
     /// Route this session's allocations through allocators registered on the
     /// environment.
     ///
@@ -161,6 +208,7 @@ pub(super) fn auto_default_execution_providers() -> Option<Vec<ResolvedEp>> {
 impl SessionOptions {
     pub(super) fn cpu() -> Self {
         Self {
+            onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
             execution_providers: vec![resolve_execution_provider(&ep_selection("cpu"))],
             optimization_level: 99,
             intra_op_num_threads: 0, // ORT decides
@@ -234,7 +282,8 @@ impl SessionOptions {
 
     fn provider_owned_session_config(key: &str) -> bool {
         key.eq_ignore_ascii_case("session.disable_cpu_ep_fallback")
-            || key.to_ascii_lowercase().starts_with("ep.context_")
+            || (key.to_ascii_lowercase().starts_with("ep.context_")
+                && !key.eq_ignore_ascii_case("ep.context_file_path"))
     }
 
     /// Whether the primary EP's provider-specific graph-capture env flag is set.

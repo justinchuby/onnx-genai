@@ -16,16 +16,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// An error produced by an `onnx-std` operation.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// Reading the model file from disk failed.
-    #[error("failed to read model file {path}: {source}")]
-    Read {
-        /// The path that could not be read.
-        path: PathBuf,
-        /// The underlying I/O error.
-        #[source]
-        source: std::io::Error,
-    },
-
     /// Writing the model file to disk failed.
     #[error("failed to write model file {path}: {source}")]
     Write {

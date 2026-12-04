@@ -75,7 +75,7 @@ fn q8_session_admits_exact_whole_operation_reuses_and_readmits_after_trim() {
         let cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)
             .unwrap();
         let mut session = InferenceSession::builder()
-            .model_bytes(&model(DataType::Float32, false))
+            .model_bytes(model(DataType::Float32, false))
             .execution_provider(Arc::new(cpu))
             .build()
             .unwrap();
@@ -158,7 +158,7 @@ fn native_matmul_refines_packed_strides_and_admits_the_exact_composite() {
         let cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)
             .unwrap();
         let mut session = InferenceSession::builder()
-            .model_bytes(&model(DataType::Float32, false))
+            .model_bytes(model(DataType::Float32, false))
             .execution_provider(Arc::new(cpu))
             .build()
             .unwrap();
@@ -265,7 +265,7 @@ fn converted_inputs_join_exact_whole_operation_admission_and_pool_reuse() {
                 onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)
                     .unwrap();
             let mut session = InferenceSession::builder()
-                .model_bytes(&model(dtype, true))
+                .model_bytes(model(dtype, true))
                 .execution_provider(Arc::new(cpu))
                 .build()
                 .unwrap();

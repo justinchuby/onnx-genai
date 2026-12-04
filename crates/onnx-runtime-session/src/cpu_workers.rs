@@ -31,6 +31,7 @@ use crate::{ExecutionProviderOrder, InferenceSession, SessionError, error::Resul
 /// policy proves no accounting coverage; inline/IR payloads remain outside it.
 #[derive(Clone)]
 pub struct CpuWorkerPlan {
+    load_limits: onnx_runtime_loader::OnnxLoadLimits,
     execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     graph: Arc<Graph>,
     weights: Arc<WeightStore>,
@@ -48,6 +49,7 @@ impl InferenceSession {
         }
         let (graph, weights) = self.exec.cpu_worker_parts()?;
         Ok(CpuWorkerPlan {
+            load_limits: self.exec.load_limits(),
             execution_resources: self.exec.execution_resources().cloned(),
             graph: Arc::new(graph),
             weights,
@@ -82,6 +84,7 @@ impl CpuWorkerPlan {
             EpContextDumpConfig::default(),
             self.model_metadata.clone(),
             crate::SessionExecutionConfig {
+                load_limits: self.load_limits,
                 sibling_storage: Some(sibling_storage),
                 providers: ExecutionProviderOrder::new(provider),
                 fallback_provider: None,

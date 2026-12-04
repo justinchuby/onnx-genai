@@ -123,7 +123,7 @@ fn recursive_declared_types_unknown_rank_and_dimensions_roundtrip() {
         }),
     ] {
         let source = identity(ty.clone());
-        let graph = load_model_ir_bytes(&source.encode_to_vec()).unwrap();
+        let graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
         assert_eq!(graph.value(graph.inputs[0]).declared_type, ty);
         let expected_rank = match ty.as_ref().and_then(|tp| tp.value.as_ref()) {
             Some(type_proto::Value::TensorType(tensor)) => {
@@ -205,7 +205,7 @@ fn malformed_recursive_types_do_not_turn_into_float_scalars() {
         source.graph.as_mut().unwrap().node[0]
             .attribute
             .push(attribute);
-        let error = load_model_ir_bytes(&source.encode_to_vec())
+        let error = load_model_ir_bytes(&source.encode_to_vec(), &Default::default())
             .unwrap_err()
             .to_string();
         assert!(error.contains(expected), "{error}");
@@ -219,14 +219,18 @@ fn malformed_recursive_types_do_not_turn_into_float_scalars() {
         ..Default::default()
     });
     assert!(
-        load_model_ir_bytes(&undefined_initializer.encode_to_vec()).is_err(),
+        load_model_ir_bytes(&undefined_initializer.encode_to_vec(), &Default::default()).is_err(),
         "an absent value type is unknown, but an initializer payload must have a concrete dtype"
     );
     let missing = onnx::TypeProto {
         value: Some(onnx::type_proto::Value::SequenceType(Box::default())),
         ..Default::default()
     };
-    let error = load_model_ir_bytes(&identity(Some(missing)).encode_to_vec()).unwrap_err();
+    let error = load_model_ir_bytes(
+        &identity(Some(missing)).encode_to_vec(),
+        &Default::default(),
+    )
+    .unwrap_err();
     assert!(
         error
             .to_string()
@@ -240,10 +244,13 @@ fn malformed_recursive_types_do_not_turn_into_float_scalars() {
         }],
     }));
     assert!(
-        load_model_ir_bytes(&identity(Some(negative)).encode_to_vec())
-            .unwrap_err()
-            .to_string()
-            .contains("negative dimension")
+        load_model_ir_bytes(
+            &identity(Some(negative)).encode_to_vec(),
+            &Default::default()
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("negative dimension")
     );
 }
 
@@ -274,7 +281,7 @@ fn arbitrary_string_tensor_elements_survive_initializers_and_attributes() {
         }],
         ..Default::default()
     });
-    let graph = load_model_ir_bytes(&source.encode_to_vec()).unwrap();
+    let graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
     let encoded = encode_model_proto(&Model::new(&graph))
         .unwrap()
         .graph
@@ -325,7 +332,7 @@ fn sparse_initializer_payload_identity_and_input_overlap_roundtrip() {
             }],
             ..Default::default()
         });
-        let graph = load_model_ir_bytes(&source.encode_to_vec()).unwrap();
+        let graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
         let (&id, preserved) = graph.sparse_initializers.iter().next().unwrap();
         assert_eq!(preserved, &sparse);
         assert_eq!(graph.inputs.contains(&id), overridable);
@@ -377,7 +384,7 @@ fn pre_ir4_initializer_inputs_are_constants_without_losing_source_presence() {
     });
     for version in [3, 4] {
         source.ir_version = version;
-        let graph = load_model_ir_bytes(&source.encode_to_vec()).unwrap();
+        let graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
         let value = graph.inputs[0];
         assert_eq!(graph.ir_version, Some(version));
         assert_eq!(graph.is_constant_initializer(value), version < 4);
@@ -406,7 +413,9 @@ fn pre_ir4_initializer_inputs_are_constants_without_losing_source_presence() {
             "execution lowering must not mutate the source snapshot"
         );
         if version < 4 {
-            let runtime = onnx_runtime_loader::load_model_bytes(&source.encode_to_vec()).unwrap();
+            let runtime =
+                onnx_runtime_loader::load_model_bytes(&source.encode_to_vec(), &Default::default())
+                    .unwrap();
             let encoded = encode_model_proto(&Model::new(&runtime)).unwrap();
             assert_eq!(encoded.ir_version, 4);
             assert!(encoded.graph.unwrap().input.is_empty());
@@ -433,7 +442,7 @@ fn dense_initializer_remains_an_overridable_graph_input_not_a_literal() {
         }],
         ..Default::default()
     });
-    let graph = load_model_ir_bytes(&source.encode_to_vec()).unwrap();
+    let graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
     let id = graph.inputs[0];
     assert!(graph.initializers.contains_key(&id));
     assert!(!graph.is_constant_initializer(id));
@@ -503,7 +512,7 @@ fn malformed_sparse_initializers_fail_instead_of_disappearing() {
             sparse_initializer: vec![sparse],
             ..Default::default()
         });
-        assert!(load_model_ir_bytes(&source.encode_to_vec()).is_err());
+        assert!(load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).is_err());
     }
 }
 
@@ -521,7 +530,7 @@ fn mismatched_initializer_input_type_is_an_error_not_fake_evidence() {
         ..Default::default()
     });
     assert!(
-        load_model_ir_bytes(&source.encode_to_vec())
+        load_model_ir_bytes(&source.encode_to_vec(), &Default::default())
             .unwrap_err()
             .to_string()
             .contains("dtype")
@@ -531,7 +540,7 @@ fn mismatched_initializer_input_type_is_an_error_not_fake_evidence() {
         .int64_data
         .clear();
     source.graph.as_mut().unwrap().initializer[0].float_data = vec![1.0];
-    assert!(load_model_ir_bytes(&source.encode_to_vec()).is_ok());
+    assert!(load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).is_ok());
 }
 
 #[test]
@@ -562,7 +571,7 @@ fn recursive_type_attributes_preserve_unknown_opaque_and_denotations() {
     source.graph.as_mut().unwrap().node[0]
         .attribute
         .push(attribute.clone());
-    let graph = load_model_ir_bytes(&source.encode_to_vec()).unwrap();
+    let graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
     let encoded = encode_model_proto(&Model::new(&graph))
         .unwrap()
         .graph
@@ -591,7 +600,7 @@ fn passive_value_info_is_preserved_but_does_not_define_a_lexical_source() {
         .unwrap()
         .value_info
         .push(metadata.clone());
-    let graph = load_model_ir_bytes(&source.encode_to_vec()).unwrap();
+    let graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
     let encoded = encode_model_proto(&Model::new(&graph))
         .unwrap()
         .graph
@@ -614,7 +623,7 @@ fn passive_value_info_is_preserved_but_does_not_define_a_lexical_source() {
             }),
             ..Default::default()
         });
-    let error = load_model_ir_bytes(&source.encode_to_vec())
+    let error = load_model_ir_bytes(&source.encode_to_vec(), &Default::default())
         .unwrap_err()
         .to_string();
     assert!(
@@ -640,7 +649,7 @@ fn loaded_graph_lists_match_each_authoritative_body_once() {
         graphs: vec![body.clone(), body],
         ..Default::default()
     });
-    let mut graph = load_model_ir_bytes(&source.encode_to_vec()).unwrap();
+    let mut graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
     let root = graph.nodes.keys().next().unwrap();
     let pattern = PatternLibrary::parse_native(
         "pattern Body(x){return Identity(x)} pattern Root(x){return custom.Region(x,bodies=[Body,Body])}",
@@ -715,9 +724,12 @@ fn nested_external_initializer_shadows_ancestor_and_retains_live_bytes() {
         g: Some(body),
         ..Default::default()
     });
-    let (graph, store) =
-        onnx_runtime_loader::load_model_ir_bytes_with_weights(&source.encode_to_vec(), &directory)
-            .unwrap();
+    let (graph, store) = onnx_runtime_loader::load_model_ir_bytes_with_weights(
+        &source.encode_to_vec(),
+        &directory,
+        &Default::default(),
+    )
+    .unwrap();
     let root = graph.nodes.keys().next().unwrap();
     let child = &graph.subgraphs[&(root, "body".into())];
     let (&id, weight) = child.initializers.iter().next().unwrap();
@@ -786,7 +798,7 @@ fn literal_graph_name_cannot_alias_a_graph_list_element() {
             ..Default::default()
         },
     ];
-    let graph = load_model_ir_bytes(&source.encode_to_vec()).unwrap();
+    let graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
     let root = graph.nodes.keys().next().unwrap();
     assert_eq!(graph.subgraphs.len(), 2);
     assert_eq!(

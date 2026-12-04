@@ -46,7 +46,7 @@ pub fn build(root: &Path, source: &Path) -> anyhow::Result<FixtureTokens> {
             .as_str()
             .context("fixture requires its declared ONNX artifact")?
             .to_owned();
-    let bytes = onnx_runtime_loader::read_model_binary(root.join(&artifact))?;
+    let bytes = onnx_runtime_loader::read_model_binary(root.join(&artifact), &onnx_runtime_loader::OnnxLoadLimits::default())?;
     let mut model = onnx::ModelProto::decode(bytes.as_slice())?;
     let graph = model.graph.as_mut().context("fixture has no graph")?;
     let vocab: serde_json::Value =

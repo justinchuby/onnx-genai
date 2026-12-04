@@ -398,6 +398,7 @@ impl NativeComponentSet {
         device: &NativeDecodeDevice,
         cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
         mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> anyhow::Result<Self> {
         let mut components = HashMap::with_capacity(model_paths.len());
         for (component, path) in model_paths {
@@ -409,6 +410,7 @@ impl NativeComponentSet {
                 device,
                 cpu_resources.clone(),
                 mapping_admission.clone(),
+                limits,
             )?;
             components.insert(component.clone(), native);
         }
@@ -1069,6 +1071,7 @@ fn load_native_component(
     device: &NativeDecodeDevice,
     cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
     mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<NativeComponent> {
     let governed_host = cpu_resources.buffer_memory().is_some();
     let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(
@@ -1108,6 +1111,7 @@ fn load_native_component(
     let mut builder = InferenceSession::builder()
         .sibling_executor_storage(sibling_storage)
         .model(path)
+        .load_limits(*limits)
         .fallback_execution_provider(Arc::clone(&cpu));
     if let Some(admission) = mapping_admission {
         builder = builder.external_weight_mapping_admission(admission);
@@ -1203,6 +1207,7 @@ fn load_native_component(
 
 /// Explicit source, placement and allocation domains for one admitted graph.
 pub(crate) struct NativeProposerGraphLoad<'a> {
+    pub(crate) onnx_load_limits: &'a onnx_runtime_loader::OnnxLoadLimits,
     pub(crate) component_name: &'a str,
     pub(crate) path: &'a Path,
     pub(crate) package_root: &'a Path,
@@ -1274,6 +1279,7 @@ impl NativeProposerGraph {
 
     pub(crate) fn load(load: NativeProposerGraphLoad<'_>) -> anyhow::Result<Arc<Self>> {
         let NativeProposerGraphLoad {
+            onnx_load_limits,
             component_name,
             path,
             package_root,
@@ -1289,6 +1295,7 @@ impl NativeProposerGraph {
             device,
             resources,
             mapping_admission,
+            onnx_load_limits,
         )?;
         let compiled = &components
             .components
@@ -1324,7 +1331,7 @@ impl NativeProposerGraph {
                 package_root,
                 compiled.graph(),
                 graph_weights,
-            )
+            onnx_load_limits)
             .context(
                 "fix Native proposer graph portable identity from its loaded graph and weight artifacts",
             )?;
@@ -1661,6 +1668,7 @@ mod mtp_execution_tests {
         let memory =
             onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, Arc::new(books.clone()))?;
         let head = NativeProposerGraph::load(NativeProposerGraphLoad {
+            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
             component_name: "managed_head",
             path: &path,
             package_root: root.path(),
@@ -1705,6 +1713,7 @@ mod mtp_execution_tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-qwen35-mtp/model.onnx.textproto");
         let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
             component_name: "mtp_head",
             path: &path,
             package_root: path
@@ -1744,8 +1753,13 @@ mod mtp_execution_tests {
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-qwen35-mtp/model.onnx.textproto");
         let root = tempfile::tempdir()?;
-        let mut model =
-            onnx::ModelProto::decode(onnx_runtime_loader::read_model_binary(&source)?.as_slice())?;
+        let mut model = onnx::ModelProto::decode(
+            onnx_runtime_loader::read_model_binary(
+                &source,
+                &onnx_runtime_loader::OnnxLoadLimits::default(),
+            )?
+            .as_slice(),
+        )?;
         let tensor = model
             .graph
             .as_mut()
@@ -1792,6 +1806,7 @@ mod mtp_execution_tests {
         let admission = governor.mapping_admission();
         manager.set_process_limit(Tier::Host, mapped - 1)?;
         let failure = match NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
             component_name: "mtp_head",
             path: &path,
             package_root: path.parent().context("fixture graph package root")?,
@@ -1820,6 +1835,7 @@ mod mtp_execution_tests {
         assert!(manager.snapshot()?.external_capacities.is_empty());
         manager.set_process_limit(Tier::Host, 16 * 1024 * 1024)?;
         let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
             component_name: "mtp_head",
             path: &path,
             package_root: path.parent().context("fixture graph package root")?,
@@ -1832,12 +1848,11 @@ mod mtp_execution_tests {
         let weak = Arc::downgrade(&head);
         let mut native =
             MtpDecodeSession::from_executor(head.executor(), MtpDecodeOptions::default())?;
-        let reference_head = NativeProposerGraph::load(
-            crate::pipeline::NativeProposerGraphLoad {component_name:"mtp_head",path:&source,package_root:source.parent().context("fixture graph package root")?,graph_weights:&crate::keyed_weights::GraphWeightFiles::default(),device:&NativeDecodeDevice::Cpu,resources:// Compare storage policies under the same numerical execution
+        let reference_head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),component_name:"mtp_head",path:&source,package_root:source.parent().context("fixture graph package root")?,graph_weights:&crate::keyed_weights::GraphWeightFiles::default(),device:&NativeDecodeDevice::Cpu,resources:// Compare storage policies under the same numerical execution
             // policy: retained prepacking may select a different GEMM route.
             onnx_runtime_ep_cpu::CpuMemoryResources::default()
-                .with_cache_retention(onnx_runtime_ep_cpu::CpuCacheRetention::new(false)),mapping_admission:None,portable_files:false},
-        )?;
+                .with_cache_retention(onnx_runtime_ep_cpu::CpuCacheRetention::new(false)),mapping_admission:None,portable_files:false})?;
         let mut reference = MtpDecodeSession::from_executor(
             reference_head.executor(),
             MtpDecodeOptions::default(),
@@ -1886,7 +1901,11 @@ mod mtp_execution_tests {
         for format in ["gguf", "safetensors"] {
             let root = tempfile::tempdir()?;
             let mut model = onnx_runtime_loader::proto::onnx::ModelProto::decode(
-                onnx_runtime_loader::read_model_binary(&source)?.as_slice(),
+                onnx_runtime_loader::read_model_binary(
+                    &source,
+                    &onnx_runtime_loader::OnnxLoadLimits::default(),
+                )?
+                .as_slice(),
             )?;
             let tensor = model
                 .graph
@@ -1920,6 +1939,7 @@ mod mtp_execution_tests {
                 (&path, weights),
             ] {
                 let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+                    onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
                     component_name: "mtp_head",
                     path,
                     package_root: path.parent().context("fixture graph package root")?,
@@ -1996,6 +2016,7 @@ mod mtp_execution_tests {
             ),
         ] {
             let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+                onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
                 component_name: "mtp_head",
                 path: &path,
                 package_root: path.parent().context("fixture graph package root")?,

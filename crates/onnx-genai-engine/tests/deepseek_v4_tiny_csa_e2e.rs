@@ -167,8 +167,11 @@ fn cuda_native_five_output_ratio4_scatter_preserves_fixed_stride_state() {
         return;
     }
     let dir = five_output_fixture_dir(&fixture_dir());
-    let graph =
-        onnx_runtime_loader::load_model(dir.join("model.onnx.textproto")).expect("load fixture");
+    let graph = onnx_runtime_loader::load_model(
+        dir.join("model.onnx.textproto"),
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .expect("load fixture");
     let ratio4 = graph
         .nodes
         .iter()

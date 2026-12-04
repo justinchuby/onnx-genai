@@ -1063,7 +1063,10 @@ mod tests {
     #[test]
     fn control_flow_scan_ignores_regular_ops() {
         let plain = write_scan_model(&[("", "MatMul"), ("", "Add"), ("", "GroupQueryAttention")]);
-        assert!(!model_has_control_flow_nodes(&plain));
+        assert!(
+            !model_has_control_flow_nodes(&plain, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap()
+        );
         std::fs::remove_file(&plain).ok();
     }
 
@@ -1074,14 +1077,24 @@ mod tests {
             SessionOptions::with_execution_provider(onnx_genai_ort::ep_selection("cuda"));
 
         options.graph_capture = false;
-        configure_ort_cuda_graph(&mut options, &model);
+        configure_ort_cuda_graph(
+            &mut options,
+            &model,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .unwrap();
         assert!(
             !options.graph_capture,
             "ORT capture must stay off by default"
         );
 
         options.graph_capture = true;
-        configure_ort_cuda_graph(&mut options, &model);
+        configure_ort_cuda_graph(
+            &mut options,
+            &model,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .unwrap();
         assert!(
             options.graph_capture,
             "an explicit ORT capture opt-in must be preserved"
@@ -1095,7 +1108,11 @@ mod tests {
             for op_type in ["If", "Loop", "Scan"] {
                 let path = write_scan_model(&[(domain, op_type)]);
                 assert!(
-                    model_has_control_flow_nodes(&path),
+                    model_has_control_flow_nodes(
+                        &path,
+                        &onnx_runtime_loader::OnnxLoadLimits::default()
+                    )
+                    .unwrap(),
                     "expected standard-domain control-flow op '{domain}:{op_type}' to be detected"
                 );
                 std::fs::remove_file(&path).ok();
@@ -1108,7 +1125,11 @@ mod tests {
         for op_type in ["If", "Loop", "Scan"] {
             let path = write_scan_model(&[("com.example", op_type)]);
             assert!(
-                !model_has_control_flow_nodes(&path),
+                !model_has_control_flow_nodes(
+                    &path,
+                    &onnx_runtime_loader::OnnxLoadLimits::default()
+                )
+                .unwrap(),
                 "custom-domain op 'com.example:{op_type}' must not disable capture"
             );
             std::fs::remove_file(&path).ok();
@@ -1118,11 +1139,17 @@ mod tests {
     #[test]
     fn control_flow_scan_conservatively_skips_uninspectable_models() {
         let missing = std::path::Path::new("does-not-exist-onnx-genai.onnx");
-        assert!(model_has_control_flow_nodes(missing));
+        assert!(
+            model_has_control_flow_nodes(missing, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap()
+        );
 
         let garbage = test_model_path("garbage");
         std::fs::write(&garbage, b"not a protobuf").expect("write garbage model");
-        assert!(model_has_control_flow_nodes(&garbage));
+        assert!(
+            model_has_control_flow_nodes(&garbage, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap()
+        );
         std::fs::remove_file(&garbage).ok();
     }
 
@@ -1139,7 +1166,11 @@ mod tests {
         let with_control_flow =
             write_scan_model_with_weights(&[("", "MatMul"), ("", "If")], weight_floats);
         assert!(
-            model_has_control_flow_nodes(&with_control_flow),
+            model_has_control_flow_nodes(
+                &with_control_flow,
+                &onnx_runtime_loader::OnnxLoadLimits::default()
+            )
+            .unwrap(),
             "control-flow op must be detected even behind a large inline initializer"
         );
         std::fs::remove_file(&with_control_flow).ok();
@@ -1149,7 +1180,8 @@ mod tests {
             weight_floats,
         );
         assert!(
-            !model_has_control_flow_nodes(&plain),
+            !model_has_control_flow_nodes(&plain, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap(),
             "a large inline-weight model without control flow must remain capture-eligible"
         );
         std::fs::remove_file(&plain).ok();
@@ -1172,7 +1204,11 @@ mod tests {
             let truncated = test_model_path(&format!("truncated-{truncated_len}"));
             std::fs::write(&truncated, &bytes[..truncated_len]).expect("write truncated model");
             assert!(
-                model_has_control_flow_nodes(&truncated),
+                model_has_control_flow_nodes(
+                    &truncated,
+                    &onnx_runtime_loader::OnnxLoadLimits::default()
+                )
+                .unwrap(),
                 "a truncated control-flow model (len {truncated_len}) must stay conservative"
             );
             std::fs::remove_file(&truncated).ok();
@@ -1185,8 +1221,14 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm/model.onnx.textproto");
 
-        assert!(!model_requires_native_backend(&path)?);
-        assert!(!model_has_control_flow_nodes(&path));
+        assert!(!model_requires_native_backend(
+            &path,
+            &onnx_runtime_loader::OnnxLoadLimits::default()
+        )?);
+        assert!(
+            !model_has_control_flow_nodes(&path, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap()
+        );
         Ok(())
     }
 
@@ -1396,10 +1438,14 @@ mod tests {
     #[cfg(not(feature = "native-backend"))]
     #[test]
     fn forced_native_without_feature_reports_how_to_switch() {
-        let error =
-            resolve_decode_backend(Path::new("unused.onnx"), EngineDecodeBackend::Native, false)
-                .unwrap_err()
-                .to_string();
+        let error = resolve_decode_backend(
+            Path::new("unused.onnx"),
+            EngineDecodeBackend::Native,
+            false,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("ONNX_GENAI_BACKEND=ort"), "{error}");
         assert!(error.contains("EngineDecodeBackend::Ort"), "{error}");
     }

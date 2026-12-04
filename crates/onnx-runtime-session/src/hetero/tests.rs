@@ -367,7 +367,15 @@ fn unique_chain_graph() -> Graph {
 /// Reference execution: the whole graph on a single CPU EP.
 fn reference(graph: &Graph, inputs: &[(&str, &Tensor)]) -> Vec<Tensor> {
     let ep = cpu_slot(0).provider;
-    let mut exec = Executor::build(graph.clone(), weights(), ep, None, None).unwrap();
+    let mut exec = Executor::build(
+        graph.clone(),
+        weights(),
+        ep,
+        None,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     exec.run(inputs).unwrap()
 }
 
@@ -694,14 +702,22 @@ fn pure_cpu_single_partition() {
     // partition, with no cross-device transfers.
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let providers = vec![accel_slot(0, vec![]), cpu_slot(1)];
-    let plan = plan(&graph, &providers).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
 
     assert_eq!(plan.partitions.len(), 1);
     assert_eq!(plan.partitions[0].ep, EpId(1));
     assert!(plan.transfers.is_empty());
 
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
-    let out = execute(&plan, &graph, &weights(), &providers, &[("x", &x)]).unwrap();
+    let out = execute(
+        &plan,
+        &graph,
+        &weights(),
+        &providers,
+        &[("x", &x)],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     assert_byte_identical(&out, &reference(&graph, &[("x", &x)]));
 }
 
@@ -709,19 +725,26 @@ fn pure_cpu_single_partition() {
 fn kept_function_declined_by_assignment_ep_is_inlined_and_runs() {
     let bytes = fused_add_relu_model_bytes();
     let keep = |node: &Node, _opset: u64, _dtypes: &[DataType]| node.op_type == "FusedAddRelu";
-    let (graph, store) =
-        onnx_runtime_loader::load_model_bytes_with_weights_filtered(&bytes, ".", &keep)
-            .expect("filtered load keeps synthetic fused function");
+    let (graph, store) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
+        &bytes,
+        ".",
+        &keep,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .expect("filtered load keeps synthetic fused function");
     assert_eq!(
         op_count(&graph, "FusedAddRelu"),
         1,
         "load-time keep predicate should leave the fused function call in the graph"
     );
-    let (reference_graph, reference_store) =
-        onnx_runtime_loader::load_model_bytes_with_weights(&bytes, ".")
-            .expect("unfiltered load inlines function body");
+    let (reference_graph, reference_store) = onnx_runtime_loader::load_model_bytes_with_weights(
+        &bytes,
+        ".",
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .expect("unfiltered load inlines function body");
     let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
-    let plan = plan(&graph, &providers).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
     let legalized = plan
         .legalized_graph
         .as_ref()
@@ -738,13 +761,22 @@ fn kept_function_declined_by_assignment_ep_is_inlined_and_runs() {
     );
 
     let x = Tensor::from_f32(&[4], &[-2.0, 4.0, -5.0, 100.0]).unwrap();
-    let hetero = execute(&plan, &graph, &store, &providers, &[("x", &x)]).unwrap();
+    let hetero = execute(
+        &plan,
+        &graph,
+        &store,
+        &providers,
+        &[("x", &x)],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     let mut reference_exec = Executor::build(
         reference_graph,
         reference_store,
         cpu_slot(0).provider,
         None,
         None,
+        &OnnxLoadLimits::default(),
     )
     .unwrap();
     let reference = reference_exec.run(&[("x", &x)]).unwrap();
@@ -755,9 +787,13 @@ fn kept_function_declined_by_assignment_ep_is_inlined_and_runs() {
 fn attribute_parameterized_kept_function_binds_during_legalization() {
     let bytes = attributed_leaky_relu_model_bytes();
     let keep = |node: &Node, _opset: u64, _dtypes: &[DataType]| node.op_type == "ParamLeakyRelu";
-    let (graph, _store) =
-        onnx_runtime_loader::load_model_bytes_with_weights_filtered(&bytes, ".", &keep)
-            .expect("filtered load keeps synthetic attributed function");
+    let (graph, _store) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
+        &bytes,
+        ".",
+        &keep,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .expect("filtered load keeps synthetic attributed function");
     assert_eq!(op_count(&graph, "ParamLeakyRelu"), 1);
     let function = graph
         .model_functions
@@ -770,7 +806,8 @@ fn attribute_parameterized_kept_function_binds_during_legalization() {
     assert_eq!(function.declaration.attribute, vec!["alpha".to_string()]);
 
     let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
-    let plan = plan(&graph, &providers).expect("formal attributes should bind during legalization");
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default())
+        .expect("formal attributes should bind during legalization");
     let legalized = plan.legalized_graph.as_ref().unwrap();
     let leaky = legalized
         .nodes
@@ -788,7 +825,7 @@ fn attribute_parameterized_kept_function_binds_during_legalization() {
 fn nested_kept_functions_legalize_to_fixpoint() {
     let graph = kept_fused_add_relu_graph(true);
     let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
-    let plan = plan(&graph, &providers).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
     let legalized = plan
         .legalized_graph
         .as_ref()
@@ -800,7 +837,15 @@ fn nested_kept_functions_legalize_to_fixpoint() {
     assert_eq!(op_count(legalized, "Relu"), 1);
 
     let x = Tensor::from_f32(&[4], &[-2.0, 4.0, -5.0, 100.0]).unwrap();
-    let hetero = execute(&plan, &graph, &weights(), &providers, &[("x", &x)]).unwrap();
+    let hetero = execute(
+        &plan,
+        &graph,
+        &weights(),
+        &providers,
+        &[("x", &x)],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     let reference = reference(&primitive_add_relu_graph(), &[("x", &x)]);
     assert_byte_identical(&hetero, &reference);
 }
@@ -832,7 +877,7 @@ fn overloaded_model_function_legalizes_by_exact_identity() {
     graph.model_functions.insert(selected.key(), selected);
 
     let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
-    let plan = plan(&graph, &providers).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
     let legalized = plan.legalized_graph.as_ref().unwrap();
     assert_eq!(op_count(legalized, "Relu"), 1);
     assert_eq!(op_count(legalized, "Abs"), 0);
@@ -842,7 +887,7 @@ fn overloaded_model_function_legalizes_by_exact_identity() {
 fn claimed_function_stays_kept_when_assigned_provider_supports_it() {
     let graph = kept_fused_add_relu_graph(false);
     let providers = vec![claim_only_slot(0, vec!["FusedAddRelu"]), cpu_slot(1)];
-    let plan = plan(&graph, &providers).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
 
     assert!(
         plan.legalized_graph.is_none(),
@@ -860,7 +905,7 @@ fn fully_accelerator_single_partition() {
     // graph input must be staged host->Mlx.
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let providers = vec![accel_slot(0, vec!["Relu", "Abs", "Neg"]), cpu_slot(1)];
-    let plan = plan(&graph, &providers).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
 
     assert_eq!(plan.partitions.len(), 1);
     assert_eq!(plan.partitions[0].ep, EpId(0));
@@ -870,7 +915,15 @@ fn fully_accelerator_single_partition() {
     assert!(plan.transfers.is_empty());
 
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
-    let out = execute(&plan, &graph, &weights(), &providers, &[("x", &x)]).unwrap();
+    let out = execute(
+        &plan,
+        &graph,
+        &weights(),
+        &providers,
+        &[("x", &x)],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     assert_byte_identical(&out, &reference(&graph, &[("x", &x)]));
 }
 
@@ -880,14 +933,22 @@ fn mixed_multiple_partition_boundaries() {
     // three device crossings, plus the host->accel input transfer.
     let graph = build_chain(&["Relu", "Abs", "Sqrt", "Neg"]);
     let providers = vec![accel_slot(0, vec!["Relu", "Sqrt"]), cpu_slot(1)];
-    let plan = plan(&graph, &providers).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
 
     assert_eq!(plan.partitions.len(), 4, "each op is its own partition");
     let eps: Vec<_> = plan.partitions.iter().map(|p| p.ep).collect();
     assert_eq!(eps, vec![EpId(0), EpId(1), EpId(0), EpId(1)]);
 
     let x = Tensor::from_f32(&[4], &[1.0, 4.0, 9.0, 16.0]).unwrap();
-    let hetero = execute(&plan, &graph, &weights(), &providers, &[("x", &x)]).unwrap();
+    let hetero = execute(
+        &plan,
+        &graph,
+        &weights(),
+        &providers,
+        &[("x", &x)],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     let reference = reference(&graph, &[("x", &x)]);
     assert_byte_identical(&hetero, &reference);
 
@@ -896,7 +957,14 @@ fn mixed_multiple_partition_boundaries() {
     // boundary input unmaterialized, so execution must fail. ---------------
     let mut misordered = plan.clone();
     misordered.partitions.reverse();
-    let broken = execute(&misordered, &graph, &weights(), &providers, &[("x", &x)]);
+    let broken = execute(
+        &misordered,
+        &graph,
+        &weights(),
+        &providers,
+        &[("x", &x)],
+        &OnnxLoadLimits::default(),
+    );
     assert!(
         broken.is_err(),
         "reversing partition order must break execution (topological order is load-bearing)"
@@ -906,14 +974,29 @@ fn mixed_multiple_partition_boundaries() {
     // partition's outputs, so the downstream partition never receives it. ---
     let mut dropped = plan.clone();
     dropped.partitions[0].outputs.clear();
-    let broken2 = execute(&dropped, &graph, &weights(), &providers, &[("x", &x)]);
+    let broken2 = execute(
+        &dropped,
+        &graph,
+        &weights(),
+        &providers,
+        &[("x", &x)],
+        &OnnxLoadLimits::default(),
+    );
     assert!(
         broken2.is_err(),
         "dropping a boundary transfer must break execution"
     );
 
     // --- Restore: the unmutated plan is byte-identical again. --------------
-    let restored = execute(&plan, &graph, &weights(), &providers, &[("x", &x)]).unwrap();
+    let restored = execute(
+        &plan,
+        &graph,
+        &weights(),
+        &providers,
+        &[("x", &x)],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     assert_byte_identical(&restored, &reference);
 
     // --- Oracle self-check: a single flipped bit is detected. --------------
@@ -947,7 +1030,7 @@ fn fan_out_boundary_transfer_is_deduplicated() {
     graph.add_output(b);
 
     let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
-    let plan = plan(&graph, &providers).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
 
     // Three partitions: {Relu}@Mlx, {Abs}@cpu, {Neg}@cpu.
     assert_eq!(plan.partitions.len(), 3);
@@ -969,7 +1052,15 @@ fn fan_out_boundary_transfer_is_deduplicated() {
     assert_eq!(plan.transfers.iter().filter(|t| t.value == x).count(), 0);
 
     let x_val = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
-    let out = execute(&plan, &graph, &weights(), &providers, &[("x", &x_val)]).unwrap();
+    let out = execute(
+        &plan,
+        &graph,
+        &weights(),
+        &providers,
+        &[("x", &x_val)],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     assert_byte_identical(&out, &reference(&graph, &[("x", &x_val)]));
 }
 
@@ -978,7 +1069,7 @@ fn topological_order_preserved() {
     // Every producing partition precedes its consumers in the plan order.
     let graph = build_chain(&["Relu", "Abs", "Sqrt", "Neg"]);
     let providers = vec![accel_slot(0, vec!["Relu", "Sqrt"]), cpu_slot(1)];
-    let plan = plan(&graph, &providers).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
 
     let mut produced_by: std::collections::HashMap<ValueId, usize> = Default::default();
     for (i, part) in plan.partitions.iter().enumerate() {
@@ -1008,12 +1099,20 @@ fn empty_graph_has_no_partitions() {
     graph.add_output(v);
 
     let providers = vec![accel_slot(0, vec![]), cpu_slot(1)];
-    let plan = plan(&graph, &providers).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
     assert!(plan.partitions.is_empty());
     assert!(plan.transfers.is_empty());
 
     let x = Tensor::from_f32(&[3], &[7.0, 8.0, 9.0]).unwrap();
-    let out = execute(&plan, &graph, &weights(), &providers, &[("x", &x)]).unwrap();
+    let out = execute(
+        &plan,
+        &graph,
+        &weights(),
+        &providers,
+        &[("x", &x)],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].as_bytes(), x.as_bytes());
 }
@@ -1030,11 +1129,19 @@ fn initializer_only_outputs_use_canonical_bytes_including_zero_size() {
     graph.add_output(empty);
 
     let providers = vec![cpu_slot(0)];
-    let plan = plan(&graph, &providers).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
     assert!(plan.partitions.is_empty());
     assert!(plan.transfers.is_empty());
 
-    let output = execute(&plan, &graph, &weights(), &providers, &[]).unwrap();
+    let output = execute(
+        &plan,
+        &graph,
+        &weights(),
+        &providers,
+        &[],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     assert_eq!(output.len(), 2);
     assert_eq!(output[0].dtype, DataType::Int64);
     assert_eq!(output[0].shape, [3]);
@@ -1074,14 +1181,21 @@ fn initializer_consumed_by_partition_and_returned_as_output_is_not_a_transfer() 
     graph.add_output(output);
 
     let providers = vec![accel_slot(0, vec!["Add"]), cpu_slot(1)];
-    let plan = plan(&graph, &providers).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
     assert_eq!(
         plan.transfers.len(),
         1,
         "the initializer is attached to its partition, not planned as a transfer"
     );
-    let mut executor =
-        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None).unwrap();
+    let mut executor = HeterogeneousExecutor::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     let input = Tensor::from_f32(&[4], &[2.0, 4.0, -5.0, 8.0]).unwrap();
     let outputs = executor.run(&[("x", &input)]).unwrap();
 
@@ -1109,10 +1223,17 @@ fn unknown_producerless_output_fails_with_source_classification() {
     let orphan = graph.create_named_value("orphan", DataType::Float32, static_shape([1]));
     graph.add_output(orphan);
     let providers = vec![cpu_slot(0)];
-    let plan = plan(&graph, &providers).unwrap();
-    let error = execute(&plan, &graph, &weights(), &providers, &[])
-        .unwrap_err()
-        .to_string();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
+    let error = execute(
+        &plan,
+        &graph,
+        &weights(),
+        &providers,
+        &[],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(error.contains("orphan"), "{error}");
     assert!(
         error.contains("neither a graph input nor an initializer"),
@@ -1127,7 +1248,7 @@ fn node_unsupported_by_all_providers_fails_before_execution() {
     // must fail with an actionable error before any execution.
     let graph = build_chain(&["Relu", "Sqrt"]);
     let providers = vec![accel_slot(0, vec!["Relu"]), accel_slot(1, vec!["Relu"])];
-    let err = plan(&graph, &providers).unwrap_err();
+    let err = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.contains("Sqrt"),
@@ -1146,8 +1267,8 @@ fn node_unsupported_by_all_providers_fails_before_execution() {
 fn placement_is_deterministic_across_runs() {
     let graph = build_chain(&["Relu", "Abs", "Sqrt", "Neg"]);
     let providers = vec![accel_slot(0, vec!["Relu", "Sqrt"]), cpu_slot(1)];
-    let a = plan(&graph, &providers).unwrap();
-    let b = plan(&graph, &providers).unwrap();
+    let a = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
+    let b = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
 
     assert_eq!(a.node_placement, b.node_placement);
     assert_eq!(a.partitions, b.partitions);
@@ -1164,7 +1285,7 @@ fn classify_homogeneous_graph_is_single_provider() {
     // with no cross-device transfers: the caller keeps its single-EP path.
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let providers = vec![accel_slot(0, vec!["Relu", "Abs", "Neg"]), cpu_slot(1)];
-    match classify_placement(&graph, &providers).unwrap() {
+    match classify_placement(&graph, &providers, &OnnxLoadLimits::default()).unwrap() {
         PlacementDecision::SingleProvider(ep) => assert_eq!(ep, EpId(0)),
         other => panic!("expected SingleProvider, got {other:?}"),
     }
@@ -1177,7 +1298,7 @@ fn classify_whole_session_cpu_fallback_is_single_provider() {
     // heterogeneous (so the guard lets the byte-identical fallback proceed).
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let providers = vec![accel_slot(0, vec![]), cpu_slot(1)];
-    match classify_placement(&graph, &providers).unwrap() {
+    match classify_placement(&graph, &providers, &OnnxLoadLimits::default()).unwrap() {
         PlacementDecision::SingleProvider(ep) => assert_eq!(ep, EpId(1)),
         other => panic!("expected SingleProvider, got {other:?}"),
     }
@@ -1188,7 +1309,7 @@ fn classify_mixed_graph_is_heterogeneous() {
     // Relu/Neg on the accelerator, Abs on CPU: a genuine per-op split.
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let providers = vec![accel_slot(0, vec!["Relu", "Neg"]), cpu_slot(1)];
-    match classify_placement(&graph, &providers).unwrap() {
+    match classify_placement(&graph, &providers, &OnnxLoadLimits::default()).unwrap() {
         PlacementDecision::Heterogeneous(plan) => {
             assert!(!plan.transfers.is_empty(), "a split needs transfers");
             let eps: std::collections::HashSet<_> = plan.node_placement.values().copied().collect();
@@ -1221,7 +1342,7 @@ fn ordered_session_prefers_first_whole_graph_provider() {
     let bytes =
         onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
     let bytes_session = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .execution_providers(order())
         .build()
         .unwrap();
@@ -1306,6 +1427,7 @@ fn ordered_executor_keeps_automatic_cuda_string_split_but_not_in_strict_mode() {
         false,
         Some(cpu_slot(2).provider),
         None,
+        &OnnxLoadLimits::default(),
     )
     .unwrap();
     let report = exec.heterogeneous_placement_report().unwrap();
@@ -1319,6 +1441,7 @@ fn ordered_executor_keeps_automatic_cuda_string_split_but_not_in_strict_mode() {
         false,
         Some(cpu_slot(2).provider),
         None,
+        &OnnxLoadLimits::default(),
     )
     .err()
     .expect("strict CUDA must reject managed strings instead of probing host providers");
@@ -1411,6 +1534,7 @@ fn ordered_executor_uses_explicit_fallback_for_an_unsplittable_sequence_graph() 
         true,
         None,
         None,
+        &OnnxLoadLimits::default(),
     )
     .err()
     .expect("an ineligible split must not introduce an implicit CPU provider");
@@ -1426,6 +1550,7 @@ fn ordered_executor_uses_explicit_fallback_for_an_unsplittable_sequence_graph() 
         true,
         Some(cpu_slot(2).provider),
         None,
+        &OnnxLoadLimits::default(),
     )
     .unwrap();
     assert_eq!(executor.device_id(), DeviceId::cpu());
@@ -1458,6 +1583,7 @@ fn ordered_executor_splits_across_explicit_providers_and_cpu_only_when_enabled()
         true,
         None,
         None,
+        &OnnxLoadLimits::default(),
     )
     .unwrap();
     let report = mixed.heterogeneous_placement_report().unwrap();
@@ -1479,6 +1605,7 @@ fn ordered_executor_splits_across_explicit_providers_and_cpu_only_when_enabled()
         false,
         Some(cpu_slot(2).provider),
         None,
+        &OnnxLoadLimits::default(),
     )
     .unwrap();
     assert!(single.heterogeneous_placement_report().is_none());
@@ -1506,6 +1633,7 @@ fn ordered_executor_uses_single_fallback_for_ineligible_split_and_preserves_stri
         true,
         Some(cpu_slot(2).provider),
         None,
+        &OnnxLoadLimits::default(),
     )
     .unwrap();
     assert!(single.heterogeneous_placement_report().is_none());
@@ -1515,10 +1643,18 @@ fn ordered_executor_uses_single_fallback_for_ineligible_split_and_preserves_stri
         single.run(&inputs).unwrap()[0].as_bytes(),
         reference(&graph, &inputs)[0].as_bytes()
     );
-    let error =
-        Executor::build_ordered_with_mode(graph, weights(), order(), true, true, None, None)
-            .err()
-            .expect("strict CUDA must reject this non-CUDA primary");
+    let error = Executor::build_ordered_with_mode(
+        graph,
+        weights(),
+        order(),
+        true,
+        true,
+        None,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .err()
+    .expect("strict CUDA must reject this non-CUDA primary");
     assert!(error.to_string().contains("ONNX_GENAI_REQUIRE_CUDA=1"));
 }
 
@@ -1536,6 +1672,7 @@ fn ordered_executor_keeps_mixed_kernel_errors_visible() {
         true,
         None,
         None,
+        &OnnxLoadLimits::default(),
     )
     .err()
     .expect("an accepted claim that cannot compile is not mixed ineligibility");
@@ -1553,12 +1690,20 @@ fn classified_heterogeneous_plan_still_executes_byte_identically() {
     // reference.
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let providers = vec![accel_slot(0, vec!["Relu", "Neg"]), cpu_slot(1)];
-    let plan = match classify_placement(&graph, &providers).unwrap() {
+    let plan = match classify_placement(&graph, &providers, &OnnxLoadLimits::default()).unwrap() {
         PlacementDecision::Heterogeneous(plan) => *plan,
         other => panic!("expected Heterogeneous, got {other:?}"),
     };
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
-    let hetero = execute(&plan, &graph, &weights(), &providers, &[("x", &x)]).unwrap();
+    let hetero = execute(
+        &plan,
+        &graph,
+        &weights(),
+        &providers,
+        &[("x", &x)],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     assert_byte_identical(&hetero, &reference(&graph, &[("x", &x)]));
 }
 
@@ -1566,7 +1711,7 @@ fn classified_heterogeneous_plan_still_executes_byte_identically() {
 fn accel_cpu_accel_executes_with_two_planned_transfers_and_owned_lifetimes() {
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let providers = vec![accel_slot(0, vec!["Relu", "Neg"]), cpu_slot(1)];
-    let plan = plan(&graph, &providers).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
     let accel_nodes = plan
         .node_placement
         .values()
@@ -1586,8 +1731,15 @@ fn accel_cpu_accel_executes_with_two_planned_transfers_and_owned_lifetimes() {
 
     let first_boundary = value_by_name(&graph, "t0").unwrap();
     let second_boundary = value_by_name(&graph, "t1").unwrap();
-    let mut executor =
-        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None).unwrap();
+    let mut executor = HeterogeneousExecutor::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
     let output = executor.run(&[("x", &x)]).unwrap();
     assert_eq!(output[0].to_vec_f32(), vec![-0.0, -2.0, -0.0, -4.0]);
@@ -1616,8 +1768,14 @@ fn accel_cpu_accel_executes_with_two_planned_transfers_and_owned_lifetimes() {
 fn default_executor_opt_in_uses_mixed_plan_instead_of_whole_cpu_fallback() {
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let accelerator: Arc<dyn ExecutionProvider> = Arc::new(AcceleratorEp::new(vec!["Relu", "Neg"]));
-    let mut executor =
-        Executor::build_with_heterogeneous_enabled(graph, weights(), accelerator, None).unwrap();
+    let mut executor = Executor::build_with_heterogeneous_enabled(
+        graph,
+        weights(),
+        accelerator,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     assert!(
         executor.execution_provider_fallback_report().is_none(),
         "mixed execution must not retain a whole-session CPU fallback report"
@@ -1652,10 +1810,18 @@ fn strict_cuda_declines_text_before_partition_execution() {
     let graph = string_then_numeric_graph();
     let mut cuda = AcceleratorEp::new(vec!["Neg"]);
     cuda.device = DeviceId::new(DeviceType::Cuda, 0);
-    let error =
-        Executor::build_with_mode(graph, weights(), Arc::new(cuda), true, false, None, None)
-            .err()
-            .expect("strict CUDA must reject a graph with managed string nodes");
+    let error = Executor::build_with_mode(
+        graph,
+        weights(),
+        Arc::new(cuda),
+        true,
+        false,
+        None,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .err()
+    .expect("strict CUDA must reject a graph with managed string nodes");
     let crate::SessionError::HeterogeneousPlacementRequired { unsupported_nodes } = error else {
         panic!("unexpected strict CUDA failure: {error}");
     };
@@ -1705,6 +1871,7 @@ fn equal_string_strict_cuda_declines_and_hetero_transfers_only_bool() {
         false,
         None,
         None,
+        &OnnxLoadLimits::default(),
     )
     .err()
     .expect("strict CUDA must reject Equal with managed strings");
@@ -1724,7 +1891,7 @@ fn equal_string_strict_cuda_declines_and_hetero_transfers_only_bool() {
         },
         cpu_slot(1),
     ];
-    let placed = plan(&graph, &providers).unwrap();
+    let placed = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
     assert_eq!(placed.node_placement[&eq_node], EpId(1));
     assert_eq!(placed.node_placement[&not_node], EpId(0));
     assert_eq!(placed.transfers.len(), 1);
@@ -1753,7 +1920,7 @@ fn producerless_string_output_keeps_cuda_nodes_and_declines_strict_cuda() {
         },
     ];
     let PlacementDecision::Heterogeneous(placement) =
-        classify_placement(&graph, &providers).unwrap()
+        classify_placement(&graph, &providers, &OnnxLoadLimits::default()).unwrap()
     else {
         panic!("a CUDA node and a host string output need separate storage");
     };
@@ -1764,10 +1931,19 @@ fn producerless_string_output_keeps_cuda_nodes_and_declines_strict_cuda() {
         placement_summary(&placement, &graph, &providers)
             .contains("1 producerless string output(s) kept on host")
     );
-    let error = Executor::build_with_mode(graph, weights(), cuda, true, false, None, None)
-        .err()
-        .expect("strict CUDA must reject a host string output")
-        .to_string();
+    let error = Executor::build_with_mode(
+        graph,
+        weights(),
+        cuda,
+        true,
+        false,
+        None,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .err()
+    .expect("strict CUDA must reject a host string output")
+    .to_string();
     assert!(error.contains("graph output 'passthrough'"), "{error}");
     assert!(error.contains("no device representation"), "{error}");
 }
@@ -1819,7 +1995,7 @@ fn planner_declines_device_string_claims_and_rejects_cross_provider_string_trans
             provider: Arc::new(AcceleratorEp::new(vec!["StringConcat", "RegexFullMatch"])),
         },
     ];
-    let placed = plan(&graph, &providers).unwrap();
+    let placed = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
     assert_eq!(placed.node_placement[&regex], EpId(1));
     assert!(placed.transfers.is_empty());
 
@@ -1833,7 +2009,9 @@ fn planner_declines_device_string_claims_and_rejects_cross_provider_string_trans
             provider: Arc::new(AcceleratorEp::new(vec!["StringConcat"])),
         },
     ];
-    let error = plan(&graph, &providers).unwrap_err().to_string();
+    let error = plan(&graph, &providers, &OnnxLoadLimits::default())
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("tensor(string) 'joined'"), "{error}");
     assert!(error.contains("crosses EpId(1) -> EpId(0)"), "{error}");
 }
@@ -1871,9 +2049,16 @@ fn mixed_string_outputs_stay_host_owned_and_keep_graph_order() {
             provider: Arc::new(AcceleratorEp::new(vec!["StringConcat", "RegexFullMatch"])),
         },
     ];
-    let plan = plan(&graph, &providers).unwrap();
-    let mut executor =
-        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
+    let mut executor = HeterogeneousExecutor::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     let x = Tensor::from_f32(&[4], &[1.0, 2.0, 3.0, 4.0]).unwrap();
     let text = Tensor::from_strings(
         vec![4],
@@ -1897,9 +2082,16 @@ fn async_destination_waits_for_transfer_before_consumer_runs() {
         async_accel_slot(0, vec!["Relu", "Neg"], Arc::clone(&waits)),
         cpu_slot(1),
     ];
-    let plan = plan(&graph, &providers).unwrap();
-    let mut executor =
-        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
+    let mut executor = HeterogeneousExecutor::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
     let output = executor.run(&[("x", &x)]).unwrap();
     assert_eq!(output[0].to_vec_f32(), vec![-0.0, -2.0, -0.0, -4.0]);
@@ -1915,12 +2107,16 @@ fn control_flow_and_sequence_fail_during_planning() {
     let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
 
     let control_flow = build_chain(&["If"]);
-    let error = plan(&control_flow, &providers).unwrap_err().to_string();
+    let error = plan(&control_flow, &providers, &OnnxLoadLimits::default())
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("control flow"), "{error}");
     assert!(error.contains("If"), "{error}");
 
     let sequence = build_chain(&["SequenceEmpty"]);
-    let error = plan(&sequence, &providers).unwrap_err().to_string();
+    let error = plan(&sequence, &providers, &OnnxLoadLimits::default())
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("structural container operator"), "{error}");
     assert!(error.contains("SequenceEmpty"), "{error}");
 }
@@ -1929,11 +2125,18 @@ fn control_flow_and_sequence_fail_during_planning() {
 fn view_producing_kernel_is_rejected_before_partition_execution() {
     let graph = build_chain(&["Transpose"]);
     let providers = vec![cpu_slot(0)];
-    let plan = plan(&graph, &providers).unwrap();
-    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None)
-        .err()
-        .expect("view-producing boundary must fail closed")
-        .to_string();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
+    let error = HeterogeneousExecutor::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .err()
+    .expect("view-producing boundary must fail closed")
+    .to_string();
     assert!(error.contains("Transpose"), "{error}");
     assert!(error.contains("aliased/view output"), "{error}");
 }
@@ -1949,8 +2152,16 @@ fn transpose_packed_cpu_is_admitted_by_heterogeneous_preflight() {
     graph.add_output(y);
     let providers = vec![cpu_slot(0)];
     let packed = Tensor::from_raw(DataType::Uint2, vec![3, 5], &[0xac, 0xc1, 0x1a, 0xec]).unwrap();
-    let plan = plan(&graph, &providers).unwrap();
-    let outputs = execute(&plan, &graph, &weights(), &providers, &[("x", &packed)]).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
+    let outputs = execute(
+        &plan,
+        &graph,
+        &weights(),
+        &providers,
+        &[("x", &packed)],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     assert_eq!(outputs[0].as_bytes(), &[0xd0, 0xe0, 0xe8, 0x29]);
 }
 
@@ -1958,7 +2169,7 @@ fn transpose_packed_cpu_is_admitted_by_heterogeneous_preflight() {
 fn host_kernel_sized_unique_is_rejected_before_partition_execution() {
     let graph = unique_chain_graph();
     let providers = vec![accel_slot(0, vec!["Relu", "Neg"]), cpu_slot(1)];
-    let plan = plan(&graph, &providers).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
     assert_eq!(
         plan.node_placement
             .values()
@@ -1966,10 +2177,17 @@ fn host_kernel_sized_unique_is_rejected_before_partition_execution() {
             .collect::<HashSet<_>>(),
         HashSet::from([EpId(0), EpId(1)])
     );
-    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None)
-        .err()
-        .expect("declared static shape must not admit runtime-sized Unique")
-        .to_string();
+    let error = HeterogeneousExecutor::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .err()
+    .expect("declared static shape must not admit runtime-sized Unique")
+    .to_string();
     assert!(error.contains("ai.onnx::Unique@17"), "{error}");
     assert!(error.contains("cpu_ep"), "{error}");
     assert!(error.contains("HostOwned"), "{error}");
@@ -1992,11 +2210,18 @@ fn real_cuda_device_workspace_unique_hits_the_generic_gate() {
             provider: Arc::new(cuda),
         },
     ];
-    let plan = plan(&graph, &providers).unwrap();
-    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None)
-        .err()
-        .expect("real CUDA Unique must hit the kernel-sized output gate")
-        .to_string();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
+    let error = HeterogeneousExecutor::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .err()
+    .expect("real CUDA Unique must hit the kernel-sized output gate")
+    .to_string();
     assert!(error.contains("ai.onnx::Unique@17"), "{error}");
     assert!(error.contains("cuda_ep"), "{error}");
     assert!(error.contains("DeviceWorkspace"), "{error}");
@@ -2030,11 +2255,18 @@ fn host_kernel_sized_nms_is_rejected_despite_static_declared_output() {
     graph.add_output(selected);
 
     let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
-    let plan = plan(&graph, &providers).unwrap();
-    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None)
-        .err()
-        .expect("declared [3,3] must not preallocate a data-dependent NMS output")
-        .to_string();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
+    let error = HeterogeneousExecutor::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .err()
+    .expect("declared [3,3] must not preallocate a data-dependent NMS output")
+    .to_string();
     assert!(error.contains("ai.onnx::NonMaxSuppression@17"), "{error}");
     assert!(error.contains("cpu_ep"), "{error}");
     assert!(error.contains("HostOwned"), "{error}");
@@ -2061,11 +2293,18 @@ fn device_workspace_kernel_sized_policy_hits_the_same_capability_gate() {
     graph.add_output(output);
 
     let providers = vec![accel_slot(0, vec!["Relu"]), device_sized_slot(1)];
-    let plan = plan(&graph, &providers).unwrap();
-    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None)
-        .err()
-        .expect("device-workspace runtime cardinality must fail the generic kernel gate")
-        .to_string();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
+    let error = HeterogeneousExecutor::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .err()
+    .expect("device-workspace runtime cardinality must fail the generic kernel gate")
+    .to_string();
     assert!(error.contains("test.dynamic::RuntimeSized@1"), "{error}");
     assert!(error.contains("accel_ep"), "{error}");
     assert!(error.contains("DeviceWorkspace"), "{error}");
@@ -2075,7 +2314,7 @@ fn device_workspace_kernel_sized_policy_hits_the_same_capability_gate() {
 fn placement_summary_names_the_fallback_op() {
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let providers = vec![accel_slot(0, vec!["Relu", "Neg"]), cpu_slot(1)];
-    let plan = plan(&graph, &providers).unwrap();
+    let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
     let summary = placement_summary(&plan, &graph, &providers);
     assert!(
         summary.contains("Abs"),
@@ -2093,14 +2332,14 @@ fn guard_disabled_is_a_noop() {
     // caller's whole-session fallback proceeds unchanged (byte-identical).
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let providers = vec![accel_slot(0, vec!["Relu", "Neg"]), cpu_slot(1)];
-    guard_heterogeneous_fallback(&graph, &providers, false).unwrap();
+    guard_heterogeneous_fallback(&graph, &providers, false, &OnnxLoadLimits::default()).unwrap();
 }
 
 #[test]
 fn guard_enabled_homogeneous_is_ok() {
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let providers = vec![accel_slot(0, vec![]), cpu_slot(1)];
-    guard_heterogeneous_fallback(&graph, &providers, true).unwrap();
+    guard_heterogeneous_fallback(&graph, &providers, true, &OnnxLoadLimits::default()).unwrap();
 }
 
 #[test]
@@ -2109,7 +2348,8 @@ fn guard_enabled_mixed_fails_closed() {
     // error naming the fallback op instead of silently dropping the session.
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let providers = vec![accel_slot(0, vec!["Relu", "Neg"]), cpu_slot(1)];
-    let err = guard_heterogeneous_fallback(&graph, &providers, true).unwrap_err();
+    let err = guard_heterogeneous_fallback(&graph, &providers, true, &OnnxLoadLimits::default())
+        .unwrap_err();
     assert!(matches!(
         err,
         SessionError::HeterogeneousExecutionUnsupported { .. }
@@ -2129,8 +2369,14 @@ fn guard_enabled_mixed_fails_closed() {
 fn borrowed_host_input_api_rejects_a_mixed_plan_before_running_it() {
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let accelerator: Arc<dyn ExecutionProvider> = Arc::new(AcceleratorEp::new(vec!["Relu", "Neg"]));
-    let mut executor =
-        Executor::build_with_heterogeneous_enabled(graph, weights(), accelerator, None).unwrap();
+    let mut executor = Executor::build_with_heterogeneous_enabled(
+        graph,
+        weights(),
+        accelerator,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
     assert!(executor.heterogeneous_placement_report().is_some());
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     let view = crate::HostTensorRef::new(DataType::Float32, &[4], input.as_bytes()).unwrap();
@@ -2158,6 +2404,7 @@ fn logical_child_mixed_execution_preserves_outputs_but_invalidates_parent_portab
         graph,
         weights(),
         accel_slot(0, vec!["Relu"]).provider,
+        &OnnxLoadLimits::default(),
     )
     .unwrap();
     let report = child.heterogeneous_placement_report().unwrap();
@@ -2177,4 +2424,22 @@ fn logical_child_mixed_execution_preserves_outputs_but_invalidates_parent_portab
         error.contains("before portable capture or restore"),
         "{error}"
     );
+}
+
+#[test]
+fn preserved_function_legalization_obeys_shared_load_limits_and_can_retry() {
+    let graph = kept_fused_add_relu_graph(true);
+    let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
+    let limits = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(1).unwrap(),
+        ..Default::default()
+    };
+    let error = plan(&graph, &providers, &limits).unwrap_err().to_string();
+    assert!(error.contains("expanded_nodes"), "{error}");
+    assert_eq!(op_count(&graph, "OuterFusedAddRelu"), 1);
+    let planned = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
+    let legalized = planned.legalized_graph.as_ref().unwrap();
+    assert_eq!(op_count(legalized, "OuterFusedAddRelu"), 0);
+    assert_eq!(op_count(legalized, "InnerFusedAddRelu"), 0);
+    assert_eq!(op_count(legalized, "Add"), 1);
 }

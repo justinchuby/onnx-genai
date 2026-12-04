@@ -348,16 +348,17 @@ impl PreparedImport {
             graph_text.as_mut_slice(),
         )?;
         checkpoint(ModelLoadPhase::RenderGraph)?;
-        let binary = onnx_runtime_loader::proto::textproto_to_binary(std::str::from_utf8(
-            &graph_text.as_slice()[..length],
-        )?)?;
+        let binary = onnx_runtime_loader::proto::textproto_to_binary(
+            std::str::from_utf8(&graph_text.as_slice()[..length])?,
+            &config.onnx_load_limits,
+        )?;
         ensure!(
             binary.len() <= policy.graph_bytes.get(),
             "generated GGUF ONNX binary has {} bytes exceeding graph_bytes={}; raise the explicit graph output limit",
             binary.len(),
             policy.graph_bytes
         );
-        let io = onnx_genai_ort::graph_io_from_model_bytes(&binary)?;
+        let io = onnx_genai_ort::graph_io_from_model_bytes(&binary, &config.onnx_load_limits)?;
         let mut recipe_scratch = scope.allocate::<u8>(
             policy.metadata_bytes.get(),
             ProcessorAllocationRole::Scratch,

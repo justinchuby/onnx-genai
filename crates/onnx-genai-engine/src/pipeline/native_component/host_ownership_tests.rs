@@ -52,6 +52,7 @@ graph {
         &NativeDecodeDevice::Cpu,
         resources,
         None,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
     )?;
     Ok((set, manager, books, root, memory))
 }

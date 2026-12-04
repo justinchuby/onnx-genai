@@ -397,7 +397,7 @@ fn provider_owned_session_config_is_recomputed_for_candidates() {
 
     assert!(cpu_candidate.has_session_config("custom.entry"));
     assert!(!cpu_candidate.has_session_config("ep.context_enable"));
-    assert!(!cpu_candidate.has_session_config("ep.context_file_path"));
+    assert!(cpu_candidate.has_session_config("ep.context_file_path"));
     assert!(!cpu_candidate.has_session_config("session.disable_cpu_ep_fallback"));
 }
 
@@ -729,5 +729,160 @@ fn a_mixed_provider_set_is_only_as_concurrent_as_its_least_capable_member() {
     assert!(
         reason.contains("webgpu"),
         "must name the offender: {reason}"
+    );
+}
+
+#[test]
+fn snapshot_resource_paths_preserve_explicit_configuration() {
+    let options = SessionOptions {
+        session_config_entries: vec![
+            (
+                "session.model_external_initializers_file_folder_path".into(),
+                "chosen-weights".into(),
+            ),
+            ("ep.context_file_path".into(), "chosen-context.onnx".into()),
+        ],
+        ..SessionOptions::default()
+    };
+    let expected = options.session_config_entries.clone();
+    let options = options.for_model_snapshot(Path::new("model.onnx")).unwrap();
+    assert_eq!(options.session_config_entries, expected);
+}
+
+#[test]
+fn snapshot_resource_defaults_are_absolute_model_paths() {
+    let mut options = SessionOptions::default();
+    options.session_config_entries.clear();
+    let options = options
+        .for_model_snapshot(Path::new("模型/model.onnx"))
+        .unwrap();
+    let absolute = std::env::current_dir().unwrap().join("模型/model.onnx");
+    assert!(options.session_config_entries.contains(&(
+        "session.model_external_initializers_file_folder_path".into(),
+        absolute.parent().unwrap().to_str().unwrap().into()
+    )));
+    assert!(options.session_config_entries.contains(&(
+        "ep.context_file_path".into(),
+        absolute.to_str().unwrap().into()
+    )));
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_non_utf8_paths_fail_without_lossy_resource_redirection() {
+    use std::os::unix::ffi::OsStringExt;
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_vec(b"model-\xff.onnx".to_vec()));
+    let mut options = SessionOptions::default();
+    options.session_config_entries.clear();
+    let error = options.for_model_snapshot(&path).unwrap_err().to_string();
+    assert!(error.contains("ep.context_file_path"), "{error}");
+    assert!(error.contains("UTF-8"), "{error}");
+    assert!(error.contains("rename"), "{error}");
+}
+
+#[test]
+fn admitted_snapshot_loads_relative_external_weights_after_source_replacement() {
+    let directory = tempfile::tempdir().unwrap();
+    let model_path = directory.path().join("模型.onnx");
+    let limits = onnx_runtime_loader::OnnxLoadLimits::default();
+    let bytes = onnx_runtime_loader::proto::textproto_to_binary(r#"
+        ir_version: 9
+        opset_import { domain: "" version: 13 }
+        graph {
+            name: "external_snapshot"
+            initializer {
+                name: "weight" dims: 2 data_type: 1 data_location: EXTERNAL
+                external_data { key: "location" value: "weights.bin" }
+                external_data { key: "offset" value: "4" }
+                external_data { key: "length" value: "8" }
+            }
+            node { op_type: "Identity" input: "weight" output: "out" }
+            output { name: "out" type { tensor_type { elem_type: 1 shape { dim { dim_value: 2 } } } } }
+        }
+    "#, &limits).unwrap();
+    std::fs::write(&model_path, bytes).unwrap();
+    let weights: Vec<_> = [99.0f32, 1.25, -2.5]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    std::fs::write(directory.path().join("weights.bin"), weights).unwrap();
+    let options = SessionOptions {
+        execution_providers: vec![resolve_execution_provider(&ep_selection("cpu"))],
+        allow_cpu_fallback: false,
+        auto_selected: false,
+        intra_op_num_threads: 1,
+        session_config_entries: Vec::new(),
+        ..SessionOptions::default()
+    };
+    let env = Environment::new("admitted-external-snapshot").unwrap();
+    let session = Session::new(&env, &model_path, options.clone()).unwrap();
+    assert_eq!(
+        session.run(&[]).unwrap()[0].to_vec_f32().unwrap(),
+        [1.25, -2.5]
+    );
+    let snapshot = AdmittedModelSnapshot::read(&model_path, options.clone()).unwrap();
+    std::fs::write(&model_path, b"replacement is not an ONNX model").unwrap();
+    let retained = Session::from_admitted_snapshot(&env, snapshot).unwrap();
+    assert_eq!(
+        retained.run(&[]).unwrap()[0].to_vec_f32().unwrap(),
+        [1.25, -2.5]
+    );
+    assert!(Session::new(&env, &model_path, options).is_err());
+}
+
+#[test]
+fn snapshot_context_generation_keeps_default_output_separate_from_source() {
+    let options = SessionOptions {
+        session_config_entries: vec![("ep.context_enable".into(), "1".into())],
+        ..SessionOptions::default()
+    };
+    let options = options
+        .for_model_snapshot(Path::new("decoder.onnx"))
+        .unwrap();
+    let context = options
+        .session_config_entries
+        .iter()
+        .find(|(key, _)| key == "ep.context_file_path")
+        .unwrap();
+    assert_eq!(
+        Path::new(&context.1),
+        std::env::current_dir()
+            .unwrap()
+            .join("decoder.onnx_ctx.onnx")
+    );
+}
+
+#[test]
+fn snapshot_resource_paths_reach_actual_cpu_session_candidate() {
+    let mut options = SessionOptions::cpu();
+    options.session_config_entries.clear();
+    let options = options.for_model_snapshot(Path::new("model.onnx")).unwrap();
+    let expected = options.session_config_entries.clone();
+    let attempts = std::cell::Cell::new(0);
+    let result = create_session_with_provider_fallback(&options, |candidate| {
+        attempts.set(attempts.get() + 1);
+        for key in [
+            "ep.context_file_path",
+            "session.model_external_initializers_file_folder_path",
+        ] {
+            assert_eq!(
+                candidate
+                    .session_config_entries
+                    .iter()
+                    .find(|(name, _)| name == key),
+                expected.iter().find(|(name, _)| name == key)
+            );
+        }
+        // Stop at the exact production callback boundary before an ORT call.
+        Err(SessionAttemptError::Other(OrtError::InvalidArgument(
+            "snapshot candidate observed".into(),
+        )))
+    });
+    assert_eq!(attempts.get(), 1);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("snapshot candidate observed")
     );
 }

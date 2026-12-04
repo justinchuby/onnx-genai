@@ -67,7 +67,7 @@ fn model_bytes(scenario: &str) -> Vec<u8> {
 fn build(bytes: &[u8], enabled: bool) -> InferenceSession {
     let _env = ProjectionFusionEnv::set(enabled);
     InferenceSession::builder()
-        .model_bytes(bytes)
+        .model_bytes(bytes.to_vec())
         .build()
         .expect("build projection-fusion session")
 }
@@ -92,7 +92,12 @@ fn random_input() -> Tensor {
 }
 
 fn initializer_bytes_by_name(bytes: &[u8], name: &str) -> Vec<u8> {
-    let (graph, weights) = onnx_runtime_loader::load_model_bytes_with_weights(bytes, ".").unwrap();
+    let (graph, weights) = onnx_runtime_loader::load_model_bytes_with_weights(
+        bytes,
+        ".",
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
     let (value, weight) = graph
         .initializers
         .iter()
@@ -173,7 +178,12 @@ fn projection_fusion_runs_after_silu_rewrite() {
 fn projection_fusion_flag_off_is_noop() {
     let _lock = env_lock();
     let bytes = model_bytes("valid");
-    let (loaded, _) = onnx_runtime_loader::load_model_bytes_with_weights(&bytes, ".").unwrap();
+    let (loaded, _) = onnx_runtime_loader::load_model_bytes_with_weights(
+        &bytes,
+        ".",
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
     let session = build(&bytes, false);
     assert_eq!(session.graph().num_nodes(), loaded.num_nodes());
     assert_eq!(count(session.graph(), "MatMulNBits"), 2);
@@ -203,7 +213,12 @@ fn projection_fusion_skips_bias_zero_point_and_escaping_outputs() {
 fn projection_fusion_skips_projection_with_external_consumer() {
     let _lock = env_lock();
     let bytes = model_bytes("extra_consumer");
-    let (loaded, _) = onnx_runtime_loader::load_model_bytes_with_weights(&bytes, ".").unwrap();
+    let (loaded, _) = onnx_runtime_loader::load_model_bytes_with_weights(
+        &bytes,
+        ".",
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
     let session = build(&bytes, true);
     assert_eq!(session.graph().num_nodes(), loaded.num_nodes());
     assert_eq!(count(session.graph(), "MatMulNBits"), 2);

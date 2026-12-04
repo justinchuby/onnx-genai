@@ -44,8 +44,11 @@ fn compile(facts: &Value) -> Result<Vec<u8>> {
         NonZeroU64::new(1_000_000).unwrap(),
         &mut scratch,
     )?;
-    textproto_to_binary(std::str::from_utf8(&scratch[..length]).unwrap())
-        .map_err(|error| OrtError::InvalidArgument(error.to_string()))
+    textproto_to_binary(
+        std::str::from_utf8(&scratch[..length]).unwrap(),
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .map_err(|error| OrtError::InvalidArgument(error.to_string()))
 }
 
 #[test]
@@ -63,7 +66,11 @@ fn companion_product_builds_canonical_workflow_from_actual_mixed_geometry_ports(
             "tokenizer_format":"gguf_vocabulary",
             "tokenizer_byte_level":false,"tokenizer_vocab_size":16,"special_tokens":{"eos_token_id":[15,14],"bos_token_id":1,"eot_token_id":14,"sep_token_id":2}
         });
-        let io = graph_io_from_model_bytes(&compile(&facts).unwrap()).unwrap();
+        let io = graph_io_from_model_bytes(
+            &compile(&facts).unwrap(),
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .unwrap();
         let mut recipe_scratch = vec![0; 65536];
         let mut output = vec![0; 256 * 1024];
         let (metadata, written) = metadata::render_decoder_metadata_into(
@@ -122,7 +129,11 @@ fn companion_product_refuses_missing_semantics_extra_graph_ports_and_output_over
     facts["metadata"]["llama.context_length"] = 128.into();
     facts["metadata"]["tokenizer.ggml.eos_token_id"] = 15.into();
     facts["policy"] = json!({"cache_dtype":1,"graph_artifact":"decoder.onnx","source_artifact":"source.gguf","tokenizer_format":"gguf_vocabulary","tokenizer_byte_level":false,"tokenizer_vocab_size":16,"special_tokens":{"eos_token_id":[15,14],"bos_token_id":1,"eot_token_id":14,"sep_token_id":2}});
-    let io = graph_io_from_model_bytes(&compile(&facts).unwrap()).unwrap();
+    let io = graph_io_from_model_bytes(
+        &compile(&facts).unwrap(),
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
     let mut scratch = vec![0; 65536];
     let mut output = vec![0; 256 * 1024];
     let run =
@@ -204,7 +215,9 @@ fn dense_recipe_resolves_three_head_sizes_and_explicit_cache_storage_types() {
         let mut facts = fixture();
         facts["policy"]["cache_dtype"] = code.into();
         let binary = compile(&facts).unwrap();
-        let io = graph_io_from_model_bytes(&binary).unwrap();
+        let io =
+            graph_io_from_model_bytes(&binary, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap();
         let caches = io
             .inputs()
             .iter()
@@ -219,7 +232,7 @@ fn dense_recipe_resolves_three_head_sizes_and_explicit_cache_storage_types() {
                 .iter()
                 .all(|port| port.dtype == dtype && port.shape[0] == -1 && port.shape[2] == -1)
         );
-        let model = decode_model(&binary).unwrap();
+        let model = decode_model(&binary, &onnx_runtime_loader::OnnxLoadLimits::default()).unwrap();
         let graph = model.graph.unwrap();
         assert_eq!(
             graph
@@ -266,7 +279,7 @@ fn dense_recipe_uses_existing_packed_decode_bias_and_tied_embedding_contracts() 
         }),
     );
     let binary = compile(&facts).unwrap();
-    let model = decode_model(&binary).unwrap();
+    let model = decode_model(&binary, &onnx_runtime_loader::OnnxLoadLimits::default()).unwrap();
     let graph = model.graph.unwrap();
     assert_eq!(
         graph
@@ -364,10 +377,13 @@ fn dense_recipe_applies_global_rotary_factors_to_every_consuming_layer() {
         facts["tensors"]["rope_freqs.weight"] = json!({
             "storage_dtype":dtype,"storage_shape":[4],"shape":[4],"bytes":bytes,"packed_format":null
         });
-        let graph = decode_model(&compile(&facts).unwrap())
-            .unwrap()
-            .graph
-            .unwrap();
+        let graph = decode_model(
+            &compile(&facts).unwrap(),
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .unwrap()
+        .graph
+        .unwrap();
         for layer in 0..3 {
             let frequency = format!("layer.{layer}.factored_frequencies");
             assert!(graph.node.iter().any(|node| node.op_type == "Div"

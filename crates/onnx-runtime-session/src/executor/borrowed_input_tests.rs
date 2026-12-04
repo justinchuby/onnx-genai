@@ -87,8 +87,15 @@ fn fixture() -> Fixture {
         vec![Some(a), Some(b)],
         vec![output],
     ));
-    let executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), provider, None, None).unwrap();
+    let executor = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        provider,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     Fixture {
         executor,
         bindings,

@@ -56,6 +56,7 @@ fn component_loader_keeps_plugin_arenas_across_real_warm_invocations() -> anyhow
         &device,
         governor.managed_cpu_memory_resources(Default::default())?,
         Some(governor.mapping_admission()),
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
     )?;
     let arenas = || -> BTreeSet<u64> {
         manager

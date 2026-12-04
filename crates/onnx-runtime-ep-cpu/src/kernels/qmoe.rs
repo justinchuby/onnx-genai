@@ -4544,7 +4544,8 @@ mod tests {
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/qmoe_weight_offload/model.onnx.textproto");
         let (graph, fixture_store) =
-            load_model_with_weights(&fixture).expect("load ONNX IR QMoE fixture");
+            load_model_with_weights(&fixture, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .expect("load ONNX IR QMoE fixture");
         let node = graph
             .nodes
             .iter()

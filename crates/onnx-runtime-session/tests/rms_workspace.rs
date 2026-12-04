@@ -77,7 +77,7 @@ fn rms_graph_uses_one_peak_refuses_unfunded_staging_and_readmits_after_trim() {
         let cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)
             .unwrap();
         let mut session = InferenceSession::builder()
-            .model_bytes(&bytes)
+            .model_bytes(bytes.to_vec())
             .execution_provider(Arc::new(cpu))
             .build()
             .unwrap();

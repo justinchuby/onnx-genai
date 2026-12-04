@@ -121,6 +121,7 @@ impl Transcriber {
             max_decoded_bytes: args.max_decoded_audio_bytes,
         };
         let audio_decode_limits = config.audio_decode_limits;
+        let onnx_load_limits = config.onnx_load_limits;
         let engine = Engine::from_dir(model_dir, config)?;
         let execution = if let Some(contract) =
             onnx_genai::metadata::transcription::transcription_contract(engine.metadata())
@@ -143,7 +144,7 @@ impl Transcriber {
                 program,
             }
         } else {
-            let setup=multimodal::load(model_dir)?.with_context(||format!("{} declares no composed speech workflow; select a frame-transcription profile or a generative package with an explicit audio input",model_dir.display()))?;
+            let setup=multimodal::load(model_dir, &onnx_load_limits)?.with_context(||format!("{} declares no composed speech workflow; select a frame-transcription profile or a generative package with an explicit audio input",model_dir.display()))?;
             let spec=setup.multimodal.audio.with_context(||format!("{} declares neither a frame-transcription profile nor an admitted audio workflow input; select a speech-to-text package",model_dir.display()))?;
             anyhow::ensure!(
                 spec.transcription().is_some(),

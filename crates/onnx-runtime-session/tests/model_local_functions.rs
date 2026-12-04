@@ -123,7 +123,7 @@ fn model_local_function_runs_end_to_end() {
 
     // The executor only has primitive kernels; if inlining failed it would
     // reject the unknown `custom.domain::MyLinear` op at load time.
-    let mut session = InferenceSession::load_bytes(&bytes).expect("load + inline function");
+    let mut session = InferenceSession::load_bytes(bytes.to_vec()).expect("load + inline function");
 
     let x_tensor = Tensor::from_f32(&[2, 3], &x).unwrap();
     let outputs = session.run(&[("input", &x_tensor)]).expect("run");
@@ -192,7 +192,7 @@ fn passthrough_custom_function_without_default_opset_loads_and_runs() {
     // Before the fix the synthesized `Identity` (default domain) had no opset
     // import, so the loader rejected this previously-valid model.
     let mut session =
-        InferenceSession::load_bytes(&bytes).expect("load + inline pass-through function");
+        InferenceSession::load_bytes(bytes.to_vec()).expect("load + inline pass-through function");
 
     let x = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
     let x_tensor = Tensor::from_f32(&[2, 3], &x).unwrap();

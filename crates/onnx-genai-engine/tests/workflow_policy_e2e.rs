@@ -1436,7 +1436,10 @@ pipeline:
     fs::write(&bias_path, bias)?;
     fs::write(
         root.join("bias.onnx"),
-        onnx_runtime_loader::read_model_binary(root.join("bias.onnx.textproto"))?,
+        onnx_runtime_loader::read_model_binary(
+            root.join("bias.onnx.textproto"),
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )?,
     )?;
 
     let mut engine = Engine::from_dir(&root, EngineConfig::default())?;

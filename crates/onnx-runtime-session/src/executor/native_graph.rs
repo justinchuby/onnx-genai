@@ -9,6 +9,7 @@ use onnx_runtime_ep_api::{
 /// The source is retained verbatim; unavailable body-local storage is declined,
 /// never read through a retained ORT callback pointer or a newly opened mapping.
 pub struct NativeGraphCompiler {
+    load_limits: onnx_runtime_loader::OnnxLoadLimits,
     weights: Arc<WeightStore>,
 }
 
@@ -18,12 +19,18 @@ enum PreparedGraph {
 }
 impl Default for NativeGraphCompiler {
     fn default() -> Self {
-        Self::new(Arc::new(WeightStore::new()))
+        Self::new(Arc::new(WeightStore::new()), Default::default())
     }
 }
 impl NativeGraphCompiler {
-    pub fn new(weights: Arc<WeightStore>) -> Self {
-        Self { weights }
+    pub fn new(
+        weights: Arc<WeightStore>,
+        load_limits: onnx_runtime_loader::OnnxLoadLimits,
+    ) -> Self {
+        Self {
+            weights,
+            load_limits,
+        }
     }
 
     fn boundary(graph: &Graph, node: &Node) -> Vec<ValueId> {
@@ -364,6 +371,7 @@ impl NativeGraphCompiler {
             false,
             Some(leaf_provider),
             execution_resources.cloned(),
+            &self.load_limits,
         )
         .map_err(|error| EpError::KernelFailed(format!("compile {context}: {error}")))?;
         if executor.execution_provider_fallback_report().is_some() {

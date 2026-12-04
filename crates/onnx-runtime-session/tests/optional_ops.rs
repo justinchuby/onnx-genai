@@ -308,7 +308,7 @@ fn cuda_optional_preserves_sequence_payload_residency() {
     g.add_output(get);
     let model = encode_model(&Model::new(&g)).unwrap();
     let mut session = InferenceSession::builder()
-        .model_bytes(&model)
+        .model_bytes(model.to_vec())
         .device(DevicePreference::Gpu { index: Some(0) })
         .build()
         .unwrap();

@@ -125,7 +125,7 @@ fn layernorm_and_skip_share_one_governed_peak_and_readmit_after_reclamation() {
         let cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)
             .unwrap();
         let mut session = InferenceSession::builder()
-            .model_bytes(&bytes)
+            .model_bytes(bytes.to_vec())
             .execution_provider(Arc::new(cpu))
             .build()
             .unwrap();
@@ -247,7 +247,7 @@ fn broadcast_affine_shapes_change_without_expanded_workspace_or_stale_coefficien
         let cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)
             .unwrap();
         let mut session = InferenceSession::builder()
-            .model_bytes(&bytes)
+            .model_bytes(bytes.to_vec())
             .execution_provider(Arc::new(cpu))
             .build()
             .unwrap();
@@ -414,7 +414,7 @@ fn cpu_scoped_layernorm_fusion_runs_broadcast_coefficients_with_one_admitted_buf
             onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)
                 .unwrap();
         let mut session = InferenceSession::builder()
-            .model_bytes(&bytes)
+            .model_bytes(bytes.to_vec())
             .execution_provider(Arc::new(provider))
             .build()
             .unwrap();

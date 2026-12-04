@@ -103,7 +103,7 @@ fn fused_gemm_parity_and_fusion_fires() {
 
     // (a) Unfused reference: MatMul + Add + Relu standalone kernels.
     let mut unfused = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .option("optimization", "none")
         .build()
         .expect("build unfused session");
@@ -111,7 +111,7 @@ fn fused_gemm_parity_and_fusion_fires() {
 
     // (b) Fused: the full pipeline emits a single FusedGemm.
     let mut fused = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .option("optimization", "all")
         .build()
         .expect("build fused session");

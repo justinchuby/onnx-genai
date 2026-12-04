@@ -38,7 +38,7 @@ fn filled_graph(opset: u64, dtype: DataType, scalar: &[u8]) -> Graph {
 fn session(graph: &Graph, device: DevicePreference) -> InferenceSession {
     let bytes = encode_model(&Model::new(graph)).expect("encode transport model");
     InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .device(device)
         .build()
         .expect("build native transport session")
@@ -72,7 +72,7 @@ fn constant_of_shape_rejects_prior_opsets_at_model_entry() {
         let graph = filled_graph(prior, dtype, scalar);
         let bytes = encode_model(&Model::new(&graph)).expect("encode prior-revision model");
         let Err(error) = InferenceSession::builder()
-            .model_bytes(&bytes)
+            .model_bytes(bytes.to_vec())
             .device(DevicePreference::Cpu)
             .build()
         else {

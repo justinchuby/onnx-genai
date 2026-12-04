@@ -4832,13 +4832,16 @@ impl WorkflowRuntime {
                 )
             })?
             .to_path_buf();
-        let (graph, weights) =
-            onnx_runtime_loader::load_model_with_weights(&path).with_context(|| {
-                format!(
-                    "failed to read DFlash shared output projection '{}' from component '{}'",
-                    source.initializer, source.component
-                )
-            })?;
+        let (graph, weights) = onnx_runtime_loader::load_model_with_weights(
+            &path,
+            &self.backend.models.session_options().onnx_load_limits,
+        )
+        .with_context(|| {
+            format!(
+                "failed to read DFlash shared output projection '{}' from component '{}'",
+                source.initializer, source.component
+            )
+        })?;
         let (value_id, info) = graph
             .values
             .iter()
@@ -4982,8 +4985,11 @@ impl WorkflowRuntime {
                 format!("token_embedding names component '{component}', which has no ONNX artifact")
             })?
             .to_path_buf();
-        let (graph, weights) = onnx_runtime_loader::load_model_with_weights(&path)
-            .with_context(|| format!("failed to read '{component}' to gather '{table}'"))?;
+        let (graph, weights) = onnx_runtime_loader::load_model_with_weights(
+            &path,
+            &self.backend.models.session_options().onnx_load_limits,
+        )
+        .with_context(|| format!("failed to read '{component}' to gather '{table}'"))?;
         let (value_id, info) = graph
             .values
             .iter()

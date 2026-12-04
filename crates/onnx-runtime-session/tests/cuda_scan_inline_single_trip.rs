@@ -114,7 +114,7 @@ fn run_cuda(bytes: &[u8], feeds: &[(&str, &Tensor)], inline: bool) -> (Vec<Vec<u
         );
     }
     let mut session = InferenceSession::builder()
-        .model_bytes(bytes)
+        .model_bytes(bytes.to_vec())
         .device(DevicePreference::Gpu { index: Some(0) })
         .build()
         .expect("build CUDA session");

@@ -3125,7 +3125,10 @@ mod tests {
         // Keep the target computation untouched. The canonical original source
         // catalog must retain these declared auxiliary initializers even after
         // execution preparation drops graph-unreferenced values.
-        let raw = onnx_runtime_loader::read_model_binary(fixture.join("model.onnx.textproto"))?;
+        let raw = onnx_runtime_loader::read_model_binary(
+            fixture.join("model.onnx.textproto"),
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )?;
         let mut model = onnx::ModelProto::decode(raw.as_slice())?;
         let graph = model.graph.as_mut().unwrap();
         graph.initializer.push(onnx::TensorProto {
@@ -4279,8 +4282,10 @@ mod tests {
     fn mtp_package_references_borrow_target_initializers() -> anyhow::Result<()> {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full");
-        let (graph, store) =
-            onnx_runtime_loader::load_model_with_weights(fixture.join("model.onnx.textproto"))?;
+        let (graph, store) = onnx_runtime_loader::load_model_with_weights(
+            fixture.join("model.onnx.textproto"),
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )?;
         drop(graph);
         let (embedder, lm_head, vocab_size) = load_target_initializer_adapters(
             store,

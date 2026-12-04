@@ -1467,7 +1467,11 @@ fn author_growing_mtp_mask(root: &Path, metadata: &mut serde_yaml::Value) -> any
     use std::collections::BTreeSet;
     let source = root.join("mtp/model.onnx.textproto");
     let mut model = onnx_runtime_loader::proto::decode_model(
-        &onnx_runtime_loader::read_model_binary(&source)?,
+        &onnx_runtime_loader::read_model_binary(
+            &source,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )?,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
     )?;
     let graph = model.graph.as_mut().context("authored MTP graph")?;
     // CumSum must scan the token axis; Slice must select that same axis.

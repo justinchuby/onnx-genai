@@ -87,6 +87,7 @@ impl Fixture {
         kv_mode: onnx_genai_ort::Eagle3DraftKvMode,
     ) -> anyhow::Result<NativeEagleExecutor> {
         let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
             component_name: "eagle_head",
             path,
             package_root: self.root.path(),
@@ -119,6 +120,7 @@ impl Fixture {
             &path,
             NativeDecodeDevice::Cpu,
             NativeDecodeLoadOptions {
+                onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
                 state_scope: self.scope.clone(),
                 parameter_overlay_sources: &[],
                 external_mapping_admission: None,
@@ -1020,6 +1022,7 @@ fn eagle_declared_feature_inventory_executes_one_two_and_four_actual_target_port
             &mut target,
             &crate::keyed_weights::GraphWeightFiles::default(),
             NativeEagleLoadResources {
+                onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
                 portable_files: false,
                 target_output_vocabulary: 3,
                 cpu: fixture.resources.clone(),
@@ -1537,6 +1540,7 @@ fn eagle_complete_file_binds_all_loaded_embedding_map_feature_and_mode_assets_be
 
 fn per_cache_axis_executor(fixture: &Fixture, path: &Path) -> anyhow::Result<NativeEagleExecutor> {
     let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+        onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
         component_name: "eagle_head",
         path,
         package_root: fixture.root.path(),

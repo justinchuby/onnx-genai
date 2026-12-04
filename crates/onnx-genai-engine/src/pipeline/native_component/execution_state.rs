@@ -546,6 +546,7 @@ graph {
             &crate::native_decode::NativeDecodeDevice::Cpu,
             onnx_runtime_ep_cpu::CpuMemoryResources::default(),
             None,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
         )?;
         set.bind_semantic_payload_scope(scope)?;
         Ok(set)
@@ -595,6 +596,7 @@ graph {
             &crate::native_decode::NativeDecodeDevice::Cpu,
             resources.clone(),
             None,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
         )?;
         set.bind_semantic_payload_scope(scope)?;
         let saved = set.capture_execution_state()?;
@@ -792,6 +794,7 @@ graph {
         let scope = ProcessorAllocationScope::standalone(16 * 1024 * 1024);
         let head = |scope: ProcessorAllocationScope| -> anyhow::Result<Arc<NativeProposerGraph>> {
             let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+                onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
                 component_name: "mtp_head",
                 path: &path,
                 package_root: root.path(),
@@ -870,6 +873,7 @@ graph {
         let scope = ProcessorAllocationScope::standalone(16 * 1024 * 1024);
         let load_head = || -> anyhow::Result<Arc<NativeProposerGraph>> {
             let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+                onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
                 component_name: "mtp_head",
                 path: &path,
                 package_root: root.path(),
@@ -934,6 +938,7 @@ graph {
         let path = graph(root.path())?;
         let scope = ProcessorAllocationScope::standalone(16 * 1024 * 1024);
         let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
             component_name: "mtp_head",
             path: &path,
             package_root: root.path(),

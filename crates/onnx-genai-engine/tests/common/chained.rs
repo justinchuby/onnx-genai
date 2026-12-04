@@ -88,8 +88,10 @@ pub fn token_embedding_source(
 /// Read straight out of the target graph's `lm_table` initializer so the oracle
 /// is the model's own weights, not a hand-copied table.
 pub fn target_greedy_map(root: &Path) -> anyhow::Result<Vec<i64>> {
-    let (graph, weights) =
-        onnx_runtime_loader::load_model_with_weights(root.join("target/model.onnx.textproto"))?;
+    let (graph, weights) = onnx_runtime_loader::load_model_with_weights(
+        root.join("target/model.onnx.textproto"),
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )?;
     let (id, _) = graph
         .values
         .iter()

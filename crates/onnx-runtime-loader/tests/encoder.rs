@@ -324,7 +324,8 @@ fn find_ep_node(graph: &Graph) -> onnx_runtime_ir::NodeId {
 #[test]
 fn round_trip_structural_and_byte_exact() {
     let bytes1 = build_model_bytes();
-    let (graph1, store1) = load_model_bytes_with_weights(&bytes1, ".").expect("decode 1");
+    let (graph1, store1) =
+        load_model_bytes_with_weights(&bytes1, ".", &Default::default()).expect("decode 1");
 
     // Encode the loaded graph back to bytes (with model metadata mirrored).
     let model = Model::new(&graph1)
@@ -342,7 +343,8 @@ fn round_trip_structural_and_byte_exact() {
     let bytes2 = encode_model(&model).expect("encode");
 
     // Decode the produced bytes again.
-    let (graph2, store2) = load_model_bytes_with_weights(&bytes2, ".").expect("decode 2");
+    let (graph2, store2) =
+        load_model_bytes_with_weights(&bytes2, ".", &Default::default()).expect("decode 2");
 
     // Node count + op_types (with domains) identical.
     assert_eq!(graph1.num_nodes(), graph2.num_nodes());
@@ -444,9 +446,12 @@ fn optional_output_holes_round_trip_positionally() {
         ..Default::default()
     };
 
-    let (graph, store) =
-        onnx_runtime_loader::load_model_ir_bytes_with_weights(&model.encode_to_vec(), ".")
-            .expect("load source holes");
+    let (graph, store) = onnx_runtime_loader::load_model_ir_bytes_with_weights(
+        &model.encode_to_vec(),
+        ".",
+        &Default::default(),
+    )
+    .expect("load source holes");
     let dropout = graph.nodes.values().next().expect("Dropout node");
     assert_eq!(dropout.outputs.len(), 3);
     assert!(dropout.outputs[0].is_some());
@@ -466,7 +471,8 @@ fn encoded_ep_cache_context_is_a_string_attribute_on_the_wire() {
     // The opaque UINT8 blob must be emitted as an ONNX STRING attribute (bytes in
     // `AttributeProto.s`), matching upstream ORT and the load path's expectation.
     let bytes1 = build_model_bytes();
-    let (graph1, store1) = load_model_bytes_with_weights(&bytes1, ".").expect("decode 1");
+    let (graph1, store1) =
+        load_model_bytes_with_weights(&bytes1, ".", &Default::default()).expect("decode 1");
     let model = Model::new(&graph1).with_weights(&store1);
     let proto = encode_model_proto(&model).expect("encode proto");
 
@@ -501,7 +507,8 @@ fn encoded_ep_cache_context_is_a_string_attribute_on_the_wire() {
 #[test]
 fn model_metadata_round_trips_through_proto() {
     let bytes1 = build_model_bytes();
-    let (graph1, store1) = load_model_bytes_with_weights(&bytes1, ".").expect("decode 1");
+    let (graph1, store1) =
+        load_model_bytes_with_weights(&bytes1, ".", &Default::default()).expect("decode 1");
     let meta = ModelMetadata {
         ir_version: 9,
         producer_name: "roy".into(),
@@ -554,15 +561,16 @@ fn real_fixture_round_trips_if_present() {
         if !path.exists() {
             continue;
         }
-        let bytes1 = onnx_runtime_loader::read_model_binary(&path).expect("read fixture");
+        let bytes1 = onnx_runtime_loader::read_model_binary(&path, &Default::default())
+            .expect("read fixture");
         let base = path.parent().unwrap();
-        let (graph1, store1) =
-            load_model_bytes_with_weights(&bytes1, base).expect("decode fixture");
+        let (graph1, store1) = load_model_bytes_with_weights(&bytes1, base, &Default::default())
+            .expect("decode fixture");
 
         let model = Model::new(&graph1).with_weights(&store1);
         let bytes2 = encode_model(&model).expect("encode fixture");
-        let (graph2, store2) =
-            load_model_bytes_with_weights(&bytes2, base).expect("re-decode fixture");
+        let (graph2, store2) = load_model_bytes_with_weights(&bytes2, base, &Default::default())
+            .expect("re-decode fixture");
 
         assert_eq!(
             graph1.num_nodes(),
@@ -594,7 +602,8 @@ fn real_fixture_round_trips_if_present() {
 #[test]
 fn write_model_produces_reloadable_file() {
     let bytes1 = build_model_bytes();
-    let (graph1, store1) = load_model_bytes_with_weights(&bytes1, ".").expect("decode 1");
+    let (graph1, store1) =
+        load_model_bytes_with_weights(&bytes1, ".", &Default::default()).expect("decode 1");
     let model = Model::new(&graph1).with_weights(&store1);
 
     // CARGO_TARGET_TMPDIR is provided by cargo for integration-test scratch
@@ -603,9 +612,12 @@ fn write_model_produces_reloadable_file() {
     let path = dir.join("roundtrip_model.onnx");
     write_model(&model, &path).expect("write");
 
-    let (graph2, _store2) =
-        load_model_bytes_with_weights(&std::fs::read(&path).expect("read back"), ".")
-            .expect("reload");
+    let (graph2, _store2) = load_model_bytes_with_weights(
+        &std::fs::read(&path).expect("read back"),
+        ".",
+        &Default::default(),
+    )
+    .expect("reload");
     assert_eq!(graph1.num_nodes(), graph2.num_nodes());
     assert_eq!(op_types(&graph1), op_types(&graph2));
 
@@ -640,7 +652,8 @@ fn uint8_opaque_initializer_round_trips_byte_exact() {
     graph.add_output(out);
 
     let bytes = encode_model(&Model::new(&graph)).expect("encode");
-    let (graph2, store2) = load_model_bytes_with_weights(&bytes, ".").expect("decode");
+    let (graph2, store2) =
+        load_model_bytes_with_weights(&bytes, ".", &Default::default()).expect("decode");
 
     let init = initializer_bytes(&graph2, &store2);
     assert_eq!(
@@ -670,7 +683,8 @@ fn empty_graph_round_trips() {
         vec![24],
         "empty-opset graph gets a single default opset 24"
     );
-    let (graph2, _store2) = load_model_bytes_with_weights(&bytes, ".").expect("decode empty");
+    let (graph2, _store2) =
+        load_model_bytes_with_weights(&bytes, ".", &Default::default()).expect("decode empty");
     assert_eq!(graph2.num_nodes(), 0);
     assert!(graph2.initializers.is_empty());
 }
@@ -698,7 +712,8 @@ fn initializer_only_graph_round_trips() {
     graph.add_output(out);
 
     let bytes = encode_model(&Model::new(&graph)).expect("encode");
-    let (graph2, store2) = load_model_bytes_with_weights(&bytes, ".").expect("decode");
+    let (graph2, store2) =
+        load_model_bytes_with_weights(&bytes, ".", &Default::default()).expect("decode");
     assert_eq!(graph2.num_nodes(), 1);
     assert_eq!(initializer_bytes(&graph2, &store2).get("W"), Some(&raw));
 }
@@ -755,10 +770,12 @@ fn control_flow_subgraphs_round_trip() {
     };
 
     let (graph1, store1) =
-        load_model_bytes_with_weights(&proto.encode_to_vec(), ".").expect("decode control flow");
+        load_model_bytes_with_weights(&proto.encode_to_vec(), ".", &Default::default())
+            .expect("decode control flow");
     let bytes =
         encode_model(&Model::new(&graph1).with_weights(&store1)).expect("encode control flow");
-    let (graph2, _) = load_model_bytes_with_weights(&bytes, ".").expect("re-decode control flow");
+    let (graph2, _) = load_model_bytes_with_weights(&bytes, ".", &Default::default())
+        .expect("re-decode control flow");
 
     let if_node = graph2.nodes.iter().next().expect("If node").1;
     for attr_name in ["then_branch", "else_branch"] {

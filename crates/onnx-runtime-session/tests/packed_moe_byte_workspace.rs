@@ -95,7 +95,7 @@ fn native_packed_moe_defers_metadata_and_admits_exact_layout_then_reuses_one_own
                 )
                 .unwrap();
                 let mut session = InferenceSession::builder()
-                    .model_bytes(&model())
+                    .model_bytes(model())
                     .execution_provider(Arc::new(cpu))
                     .build()
                     .unwrap();

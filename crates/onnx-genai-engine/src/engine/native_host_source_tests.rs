@@ -174,7 +174,12 @@ fn early_mapping_domain_reaches_final_provider_and_real_external_file_run() -> a
         Arc::ptr_eq(&policy, &planning.mapping_admission()),
         "early calls preserve exact policy allocation"
     );
-    let early = super::super::fixed_weights::CpuPlanningGraph::load(&path, &[], policy.clone())?;
+    let early = super::super::fixed_weights::CpuPlanningGraph::load(
+        &path,
+        &[],
+        policy.clone(),
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )?;
     assert!(early.graph().is_ok());
     drop(early); // Release the planning map before final load.
     let governor = EngineResourceGovernor::new_with_authority_and_reservation(

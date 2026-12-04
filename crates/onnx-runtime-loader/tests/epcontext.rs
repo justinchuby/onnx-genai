@@ -142,7 +142,8 @@ fn embedded_blob_resolves_to_matching_bytes() {
     let bytes = model_ms(g);
 
     let (graph, _store) =
-        onnx_runtime_loader::load_model_bytes_with_weights(&bytes, ".").expect("load");
+        onnx_runtime_loader::load_model_bytes_with_weights(&bytes, ".", &Default::default())
+            .expect("load");
 
     let nodes: Vec<_> = ep_context_nodes(&graph).collect();
     assert_eq!(nodes.len(), 1, "exactly one EPContext node recognized");
@@ -179,7 +180,8 @@ fn external_blob_mmaps_and_matches() {
     let bytes = model_ms(g);
 
     let (graph, _store) =
-        onnx_runtime_loader::load_model_bytes_with_weights(&bytes, &base).expect("load");
+        onnx_runtime_loader::load_model_bytes_with_weights(&bytes, &base, &Default::default())
+            .expect("load");
 
     let nodes: Vec<_> = ep_context_nodes(&graph).collect();
     assert_eq!(nodes.len(), 1);
@@ -204,7 +206,8 @@ fn attribute_parsing_uses_defaults_when_absent() {
     let g = single_epctx_graph(vec![bytes_attr("ep_cache_context", b"blob")], &[2, 8]);
     let bytes = model_ms(g);
     let (graph, _store) =
-        onnx_runtime_loader::load_model_bytes_with_weights(&bytes, ".").expect("load");
+        onnx_runtime_loader::load_model_bytes_with_weights(&bytes, ".", &Default::default())
+            .expect("load");
 
     let n = ep_context_nodes(&graph).next().expect("one EPContext node");
     assert!(n.main_context, "main_context defaults to true");
@@ -233,7 +236,8 @@ fn attribute_parsing_reads_explicit_values() {
     );
     let bytes = model_ms(g);
     let (graph, _store) =
-        onnx_runtime_loader::load_model_bytes_with_weights(&bytes, ".").expect("load");
+        onnx_runtime_loader::load_model_bytes_with_weights(&bytes, ".", &Default::default())
+            .expect("load");
 
     let n = ep_context_nodes(&graph).next().expect("one EPContext node");
     assert!(!n.main_context, "main_context=0 → false");
@@ -257,7 +261,8 @@ fn external_parent_traversal_is_rejected() {
     );
     let bytes = model_ms(g);
     let (graph, _store) =
-        onnx_runtime_loader::load_model_bytes_with_weights(&bytes, ".").expect("load");
+        onnx_runtime_loader::load_model_bytes_with_weights(&bytes, ".", &Default::default())
+            .expect("load");
 
     let n = ep_context_nodes(&graph).next().expect("one EPContext node");
     let err = resolve_ep_context(Path::new("."), &n).unwrap_err();
@@ -279,7 +284,8 @@ fn external_absolute_path_is_rejected() {
     );
     let bytes = model_ms(g);
     let (graph, _store) =
-        onnx_runtime_loader::load_model_bytes_with_weights(&bytes, ".").expect("load");
+        onnx_runtime_loader::load_model_bytes_with_weights(&bytes, ".", &Default::default())
+            .expect("load");
 
     let n = ep_context_nodes(&graph).next().expect("one EPContext node");
     let err = resolve_ep_context(Path::new("."), &n).unwrap_err();
@@ -303,7 +309,8 @@ fn epcontext_output_shape_is_opaque_and_preserved() {
         &[2, 8],
     );
     let bytes = model_ms(g);
-    let graph = onnx_runtime_loader::load_model_bytes(&bytes).expect("load with shape inference");
+    let graph = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default())
+        .expect("load with shape inference");
 
     // Find Y and confirm its declared shape survived.
     let y = graph

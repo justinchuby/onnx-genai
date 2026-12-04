@@ -319,7 +319,7 @@ fn loaded_session_builder_lowers_before_basic_optimization_and_restores_defaults
         onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
     let original_bytes = bytes.clone();
     let (mut actual, layouts) = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .option("optimization", "basic")
         .build_with_parameter_overlays(&[ParameterSource::InitializerName(
             "arbitrary.source.weight".into(),
@@ -534,7 +534,11 @@ fn loaded_parameter_identity_uses_declared_metadata_and_preserves_unicode_proven
         });
     let bytes =
         onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
-    let loaded = onnx_runtime_loader::load_model_ir_bytes(&bytes).unwrap();
+    let loaded = onnx_runtime_loader::load_model_ir_bytes(
+        &bytes,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
     let roundtrip =
         onnx_runtime_loader::encode_model_proto(&onnx_runtime_loader::Model::new(&loaded))
             .unwrap()
@@ -552,7 +556,7 @@ fn loaded_parameter_identity_uses_declared_metadata_and_preserves_unicode_proven
         .unwrap();
     assert_eq!(info.metadata_props, graph.value(source).metadata_props);
     let (mut session, layouts) = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .option("optimization", "basic")
         .build_with_parameter_overlays(&[ParameterSource::OriginalName {
             property: property.into(),
