@@ -27,6 +27,66 @@ mod oracle {
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/fixtures/gguf_decoder_bare_source.rs"
     ));
+    impl Fixture {
+        pub fn qwen2_bare_source() -> Self {
+            let mut fixture = Self::new(32, vec![8, 8]);
+            fixture.rotary_split_half = true;
+            for layer in 0..2 {
+                for (kind, rows) in [("q", 32), ("k", 8), ("v", 8)] {
+                    fixture.add(format!("blk.{layer}.attn_{kind}.bias"), &[rows], false);
+                }
+            }
+            fixture
+        }
+        pub fn qwen2_bare_container(&self) -> Vec<u8> {
+            let tokenizer = serde_json::json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":6,"content":"[EOS]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"a":1,"b":2,"c":3,"d":4,"e":5,"[EOS]":6},"unk_token":"[UNK]"}}).to_string();
+            let mut facts = vec![("general.architecture".into(), 8, wire::string("qwen2"))];
+            for (key, value) in [
+                ("qwen2.vocab_size", self.vocab as u32),
+                ("qwen2.block_count", self.head_dims.len() as u32),
+                ("qwen2.embedding_length", self.hidden as u32),
+                ("qwen2.context_length", 128),
+                ("qwen2.feed_forward_length", 64),
+                ("qwen2.attention.head_count", 4),
+                ("qwen2.attention.head_count_kv", 1),
+            ] {
+                facts.push((key.into(), 4, value.to_le_bytes().to_vec()));
+            }
+            facts.extend([
+                (
+                    "qwen2.attention.layer_norm_rms_epsilon".into(),
+                    6,
+                    0.00001f32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "tokenizer.huggingface.json".into(),
+                    8,
+                    wire::string(&tokenizer),
+                ),
+                (
+                    "tokenizer.ggml.eos_token_id".into(),
+                    4,
+                    6u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "tokenizer.ggml.bos_token_id".into(),
+                    4,
+                    0u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "tokenizer.ggml.seperator_token_id".into(),
+                    4,
+                    2u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "tokenizer.chat_template".into(),
+                    8,
+                    wire::string("{% for message in messages %}{{ message.content }}{% endfor %}"),
+                ),
+            ]);
+            wire::container(&facts, &self.wire)
+        }
+    }
 }
 
 fn config() -> EngineConfig {
@@ -187,6 +247,135 @@ fn raw_gguf_native_engine_readonly_source_no_disk_matches_logits_and_generated_t
 fn one_prepared_raw_gguf_builds_independent_native_owners_and_cancelled_turn_retries()
 -> anyhow::Result<()> {
     let (root, path, fixture) = source()?;
+    let before = tree(root.path())?;
+    let config = config();
+    let prepared =
+        Engine::prepare_model_source(&path, &config, None, ModelLoadControl::uncancelled())?;
+    let mut primary = Engine::from_prepared(Arc::clone(&prepared), config.clone())?;
+    let mut other = Engine::from_prepared(Arc::clone(&prepared), config)?;
+    // Real public consumers retain one prepared capability. Private backing-ID
+    // witnesses belong to Engine unit tests; identical output is NOT such proof.
+    drop(prepared);
+    let prompt = [1, 3, 2];
+    let expected = greedy(&fixture, &prompt, 3);
+    let other_session = other.create_session()?;
+    let other_result = other.generate_in_session(other_session, request(&prompt, 3))?;
+    assert_eq!(other_result.token_ids.as_ref(), expected);
+    let session = primary.create_session()?;
+    let forwards = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&forwards);
+    let control = GenerationControl::new();
+    let cancel = control.clone();
+    let control = control.with_checkpoint(move |boundary| {
+        if boundary == GenerationBoundary::AfterDecoderForward {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }
+        if boundary == GenerationBoundary::BeforeSemanticCommit {
+            cancel.cancel();
+        }
+        Ok(())
+    });
+    let mut callbacks = 0;
+    let error = primary
+        .generate_in_session_with_control_callbacks(
+            session,
+            request(&prompt, 3),
+            control,
+            None,
+            Some(&mut |_| {
+                callbacks += 1;
+                Ok(())
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .chain()
+            .any(|cause| cause.is::<onnx_genai_engine::pipeline::GenerationCancelled>()),
+        "{error:#}"
+    );
+    assert!(
+        forwards.load(Ordering::SeqCst) > 0,
+        "cancellation must follow actual Native execution"
+    );
+    assert_eq!(callbacks, 0);
+    assert_eq!(primary.session_token_count(session)?, 0);
+    assert_eq!(
+        other.session_token_count(other_session)?,
+        prompt.len() + 3,
+        "one owner's cancellation cannot rewind another owner"
+    );
+    let retry = primary.generate_in_session(session, request(&prompt, 3))?;
+    assert_eq!(retry.token_ids.as_ref(), expected);
+    assert_eq!(tree(root.path())?, before);
+    Ok(())
+}
+
+fn qwen2_source() -> anyhow::Result<(tempfile::TempDir, PathBuf, oracle::Fixture)> {
+    let root = tempfile::tempdir()?;
+    let fixture = oracle::Fixture::qwen2_bare_source();
+    let path = root.path().join("original-container");
+    std::fs::write(&path, fixture.qwen2_bare_container())?;
+    std::fs::write(
+        root.path().join("tokenizer_config.json"),
+        b"{invalid-sidecar",
+    )?;
+    Ok((root, path, fixture))
+}
+
+#[cfg(unix)]
+#[test]
+fn qwen2_prepared_native_engine_readonly_no_disk_matches_prefill_decode_and_tokens()
+-> anyhow::Result<()> {
+    let (root, path, fixture) = qwen2_source()?;
+    let before = tree(root.path())?;
+    let _readonly = ReadOnlySource::new(root.path())?;
+    let config = config();
+    let prepared =
+        Engine::prepare_model_source(&path, &config, None, ModelLoadControl::uncancelled())?;
+    let mut engine = Engine::from_prepared(prepared, config)?;
+    let prompt = [1, 3, 2];
+    let expected = fixture.reference(&[1, 3, 2], 1., DataType::Float32.to_onnx());
+    let native = engine
+        .native_decode_session_mut()
+        .context("explicit Native Engine owns decoder")?;
+    let scored = native.decode(&prompt, 0)?;
+    let actual = scored.iter().flatten().copied().collect::<Vec<_>>();
+    drop(scored);
+    near(&actual, &expected["logits"]);
+    let rows = actual.chunks_exact(fixture.vocab).collect::<Vec<_>>();
+    assert!(
+        rows.windows(2).any(|rows| rows[0] != rows[1]),
+        "fixture must actually produce input-dependent logits"
+    );
+    // A real cached step must use the prefill K/V and split-half rotary positions.
+    let expected_decode = fixture.reference(&[1, 3, 2, 5], 1., DataType::Float32.to_onnx());
+    let decoded = native.decode(&[5], prompt.len())?;
+    let actual_decode = decoded.iter().flatten().copied().collect::<Vec<_>>();
+    drop(decoded);
+    near(
+        &actual_decode,
+        &expected_decode["logits"][prompt.len() * fixture.vocab..],
+    );
+    native.reset()?;
+    let session = engine.create_session()?;
+    let mut text_request = request(&prompt, 3);
+    text_request.prompt = GeneratePrompt::Text("a c b".into());
+    let generated = engine.generate_in_session(session, text_request)?;
+    assert_eq!(generated.token_ids.as_ref(), greedy(&fixture, &prompt, 3));
+    assert_eq!(engine.session_token_count(session)?, prompt.len() + 3);
+    assert_eq!(
+        tree(root.path())?,
+        before,
+        "loading/generation must not publish ONNX, metadata, cache or edit the original source"
+    );
+    Ok(())
+}
+
+#[test]
+fn qwen2_prepared_native_owners_cancel_after_forward_and_retry_without_publication()
+-> anyhow::Result<()> {
+    let (root, path, fixture) = qwen2_source()?;
     let before = tree(root.path())?;
     let config = config();
     let prepared =

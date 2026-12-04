@@ -45,7 +45,8 @@ standard or a limit on the port's scope.
 | --- | --- |
 | LLAMA dense decoder | Direct typed IR: causal RMSNorm, full adjacent-pair RoPE, SwiGLU and GQA; declared geometry, optional bias/tied output, supported scale/frequency factors and source storage remain validated |
 | Shared dense topology | Also exercised with arbitrary semantic bindings and SafeTensors; this demonstrates format-independent topology, not a completed Hugging Face frontend |
-| Qwen2 | Parked source candidate only; split-half RoPE and QKV-bias tests still require integration and actual acceptance. Not supported by the current Rust frontend |
+| Qwen2 dense decoder | Bounded full-causal split-half RoPE, actual optional Q/K/V biases and shared RMSNorm/SwiGLU/GQA; explicit field/tensor closure, original keyed backing, F32/representative Q4 weights and F32/F16/BF16 KV numeric acceptance |
+| Qwen3 | Source-only candidate; not supported or runtime-accepted by this revision |
 | mmproj and other companion components | Not implemented by the current Rust builder |
 | Other architectures/variants | Remaining work; no LLAMA fallback or family-name alias constitutes support |
 
@@ -55,8 +56,18 @@ states and KV values across prefill and cached decode. See
 [`python_dense_native.rs`](../../crates/onnx-genai-mobius/tests/python_dense_native.rs)
 (the same committed GGUF bytes as the Python oracle), and
 [`shared_dense_safetensors_native.rs`](../../crates/onnx-genai-mobius/tests/shared_dense_safetensors_native.rs).
+Qwen2 additionally has [split-half/bias Native tests](../../crates/onnx-genai-mobius/tests/qwen2_native.rs)
+and [same-GGUF Python provenance](../../crates/onnx-genai-mobius/tests/fixtures/QWEN2_PROVENANCE.md).
+Actual Python Mobius and independent NumPy agree on 15 logits/KV comparisons
+(maximum absolute error `9.5367431640625e-7`); NumPy separately supplies hidden
+states absent from that Python model output. Native tests compare every
+logits/hidden/KV element across prefill and two decode steps. Public Engine
+Qwen2 tests cover source-only read-only/no-Disk loading and owner-local
+cancellation after actual forward, followed by healthy retry. This does not
+claim Qwen2 CLI acceptance.
+
 Their small numerical fixtures do not establish real-weight parity for every
-LLAMA variant or every quantization format. Unsupported architecture fields and
+LLAMA/Qwen2 variant or every quantization format. Unsupported architecture fields and
 state/topology variants must continue to fail explicitly.
 
 ## Reproducible source anchors

@@ -12,12 +12,14 @@ builders accept arbitrary initializer keys and have no GGUF field or filename
 conventions. The canonical runtime loader binds original keyed weight sources;
 conversion does not copy model weights or emit an ONNX file.
 
-The current GGUF route is the LLAMA dense causal RMS/full adjacent-pair
-RoPE/SwiGLU profile with split Q/K/V projections, GQA, per-layer geometry,
-optional biases, tied output weights and declared F32/F16/BF16 KV storage.
+The current GGUF routes are bounded full-causal dense profiles: LLAMA uses full
+adjacent-pair RoPE; Qwen2 uses full split-half RoPE and actual optional Q/K/V
+bias tensors. Both share RMSNorm/SwiGLU, split projections, GQA, per-layer
+geometry, tied output weights and declared F32/F16/BF16 KV storage.
 Packed weights retain their physical encoding for Native operators. Unsupported
-architecture, source fields and tensor semantics fail explicitly. Other GGUF
-architectures, mmproj components and additional input frontends remain work.
+architecture, source fields and tensor semantics fail explicitly. Qwen3 is a
+source-only candidate, not a supported frontend. Other GGUF architectures,
+mmproj components and additional input frontends remain work.
 
 The previous `graph_recipe` implementation is a transitional regression oracle.
 Engine direct GGUF loading uses typed builders and the admitted source; it needs
@@ -26,6 +28,14 @@ no writable conversion cache or generated graph/metadata files.
 The tests include independent scalar full-output checks, authored Q4 levels,
 actual Python Mobius/NumPy golden data and an explicit SafeTensors consumer of
 shared semantic roles. Fixtures and provenance are inside the crate archive.
+Qwen2 tests compare all logits, hidden and KV over full prefill and cached
+decode, F32 and representative Q4 weights, and F32/F16/BF16 KV. The same original
+GGUF also has independently executed Python Mobius/NumPy references; see
+[Qwen2 provenance](tests/fixtures/QWEN2_PROVENANCE.md). Public Engine tests cover
+read-only source/no-Disk loading and real-forward cancellation with owner-local
+rollback and healthy retry. These are small authored CPU cohorts, not arbitrary
+real-weight, CLI, device or complete-family acceptance.
+
 The SafeTensors case supplies its structural definition explicitly; automated
 checkpoint configuration import is separate work.
 

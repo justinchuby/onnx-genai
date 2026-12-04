@@ -21,14 +21,39 @@ impl ExternalMappingAdmission for OriginalMapping {
 }
 #[test]
 fn direct_ir_native_matches_same_python_gguf_full_logits_hidden_and_kv() {
-    let bytes = include_bytes!("fixtures/python_llama_f32.gguf");
-    let golden: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/python_llama_f32_golden.json")).unwrap();
-    assert_eq!(golden["format"], 1);
-    assert_eq!(
-        golden["basis"],
-        "original GGUF interleaved Q/K; Python split-half key cache explicitly canonicalized by oracle"
+    assert_same_python_source(
+        include_bytes!("fixtures/python_llama_f32.gguf"),
+        include_str!("fixtures/python_llama_f32_golden.json"),
+        "original GGUF interleaved Q/K; Python split-half key cache explicitly canonicalized by oracle",
+        2,
+        5,
+        32,
     );
+}
+
+#[test]
+fn direct_ir_native_qwen2_split_half_bias_matches_same_python_gguf_all_outputs() {
+    assert_same_python_source(
+        include_bytes!("fixtures/qwen2_split_half_bias_f32.gguf"),
+        include_str!("fixtures/qwen2_split_half_bias_f32_golden.json"),
+        "original GGUF split-half Q/K; no basis permutation",
+        1,
+        4,
+        7,
+    );
+}
+
+fn assert_same_python_source(
+    bytes: &[u8],
+    golden_json: &str,
+    basis: &str,
+    expected_kv_heads: usize,
+    expected_total_tokens: usize,
+    expected_vocab: usize,
+) {
+    let golden: serde_json::Value = serde_json::from_str(golden_json).unwrap();
+    assert_eq!(golden["format"], 1);
+    assert_eq!(golden["basis"], basis);
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("source.gguf"), bytes).unwrap();
     let admission = Arc::new(OriginalMapping);
@@ -54,12 +79,12 @@ fn direct_ir_native_matches_same_python_gguf_full_logits_hidden_and_kv() {
         },
     )
     .unwrap();
-    assert_eq!(product.input_vocab, 32);
-    assert_eq!(product.output_vocab, 32);
+    assert_eq!(product.input_vocab, expected_vocab);
+    assert_eq!(product.output_vocab, expected_vocab);
     assert_eq!(
         product.cache_bindings.len(),
         4,
-        "actual two layers with two original KV heads"
+        "actual two layers with independent key/value bindings"
     );
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
@@ -102,8 +127,8 @@ fn direct_ir_native_matches_same_python_gguf_full_logits_hidden_and_kv() {
                     .map(|v| usize::try_from(v.as_u64().unwrap()).unwrap())
                     .collect::<Vec<_>>();
                 assert_eq!(
-                    shape[1], 2,
-                    "this fixture must exercise multiple actual KV heads"
+                    shape[1], expected_kv_heads,
+                    "the original Python fixture must have its declared KV head count"
                 );
                 assert_eq!(
                     shape[3], 8,
@@ -162,8 +187,19 @@ fn direct_ir_native_matches_same_python_gguf_full_logits_hidden_and_kv() {
         assert_eq!(cache.len(), 4);
         offset += ids.len();
     }
-    assert_eq!(offset, 5);
+    assert_eq!(offset, expected_total_tokens);
     let weights = session.initializer_store();
+    let mappings = weights.retained_external_mappings().collect::<Vec<_>>();
+    assert_eq!(
+        mappings.len(),
+        1,
+        "same original GGUF backing, no independent map"
+    );
+    assert_eq!(mappings[0].identity(), source.mapping().identity());
+    assert_eq!(
+        mappings[0].bytes().as_ptr(),
+        source.mapping().bytes().as_ptr()
+    );
     for name in [
         "token_embd.weight",
         "blk.0.attn_q.weight",
