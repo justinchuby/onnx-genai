@@ -7208,3 +7208,6 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
 #[cfg(target_os = "macos")]
 #[path = "native_plugin_arena_tests.rs"]
 mod native_plugin_arena_tests;
+
+#[path = "engine_controlflow_snapshot_tests.rs"]
+mod engine_controlflow_snapshot_tests;
