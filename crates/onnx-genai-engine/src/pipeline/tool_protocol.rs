@@ -140,6 +140,7 @@ pub struct StagedOutputCheckpoint {
     input: ProjectedInput,
     stream: ToolCallStream,
     terminal: Option<Vec<ToolCall>>,
+    channel_cursor: Option<onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlCursor>,
 }
 
 /// Shared-protocol observer owned by a generation host while its turn is
@@ -155,6 +156,7 @@ pub struct ToolCallStagedOutputObserver {
     input: ProjectedInput,
     stream: ToolCallStream,
     terminal: Option<Vec<ToolCall>>,
+    channel_cursor: Option<onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlCursor>,
     baseline: Option<StagedOutputCheckpoint>,
     projection: Option<crate::response_template::ResponseProjection>,
     codec: Option<ProjectionTokenCodec>,
@@ -178,6 +180,7 @@ impl ToolCallStagedOutputObserver {
             input: ProjectedInput::Unset,
             stream: ToolCallStream::default(),
             terminal: None,
+            channel_cursor: None,
             baseline: None,
             projection: None,
             codec: None,
@@ -242,9 +245,13 @@ impl ToolCallStagedOutputObserver {
                 .validate_tokenizer(tokenizer)
                 .map_err(|source| self.projection_error(source))?;
         }
-        let content = projection
-            .project(b"", false)
-            .map_err(|source| self.projection_error(source))?;
+        let content = if projection.channel_xml_options().is_some() {
+            String::new()
+        } else {
+            projection
+                .project(b"", false)
+                .map_err(|source| self.projection_error(source))?
+        };
         self.codec =
             tokenizer.map(
                 |tokenizer| match crate::byte_stream::ByteStreamContract::resolve_output(
@@ -263,8 +270,28 @@ impl ToolCallStagedOutputObserver {
                     },
                 },
             );
+        if self.protocol == ToolProtocol::ChannelXmlV1
+            && matches!(self.codec, Some(ProjectionTokenCodec::Deferred { .. }))
+        {
+            return Err(self.projection_error(anyhow::anyhow!("channel-xml live tool observation requires the tokenizer's canonical incremental byte decoder; this decoder has no admitted prefix contract")));
+        }
         self.projection = Some(projection);
-        self.replace_content(content)?;
+        if self.protocol == ToolProtocol::ChannelXmlV1 {
+            self.channel_cursor = self
+                .projection
+                .as_ref()
+                .expect("projection installed")
+                .channel_xml_cursor()
+                .map_err(|source| self.projection_error(source))?;
+            if self.channel_cursor.is_none() {
+                return Err(self.projection_error(anyhow::anyhow!(
+                    "channel-xml tool observation requires its declared channel plan"
+                )));
+            }
+            self.observe_channel_cursor(false)?;
+        } else {
+            self.replace_content(content)?;
+        }
         Ok(self)
     }
 
@@ -308,6 +335,67 @@ impl ToolCallStagedOutputObserver {
             identity,
             version,
             source,
+        }
+    }
+
+    fn advance_channel(
+        &mut self,
+        bytes: Vec<u8>,
+        terminal: bool,
+    ) -> Result<StagedOutputObservation, StagedOutputObservationError> {
+        if !bytes.starts_with(&self.raw) {
+            self.channel_cursor = self
+                .projection
+                .as_ref()
+                .expect("channel projection installed")
+                .channel_xml_cursor()
+                .map_err(|source| self.projection_error(source))?;
+            self.raw.clear();
+        }
+        let offset = self.raw.len();
+        let result = self
+            .channel_cursor
+            .as_mut()
+            .expect("channel cursor installed")
+            .push_unpublished(&bytes[offset..], terminal);
+        result.map_err(|source| self.projection_error(source.into()))?;
+        self.raw = bytes;
+        self.observe_channel_cursor(terminal)
+    }
+
+    fn observe_channel_cursor(
+        &mut self,
+        terminal: bool,
+    ) -> Result<StagedOutputObservation, StagedOutputObservationError> {
+        let cursor = self
+            .channel_cursor
+            .as_ref()
+            .expect("channel cursor installed");
+        let calls: Vec<ToolCall> = cursor
+            .borrowed_calls()
+            .map(|call| ToolCall {
+                id: call.id.to_owned(),
+                name: call.name.to_owned(),
+                arguments: call.arguments.to_owned(),
+            })
+            .collect();
+        let outcome = if calls.is_empty() {
+            ToolParseOutcome::NoCall
+        } else if terminal {
+            ToolParseOutcome::TerminalComplete(calls.clone())
+        } else {
+            ToolParseOutcome::CompleteSoFar(calls.clone())
+        };
+        if terminal || !calls.is_empty() {
+            self.validate_policy(&outcome, "canonical channel observation")?;
+        }
+        if terminal && !calls.is_empty() {
+            self.terminal = Some(calls.clone());
+            Ok(StagedOutputObservation::TerminalComplete(calls))
+        } else if calls.is_empty() {
+            Ok(StagedOutputObservation::Continue)
+        } else {
+            Ok(StagedOutputObservation::CompleteSoFar(calls))
         }
     }
 
@@ -359,6 +447,16 @@ impl ToolCallStagedOutputObserver {
             return Err(self.projection_error(anyhow::anyhow!("cannot mix text and token observation in one projected turn; use one input representation")));
         }
         self.input = ProjectedInput::Text;
+        if self.channel_cursor.is_some() {
+            let result = self
+                .channel_cursor
+                .as_mut()
+                .expect("channel cursor installed")
+                .push_unpublished(chunk.as_bytes(), false);
+            result.map_err(|source| self.projection_error(source.into()))?;
+            self.raw.extend_from_slice(chunk.as_bytes());
+            return self.observe_channel_cursor(false);
+        }
         self.raw.extend_from_slice(chunk.as_bytes());
         if let Some(projection) = &self.projection {
             let content = projection
@@ -388,6 +486,14 @@ impl ToolCallStagedOutputObserver {
         }
         self.input = ProjectedInput::Tokens;
         self.tokens.extend_from_slice(tokens);
+        if self.channel_cursor.is_some() {
+            let bytes = self.projected_token_bytes(false)?.ok_or_else(|| {
+                self.projection_error(anyhow::anyhow!(
+                    "channel-xml requires an incremental token decode"
+                ))
+            })?;
+            return self.advance_channel(bytes, false);
+        }
         if let Some(projection) = &self.projection {
             let Some(bytes) = self.projected_token_bytes(false)? else {
                 // Contextual byte decoders are authoritative at terminal
@@ -395,6 +501,7 @@ impl ToolCallStagedOutputObserver {
                 // of tool syntax and response framing.
                 return Ok(StagedOutputObservation::Continue);
             };
+
             let content = projection
                 .project(&bytes, false)
                 .map_err(|source| self.projection_error(source))?;
@@ -412,8 +519,40 @@ impl ToolCallStagedOutputObserver {
     pub fn finish(
         &mut self,
         boundary: &'static str,
+        finish_reason: Option<&FinishReason>,
     ) -> Result<StagedOutputObservation, StagedOutputObservationError> {
         self.require_parameter_admission()?;
+        if self.channel_cursor.is_some() {
+            let bytes = if matches!(self.input, ProjectedInput::Tokens) {
+                self.projected_token_bytes(true)?
+                    .expect("terminal token decoding returns bytes")
+            } else {
+                self.raw.clone()
+            };
+            // Repeated semantic-finalization hooks may observe the same
+            // already completed cursor; its terminal transition is idempotent.
+            if bytes == self.raw
+                && self
+                    .channel_cursor
+                    .as_ref()
+                    .expect("channel cursor installed")
+                    .can_terminate()
+            {
+                return self.advance_channel(bytes, true);
+            }
+            self.advance_channel(bytes, false)?;
+            if finish_reason.is_some_and(FinishReason::permits_incomplete_channel)
+                && !self
+                    .channel_cursor
+                    .as_ref()
+                    .expect("channel cursor installed")
+                    .can_terminate()
+            {
+                self.terminal = None;
+                return Ok(StagedOutputObservation::Continue);
+            }
+            return self.advance_channel(self.raw.clone(), true);
+        }
         if matches!(self.input, ProjectedInput::Tokens) && self.projection.is_some() {
             self.raw = self
                 .projected_token_bytes(true)?
@@ -472,6 +611,7 @@ impl ToolCallStagedOutputObserver {
             input: self.input,
             stream: self.stream.clone(),
             terminal: self.terminal.clone(),
+            channel_cursor: self.channel_cursor.clone(),
         }
     }
 
@@ -482,6 +622,7 @@ impl ToolCallStagedOutputObserver {
         self.input = checkpoint.input;
         self.stream = checkpoint.stream;
         self.terminal = checkpoint.terminal;
+        self.channel_cursor = checkpoint.channel_cursor;
     }
 
     pub fn abort_turn(&mut self) {
@@ -754,14 +895,14 @@ mod tests {
             .observe_text(r#"[/r]<tool_call>{"name":"read","arguments":{}}</tool_call>"#)
             .unwrap();
         assert!(
-            matches!(observer.finish("EOS").unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls.len()==1 && calls[0].name=="read")
+            matches!(observer.finish("EOS", None).unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls.len()==1 && calls[0].name=="read")
         );
         observer.restore(checkpoint);
         observer
             .observe_text(r#"[/r]<tool_call>{"name":"write","arguments":{}}</tool_call>"#)
             .unwrap();
         assert!(
-            matches!(observer.finish("EOS").unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls.len()==1 && calls[0].name=="write")
+            matches!(observer.finish("EOS", None).unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls.len()==1 && calls[0].name=="write")
         );
         observer.abort_turn();
         assert!(observer.committed_calls().is_empty());
@@ -771,7 +912,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            matches!(observer.finish("retry EOS").unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls.len()==1 && calls[0].name=="retry")
+            matches!(observer.finish("retry EOS", None).unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls.len()==1 && calls[0].name=="retry")
         );
     }
 
@@ -781,7 +922,7 @@ mod tests {
             projected_observer(r#"A[r]thought[/r]<tool_call>{"name":"read","arguments":{"#);
         observer.observe_text("}}</tool_call>").unwrap();
         assert!(
-            matches!(observer.finish("EOS").unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls.len()==1 && calls[0].name=="read")
+            matches!(observer.finish("EOS", None).unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls.len()==1 && calls[0].name=="read")
         );
         let tokenizer = Tokenizer::from_file(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -826,7 +967,7 @@ mod tests {
         );
         observer.observe_tokens(&tokenizer, &[22]).unwrap();
         assert!(
-            matches!(observer.finish("EOS").unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls.len()==1 && calls[0].name=="weather")
+            matches!(observer.finish("EOS", None).unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls.len()==1 && calls[0].name=="weather")
         );
     }
 
@@ -834,7 +975,7 @@ mod tests {
     fn projected_tool_observer_preserves_required_field_and_buffer_error_causes() {
         let mut observer = projected_observer("A[r]thought");
         observer.observe_text("x").unwrap();
-        let error = observer.finish("EOS").unwrap_err();
+        let error = observer.finish("EOS", None).unwrap_err();
         assert!(format!("{error:#}").contains("required field"), "{error:#}");
         let mut observer = projected_observer("A[r]thought");
         observer.begin_turn();
@@ -846,7 +987,7 @@ mod tests {
             .observe_text(r#"retry[/r]<tool_call>{"name":"retry","arguments":{}}</tool_call>"#)
             .unwrap();
         assert!(
-            matches!(observer.finish("retry EOS").unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls[0].name=="retry")
+            matches!(observer.finish("retry EOS", None).unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls[0].name=="retry")
         );
     }
 
@@ -931,13 +1072,13 @@ mod tests {
                     let checkpoint = observer.checkpoint();
                     observer.observe_tokens(&tokenizer, &[5]).unwrap();
                     assert!(
-                        matches!(observer.finish("EOS").unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls[0].name=="weather")
+                        matches!(observer.finish("EOS", None).unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls[0].name=="weather")
                     );
                     observer.restore(checkpoint);
                     observer.observe_tokens(&tokenizer, &[5]).unwrap();
                 }
                 assert!(
-                    matches!(observer.finish("EOS").unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls.len()==1 && calls[0].name=="weather")
+                    matches!(observer.finish("EOS", None).unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls.len()==1 && calls[0].name=="weather")
                 );
             }
         }
@@ -1049,7 +1190,7 @@ mod tests {
             StagedOutputObservation::Continue
         );
         assert!(matches!(
-            observer.finish("semantic commit"),
+            observer.finish("semantic commit", None),
             Err(StagedOutputObservationError::Incomplete { .. })
         ));
     }
@@ -1071,7 +1212,7 @@ mod tests {
         assert_eq!(calls[0].name, "read");
         assert!(observer.stop_reason().is_none());
         assert!(matches!(
-            observer.finish("EOS boundary").unwrap(),
+            observer.finish("EOS boundary", None).unwrap(),
             StagedOutputObservation::TerminalComplete(ref calls) if calls.len() == 1
         ));
         assert_eq!(
@@ -1096,7 +1237,7 @@ mod tests {
         };
         assert_eq!(calls.len(), 2);
         assert!(matches!(
-            observer.finish("semantic commit").unwrap(),
+            observer.finish("semantic commit", None).unwrap(),
             StagedOutputObservation::TerminalComplete(ref calls) if calls.len() == 2
         ));
     }
@@ -1191,7 +1332,7 @@ mod tests {
             StagedOutputObservation::Continue
         );
         assert!(matches!(
-            required.finish("semantic commit"),
+            required.finish("semantic commit", None),
             Err(StagedOutputObservationError::Policy { ref reason, .. })
                 if reason.contains("at least one was required")
         ));
@@ -1207,7 +1348,7 @@ mod tests {
             .observe_text(r#"<tool_call>{"name":"calendar","arguments":{}}</tool_call>"#)
             .unwrap();
         assert!(matches!(
-            specific.finish("semantic commit"),
+            specific.finish("semantic commit", None),
             Err(StagedOutputObservationError::Policy { ref reason, .. })
                 if reason.contains("weather") && reason.contains("calendar")
         ));
@@ -1218,7 +1359,7 @@ mod tests {
             Default::default(),
         );
         auto.observe_text("ordinary assistant text").unwrap();
-        assert!(auto.finish("semantic commit").is_ok());
+        assert!(auto.finish("semantic commit", None).is_ok());
     }
 
     #[test]
@@ -1286,7 +1427,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            observer.finish("committed EOS").unwrap(),
+            observer.finish("committed EOS", None).unwrap(),
             StagedOutputObservation::TerminalComplete(ref calls)
                 if calls.iter().map(|call| call.name.as_str()).eq(["read", "write"])
         ));
@@ -1309,7 +1450,7 @@ mod tests {
             .observe_text("<|tools_prefix|>[{\"read_more\":{\"x\":")
             .unwrap();
         assert!(matches!(
-            observer.finish("failed provisional turn"),
+            observer.finish("failed provisional turn", None),
             Err(StagedOutputObservationError::Incomplete { .. })
         ));
         observer.abort_turn();
@@ -1322,7 +1463,8 @@ mod tests {
         ] {
             observer.observe_text(chunk).unwrap();
         }
-        let StagedOutputObservation::TerminalComplete(calls) = observer.finish("EOS").unwrap()
+        let StagedOutputObservation::TerminalComplete(calls) =
+            observer.finish("EOS", None).unwrap()
         else {
             panic!("EOS did not admit complete function-key sequence")
         };
@@ -1348,7 +1490,7 @@ mod tests {
             );
             observer.observe_text("ordinary response").unwrap();
             assert!(matches!(
-                observer.finish("EOS"),
+                observer.finish("EOS", None),
                 Err(StagedOutputObservationError::Policy { .. })
             ));
         }
@@ -1363,7 +1505,7 @@ mod tests {
             .observe_text("<|tools_prefix|>[{\"read\":{}}]")
             .unwrap();
         assert!(matches!(
-            observer.finish("EOS"),
+            observer.finish("EOS", None),
             Err(StagedOutputObservationError::Policy { .. })
         ));
         let mut observer = ToolCallStagedOutputObserver::new(
@@ -1373,7 +1515,7 @@ mod tests {
         );
         observer.observe_text("ordinary response").unwrap();
         assert_eq!(
-            observer.finish("EOS").unwrap(),
+            observer.finish("EOS", None).unwrap(),
             StagedOutputObservation::Continue
         );
     }
@@ -1424,7 +1566,7 @@ mod tests {
             .observe_text("before<|tools_prefix|>[{\"read_more\":{\"x\":2}}]<|tools_suffix|>after")
             .unwrap();
         assert!(
-            matches!(observer.finish("semantic commit").unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls.len()==1 && calls[0].name=="read_more")
+            matches!(observer.finish("semantic commit", None).unwrap(), StagedOutputObservation::TerminalComplete(ref calls) if calls.len()==1 && calls[0].name=="read_more")
         );
         observer.commit_turn();
     }
@@ -1549,7 +1691,7 @@ mod tests {
         .unwrap();
         compiled.observe_text("ordinary response").unwrap();
         assert_eq!(
-            compiled.finish("EOS").unwrap(),
+            compiled.finish("EOS", None).unwrap(),
             StagedOutputObservation::Continue
         );
         compiled.begin_turn();

@@ -311,6 +311,7 @@ impl DecoderState {
 
 #[derive(Clone, Copy)]
 enum Normalization {
+    ProtocolOnly,
     CanonicalXml,
     Json,
     Literal,
@@ -320,7 +321,7 @@ impl Normalization {
         match self {
             Self::CanonicalXml => Ok(LogicalPrefix::CanonicalXml(text.to_owned())),
             Self::Json => JsonPrefix::parse(text).map(LogicalPrefix::Json),
-            Self::Literal => Ok(LogicalPrefix::Literal(text.to_owned())),
+            Self::Literal | Self::ProtocolOnly => Ok(LogicalPrefix::Literal(text.to_owned())),
         }
     }
 }
@@ -589,6 +590,27 @@ impl ContentConstraint {
             tokens,
         )
     }
+    /// Free final text still has canonical framing and real argument schemas.
+    /// Preview validates those semantics without cloning all visible text into
+    /// a second grammar string for every sampled vocabulary candidate.
+    pub(crate) fn channel_protocol(
+        tokenizer: &Tokenizer,
+        projection_kind: ProjectionKind,
+        prefix: &str,
+        max_bytes: usize,
+        tokens: ConstraintTokens,
+    ) -> anyhow::Result<Self> {
+        Self::new(
+            tokenizer,
+            GrammarByteCursor::regex("(?s:.*)", max_bytes)?,
+            Normalization::ProtocolOnly,
+            projection_kind,
+            prefix,
+            max_bytes,
+            tokens,
+        )
+    }
+
     pub(crate) fn raw_json_schema(
         tokenizer: &Tokenizer,
         schema: &serde_json::Value,
@@ -914,6 +936,11 @@ impl ContentConstraint {
         terminal: bool,
         normalization: Normalization,
     ) -> anyhow::Result<bool> {
+        if matches!(normalization, Normalization::ProtocolOnly) {
+            // TextView was created through the canonical parser preview, which
+            // already checked channel order and every active argument root.
+            return Ok(true);
+        }
         let published = view.content(terminal);
         if projection_extension(&published, base_raw, terminal, "content")?.is_none() {
             return Ok(true);
@@ -1958,8 +1985,11 @@ impl ContentConstraint {
 
     fn admit_preview(result: anyhow::Result<bool>) -> anyhow::Result<bool> {
         match result {
+            Err(error) if crate::decoded_text_control::decoded_text_resource_limit(&error) => Err(error),
             Err(error)
-                if error.is::<crate::strip_domain::UndefinedStripBoundary>()
+                if error.is::<crate::channel_xml::InvalidChannelArguments>()
+                    || matches!(error.downcast_ref::<onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlError>(), Some(onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlError::Malformed(_)))
+                    || error.is::<crate::strip_domain::UndefinedStripBoundary>()
                     || error.is::<std::str::Utf8Error>()
                     || error.is::<IncompleteResponseUtf8>()
                     || error.is::<MissingResponseField>()
@@ -2320,6 +2350,7 @@ impl Constraint for ContentConstraint {
     }
     fn name(&self) -> &str {
         match self.normalization {
+            Normalization::ProtocolOnly => "channel_protocol_constraint",
             Normalization::Json => "json_constraint",
             Normalization::Literal => "response_grammar_constraint",
             Normalization::CanonicalXml => "xml_tool_constraint",

@@ -312,6 +312,9 @@ pub struct RerankingSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RealtimeSpec {
+    /// Text framing required by a declared channel protocol. No text guessing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_framing: Option<RealtimeTextFraming>,
     pub default_mode: RealtimeMode,
     /// Jinja context: operation, text, call_id and the complete session settings.
     #[serde(default)]
@@ -325,6 +328,16 @@ pub struct RealtimeSpec {
     pub input_frame_samples: usize,
     pub output_sample_rate_hz: Option<u32>,
     pub inputs: RealtimeInputs,
+}
+
+/// Source of the assistant-channel prefix for native realtime text output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RealtimeTextFraming {
+    /// Every generated response contains its actual assistant opener.
+    CompleteDocument,
+    /// The exact rendered response_start prompt seeds the generated suffix.
+    ResponsePrompt,
 }
 
 #[derive(

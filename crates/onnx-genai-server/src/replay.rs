@@ -137,6 +137,7 @@ pub(crate) struct ReplayRegistry {
     max_streams: usize,
     buffer_bytes: usize,
     reaper_started: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
     shared_readers: Arc<Semaphore>,
 }
 impl ReplayRegistry {
@@ -147,10 +148,16 @@ impl ReplayRegistry {
             max_streams,
             buffer_bytes,
             reaper_started: Arc::new(AtomicBool::new(false)),
+            stopping: Arc::new(AtomicBool::new(false)),
             shared_readers: Arc::new(Semaphore::new(capacity)),
         })
     }
     fn begin(&self, id: &str) -> Result<(Arc<Replay>, ReaderAdmission), ApiError> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(ApiError::unavailable(
+                crate::shutdown::ServerStopping.to_string(),
+            ));
+        }
         validate_id(id)?;
         // Both permits belong to the fresh entry before it becomes visible.
         // A failed reservation must not evict history or cancel an old producer.
@@ -158,6 +165,11 @@ impl ReplayRegistry {
         let reader_admission = replay.admit_reader()?;
         self.start_reaper();
         let mut entries = self.entries.lock().map_err(|_| replay_lock_error())?;
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(ApiError::unavailable(
+                crate::shutdown::ServerStopping.to_string(),
+            ));
+        }
         entries.retain(|_, entry| !entry.expired());
         if !entries.contains_key(id) && entries.len() >= self.max_streams {
             let oldest = entries
@@ -189,6 +201,20 @@ impl ReplayRegistry {
     #[cfg(test)]
     fn begin_without_reader(&self, id: &str) -> Result<Arc<Replay>, ApiError> {
         self.begin(id).map(|(replay, _unused_reader)| replay)
+    }
+    pub(crate) fn shutdown(&self) {
+        let entries = {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.stopping.store(true, Ordering::Release);
+            std::mem::take(&mut *entries)
+        };
+        self.shared_readers.close();
+        for entry in entries.into_values() {
+            entry.cancel();
+        }
     }
     fn start_reaper(&self) {
         if self.reaper_started.swap(true, Ordering::AcqRel) {
@@ -1058,5 +1084,42 @@ mod tests {
             registry.get("chat").err().unwrap().status,
             StatusCode::NOT_FOUND
         );
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    #[tokio::test]
+    async fn shutdown_wakes_retained_pending_reader_and_refuses_new_replay() {
+        let registry = ReplayRegistry::new(2, 4096).unwrap();
+        let (entry, reader) = registry.begin("shutdown-live-reader").unwrap();
+        let body = reader_body_admitted(entry.clone(), ByteOffset(0), reader).unwrap();
+        let waiting = tokio::spawn(async move { axum::body::to_bytes(body, 4096).await.unwrap() });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        registry.shutdown();
+        let bytes = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            bytes.is_empty(),
+            "shutdown must not fabricate successful SSE DONE"
+        );
+        assert!(
+            *entry.cancelled.borrow(),
+            "retained reader keeps the actual cancellation owner alive"
+        );
+        assert_eq!(
+            registry
+                .begin("after-stop")
+                .err()
+                .unwrap()
+                .into_response()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        registry.shutdown();
     }
 }

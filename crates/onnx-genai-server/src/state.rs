@@ -907,6 +907,27 @@ fn load_prompt_contracts(roots: &[&Path]) -> anyhow::Result<LoadedPromptContract
     })
 }
 
+fn bind_channel_prompt_contract(
+    mut contracts: LoadedPromptContracts,
+    protocol: Option<onnx_genai_metadata::ToolProtocol>,
+) -> anyhow::Result<LoadedPromptContracts> {
+    if protocol != Some(onnx_genai_metadata::ToolProtocol::ChannelXmlV1) {
+        return Ok(contracts);
+    }
+    // Chat admission requires its actual chat template separately. A native
+    // realtime profile can instead declare its own explicit text framing.
+    let canonical = response_template::ResponseTemplate::channel_xml()?;
+    anyhow::ensure!(
+        contracts
+            .response_template
+            .as_ref()
+            .is_none_or(|declared| declared == &canonical),
+        "channel-xml@v1 conflicts with the declared response_template; remove the conflicting template or use the protocol's canonical analysis/final channel boundaries"
+    );
+    contracts.response_template = Some(canonical);
+    Ok(contracts)
+}
+
 fn load_model_max_context(metadata_path: Option<&Path>) -> anyhow::Result<Option<usize>> {
     let Some(metadata_path) = metadata_path else {
         return Ok(None);
@@ -1194,6 +1215,10 @@ fn build_selected_handle(
     validate_preset_context(spec, model_max_context)?;
     let (tool_protocol, tool_protocol_metadata_path) =
         load_tool_protocol(model_directory.metadata_path.as_deref())?;
+    let prompt_contracts = bind_channel_prompt_contract(
+        prompt_contracts,
+        tool_protocol.as_ref().map(|protocol| protocol.parsed()),
+    )?;
     let tokenizer = match &prepared {
         Some(prepared) => prepared.tokenizer()?,
         None => model_directory
@@ -1343,6 +1368,10 @@ fn build_pipeline_handle(
     let metadata_path = onnx_genai_metadata::find_metadata_path(model_dir);
     let (tool_protocol, tool_protocol_metadata_path) =
         resolve_tool_protocol(directory.metadata.as_ref(), metadata_path.as_deref())?;
+    let prompt_contracts = bind_channel_prompt_contract(
+        prompt_contracts,
+        tool_protocol.as_ref().map(|protocol| protocol.parsed()),
+    )?;
     let tokenizer_asset = crate::multimodal::tokenizer_asset(model_dir, &directory)?;
     let tokenizer = tokenizer_asset
         .load()
@@ -1638,6 +1667,51 @@ mod authority_tests {
 #[cfg(test)]
 mod prompt_contract_tests {
     use super::*;
+    #[test]
+    fn declared_channel_protocol_binds_canonical_response_fields_and_rejects_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let protocol = Some(onnx_genai_metadata::ToolProtocol::ChannelXmlV1);
+        let realtime_only =
+            bind_channel_prompt_contract(load_prompt_contracts(&[dir.path()]).unwrap(), protocol)
+                .unwrap();
+        assert!(realtime_only.chat_template.is_none());
+        assert_eq!(
+            realtime_only.response_template.unwrap(),
+            response_template::ResponseTemplate::channel_xml().unwrap()
+        );
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ messages[0].content }}",
+        )
+        .unwrap();
+        let contracts =
+            bind_channel_prompt_contract(load_prompt_contracts(&[dir.path()]).unwrap(), protocol)
+                .unwrap();
+        assert_eq!(
+            contracts.response_template.unwrap(),
+            response_template::ResponseTemplate::channel_xml().unwrap()
+        );
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::json!({
+                "response_template":{"start_anchor":"other","fields":{"content":{"optional":true}}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let error =
+            bind_channel_prompt_contract(load_prompt_contracts(&[dir.path()]).unwrap(), protocol)
+                .err()
+                .unwrap();
+        assert!(error.to_string().contains("conflicts"), "{error:#}");
+        let ordinary =
+            bind_channel_prompt_contract(load_prompt_contracts(&[dir.path()]).unwrap(), None)
+                .unwrap();
+        assert_ne!(
+            ordinary.response_template.unwrap(),
+            response_template::ResponseTemplate::channel_xml().unwrap()
+        );
+    }
     #[test]
     fn absent_contracts_remain_absent_and_literal_channels_are_loaded() {
         let dir = tempfile::tempdir().unwrap();

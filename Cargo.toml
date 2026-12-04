@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/onnx-genai-minijinja",
+    "crates/onnx-genai-minijinja-contrib",
     "vendor/llguidance",
     "xtask",
     "crates/onnx-genai",
@@ -199,6 +201,8 @@ uninlined_format_args = "warn"
 chunks_exact_to_as_chunks = "allow"
 
 [workspace.dependencies]
+minijinja = { package = "onnx-genai-minijinja", path = "crates/onnx-genai-minijinja", version = "=0.1.0-dev.6" }
+minijinja-contrib = { package = "onnx-genai-minijinja-contrib", path = "crates/onnx-genai-minijinja-contrib", version = "=0.1.0-dev.6" }
 onnx-genai-llguidance = { path = "vendor/llguidance", version = "=0.1.0-dev.6" }
 # Internal crates
 onnx-genai = { path = "crates/onnx-genai", version = "=0.1.0-dev.6" }

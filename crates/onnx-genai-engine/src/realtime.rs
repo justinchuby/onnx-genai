@@ -266,7 +266,30 @@ impl RealtimeSession<'_> {
         &mut self,
         constraint: Option<crate::GenerateConstraint>,
     ) -> anyhow::Result<()> {
-        let grammar = if let Some(constraint) = constraint {
+        self.install_text_contract(constraint, None, crate::ToolCallPolicy::Disabled)
+    }
+
+    /// Install the actual seeded channel projection and offered parameter graph.
+    /// The same logical cursor drives native token masks and completion checks.
+    pub fn set_channel_contract(
+        &mut self,
+        projection: crate::response_template::ResponseProjection,
+        policy: crate::ToolCallPolicy,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            projection.channel_xml_options().is_some(),
+            "realtime channel contract requires an explicit channel-xml projection"
+        );
+        self.install_text_contract(None, Some(projection), policy)
+    }
+
+    fn install_text_contract(
+        &mut self,
+        constraint: Option<crate::GenerateConstraint>,
+        projection: Option<crate::response_template::ResponseProjection>,
+        policy: crate::ToolCallPolicy,
+    ) -> anyhow::Result<()> {
+        let grammar = if constraint.is_some() || projection.is_some() {
             ensure!(
                 self.contract.spec().inputs.token_mask.is_some(),
                 "realtime constrained sampling requires profiles.{}.realtime.inputs.token_mask; export a workflow that masks native logits before selecting one text token per quantum",
@@ -295,7 +318,8 @@ impl RealtimeSession<'_> {
             let mut options = GenerateOptions {
                 max_new_tokens: usize::MAX,
                 greedy: true,
-                constraint: Some(constraint),
+                constraint,
+                response_projection: projection,
                 eos_token_id: endings.first().copied(),
                 eos_token_ids: endings.clone(),
                 ..self.text_resources.options()
@@ -328,7 +352,7 @@ impl RealtimeSession<'_> {
             )?;
             if let Some(execution) = &text_execution {
                 execution
-                    .prepare_tool_catalog(&options, &crate::ToolCallPolicy::Disabled)
+                    .prepare_tool_catalog(&options, &policy)
                     .map_err(crate::ProcessorConfigurationError::classify)?;
             }
             let decoder = crate::publication_decoder::PreparedPublicationDecoder::prepare(
@@ -372,50 +396,72 @@ impl RealtimeSession<'_> {
                     .with_sampling_vocabulary(vocabulary)?,
                 )
             };
-            let logical = match options.constraint.as_ref() {
-                Some(crate::GenerateConstraint::LarkCatalog {
-                    spelling, prefix, ..
-                }) => {
-                    let execution = text_execution
-                        .as_ref()
-                        .context("realtime catalog lost its actual request execution owner")?;
-                    let catalog = execution.prepared_tool_catalog()?;
-                    Some(
-                        crate::response_constraint::ContentConstraint::prepared_catalog(
-                            tokenizer,
-                            catalog.wire_view(options.max_constraint_bytes)?,
-                            *spelling,
-                            crate::text_projection::ProjectionKind::Plain,
-                            prefix,
-                            options.max_constraint_bytes,
-                            crate::response_constraint::ConstraintTokens::decoded(
-                                endings.clone(),
-                                &options.effective_preserved_tokens(),
-                                decoder.clone(),
-                                options.max_new_tokens,
-                            )
-                            .with_search_workspace(options.max_decoder_workspace_bytes)?
-                            .with_sampling_vocabulary(vocabulary)?,
-                        )?,
-                    )
+            let logical = if let Some(projection) = options.response_projection.as_ref() {
+                Some(
+                    crate::response_constraint::ContentConstraint::channel_protocol(
+                        tokenizer,
+                        crate::text_projection::ProjectionKind::Declared(
+                            projection.template().clone(),
+                            projection.prepared().cloned(),
+                        ),
+                        projection.prefix(),
+                        options.max_constraint_bytes,
+                        crate::response_constraint::ConstraintTokens::decoded(
+                            endings.clone(),
+                            &options.effective_preserved_tokens(),
+                            decoder.clone(),
+                            options.max_new_tokens,
+                        )
+                        .with_search_workspace(options.max_decoder_workspace_bytes)?
+                        .with_sampling_vocabulary(vocabulary)?,
+                    )?,
+                )
+            } else {
+                match options.constraint.as_ref() {
+                    Some(crate::GenerateConstraint::LarkCatalog {
+                        spelling, prefix, ..
+                    }) => {
+                        let execution = text_execution
+                            .as_ref()
+                            .context("realtime catalog lost its actual request execution owner")?;
+                        let catalog = execution.prepared_tool_catalog()?;
+                        Some(
+                            crate::response_constraint::ContentConstraint::prepared_catalog(
+                                tokenizer,
+                                catalog.wire_view(options.max_constraint_bytes)?,
+                                *spelling,
+                                crate::text_projection::ProjectionKind::Plain,
+                                prefix,
+                                options.max_constraint_bytes,
+                                crate::response_constraint::ConstraintTokens::decoded(
+                                    endings.clone(),
+                                    &options.effective_preserved_tokens(),
+                                    decoder.clone(),
+                                    options.max_new_tokens,
+                                )
+                                .with_search_workspace(options.max_decoder_workspace_bytes)?
+                                .with_sampling_vocabulary(vocabulary)?,
+                            )?,
+                        )
+                    }
+                    Some(crate::GenerateConstraint::Regex { pattern, prefix }) => Some(text(
+                        &crate::config::TextGrammar::Regex(pattern.clone()),
+                        prefix,
+                    )?),
+                    Some(crate::GenerateConstraint::Lark { grammar, prefix }) => Some(text(
+                        &crate::config::TextGrammar::Lark(grammar.clone()),
+                        prefix,
+                    )?),
+                    Some(crate::GenerateConstraint::Json { prefix }) => {
+                        Some(json(&serde_json::Value::Bool(true), prefix)?)
+                    }
+                    Some(crate::GenerateConstraint::JsonSchema { schema, prefix }) => Some(json(
+                        &serde_json::from_str(schema)
+                            .context("parse realtime JSON Schema constraint")?,
+                        prefix,
+                    )?),
+                    _ => None,
                 }
-                Some(crate::GenerateConstraint::Regex { pattern, prefix }) => Some(text(
-                    &crate::config::TextGrammar::Regex(pattern.clone()),
-                    prefix,
-                )?),
-                Some(crate::GenerateConstraint::Lark { grammar, prefix }) => Some(text(
-                    &crate::config::TextGrammar::Lark(grammar.clone()),
-                    prefix,
-                )?),
-                Some(crate::GenerateConstraint::Json { prefix }) => {
-                    Some(json(&serde_json::Value::Bool(true), prefix)?)
-                }
-                Some(crate::GenerateConstraint::JsonSchema { schema, prefix }) => Some(json(
-                    &serde_json::from_str(schema)
-                        .context("parse realtime JSON Schema constraint")?,
-                    prefix,
-                )?),
-                _ => None,
             }
             .map(Box::new);
             let constraint = if let Some(constraint) = logical {

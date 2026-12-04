@@ -1,0 +1,67 @@
+{
+  "crate": "minijinja-contrib",
+  "version": "3.1.0",
+  "source": "https://crates.io/api/v1/crates/minijinja-contrib/3.1.0/download",
+  "sha256": "64b62a39daf92d02b89f7888ab57f08d15d22dab862e5c95353253f91e9344f0",
+  "upstream_file_sha256": {
+    ".cargo_vcs_info.json": "edd442ee0be037172dffe25c709d02052f6c6fc667ccfaa25940a185095287d5",
+    "Cargo.lock": "5db42a92b78824be9b1afe69e2af6089bc61f8e40224404cb312065d8c5211aa",
+    "Cargo.toml": "90bd55a20cc2108b42a78ab6c6fba578cd16ca858210cec759ea39478ff9b4fe",
+    "Cargo.toml.orig": "663968b4cdb44ac3ad5c102f2df4eaf8239cacf7ddaac2979d8314f3805dbefc",
+    "LICENSE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+    "README.md": "fd00bd066fa994c749efa9745cdff1b388d0d7b4b63ad5d37c446b3347a630aa",
+    "doc-header.html": "3c1fea930b377f7fba200a10cd01e3648b39cba7b3e9818ad0f553b1bd4546df",
+    "src/filters/datetime.rs": "eb5a1ec1a74eaaf8ab2bd88323449246d2586bda7a199071438b9591736303b8",
+    "src/filters/mod.rs": "776537d8205ef243a4fc64bf28bb64c0583f3de23bdad9df03f23b1ea885f335",
+    "src/globals.rs": "b2c72fcaf2cf73b30ec257848206ba0bacdaee43a25c8123fd9cac76abb7f9c8",
+    "src/html_entities.rs": "6c58c3d2b5b6667a0e0f052ff250b124fbd0fffda472c0bf77987a88010fb8d3",
+    "src/lib.rs": "6e888f4ead3adcd116d9eb32bcf6011194fc8a39f2acc6ee066a2dfec9444268",
+    "src/pycompat.rs": "2585b75749627bc113e6a611b97303340c0af4feea1530ac9220ee4a2ba3b128",
+    "src/rand.rs": "01aa5be3135216343c021c1f203836e8378e43d754eef1dcea2fb06ef7e17066",
+    "tests/datetime.rs": "f0c2fa0440640a6e1429afdd8882fc33c2dccb62a5b782a953d1ad68af7304cc",
+    "tests/filters.rs": "5323f6a87eec0e6b75d2ba0f7a03f79617f0853a2bf09cdf819e982042709bb0",
+    "tests/globals.rs": "761e2b2d026c153a66c6a4478755e959ce3b863b2896ad6307e3d97749c437f4",
+    "tests/pycompat.rs": "b5c10b3f8dec260d0e492849243a889468ec6d43afe128cd6dc967aa5e2eb7a7",
+    "tests/str_format.rs": "f31ba33b188ff250c9d5f41a4776473604e1c1d6dceb8bbcf07c48bf231ed35b"
+  },
+  "upstream_file_locations": {
+    ".cargo_vcs_info.json": "UPSTREAM-VCS.json",
+    "Cargo.lock": "UPSTREAM-Cargo.lock",
+    "Cargo.toml": "UPSTREAM-Cargo.toml",
+    "Cargo.toml.orig": "UPSTREAM-Cargo.source.toml"
+  },
+  "modified_files": [],
+  "patched_file_sha256": {},
+  "maintained_package": {
+    "name": "onnx-genai-minijinja-contrib",
+    "version": "0.1.0-dev.6",
+    "rust_lib": "minijinja_contrib",
+    "features_preserved": true,
+    "edition_preserved": "2021",
+    "license_preserved": "Apache-2.0",
+    "packaging_build_script": "build.rs"
+  },
+  "maintained_file_sha256": {
+    "Cargo.toml": "542c092889fd0fa4986d4b930c87ab55362712ed77410d22f605cf104f477fd8",
+    "NXRT-PATCHES.md": "ee4d4d9e5a13c0c854a5a30f542ac177fcf5c7fa76e1b9014980972dfcfb1252",
+    "build.rs": "7e6c67cba2af614f74dbef9c2996ae37de7543ca6240ee6f40bd95f12c24c03c",
+    "verify_distribution.py": "e1be52c795a1f8260f3061d1ed2dabb66c674a18a0f18c55e3ea15e6a1f85385",
+    "upstream/minijinja-contrib-3.1.0.crate": "64b62a39daf92d02b89f7888ab57f08d15d22dab862e5c95353253f91e9344f0"
+  },
+  "name": "minijinja-contrib",
+  "archive": "upstream/minijinja-contrib-3.1.0.crate",
+  "source_files": {
+    "src/filters/datetime.rs": "eb5a1ec1a74eaaf8ab2bd88323449246d2586bda7a199071438b9591736303b8",
+    "src/filters/mod.rs": "776537d8205ef243a4fc64bf28bb64c0583f3de23bdad9df03f23b1ea885f335",
+    "src/globals.rs": "b2c72fcaf2cf73b30ec257848206ba0bacdaee43a25c8123fd9cac76abb7f9c8",
+    "src/html_entities.rs": "6c58c3d2b5b6667a0e0f052ff250b124fbd0fffda472c0bf77987a88010fb8d3",
+    "src/lib.rs": "6e888f4ead3adcd116d9eb32bcf6011194fc8a39f2acc6ee066a2dfec9444268",
+    "src/pycompat.rs": "2585b75749627bc113e6a611b97303340c0af4feea1530ac9220ee4a2ba3b128",
+    "src/rand.rs": "01aa5be3135216343c021c1f203836e8378e43d754eef1dcea2fb06ef7e17066",
+    "tests/datetime.rs": "f0c2fa0440640a6e1429afdd8882fc33c2dccb62a5b782a953d1ad68af7304cc",
+    "tests/filters.rs": "5323f6a87eec0e6b75d2ba0f7a03f79617f0853a2bf09cdf819e982042709bb0",
+    "tests/globals.rs": "761e2b2d026c153a66c6a4478755e959ce3b863b2896ad6307e3d97749c437f4",
+    "tests/pycompat.rs": "b5c10b3f8dec260d0e492849243a889468ec6d43afe128cd6dc967aa5e2eb7a7",
+    "tests/str_format.rs": "f31ba33b188ff250c9d5f41a4776473604e1c1d6dceb8bbcf07c48bf231ed35b"
+  }
+}

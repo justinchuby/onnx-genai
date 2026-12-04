@@ -23,6 +23,10 @@ impl PromptOperation {
         }
     }
 }
+pub(super) struct PreparedPrompt {
+    pub(super) text: String,
+    pub(super) tokens: Vec<u32>,
+}
 pub(super) struct Conditioning {
     template: ChatTemplate,
     limits: TemplateLimits,
@@ -49,6 +53,19 @@ impl Conditioning {
         text: &str,
         call_id: Option<&str>,
     ) -> anyhow::Result<Vec<u32>> {
+        Ok(self
+            .prepare(tokenizer, contract, settings, operation, text, call_id)?
+            .tokens)
+    }
+    pub(super) fn prepare(
+        &self,
+        tokenizer: &Tokenizer,
+        contract: &RealtimeContract,
+        settings: &SessionSettings,
+        operation: PromptOperation,
+        text: &str,
+        call_id: Option<&str>,
+    ) -> anyhow::Result<PreparedPrompt> {
         let kwargs: BTreeMap<_, _> = [
             ("operation".into(), json!(operation.name())),
             ("text".into(), json!(text)),
@@ -90,7 +107,10 @@ impl Conditioning {
             tokens.len(),
             self.max_tokens
         );
-        Ok(tokens)
+        Ok(PreparedPrompt {
+            text: rendered,
+            tokens,
+        })
     }
 }
 

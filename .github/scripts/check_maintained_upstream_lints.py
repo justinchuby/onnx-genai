@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run existing strict Clippy plus exact-source gates for four maintained forks."""
+"""Run existing strict Clippy plus exact-source gates for six explicit maintained forks."""
 from __future__ import annotations
 
 import argparse
@@ -16,7 +16,7 @@ import tomllib
 
 from maintained_lint import (
     Comparison, PACKAGES, ProvenanceError, stage_originals, digest,
-    records, require, workspace_context, source_inventory,
+    records, require, workspace_context, source_inventory, validate_minijinja_pair,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -304,6 +304,7 @@ def main():
         metadata_rows = [row for row in metadata_rows if "packages" in row and "workspace_members" in row]
         require(len(metadata_rows) == 1, "Cargo workspace metadata is absent or ambiguous")
         metadata = metadata_rows[0]
+        validate_minijinja_pair(metadata, ROOT)
         current_units = output / "current-units"
         current_units.mkdir()
         collection_env.update(RUSTC_WRAPPER=str(wrapper), NXRT_MAINTAINED_LINT_TRACE_DIR=str(current_units))
@@ -362,6 +363,7 @@ def main():
         rows = [json.loads(line) for line in baseline_metadata_log.read_text().splitlines() if line.startswith("{")]
         rows = [row for row in rows if "packages" in row and "workspace_members" in row]
         require(len(rows) == 1, "baseline workspace target graph is absent or ambiguous")
+        validate_minijinja_pair(rows[0], baseline)
         require(workspace_context(metadata, ROOT) == workspace_context(rows[0], baseline), "baseline manifest/dependency/target graph is not exactly the actual current workspace; keep this failure instead of assuming host/target feature roles")
         receipt["same_complete_workspace_graph"] = True
         baseline_log = run("original-same-workspace-context", cleaned, cwd=baseline, env=baseline_env)

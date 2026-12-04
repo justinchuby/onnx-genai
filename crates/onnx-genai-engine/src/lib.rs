@@ -49,6 +49,7 @@ mod channel_delivery_tests;
 pub use canonical_decode_bound::TokenTextFragments;
 mod generation_probabilities;
 pub use generation_probabilities::GenerationLogprobs;
+mod channel_xml;
 mod generation_payload;
 mod response_channels;
 pub use response_channels::{ChannelTextFragments, ResponseChannels};

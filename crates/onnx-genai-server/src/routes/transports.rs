@@ -537,17 +537,22 @@ async fn serve(
             .map_err(|err| ApiError::internal(format!("chat response conversion failed: {err}")))?;
         let body: Value = serde_json::from_slice(&bytes)
             .map_err(|err| ApiError::internal(format!("chat response JSON was invalid: {err}")))?;
-        return Ok(Json(buffered(&body, protocol)?).into_response());
+        return Ok(Json(buffered(&body, protocol, None)?).into_response());
     }
     Ok(stream_response(response, protocol, ping))
 }
-fn buffered(chat: &Value, protocol: Protocol) -> Result<Value, ApiError> {
+fn buffered(
+    chat: &Value,
+    protocol: Protocol,
+    admission: Option<&super::completions::FinalToolAdmission>,
+) -> Result<Value, ApiError> {
     let message = &chat["choices"][0]["message"];
     let usage = &chat["usage"];
     let calls = message["tool_calls"]
         .as_array()
         .cloned()
         .unwrap_or_default();
+    let incomplete = chat["choices"][0]["finish_reason"] == "length";
     let mut output = Vec::new();
     match protocol {
         Protocol::Responses => {
@@ -557,12 +562,13 @@ fn buffered(chat: &Value, protocol: Protocol) -> Result<Value, ApiError> {
             if let Some(text) = message["content"].as_str()
                 && !text.is_empty()
             {
-                output.push(json!({"id":format!("msg_{}",chat["id"].as_str().unwrap_or_default()),"type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":text,"annotations":[]}]}));
+                output.push(json!({"id":format!("msg_{}",chat["id"].as_str().unwrap_or_default()),"type":"message","status":if incomplete{"incomplete"}else{"completed"},"role":"assistant","content":[{"type":"output_text","text":text,"annotations":[]}]}));
             }
-            for call in calls {
-                output.push(json!({"id":format!("fc_{}",call["id"].as_str().unwrap_or_default()),"type":"function_call","call_id":call["id"],"name":call["function"]["name"],"arguments":call["function"]["arguments"],"status":"completed"}));
+            for (index, call) in calls.into_iter().enumerate() {
+                let committed =
+                    !incomplete || admission.is_none_or(|authority| authority.admits(&call, index));
+                output.push(json!({"id":format!("fc_{}",call["id"].as_str().unwrap_or_default()),"type":"function_call","call_id":call["id"],"name":call["function"]["name"],"arguments":call["function"]["arguments"],"status":if committed{"completed"}else{"incomplete"}}));
             }
-            let incomplete = chat["choices"][0]["finish_reason"] == "length";
             Ok(
                 json!({"id":format!("resp_{}",chat["id"].as_str().unwrap_or_default()),"object":"response","created_at":chat["created"],"model":chat["model"],
                 "status":if incomplete{"incomplete"}else{"completed"},"output":output,
@@ -581,15 +587,24 @@ fn buffered(chat: &Value, protocol: Protocol) -> Result<Value, ApiError> {
             }
             for call in &calls {
                 let args = call["function"]["arguments"].as_str().unwrap_or("{}");
-                let input: Value = serde_json::from_str(args).map_err(|err| {
-                    ApiError::internal(format!("committed tool arguments were invalid JSON: {err}"))
-                })?;
+                let input: Value = match serde_json::from_str(args) {
+                    Ok(input) => input,
+                    // Streaming may have published a provisional JSON prefix.
+                    // Preserve its deltas and max_tokens status; never fabricate
+                    // a completed input object or turn a lawful limit into 500.
+                    Err(_) if incomplete => continue,
+                    Err(err) => {
+                        return Err(ApiError::internal(format!(
+                            "committed tool arguments were invalid JSON: {err}"
+                        )));
+                    }
+                };
                 output.push(json!({"type":"tool_use","id":call["id"],"name":call["function"]["name"],"input":input}));
             }
-            let reason = if !calls.is_empty() {
-                "tool_use"
-            } else if chat["choices"][0]["finish_reason"] == "length" {
+            let reason = if incomplete {
                 "max_tokens"
+            } else if !calls.is_empty() {
+                "tool_use"
             } else if chat["choices"][0]["stop_sequence"].is_string() {
                 "stop_sequence"
             } else {
@@ -640,6 +655,7 @@ struct StreamEncoder {
     input_tokens: Option<usize>,
     open_block: Option<usize>,
     retained_bytes: usize,
+    admission: super::completions::FinalToolAdmission,
 }
 impl StreamEncoder {
     fn new(protocol: Protocol, input_tokens: Option<usize>) -> Self {
@@ -663,6 +679,7 @@ impl StreamEncoder {
             input_tokens,
             open_block: None,
             retained_bytes: 0,
+            admission: super::completions::FinalToolAdmission::default(),
         }
     }
     fn position(&mut self, key: String) -> usize {
@@ -858,7 +875,8 @@ impl StreamEncoder {
         if let Some(timings) = &self.final_timings {
             chat["timings"] = timings.clone();
         }
-        let mut final_value = buffered(&chat, self.protocol).map_err(|err| err.message)?;
+        let mut final_value =
+            buffered(&chat, self.protocol, Some(&self.admission)).map_err(|err| err.message)?;
         let field = match self.protocol {
             Protocol::Responses => "output",
             Protocol::Anthropic => "content",
@@ -902,7 +920,7 @@ impl StreamEncoder {
                     } else if item["type"] == "reasoning" {
                         events.push(self.event("response.reasoning_summary_text.done",json!({"output_index":index,"item_id":item["id"],"summary_index":0,"text":self.reasoning})));
                         events.push(self.event("response.reasoning_summary_part.done",json!({"output_index":index,"item_id":item["id"],"summary_index":0,"part":item["summary"][0]})));
-                    } else if item["type"] == "function_call" {
+                    } else if item["type"] == "function_call" && item["status"] == "completed" {
                         events.push(self.event("response.function_call_arguments.done",json!({"output_index":index,"item_id":item["id"],"arguments":item["arguments"]})));
                     }
                     events.push(self.event(
@@ -961,11 +979,17 @@ fn stream_response(
     protocol: Protocol,
     ping: crate::SsePingInterval,
 ) -> Response {
+    let admission = response
+        .extensions()
+        .get::<super::completions::FinalToolAdmission>()
+        .cloned()
+        .unwrap_or_default();
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
     tokio::spawn(async move {
         let mut source = response.into_body().into_data_stream();
         let mut pending = Vec::new();
         let mut encoder = StreamEncoder::new(protocol, None);
+        encoder.admission = admission;
         let mut completed = false;
         let outcome: Result<(), AdaptedStreamFailure> = async {
             loop {
@@ -1033,6 +1057,47 @@ fn stream_response(
 mod transport_tests {
     use super::*;
 
+    #[test]
+    fn length_keeps_provisional_tool_items_incomplete_and_never_fabricates_anthropic_input() {
+        for args in ["{\"v\":1}", "{\"v\":"] {
+            let chat = json!({"id":"test","created":1,"model":"fixture","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2},"choices":[{"finish_reason":"length","message":{"content":null,"tool_calls":[{"id":"real","type":"function","function":{"name":"lookup","arguments":args}}]}}]});
+            let uncommitted = super::super::completions::FinalToolAdmission::default();
+            let response = buffered(&chat, Protocol::Responses, Some(&uncommitted)).unwrap();
+            assert_eq!(response["status"], "incomplete");
+            assert_eq!(response["output"][0]["status"], "incomplete");
+            let message = buffered(&chat, Protocol::Anthropic, None).unwrap();
+            assert_eq!(message["stop_reason"], "max_tokens");
+            if args.ends_with('}') {
+                assert_eq!(message["content"][0]["input"], json!({"v":1}));
+            } else {
+                assert!(message["content"].as_array().unwrap().is_empty());
+            }
+            for protocol in [Protocol::Responses, Protocol::Anthropic] {
+                let mut encoder = StreamEncoder::new(protocol, None);
+                encoder.chunk(json!({"id":"test","created":1,"model":"fixture","choices":[{"delta":{"tool_calls":[{"index":0,"id":"real","type":"function","function":{"name":"lookup","arguments":args}}]}}]})).unwrap();
+                encoder.chunk(json!({"id":"test","choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})).unwrap();
+                let events = encoder.done().unwrap();
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| event.data["type"] == "response.function_call_arguments.done")
+                );
+                match protocol {
+                    Protocol::Responses => assert!(
+                        events
+                            .iter()
+                            .any(|event| event.data["type"] == "response.incomplete")
+                    ),
+                    Protocol::Anthropic => assert!(
+                        events
+                            .iter()
+                            .any(|event| event.data["type"] == "message_delta"
+                                && event.data["delta"]["stop_reason"] == "max_tokens")
+                    ),
+                }
+            }
+        }
+    }
     #[test]
     fn anthropic_disable_parallel_maps_one_canonical_count_policy_and_rejects_conflict() {
         for disabled in [true, false] {
@@ -1329,7 +1394,7 @@ mod transport_tests {
             if let Some(value) = &timings {
                 chat["timings"] = value.clone();
             }
-            let response = buffered(&chat, Protocol::Anthropic).unwrap();
+            let response = buffered(&chat, Protocol::Anthropic, None).unwrap();
             assert_eq!(
                 response.get("timings"),
                 timings.as_ref().filter(|value| !value.is_null())
@@ -1337,7 +1402,7 @@ mod transport_tests {
             assert_eq!(response["content"][0]["text"], "hello");
             assert_eq!(response["usage"]["output_tokens"], 4);
             assert!(
-                buffered(&chat, Protocol::Responses)
+                buffered(&chat, Protocol::Responses, None)
                     .unwrap()
                     .get("timings")
                     .is_none()

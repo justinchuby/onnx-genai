@@ -615,18 +615,21 @@ jobs:
       #
       # `workspace_test_packages.py verify` now fails if any tested package is
       # linted by nothing, so this list cannot silently fall behind again.
-      # Only the four maintained matcher/tokenizer forks may inherit an exact
+      # Only the six explicit maintained matcher/tokenizer/template forks may inherit an exact
       # original-source diagnostic. The wrapper first checks the full actual
       # graph, rejects every other warning, and retains literal -D warnings for
       # all non-maintained primaries. No global cap/allow is introduced.
       - name: Test maintained-source lint rejection boundaries
         run: python -m unittest discover -s .github/scripts -p test_maintained_lint.py
-      - name: Check maintained matcher and tokenizer source provenance
+      - name: Check maintained template source and distribution policies
+        run: python -m unittest discover -s scripts -p test_minijinja_distribution.py
+      - name: Check maintained matcher, tokenizer and template source provenance
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1
           --locked --all-targets
           -p onnx-genai-regex-automata -p onnx-genai-fancy-regex
           -p onnx-genai-tokenizers -p onnx-genai-toktrie-hf-tokenizers
+          -p onnx-genai-minijinja -p onnx-genai-minijinja-contrib
           -- -D warnings
       - name: Run clippy on all offline crates
         shell: bash

@@ -121,21 +121,79 @@ pub(crate) fn build_processor_chain(
     }
     append_output_observers(&mut chain, options);
 
-    if options.constraint.is_some() {
+    if options.constraint.is_some()
+        || options
+            .response_projection
+            .as_ref()
+            .is_some_and(|projection| projection.channel_xml_options().is_some())
+    {
         let tokenizer = tokenizer.context("constrained decoding requires a tokenizer")?;
+        // Free-form final text is still constrained by the canonical channel
+        // state machine and actual offered argument roots during every preview.
+        // No source grammar or extra resource issuer is attached to the request.
+        let mut framed_options;
+        let constraint_options = if options.constraint.is_none() {
+            framed_options = options.clone();
+            framed_options.constraint = Some(GenerateConstraint::Regex {
+                pattern: "(?s:.*)".into(),
+                prefix: String::new(),
+            });
+            &framed_options
+        } else {
+            options
+        };
         let CompiledConstraint {
             constraint: grammar,
             token_texts,
-        } = build_constraint(
-            options,
+        } = compile_constraint(
+            constraint_options,
             tokenizer,
             decoder.clone(),
             chain.allocation_scope(),
             vocabulary,
             text_execution.clone(),
+            options.constraint.is_none(),
         )?;
         chain.add(Box::new(ConstraintProcessor::new(
             grammar,
+            token_texts,
+            terminal_token_ids(options),
+        )));
+    }
+
+    if options
+        .response_projection
+        .as_ref()
+        .is_some_and(|projection| projection.channel_xml_options().is_some())
+        && matches!(
+            options.constraint,
+            Some(
+                GenerateConstraint::Gbnf { .. }
+                    | GenerateConstraint::RawLark { .. }
+                    | GenerateConstraint::LazyJsonSchema { .. }
+            )
+        )
+    {
+        let tokenizer = tokenizer.context("channel framing requires the actual tokenizer")?;
+        let mut framing = options.clone();
+        framing.constraint = Some(GenerateConstraint::Regex {
+            pattern: "(?s:.*)".into(),
+            prefix: String::new(),
+        });
+        let CompiledConstraint {
+            constraint,
+            token_texts,
+        } = compile_constraint(
+            &framing,
+            tokenizer,
+            decoder.clone(),
+            chain.allocation_scope(),
+            vocabulary,
+            text_execution.clone(),
+            true,
+        )?;
+        chain.add(Box::new(ConstraintProcessor::new(
+            constraint,
             token_texts,
             terminal_token_ids(options),
         )));
@@ -211,6 +269,26 @@ pub(crate) fn build_constraint(
     scope: &crate::ProcessorAllocationScope,
     vocabulary: Option<crate::pipeline::token_policy::SelectionVocabulary>,
     text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
+) -> anyhow::Result<CompiledConstraint> {
+    compile_constraint(
+        options,
+        tokenizer,
+        decoder,
+        scope,
+        vocabulary,
+        text_execution,
+        false,
+    )
+}
+
+fn compile_constraint(
+    options: &GenerateOptions,
+    tokenizer: &Tokenizer,
+    decoder: Option<std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
+    scope: &crate::ProcessorAllocationScope,
+    vocabulary: Option<crate::pipeline::token_policy::SelectionVocabulary>,
+    text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
+    protocol_only: bool,
 ) -> anyhow::Result<CompiledConstraint> {
     let text_execution = request_text_execution(text_execution, decoder.as_ref())?;
     let vocabulary = vocabulary.map_or_else(
@@ -397,6 +475,22 @@ pub(crate) fn build_constraint(
                 .with_sampling_vocabulary(vocabulary)?,
             )?)
         }
+        GenerateConstraint::Regex { prefix: plain, .. } if protocol_only => Box::new(
+            crate::response_constraint::ContentConstraint::channel_protocol(
+                tokenizer,
+                kind(),
+                &prefix(plain),
+                max_bytes,
+                crate::response_constraint::ConstraintTokens::decoded(
+                    endings(),
+                    &options.effective_preserved_tokens(),
+                    decoder.clone(),
+                    options.max_new_tokens,
+                )
+                .with_search_workspace(options.max_decoder_workspace_bytes)?
+                .with_sampling_vocabulary(vocabulary)?,
+            )?,
+        ),
         GenerateConstraint::Regex {
             pattern,
             prefix: plain,

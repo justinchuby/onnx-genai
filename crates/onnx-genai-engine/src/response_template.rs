@@ -487,6 +487,7 @@ pub struct ResponseProjection {
     prefix_output: PrefixOutput,
     expected_prefix: Option<String>,
     required_channel: Option<String>,
+    channel_xml: Option<onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlOptions>,
     prepared: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
 }
 impl PartialEq for ResponseProjection {
@@ -498,6 +499,7 @@ impl PartialEq for ResponseProjection {
             && self.prefix_output == other.prefix_output
             && self.expected_prefix == other.expected_prefix
             && self.required_channel == other.required_channel
+            && self.channel_xml == other.channel_xml
     }
 }
 impl Eq for ResponseProjection {}
@@ -524,9 +526,27 @@ impl ResponseProjection {
             prefix_output: PrefixOutput::Include,
             expected_prefix: None,
             required_channel: None,
+            channel_xml: None,
             prepared: None,
         })
     }
+    /// Resolve versioned channel framing from an explicitly selected protocol.
+    pub fn channel_xml(
+        prefix: String,
+        options: onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlOptions,
+        tokenizer: Option<&onnx_genai_ort::Tokenizer>,
+    ) -> anyhow::Result<Self> {
+        let template = ResponseTemplate::channel_xml()?;
+        let mut projection = Self::resolve(template, prefix, options.max_bytes, tokenizer)?;
+        projection.channel_xml = Some(options);
+        Ok(projection)
+    }
+    pub fn channel_xml_options(
+        &self,
+    ) -> Option<&onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlOptions> {
+        self.channel_xml.as_ref()
+    }
+
     /// Select whether rendered assistant prefill belongs to this publication.
     pub fn with_prefix_output(mut self, output: PrefixOutput) -> Self {
         self.prefix_output = output;
@@ -553,6 +573,7 @@ impl ResponseProjection {
         prepared: std::sync::Arc<crate::text_execution::PreparedTextExecution>,
     ) -> anyhow::Result<()> {
         prepared.validate_template(&self.template)?;
+        prepared.configure_channel_xml(self.channel_xml.clone())?;
         let framing = match tokenizer {
             Some(tokenizer) => TokenFraming::Model(
                 self.template
@@ -629,6 +650,22 @@ impl ResponseProjection {
     }
     pub fn max_bytes(&self) -> usize {
         self.max_bytes
+    }
+    pub(crate) fn channel_xml_cursor(
+        &self,
+    ) -> anyhow::Result<Option<onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlCursor>>
+    {
+        if self.channel_xml.is_none() {
+            return Ok(None);
+        }
+        let parser = ResponseParser::new(
+            self.prepared.clone(),
+            self.template.clone(),
+            &self.prefix,
+            self.prefix_output,
+            self.max_bytes,
+        )?;
+        Ok(parser.channel_xml)
     }
     pub(crate) fn project(&self, bytes: &[u8], terminal: bool) -> anyhow::Result<String> {
         let mut parser = ResponseParser::new(
@@ -743,6 +780,19 @@ fn boundary(
 }
 
 impl ResponseTemplate {
+    /// Canonical fields for the explicitly declared channel-xml@v1 protocol.
+    pub fn channel_xml() -> anyhow::Result<std::sync::Arc<Self>> {
+        use onnx_genai_metadata::tool_protocol::channel_xml as wire;
+        Self::compile(&serde_json::json!({
+            "start_anchor": wire::ASSISTANT_OPEN,
+            "preserved_tokens": ["<|im_start|>","<|im_end|>","<|channel_start|>","<|channel_end|>","<|content|>"],
+            "fields": {
+                "reasoning_content": {"open":wire::ANALYSIS_OPEN,"close":wire::CHANNEL_END,"optional":true,"content_args":{"strip":false}},
+                "content": {"open":wire::FINAL_OPEN,"close":wire::CHANNEL_END,"optional":true,"content_args":{"strip":false}}
+            }
+        }))
+    }
+
     /// Resolve the model's literal framing symbols once, independently of any
     /// caller's extra preserved tokens. Regex fragments may be declared explicitly.
     pub fn framing_tokens(
@@ -1273,6 +1323,8 @@ impl Utf8Tail {
 /// Request-local response classification and append-only text publication.
 /// Matching and field visibility are shared by engine and transport consumers.
 pub struct ResponseParser {
+    channel_xml: Option<onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlCursor>,
+    channel_restore_error: Option<onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlError>,
     matcher: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
     spec: std::sync::Arc<ResponseTemplate>,
     anchor_seen: bool,
@@ -1346,7 +1398,20 @@ impl ResponseParser {
             prefix.len() <= max_bytes,
             "response parser prefix exceeds the {max_bytes}-byte buffer budget; shorten the assistant prefix"
         );
+        let channel_xml = matcher
+            .as_ref()
+            .and_then(|owner| owner.channel_xml_options())
+            .map(|mut options| {
+                options.include_prefill_output = prefix_output == PrefixOutput::Include;
+                onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlCursor::seed(
+                    options,
+                    prefix.as_bytes(),
+                )
+            })
+            .transpose()?;
         let mut parser = Self {
+            channel_xml,
+            channel_restore_error: None,
             matcher,
             anchor_seen,
             closed: (0..spec.fields.len())
@@ -1366,11 +1431,27 @@ impl ResponseParser {
             sent: ChatText::default(),
             max_bytes,
         };
+        if parser.channel_xml.is_some() {
+            parser.pos = parser.buffer.len();
+        }
         parser.process(false)?;
         Ok(parser)
     }
 
     pub fn require_open_text_channel(&self, name: &str) -> anyhow::Result<()> {
+        if let Some(cursor) = &self.channel_xml {
+            use onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlState;
+            ensure!(
+                matches!(
+                    (name, cursor.state()),
+                    ("reasoning_content", ChannelXmlState::Analysis)
+                        | ("content", ChannelXmlState::Final)
+                ),
+                "channel-xml continuation must start in the declared {name} channel; send its actual assistant prefill"
+            );
+            return Ok(());
+        }
+
         let active = self
             .current
             .map(|field| self.spec.fields[field].name.as_str());
@@ -1406,6 +1487,18 @@ impl ResponseParser {
         self.current = self.spec.implicit;
     }
     fn process(&mut self, final_chunk: bool) -> anyhow::Result<()> {
+        if let Some(error) = &self.channel_restore_error {
+            anyhow::bail!(
+                "channel XML response rollback failed: {error}; discard this response parser and retry with a fresh request"
+            );
+        }
+        if let Some(cursor) = self.channel_xml.as_mut() {
+            cursor.push_unpublished(&self.buffer.as_bytes()[self.pos..], final_chunk)?;
+            self.pos = self.buffer.len();
+            crate::channel_xml::validate_cursor(self.matcher.as_deref(), cursor)?;
+            return Ok(());
+        }
+
         loop {
             let spec = self.spec.clone();
             let watch = spec.watched(self.current);
@@ -1484,6 +1577,23 @@ impl ResponseParser {
         final_chunk: bool,
         preserve_end: bool,
     ) -> FieldChunks<'a> {
+        if let Some(cursor) = &self.channel_xml {
+            let value = match name {
+                "content" => Some(cursor.borrowed_content()),
+                "reasoning_content" => Some(cursor.borrowed_reasoning()),
+                _ => None,
+            };
+            return FieldChunks {
+                field: None,
+                regions: ProjectedRegions::None,
+                buffer: &self.buffer,
+                omitted_prefix_end: 0,
+                first: true,
+                default: value,
+                pending_body: None,
+                preserve_end_for: None,
+            };
+        }
         let index = self.spec.fields.iter().position(|field| field.name == name);
         let default = if final_chunk && index.is_none_or(|index| !self.seen[index]) {
             self.spec
@@ -1565,6 +1675,10 @@ impl ResponseParser {
         Ok(crate::ResponseChannels {
             content: produce("content", content)?,
             reasoning: produce("reasoning_content", reasoning)?,
+            protocol: self
+                .channel_xml
+                .as_ref()
+                .map(|cursor| std::sync::Arc::new(cursor.snapshot())),
         })
     }
     fn snapshot(&self, final_chunk: bool) -> ChatText {
@@ -1677,7 +1791,7 @@ impl ResponseParser {
         final_chunk: bool,
         inspect: impl FnOnce(&Self) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let trial = ResponseTrial::new(self);
+        let trial = ResponseTrial::new(self)?;
         trial.parser.append_bytes(bytes)?;
         if final_chunk {
             trial.parser.require_complete_utf8()?;
@@ -1695,7 +1809,7 @@ impl ResponseParser {
         terminal: bool,
         observe: impl FnOnce(&mut Self) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let trial = ResponseTrial::new(self);
+        let trial = ResponseTrial::new(self)?;
         trial.parser.append_bytes(bytes)?;
         if terminal {
             trial.parser.require_complete_utf8()?;
@@ -1707,6 +1821,16 @@ impl ResponseParser {
         let result = observe(trial.parser)?;
         trial.commit();
         Ok(result)
+    }
+    /// A generation ceiling ends transport output, not an unfinished protocol.
+    /// Close the canonical cursor only when its actual outer framing permits it.
+    pub(crate) fn finish_bounded_channel(&mut self) -> anyhow::Result<()> {
+        if let Some(cursor) = self.channel_xml.as_mut()
+            && cursor.can_terminate()
+        {
+            cursor.push_unpublished(&[], true)?;
+        }
+        Ok(())
     }
     pub(crate) fn commit_unpublished(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
         self.commit_observed(bytes, false, |_| Ok(()))
@@ -1721,6 +1845,9 @@ impl ResponseParser {
     }
 
     pub(crate) fn pending_can_be_trimmed(&self) -> bool {
+        if self.channel_xml.is_some() {
+            return false;
+        }
         let pending = self.utf8_tail.bytes();
         if pending.is_empty()
             || self.current.is_none_or(|field| {
@@ -1743,6 +1870,14 @@ impl ResponseParser {
     }
 
     pub(crate) fn pending_content_bytes(&self) -> anyhow::Result<Option<&[u8]>> {
+        if let Some(cursor) = &self.channel_xml {
+            return Ok(matches!(
+                cursor.state(),
+                onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlState::Final
+            )
+            .then_some(self.utf8_tail.bytes())
+            .filter(|bytes| !bytes.is_empty()));
+        }
         let pending = self.utf8_tail.bytes();
         if pending.is_empty()
             || self
@@ -1779,6 +1914,9 @@ impl ResponseParser {
     }
 
     fn validate_required(&self) -> anyhow::Result<()> {
+        if self.channel_xml.is_some() {
+            return Ok(());
+        }
         for (field, definition) in self.spec.fields.iter().enumerate() {
             if !(definition.optional
                 || self.seen[field]
@@ -1802,6 +1940,7 @@ impl ResponseParser {
 }
 
 struct ResponseCheckpoint {
+    channel_xml: Option<onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlCheckpoint>,
     buffer_len: usize,
     utf8_tail: Utf8Tail,
     pos: usize,
@@ -1820,8 +1959,18 @@ impl<'a> ResponseTrial<'a> {
     fn commit(mut self) {
         self.checkpoint = None;
     }
-    fn new(parser: &'a mut ResponseParser) -> Self {
+    fn new(parser: &'a mut ResponseParser) -> anyhow::Result<Self> {
+        if let Some(error) = &parser.channel_restore_error {
+            anyhow::bail!(
+                "channel XML response parser cannot be reused after rollback failure: {error}; create a fresh request"
+            );
+        }
         let checkpoint = ResponseCheckpoint {
+            channel_xml: parser
+                .channel_xml
+                .as_ref()
+                .map(|cursor| cursor.checkpoint())
+                .transpose()?,
             buffer_len: parser.buffer.len(),
             utf8_tail: parser.utf8_tail,
             pos: parser.pos,
@@ -1830,10 +1979,10 @@ impl<'a> ResponseTrial<'a> {
             closed: parser.closed.clone(),
             seen: parser.seen.clone(),
         };
-        Self {
+        Ok(Self {
             parser,
             checkpoint: Some(checkpoint),
-        }
+        })
     }
 }
 
@@ -1842,6 +1991,12 @@ impl Drop for ResponseTrial<'_> {
         let Some(saved) = self.checkpoint.as_mut() else {
             return;
         };
+        if let Some(checkpoint) = saved.channel_xml.take()
+            && let Some(cursor) = self.parser.channel_xml.as_mut()
+            && let Err(error) = cursor.restore(checkpoint)
+        {
+            self.parser.channel_restore_error = Some(error);
+        }
         self.parser.buffer.truncate(saved.buffer_len);
         self.parser.utf8_tail = saved.utf8_tail;
         self.parser.pos = saved.pos;
@@ -2323,7 +2478,7 @@ mod tests {
                 .contains("buffer")
         );
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let trial = ResponseTrial::new(&mut parser);
+            let trial = ResponseTrial::new(&mut parser).unwrap();
             trial.parser.append_bytes(b"<c>discard</c>").unwrap();
             trial.parser.process(true).unwrap();
             panic!("inject speculative parser unwind");

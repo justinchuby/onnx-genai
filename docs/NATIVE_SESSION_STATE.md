@@ -53,32 +53,20 @@ Saving uses the admitted loaded identity and never re-reads changed asset files.
 For shared payload owners, fallible snapshots and the remaining memory-accounting
 boundaries, see [Generation payload ownership](memory/GENERATION_PAYLOAD_OWNERSHIP.md).
 State-file support alone does not establish complete Host or worker governance.
-Fresh Host past-map/tensor copies and CPU binding names/shapes carry
-independent admissions from the owning Engine governor and process manager.
-Borrowed restore admits new copies; owned restore moves the actual retained map
-and tensor owners and drops snapshot-only CPU/node/header backing. In-place CPU
-logical-length updates preserve their existing shape allocation. Partial growth
-keeps every old or successfully replaced binding funded; retry reuses completed
-growth. Optional in-place eligibility reads graph/I/O metadata before reserving
-or allocating its state inventory.
+Major Host past/tensor buffer copies retain the owning Engine governor and
+allocator/process authority. Borrowed restore copies actual buffers; owned restore
+moves their retained maps and tensor owners. In-place length updates preserve the
+actual backing, and partial growth retains old or successfully replaced bindings
+so a healthy retry can reuse completed growth. Eligibility follows graph/I/O
+metadata and the declared storage policy.
 
-These descriptor admissions do not opt ordinary target activation payloads into
-a new allocation profile. Governed auxiliary buffers keep their existing actual
-allocator/process owners; the ordinary target still uses its configured payload
-policy and conservative legacy snapshot quota. Imported read-container,
-canonical/generated and parsed-manifest grants remain distinct and live until
-their last backing owner; the read quota is not a claim of exact allocator/RSS
-reconciliation. Complete ordinary Host payload governance remains separate
-unfinished work.
-
-Workflow shared committed maps retain one admission for each actual table allocation,
-including empty capacity retained after reset or a later preparation failure.
-New session/name key copies and local durable tensor descriptors receive separate
-admissions; occupied updates retain the original key backing and its owner.
-This admission covers the three committed cell/effect/output tables across all
-writers. It does not establish complete Host accounting for other worker binding
-and allocator caches, version/lease registries, protocol collections, trace queues
-or provider-private metadata; those collection owners remain separate open work.
+Snapshot manifests, payload sizes, expansion and major allocations retain their
+coarse limits. Ordinary keys, descriptor/header views and small wrappers use normal
+ownership, with no separate per-object credits. Committed workflow tables retain
+their actual payload owners across reset, failure and publication. These controls
+preserve backing lifetimes and cancellation/commit semantics; they do not claim
+exact accounting of allocator overhead, provider-private caches or process RSS.
+See [resource-limit principles](architecture/RESOURCE_LIMITS.md).
 
 The content identity covers the ONNX model, referenced external weight regions
 (including nested graphs, sparse tensors and local functions), external compiled

@@ -9,10 +9,12 @@ use std::{collections::BTreeSet, fmt, path::Path};
 use crate::{
     ToolProtocolDeclaration,
     extensions::{
-        ATEM_XML_V1, ExtensionConsumerSupport, ExtensionSurface, FUNCTION_KEY_JSON_V1,
-        TAGGED_JSON_V1, admit_exact,
+        ATEM_XML_V1, CHANNEL_XML_V1, ExtensionConsumerSupport, ExtensionSurface,
+        FUNCTION_KEY_JSON_V1, TAGGED_JSON_V1, admit_exact,
     },
 };
+
+pub mod channel_xml;
 
 mod function_key;
 pub use function_key::{encode_function_key_calls, function_key_history_blocks};
@@ -73,8 +75,9 @@ pub enum ToolParseOutcome {
 pub enum ToolProtocol {
     TaggedJsonV1,
     AtemXmlV1,
-    /// Parser/constraint source is under construction; registry admission stays closed.
     FunctionKeyJsonV1,
+    /// Requires an explicitly seeded canonical channel cursor.
+    ChannelXmlV1,
 }
 
 const TAGGED_JSON_MARKERS: &[&str] = &["<tool_call>", "</tool_call>"];
@@ -92,6 +95,7 @@ impl ToolProtocol {
             Self::TaggedJsonV1 => TAGGED_JSON_MARKERS,
             Self::AtemXmlV1 => ATEM_XML_MARKERS,
             Self::FunctionKeyJsonV1 => function_key::MARKERS,
+            Self::ChannelXmlV1 => channel_xml::MARKERS,
         }
     }
 
@@ -104,6 +108,7 @@ impl ToolProtocol {
         match self {
             Self::FunctionKeyJsonV1 => function_key::content_parts(input).map(Some),
             Self::TaggedJsonV1 | Self::AtemXmlV1 => Ok(None),
+            Self::ChannelXmlV1 => Err(ToolProtocolError("channel-xml@v1 surrounding content requires the actual seeded ChannelXmlCursor; consume its typed channels".into())),
         }
     }
     pub fn surrounding_content(self, input: &str) -> Result<Option<String>, ToolProtocolError> {
@@ -116,6 +121,7 @@ impl ToolProtocol {
             Self::TaggedJsonV1 => ("tagged-json", "v1"),
             Self::AtemXmlV1 => ("atem-xml", "v1"),
             Self::FunctionKeyJsonV1 => ("function-key-json", "v1"),
+            Self::ChannelXmlV1 => ("channel-xml", "v1"),
         }
     }
 
@@ -129,11 +135,14 @@ impl ToolProtocol {
             Self::TaggedJsonV1 => parse_tagged_json(input),
             Self::AtemXmlV1 => parse_atem_xml(input),
             Self::FunctionKeyJsonV1 => function_key::parse(input),
+            Self::ChannelXmlV1 => channel_xml::parse_document(input, false),
         }
     }
 
     fn parse_terminal(self, input: &str) -> ToolParseOutcome {
-        if self == Self::FunctionKeyJsonV1 {
+        if self == Self::ChannelXmlV1 {
+            channel_xml::parse_document(input, true)
+        } else if self == Self::FunctionKeyJsonV1 {
             function_key::parse_terminal(input)
         } else {
             self.parse(input)
@@ -274,6 +283,7 @@ pub fn resolve(
         TAGGED_JSON_V1 => Ok(ToolProtocol::TaggedJsonV1),
         ATEM_XML_V1 => Ok(ToolProtocol::AtemXmlV1),
         FUNCTION_KEY_JSON_V1 => Ok(ToolProtocol::FunctionKeyJsonV1),
+        CHANNEL_XML_V1 => Ok(ToolProtocol::ChannelXmlV1),
         _ => unreachable!("registry admitted an unsupported tool protocol consumer"),
     }
 }

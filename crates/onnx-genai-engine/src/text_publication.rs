@@ -140,6 +140,7 @@ pub(crate) struct ResponsePublication {
     scope: crate::ProcessorAllocationScope,
     limit: usize,
     ended: bool,
+    channel_protocol: bool,
 }
 impl ResponsePublication {
     pub(crate) fn new(
@@ -179,6 +180,7 @@ impl ResponsePublication {
             scope,
             limit,
             ended: false,
+            channel_protocol: projection.channel_xml_options().is_some(),
         }))
     }
     // Only complete-result materialization may revise these private snapshots.
@@ -188,13 +190,18 @@ impl ResponsePublication {
         safe: &str,
         terminal: bool,
         private: bool,
+        bounded_channel: bool,
     ) -> anyhow::Result<crate::ResponseChannels> {
         let previous = &self.published;
         let scope = &self.scope;
         let limit = self.limit;
-        let (next, delta) = self
-            .parser
-            .commit_observed(safe.as_bytes(), terminal, |parser| {
+        let (next, delta) = self.parser.commit_observed(
+            safe.as_bytes(),
+            terminal && !bounded_channel,
+            |parser| {
+                if terminal && bounded_channel {
+                    parser.finish_bounded_channel()?;
+                }
                 let next = parser.snapshot_owned(terminal, scope, limit)?;
                 if private {
                     return Ok((next.clone(), next));
@@ -232,13 +239,19 @@ impl ResponsePublication {
                 let (reasoning, reasoning_delta) =
                     one(next.reasoning, &previous.reasoning, "reasoning_content")?;
                 Ok((
-                    crate::ResponseChannels { content, reasoning },
+                    crate::ResponseChannels {
+                        content,
+                        reasoning,
+                        protocol: next.protocol.clone(),
+                    },
                     crate::ResponseChannels {
                         content: content_delta,
                         reasoning: reasoning_delta,
+                        protocol: next.protocol,
                     },
                 ))
-            })?;
+            },
+        )?;
         self.published = next;
         Ok(delta)
     }
@@ -246,13 +259,15 @@ impl ResponsePublication {
         &mut self,
         raw: Option<&str>,
         final_raw: Option<&str>,
+        finish_reason: Option<&crate::FinishReason>,
     ) -> anyhow::Result<crate::ResponseChannels> {
-        self.advance_mode(raw, final_raw, false)
+        self.advance_mode(raw, final_raw, finish_reason, false)
     }
     fn advance_mode(
         &mut self,
         raw: Option<&str>,
         final_raw: Option<&str>,
+        finish_reason: Option<&crate::FinishReason>,
         private: bool,
     ) -> anyhow::Result<crate::ResponseChannels> {
         ensure!(
@@ -262,6 +277,9 @@ impl ResponsePublication {
         let mut filter = self.filter.clone();
         let safe = raw.map_or_else(String::new, |raw| filter.push(raw));
         let terminal = final_raw.is_some();
+        let bounded_channel = terminal
+            && self.channel_protocol
+            && finish_reason.is_some_and(crate::FinishReason::permits_incomplete_channel);
         let tail = match final_raw {
             Some(raw) => filter.finish(raw)?,
             None => String::new(),
@@ -269,9 +287,9 @@ impl ResponsePublication {
         // One Parser transaction includes both the last token and real EOF.
         // Never publish feed() first and discover a resource failure in finish().
         let delta = if tail.is_empty() {
-            self.observe_mode(&safe, terminal, private)?
+            self.observe_mode(&safe, terminal, private, bounded_channel)?
         } else if safe.is_empty() {
-            self.observe_mode(&tail, terminal, private)?
+            self.observe_mode(&tail, terminal, private, bounded_channel)?
         } else {
             let bytes = safe
                 .len()
@@ -290,7 +308,7 @@ impl ResponsePublication {
                     Ok(text)
                 },
             )?;
-            self.observe_mode(combined.as_str(), terminal, private)?
+            self.observe_mode(combined.as_str(), terminal, private, bounded_channel)?
         };
         self.filter = filter;
         self.ended = terminal;
@@ -347,6 +365,7 @@ pub(crate) fn project_result(
     raw_fragments: &crate::TokenTextFragments,
     authoritative_raw: &str,
     scope: &crate::ProcessorAllocationScope,
+    finish_reason: &crate::FinishReason,
 ) -> anyhow::Result<(Option<crate::ResponseChannels>, crate::ChannelTextFragments)> {
     let Some(mut publication) = ResponsePublication::new(options, scope)? else {
         return Ok((None, crate::ChannelTextFragments::default()));
@@ -364,6 +383,8 @@ pub(crate) fn project_result(
     content.try_reserve_exact(token_count)?;
     reasoning.try_reserve_exact(token_count)?;
     let mut previous = crate::ResponseChannels::default();
+    let mut protocol_rows = Vec::new();
+    protocol_rows.try_reserve_exact(token_count)?;
     for index in 0..token_count {
         let raw = raw_fragments
             .get(index)
@@ -371,6 +392,7 @@ pub(crate) fn project_result(
         let snapshot = publication.advance_mode(
             Some(raw.as_str()),
             (index + 1 == token_count).then_some(authoritative_raw),
+            Some(finish_reason),
             true,
         )?;
         rebase_private_rows(
@@ -383,10 +405,11 @@ pub(crate) fn project_result(
             previous.reasoning.as_str(),
             snapshot.reasoning.as_str(),
         )?;
+        protocol_rows.push(snapshot.protocol.clone());
         previous = snapshot;
     }
     if token_count == 0 {
-        publication.advance_mode(None, Some(authoritative_raw), true)?;
+        publication.advance_mode(None, Some(authoritative_raw), Some(finish_reason), true)?;
     }
     let fragments = crate::ChannelTextFragments::produce(token_count, |index| {
         Ok(crate::ResponseChannels {
@@ -400,6 +423,7 @@ pub(crate) fn project_result(
                 &reasoning[index],
                 crate::ProcessorAllocationRole::Output,
             )?,
+            protocol: protocol_rows[index].clone(),
         })
     })?;
     Ok((Some(publication.channels().clone()), fragments))
@@ -458,6 +482,7 @@ impl PublicationState {
         scope: &crate::ProcessorAllocationScope,
         raw: &str,
         final_raw: Option<&str>,
+        finish_reason: Option<&crate::FinishReason>,
     ) -> anyhow::Result<Option<crate::ResponseChannels>> {
         if matches!(self, Self::Unprepared) {
             let mut candidate = match ResponsePublication::new(options, scope)? {
@@ -477,7 +502,7 @@ impl PublicationState {
                     })
                 }
             };
-            let delta = candidate.observe(options, scope, raw, final_raw)?;
+            let delta = candidate.observe(options, scope, raw, final_raw, finish_reason)?;
             *self = candidate;
             return Ok(delta);
         }
@@ -502,7 +527,11 @@ impl PublicationState {
                     .state
                     .matcher
                     .validate_template(projection.template())?;
-                Ok(Some(owner.state.advance(Some(raw), final_raw)?))
+                Ok(Some(owner.state.advance(
+                    Some(raw),
+                    final_raw,
+                    finish_reason,
+                )?))
             }
             Self::Unprepared => unreachable!("publication state was established above"),
         }
@@ -542,16 +571,19 @@ mod private_channel_rebase_tests {
         let options = options(&scope)?;
         let mut private = ResponsePublication::new(&options, &scope)?.unwrap();
         let mut rows = Vec::new();
-        let first = private.advance_mode(Some("</c>"), None, true)?;
+        let first = private.advance_mode(Some("</c>"), None, None, true)?;
         rebase_private_rows(&mut rows, "", first.content.as_str())?;
-        let last = private.advance_mode(Some("<c>"), Some("</c><c>"), true)?;
+        let last = private.advance_mode(Some("<c>"), Some("</c><c>"), None, true)?;
         rebase_private_rows(&mut rows, first.content.as_str(), last.content.as_str())?;
         assert_eq!(rows, ["", ""]);
         assert_eq!(private.channels().content.as_str(), "");
 
         let mut live = ResponsePublication::new(&options, &scope)?.unwrap();
-        assert_eq!(live.advance(Some("</c>"), None)?.content.as_str(), "old");
-        assert!(live.advance(Some("<c>"), Some("</c><c>")).is_err());
+        assert_eq!(
+            live.advance(Some("</c>"), None, None)?.content.as_str(),
+            "old"
+        );
+        assert!(live.advance(Some("<c>"), Some("</c><c>"), None).is_err());
         assert_eq!(live.channels().content.as_str(), "old");
         Ok(())
     }

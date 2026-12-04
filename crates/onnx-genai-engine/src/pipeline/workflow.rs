@@ -2120,6 +2120,26 @@ impl<'a> WorkflowExecutionPlan<'a> {
                     engine.materialize_workflow_value(&mut values, &name)?;
                 }
             }
+            // Resolve generation termination while the host is mutable. The
+            // materialization callback remains read-only, and the subsequent
+            // semantic commit hook observes the same actual termination reason.
+            // Tensor-only workflows do not acquire generation semantics.
+            if self.generation_output.is_some()
+                && let Some(host) = host.as_deref_mut()
+            {
+                let finish = host
+                    .generation_finish_reason()
+                    .or_else(|| match host.loop_host_outcome() {
+                        WorkflowLoopHostOutcome::Stop(reason) => Some(reason.finish_reason()),
+                        WorkflowLoopHostOutcome::Continue => None,
+                    })
+                    .unwrap_or(if pass.telemetry.loop_ended_by_predicate {
+                        crate::FinishReason::EosToken
+                    } else {
+                        crate::FinishReason::MaxTokens
+                    });
+                host.set_generation_finish_reason(finish);
+            }
             before_commit(
                 &values,
                 &pass.telemetry.row_outputs,
@@ -2450,6 +2470,15 @@ pub(crate) trait WorkflowNodeHost {
         Ok(())
     }
 
+    /// Actual decoder termination, kept separate from protocol completeness.
+    fn generation_finish_reason(&self) -> Option<crate::FinishReason> {
+        None
+    }
+    fn set_generation_finish_reason(&mut self, _reason: crate::FinishReason) {}
+    fn committed_tool_calls(&self) -> Vec<onnx_genai_metadata::ToolCall> {
+        Vec::new()
+    }
+
     /// Final fallible hook before the generic state/effect/output write set is
     /// staged and committed.
     fn before_turn_commit(&mut self, _turn: &TurnTransaction) -> anyhow::Result<()> {
@@ -2572,6 +2601,21 @@ impl WorkflowNodeHost for ControlledWorkflowHost<'_, '_> {
         Ok(())
     }
 
+    fn generation_finish_reason(&self) -> Option<crate::FinishReason> {
+        self.inner
+            .as_deref()
+            .and_then(WorkflowNodeHost::generation_finish_reason)
+    }
+    fn set_generation_finish_reason(&mut self, reason: crate::FinishReason) {
+        if let Some(host) = self.inner.as_deref_mut() {
+            host.set_generation_finish_reason(reason);
+        }
+    }
+    fn committed_tool_calls(&self) -> Vec<onnx_genai_metadata::ToolCall> {
+        self.inner
+            .as_deref()
+            .map_or_else(Vec::new, WorkflowNodeHost::committed_tool_calls)
+    }
     fn before_turn_commit(&mut self, turn: &TurnTransaction) -> anyhow::Result<()> {
         if let Some(host) = self.inner.as_deref_mut() {
             host.before_turn_commit(turn)?;

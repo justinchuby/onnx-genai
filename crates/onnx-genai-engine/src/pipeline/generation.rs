@@ -657,14 +657,30 @@ impl<B: DecodeLoopBackend + ?Sized> WorkflowNodeHost for GenerationNodeHost<'_, 
         Ok(())
     }
 
+    fn generation_finish_reason(&self) -> Option<FinishReason> {
+        self.finish.clone()
+    }
+    fn set_generation_finish_reason(&mut self, reason: FinishReason) {
+        self.finish.get_or_insert(reason);
+    }
+    fn committed_tool_calls(&self) -> Vec<onnx_genai_metadata::ToolCall> {
+        self.staged_output_observer
+            .as_deref()
+            .map_or_else(Vec::new, ToolCallStagedOutputObserver::committed_calls)
+    }
     fn before_turn_commit(&mut self, _turn: &super::TurnTransaction) -> anyhow::Result<()> {
         // The enclosing decoder participant owns semantic commit. This inner
         // workflow pass only observes cancellation while its output is staged.
         self.observe_boundary(super::GenerationBoundary::BeforeWorkflowNode)?;
+        let bounded = self
+            .finish
+            .as_ref()
+            .is_some_and(FinishReason::permits_incomplete_channel);
         if let Some(observer) = self.staged_output_observer.as_deref_mut()
             && let StagedOutputObservation::TerminalComplete(calls) = observer
-                .finish("semantic commit")
+                .finish("semantic commit", self.finish.as_ref())
                 .context("validate staged generated tool protocol before semantic commit")?
+            && !bounded
         {
             self.loop_stop = Some(GenerationStopReason::ToolCallsReady(calls));
             self.finish = Some(FinishReason::ToolCalls);
@@ -999,6 +1015,7 @@ struct StagedOutputObserverHost<'a> {
     tokenizer: Option<&'a Tokenizer>,
     observer: Option<&'a mut ToolCallStagedOutputObserver>,
     output: Option<(GenerationOutputObserver, GenerateOptions)>,
+    finish_reason: Option<FinishReason>,
 }
 impl WorkflowNodeHost for StagedOutputObserverHost<'_> {
     fn hosted_contracts(&self) -> &'static [&'static str] {
@@ -1010,13 +1027,33 @@ impl WorkflowNodeHost for StagedOutputObserverHost<'_> {
         }
         Ok(())
     }
+    fn generation_finish_reason(&self) -> Option<FinishReason> {
+        self.finish_reason.clone().or_else(|| {
+            self.output.as_ref().and_then(|(output, _)| {
+                output
+                    .stop_reason()
+                    .map(GenerationStopReason::finish_reason)
+            })
+        })
+    }
+    fn set_generation_finish_reason(&mut self, reason: FinishReason) {
+        self.finish_reason = Some(reason);
+    }
+    fn committed_tool_calls(&self) -> Vec<onnx_genai_metadata::ToolCall> {
+        self.observer
+            .as_deref()
+            .map_or_else(Vec::new, ToolCallStagedOutputObserver::committed_calls)
+    }
     fn before_turn_commit(&mut self, _turn: &super::TurnTransaction) -> anyhow::Result<()> {
         if let Some((output, options)) = self.output.as_mut() {
             output.finish(self.tokenizer, options)?;
+            if let Some(reason) = output.stop_reason() {
+                self.finish_reason = Some(reason.finish_reason());
+            }
         }
         if let Some(observer) = self.observer.as_deref_mut() {
             observer
-                .finish("semantic commit")
+                .finish("semantic commit", self.finish_reason.as_ref())
                 .context("validate staged generated tool protocol before semantic commit")?;
         }
         Ok(())
@@ -1032,6 +1069,16 @@ impl WorkflowNodeHost for StagedOutputObserverHost<'_> {
         }
     }
     fn loop_host_outcome(&self) -> super::workflow::WorkflowLoopHostOutcome {
+        if let Some(reason) = self
+            .finish_reason
+            .as_ref()
+            .filter(|reason| reason.permits_incomplete_channel())
+        {
+            return super::workflow::WorkflowLoopHostOutcome::Stop(match reason {
+                FinishReason::Length => GenerationStopReason::ContextExhausted,
+                _ => GenerationStopReason::BudgetExhausted,
+            });
+        }
         let reason = self
             .observer
             .as_deref()
@@ -1232,6 +1279,7 @@ pub(crate) fn run_declared_generation(
     let mut prepared_channels = None;
     let mut prepared_channel_fragments = crate::ChannelTextFragments::default();
     let mut prepared_logprobs = None;
+    let prepared_tool_calls;
     let replay_callbacks =
         callback.is_some() && !core.as_deref().is_some_and(GenerationCore::streams_tokens);
     let (outputs, host_stop_reason) = {
@@ -1250,6 +1298,7 @@ pub(crate) fn run_declared_generation(
                     tokenizer,
                     observer: staged_output_observer,
                     output,
+                    finish_reason: None,
                 })
             } else {
                 None
@@ -1262,11 +1311,14 @@ pub(crate) fn run_declared_generation(
         };
         let (values, row_outputs) = plan.execute_retained_with_host_before_commit(
             &mut host,
-            |values, row_outputs, _ended_by_predicate, host| {
+            |values, row_outputs, ended_by_predicate, host| {
                 let tokens = prepare_generation_token_output(runtime, values, row_outputs, &scope)?;
-                if let Some(host) = host {
-                    host.validate_generation_tokens(output_name, &tokens)?;
-                }
+                if let Some(host) = host { host.validate_generation_tokens(output_name, &tokens)?; }
+                let finish = host.and_then(WorkflowNodeHost::generation_finish_reason)
+                    .or_else(|| match host.map(WorkflowNodeHost::loop_host_outcome) {
+                        Some(super::workflow::WorkflowLoopHostOutcome::Stop(reason)) => Some(reason.finish_reason()), _=>None,
+                    }).unwrap_or(if ended_by_predicate {FinishReason::EosToken} else {FinishReason::MaxTokens});
+
                 prepared_text = Some(match tokenizer {
                     Some(tokenizer) => match output_options.as_ref() {
                         Some(options) => crate::canonical_decode_bound::generation_text(
@@ -1307,12 +1359,15 @@ pub(crate) fn run_declared_generation(
                     (prepared_channels,prepared_channel_fragments)=crate::text_publication::project_result(
                         &publication_options,tokens.len(),
                         prepared_fragments.as_ref().context("declared response requires admitted token-aligned raw fragments before commit")?,
-                        prepared_text.as_ref().context("declared response requires admitted canonical raw text before commit")?.as_str(),&scope)?;
+                        prepared_text.as_ref().context("declared response requires admitted canonical raw text before commit")?.as_str(),&scope,&finish)?;
                 }
                 prepared_token_ids = Some(tokens);
                 Ok(())
             },
         )?;
+        prepared_tool_calls = host
+            .as_deref()
+            .map_or_else(Vec::new, WorkflowNodeHost::committed_tool_calls);
         let host_stop_reason = match host.as_deref().map(WorkflowNodeHost::loop_host_outcome) {
             Some(super::workflow::WorkflowLoopHostOutcome::Stop(reason)) => Some(reason),
             _ => None,
@@ -1397,10 +1452,7 @@ pub(crate) fn run_declared_generation(
         preserved_tokens,
         token_ids,
         finish_reason,
-        tool_calls: match stop_reason {
-            Some(GenerationStopReason::ToolCallsReady(calls)) => calls,
-            _ => Vec::new(),
-        },
+        tool_calls: prepared_tool_calls,
         // A package with no decode core has no prefix cache to have hit: the
         // interpreter recomputes every component from the request's own inputs.
         prefix_cache_hit_len: core
@@ -1495,17 +1547,13 @@ pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend
     if reached_context_limit(backend.context_len(), request.max_context) {
         let tool_calls = if let Some(observer) = staged_output_observer.as_deref_mut() {
             observer
-                .finish("context-limit boundary")
+                .finish("context-limit boundary", Some(&FinishReason::Length))
                 .context("validate generated tool protocol before returning")?;
             observer.committed_calls()
         } else {
             Vec::new()
         };
-        let finish_reason = if tool_calls.is_empty() {
-            FinishReason::Length
-        } else {
-            FinishReason::ToolCalls
-        };
+        let finish_reason = FinishReason::Length;
         let mut result = finish_result(
             request.tokenizer,
             &state.generated_tokens,

@@ -14,7 +14,7 @@ from unittest import mock
 import check_maintained_upstream_lints as entry
 from maintained_lint import (
     Comparison, PACKAGES, ProvenanceError, diagnostic_signature, digest,
-    extract_original, line_map, toml_text, workspace_context, compiled_dependency_closure, source_inventory,
+    extract_original, line_map, toml_text, workspace_context, compiled_dependency_closure, source_inventory, validate_minijinja_pair,
 )
 
 
@@ -602,6 +602,45 @@ class WholeComparison(unittest.TestCase):
 
 
 
+
+
+class MiniJinjaTypedPairPolicy(unittest.TestCase):
+    def graph(self, root):
+        version="0.1.0-dev.6"
+        def entry(name): return {"name":name,"version":version,"source":None,"manifest_path":str(root/"crates"/name/"Cargo.toml"),"dependencies":[]}
+        core=entry("onnx-genai-minijinja");contrib=entry("onnx-genai-minijinja-contrib");ort=entry("onnx-genai-ort")
+        def edge(target,alias,kind=None): return {"name":target["name"],"rename":alias,"kind":kind,"path":str(Path(target["manifest_path"]).parent),"source":None,"req":"="+version}
+        contrib["dependencies"]=[edge(core,"minijinja"),edge(core,"minijinja","dev")]
+        ort["dependencies"]=[edge(core,"minijinja"),edge(contrib,"minijinja-contrib")]
+        return {"packages":[core,contrib,ort]}
+    def test_exact_current_and_original_pair_share_each_own_canonical_type(self):
+        for root in (Path('/current'),Path('/original')):
+            validate_minijinja_pair(self.graph(root),root)
+        self.assertEqual(PACKAGES[-2:],("onnx-genai-minijinja","onnx-genai-minijinja-contrib"))
+    def test_foreign_dev_source_registry_alias_or_second_implementation_refuses(self):
+        root=Path('/current')
+        for change in ('dev-source','dev-path','dev-version','dev-name','ort-path','second','hidden-alias','missing-pair'):
+            with self.subTest(change=change):
+                graph=self.graph(root);core,contrib,ort=graph['packages']
+                if change=='dev-source':contrib['dependencies'][1]['source']='registry+https://example.invalid'
+                elif change=='dev-path':contrib['dependencies'][1]['path']='/other/core'
+                elif change=='dev-version':contrib['dependencies'][1]['req']='^3.1'
+                elif change=='dev-name':contrib['dependencies'][1]['name']='minijinja'
+                elif change=='ort-path':ort['dependencies'][0]['path']='/other/core'
+                elif change=='second':graph['packages'].append(copy.deepcopy(core))
+                elif change=='hidden-alias':ort['dependencies'].append({'name':'minijinja','rename':'sneaky','kind':None,'source':'registry+https://example.invalid'})
+                else:graph['packages'].remove(core)
+                with self.assertRaises(ProvenanceError):validate_minijinja_pair(graph,root)
+    def test_only_six_explicit_packages_have_source_authority_and_new_code_is_not_inherited(self):
+        with self.assertRaisesRegex(ProvenanceError,'unlisted'):
+            Comparison(Path('/current'),Path('/original'),{'seventh-fork':{'original_files':{}}},Path('/unused'))
+        with self.assertRaisesRegex(ProvenanceError,'new or modified'):
+            diagnostic_signature(warning(),lambda _:('onnx-genai-minijinja','src/value/object.rs'),lambda *_:{},lambda *_:())
+    def test_new_pair_routing_keeps_literal_deny_for_every_other_primary(self):
+        command=['cargo','clippy','-p','onnx-genai-minijinja','-p','onnx-genai-minijinja-contrib','-p','onnx-genai-ort','--','-Dwarnings']
+        strict,routed=entry.strict_remaining(command)
+        self.assertEqual(routed,['onnx-genai-minijinja','onnx-genai-minijinja-contrib'])
+        self.assertIn('onnx-genai-ort',strict);self.assertEqual(strict[-1],'-Dwarnings')
 
 
 if __name__ == "__main__":

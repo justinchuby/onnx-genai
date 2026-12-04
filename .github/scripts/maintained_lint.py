@@ -16,7 +16,48 @@ from types import MappingProxyType
 PACKAGES = (
     "onnx-genai-regex-automata", "onnx-genai-fancy-regex",
     "onnx-genai-tokenizers", "onnx-genai-toktrie-hf-tokenizers",
+    "onnx-genai-minijinja", "onnx-genai-minijinja-contrib",
 )
+
+
+def validate_minijinja_pair(metadata, root):
+    """The two explicit forks must share one actual Value/State implementation.
+
+    Used on both current and original metadata, before either collection builds.
+    No registered-name, feature-union or dependency-source fallback is accepted.
+    """
+    names = ("onnx-genai-minijinja", "onnx-genai-minijinja-contrib")
+    groups = {name: [p for p in metadata["packages"] if p["name"] == name] for name in names}
+    if not any(groups.values()):
+        return
+    require(all(len(groups[name]) == 1 for name in names), "maintained MiniJinja requires exactly one canonical core and contrib package")
+    core, contrib = (groups[name][0] for name in names)
+    for package in (core, contrib):
+        require(not package.get("source") and Path(package["manifest_path"]).resolve() == (root / "crates" / package["name"] / "Cargo.toml").resolve(),
+                "maintained MiniJinja metadata uses a foreign manifest/source instead of its exact workspace package")
+    require(core["version"] == contrib["version"], "maintained MiniJinja core/contrib release versions differ")
+    require(not any(p["name"] in ("minijinja", "minijinja-contrib") for p in metadata["packages"]),
+            "original registry MiniJinja would introduce a second Value/State implementation; use the maintained typed dependency pair")
+    require(not any(d["name"] in ("minijinja", "minijinja-contrib") for p in metadata["packages"] for d in p.get("dependencies",[])),
+            "workspace dependency still selects an original MiniJinja type instance under another alias")
+    edges = [d for d in contrib["dependencies"] if (d.get("rename") or d["name"]) == "minijinja"]
+    require({d.get("kind") for d in edges} == {None, "dev"} and len(edges) == 2,
+            "contrib must bind both normal and dev minijinja edges to the same maintained core")
+    for edge in edges:
+        require(edge["name"] == names[0] and not edge.get("source")
+                and Path(edge.get("path", "")).resolve() == Path(core["manifest_path"]).parent.resolve()
+                and edge["req"] == "=" + core["version"],
+                "contrib normal/dev minijinja edge differs from the canonical versioned Value/State source")
+    for package in metadata["packages"]:
+        if package["name"] != "onnx-genai-ort":
+            continue
+        for alias, target in zip(("minijinja", "minijinja-contrib"), (core, contrib)):
+            deps = [d for d in package["dependencies"] if (d.get("rename") or d["name"]) == alias and d.get("kind") is None]
+            require(len(deps) == 1 and deps[0]["name"] == target["name"] and not deps[0].get("source")
+                    and Path(deps[0].get("path", "")).resolve() == Path(target["manifest_path"]).parent.resolve()
+                    and deps[0]["req"] == "=" + target["version"],
+                    "ORT must resolve the same exact versioned maintained MiniJinja core/contrib aliases")
+
 
 
 class ProvenanceError(RuntimeError):
@@ -175,6 +216,7 @@ def diagnostic_signature(message, locate, mapping, contexts):
 
 class Comparison:
     def __init__(self, current, original, sources, helper):
+        require(set(sources) <= set(PACKAGES), "source authority includes an unlisted maintained package; only the six explicit maintained identities may inherit original diagnostics")
         self.current = current.resolve()
         for package, info in sources.items():
             require(set(info) <= {"archive", "archive_sha256", "original_files"}, f"{package}: transformed/unknown source authority fields are forbidden")

@@ -339,8 +339,8 @@ impl NativeGenerationCursor {
             // Intermediate tool syntax may be incomplete. Only the actual
             // response boundary performs required-tool/final-envelope checks.
             if let Some(observer) = self.observer.as_mut() {
-                observer.finish("Native streaming response terminal").context("validate final Native tool protocol before committing the terminal quantum")?;
-                if !observer.committed_calls().is_empty() {
+                observer.finish("Native streaming response terminal", Some(&finish)).context("validate final Native tool protocol before committing the terminal quantum")?;
+                if !finish.permits_incomplete_channel() && !observer.committed_calls().is_empty() {
                     finish = FinishReason::ToolCalls;
                 }
             }

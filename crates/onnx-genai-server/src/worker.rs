@@ -232,9 +232,130 @@ pub(crate) struct WorkerHandle {
     state: Arc<WorkerState>,
 }
 
+#[derive(Clone)]
+pub(crate) struct WorkerExitWitness {
+    handle: std::sync::Weak<WorkerHandle>,
+    state: std::sync::Weak<WorkerState>,
+}
+impl WorkerExitWitness {
+    pub(crate) fn is_complete(&self) -> bool {
+        self.state
+            .upgrade()
+            .is_none_or(|state| *state.exited.borrow())
+    }
+    pub(crate) fn request_shutdown(&self) {
+        if let Some(handle) = self.handle.upgrade() {
+            handle.request_shutdown();
+        } else if let Some(state) = self.state.upgrade() {
+            state.request_stop();
+        }
+    }
+    pub(crate) async fn wait(self) -> anyhow::Result<()> {
+        if let Some(handle) = self.handle.upgrade() {
+            tokio::task::spawn_blocking(move || handle.shutdown())
+                .await
+                .map_err(|error| anyhow::anyhow!("join retired worker owner: {error}"))?;
+        } else if let Some(state) = self.state.upgrade() {
+            let mut exited = state.exited.subscribe();
+            state.request_stop();
+            exited.wait_for(|exited| *exited).await.map_err(|error| {
+                anyhow::anyhow!("detached worker lost its actual backing-exit witness: {error}")
+            })?;
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn is_detached(&self) -> bool {
+        self.handle.upgrade().is_none()
+    }
+}
+
+struct WorkerExitGuard(Arc<WorkerState>);
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.mark_failed();
+        } else {
+            self.0.mark_stopped();
+        }
+        self.0.exited.send_replace(true);
+    }
+}
+fn run_worker_thread<State, Ready, Error, Initialize, Run>(
+    thread_state: Arc<WorkerState>,
+    thread_id: WorkerId,
+    ready_tx: std_mpsc::SyncSender<Result<Ready, WorkerStartError<Error>>>,
+    initialize: Initialize,
+    run: Run,
+) where
+    Initialize: FnOnce() -> Result<(State, Ready), Error>,
+    Run: FnOnce(State),
+{
+    let _exit = WorkerExitGuard(thread_state.clone());
+    run_owned_worker(thread_state, thread_id, ready_tx, initialize, run);
+}
+fn run_owned_worker<State, Ready, Error, Initialize, Run>(
+    thread_state: Arc<WorkerState>,
+    thread_id: WorkerId,
+    ready_tx: std_mpsc::SyncSender<Result<Ready, WorkerStartError<Error>>>,
+    initialize: Initialize,
+    run: Run,
+) where
+    Initialize: FnOnce() -> Result<(State, Ready), Error>,
+    Run: FnOnce(State),
+{
+    // State is thread-affine and can be large. Keep its single
+    // initialized owner here instead of carrying (State, Ready)
+    // through every catch_unwind return-value frame while its
+    // constructor is still running. The panic fence itself only
+    // returns the small completion/error result.
+    let mut initialized = None;
+    let completion = panic::catch_unwind(AssertUnwindSafe(|| {
+        initialized = Some(initialize()?);
+        Ok::<(), Error>(())
+    }));
+    match completion {
+        Ok(Ok(())) => {
+            let (state, ready) =
+                initialized.expect("successful worker initializer always transfers its state");
+            thread_state.mark_healthy();
+            if ready_tx.send(Ok(ready)).is_ok() {
+                match panic::catch_unwind(AssertUnwindSafe(|| run(state))) {
+                    Ok(()) => {
+                        thread_state.mark_stopped();
+                    }
+                    Err(payload) => {
+                        thread_state.mark_failed();
+                        tracing::error!(
+                            worker = %thread_id,
+                            panic = %panic_message(payload),
+                            "engine worker failed; its sessions are unavailable",
+                        );
+                    }
+                }
+            } else {
+                drop(state);
+                thread_state.mark_stopped();
+            }
+        }
+        Ok(Err(error)) => {
+            thread_state.mark_failed();
+            let _ = ready_tx.send(Err(WorkerStartError::Initialization(error)));
+        }
+        Err(payload) => {
+            thread_state.mark_failed();
+            let _ = ready_tx.send(Err(WorkerStartError::InitializationPanicked(
+                panic_message(payload),
+            )));
+        }
+    }
+}
+
 struct WorkerState {
     lifecycle: Mutex<WorkerLifecycle>,
     shutdown: tokio::sync::watch::Sender<bool>,
+    exited: tokio::sync::watch::Sender<bool>,
+    generation_stopping: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 struct WorkerLifecycle {
@@ -259,9 +380,18 @@ impl WorkerState {
                 package: None,
             }),
             shutdown: tokio::sync::watch::channel(false).0,
+            exited: tokio::sync::watch::channel(false).0,
+            generation_stopping: Mutex::new(None),
         }
     }
 
+    fn request_stop(&self) {
+        self.mark_stopping();
+        if let Some(flag) = lock(&self.generation_stopping).as_ref() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.shutdown.send_replace(true);
+    }
     fn health(&self) -> WorkerHealth {
         lock(&self.lifecycle).health
     }
@@ -624,52 +754,7 @@ impl WorkerHandle {
         let thread_id = id;
         let join = thread::Builder::new()
             .name(thread_name)
-            .spawn(move || {
-                // State is thread-affine and can be large. Keep its single
-                // initialized owner here instead of carrying (State, Ready)
-                // through every catch_unwind return-value frame while its
-                // constructor is still running. The panic fence itself only
-                // returns the small completion/error result.
-                let mut initialized = None;
-                let completion = panic::catch_unwind(AssertUnwindSafe(|| {
-                    initialized = Some(initialize()?);
-                    Ok::<(), Error>(())
-                }));
-                match completion {
-                    Ok(Ok(())) => {
-                        let (state, ready) = initialized
-                            .expect("successful worker initializer always transfers its state");
-                        thread_state.mark_healthy();
-                        if ready_tx.send(Ok(ready)).is_ok() {
-                            match panic::catch_unwind(AssertUnwindSafe(|| run(state))) {
-                                Ok(()) => {
-                                    thread_state.mark_stopped();
-                                }
-                                Err(payload) => {
-                                    thread_state.mark_failed();
-                                    tracing::error!(
-                                        worker = %thread_id,
-                                        panic = %panic_message(payload),
-                                        "engine worker failed; its sessions are unavailable",
-                                    );
-                                }
-                            }
-                        } else {
-                            thread_state.mark_stopped();
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        thread_state.mark_failed();
-                        let _ = ready_tx.send(Err(WorkerStartError::Initialization(error)));
-                    }
-                    Err(payload) => {
-                        thread_state.mark_failed();
-                        let _ = ready_tx.send(Err(WorkerStartError::InitializationPanicked(
-                            panic_message(payload),
-                        )));
-                    }
-                }
-            })
+            .spawn(move || run_worker_thread(thread_state, thread_id, ready_tx, initialize, run))
             .map_err(WorkerStartError::ThreadSpawn)?;
         let (join, ready) = await_initialization(ready_rx, join)?;
         Ok((
@@ -701,10 +786,29 @@ impl WorkerHandle {
                     package: None,
                 }),
                 shutdown: tokio::sync::watch::channel(false).0,
+                exited: tokio::sync::watch::channel(true).0,
+                generation_stopping: Mutex::new(None),
             }),
         })
     }
 
+    pub(crate) fn bind_stopping(
+        &self,
+        flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> anyhow::Result<()> {
+        let mut current = lock(&self.state.generation_stopping);
+        anyhow::ensure!(
+            current
+                .as_ref()
+                .is_none_or(|existing| Arc::ptr_eq(existing, &flag)),
+            "worker already belongs to another generation stop authority"
+        );
+        if *self.state.shutdown.borrow() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        *current = Some(flag);
+        Ok(())
+    }
     pub(crate) fn id(&self) -> WorkerId {
         self.id
     }
@@ -751,9 +855,10 @@ impl WorkerHandle {
     }
 
     fn request_shutdown(&self) {
-        self.state.mark_stopping();
-        self.state.shutdown.send_replace(true);
-        lock(&self.commands).take();
+        self.state.request_stop();
+        if let Some(sender) = lock(&self.commands).take() {
+            let _ = sender.try_send(DriverCommand::Shutdown);
+        }
     }
 
     fn join_shutdown(&self) {
@@ -814,12 +919,9 @@ impl Drop for WorkerHandle {
     /// continue — model unload, registry teardown — call
     /// [`shutdown`](Self::shutdown) explicitly.
     fn drop(&mut self) {
-        self.state.shutdown.send_replace(true);
-        if lock(&self.commands).take().is_some() {
-            tracing::debug!(
-                worker = %self.id,
-                "engine worker released without an explicit shutdown; not joined",
-            );
+        self.request_shutdown();
+        if lock(&self.join).is_some() {
+            tracing::debug!(worker = %self.id, "engine worker released without a join; actual exit remains observable");
         }
     }
 }
@@ -1077,11 +1179,33 @@ impl WorkerPool {
         self.workers.iter().map(|worker| worker.status()).collect()
     }
 
+    pub(crate) fn exit_witnesses(&self) -> Vec<WorkerExitWitness> {
+        self.workers
+            .iter()
+            .map(|handle| WorkerExitWitness {
+                handle: Arc::downgrade(handle),
+                state: Arc::downgrade(&handle.state),
+            })
+            .collect()
+    }
+    pub(crate) fn bind_stopping(
+        &self,
+        flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> anyhow::Result<()> {
+        for worker in self.workers.iter() {
+            worker.bind_stopping(flag.clone())?;
+        }
+        Ok(())
+    }
     /// Shut down and join every worker in the pool.
     ///
     /// **Blocking**, and idempotent, with the same contract as
     /// [`WorkerHandle::shutdown`].
     pub(crate) fn shutdown(&self) {
+        self.request_shutdown();
+        self.join_shutdown();
+    }
+    pub(crate) fn request_shutdown(&self) {
         {
             let mut admission = lock(&self.selection);
             *admission = PoolAdmission::Stopping;
@@ -1091,6 +1215,8 @@ impl WorkerPool {
                 worker.request_shutdown();
             }
         }
+    }
+    pub(crate) fn join_shutdown(&self) {
         for worker in self.workers.iter() {
             worker.join_shutdown();
         }
@@ -1163,7 +1289,10 @@ mod tests {
             commands.clone(),
             || Ok::<_, Infallible>(((), ())),
             move |()| {
-                while rx.blocking_recv().is_some() {
+                while let Some(command) = rx.blocking_recv() {
+                    if matches!(command, DriverCommand::Shutdown) {
+                        break;
+                    }
                     counter.fetch_add(1, Ordering::SeqCst);
                 }
                 counter.fetch_add(100, Ordering::SeqCst);
@@ -1600,5 +1729,87 @@ mod tests {
             error,
             WorkerStartError::InitializationChannelClosed
         ));
+    }
+}
+
+#[cfg(all(test, feature = "native-backend"))]
+mod exit_witness_tests {
+    use super::*;
+    struct HeldCapture {
+        reached: std_mpsc::SyncSender<()>,
+        release: std_mpsc::Receiver<()>,
+        _backing: Arc<Vec<u8>>,
+    }
+    impl Drop for HeldCapture {
+        fn drop(&mut self) {
+            self.reached.send(()).unwrap();
+            self.release
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        }
+    }
+    #[test]
+    fn failed_ready_waits_for_native_state_queue_and_unused_run_capture_drop() {
+        let state = Arc::new(WorkerState::new());
+        let observed = state.clone();
+        let (ready, receiver) = std_mpsc::sync_channel(1);
+        drop(receiver);
+        let (reached, reached_rx) = std_mpsc::sync_channel(1);
+        let (release, release_rx) = std_mpsc::sync_channel(1);
+        let backing = Arc::new(vec![1u8; 1024]);
+        let weak_capture = Arc::downgrade(&backing);
+        let capture = HeldCapture {
+            reached,
+            release: release_rx,
+            _backing: backing,
+        };
+        let payload = Arc::new(vec![2u8; 2048]);
+        let weak_payload = Arc::downgrade(&payload);
+        let (send, queue) = std_mpsc::channel();
+        send.send(payload).unwrap();
+        drop(send);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-native-engine");
+        let owner = thread::spawn(move || {
+            run_worker_thread(
+                state,
+                WorkerId::PRIMARY,
+                ready,
+                move || {
+                    let engine = onnx_genai::Engine::from_dir(
+                        &root,
+                        onnx_genai_engine::EngineConfig {
+                            decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+                            native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                            ..Default::default()
+                        },
+                    )?;
+                    Ok::<_, anyhow::Error>(((engine, queue), ()))
+                },
+                move |_state| {
+                    drop(capture);
+                    panic!("abandoned ready receiver must never run");
+                },
+            )
+        });
+        reached_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert!(
+            weak_payload.upgrade().is_none(),
+            "queued actual backing survives state drop"
+        );
+        assert!(weak_capture.upgrade().is_some());
+        assert!(
+            !*observed.exited.borrow(),
+            "unused run closure still owns backing"
+        );
+        release.send(()).unwrap();
+        owner.join().unwrap();
+        assert!(weak_capture.upgrade().is_none());
+        assert!(
+            *observed.exited.borrow(),
+            "completion survives an external state observer"
+        );
     }
 }

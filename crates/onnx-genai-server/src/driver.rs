@@ -125,6 +125,7 @@ impl WorkerPolicyResolution {
 
 #[derive(Clone)]
 pub(crate) struct EngineDriver {
+    stopping: Arc<std::sync::atomic::AtomicBool>,
     /// The owner threads that execute the model. Every command
     /// names the worker it must reach rather than assuming there is only one.
     pub(crate) workers: WorkerPool,
@@ -276,6 +277,7 @@ impl SessionForkPublication {
 }
 
 pub(crate) enum DriverCommand {
+    Shutdown,
     Realtime(crate::realtime::RealtimeCommand),
     Slot {
         operation: crate::slots::SlotOperation,
@@ -461,8 +463,20 @@ impl From<DriverEvent> for QueuedDriverEvent {
     }
 }
 #[derive(Clone)]
-pub(crate) struct DriverEventSender(mpsc::Sender<QueuedDriverEvent>);
+pub(crate) struct DriverEventSender(
+    mpsc::Sender<QueuedDriverEvent>,
+    Option<Arc<std::sync::atomic::AtomicBool>>,
+);
 impl DriverEventSender {
+    fn with_stopping(mut self, stopping: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.1 = Some(stopping);
+        self
+    }
+    fn stopping(&self) -> bool {
+        self.1
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
     pub(crate) fn try_send(
         &self,
         event: impl Into<QueuedDriverEvent>,
@@ -549,7 +563,7 @@ impl DriverEventReceiver {
 pub(crate) fn driver_event_channel(capacity: usize) -> (DriverEventSender, DriverEventReceiver) {
     let (sender, receiver) = mpsc::channel(capacity);
     (
-        DriverEventSender(sender),
+        DriverEventSender(sender, None),
         DriverEventReceiver {
             receiver,
             pending: None,
@@ -630,6 +644,15 @@ impl DriverFailure {
     }
 
     pub(crate) fn from_engine_error(error: &anyhow::Error) -> Self {
+        if error
+            .chain()
+            .any(|cause| cause.is::<crate::shutdown::ServerStopping>())
+        {
+            return Self {
+                message: error.to_string(),
+                kind: DriverFailureKind::WorkerUnavailable,
+            };
+        }
         if error
             .chain()
             .any(|source| source.is::<onnx_genai_engine::ProcessorConfigurationError>())
@@ -790,6 +813,7 @@ impl WorkerPermit {
 
 #[derive(Clone, Copy)]
 struct MicrobatchAdmission<'a> {
+    stopping: &'a std::sync::atomic::AtomicBool,
     max_queue_depth: usize,
     generation_capacity: &'a Semaphore,
     worker_count: usize,
@@ -800,6 +824,7 @@ struct MicrobatchAdmission<'a> {
 /// `DropProbe` is `()` in production. Tests use the final field to observe that
 /// the preceding `Engine` has already been dropped on the worker thread.
 struct EngineWorkerState<DropProbe> {
+    stopping: Arc<std::sync::atomic::AtomicBool>,
     native_slot: Option<Arc<crate::slots::NativeSlot>>,
     engine: Engine,
     commands: Option<mpsc::Receiver<DriverCommand>>,
@@ -898,6 +923,7 @@ impl Drop for StartingWorkers {
 }
 
 struct EngineWorkerConfig {
+    stopping: Arc<std::sync::atomic::AtomicBool>,
     max_batch: usize,
     max_queue_depth: usize,
     generation_capacity: Arc<Semaphore>,
@@ -912,6 +938,7 @@ fn prepare_engine_worker<DropProbe>(
     config: EngineWorkerConfig,
 ) -> anyhow::Result<(EngineWorkerState<DropProbe>, EngineWorkerReady)> {
     let EngineWorkerConfig {
+        stopping,
         max_batch,
         max_queue_depth,
         generation_capacity,
@@ -991,6 +1018,7 @@ fn prepare_engine_worker<DropProbe>(
     };
     Ok((
         EngineWorkerState {
+            stopping,
             native_slot,
             engine,
             commands: Some(rx),
@@ -1057,6 +1085,7 @@ impl EngineDriver {
                 tx,
             )),
             model: crate::lease::ModelKey::new(""),
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             generation_capacity: Arc::new(Semaphore::new(0)),
             generation_capacity_size: 0,
             // A test double drives no engine, so there is no pool to
@@ -1161,6 +1190,8 @@ impl EngineDriver {
         worker_policy.get().checked_mul(max_queue_depth).context("--parallel multiplied by max_queue_depth overflows queued command capacity; reduce workers or queue depth")?;
         let model_instance = ModelInstanceId::allocate()?;
         let (commands, rx) = mpsc::channel(max_queue_depth);
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let primary_stopping = stopping.clone();
         let generation_capacity = Arc::new(Semaphore::new(max_queue_depth));
         let driver_capacity = generation_capacity.clone();
         let worker_id = WorkerId::PRIMARY;
@@ -1184,6 +1215,7 @@ impl EngineDriver {
                         rx,
                         drop_probe,
                         EngineWorkerConfig {
+                            stopping: primary_stopping,
                             max_batch,
                             max_queue_depth,
                             generation_capacity: driver_capacity,
@@ -1233,6 +1265,7 @@ impl EngineDriver {
                 let driver_capacity = Arc::clone(&generation_capacity);
                 let before_additional_worker = Arc::clone(&before_additional_worker);
                 let worker_metrics = Arc::clone(&execution_metrics);
+                let worker_stopping = stopping.clone();
                 let started = WorkerHandle::spawn(
                     worker_id,
                     format!("onnx-genai-batch-driver-{worker_id}"),
@@ -1247,6 +1280,7 @@ impl EngineDriver {
                             rx,
                             (),
                             EngineWorkerConfig {
+                                stopping: worker_stopping,
                                 max_batch, max_queue_depth, generation_capacity: driver_capacity, worker_count,
                                 observation: onnx_genai_engine::execution_metrics::ExecutionObservation::Enabled(worker_metrics),
                             },
@@ -1306,12 +1340,17 @@ impl EngineDriver {
         let native_slots = Arc::new(slot_backing);
         let first_ready = worker_readies.remove_first()?;
         let workers = worker_handles.commit();
+        if let Err(error) = workers.bind_stopping(stopping.clone()) {
+            workers.shutdown();
+            return Err(error);
+        }
         tracing::info!(workers = workers.len(), "engine worker pool started",);
         Ok((
             Self {
                 // Rebound by `ModelHandle::new`, which is the first thing that
                 // knows the id this engine was loaded as.
                 model: ModelKey::new(""),
+                stopping,
                 workers,
                 parallel_policy,
                 execution_metrics,
@@ -1371,8 +1410,18 @@ impl EngineDriver {
     /// it is running. When it returns, the engine's ORT sessions, KV pages, and
     /// device allocations have been released on the thread that created them,
     /// and later commands report the stopped owner with a reload remedy.
+    pub(crate) fn request_shutdown(&self) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.generation_capacity.close();
+        self.workers.request_shutdown();
+    }
+    pub(crate) fn join_shutdown(&self) {
+        self.workers.join_shutdown();
+    }
     pub(crate) fn shutdown(&self) {
-        self.workers.shutdown();
+        self.request_shutdown();
+        self.join_shutdown();
     }
 
     /// The sender for a session-bound command, addressed to the worker that
@@ -1781,6 +1830,7 @@ impl EngineDriver {
             .sender_for(worker)
             .map_err(generate_submit_worker_error)?;
         let (events, rx) = driver_event_channel(DRIVER_OUTPUT_BUFFER);
+        let events = events.with_stopping(self.stopping.clone());
         let (admission, admission_rx) = oneshot::channel();
         crate::metrics::generation_queued();
         // The guard moves into the command, and the command moves into `send`.
@@ -1836,6 +1886,7 @@ impl EngineDriver {
             .map_err(|_| anyhow::anyhow!("generation capacity exceeded"))?;
         let permit = WorkerPermit::new(admission_permit, turn, &self.execution_metrics);
         let (events, mut receiver) = driver_event_channel(DRIVER_OUTPUT_BUFFER);
+        let events = events.with_stopping(self.stopping.clone());
         let (admission, _admission_rx) = oneshot::channel();
         let command = DriverCommand::Generate {
             delivery_mode: GenerationDelivery::Buffered,
@@ -2040,6 +2091,7 @@ impl EngineDriver {
     ) -> Result<SubmittedPrefill, GenerateSubmitError> {
         let (worker, commands, permit) = self.reserve_command_on(selected)?;
         let (events, progress) = driver_event_channel(16);
+        let events = events.with_stopping(self.stopping.clone());
         let control = generation_control_for_events(&events);
         let (reply, result) = oneshot::channel();
         let (admission, admitted) = oneshot::channel();
@@ -2093,6 +2145,7 @@ impl EngineDriver {
             .map_err(generate_submit_worker_error)?;
 
         let (events, rx) = driver_event_channel(DRIVER_OUTPUT_BUFFER);
+        let events = events.with_stopping(self.stopping.clone());
         let (admission, admission_rx) = oneshot::channel();
         crate::metrics::generation_queued();
         if commands
@@ -2216,10 +2269,13 @@ fn run_engine_driver<DropProbe>(mut worker: EngineWorkerState<DropProbe>) {
             &mut worker.engine,
             commands,
             worker.max_batch,
-            worker.max_queue_depth,
-            &worker.generation_capacity,
+            MicrobatchAdmission {
+                stopping: worker.stopping.as_ref(),
+                max_queue_depth: worker.max_queue_depth,
+                generation_capacity: &worker.generation_capacity,
+                worker_count: worker.worker_count,
+            },
             &worker.resource_snapshot,
-            worker.worker_count,
         );
     } else {
         tracing::info!(
@@ -2230,19 +2286,44 @@ fn run_engine_driver<DropProbe>(mut worker: EngineWorkerState<DropProbe>) {
         run_fallback_engine_driver(
             &mut worker.engine,
             commands,
+            &worker.stopping,
             &worker.resource_snapshot,
             worker.native_slot.as_ref(),
         );
     }
 }
 
+fn reject_shutdown_command(command: DriverCommand) {
+    if let DriverCommand::Generate {
+        admission, events, ..
+    } = command
+    {
+        crate::metrics::generation_queue_cancelled();
+        let failure = DriverFailure {
+            message: crate::shutdown::ServerStopping.to_string(),
+            kind: DriverFailureKind::WorkerUnavailable,
+        };
+        let _ = admission.send(Err(failure.clone()));
+        let _ = events.try_send(DriverEvent::Error(failure));
+    }
+}
+
 fn run_fallback_engine_driver(
     engine: &mut Engine,
     mut rx: mpsc::Receiver<DriverCommand>,
+    stopping: &Arc<std::sync::atomic::AtomicBool>,
     resource_snapshot: &Mutex<Option<GovernorSnapshot>>,
     slot: Option<&Arc<crate::slots::NativeSlot>>,
 ) {
     while let Some(command) = rx.blocking_recv() {
+        if stopping.load(std::sync::atomic::Ordering::Acquire) {
+            rx.close();
+            reject_shutdown_command(command);
+            while let Ok(command) = rx.try_recv() {
+                reject_shutdown_command(command);
+            }
+            break;
+        }
         let mut completion = slot.map(crate::slots::NativeSlot::begin);
         handle_driver_command(engine, command, &mut completion);
         // Covers closed consumers and commands with owner-side handshakes.
@@ -2256,11 +2337,10 @@ fn run_static_engine_driver(
     engine: &mut Engine,
     mut rx: mpsc::Receiver<DriverCommand>,
     max_batch: usize,
-    max_queue_depth: usize,
-    generation_capacity: &Semaphore,
+    batch_admission: MicrobatchAdmission<'_>,
     resource_snapshot: &Mutex<Option<GovernorSnapshot>>,
-    worker_count: usize,
 ) {
+    let stopping = batch_admission.stopping;
     // The current ContinuousBatchManager API accepts GenerateRequest only.
     // X-Session-Id requests keep using the driver's per-request engine path so
     // persistent engine KV/session semantics are preserved until the manager
@@ -2278,9 +2358,33 @@ fn run_static_engine_driver(
             }
         }
 
+        if stopping.load(std::sync::atomic::Ordering::Acquire) {
+            rx.close();
+            for command in deferred.drain(..) {
+                reject_shutdown_command(command);
+            }
+            while let Ok(command) = rx.try_recv() {
+                reject_shutdown_command(command);
+            }
+            return;
+        }
         let Some(first) = deferred.pop_front().or_else(|| rx.blocking_recv()) else {
             break;
         };
+
+        // A retained sender can wake an idle worker after the first stop check.
+        // Recheck before dispatching any command, including slot/realtime work.
+        if stopping.load(std::sync::atomic::Ordering::Acquire) {
+            rx.close();
+            reject_shutdown_command(first);
+            for command in deferred.drain(..) {
+                reject_shutdown_command(command);
+            }
+            while let Ok(command) = rx.try_recv() {
+                reject_shutdown_command(command);
+            }
+            return;
+        }
 
         match first {
             DriverCommand::Generate {
@@ -2299,11 +2403,7 @@ fn run_static_engine_driver(
                     &mut rx,
                     &mut deferred,
                     max_batch,
-                    MicrobatchAdmission {
-                        max_queue_depth,
-                        generation_capacity,
-                        worker_count,
-                    },
+                    batch_admission,
                     resource_snapshot,
                     PendingGeneration {
                         delivery_mode,
@@ -2340,6 +2440,7 @@ fn run_static_batch_until_idle(
     resource_snapshot: &Mutex<Option<GovernorSnapshot>>,
     first: PendingGeneration,
 ) {
+    let stopping = admission.stopping;
     let mut initial = vec![first];
 
     let started = Instant::now();
@@ -2469,6 +2570,18 @@ fn run_static_batch_until_idle(
         }
     }
 
+    if stopping.load(std::sync::atomic::Ordering::Acquire) {
+        for pending in initial {
+            crate::metrics::generation_queue_cancelled();
+            let failure = DriverFailure {
+                message: crate::shutdown::ServerStopping.to_string(),
+                kind: DriverFailureKind::WorkerUnavailable,
+            };
+            let _ = pending.admission.send(Err(failure.clone()));
+            let _ = pending.events.try_send(DriverEvent::Error(failure));
+        }
+        return;
+    }
     if initial.len() == 1 && !saw_pending_sibling {
         let pending = initial
             .pop()
@@ -2503,6 +2616,24 @@ fn run_static_batch_until_idle(
     }
 
     loop {
+        if stopping.load(std::sync::atomic::Ordering::Acquire) {
+            for &id in routes.keys().chain(abandoned.keys()) {
+                if let Err(error) = manager.cancel(ContinuousBatchHandle { id }) {
+                    tracing::error!(%error, "cancel active batch row during server shutdown");
+                }
+            }
+            for (_, mut route) in routes.drain().chain(abandoned.drain()) {
+                let failure = DriverFailure {
+                    message: crate::shutdown::ServerStopping.to_string(),
+                    kind: DriverFailureKind::WorkerUnavailable,
+                };
+                if let Some(admission) = route.admission.take() {
+                    let _ = admission.send(Err(failure.clone()));
+                }
+                let _ = route.events.try_send(DriverEvent::Error(failure));
+            }
+            return;
+        }
         while routes.len() + abandoned.len() < manager.max_batch() {
             match deferred.pop_front() {
                 Some(DriverCommand::Generate {
@@ -3016,6 +3147,7 @@ fn handle_driver_command(
         _ => onnx_genai_engine::execution_metrics::ExecutionClass::Unclassified,
     });
     match command {
+        DriverCommand::Shutdown => {}
         DriverCommand::Realtime(command) => command.run(engine),
         DriverCommand::Slot {
             operation,
@@ -3484,7 +3616,14 @@ impl std::error::Error for DriverDeliveryError {}
 fn generation_control_for_events(events: &DriverEventSender) -> GenerationControl {
     let cancellation_events = events.clone();
     let progress_events = events.clone();
+    let stop_events = events.clone();
     GenerationControl::from_cancellation_probe(move || cancellation_events.is_closed())
+        .with_checkpoint(move |_| {
+            if stop_events.stopping() {
+                return Err(crate::shutdown::ServerStopping.into());
+            }
+            Ok(())
+        })
         .with_prompt_progress(move |progress| {
             deliver_event(&progress_events, DriverEvent::PromptProgress(progress))
         })
@@ -4594,6 +4733,7 @@ mod admission_tests {
             workers: WorkerPool::single(WorkerHandle::detached(WorkerId::PRIMARY, commands)),
             execution_metrics: Arc::new(Default::default()),
             model: ModelKey::new("stub"),
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             generation_capacity: Arc::new(Semaphore::new(1)),
             generation_capacity_size: 1,
             kv_telemetry: Arc::new(KvTelemetry::default()),
@@ -5099,6 +5239,7 @@ mod admission_tests {
             workers: WorkerPool::single(WorkerHandle::detached(WorkerId::PRIMARY, commands)),
             execution_metrics: Arc::new(Default::default()),
             model: ModelKey::new("stub"),
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             generation_capacity: Arc::new(Semaphore::new(1)),
             generation_capacity_size: 1,
             kv_telemetry: Arc::new(KvTelemetry::default()),
@@ -5164,6 +5305,7 @@ mod admission_tests {
             workers: WorkerPool::single(WorkerHandle::detached(WorkerId::PRIMARY, commands)),
             execution_metrics: Arc::new(Default::default()),
             model: ModelKey::new("stub"),
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             // One permit, so the second acquisition below finds the gate shut.
             generation_capacity: Arc::new(Semaphore::new(1)),
             generation_capacity_size: 1,

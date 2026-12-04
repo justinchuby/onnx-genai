@@ -217,6 +217,7 @@ pub enum ExtensionAdmissionError {
 const V1: SchemaVersion = INITIAL_SCHEMA_VERSION;
 
 pub const TAGGED_JSON_V1: ExtensionId = ExtensionId::new("tagged-json", "v1");
+pub const CHANNEL_XML_V1: ExtensionId = ExtensionId::new("channel-xml", "v1");
 pub const FUNCTION_KEY_JSON_V1: ExtensionId = ExtensionId::new("function-key-json", "v1");
 pub const ATEM_XML_V1: ExtensionId = ExtensionId::new("atem-xml", "v1");
 pub const TOKEN_CONTEXT_V1: ExtensionId = ExtensionId::new("onnx-genai.token-context", "1");
@@ -310,6 +311,18 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
         admission_consumer: "onnx_genai_metadata::tool_protocol::resolve",
         fallback: FallbackClass::SemanticRequired,
         // Template/history, request bounds and staged parser share this contract.
+        status: SupportStatus::Implemented,
+    },
+    ExtensionDescriptor {
+        id: CHANNEL_XML_V1,
+        surface: ExtensionSurface::ToolProtocol,
+        schema_floor: TOOL_PROTOCOL_SCHEMA_VERSION,
+        declaration: "package.tool_protocol",
+        normative_reference: "docs/genai/INFERENCE_METADATA_DECISIONS.md#channel-xmlv1",
+        admission_consumer: "onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlCursor",
+        fallback: FallbackClass::SemanticRequired,
+        // Engine constraints/publication and chat transports consume the same
+        // seeded canonical cursor. Realtime separately admits its output contract.
         status: SupportStatus::Implemented,
     },
     ExtensionDescriptor {

@@ -3032,6 +3032,14 @@ pub enum FinishReason {
     ToolCalls,
 }
 
+impl FinishReason {
+    /// An external generation ceiling can stop a valid channel prefix before
+    /// its outer framing closes; it does not admit an unfinished tool call.
+    pub(crate) fn permits_incomplete_channel(&self) -> bool {
+        matches!(self, Self::MaxTokens | Self::Length)
+    }
+}
+
 /// Scheduler admission reduced the requested generation ceiling to preserve the
 /// shared KV byte-budget guarantee.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

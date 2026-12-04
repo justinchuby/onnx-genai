@@ -672,12 +672,16 @@ pub(crate) fn commit_selected_token(
         state.text_decoder.commit_probability_budget(accepted);
     }
     let terminal = finish_reason.is_some() || state.step + 1 >= options.max_new_tokens;
+    let publication_finish = finish_reason
+        .clone()
+        .or_else(|| (state.step + 1 >= options.max_new_tokens).then_some(FinishReason::MaxTokens));
     let channels = match chain.channel_delivery() {
         crate::text_publication::ChannelDelivery::Live => state.publication.observe(
             options,
             &state.allocation_scope,
             &token_text,
             terminal.then_some(state.generated_text.as_str()),
+            publication_finish.as_ref(),
         )?,
         // The actual Native turn stager delivers only after full semantic
         // commit. Final-result preparation supplies its immutable row table.
@@ -758,6 +762,7 @@ pub(crate) fn finish_result(
         &text_fragments,
         text.as_str(),
         scope,
+        &finish_reason,
     )?;
     Ok(GenerateResult {
         channels,
