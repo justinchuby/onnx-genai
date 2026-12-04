@@ -29,6 +29,17 @@ fn plugin(host_arenas: Option<NativePluginHostArenaCapacities>) -> NativeDecodeD
 }
 
 fn package() -> anyhow::Result<tempfile::TempDir> {
+    package_with_external_layout(64, 72)
+}
+
+fn package_with_external_layout(
+    offset: usize,
+    file_bytes: usize,
+) -> anyhow::Result<tempfile::TempDir> {
+    anyhow::ensure!(
+        file_bytes >= offset + 8,
+        "external fixture must retain both bias values"
+    );
     use onnx_runtime_ir::WeightRef;
     let root = tempfile::tempdir()?;
     let source = tiny_decoder(false);
@@ -83,20 +94,21 @@ fn package() -> anyhow::Result<tempfile::TempDir> {
     bias.raw_data.clear();
     bias.data_location = 1;
     bias.external_data = [
-        ("location", "weights.bin"),
-        ("offset", "64"),
-        ("length", "8"),
+        ("location", "weights.bin".to_owned()),
+        ("offset", offset.to_string()),
+        ("length", "8".to_owned()),
     ]
     .into_iter()
     .map(
         |(key, value)| onnx_runtime_loader::proto::onnx::StringStringEntryProto {
             key: key.into(),
-            value: value.into(),
+            value,
         },
     )
     .collect();
-    let mut bytes = vec![0; 64];
+    let mut bytes = vec![0; offset];
     bytes.extend([(-1_f32).to_le_bytes(), 1_f32.to_le_bytes()].concat());
+    bytes.resize(file_bytes, 0);
     std::fs::write(root.path().join("weights.bin"), bytes)?;
     std::fs::write(root.path().join("decoder.onnx"), model.encode_to_vec())?;
     let authored = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -179,8 +191,28 @@ fn decoder_on(
     )
 }
 
+fn host_page_size() -> anyhow::Result<usize> {
+    #[cfg(unix)]
+    {
+        // SAFETY: querying this process's page size has no pointer arguments.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        anyhow::ensure!(
+            page > 0,
+            "query the host page size for the mapped MLX fixture"
+        );
+        Ok(usize::try_from(page)?)
+    }
+    #[cfg(not(unix))]
+    {
+        anyhow::bail!("MLX Engine test requires a Unix Metal host")
+    }
+}
+
 fn engine_mode(scoped: bool) -> anyhow::Result<()> {
-    let root = package()?;
+    // NoCopy import requires an actual page-aligned source and a page-rounded
+    // file tail. Keep the ordinary short-file fixture for scoped-copy tests.
+    let page = host_page_size()?;
+    let root = package_with_external_layout(page, 2 * page)?;
     let mut engine = Engine::from_dir(
         root.path(),
         EngineConfig {

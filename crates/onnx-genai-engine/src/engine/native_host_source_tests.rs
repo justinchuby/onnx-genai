@@ -239,3 +239,121 @@ fn early_mapping_domain_reaches_final_provider_and_real_external_file_run() -> a
     }
     Ok(())
 }
+
+#[test]
+fn scoped_plugin_admits_external_sources_before_loading_its_library() -> anyhow::Result<()> {
+    use crate::{
+        Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice,
+        NativePluginHostArenaCapacities, ResourceLimit,
+    };
+    use onnx_runtime_loader::proto::onnx;
+    let root = tempfile::tempdir()?;
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
+    let mut model = onnx_runtime_loader::proto::decode_model(
+        &onnx_runtime_loader::read_model_binary(
+            fixture.join("model.onnx.textproto"),
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )?,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )?;
+    const SOURCE_BYTES: u64 = 32 << 20;
+    // A valid unused initializer is still a real original file mapping, not
+    // merely a predicted tensor size. A sparse file avoids a test payload Vec.
+    let weights_path = root.path().join("weights.bin");
+    std::fs::File::create(&weights_path)?.set_len(SOURCE_BYTES)?;
+    model
+        .graph
+        .as_mut()
+        .unwrap()
+        .initializer
+        .push(onnx::TensorProto {
+            name: "cold_source_admission_weight".into(),
+            data_type: 1,
+            dims: vec![(SOURCE_BYTES / 4) as i64],
+            data_location: 1,
+            external_data: [
+                ("location", "weights.bin".to_owned()),
+                ("offset", "0".to_owned()),
+                ("length", SOURCE_BYTES.to_string()),
+            ]
+            .into_iter()
+            .map(|(key, value)| onnx::StringStringEntryProto {
+                key: key.into(),
+                value,
+            })
+            .collect(),
+            ..Default::default()
+        });
+    std::fs::write(root.path().join("decoder.onnx"), model.encode_to_vec())?;
+    let metadata = std::fs::read_to_string(fixture.join("inference_metadata.yaml"))?
+        .replace("artifact: model.onnx.textproto", "artifact: decoder.onnx");
+    std::fs::write(root.path().join("inference_metadata.yaml"), metadata)?;
+    std::fs::copy(
+        fixture.join("tokenizer.json"),
+        root.path().join("tokenizer.json"),
+    )?;
+    // Device configuration validates existence before source planning. This
+    // existing invalid image can only fail when actual plugin loading is reached.
+    let library = root.path().join("invalid-native-plugin.image");
+    std::fs::write(&library, b"not a native dynamic library")?;
+    for (scoped, host_bytes, expect_source_refusal) in [
+        (true, 8 << 20, true),
+        (true, 96 << 20, false),
+        (false, 8 << 20, false),
+    ] {
+        let result = Engine::from_dir(
+            root.path(),
+            EngineConfig {
+                decode_backend: EngineDecodeBackend::Native,
+                native_device: Some(NativeDecodeDevice::Plugin {
+                    library: library.clone(),
+                    registration_name: None,
+                    provider_name: "cold-source-admission-test".into(),
+                    host_arenas: scoped.then_some(NativePluginHostArenaCapacities {
+                        weights: 64 << 10,
+                        session_workspace: 64 << 10,
+                        step_workspace: 64 << 10,
+                    }),
+                }),
+                limits: ResourceLimits {
+                    host_ram_limit: ResourceLimit::Bytes(host_bytes),
+                    vram_limit: ResourceLimit::Bytes(128 << 20),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("invalid library must not load"),
+        };
+        let refused_source = matches!(error.downcast_ref::<onnx_runtime_loader::LoaderError>(),
+            Some(onnx_runtime_loader::LoaderError::ExternalMappingAdmission { path, bytes, .. })
+                if path == &weights_path && *bytes == SOURCE_BYTES);
+        if expect_source_refusal {
+            assert!(
+                refused_source,
+                "scoped source must refuse before plugin loading: {error:#}"
+            );
+            assert!(!format!("{error:#}").contains("initialize native plugin execution provider"));
+        } else {
+            assert!(
+                !refused_source,
+                "sufficient scoped headroom or unscoped loading must pass source admission: {error:#}"
+            );
+            let message = format!("{error:#}");
+            let library_boundary = if scoped {
+                "load native arena factory from plugin"
+            } else {
+                "failed to open plugin dynamic library"
+            };
+            assert!(
+                message.contains(library_boundary)
+                    && message.contains(&library.display().to_string()),
+                "{message}"
+            );
+        }
+    }
+    Ok(())
+}

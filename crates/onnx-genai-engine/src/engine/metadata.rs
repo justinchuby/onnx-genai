@@ -461,52 +461,44 @@ pub(crate) fn decoder_graph_info_from_model_path(
     model_path: &Path,
     limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<Option<onnx_genai_genai_config::ModelGraphInfo>> {
-    use onnx_runtime_ir::Dim;
-    let graph = match onnx_runtime_loader::load_model(model_path, limits) {
-        Ok(graph) => graph,
-        Err(error @ onnx_runtime_loader::LoaderError::LoadLimit { .. }) => return Err(error.into()),
+    let graph = match scan_model_proto(model_path, limits) {
+        Ok(model) => match model.graph {
+            Some(graph) => graph,
+            None => return Ok(None),
+        },
+        Err(error)
+            if matches!(
+                error.downcast_ref::<onnx_runtime_loader::LoaderError>(),
+                Some(onnx_runtime_loader::LoaderError::LoadLimit { .. })
+            ) =>
+        {
+            return Err(error);
+        }
         Err(_) => return Ok(None),
     };
-    let tensor_info = |direction: &str,
-                       id: &onnx_runtime_ir::ValueId|
-     -> anyhow::Result<Option<onnx_genai_genai_config::GraphTensorInfo>> {
-        let value = graph.value(*id);
-        let Some(name) = value.name.clone() else {
-            return Ok(None);
-        };
-        require_known_graph_port_shape(&graph, *id, model_path, direction, &name)?;
-        Ok(Some(onnx_genai_genai_config::GraphTensorInfo {
-            name,
-            dtype: ir_dtype_name(value.dtype).to_owned(),
-            dimensions: value
-                .shape
-                .iter()
-                .map(|dim| match dim {
-                    Dim::Static(value) => Some(*value),
-                    Dim::Symbolic(_) => None,
-                })
-                .collect(),
-        }))
-    };
-    let inputs = graph
-        .inputs
-        .iter()
-        .map(|id| tensor_info("input", id))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let Some(inputs) = inputs.into_iter().collect::<Option<Vec<_>>>() else {
-        return Ok(None);
-    };
-    let outputs = graph
-        .outputs
-        .iter()
-        .map(|id| tensor_info("output", id))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let Some(outputs) = outputs.into_iter().collect::<Option<Vec<_>>>() else {
-        return Ok(None);
+    let (inputs, outputs) = declared_graph_ports(&graph, model_path)?;
+    let convert = |ports: Vec<DeclaredGraphPort>| {
+        ports
+            .into_iter()
+            .map(|port| onnx_genai_genai_config::GraphTensorInfo {
+                name: port.name,
+                dtype: ir_dtype_name(port.dtype).to_owned(),
+                dimensions: port
+                    .shape
+                    .into_iter()
+                    .map(|dim| match dim {
+                        onnx_genai_metadata::TensorDimension::Fixed(value) => {
+                            usize::try_from(value).ok()
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            })
+            .collect()
     };
     Ok(Some(onnx_genai_genai_config::ModelGraphInfo {
-        inputs,
-        outputs,
+        inputs: convert(inputs),
+        outputs: convert(outputs),
     }))
 }
 
@@ -602,15 +594,34 @@ struct ScanModelProto {
 
 #[derive(Clone, PartialEq, ::prost::Message)]
 struct ScanGraphProto {
-    /// `GraphProto.node`. `initializer` (tag 5) and every other field is skipped.
+    /// `GraphProto.node`. Only selective metadata and port declarations are retained.
     #[prost(message, repeated, tag = "1")]
     node: Vec<ScanNodeProto>,
     /// `GraphProto.name`.
     #[prost(string, tag = "2")]
     name: String,
+    /// Declared ports and initializer names only; no payload or external file is read.
+    #[prost(message, repeated, tag = "11")]
+    input: Vec<onnx_runtime_loader::proto::onnx::ValueInfoProto>,
+    #[prost(message, repeated, tag = "12")]
+    output: Vec<onnx_runtime_loader::proto::onnx::ValueInfoProto>,
+    #[prost(message, repeated, tag = "5")]
+    initializer: Vec<ScanInitializerName>,
+    #[prost(message, repeated, tag = "15")]
+    sparse_initializer: Vec<ScanSparseInitializerName>,
     /// `GraphProto.metadata_props`.
     #[prost(message, repeated, tag = "16")]
     metadata_props: Vec<ScanStringEntryProto>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct ScanInitializerName {
+    #[prost(string, tag = "8")]
+    name: String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct ScanSparseInitializerName {
+    #[prost(message, optional, tag = "1")]
+    values: Option<ScanInitializerName>,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -700,67 +711,107 @@ pub fn graph_port_contracts(
     model_path: &Path,
     limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<std::collections::BTreeMap<String, onnx_genai_metadata::TensorContract>> {
-    let graph = onnx_runtime_loader::load_model(model_path, limits).with_context(|| {
-        format!(
-            "Failed to inspect ONNX graph ports in '{}'",
-            model_path.display()
-        )
-    })?;
-    let mut contracts = std::collections::BTreeMap::new();
-    for (direction, ids) in [("input", &graph.inputs), ("output", &graph.outputs)] {
-        for id in ids {
-            let value = graph.value(*id);
-            let Some(name) = value.name.clone() else {
-                continue;
-            };
-            require_known_graph_port_shape(&graph, *id, model_path, direction, &name)?;
-            contracts.insert(
-                name,
+    let graph = scan_model_proto(model_path, limits)
+        .with_context(|| {
+            format!(
+                "Failed to inspect ONNX graph ports in '{}'",
+                model_path.display()
+            )
+        })?
+        .graph
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Cannot inspect ONNX graph ports in '{}': model has no graph",
+                model_path.display()
+            )
+        })?;
+    let (inputs, outputs) = declared_graph_ports(&graph, model_path)?;
+    Ok(inputs
+        .into_iter()
+        .chain(outputs)
+        .map(|port| {
+            (
+                port.name,
                 onnx_genai_metadata::TensorContract {
-                    dtype: ir_dtype_name(value.dtype).to_owned(),
-                    shape: value
-                        .shape
-                        .iter()
-                        .map(|dimension| match dimension {
-                            onnx_runtime_ir::Dim::Static(extent) => {
-                                onnx_genai_metadata::TensorDimension::Fixed(
-                                    i64::try_from(*extent)
-                                        .expect("ONNX dimensions are non-negative signed int64"),
-                                )
-                            }
-                            onnx_runtime_ir::Dim::Symbolic(symbol) => graph
-                                .symbol_constraints
-                                .get(symbol)
-                                .and_then(|constraints| constraints.name.clone())
-                                .map(onnx_genai_metadata::TensorDimension::Symbol)
-                                .unwrap_or(onnx_genai_metadata::TensorDimension::Any),
-                        })
-                        .collect(),
+                    dtype: ir_dtype_name(port.dtype).to_owned(),
+                    shape: port.shape,
                     optional: false,
                     batch_layout: onnx_genai_metadata::BatchLayout::RequestAligned { axis: 0 },
                     padding: Vec::new(),
                 },
-            );
-        }
-    }
-    Ok(contracts)
+            )
+        })
+        .collect())
 }
 
-fn require_known_graph_port_shape(
-    graph: &onnx_runtime_ir::Graph,
-    id: onnx_runtime_ir::ValueId,
+struct DeclaredGraphPort {
+    name: String,
+    dtype: onnx_runtime_ir::DataType,
+    shape: Vec<onnx_genai_metadata::TensorDimension>,
+}
+
+/// Project declarations without lowering a graph or materializing any weights.
+fn declared_graph_ports(
+    graph: &ScanGraphProto,
     model_path: &Path,
-    direction: &str,
-    name: &str,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        graph.value_shape_is_known(id),
-        "Cannot derive portable metadata from ONNX model '{}': graph {direction} port '{name}' \
-         has unknown rank/shape. Portable metadata requires an explicit shape/rank; `shape: []` \
-         is reserved for a known scalar.",
-        model_path.display()
-    );
-    Ok(())
+) -> anyhow::Result<(Vec<DeclaredGraphPort>, Vec<DeclaredGraphPort>)> {
+    use onnx_genai_metadata::TensorDimension;
+    use onnx_runtime_loader::proto::onnx::{tensor_shape_proto::dimension::Value, type_proto};
+    let initializers: std::collections::HashSet<&str> = graph
+        .initializer
+        .iter()
+        .map(|tensor| tensor.name.as_str())
+        .chain(
+            graph
+                .sparse_initializer
+                .iter()
+                .filter_map(|tensor| tensor.values.as_ref().map(|values| values.name.as_str())),
+        )
+        .collect();
+    let port = |value: &onnx_runtime_loader::proto::onnx::ValueInfoProto,
+                direction: &str|
+     -> anyhow::Result<DeclaredGraphPort> {
+        let tensor = match value.r#type.as_ref().and_then(|ty| ty.value.as_ref()) {
+            Some(type_proto::Value::TensorType(tensor)) => Some(tensor),
+            _ => None,
+        };
+        let shape = tensor.and_then(|tensor| tensor.shape.as_ref()).ok_or_else(|| anyhow::anyhow!(
+            "Cannot derive portable metadata from ONNX model '{}': graph {direction} port '{}' has unknown rank/shape. Portable metadata requires an explicit shape/rank; `shape: []` is reserved for a known scalar.", model_path.display(), value.name
+        ))?;
+        let dtype_code = tensor.ok_or_else(|| anyhow::anyhow!("Cannot inspect graph {direction} port '{}': expected a dense tensor declaration", value.name))?.elem_type;
+        let dtype = onnx_runtime_ir::DataType::from_onnx(dtype_code).ok_or_else(|| anyhow::anyhow!(
+            "Cannot inspect ONNX model '{}': graph {direction} port '{}' has unsupported dtype code {dtype_code}; declare a supported tensor element type", model_path.display(), value.name
+        ))?;
+        let shape = shape
+            .dim
+            .iter()
+            .map(|dimension| match &dimension.value {
+                Some(Value::DimValue(value)) if *value >= 0 => TensorDimension::Fixed(*value),
+                Some(Value::DimParam(name)) if !name.is_empty() => {
+                    TensorDimension::Symbol(name.clone())
+                }
+                _ => TensorDimension::Any,
+            })
+            .collect();
+        Ok(DeclaredGraphPort {
+            name: value.name.clone(),
+            dtype,
+            shape,
+        })
+    };
+    Ok((
+        graph
+            .input
+            .iter()
+            .filter(|value| !initializers.contains(value.name.as_str()))
+            .map(|value| port(value, "input"))
+            .collect::<anyhow::Result<_>>()?,
+        graph
+            .output
+            .iter()
+            .map(|value| port(value, "output"))
+            .collect::<anyhow::Result<_>>()?,
+    ))
 }
 
 #[cfg(test)]
@@ -822,6 +873,158 @@ mod graph_port_contract_tests {
             ),
             "selective projection must admit even skipped initializer payloads: {error:#}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn port_inspection_does_not_open_external_weights_and_excludes_initializer_inputs()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("external.onnx");
+        let mut model = port_model(false);
+        let graph = model.graph.as_mut().unwrap();
+        graph.initializer.push(onnx::TensorProto {
+            name: "weight".into(),
+            data_type: 1,
+            dims: vec![1],
+            data_location: 1,
+            external_data: vec![onnx::StringStringEntryProto {
+                key: "location".into(),
+                value: "absent.bin".into(),
+            }],
+            ..Default::default()
+        });
+        graph.input.push(value_info("weight", Some(&[1])));
+        graph.sparse_initializer.push(onnx::SparseTensorProto {
+            dims: vec![1],
+            values: Some(onnx::TensorProto {
+                name: "sparse_weight".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        graph.input.push(value_info("sparse_weight", Some(&[1])));
+        std::fs::write(&path, model.encode_to_vec())?;
+        let limits = onnx_runtime_loader::OnnxLoadLimits::default();
+        let contracts = graph_port_contracts(&path, &limits)?;
+        let decoder = decoder_graph_info_from_model_path(&path, &limits)?.unwrap();
+        assert!(!contracts.contains_key("weight"));
+        assert!(!contracts.contains_key("sparse_weight"));
+        assert_eq!(decoder.inputs.len(), 2);
+        assert!(
+            decoder
+                .inputs
+                .iter()
+                .all(|port| !port.name.contains("weight"))
+        );
+        assert!(!root.path().join("absent.bin").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn projected_ports_preserve_symbol_zero_unknown_axis_and_native_dtypes() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("typed.onnx");
+        let mut model = port_model(false);
+        let graph = model.graph.as_mut().unwrap();
+        let tensor = match graph.input[1]
+            .r#type
+            .as_mut()
+            .unwrap()
+            .value
+            .as_mut()
+            .unwrap()
+        {
+            onnx::type_proto::Value::TensorType(tensor) => tensor,
+            _ => unreachable!(),
+        };
+        tensor.elem_type = 11;
+        tensor.shape = Some(onnx::TensorShapeProto {
+            dim: vec![
+                onnx::tensor_shape_proto::Dimension {
+                    value: Some(onnx::tensor_shape_proto::dimension::Value::DimParam(
+                        "batch".into(),
+                    )),
+                    ..Default::default()
+                },
+                onnx::tensor_shape_proto::Dimension {
+                    value: Some(onnx::tensor_shape_proto::dimension::Value::DimValue(0)),
+                    ..Default::default()
+                },
+                onnx::tensor_shape_proto::Dimension::default(),
+            ],
+        });
+        match graph.input[0]
+            .r#type
+            .as_mut()
+            .unwrap()
+            .value
+            .as_mut()
+            .unwrap()
+        {
+            onnx::type_proto::Value::TensorType(tensor) => tensor.elem_type = 8,
+            _ => unreachable!(),
+        }
+        std::fs::write(&path, model.encode_to_vec())?;
+        let limits = onnx_runtime_loader::OnnxLoadLimits::default();
+        let contracts = graph_port_contracts(&path, &limits)?;
+        assert_eq!(contracts["matrix_input"].dtype, "float64");
+        assert_eq!(
+            contracts["matrix_input"].shape,
+            vec![
+                onnx_genai_metadata::TensorDimension::Symbol("batch".into()),
+                onnx_genai_metadata::TensorDimension::Fixed(0),
+                onnx_genai_metadata::TensorDimension::Any
+            ]
+        );
+        assert_eq!(contracts["scalar_input"].dtype, "string");
+        assert!(contracts["scalar_input"].shape.is_empty());
+        let decoder = decoder_graph_info_from_model_path(&path, &limits)?.unwrap();
+        let matrix = decoder
+            .inputs
+            .iter()
+            .find(|port| port.name == "matrix_input")
+            .unwrap();
+        assert_eq!(matrix.dtype, "float64");
+        assert_eq!(matrix.dimensions, vec![None, Some(0), None]);
+        Ok(())
+    }
+
+    #[test]
+    fn both_projected_port_inspectors_preserve_typed_limits_and_healthy_retry() -> anyhow::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("bounded.onnx");
+        std::fs::write(&path, port_model(false).encode_to_vec())?;
+        for (name, limits) in [
+            (
+                "binary_bytes",
+                onnx_runtime_loader::OnnxLoadLimits {
+                    binary_bytes: std::num::NonZeroUsize::new(1).unwrap(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "proto_items",
+                onnx_runtime_loader::OnnxLoadLimits {
+                    proto_items: std::num::NonZeroUsize::new(1).unwrap(),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            for error in [
+                decoder_graph_info_from_model_path(&path, &limits).unwrap_err(),
+                graph_port_contracts(&path, &limits).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error.downcast_ref::<onnx_runtime_loader::LoaderError>(), Some(onnx_runtime_loader::LoaderError::LoadLimit { limit, .. }) if *limit == name),
+                    "{error:#}"
+                );
+            }
+        }
+        let limits = onnx_runtime_loader::OnnxLoadLimits::default();
+        assert!(decoder_graph_info_from_model_path(&path, &limits)?.is_some());
+        assert_eq!(graph_port_contracts(&path, &limits)?.len(), 4);
         Ok(())
     }
 
@@ -1078,6 +1281,7 @@ mod metadata_hint_tests {
                     ],
                     ..Default::default()
                 }],
+                ..Default::default()
             }),
         };
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
