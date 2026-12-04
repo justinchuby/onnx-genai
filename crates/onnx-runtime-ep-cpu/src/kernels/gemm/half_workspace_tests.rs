@@ -3,6 +3,7 @@ use crate::kernels::testutil::Owned;
 
 fn kernel() -> GemmKernel {
     GemmKernel {
+        backend: crate::backend::CpuBackend::from_env().unwrap(),
         alpha: 1.0,
         beta: 0.0,
         trans_a: true,
@@ -85,6 +86,7 @@ fn half_panels_require_the_complete_operation_loan_before_publication() {
 #[test]
 fn proved_decode_route_has_no_blocked_panel_region() {
     let k = GemmKernel {
+        backend: crate::backend::CpuBackend::from_env().unwrap(),
         trans_a: false,
         ..kernel()
     };
@@ -129,6 +131,7 @@ fn nd_transposed_half_batches_reuse_one_ragged_panel_lane() {
         .unwrap()
         .install(|| {
             let k = GemmKernel {
+                backend: crate::backend::CpuBackend::from_env().unwrap(),
                 nd: true,
                 ..kernel()
             };

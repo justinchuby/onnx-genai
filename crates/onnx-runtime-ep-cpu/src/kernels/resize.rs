@@ -994,7 +994,7 @@ mod tests {
 
     #[test]
     fn resize_registry_covers_opset10_through_latest() {
-        let registry = build_cpu_registry();
+        let registry = build_cpu_registry().unwrap();
         assert!(registry.lookup(OP, "", 9).is_none());
         assert!(registry.lookup(OP, "", 10).is_some());
         assert!(registry.lookup(OP, "", 11).is_some());

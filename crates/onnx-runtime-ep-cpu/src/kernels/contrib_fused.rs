@@ -594,6 +594,7 @@ mod tests {
             "IR-to-proto conversion must preserve the operator domain"
         );
         CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node_id), &[], opset)
             .unwrap()
     }

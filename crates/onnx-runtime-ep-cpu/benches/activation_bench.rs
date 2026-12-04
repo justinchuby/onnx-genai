@@ -42,6 +42,7 @@ fn kernel(
         node.attributes.insert((*name).into(), value.clone());
     }
     CpuExecutionProvider::new()
+        .unwrap()
         .get_kernel(&node, shapes, opset)
         .expect("kernel must build")
 }

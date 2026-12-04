@@ -88,7 +88,8 @@ fn nbits(m: usize, k: usize, n: usize, strided: bool, retained: bool, samples: u
             },
         )
         .unwrap(),
-    );
+    )
+    .unwrap();
     let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
     node.domain = "com.microsoft".into();
     for (name, value) in [("K", k), ("N", n), ("block_size", block), ("bits", 4)] {
@@ -185,7 +186,7 @@ fn nbits(m: usize, k: usize, n: usize, strided: bool, retained: bool, samples: u
     );
 }
 fn relu(samples: usize) {
-    let provider = CpuExecutionProvider::new();
+    let provider = CpuExecutionProvider::new().unwrap();
     let node = Node::new(NodeId(0), "Relu", vec![], vec![]);
     let kernel = provider.get_kernel(&node, &[vec![1024]], 17).unwrap();
     let input = Tensor::floats(FloatDType::F32, &[1024], &vec![0.25; 1024]);

@@ -276,7 +276,7 @@ mod tests {
     // Use the macro in a module to produce the symbols.
     mod macro_symbols {
         crate::export_nxrt_ep_factories!(|| {
-            Box::new(onnx_runtime_ep_cpu::CpuExecutionProvider::new())
+            Box::new(onnx_runtime_ep_cpu::CpuExecutionProvider::new().unwrap())
                 as Box<dyn onnx_runtime_ep_api::provider::ExecutionProvider>
         });
     }

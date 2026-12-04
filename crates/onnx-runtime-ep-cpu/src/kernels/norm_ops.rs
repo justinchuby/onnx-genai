@@ -440,6 +440,7 @@ mod tests {
         let views: Vec<_> = owned.iter().map(|o| o.view()).collect();
         let mut y = Owned::zeros(dtype, output_shape);
         CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], opset)
             .unwrap()
             .execute_prepared(&views, &mut [y.view_mut()])
@@ -589,6 +590,7 @@ mod tests {
         let variance = Owned::f32(&[2], &[1.0, 4.0]);
         let mut y = Owned::zeros_f32(&[1, 2, 2]);
         CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 15)
             .unwrap()
             .execute_prepared(
@@ -622,6 +624,7 @@ mod tests {
         let variance = Owned::f64(&[1], &[1.0]);
         let mut y = Owned::zeros(DataType::Float64, &[1, 1, 1]);
         CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 15)
             .unwrap()
             .execute_prepared(
@@ -653,6 +656,7 @@ mod tests {
         let bias = Owned::f32(&[2], &[1.0, -1.0]);
         let mut y = Owned::zeros_f32(&[1, 2, 2]);
         CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 6)
             .unwrap()
             .execute_prepared(&[x.view(), scale.view(), bias.view()], &mut [y.view_mut()])
@@ -678,6 +682,7 @@ mod tests {
         let bias = Owned::f32(&[2], &[1.0, -1.0]);
         let mut y = Owned::zeros_f32(&[1, 4, 1]);
         CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 18)
             .unwrap()
             .execute_prepared(&[x.view(), scale.view(), bias.view()], &mut [y.view_mut()])
@@ -703,6 +708,7 @@ mod tests {
         let bias = Owned::f32(&[4], &[0.0, 10.0, 20.0, 30.0]);
         let mut y = Owned::zeros_f32(&[1, 4, 1]);
         CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 21)
             .unwrap()
             .execute_prepared(&[x.view(), scale.view(), bias.view()], &mut [y.view_mut()])
@@ -719,7 +725,7 @@ mod tests {
             &[1, 1, 2],
             &[("training_mode", Attribute::Int(1))],
         );
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let err = match ep.get_kernel(graph.node(node), &[], 15) {
             Ok(_) => panic!("training BatchNormalization must be rejected"),
             Err(err) => err,
@@ -765,6 +771,7 @@ mod tests {
         let slope = Owned::f32(&[2, 1, 1], &[0.1, 0.5]);
         let mut y = Owned::zeros_f32(&[1, 2, 2, 2]);
         CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 16)
             .unwrap()
             .execute_prepared(&[x.view(), slope.view()], &mut [y.view_mut()])
@@ -780,6 +787,7 @@ mod tests {
         let slope = Owned::f32(&[], &[0.25]);
         let mut y = Owned::zeros_f32(&[2, 2]);
         CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 16)
             .unwrap()
             .execute_prepared(&[x.view(), slope.view()], &mut [y.view_mut()])
@@ -795,6 +803,7 @@ mod tests {
         let slope = Owned::f64(&[], &[1.0]);
         let mut y = Owned::zeros(DataType::Float64, &[1]);
         CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(model.graph.node(node), &[], 16)
             .unwrap()
             .execute_prepared(&[x.view(), slope.view()], &mut [y.view_mut()])

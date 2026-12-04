@@ -192,7 +192,7 @@ fn bench_matmul(c: &mut Criterion) {
                     let a = Tensor::floats(dtype, &[m, k], &float_values(m * k));
                     let b = Tensor::floats(dtype, &[k, n], &float_values(k * n));
                     let mut output = Tensor::zeros(dtype, &[m, n]);
-                    let provider = CpuExecutionProvider::new();
+                    let provider = CpuExecutionProvider::new().unwrap();
                     let kernel = provider
                         .get_kernel(
                             &Node::new(NodeId(0), "MatMul", vec![], vec![]),
@@ -307,7 +307,7 @@ fn bench_block_quantized_matmul_cache(c: &mut Criterion) {
     // Idempotent, and called from every group member rather than just the
     // first so coverage does not silently ride on `criterion_group!` order.
     common::init_decode_topology();
-    let cpu = CpuExecutionProvider::new();
+    let cpu = CpuExecutionProvider::new().unwrap();
     let mut group = c.benchmark_group("block_quantized_matmul_cached_dense");
     group.sample_size(15);
     let (m, k, n) = (1usize, 1_024usize, 1_024usize);
@@ -433,7 +433,7 @@ fn bench_block_quantized_moe_cache(c: &mut Criterion) {
     // Idempotent, and called from every group member rather than just the
     // first so coverage does not silently ride on `criterion_group!` order.
     common::init_decode_topology();
-    let cpu = CpuExecutionProvider::new();
+    let cpu = CpuExecutionProvider::new().unwrap();
     let mut group = c.benchmark_group("block_quantized_moe_cached_dense");
     group.sample_size(15);
     let (rows, hidden, inter, experts, top_k) = (1usize, 256usize, 256usize, 4usize, 1usize);

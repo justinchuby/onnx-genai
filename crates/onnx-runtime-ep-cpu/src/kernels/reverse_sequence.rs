@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn reverse_sequence_cpu_exact_bytes_both_layouts() {
-        let ep = CpuExecutionProvider::default();
+        let ep = CpuExecutionProvider::new().unwrap();
         let mut node = node();
         // Distinct NaN payloads, signed zero, infinities and subnormals.
         let bits = [
@@ -139,7 +139,7 @@ mod tests {
 
     #[test]
     fn reverse_sequence_cpu_admission_and_empty_lengths() {
-        let ep = CpuExecutionProvider::default();
+        let ep = CpuExecutionProvider::new().unwrap();
         let mut node = node();
         let shapes = [static_shape([0, 2]), static_shape([2])];
         for (opset, dtypes, reason) in [

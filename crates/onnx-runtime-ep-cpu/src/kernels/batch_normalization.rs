@@ -349,7 +349,7 @@ impl Kernel for BatchNormalization {
         outputs: &mut [TensorMut],
         kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
-let workspace = kernel_execution_context.workspace();
+        let workspace = kernel_execution_context.workspace();
 
         self.run(inputs, outputs, workspace)
     }

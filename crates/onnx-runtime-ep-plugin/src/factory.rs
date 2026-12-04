@@ -1408,7 +1408,7 @@ mod tests {
         let view = GraphView::new(&graph, &cache);
         let ort_view = OrtGraphView::new(&view);
 
-        let mut native = CpuExecutionProvider::new();
+        let mut native = CpuExecutionProvider::new().unwrap();
         native.initialize(&EpConfig::default()).unwrap();
         let native_claims = ort_view.query_capabilities(&native).unwrap();
         assert_eq!(native_claims.len(), 1);
@@ -1416,7 +1416,7 @@ mod tests {
 
         let mut factory = build_factory(
             CString::new("linear_attention_scope_test").unwrap(),
-            Box::new(|| Box::new(CpuExecutionProvider::for_ort_plugin())),
+            Box::new(|| Box::new(CpuExecutionProvider::for_ort_plugin().unwrap())),
         );
         let factory_ptr = std::ptr::from_mut(factory.as_mut()).cast::<ort::OrtEpFactory>();
         let mut raw_ep = std::ptr::null_mut();
@@ -1461,7 +1461,7 @@ mod tests {
         };
         let mut factory = build_factory(
             CString::new("test_rnn_factory").unwrap(),
-            Box::new(|| Box::new(CpuExecutionProvider::new())),
+            Box::new(|| Box::new(CpuExecutionProvider::new().unwrap())),
         );
         factory.kernel_registry_entries = vec![
             entry("", "RNN", 14),
@@ -1481,7 +1481,7 @@ mod tests {
             [("example", "RNN", 1), ("", "Identity", 19)]
         );
 
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         for revision in [14, 22] {
             let mut graph = Graph::new();
             graph.opset_imports.insert(String::new(), revision as u64);
@@ -1550,7 +1550,7 @@ mod tests {
 
         let mut factory = build_factory(
             CString::new("scope_test").unwrap(),
-            Box::new(|| Box::new(CpuExecutionProvider::new())),
+            Box::new(|| Box::new(CpuExecutionProvider::new().unwrap())),
         );
         factory.kernel_registry_entries = [
             ("", "ReverseSequence", 10),
@@ -1580,7 +1580,7 @@ mod tests {
             [("", "Identity"), ("example", "ReverseSequence")],
         );
 
-        let mut ep = CpuExecutionProvider::new();
+        let mut ep = CpuExecutionProvider::new().unwrap();
         ep.initialize(&EpConfig::default()).unwrap();
         for opset in [10, 28] {
             let mut graph = Graph::new();

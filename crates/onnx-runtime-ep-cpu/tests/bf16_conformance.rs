@@ -79,7 +79,7 @@ fn try_run_case(case: &OpCase, dtype: FloatDType) -> onnx_runtime_ep_api::Result
         })
         .collect();
 
-    let cpu = CpuExecutionProvider::new();
+    let cpu = CpuExecutionProvider::new().unwrap();
     let kernel = cpu.get_kernel(&node, &input_shapes, case.opset)?;
 
     let inputs = build_tensors(&case.inputs, dtype);
@@ -127,7 +127,7 @@ fn assert_bf16_matches_f32(case: &OpCase) {
 
 #[test]
 fn window_pool_bf16_starts_at_opset_22_and_executes_natively() {
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let input_values: Vec<f32> = (1..=16).map(|value| value as f32).collect();
     let shape = static_shape([1, 1, 4, 4]);
 
@@ -182,7 +182,7 @@ fn window_pool_bf16_starts_at_opset_22_and_executes_natively() {
 
 #[test]
 fn lp_normalization_supported_dtypes_are_admitted_across_opsets() {
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let node = Node::new(
         NodeId(0),
         "LpNormalization",
@@ -210,7 +210,7 @@ fn lp_normalization_supported_dtypes_are_admitted_across_opsets() {
 
 #[test]
 fn instance_normalization_dtype_admission_changes_at_opset22() {
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let node = Node::new(
         NodeId(0),
         "InstanceNormalization",
@@ -356,7 +356,7 @@ fn trig_cases() -> impl Iterator<Item = OpCase> {
 
 #[test]
 fn trig_bf16_native_opset_boundary() {
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     for mut case in trig_cases() {
         let node = Node::new(NodeId(0), case.op, vec![], vec![]);
         let shapes = [onnx_runtime_ir::static_shape([2, 3])];

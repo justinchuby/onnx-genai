@@ -120,7 +120,7 @@ fn dense_moe_floating_payloads_use_the_admitted_snapshots() {
                     );
                     node.attributes
                         .insert("normalize_routing_weights".into(), Attribute::Int(1));
-                    let cpu = CpuExecutionProvider::new();
+                    let cpu = CpuExecutionProvider::new().unwrap();
                     let kernel = cpu.get_kernel(&node, &[], 1).unwrap();
                     let mut y = Tensor::zeros(dtype, &[R, H]);
                     let mut prepared = PreparedKernel::new(&cpu, kernel, &inputs, &[y.view_mut()]);

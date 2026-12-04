@@ -64,7 +64,7 @@ fn product(a: usize, b: usize) -> Result<usize> {
     })
 }
 impl<T: Number> Plan<T> {
-    pub(super) fn new(g: &Geometry) -> Result<Self> {
+    pub(super) fn new(g: &Geometry, backend: crate::backend::CpuBackend) -> Result<Self> {
         let output = if g.output.contains(&0) {
             0
         } else {
@@ -114,9 +114,9 @@ impl<T: Number> Plan<T> {
             Layout::new::<()>(),
         ];
         let minimum = WorkspaceLayout::new(regions)?;
-        let full = T::phase(m, k, tile)?;
+        let full = T::phase(m, k, tile, backend)?;
         let tail_n = if tile == 0 { 0 } else { spatial % tile };
-        let tail = T::phase(m, k, tail_n)?;
+        let tail = T::phase(m, k, tail_n, backend)?;
         let a = T::region(&full);
         let b = T::region(&tail);
         let phase = Layout::from_size_align(a.size().max(b.size()), a.align().max(b.align()))

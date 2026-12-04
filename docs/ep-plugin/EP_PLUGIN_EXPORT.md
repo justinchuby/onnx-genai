@@ -112,7 +112,7 @@ use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ep_plugin::export_ep_factories;
 
 // Generates #[unsafe(no_mangle)] CreateEpFactories and ReleaseEpFactory.
-export_ep_factories!(|| CpuExecutionProvider::new());
+export_ep_factories!(|| CpuExecutionProvider::with_resources_and_backend(Default::default(), onnx_runtime_ep_cpu::CpuBackend::detect()));
 ```
 
 The `export_ep_factories!` macro (defined in `onnx-runtime-ep-plugin`) expands
@@ -205,7 +205,7 @@ An EP simultaneously serves three consumers:
 
 | Consumer | Mechanism | Crate involved |
 |----------|-----------|---------------|
-| **nxrt native (in-process)** | Direct Rust trait call via `EpRegistry::register(Box::new(CpuExecutionProvider::new()))` | `onnx-runtime-ep-cpu` (lib) |
+| **nxrt native (in-process)** | Direct Rust trait call via `EpRegistry::register(Box::new(CpuExecutionProvider::with_resources_and_backend(Default::default(), onnx_runtime_ep_cpu::CpuBackend::detect())))` | `onnx-runtime-ep-cpu` (lib) |
 | **Upstream ORT (plugin dylib)** | `dlopen("libnxrt_ep_cpu.so")` → `CreateEpFactories` | `onnx-runtime-ep-cpu-plugin` (cdylib) |
 | **Future nxrt dynamic ABI** | `dlopen` + nxrt-native C ABI entry points (not yet designed) | Same cdylib, additional symbols |
 
@@ -234,10 +234,10 @@ crate can export both sets of symbols:
 
 ```rust
 // ORT plugin ABI (backward compat)
-export_ep_factories!(|| CpuExecutionProvider::new());
+export_ep_factories!(|| CpuExecutionProvider::with_resources_and_backend(Default::default(), onnx_runtime_ep_cpu::CpuBackend::detect()));
 
 // nxrt native ABI (future)
-// export_nxrt_ep!(|| CpuExecutionProvider::new());
+// export_nxrt_ep!(|| CpuExecutionProvider::with_resources_and_backend(Default::default(), onnx_runtime_ep_cpu::CpuBackend::detect()));
 ```
 
 The ORT ABI evolves toward the nxrt one by adding optional callback slots
@@ -309,7 +309,7 @@ resolved.
 | `OrtNodeComputeInfo` (`CreateState`, `Compute`, `ReleaseState`) | `compute.rs` | **Exercised** — all conformance tests |
 | `OutboundGraphReader` (ORT `OrtGraph*` → nxrt node/shape/dtype) | `graph_reader.rs` | **Exercised** — shape-inference tests |
 | `OutboundKernelContext` (`OrtKernelContext` ↔ `TensorView`/`TensorMut`) | `kernel_ctx.rs` | **Exercised** — kernel read/write roundtrip tests |
-| CPU EP shim (`export_ep_factories!(|| CpuExecutionProvider::new())`) | `onnx-runtime-ep-cpu-plugin/src/lib.rs` | **Exercised** — full e2e suite |
+| CPU EP shim (`export_ep_factories!(|| CpuExecutionProvider::with_resources_and_backend(Default::default(), onnx_runtime_ep_cpu::CpuBackend::detect()))`) | `onnx-runtime-ep-cpu-plugin/src/lib.rs` | **Exercised** — full e2e suite |
 
 ### Known gaps and open issues
 

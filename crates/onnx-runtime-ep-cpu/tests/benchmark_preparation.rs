@@ -116,7 +116,7 @@ impl Kernel for ConsumedPlan {
 
 #[test]
 fn benchmark_adapter_caches_metadata_but_refines_every_live_launch() {
-    let cpu = CpuExecutionProvider::new();
+    let cpu = CpuExecutionProvider::new().unwrap();
     let (kernel, counts) = fixture();
     let a = Tensor::floats(FloatDType::F32, &[1], &[1.]);
     let b = Tensor::floats(FloatDType::F32, &[1], &[2.]);
@@ -138,7 +138,7 @@ fn benchmark_adapter_caches_metadata_but_refines_every_live_launch() {
 
 #[test]
 fn benchmark_adapter_rejects_changed_geometry_before_reusing_cached_facts() {
-    let cpu = CpuExecutionProvider::new();
+    let cpu = CpuExecutionProvider::new().unwrap();
     let (kernel, counts) = fixture();
     let a = Tensor::floats(FloatDType::F32, &[1], &[1.]);
     let wrong_shape = Tensor::floats(FloatDType::F32, &[1, 1], &[1.]);
@@ -168,7 +168,7 @@ fn benchmark_adapter_rejects_changed_geometry_before_reusing_cached_facts() {
 
 #[test]
 fn benchmark_adapter_refuses_growth_alignment_and_unresolved_binding_without_launch() {
-    let cpu = CpuExecutionProvider::new();
+    let cpu = CpuExecutionProvider::new().unwrap();
     let (kernel, counts) = fixture();
     let a = Tensor::floats(FloatDType::F32, &[1], &[1.]);
     let mut y = Tensor::zeros(FloatDType::F32, &[1]);
@@ -195,7 +195,7 @@ fn benchmark_adapter_refuses_growth_alignment_and_unresolved_binding_without_lau
 
 #[test]
 fn benchmark_adapter_reprepares_after_preparation_and_consuming_launch_failures() {
-    let cpu = CpuExecutionProvider::new();
+    let cpu = CpuExecutionProvider::new().unwrap();
     let (kernel, counts) = fixture();
     let a = Tensor::floats(FloatDType::F32, &[1], &[1.]);
     let mut y = Tensor::zeros(FloatDType::F32, &[1]);
@@ -258,7 +258,7 @@ fn benchmark_adapter_repeats_real_float32_and_q8_packed_kernels_with_complete_ou
                 ] {
                     node.attributes.insert(name.into(), value);
                 }
-                let cpu = CpuExecutionProvider::new();
+                let cpu = CpuExecutionProvider::new().unwrap();
                 let kernel = cpu.get_kernel(&node, &[], 1).unwrap();
                 let views = [x.view(), w.view()];
                 let mut y = Tensor::zeros(FloatDType::F32, &[rows, 2]);
@@ -286,7 +286,7 @@ fn benchmark_adapter_scopes_cached_preparation_to_the_provider_pool_context() {
         .num_threads(4)
         .build()
         .unwrap();
-    let cpu = CpuExecutionProvider::new();
+    let cpu = CpuExecutionProvider::new().unwrap();
     let x = Tensor::floats(FloatDType::F32, &[3, 32], &[127.; 96]);
     let mut packed = vec![0u8; 68];
     for feature in 0..2 {
@@ -350,7 +350,7 @@ fn benchmark_adapter_runs_deferred_half_matmul_in_its_prepared_pool() {
             .build()
             .unwrap();
         pool.install(|| {
-            let cpu = CpuExecutionProvider::new();
+            let cpu = CpuExecutionProvider::new().unwrap();
             let node = Node::new(NodeId(0), "MatMul", vec![], vec![]);
             let kernel = cpu
                 .get_kernel(&node, &[vec![8, 9], vec![9, 7]], 13)
@@ -383,7 +383,7 @@ fn benchmark_adapter_runs_deferred_half_matmul_in_its_prepared_pool() {
 
 #[test]
 fn benchmark_adapter_rebinds_the_same_nbits_kernel_in_its_decode_context() {
-    let provider = CpuExecutionProvider::new();
+    let provider = CpuExecutionProvider::new().unwrap();
     let (k, n, block) = (16usize, 3usize, 16usize);
     let a = Tensor::floats(FloatDType::F32, &[1, k], &[1.; 16]);
     let b = Tensor::u8(&[n, 1, block / 2], &[0x99; 24]);
@@ -452,7 +452,7 @@ fn benchmark_adapter_funds_and_offers_preferred_even_when_minimum_is_zero() {
             Ok(())
         }
     }
-    let provider = CpuExecutionProvider::new();
+    let provider = CpuExecutionProvider::new().unwrap();
     let mut prepared = PreparedKernel::new(&provider, Box::new(PreferredOnly), &[], &[]);
     for _ in 0..3 {
         prepared.execute(&[], &mut []).unwrap();

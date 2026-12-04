@@ -120,7 +120,7 @@ fn model_node(
 
 fn run_cpu(graph: &Graph, node: NodeId, inputs: &[HostTensor], output_shape: &[usize]) -> Vec<f32> {
     let model = Model::new(graph);
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let kernel = ep.get_kernel(model.graph.node(node), &[], 1).unwrap();
     let strides: Vec<_> = inputs
         .iter()

@@ -267,7 +267,7 @@ fn run_qmoe_snapshot(mapped: bool) {
     let mut weights = WeightStore::new();
     weights.map_external(&path).unwrap();
     let weights = Arc::new(weights);
-    let mut cpu = CpuExecutionProvider::new();
+    let mut cpu = CpuExecutionProvider::new().unwrap();
     cpu.initialize(&EpConfig::default()).unwrap();
     let sets = Arc::new(Mutex::new(Vec::new()));
     let live = Arc::new(AtomicUsize::new(0));
@@ -294,7 +294,7 @@ fn run_qmoe_snapshot(mapped: bool) {
             }
         }
     }
-    let mut cpu = CpuExecutionProvider::new();
+    let mut cpu = CpuExecutionProvider::new().unwrap();
     cpu.initialize(&EpConfig::default()).unwrap();
     let mut reference = Executor::build(graph, weights, Arc::new(cpu), None, None).unwrap();
     assert_eq!(

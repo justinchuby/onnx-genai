@@ -103,6 +103,7 @@ fn run_case(case: &Case) -> Vec<Vec<f32>> {
 
     let input_shapes: Vec<Vec<usize>> = shapes.clone();
     let kernel = CpuExecutionProvider::new()
+        .unwrap()
         .get_kernel(&node, &input_shapes, 1)
         .expect("MultiHeadAttention kernel should be registered");
 

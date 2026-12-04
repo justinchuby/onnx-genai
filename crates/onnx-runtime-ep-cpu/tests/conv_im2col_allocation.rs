@@ -114,7 +114,7 @@ fn native_conv_im2col_buffer_is_optional_and_reused_across_batches_and_groups() 
                         "dilations".into(),
                         Attribute::Ints(vec![dilation as i64; 2]),
                     );
-                    let kernel = ConvFactory
+                    let kernel = ConvFactory::new(onnx_runtime_ep_cpu::CpuBackend::from_env().expect("resolve CPU GEMM backend"))
                         .create(&node, &[x_shape.to_vec(), w_shape.to_vec()])
                         .unwrap();
                     let metadata = [

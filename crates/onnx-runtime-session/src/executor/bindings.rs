@@ -2544,7 +2544,7 @@ mod planned_workspace_node_tests {
     #[test]
     fn preparation_follows_selected_cpu_implementation_instead_of_op_names() {
         use onnx_runtime_ep_api::WorkspacePlanning;
-        let mut cpu = CpuExecutionProvider::new();
+        let mut cpu = CpuExecutionProvider::new().unwrap();
         cpu.initialize(&onnx_runtime_ep_api::EpConfig::default())
             .unwrap();
         for (domain, op_type, expected) in [
@@ -2577,7 +2577,7 @@ mod planned_workspace_node_tests {
             }
             // Test registry declarations directly: capability may additionally
             // reject deliberately absent operand shapes/attributes.
-            let registry = onnx_runtime_ep_cpu::kernels::build_cpu_registry();
+            let registry = onnx_runtime_ep_cpu::kernels::build_cpu_registry().unwrap();
             assert_eq!(
                 registry
                     .workspace_planning(op_type, domain, 24)

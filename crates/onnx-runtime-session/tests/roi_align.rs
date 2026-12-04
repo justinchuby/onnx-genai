@@ -202,13 +202,19 @@ fn indices(provider: Arc<dyn ExecutionProvider>) {
 
 #[test]
 fn roi_align_cpu_pinned() {
-    pinned(Arc::new(onnx_runtime_ep_cpu::CpuExecutionProvider::new()));
-    pinned_non_finite_padding(Arc::new(onnx_runtime_ep_cpu::CpuExecutionProvider::new()));
+    pinned(Arc::new(
+        onnx_runtime_ep_cpu::CpuExecutionProvider::new().unwrap(),
+    ));
+    pinned_non_finite_padding(Arc::new(
+        onnx_runtime_ep_cpu::CpuExecutionProvider::new().unwrap(),
+    ));
 }
 
 #[test]
 fn roi_align_cpu_indices() {
-    indices(Arc::new(onnx_runtime_ep_cpu::CpuExecutionProvider::new()));
+    indices(Arc::new(
+        onnx_runtime_ep_cpu::CpuExecutionProvider::new().unwrap(),
+    ));
 }
 
 #[cfg(feature = "gpu-tests")]

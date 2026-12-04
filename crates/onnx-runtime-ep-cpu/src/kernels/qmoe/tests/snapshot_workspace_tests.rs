@@ -304,7 +304,8 @@ fn all_snapshots_share_one_reused_owner_and_warm_loans_call_no_issuer() {
             crate::CpuMemoryResources::default()
                 .with_workspace_pool(pool)
                 .unwrap(),
-        );
+        )
+        .unwrap();
         let mut owner = None;
         let mut warm_counts = None;
         let queries = WORKSPACE_METADATA_QUERIES.with(std::cell::Cell::get);

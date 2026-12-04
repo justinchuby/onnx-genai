@@ -42,6 +42,7 @@ fn attention_preserves_shifted_q_k_v_and_mask_aliases_with_one_complete_loan() {
                     .with_byte_offset(offset)
                 };
                 let kernel = FusedAttentionKernel {
+                    backend: crate::backend::CpuBackend::from_env().unwrap(),
                     scale,
                     k_transposed: true,
                 };
@@ -137,6 +138,7 @@ fn attention_zero_score_contraction_and_empty_query_keep_complete_result_extents
             let v = make(&[sk, 4], &vec![1.; sk * 4]);
             let mut output = Owned::f32(&[sq, 4], &vec![93.; sq * 4]);
             let kernel = FusedAttentionKernel {
+                backend: crate::backend::CpuBackend::from_env().unwrap(),
                 scale: 0.5,
                 k_transposed: false,
             };
@@ -174,6 +176,7 @@ fn attention_scores_and_result_share_one_governed_owner_without_warm_issuer_call
     };
     use std::sync::Arc;
     let kernel = FusedAttentionKernel {
+        backend: crate::backend::CpuBackend::from_env().unwrap(),
         scale: 1.,
         k_transposed: true,
     };
@@ -287,6 +290,7 @@ fn optional_attention_phase_alignment_cannot_reject_a_valid_complete_minimum() {
 #[test]
 fn empty_attention_preserves_host_checks_and_shared_destination_errors_precede_reads() {
     let kernel = FusedAttentionKernel {
+        backend: crate::backend::CpuBackend::from_env().unwrap(),
         scale: 1.,
         k_transposed: false,
     };
@@ -327,9 +331,15 @@ fn empty_attention_preserves_host_checks_and_shared_destination_errors_precede_r
     // SAFETY: the generic phase requires zero bytes and borrows no payload.
     let mut bound = unsafe { phase.bind(None) }.unwrap();
     let mut short = [93.];
-    let error = matmul_dense_into(&source, &source, &mut short, &mut bound)
-        .unwrap_err()
-        .to_string();
+    let error = matmul_dense_into(
+        &source,
+        &source,
+        &mut short,
+        &mut bound,
+        crate::backend::CpuBackend::from_env().unwrap(),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(
         error.contains("destination") && error.contains('4'),
         "{error}"

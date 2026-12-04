@@ -261,7 +261,7 @@ fn main() -> Result<()> {
 
     let input_shapes = vec![vec![1, k], vec![n, k_blocks, blob], vec![n, k_blocks]];
     let (graph, node_id) = build_matmulnbits_graph(k, n, block_size, k_blocks, blob);
-    let provider = CpuExecutionProvider::new();
+    let provider = CpuExecutionProvider::new()?;
     let kernel = provider
         .get_kernel(graph.node(node_id), &input_shapes, 1)
         .context("create MatMulNBits kernel")?;

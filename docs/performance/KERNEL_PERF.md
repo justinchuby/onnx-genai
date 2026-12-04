@@ -52,6 +52,17 @@ honest current gap is approximately 2–5×, not an unqualified default-thread
 comparison. Add, ReduceMean, and Gather are single-threaded internally and are
 reported as such. The next port target remains quantized MatMul.
 
+## Historical MLAS comparison
+
+The measurements below describe the former research implementation. The MLAS
+dependency and its `mlas` feature/backend override have been removed; commands
+using them are historical, not current configuration instructions. Current
+configuration uses `CpuBackend::from_env()` at construction: unset/`auto`,
+`generic`, or `simd`, with explicit errors for unknown/non-Unicode values.
+`CpuBackend::detect()` is independent of environment configuration; prepared
+compute retains the selected backend. No historical timings below establish
+performance for this configuration change.
+
 ## Multi-threaded vendored MLAS (`NXRT_CPU_GEMM_BACKEND=mlas`)
 
 The opt-in `mlas` feature (`CpuBackend::Mlas`, x86-64) now runs **multi-threaded**.

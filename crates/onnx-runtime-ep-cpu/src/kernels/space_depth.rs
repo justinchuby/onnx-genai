@@ -267,7 +267,7 @@ mod tests {
         use onnx_runtime_ep_api::ExecutionProvider;
         use onnx_runtime_ir::{DataType, ValueId, static_shape};
 
-        let cpu = crate::CpuExecutionProvider::new();
+        let cpu = crate::CpuExecutionProvider::new().unwrap();
         for (op, first, valid, invalid) in [
             ("SpaceToDepth", 28, [1, 2, 4, 6], [1, 2, 4, 5]),
             ("DepthToSpace", 11, [1, 8, 2, 3], [1, 6, 2, 3]),
@@ -293,8 +293,8 @@ mod tests {
         use onnx_runtime_ep_api::ExecutionProvider;
         use onnx_runtime_ir::{DataType, ValueId, static_shape};
 
-        let plugin = crate::CpuExecutionProvider::for_ort_plugin();
-        let (_, descriptors) = crate::build_cpu_registry_with_descriptors();
+        let plugin = crate::CpuExecutionProvider::for_ort_plugin().unwrap();
+        let (_, descriptors) = crate::build_cpu_registry_with_descriptors().unwrap();
         let spatial: Vec<_> = descriptors
             .iter()
             .filter(|d| {

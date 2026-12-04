@@ -72,7 +72,7 @@ fn single_op_graph(op_type: &str, domain: &str, input_shapes: &[&[usize]]) -> Gr
 }
 
 fn make_cpu_ep() -> CpuExecutionProvider {
-    let mut ep = CpuExecutionProvider::new();
+    let mut ep = CpuExecutionProvider::new().unwrap();
     ep.initialize(&EpConfig::default()).unwrap();
     ep
 }

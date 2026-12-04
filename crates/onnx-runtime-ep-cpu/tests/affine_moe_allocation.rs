@@ -76,7 +76,7 @@ fn softmax_first_snapshot_and_projection_execution_stay_in_one_workspace() {
 fn check_allocations(op: &str) {
     let softmax_first = op == onnx_runtime_ir::routed_moe::softmax_first::OP;
     let (t, e, h, i, k) = (2usize, 128usize, 64usize, 64usize, 32usize);
-    let provider = CpuExecutionProvider::new();
+    let provider = CpuExecutionProvider::new().unwrap();
     for packed in [[false, false], [true, true], [true, false], [false, true]] {
         let mut node = Node::new(NodeId(0), op, vec![], vec![]);
         node.domain = onnx_runtime_ir::RUNTIME_DOMAIN.into();

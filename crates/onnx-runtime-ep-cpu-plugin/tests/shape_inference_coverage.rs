@@ -304,7 +304,7 @@ fn declines(op_type: &str, domain: &str) -> bool {
 /// an inventory built on descriptors. `keys()` is the same set `supports_op`
 /// consults, which is what makes it the right source of truth here.
 fn registered_ops() -> Vec<(String, String)> {
-    let ep = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
+    let ep = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
     let registry = ep.registry();
     let mut ops: Vec<(String, String)> = registry
         .keys()
@@ -317,7 +317,7 @@ fn registered_ops() -> Vec<(String, String)> {
 }
 
 fn registered_op_versions() -> std::collections::BTreeMap<(String, String), Vec<i64>> {
-    let ep = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
+    let ep = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
     let mut versions = std::collections::BTreeMap::<_, Vec<_>>::new();
     for key in ep.registry().keys() {
         if TEST_ONLY.contains(&key.op_type.as_str()) {
@@ -336,7 +336,7 @@ fn registered_op_versions() -> std::collections::BTreeMap<(String, String), Vec<
 fn every_registered_op_has_a_shape_rule_or_is_a_known_gap() {
     use onnx_runtime_ep_plugin::ep::{NATIVE_RANDOM_EXCLUSIONS, first_excluded_revision};
 
-    let (_, descriptors) = onnx_runtime_ep_cpu::build_cpu_registry_with_descriptors();
+    let (_, descriptors) = onnx_runtime_ep_cpu::build_cpu_registry_with_descriptors().unwrap();
     let raw_abi_ops: std::collections::BTreeSet<_> = descriptors
         .iter()
         .filter(|descriptor| descriptor.supports_raw_tensor_abi)
@@ -508,7 +508,7 @@ fn every_registered_op_has_a_kernel_registry_entry() {
     use onnx_runtime_ep_cpu::build_cpu_registry_with_descriptors;
     use onnx_runtime_ir::is_default_domain;
 
-    let (registry, descriptors) = build_cpu_registry_with_descriptors();
+    let (registry, descriptors) = build_cpu_registry_with_descriptors().unwrap();
     let is_standalone_roi = |domain: &str, op: &str| {
         is_default_domain(domain) && matches!(op, "RoiAlign" | "MaxRoiPool")
     };
@@ -592,7 +592,7 @@ fn activation_and_norm_ops_clear_every_capability_filter() {
         ("com.microsoft", "SimplifiedLayerNormalization"),
     ];
 
-    let (registry, descriptors) = build_cpu_registry_with_descriptors();
+    let (registry, descriptors) = build_cpu_registry_with_descriptors().unwrap();
     let described: std::collections::BTreeSet<(String, String)> = descriptors
         .iter()
         .map(|d| (d.domain.clone(), d.op_type.clone()))

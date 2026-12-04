@@ -1262,6 +1262,7 @@ fn routed_expert_target_is_strict_and_does_not_change_default_cpu_encoding_suppo
         );
     }
     let message = CpuExecutionProvider::new()
+        .unwrap()
         .fork_with_expert_body_provider(target, vec![1])
         .err()
         .unwrap()

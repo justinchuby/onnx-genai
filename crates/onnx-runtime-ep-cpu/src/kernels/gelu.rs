@@ -283,7 +283,7 @@ mod tests {
         use onnx_runtime_ep_api::ExecutionProvider;
         use onnx_runtime_ir::{Attribute, NodeId};
 
-        let ep = crate::CpuExecutionProvider::new();
+        let ep = crate::CpuExecutionProvider::new().unwrap();
         let shape = [2, 2];
         let xs = [
             -3.123_456_789_012_345_f64,

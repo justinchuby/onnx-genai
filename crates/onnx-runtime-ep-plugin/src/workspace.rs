@@ -458,7 +458,7 @@ mod host_admission_lane_tests {
         .with_workspace_pool(pool.clone())
         .unwrap();
         let provider = EpHandle::Shared(Arc::new(std::sync::Mutex::new(Box::new(
-            CpuExecutionProvider::with_resources(resources),
+            CpuExecutionProvider::with_resources(resources).unwrap(),
         ))));
         // SAFETY: real CPU kernels and their Host allocations complete before
         // returning; no device streams or capture domain exists in this fixture.
@@ -519,7 +519,7 @@ mod host_admission_lane_tests {
     #[test]
     fn absent_or_non_host_compute_cannot_request_cold_replacement() {
         let provider = EpHandle::Shared(Arc::new(std::sync::Mutex::new(Box::new(
-            CpuExecutionProvider::new(),
+            CpuExecutionProvider::new().unwrap(),
         ))));
         // SAFETY: the provider is real synchronous CPU, but this test does not
         // enter a Host placement scope and must not acquire any backing.
