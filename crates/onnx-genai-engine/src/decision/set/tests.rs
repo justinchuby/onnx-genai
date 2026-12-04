@@ -65,7 +65,11 @@ fn reference(
     first: u32,
     multi_label: bool,
 ) -> (Vec<Vec<f64>>, usize) {
-    let groups = if packed { vec![0..2, 2..3] } else { vec![0..3] };
+    let groups = if packed {
+        vec![0..2, 2..3]
+    } else {
+        std::iter::once(0..3).collect::<Vec<_>>()
+    };
     let options = [vec![4u32, 5], vec![4u32, 5, 6], vec![4u32, 5]];
     let mut answer = Vec::new();
     let mut usage = 0;

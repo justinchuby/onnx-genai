@@ -1,7 +1,7 @@
 # Non-generative SystemOne decisions
 
 `POST /v1/systemone` evaluates a model-declared decision head. It does not ask a
-chat model to generate an answer. A package must declare a `decision` v1, v2 or v3 task
+chat model to generate an answer. A package must declare a `decision` v1, v2, v3 or v4 task
 profile; ordinary generation/embedding/reranking packages receive actionable
 `501 not_supported_error`. `/props` advertises `nxrt_capabilities.decision`.
 
@@ -243,9 +243,7 @@ large template loops. All questions/variants are prepared before any inference i
 The package's exact tokenizer padding/truncation contract remains authoritative.
 
 The v1 execution path supports text and structured JSON state/instructions; v2
-adds ordered images; v3 adds mixed state audio and spoken instructions. Video,
-joint/packed decision heads and shared generative /
-decision workflow entry points still need explicit metadata and runtime support.
+adds ordered images; v3 adds mixed state audio and spoken instructions. Video and shared generative / decision workflow entry points still need explicit metadata and runtime support.
 GGUF decision-head import is not implemented by registering this HTTP route.
 The small native ONNX fixture proves actual input-dependent head execution,
 not compatibility with every upstream decision model. These remain part of the
@@ -258,3 +256,40 @@ contract. Broader waveform/log-mel transforms still require explicit support.
 
 Encoded audio support and decoder limitations are documented in
 [audio preprocessing](AUDIO_PREPROCESSING.md#encoded-audio-formats).
+
+## v4 joint and packed heads
+
+An authored `decision` version `4` profile requires metadata schema v1.25 and a
+stateless `private_host` workflow. The package declares its recipe, six distinct
+structural input ports, fixed output-head width and actual label groups. See the
+committed `decision_sets/inference_metadata.json` fixture for a complete example.
+Each recipe piece is tokenized independently; question-body spans are separate
+from option/answer spans. Rendered user data cannot inject special tokens.
+Labels must be defined tokenizer IDs within the actual output-head width;
+multi-token labels and different option counts per question are supported.
+
+Joint execution submits one real workflow for the entire set. Packed execution
+submits the declared maximum question count per set, including a final short
+set. Its real attention-bias tensor isolates question scopes; authored causal or
+bidirectional attention, answer positions and label masks are model inputs.
+Questions are not emulated by independent inference while claiming joint mode.
+All sets and inputs are prepared before any inference, and answers publish only
+after the entire request succeeds. Usage counts each actual set once.
+
+A v4 profile explicitly selects declared mixed media order or grouped image/audio
+order; this does not change v3 ordering. Packed spoken instructions either reject
+before execution or use the explicitly declared whole-request independent
+fallback. The raw encoded-media fixture proves actual distinct input ports and
+numerical effects, not a perceptual model or arbitrary DSP support. Multiple
+spoken instructions in a joint set require an explicit multi-question endpoint
+mapping and are currently rejected. Video and GGUF decision-head import remain
+unsupported.
+
+Limits are coarse guardrails: question/option counts, bytes and token/context
+lengths bound admission; each template render retains the library's local VM
+limit without dividing it among pieces. Cancellation is checked between
+meaningful recipe/execution steps. One conservative phase admission covers the
+ordinary input-vector staging; distinct Native working tensors use the existing
+managed allocator. Small headers and result rows have no individual credits.
+This is not a hard process RSS or aggregate CPU ceiling. Actual storage ownership,
+private workspace isolation and atomic publication remain authoritative.
