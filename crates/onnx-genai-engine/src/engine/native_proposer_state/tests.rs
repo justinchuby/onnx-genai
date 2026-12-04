@@ -1031,7 +1031,9 @@ fn native_mtp_sequential_random_target_rejection_matches_plain_rng_kv_and_contin
 // zero. Token embeddings, affine coefficients and KV rows are exact zero under
 // either row schedule; scalar normalizer constants retain their original data.
 fn zero_rank_two_coefficients(path: &Path) -> anyhow::Result<()> {
-    let source = std::fs::read_to_string(path)?;
+    // Git checkouts may use CRLF on Windows; this fixture rewrite matches
+    // protobuf text lines, not the checkout newline convention.
+    let source = std::fs::read_to_string(path)?.replace("\r\n", "\n");
     let mut tail = source.as_str();
     let mut output = String::new();
     let mut changed = 0;

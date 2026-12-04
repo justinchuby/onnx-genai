@@ -3010,8 +3010,11 @@ mod tests {
         let numeric = tensor_size_value(HostOrtValueStorage::Owned(vec![1]));
         let strings = tensor_size_value(HostOrtValueStorage::Strings(vec![b"abc".to_vec()]));
         let mut size = usize::MAX;
+        // Reuse one raw pointer: creating a second exclusive reference while
+        // building this case array would invalidate the first case's pointer.
+        let output = &raw mut size;
         for (value, out, message) in [
-            (ptr::null(), &mut size as *mut usize, "tensor value is null"),
+            (ptr::null(), output, "tensor value is null"),
             (
                 (&numeric as *const HostOrtValue).cast(),
                 ptr::null_mut(),
@@ -3019,7 +3022,7 @@ mod tests {
             ),
             (
                 (&strings as *const HostOrtValue).cast(),
-                &mut size as *mut usize,
+                output,
                 "does not support string tensors",
             ),
         ] {

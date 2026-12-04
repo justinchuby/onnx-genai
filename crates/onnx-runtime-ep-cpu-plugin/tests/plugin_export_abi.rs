@@ -999,7 +999,7 @@ fn l1_no_symbol_leakage() {
                 && *name != "nxrt_ep_einsum_route_count"
                 && *name != "nxrt_ep_build_features"
                 && *name != "nxrt_ep_persistent_decode_pool_built"
-                // The dispatch probe is a research build. Its four exports
+                // The dispatch probe is a research build. Its five exports
                 // exist only under the `dispatch_probe` feature, which no
                 // shipped build sets, so in a production cdylib these are
                 // absent and this arm never fires. Gated on the same `cfg` as
@@ -1012,6 +1012,7 @@ fn l1_no_symbol_leakage() {
                             | "nxrt_dispatch_probe_reset"
                             | "nxrt_dispatch_probe_available"
                             | "nxrt_dispatch_probe_phase_name"
+                            | "nxrt_dispatch_probe_event_name"
                     ))
                 && !(cfg!(feature = "einsum_concurrency_probe")
                     && matches!(

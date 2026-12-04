@@ -5047,6 +5047,10 @@ mod tests {
             let options = GenerateOptions {
                 max_new_tokens: 3,
                 max_constraint_bytes: 256,
+                // Output-language size and native regex workspace are separate
+                // limits. This exhaustive semantic fixture needs room for the
+                // simultaneous decoder/matcher backing on every platform.
+                max_decoder_workspace_bytes: Some(64 * 1024),
                 eos_token_id: Some(0),
                 ..Default::default()
             };
@@ -5118,6 +5122,7 @@ mod tests {
                     rejected_histories += 1;
                     // The same constraint must recover to the independently
                     // checked initial mask after an invalid external history.
+                    drop(prepared); // The rejected operation no longer owns retry scratch.
                     let empty = ProcessorContext::default();
                     let mut recovered = constraint.prepare(&empty, &scope).unwrap();
                     constraint
