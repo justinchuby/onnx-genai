@@ -1402,12 +1402,18 @@ mod tests {
             },
         )?;
         let tokenizer = engine.tokenizer.as_ref().unwrap().clone();
+        let eos = tokenizer
+            .inner()
+            .token_to_id("<tool-eos>")
+            .expect("fixture EOS");
+        assert_eq!(eos, 26);
         let authority = StreamingGenerationControl::new();
         let mut cursor = fresh_cursor(
             &mut engine,
             GenerateOptions {
-                max_new_tokens: 3,
-                stop_on_eos: false,
+                max_new_tokens: 4,
+                stop_on_eos: true,
+                eos_token_id: Some(eos),
                 ..Default::default()
             },
             &authority,

@@ -3453,19 +3453,37 @@ mod tests {
                     ),
                 )
                 .unwrap();
-                let mask = bounded
-                    .mask_owned_for_test(
-                        &ProcessorContext {
-                            generated_tokens: &[4],
-                            ..Default::default()
-                        },
-                        &candidates,
-                    )
-                    .unwrap();
-                assert!(mask[3]);
+                let context = ProcessorContext {
+                    generated_tokens: &[4],
+                    ..Default::default()
+                };
+                // A vocabulary preview may need more retained decoder storage
+                // than the tiny response buffer; that is an unknown resource
+                // refusal, never evidence that every other token is invalid.
+                let error = bounded
+                    .mask_owned_for_test(&context, &candidates)
+                    .unwrap_err();
+                assert!(error.is::<ByteStreamBufferExceeded>(), "{error:#}");
+                assert!(crate::decoded_text_control::decoded_text_resource_limit(
+                    &error
+                ));
                 assert!(
-                    !mask[8],
-                    "retained decoder tails share the response byte budget"
+                    bounded
+                        .mask_owned_for_test(&context, &candidates[3..4])
+                        .unwrap()[0]
+                );
+                let error = bounded
+                    .mask_owned_for_test(&context, &candidates[8..9])
+                    .unwrap_err();
+                assert!(error.is::<ResponseBufferExceeded>(), "{error:#}");
+                assert!(crate::decoded_text_control::decoded_text_resource_limit(
+                    &error
+                ));
+                // Neither refused preview poisoned or consumed the same cursor.
+                assert!(
+                    bounded
+                        .mask_owned_for_test(&context, &candidates[3..4])
+                        .unwrap()[0]
                 );
             }
         }
@@ -4141,7 +4159,7 @@ mod tests {
     }
 
     #[test]
-    fn response_json_processor_budget_rejections_do_not_abort_other_candidates() {
+    fn response_json_processor_resource_refusal_keeps_same_chain_retryable() {
         let tokenizer = tokenizer(false);
         let mut options = options(&tokenizer);
         {
@@ -4162,6 +4180,22 @@ mod tests {
                 prefix: String::new(),
             });
         }
+        // With sufficient declared response storage, ordinary grammar
+        // rejection remains a mask decision rather than a resource failure.
+        let healthy_chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
+            None,
+        )
+        .unwrap();
+        let healthy = mask(&healthy_chain, &[]);
+        assert!(healthy[3].is_finite());
+        assert!(healthy[22].is_finite());
+        assert!(!healthy[24].is_finite());
         options.max_constraint_bytes = 64;
         let chain = build_processor_chain(
             &options,
@@ -4173,12 +4207,23 @@ mod tests {
             None,
         )
         .unwrap();
-        let initial = mask(&chain, &[]);
-        assert!(
-            !initial[3].is_finite(),
-            "oversized default is an EOS rejection, not a backend failure"
-        );
-        assert!(initial[22].is_finite());
+        let mut logits = vec![0.0; 32];
+        let error = chain
+            .process(&mut logits, &ProcessorContext::default())
+            .expect_err(
+                "an oversized projected default refuses the whole mask, not a grammar branch",
+            );
+        assert!(error.is::<GrammarByteBudgetExceeded>(), "{error:#}");
+        assert!(crate::decoded_text_control::decoded_text_resource_limit(
+            &error
+        ));
+        // Real content replaces the oversized default. The same processor must
+        // recover and admit its healthy completion after the failed preview.
+        assert!(mask(&chain, &[22])[3].is_finite());
+        let again = chain
+            .process(&mut logits, &ProcessorContext::default())
+            .unwrap_err();
+        assert!(again.is::<GrammarByteBudgetExceeded>(), "{again:#}");
         assert!(mask(&chain, &[22])[3].is_finite());
     }
 
