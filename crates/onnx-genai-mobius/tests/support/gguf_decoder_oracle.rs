@@ -90,6 +90,13 @@ impl Fixture {
         let scale = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + 0.00001).sqrt();
         x.iter().map(|v| v / scale).collect()
     }
+    fn weighted_norm(&self, values: &[f32], scale: &str) -> Vec<f32> {
+        Self::norm(values)
+            .into_iter()
+            .zip(&self.weights[scale])
+            .map(|(value, scale)| value * scale)
+            .collect()
+    }
     pub fn reference(
         &self,
         ids: &[usize],
@@ -109,7 +116,7 @@ impl Fixture {
             let mut ks = vec![];
             let mut vs = vec![];
             for (position, x) in xs.iter().enumerate() {
-                let normalized = Self::norm(x);
+                let normalized = self.weighted_norm(x, &format!("{stem}.attn_norm.weight"));
                 let mut q = self.linear(&normalized, &format!("{stem}.attn_q.weight"), h);
                 let mut k = self.linear(&normalized, &format!("{stem}.attn_k.weight"), d);
                 let v = self.linear(&normalized, &format!("{stem}.attn_v.weight"), d);
@@ -191,7 +198,7 @@ impl Fixture {
                     .zip(attn)
                     .map(|(&a, b)| a + b)
                     .collect::<Vec<_>>();
-                let n = Self::norm(&residual);
+                let n = self.weighted_norm(&residual, &format!("{stem}.ffn_norm.weight"));
                 let gate = self.linear(&n, &format!("{stem}.ffn_gate.weight"), 2 * h);
                 let up = self.linear(&n, &format!("{stem}.ffn_up.weight"), 2 * h);
                 let product = gate
@@ -203,7 +210,15 @@ impl Fixture {
                 xs[t] = residual.iter().zip(down).map(|(&a, b)| a + b).collect();
             }
         }
-        let hidden = xs.iter().map(|x| Self::norm(x)).collect::<Vec<_>>();
+        let hidden = xs
+            .iter()
+            .map(|x| self.weighted_norm(x, "output_norm.weight"))
+            .collect::<Vec<_>>();
+        let output_name = if self.weights.contains_key("output.weight") {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
         outputs.insert(
             "logits".into(),
             hidden
@@ -211,8 +226,8 @@ impl Fixture {
                 .flat_map(|x| {
                     self.linear(
                         x,
-                        "output.weight",
-                        self.weights["output.weight"].len() / self.hidden,
+                        output_name,
+                        self.weights[output_name].len() / self.hidden,
                     )
                 })
                 .collect(),

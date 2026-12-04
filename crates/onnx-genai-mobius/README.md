@@ -52,3 +52,10 @@ versions are not yet in the registry; those checks do not publish a package.
 Port reference: [Microsoft Mobius](https://github.com/onnxruntime/mobius), source
 revision `a311ab3f00462ad49c1f57228b145c5851fe369e`. See NOTICE for its MIT
 license and Copyright (c) 2026 Microsoft Corporation.
+
+Plain F16 and BF16 weight storage has separate Native scalar acceptance in
+`plain_float_weights_native`: actual GGUF tensor types 1/30, mixed tensor roles,
+nonuniform norm scales and tied output. These cases keep KV in F32 so they
+measure weight storage independently of the KV dtype tests. They check original
+storage bytes and mappings as well as full logits, hidden states and cached K/V.
+This is small-fixture CPU evidence, not arbitrary real-weight/device parity.
