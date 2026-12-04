@@ -745,7 +745,7 @@ impl ExecutionProvider for CpuExecutionProvider {
             .registry
             .lookup(&node.op_type, &node.domain, opset)
             .map_or(
-                onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution,
+                onnx_runtime_ep_api::LazyWeightDelivery::Resident,
                 |factory| factory.lazy_weight_delivery(node, input_idx),
             )
     }
@@ -1667,6 +1667,22 @@ mod tests {
             creates: Arc<AtomicUsize>,
         }
         impl KernelFactory for Factory {
+            fn lazy_weight_delivery(
+                &self,
+                _: &Node,
+                slot: usize,
+            ) -> onnx_runtime_ep_api::LazyWeightDelivery {
+                if slot != 0 {
+                    return onnx_runtime_ep_api::LazyWeightDelivery::Resident;
+                }
+                onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
+                    boundary: if self.block == 1 {
+                        onnx_runtime_ep_api::LazyWeightBoundary::MatMul
+                    } else {
+                        onnx_runtime_ep_api::LazyWeightBoundary::MatMulNBits
+                    },
+                }
+            }
             fn expert_bank_metadata(
                 &self,
                 _: &onnx_runtime_ir::Graph,
@@ -1733,6 +1749,20 @@ mod tests {
             (8, None),
         ] {
             graph.opset_imports.insert(node.domain.clone(), opset);
+            assert_eq!(
+                provider
+                    .lazy_weight_delivery(&node, graph.effective_opset(&node).unwrap(), 0)
+                    .boundary(),
+                expected.map(|v| if v == 1 {
+                    onnx_runtime_ep_api::LazyWeightBoundary::MatMul
+                } else {
+                    onnx_runtime_ep_api::LazyWeightBoundary::MatMulNBits
+                })
+            );
+            assert_eq!(
+                provider.lazy_weight_delivery(&node, opset, 1),
+                onnx_runtime_ep_api::LazyWeightDelivery::Resident
+            );
             let facts = provider.expert_bank_metadata(&graph, &node).unwrap();
             assert_eq!(
                 facts

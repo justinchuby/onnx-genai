@@ -1088,6 +1088,7 @@ fn inline_bank_initializer(graph: &mut Graph, name: &str) -> ValueId {
 /// so they are never mistaken for banks.
 fn two_bank_qmoe_graph() -> (Graph, NodeId, ValueId, ValueId) {
     let mut graph = Graph::new();
+    graph.opset_imports.insert("com.microsoft".into(), 1);
     let hidden = graph.create_named_value("hidden", DataType::Float32, static_shape([4]));
     let router = graph.create_named_value("router_probs", DataType::Float32, static_shape([4]));
     let fc1 = inline_bank_initializer(&mut graph, "fc1_experts_weights");
@@ -1219,7 +1220,9 @@ fn builder_assembles_firing_binding_from_graph_banks() {
 
     // Property-based discovery is the sole source of bank identity/membership.
     let (graph, node, fc1, fc2) = two_bank_qmoe_graph();
-    let discovered = expert_weight_groups(&graph);
+    let discovered = expert_weight_groups(&graph, |node, slot| {
+        provider.lazy_weight_delivery(node, graph.effective_opset(node).unwrap(), slot)
+    });
     assert_eq!(discovered.len(), 1, "one QMoE node -> one bindable group");
     assert_eq!(
         discovered[0].members,
@@ -1245,7 +1248,9 @@ fn builder_assembles_firing_binding_from_graph_banks() {
     // The production builder: no op/name allowlist — it consumes the discovered
     // group and the EP's existing catalog/allocator/pool authorities.
     let mut bindings = build_route_residency_boundaries(
-        &graph,
+        &expert_weight_groups(&graph, |node, slot| {
+            provider.lazy_weight_delivery(node, graph.effective_opset(node).unwrap(), slot)
+        }),
         Arc::clone(&residency),
         &sources,
         &catalogs,
@@ -1581,7 +1586,9 @@ fn boundary_host_overhead_on_vs_off() {
         None => return,
     };
     let mut bindings = build_route_residency_boundaries(
-        &graph,
+        &expert_weight_groups(&graph, |node, slot| {
+            provider.lazy_weight_delivery(node, graph.effective_opset(node).unwrap(), slot)
+        }),
         residency,
         &sources,
         &catalogs,

@@ -1665,7 +1665,7 @@ pub trait ExecutionProvider: Send + Sync {
         _opset: u64,
         _input_idx: usize,
     ) -> crate::LazyWeightDelivery {
-        crate::LazyWeightDelivery::PageBeforeExecution
+        crate::LazyWeightDelivery::Resident
     }
 
     /// Whether this provider replaces one graph-constant input with immutable

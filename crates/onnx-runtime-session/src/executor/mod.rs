@@ -840,6 +840,8 @@ pub(crate) struct NodePlan {
     pub lazy_weight_inputs: Vec<ValueId>,
     /// Cold, positional delivery contracts; shared by binding and lookahead.
     pub lazy_weight_delivery: Vec<onnx_runtime_ep_api::LazyWeightDelivery>,
+    pub has_lazy_bindings: bool,
+    pub routed_residency: bool,
     /// Intermediate values whose last consumer is this node, and whose buffers
     /// may therefore be released once it has run.
     ///

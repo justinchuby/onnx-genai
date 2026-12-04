@@ -3121,11 +3121,18 @@ fn validate_existing_route_reservations(
     banks: &[FinalizedExpertBank],
     device_ordinal: i32,
 ) -> Result<(), String> {
-    let groups: Vec<_> = banks.iter().map(|bank| bank.group.clone()).collect();
+    let groups: Vec<_> = banks
+        .iter()
+        .filter(|bank| bank.lazy_members().is_some())
+        .map(|bank| bank.group().clone())
+        .collect();
     if set.groups != groups {
         return Err("expert-bank topology differs from the installed reservation set".into());
     }
-    let member_count = banks.iter().map(|bank| bank.members.len()).sum::<usize>();
+    let member_count = banks
+        .iter()
+        .map(|bank| bank.lazy_members().unwrap_or(&[]).len())
+        .sum::<usize>();
     if set.by_key.len() != member_count {
         return Err(format!(
             "installed reservation has {} values, finalized banks have {member_count}",
@@ -3133,7 +3140,10 @@ fn validate_existing_route_reservations(
         ));
     }
     let expected_device = onnx_runtime_memory_api::DeviceKey::device(device_ordinal as u32);
-    for member in banks.iter().flat_map(|bank| &bank.members) {
+    for member in banks
+        .iter()
+        .flat_map(|bank| bank.lazy_members().unwrap_or(&[]))
+    {
         let Some(existing) = set.by_key.get(&(member.value.0 as u64)) else {
             return Err(format!(
                 "finalized value {:?} has no installed reservation",
@@ -3942,16 +3952,16 @@ impl CudaWeightResidency {
 
         let mut seen = HashSet::new();
         let mut external_ranges = Vec::<(PathBuf, usize, usize, ValueId)>::new();
-        for bank in banks {
-            if bank.group.boundary == LazyWeightBoundary::BlockQuantizedMoe {
+        for bank in banks.iter().filter(|bank| bank.lazy_members().is_some()) {
+            if bank.group().boundary == LazyWeightBoundary::BlockQuantizedMoe {
                 return Err(RouteBankReservationReject::BlockQuantizedMoeUnavailable {
-                    node: bank.group.node,
+                    node: bank.group().node,
                 });
             }
-            if bank.group.boundary != LazyWeightBoundary::QMoe {
+            if bank.group().boundary != LazyWeightBoundary::QMoe {
                 return Err(RouteBankReservationReject::IdentityMismatch {
                     value: bank
-                        .group
+                        .group()
                         .members
                         .first()
                         .copied()
@@ -3960,16 +3970,19 @@ impl CudaWeightResidency {
                 });
             }
             let members: HashMap<_, _> = bank
-                .members
+                .lazy_members()
+                .unwrap_or(&[])
                 .iter()
                 .map(|member| (member.value, member))
                 .collect();
-            if members.len() != bank.members.len() {
+            if members.len() != bank.lazy_members().unwrap_or(&[]).len() {
                 let value = bank
-                    .members
+                    .lazy_members()
+                    .unwrap_or(&[])
                     .iter()
                     .find(|candidate| {
-                        bank.members
+                        bank.lazy_members()
+                            .unwrap_or(&[])
                             .iter()
                             .filter(|other| other.value == candidate.value)
                             .count()
@@ -3979,18 +3992,18 @@ impl CudaWeightResidency {
                     .unwrap_or(ValueId(u32::MAX));
                 return Err(RouteBankReservationReject::DuplicateValue { value });
             }
-            for value in &bank.group.members {
+            for value in &bank.group().members {
                 if !members.contains_key(value) {
                     return Err(RouteBankReservationReject::MissingFinalizedMember {
-                        node: bank.group.node,
+                        node: bank.group().node,
                         value: *value,
                     });
                 }
             }
-            for member in &bank.members {
-                if !bank.group.contains(member.value) {
+            for member in bank.lazy_members().unwrap_or(&[]) {
+                if !bank.group().contains(member.value) {
                     return Err(RouteBankReservationReject::UnexpectedFinalizedMember {
-                        node: bank.group.node,
+                        node: bank.group().node,
                         value: member.value,
                     });
                 }
@@ -4022,11 +4035,7 @@ impl CudaWeightResidency {
                         });
                     }
                 };
-                let expected_shape = vec![
-                    member.catalog.layout().experts,
-                    member.catalog.layout().rows_per_expert,
-                    member.catalog.layout().storage_elements_per_row,
-                ];
+                let expected_shape = &member.catalog.layout().source_shape;
                 let endpoint = region.offset.checked_add(region.len).ok_or_else(|| {
                     RouteBankReservationReject::IdentityMismatch {
                         value: member.value,
@@ -4045,9 +4054,9 @@ impl CudaWeightResidency {
                 }
                 if endpoint > isize::MAX as usize
                     || region.mapping_id == 0
-                    || member.weight.boundary != bank.group.boundary
+                    || member.weight.boundary != bank.group().boundary
                     || member.weight.dtype != member.catalog.dtype()
-                    || member.weight.shape != expected_shape
+                    || member.weight.shape != *expected_shape
                     || region.offset != member.catalog.tensor_offset()
                     || region.len != member.catalog.tensor_len()
                     || member.weight.region_bytes_len() != member.catalog.tensor_len()
@@ -4100,14 +4109,15 @@ impl CudaWeightResidency {
                 }
             }
             let mut expert_counts = bank
-                .members
+                .lazy_members()
+                .unwrap_or(&[])
                 .iter()
                 .map(|member| member.catalog.layout().experts);
             if let Some(first) = expert_counts.next()
                 && expert_counts.any(|experts| experts != first)
             {
                 return Err(RouteBankReservationReject::InconsistentExpertCount {
-                    node: bank.group.node,
+                    node: bank.group().node,
                 });
             }
         }
@@ -4117,7 +4127,7 @@ impl CudaWeightResidency {
         // partially installed bank.
         let materialized = banks
             .iter()
-            .flat_map(|bank| &bank.members)
+            .flat_map(|bank| bank.lazy_members().unwrap_or(&[]))
             .map(|member| {
                 let resident = member.weight.materialize().map_err(|error| {
                     RouteBankReservationReject::Materialization {
@@ -4239,7 +4249,11 @@ impl CudaWeightResidency {
             allocators,
             device_pool,
             host_pool,
-            groups: banks.iter().map(|bank| bank.group.clone()).collect(),
+            groups: banks
+                .iter()
+                .filter(|bank| bank.lazy_members().is_some())
+                .map(|bank| bank.group().clone())
+                .collect(),
             health,
         });
         installed.insert(executor, Arc::clone(&set));

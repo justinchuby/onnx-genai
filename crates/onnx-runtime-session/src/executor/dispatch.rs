@@ -651,7 +651,6 @@ impl Executor {
         };
 
         let capabilities = self.ep.capabilities();
-        let accepts_lazy_weights = LazyWeightBoundary::matches_any(&node.domain, &node.op_type);
 
         // Resolve each input's real geometry (root buffer + strides/offset) and
         // bounds-check it while only shared borrows of `self` are live. Lazy
@@ -666,7 +665,7 @@ impl Executor {
             input_dtypes,
             input_shapes,
             external,
-            accepts_lazy_weights,
+            self.plan[pi].has_lazy_bindings,
             &capabilities,
             &mapping_source,
         )?;
@@ -1066,6 +1065,7 @@ impl Executor {
             node,
             &capabilities,
             has_lazy_inputs,
+            self.plan[pi].routed_residency,
             &views,
             &mut outs,
         )?;
@@ -1358,7 +1358,7 @@ impl Executor {
         input_dtypes: &[DataType],
         input_shapes: &[Vec<usize>],
         external: &ExternalBindings<'_>,
-        accepts_lazy_weights: bool,
+        has_lazy_bindings: bool,
         capabilities: &ExecutionProviderCapabilities,
         mapping_source: &'source dyn MmapRegionSource,
     ) -> Result<(Vec<InInfo>, SmallVec<[LazyInputBinding<'source>; 16]>)> {
@@ -1452,16 +1452,18 @@ impl Executor {
                 )?;
                 continue;
             }
-            if accepts_lazy_weights
+            if has_lazy_bindings
                 && let Some(lazy) = self
                     .weight_handles
                     .get(&vid)
                     .filter(|handle| handle.is_lazy_for(capabilities))
                     .and_then(|handle| handle.as_lazy())
             {
-                if self.plan[pi].lazy_weight_delivery[i]
-                    == onnx_runtime_ep_api::LazyWeightDelivery::BorrowHostMapping
-                {
+                let delivery = self.plan[pi].lazy_weight_delivery[i];
+                if delivery.boundary().is_none() {
+                    return Err(EpError::KernelFailed(format!("internal lazy binding contract violation at node {:?} input {i} value {vid:?}: resident slot received a lazy source; rebuild the executor with consistent selected-factory delivery", self.plan[pi].node_id)).into());
+                }
+                if delivery.borrows_host_mapping() {
                     if lazy.dtype != input_dtypes[i] || lazy.shape != input_shapes[i] {
                         return Err(EpError::KernelFailed(format!(
                             "node {:?} input {i} value {vid:?}: host mapping canonical {:?} {:?} differs from resolved {:?} {:?}; rebuild the plan with consistent initializer metadata",
@@ -2398,6 +2400,7 @@ impl KernelDispatchContext<'_> {
         node: &Node,
         capabilities: &ExecutionProviderCapabilities,
         has_lazy_inputs: bool,
+        routed_residency: bool,
         views: &[TensorView],
         outs: &mut [TensorMut],
     ) -> Result<()> {
@@ -2447,10 +2450,7 @@ impl KernelDispatchContext<'_> {
         } else {
             None
         };
-        let _routed_residency_guard = if routed_program.is_none()
-            && (LazyWeightBoundary::QMoe.matches(&node.domain, &node.op_type)
-                || LazyWeightBoundary::BlockQuantizedMoe.matches(&node.domain, &node.op_type))
-        {
+        let _routed_residency_guard = if routed_program.is_none() && routed_residency {
             let mut guard = None;
             for value in inputs.iter().flatten() {
                 if !matches!(self.weight_handles.get(value), Some(WeightHandle::Lazy(_))) {
@@ -2493,31 +2493,39 @@ impl KernelDispatchContext<'_> {
                         self.execution_resources.map(Arc::as_ref),
                     ),
                 ),
-                None => match routed_program {
-                    Some(program) => program.execute_routed(
-                        views,
-                        outs,
-                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
-                            workspace.view(),
-                            self.execution_resources.map(Arc::as_ref),
+                None => {
+                    match routed_program {
+                        Some(program) => {
+                            let mut local =
+                                onnx_runtime_ep_api::routed_execution::ProviderLocalRoutedDriver;
+                            let mut scoped = SnapshotResidencyDriver {
+                                provider: self.ep.as_ref(),
+                                executor: self.executor,
+                                inputs,
+                                catalogs: self.expert_region_candidates,
+                                handles: self.weight_handles,
+                            };
+                            let driver: &mut dyn onnx_runtime_ep_api::routed_execution::RoutedDriver = if routed_residency { &mut scoped } else { &mut local };
+                            program.execute_routed(
+                                views,
+                                outs,
+                                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                    workspace.view(),
+                                    self.execution_resources.map(Arc::as_ref),
+                                ),
+                                driver,
+                            )
+                        }
+                        None => kernel.execute_in_context(
+                            views,
+                            outs,
+                            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                                workspace.view(),
+                                self.execution_resources.map(Arc::as_ref),
+                            ),
                         ),
-                        &mut SnapshotResidencyDriver {
-                            provider: self.ep.as_ref(),
-                            executor: self.executor,
-                            inputs,
-                            catalogs: self.expert_region_candidates,
-                            handles: self.weight_handles,
-                        },
-                    ),
-                    None => kernel.execute_in_context(
-                        views,
-                        outs,
-                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
-                            workspace.view(),
-                            self.execution_resources.map(Arc::as_ref),
-                        ),
-                    ),
-                },
+                    }
+                }
             }
         };
         execution.map_err(|error| {

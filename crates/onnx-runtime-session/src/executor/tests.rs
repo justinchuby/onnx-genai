@@ -5810,10 +5810,16 @@ impl ExecutionProvider for WeightDeliveryEp {
         _opset: u64,
         input_idx: usize,
     ) -> onnx_runtime_ep_api::LazyWeightDelivery {
+        if self.native_metadata_observer.is_some() {
+            return self.cpu.lazy_weight_delivery(node, _opset, input_idx);
+        }
+        let Some(boundary) = LazyWeightBoundary::for_op(&node.domain, &node.op_type) else {
+            return onnx_runtime_ep_api::LazyWeightDelivery::Resident;
+        };
         if self.host_mapping_slots.contains(&(node.id, input_idx)) {
-            onnx_runtime_ep_api::LazyWeightDelivery::BorrowHostMapping
+            onnx_runtime_ep_api::LazyWeightDelivery::BorrowHostMapping { boundary }
         } else {
-            onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution
+            onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution { boundary }
         }
     }
 
@@ -6746,6 +6752,118 @@ fn qmoe_expert_region_fixture() -> (Graph, Arc<WeightStore>, std::path::PathBuf)
 }
 
 #[test]
+fn atomic_qmoe_shared_source_conflict_keeps_complete_bank_resident_and_executes_cpu() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/model.onnx.textproto");
+    let (mut graph, weights) = onnx_runtime_loader::load_model_with_weights(
+        &fixture,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let qmoe = graph
+        .nodes
+        .values()
+        .find(|node| node.op_type == "QMoE")
+        .unwrap()
+        .clone();
+    let x = qmoe.inputs[0].unwrap();
+    let router = qmoe.inputs[1].unwrap();
+    let x_values: Vec<f32> = (0..64).map(|i| i as f32 * 0.03125 - 1.).collect();
+    let router_values = [
+        9., 0., 0., 0., 0., 9., 0., 0., 0., 0., 9., 0., 0., 0., 0., 9.,
+    ];
+    for (value, dims, data) in [
+        (x, vec![4, 16], x_values.as_slice()),
+        (router, vec![4, 4], router_values.as_slice()),
+    ] {
+        while let Some(index) = graph.inputs.iter().position(|input| *input == value) {
+            graph.remove_input(index);
+        }
+        graph.set_initializer(
+            value,
+            WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                DataType::Float32,
+                dims,
+                data.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+            ))),
+        );
+    }
+    let scales = qmoe.inputs[3].unwrap();
+    let scales_meta = graph.value(scales).clone();
+    let observed = graph.create_value(scales_meta.dtype, scales_meta.shape);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Identity",
+        vec![Some(scales)],
+        vec![observed],
+    ));
+    graph.add_output(observed);
+    let mut reference = Executor::build(
+        graph.clone(),
+        weights.clone(),
+        auto_detect_cpu_ep().unwrap(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    let expected: Vec<_> = reference
+        .run(&[])
+        .unwrap()
+        .iter()
+        .map(|tensor| tensor.to_vec_f32())
+        .collect();
+    assert!(expected[0].iter().all(|v| v.is_finite()));
+    assert!(expected[0].iter().any(|v| v.abs() > 1e-5));
+    let mut observer = WeightDeliveryEp::new(true, Arc::new(std::sync::Mutex::new(Vec::new())));
+    observer.native_metadata_observer = Some(true);
+    let observer = Arc::new(observer);
+    let mut exec = Executor::build(
+        graph.clone(),
+        weights,
+        observer.clone(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(
+        exec.weight_handles.is_empty(),
+        "one shared-source conflict must keep the entire atomic bank resident"
+    );
+    assert!(
+        exec.plan
+            .iter()
+            .all(|plan| !plan.has_lazy_bindings && !plan.routed_residency)
+    );
+    let banks = super::build::finalized_expert_banks(
+        &graph,
+        observer.as_ref(),
+        &exec.weight_handles,
+        &exec.expert_region_candidates,
+    )
+    .unwrap();
+    assert_eq!(banks.len(), 1);
+    assert!(!banks[0].group().members.contains(&x));
+    assert!(!banks[0].group().members.contains(&router));
+    assert!(matches!(
+        banks[0].delivery(),
+        onnx_runtime_ep_api::ExpertBankDelivery::Resident
+    ));
+    assert!(banks[0].lazy_members().is_none());
+    for _ in 0..2 {
+        let actual: Vec<_> = exec
+            .run(&[])
+            .unwrap()
+            .iter()
+            .map(|tensor| tensor.to_vec_f32())
+            .collect();
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(observer.routed_residency_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_compile() {
     use onnx_runtime_ir::dequantize_packed::Format;
     use onnx_runtime_optimizer::{OptimizationPass, PassContext};
@@ -6855,6 +6973,11 @@ fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_comp
                     if enabled { banks.len() } else { 0 }
                 );
                 assert!(exec.weight_handles.is_empty());
+                assert_eq!(
+                    exec.residency_plan().len(),
+                    0,
+                    "cold metadata alone does not admit residency work"
+                );
                 let x = Tensor::from_f32(&[1, 3, 32], &vec![0.25; 96]).unwrap();
                 let router =
                     Tensor::from_f32(&[3, 3], &[2., 1., 0., 2., 1., 0., 2., 1., 0.]).unwrap();
@@ -6964,7 +7087,7 @@ fn qmoe_expert_region_candidates_partition_expert_major_bank_without_changing_ha
 }
 
 #[test]
-fn qmoe_expert_region_candidates_omit_unknown_geometry_without_changing_handles() {
+fn qmoe_expert_region_candidates_omit_unknown_geometry_and_keep_atomic_bank_resident() {
     let (mut graph, weights, path) = qmoe_expert_region_fixture();
     // Corrupt the fc1 packed initializer to rank-2 so it can no longer derive
     // an expert-major layout; discovery must omit unknown geometry rather
@@ -7006,10 +7129,11 @@ fn qmoe_expert_region_candidates_omit_unknown_geometry_without_changing_handles(
         "known scales remain visible"
     );
 
-    // The weight handle map is unaffected either way: still exactly one lazy
-    // handle per initializer, proving the invalid layout does not change
-    // existing binder/allocation behavior.
-    assert_eq!(executor.weight_handles.len(), 2);
+    assert!(
+        executor.weight_handles.is_empty(),
+        "one unavailable member keeps the complete atomic bank resident"
+    );
+    assert!(executor.residency_plan().is_empty());
 }
 
 /// Dispatch-time integration proof for issue #82 slice 5: `execute_kernel`
@@ -7032,6 +7156,12 @@ fn qmoe_dispatch_acquires_exactly_one_routed_residency_guard_per_node() {
     )
     .unwrap();
 
+    assert!(
+        executor
+            .plan
+            .iter()
+            .any(|plan| plan.has_lazy_bindings && plan.routed_residency)
+    );
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     let input = Tensor::from_f32(&[1, 4], &[1.0, 2.0, 3.0, 4.0]).unwrap();
     let _ = executor.run(&[("activation", &input)]).unwrap();
@@ -16908,7 +17038,7 @@ fn qmoe_residency_plan_default_policy_matches_whole_bank_resident_for_pageable_c
 }
 
 #[test]
-fn qmoe_residency_plan_surfaces_non_pageable_reason_without_changing_handles() {
+fn qmoe_non_pageable_diagnostic_keeps_complete_bank_resident_without_lazy_handles() {
     let (mut graph, weights, path) = qmoe_expert_region_fixture();
     let packed_value = graph
         .initializers
@@ -16939,34 +17069,23 @@ fn qmoe_residency_plan_surfaces_non_pageable_reason_without_changing_handles() {
     )
     .unwrap();
 
-    let plan = executor.residency_plan();
-    match plan.decision(packed_value) {
-        Some(onnx_runtime_ep_api::ResidencyDecision::WholeBankResident {
-            reason:
-                Some(onnx_runtime_ep_api::ResidencyDegradationReason::NonPageableCatalog(reason)),
-        }) => {
-            assert_eq!(
-                reason,
-                &onnx_runtime_loader::NonPageableReason::ExternalLengthMismatch {
-                    expected: 24,
-                    actual: 23
-                }
-            );
-        }
-        other => panic!("expected non-pageable whole-bank reason, got {other:?}"),
-    }
+    let catalog = &executor.expert_region_candidates()[&packed_value];
     assert_eq!(
-        plan.degraded_count(),
-        1,
-        "non-pageable reason counts as degraded"
+        catalog.pageability(),
+        &onnx_runtime_loader::Pageability::NonPageable(
+            onnx_runtime_loader::NonPageableReason::ExternalLengthMismatch {
+                expected: 24,
+                actual: 23
+            }
+        )
     );
-    assert_eq!(executor.weight_handles.len(), 2);
+    assert!(
+        executor.residency_plan().is_empty(),
+        "geometry diagnostics do not authorize a partial atomic bank"
+    );
+    assert!(executor.weight_handles.is_empty());
 }
 
-/// Prove the residency-policy seam is substitutable at the executor's own
-/// candidate/boundary wiring, without any production dispatch path consuming
-/// the result -- this is the "test-only alternate policy" required to show
-/// the trait is not an inert marker.
 #[test]
 fn qmoe_residency_plan_seam_is_substitutable_with_an_alternate_policy() {
     use onnx_runtime_ep_api::{ResidencyDecision, ResidencyPolicy, ResidencyPolicyInput};
@@ -17001,8 +17120,11 @@ fn qmoe_residency_plan_seam_is_substitutable_with_an_alternate_policy() {
     .unwrap();
 
     let candidates = executor.expert_region_candidates();
-    let plan =
-        crate::executor::build::plan_residency_with(&executor.graph, candidates, &AlwaysSplit);
+    let plan = crate::executor::build::plan_residency_with(
+        candidates,
+        &executor.weight_handles,
+        &AlwaysSplit,
+    );
     assert_eq!(plan.policy_name(), "test_always_split");
     assert!(!plan.is_empty());
     for value in candidates.keys() {

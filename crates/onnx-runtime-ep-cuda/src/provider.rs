@@ -3088,7 +3088,6 @@ impl CudaExecutionProvider {
         &self,
         executor: ExecutorInstanceId,
         artifact_generation: ExecutorArtifactGeneration,
-        graph: &Graph,
         finalized_banks: &[onnx_runtime_ep_api::FinalizedExpertBank],
     ) -> PreparedRouteFinalization {
         let Some(residency) = self.residency.as_ref() else {
@@ -3097,7 +3096,13 @@ impl CudaExecutionProvider {
             );
         };
 
-        let discovered = onnx_runtime_ep_api::expert_weight_groups(graph);
+        // Consume the exact Session-resolved complete/Resident group decision.
+        // Dormant Resident producers remain executor-owned but are never armed.
+        let discovered: Vec<_> = finalized_banks
+            .iter()
+            .filter(|bank| bank.lazy_members().is_some())
+            .map(|bank| bank.group().clone())
+            .collect();
         if discovered.is_empty() {
             return PreparedRouteFinalization::Complete(RouteResidencyInstallOutcome::Rejected(
                 RouteResidencyBindingReject::NoExpertGroups,
@@ -3117,7 +3122,7 @@ impl CudaExecutionProvider {
 
         let sources = self.route_telemetry_sources(executor);
         let groups = match crate::route_residency::validate_route_residency_bindings(
-            graph,
+            &discovered,
             |node| sources.contains_key(&node),
             |_value| true,
             |_value| true,
@@ -3207,7 +3212,7 @@ impl CudaExecutionProvider {
         }
 
         prepared.boundaries = match build_route_residency_boundaries(
-            graph,
+            &discovered,
             Arc::clone(residency),
             &sources,
             &authorities.catalogs,
@@ -3243,14 +3248,12 @@ impl CudaExecutionProvider {
         &self,
         executor: ExecutorInstanceId,
         artifact_generation: ExecutorArtifactGeneration,
-        graph: &Graph,
         readiness: ExecutorArtifactReadinessEpoch,
         finalized_banks: &[onnx_runtime_ep_api::FinalizedExpertBank],
     ) -> Result<RouteArtifactFinalization> {
         self.finalize_route_residency_for_executor_impl(
             executor,
             artifact_generation,
-            graph,
             readiness,
             finalized_banks,
         )
@@ -3260,7 +3263,6 @@ impl CudaExecutionProvider {
         &self,
         executor: ExecutorInstanceId,
         artifact_generation: ExecutorArtifactGeneration,
-        graph: &Graph,
         readiness: ExecutorArtifactReadinessEpoch,
         finalized_banks: &[onnx_runtime_ep_api::FinalizedExpertBank],
     ) -> Result<RouteArtifactFinalization> {
@@ -3346,7 +3348,6 @@ impl CudaExecutionProvider {
         let prepared = self.prepare_route_residency_for_executor(
             executor,
             artifact_generation,
-            graph,
             finalized_banks,
         );
         #[cfg(feature = "gpu-tests")]
@@ -3477,8 +3478,11 @@ impl CudaExecutionProvider {
         };
         let device_ordinal = self.device.index as i32;
         let expected_device = self.device.index;
+        let groups = onnx_runtime_ep_api::expert_weight_groups(graph, |node, slot| {
+            self.lazy_weight_delivery(node, graph.effective_opset(node).unwrap_or(0), slot)
+        });
         match build_route_residency_boundaries(
-            graph,
+            &groups,
             Arc::clone(residency),
             sources,
             &catalogs,
@@ -4736,6 +4740,20 @@ impl ExecutionProvider for CudaExecutionProvider {
         }
     }
 
+    fn lazy_weight_delivery(
+        &self,
+        node: &Node,
+        opset: u64,
+        input_idx: usize,
+    ) -> onnx_runtime_ep_api::LazyWeightDelivery {
+        self.registry
+            .lookup(&node.op_type, &node.domain, opset)
+            .map_or(
+                onnx_runtime_ep_api::LazyWeightDelivery::Resident,
+                |factory| factory.lazy_weight_delivery(node, input_idx),
+            )
+    }
+
     fn expert_bank_metadata(
         &self,
         graph: &onnx_runtime_ir::Graph,
@@ -5794,7 +5812,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         executor: ExecutorInstanceId,
         generation: ExecutorArtifactGeneration,
         readiness: ExecutorArtifactReadinessEpoch,
-        graph: &Graph,
+        _graph: &Graph,
         banks: &[onnx_runtime_ep_api::FinalizedExpertBank],
     ) -> Result<ExecutorArtifactReport> {
         self.validate_artifact_provider(provider, executor)?;
@@ -5802,7 +5820,7 @@ impl ExecutionProvider for CudaExecutionProvider {
             self.route_telemetry_registry
                 .with_executor_scope(executor, generation, || {
                     self.finalize_route_residency_for_executor(
-                        executor, generation, graph, readiness, banks,
+                        executor, generation, readiness, banks,
                     )
                 })??;
         #[cfg(any(test, feature = "gpu-tests"))]

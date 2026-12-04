@@ -220,6 +220,19 @@ impl onnx_runtime_ep_api::Kernel for TensorBodyKernel {
 }
 
 impl ExecutionProvider for PluginExecutionProvider {
+    fn lazy_weight_delivery(
+        &self,
+        node: &Node,
+        opset: u64,
+        input_idx: usize,
+    ) -> onnx_runtime_ep_api::LazyWeightDelivery {
+        if is_plugin_fused(node) {
+            onnx_runtime_ep_api::LazyWeightDelivery::Resident
+        } else {
+            self.cpu.lazy_weight_delivery(node, opset, input_idx)
+        }
+    }
+
     fn expert_bank_metadata(
         &self,
         graph: &Graph,

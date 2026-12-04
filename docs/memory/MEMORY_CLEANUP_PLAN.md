@@ -4776,3 +4776,36 @@ case: inline or unbacked sources without a lazy binding do not trigger residency
 callbacks. Existing externally backed lazy QMoE delivery retains that protocol.
 This metadata adds no residency, asynchronous transfer, admission, or performance
 guarantee.
+
+
+### Selected-factory immutable input delivery
+
+Cold expert geometry does not authorize delivery. The selected factory resolves
+an explicit per-input-slot Resident, PageBeforeExecution or BorrowHostMapping
+contract; Resident is the default. An immutable initializer can acquire an
+existing Lazy handle only when every actual consumer slot opts in with the
+same boundary and the existing paging capability/live backing checks succeed.
+Conflicting or resident consumers conservatively retain ordinary resident
+execution. Source discovery remains visible independently of those handles.
+The residency plan now describes only actual admitted Lazy sources; metadata-only
+catalogs do not create residency decisions or dispatch callbacks.
+
+Session stores delivery, prefetch and routed-guard intent cold and consumes
+those permissions at Run without an operator-name scan or registry lookup.
+CUDA's boundary labels retain their existing eviction, group and telemetry
+readiness meaning. Ordinary routed/grouped programs gain no new lazy protocol.
+Engine's pre-provider topology analysis remains advisory access prediction for
+memory strategy, explicitly distinct from delivery, backing and residency;
+ambiguous shared-consumer access is Unknown rather than first-consumer policy.
+No new per-operand or per-Run quota operation is introduced.
+
+Atomic QMoE/Block weight membership is declared by those same selected-factory
+slots, including biases even when no expert geometry can be proved. Constant
+activation/router operands remain ordinary resident inputs, not bank members.
+A cold worklist propagates any shared-source conflict, unavailable geometry or
+backing across connected logical banks before publishing handles. Each complete
+group has explicit Resident or checked CompleteLazy state; partial membership
+cannot be constructed as a finalized lazy bank. CUDA finalization consumes this
+same group decision. Resident groups retain executor-owned dormant kernel
+producers but acquire no armed bitmap, residency reservation or end-of-Run
+telemetry requirement; complete lazy groups retain the strict existing checks.

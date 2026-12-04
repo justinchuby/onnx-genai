@@ -786,7 +786,9 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
     {
         return Ok((handles, candidates));
     }
-    for candidate in lazy_weight_candidates(graph) {
+    for candidate in lazy_weight_candidates(graph, |node, slot| {
+        ep.lazy_weight_delivery(node, effective_opset(graph, node), slot)
+    }) {
         let value = candidate.value;
         let boundary = candidate.boundary;
         let weight = &graph.initializers[&value];
@@ -818,6 +820,24 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
         })?;
         handles.insert(value, WeightHandle::Lazy(lazy));
     }
+    let groups = expert_weight_groups(graph, |node, slot| {
+        ep.lazy_weight_delivery(node, effective_opset(graph, node), slot)
+    });
+    let mut eligible: HashSet<_> = handles.keys().copied().collect();
+    // The group can only be admitted when every source has independently
+    // validated geometry and actual backing; geometry does not define membership.
+    for group in &groups {
+        for value in &group.members {
+            if !candidates
+                .get(value)
+                .is_some_and(|catalog| catalog.is_pageable())
+            {
+                eligible.remove(value);
+            }
+        }
+    }
+    onnx_runtime_ep_api::retain_complete_expert_groups(&groups, &mut eligible);
+    handles.retain(|value, _| eligible.contains(value));
     Ok((handles, candidates))
 }
 
@@ -831,61 +851,67 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
 /// `WholeBankResident`. A future slice may take the policy as a parameter;
 /// this slice intentionally does not expose that knob outside tests.
 pub(super) fn plan_default_residency(
-    graph: &Graph,
     candidates: &HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
+    handles: &HashMap<ValueId, WeightHandle>,
 ) -> onnx_runtime_ep_api::ResidencyPlan {
     plan_residency_with(
-        graph,
         candidates,
+        handles,
         &onnx_runtime_ep_api::WholeBankResidentPolicy,
     )
 }
 
-fn finalized_expert_banks(
+pub(super) fn finalized_expert_banks(
     graph: &Graph,
+    ep: &dyn ExecutionProvider,
     handles: &HashMap<ValueId, WeightHandle>,
     catalogs: &HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
-) -> Vec<FinalizedExpertBank> {
-    expert_weight_groups(graph)
-        .into_iter()
-        .map(|group| {
-            let members = group
-                .members
-                .iter()
-                .filter_map(|value| {
-                    let WeightHandle::Lazy(weight) = handles.get(value)? else {
-                        return None;
-                    };
-                    let catalog = catalogs.get(value)?;
-                    let onnx_runtime_ir::WeightRef::External { path, .. } =
-                        graph.initializers.get(value)?
-                    else {
-                        return None;
-                    };
-                    Some(FinalizedExpertWeight {
-                        value: *value,
-                        external_path: path.clone(),
-                        weight: weight.clone(),
-                        catalog: catalog.clone(),
-                    })
+) -> std::result::Result<Vec<FinalizedExpertBank>, onnx_runtime_ep_api::WeightHandleError> {
+    expert_weight_groups(graph, |node, slot| {
+        ep.lazy_weight_delivery(node, effective_opset(graph, node), slot)
+    })
+    .into_iter()
+    .map(|group| {
+        let members: Option<Vec<_>> = group
+            .members
+            .iter()
+            .map(|value| {
+                let WeightHandle::Lazy(weight) = handles.get(value)? else {
+                    return None;
+                };
+                let catalog = catalogs.get(value)?;
+                let onnx_runtime_ir::WeightRef::External { path, .. } =
+                    graph.initializers.get(value)?
+                else {
+                    return None;
+                };
+                Some(FinalizedExpertWeight {
+                    value: *value,
+                    external_path: path.clone(),
+                    weight: weight.clone(),
+                    catalog: catalog.clone(),
                 })
-                .collect();
-            FinalizedExpertBank { group, members }
-        })
-        .collect()
+            })
+            .collect();
+        match members {
+            Some(members) => FinalizedExpertBank::complete_lazy(group, members),
+            None => Ok(FinalizedExpertBank::resident(group)),
+        }
+    })
+    .collect::<std::result::Result<Vec<_>, _>>()
 }
 
 /// Test/measurement seam: build a plan with an arbitrary
 /// [`onnx_runtime_ep_api::ResidencyPolicy`], to prove the boundary is
 /// substitutable without wiring a second production call site.
 pub(super) fn plan_residency_with(
-    graph: &Graph,
     candidates: &HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
+    handles: &HashMap<ValueId, WeightHandle>,
     policy: &dyn onnx_runtime_ep_api::ResidencyPolicy,
 ) -> onnx_runtime_ep_api::ResidencyPlan {
-    let boundary_by_value: HashMap<ValueId, LazyWeightBoundary> = lazy_weight_candidates(graph)
-        .into_iter()
-        .map(|candidate| (candidate.value, candidate.boundary))
+    let boundary_by_value: HashMap<ValueId, LazyWeightBoundary> = handles
+        .iter()
+        .filter_map(|(value, handle)| handle.as_lazy().map(|weight| (*value, weight.boundary)))
         .collect();
     let inputs = candidates.iter().filter_map(|(value, catalog)| {
         boundary_by_value
@@ -1694,7 +1720,7 @@ impl Executor {
 
         let residency_plan = {
             let mut span = trace_span("session.residency_plan", "session");
-            let plan = plan_default_residency(&graph, &expert_region_candidates);
+            let plan = plan_default_residency(&expert_region_candidates, &weight_handles);
             if let Some(span) = span.as_mut() {
                 span.set_args(
                     Args::new()
@@ -1709,7 +1735,17 @@ impl Executor {
         let finalized_expert_banks = if artifact_transaction.config().route_residency()
             == ExecutorRouteResidencyConfig::Enabled
         {
-            finalized_expert_banks(&graph, &weight_handles, &expert_region_candidates)
+            finalized_expert_banks(
+                &graph,
+                ep.as_ref(),
+                &weight_handles,
+                &expert_region_candidates,
+            )
+            .map_err(|error| {
+                SessionError::Internal(format!(
+                    "resolve complete expert-bank delivery before compilation: {error}"
+                ))
+            })?
         } else {
             Vec::new()
         };
@@ -2524,44 +2560,50 @@ impl Executor {
                 .iter()
                 .enumerate()
                 .map(|(i, _)| {
+                    let delivery = ep.lazy_weight_delivery(node, effective_opset(graph, node), i);
                     if graph_kernel {
-                        onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution
+                        delivery.boundary().map_or(
+                            onnx_runtime_ep_api::LazyWeightDelivery::Resident,
+                            |boundary| {
+                                onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
+                                    boundary,
+                                }
+                            },
+                        )
                     } else {
-                        ep.lazy_weight_delivery(node, effective_opset(graph, node), i)
+                        delivery
                     }
                 })
                 .collect();
-            let mut lazy_weight_inputs = Vec::new();
-            // Dense (`MatMul`/`MatMulNBits`) and `BlockQuantizedMoE` weights may
-            // all be look-ahead prefetched: each boundary's EP-side
-            // `prefetch_lazy_weight` decides independently whether it can act on
-            // a given weight, so listing a boundary here only makes it eligible
-            // to be *offered* early, never that it will be. `QMoE`'s routed
-            // residency is intentionally excluded — it is a per-dispatch
-            // whole-bank guard (`RoutedResidencyProof`/`acquire_routed_residency`,
-            // #1797), not a look-ahead page-in, and mixing the two seams would
-            // require a second residency authority for the same weight.
-            if LazyWeightBoundary::MatMul.matches(&node.domain, &node.op_type)
-                || LazyWeightBoundary::MatMulNBits.matches(&node.domain, &node.op_type)
-                || LazyWeightBoundary::BlockQuantizedMoe.matches(&node.domain, &node.op_type)
-            {
-                for (i, vid) in inputs
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| v.as_ref().map(|v| (i, v)))
-                {
-                    if lazy_weight_delivery[i]
-                        == onnx_runtime_ep_api::LazyWeightDelivery::BorrowHostMapping
-                    {
-                        continue;
-                    }
-                    if weight_handles
-                        .get(vid)
+            let has_lazy_bindings = inputs.iter().flatten().any(|value| {
+                weight_handles
+                    .get(value)
+                    .is_some_and(|handle| handle.is_lazy_for(&capabilities))
+            });
+            let routed_residency = inputs.iter().enumerate().any(|(slot, value)| {
+                value.is_some_and(|value| {
+                    weight_handles
+                        .get(&value)
                         .is_some_and(|handle| handle.is_lazy_for(&capabilities))
-                        && !lazy_weight_inputs.contains(vid)
-                    {
-                        lazy_weight_inputs.push(*vid);
-                    }
+                }) && matches!(
+                    lazy_weight_delivery[slot].boundary(),
+                    Some(LazyWeightBoundary::QMoe | LazyWeightBoundary::BlockQuantizedMoe)
+                )
+            });
+            let mut lazy_weight_inputs = Vec::new();
+            // Look-ahead is a cold selected-factory permission, not an op-name guess.
+            for (i, value) in inputs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| v.map(|v| (i, v)))
+            {
+                if lazy_weight_delivery[i].permits_prefetch()
+                    && weight_handles
+                        .get(&value)
+                        .is_some_and(|h| h.is_lazy_for(&capabilities))
+                    && !lazy_weight_inputs.contains(&value)
+                {
+                    lazy_weight_inputs.push(value);
                 }
             }
             plan.push(NodePlan {
@@ -2583,6 +2625,8 @@ impl Executor {
                 dead_after: Vec::new(),
                 lazy_weight_inputs,
                 lazy_weight_delivery,
+                has_lazy_bindings,
+                routed_residency,
             });
         }
         let graph_outputs: HashSet<ValueId> = graph.outputs.iter().copied().collect();

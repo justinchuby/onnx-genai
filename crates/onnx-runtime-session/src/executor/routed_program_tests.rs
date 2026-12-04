@@ -60,7 +60,15 @@ impl ExecutionProvider for ProbeEp {
         if self.mapped {
             self.cpu.lazy_weight_delivery(node, opset, input_idx)
         } else {
-            onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution
+            self.cpu
+                .lazy_weight_delivery(node, opset, input_idx)
+                .boundary()
+                .map_or(
+                    onnx_runtime_ep_api::LazyWeightDelivery::Resident,
+                    |boundary| onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
+                        boundary,
+                    },
+                )
         }
     }
     fn page_lazy_weight(

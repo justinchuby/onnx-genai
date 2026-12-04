@@ -1169,6 +1169,20 @@ impl Default for MatMulFactory {
 }
 
 impl KernelFactory for MatMulFactory {
+    fn lazy_weight_delivery(
+        &self,
+        _node: &Node,
+        input_idx: usize,
+    ) -> onnx_runtime_ep_api::LazyWeightDelivery {
+        if matches!(input_idx, 0..=1) {
+            onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
+                boundary: onnx_runtime_ep_api::LazyWeightBoundary::MatMul,
+            }
+        } else {
+            onnx_runtime_ep_api::LazyWeightDelivery::Resident
+        }
+    }
+
     fn prepare_static_constants(
         &self,
         _node: &Node,

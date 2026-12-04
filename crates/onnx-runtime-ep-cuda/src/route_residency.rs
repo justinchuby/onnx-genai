@@ -104,9 +104,9 @@ use onnx_runtime_cuda_memory::virtual_memory::PhysicalHandlePool;
 use onnx_runtime_cuda_memory::vmm_allocator::CudaVmmAllocator;
 use onnx_runtime_ep_api::{
     EpError, ExpertWeightGroup, LazyWeightBoundary, ResidencyPlan, Result,
-    StaticProfileResidencyPolicy, expert_weight_groups, plan_residency,
+    StaticProfileResidencyPolicy, plan_residency,
 };
-use onnx_runtime_ir::{Graph, NodeId, ValueId};
+use onnx_runtime_ir::{NodeId, ValueId};
 use onnx_runtime_loader::WeightRegionCatalog;
 
 use crate::coarse_residency::{BoundaryApplicationOutcome, coarse_residency_profile_enabled};
@@ -831,16 +831,15 @@ pub enum RouteResidencyInstallOutcome {
 /// boundary. The membership predicates mirror the real source, catalog, and
 /// allocator maps while keeping validation CPU-testable.
 pub(crate) fn validate_route_residency_bindings(
-    graph: &Graph,
+    groups: &[ExpertWeightGroup],
     has_source: impl Fn(NodeId) -> bool,
     has_catalog: impl Fn(ValueId) -> bool,
     has_allocator: impl Fn(ValueId) -> bool,
 ) -> std::result::Result<Vec<ExpertWeightGroup>, RouteResidencyBindingReject> {
-    let groups = expert_weight_groups(graph);
     if groups.is_empty() {
         return Err(RouteResidencyBindingReject::NoExpertGroups);
     }
-    for group in &groups {
+    for group in groups {
         if !has_source(group.node) {
             return Err(
                 if group
@@ -865,7 +864,7 @@ pub(crate) fn validate_route_residency_bindings(
             }
         }
     }
-    Ok(groups)
+    Ok(groups.to_vec())
 }
 
 /// Construct one production boundary per property-discovered expert group.
@@ -875,7 +874,7 @@ pub(crate) fn validate_route_residency_bindings(
 /// is published.
 #[allow(clippy::too_many_arguments)]
 pub fn build_route_residency_boundaries(
-    graph: &Graph,
+    groups: &[ExpertWeightGroup],
     residency: Arc<CudaWeightResidency>,
     sources: &HashMap<NodeId, Arc<dyn RouteTelemetrySource>>,
     catalogs: &HashMap<ValueId, WeightRegionCatalog>,
@@ -890,7 +889,7 @@ pub fn build_route_residency_boundaries(
     initial_epoch: u32,
 ) -> std::result::Result<Vec<RouteResidencyBoundary>, RouteResidencyBindingReject> {
     let groups = validate_route_residency_bindings(
-        graph,
+        groups,
         |node| sources.contains_key(&node),
         |value| catalogs.contains_key(&value),
         |value| allocators.contains_key(&value),
@@ -1408,7 +1407,7 @@ mod binding_tests {
     //! need a real residency/allocator) is proven by the GPU harness.
     use std::collections::HashSet;
 
-    use onnx_runtime_ep_api::LazyWeightBoundary;
+    use onnx_runtime_ep_api::{ExpertWeightGroup, LazyWeightBoundary};
     use onnx_runtime_ir::{DataType, Graph, NodeId, TensorData, ValueId, WeightRef, static_shape};
 
     use super::{RouteResidencyBindingReject, validate_route_residency_bindings};
@@ -1479,6 +1478,25 @@ mod binding_tests {
         (graph.insert_node(node), weight)
     }
 
+    fn selected_groups(graph: &Graph) -> Vec<ExpertWeightGroup> {
+        // The pure fixtures declare their test factory's exact input contract.
+        onnx_runtime_ep_api::expert_weight_groups(graph, |node, slot| {
+            let boundary = match (node.domain.as_str(), node.op_type.as_str(), slot) {
+                ("com.microsoft", "QMoE", 2..) => Some(LazyWeightBoundary::QMoe),
+                ("pkg.nxrt._private", "BlockQuantizedMoE", 1..) => {
+                    Some(LazyWeightBoundary::BlockQuantizedMoe)
+                }
+                _ => None,
+            };
+            boundary.map_or(
+                onnx_runtime_ep_api::LazyWeightDelivery::Resident,
+                |boundary| onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
+                    boundary,
+                },
+            )
+        })
+    }
+
     fn always(_: NodeId) -> bool {
         true
     }
@@ -1490,8 +1508,9 @@ mod binding_tests {
     fn binds_single_qmoe_bank_with_all_artifacts_present() {
         let mut graph = Graph::new();
         let (node, members) = qmoe_node(&mut graph);
-        let groups = validate_route_residency_bindings(&graph, always, always_v, always_v)
-            .expect("bindable bank");
+        let groups =
+            validate_route_residency_bindings(&selected_groups(&graph), always, always_v, always_v)
+                .expect("bindable bank");
         assert_eq!(groups.len(), 1);
         let group = &groups[0];
         assert_eq!(group.node, node);
@@ -1513,7 +1532,7 @@ mod binding_tests {
             vec![y],
         ));
         assert_eq!(
-            validate_route_residency_bindings(&graph, always, always_v, always_v),
+            validate_route_residency_bindings(&selected_groups(&graph), always, always_v, always_v),
             Err(RouteResidencyBindingReject::NoExpertGroups)
         );
     }
@@ -1523,8 +1542,9 @@ mod binding_tests {
         let mut graph = Graph::new();
         let (first, _) = qmoe_node(&mut graph);
         let (second, _) = qmoe_node(&mut graph);
-        let groups = validate_route_residency_bindings(&graph, always, always_v, always_v)
-            .expect("plural binding");
+        let groups =
+            validate_route_residency_bindings(&selected_groups(&graph), always, always_v, always_v)
+                .expect("plural binding");
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].node, first);
         assert_eq!(groups[1].node, second);
@@ -1534,8 +1554,13 @@ mod binding_tests {
     fn rejects_when_group_node_has_no_telemetry_source() {
         let mut graph = Graph::new();
         let (node, _) = qmoe_node(&mut graph);
-        let err = validate_route_residency_bindings(&graph, |_| false, always_v, always_v)
-            .expect_err("no source");
+        let err = validate_route_residency_bindings(
+            &selected_groups(&graph),
+            |_| false,
+            always_v,
+            always_v,
+        )
+        .expect_err("no source");
         assert_eq!(err, RouteResidencyBindingReject::NoTelemetrySource { node });
     }
 
@@ -1543,8 +1568,13 @@ mod binding_tests {
     fn missing_block_quantized_moe_producer_is_terminally_unsupported() {
         let mut graph = Graph::new();
         let (node, _) = block_quantized_moe_node(&mut graph);
-        let err = validate_route_residency_bindings(&graph, |_| false, always_v, always_v)
-            .expect_err("BlockQuantizedMoE has no deferred producer");
+        let err = validate_route_residency_bindings(
+            &selected_groups(&graph),
+            |_| false,
+            always_v,
+            always_v,
+        )
+        .expect_err("BlockQuantizedMoE has no deferred producer");
         assert_eq!(
             err,
             RouteResidencyBindingReject::TelemetryProducerUnsupported {
@@ -1566,7 +1596,7 @@ mod binding_tests {
         // Every member classified except the first, which lacks a catalog.
         let with_catalog: HashSet<ValueId> = members[1..].iter().copied().collect();
         let err = validate_route_residency_bindings(
-            &graph,
+            &selected_groups(&graph),
             always,
             |v| with_catalog.contains(&v),
             always_v,
@@ -1583,10 +1613,11 @@ mod binding_tests {
         let mut graph = Graph::new();
         let (_, members) = qmoe_node(&mut graph);
         let with_alloc: HashSet<ValueId> = members[1..].iter().copied().collect();
-        let err = validate_route_residency_bindings(&graph, always, always_v, |v| {
-            with_alloc.contains(&v)
-        })
-        .expect_err("missing allocator");
+        let err =
+            validate_route_residency_bindings(&selected_groups(&graph), always, always_v, |v| {
+                with_alloc.contains(&v)
+            })
+            .expect_err("missing allocator");
         assert_eq!(
             err,
             RouteResidencyBindingReject::MissingAllocator { value: members[0] }
