@@ -55,6 +55,7 @@ impl ExternalMappingAdmission for ResourceMappingAdmission {
         }))
     }
 }
+#[derive(Clone)]
 struct SourceEntry {
     mapping: RetainedExternalMapping,
     funded_bytes: u64,
@@ -67,7 +68,11 @@ pub(crate) struct SourceCatalog {
     entries: Vec<SourceEntry>,
 }
 impl SourceCatalog {
-    pub(crate) fn from_store(domain: &ResourceDomain, store: &WeightStore) -> Result<Self> {
+    pub(crate) fn merged_from_store(
+        &self,
+        domain: &ResourceDomain,
+        store: &WeightStore,
+    ) -> Result<Self> {
         let mut entries = Vec::new();
         for mapping in store.retained_external_mappings() {
             let Some(receipt) = mapping
@@ -101,7 +106,11 @@ impl SourceCatalog {
                 funding_device,
             });
         }
+        // Mapping IDs are minted only by the loader's private owner constructor.
+        // Equal IDs share the same actual map/receipt; cloning never re-admits it.
+        entries.extend(self.entries.iter().cloned());
         entries.sort_unstable_by_key(|entry| entry.mapping.identity());
+        entries.dedup_by_key(|entry| entry.mapping.identity());
         Ok(Self { entries })
     }
     pub(crate) fn lookup(&self, input: &TensorView<'_>) -> Result<Option<SourceView<'_>>> {
