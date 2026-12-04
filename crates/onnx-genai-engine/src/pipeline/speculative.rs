@@ -451,18 +451,22 @@ struct PendingCandidateTree {
 fn finalize_candidate_staged_output(
     staged_output_observer: Option<&mut super::ToolCallStagedOutputObserver>,
     boundary: &'static str,
+    finish_reason: &FinishReason,
 ) -> anyhow::Result<Option<super::GenerationStopReason>> {
     let Some(observer) = staged_output_observer else {
         return Ok(None);
     };
-    let observation = observer.finish(boundary).map_err(|error| {
-        anyhow::Error::new(error)
-            .context("validate candidate-tree tool protocol before semantic commit")
-    })?;
-    Ok(matches!(
-        observation,
-        super::StagedOutputObservation::TerminalComplete(_)
-    )
+    let observation = observer
+        .finish(boundary, Some(finish_reason))
+        .map_err(|error| {
+            anyhow::Error::new(error)
+                .context("validate candidate-tree tool protocol before semantic commit")
+        })?;
+    Ok((!finish_reason.permits_incomplete_channel()
+        && matches!(
+            observation,
+            super::StagedOutputObservation::TerminalComplete(_)
+        ))
     .then(|| {
         observer
             .stop_reason()
@@ -483,13 +487,15 @@ fn finish_without_generation(
         observer.begin_turn();
     }
     let prepared = (|| -> anyhow::Result<_> {
-        let stop = finalize_candidate_staged_output(observer.as_deref_mut(), boundary)?;
+        let stop =
+            finalize_candidate_staged_output(observer.as_deref_mut(), boundary, &finish_reason)?;
         let (channels, channel_fragments) = crate::text_publication::project_result(
             options,
             0,
             &crate::TokenTextFragments::empty(),
             "",
             scope,
+            &finish_reason,
         )?;
         Ok((stop, channels, channel_fragments))
     })();
@@ -669,9 +675,11 @@ impl CandidateTreeWorkflowHost<'_> {
                 self.loop_stop = Some(reason.clone());
             }
         }
-        if let Some(stop) =
-            finalize_candidate_staged_output(self.staged_output_observer.as_deref_mut(), boundary)?
-        {
+        if let Some(stop) = finalize_candidate_staged_output(
+            self.staged_output_observer.as_deref_mut(),
+            boundary,
+            &self.finish_reason,
+        )? {
             self.finish_reason = stop.finish_reason();
             self.loop_stop = Some(stop);
         }
@@ -1126,6 +1134,7 @@ impl super::workflow::WorkflowNodeHost for CandidateTreeWorkflowHost<'_> {
                     .context("candidate-tree declared channels require prepared raw fragments")?,
                 self.text.as_str(),
                 &self.allocation_scope,
+                &self.finish_reason,
             )?;
         }
         self.finalize_staged_output("candidate-tree semantic commit")?;
@@ -3089,19 +3098,23 @@ impl WorkflowRuntime {
                     .context("DFlash declared channels require prepared raw fragments")?,
                 text.as_str(),
                 &allocation_scope,
+                &finish_reason,
             )?
         } else {
             (None, crate::ChannelTextFragments::default())
         };
         if let Some(observer) = staged_output_observer.as_deref_mut()
             && matches!(
-                observer.finish("DFlash semantic commit").map_err(|error| {
-                    let _ = turn.abort(super::TurnAbortReason::ExecutionFailure);
-                    anyhow::Error::new(error)
-                        .context("validate DFlash tool protocol before semantic commit")
-                })?,
+                observer
+                    .finish("DFlash semantic commit", Some(&finish_reason))
+                    .map_err(|error| {
+                        let _ = turn.abort(super::TurnAbortReason::ExecutionFailure);
+                        anyhow::Error::new(error)
+                            .context("validate DFlash tool protocol before semantic commit")
+                    })?,
                 super::StagedOutputObservation::TerminalComplete(_)
             )
+            && !finish_reason.permits_incomplete_channel()
         {
             finish_reason = FinishReason::ToolCalls;
         }

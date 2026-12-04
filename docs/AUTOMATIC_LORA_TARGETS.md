@@ -167,8 +167,10 @@ media/LoRA composition against independent fresh owners. Test definitions and
 receipts must be read at their tested revision; this document does not claim an
 unexecuted cross-product passed.
 
-Broader model/device/storage combinations, unsupported graph semantics and
-external CLI adapter attachment remain separate work. Training-only or altered
+External ordinary GGUF adapters can be registered at Native CPU server startup
+through `nxrt serve` and the standalone server; see [startup files](LORA_SERVING.md#startup-files).
+Broader model/device/storage combinations and unsupported graph semantics require
+separately declared capabilities. Training-only or altered
 adapter algorithms, full Python regex matching and architecture reconstruction
 are not supplied by this ordinary-linear discovery contract.
 

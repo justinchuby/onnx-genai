@@ -273,6 +273,9 @@ pub(super) fn snapshot(
         }
         ToolProtocol::AtemXmlV1 => xml_snapshot(input),
         ToolProtocol::FunctionKeyJsonV1 => super::function_key::fragments(input),
+        ToolProtocol::ChannelXmlV1 => super::channel_xml::document_snapshot(input, false)
+            .map(|snapshot| snapshot.fragments)
+            .map_err(|error| error.to_string()),
     }
 }
 

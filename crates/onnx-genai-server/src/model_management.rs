@@ -29,6 +29,7 @@ struct Inner {
     permits: Arc<Semaphore>,
 
     cache_operations: tokio::sync::Mutex<()>,
+    transfer_completions: Mutex<Vec<watch::Receiver<bool>>>,
     operations: tokio::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     events: broadcast::Sender<ManagementEvent>,
 }
@@ -141,6 +142,7 @@ impl ModelManager {
             hub,
             permits: Arc::new(Semaphore::new(downloads)),
             cache_operations: tokio::sync::Mutex::new(()),
+            transfer_completions: Mutex::new(Vec::new()),
             operations: tokio::sync::Mutex::new(HashMap::new()),
             events,
         }));
@@ -192,6 +194,10 @@ impl ModelManager {
         Ok(self.0.registry.transfer(&id).map_err(internal)?.is_some())
     }
     pub(crate) fn ensure_catalog_ready(&self) -> Result<(), ApiError> {
+        self.0
+            .registry
+            .ensure_running()
+            .map_err(|error| ApiError::unavailable(error.to_string()))?;
         self.0.cache.ensure_ready().map_err(|error| {
             ApiError::unavailable(format!("model cache catalog requires recovery: {error:#}"))
         })
@@ -362,7 +368,7 @@ impl ModelManager {
                     ));
                 }
             };
-            self.launch(Arc::clone(&job), transfer, permit, &mut state);
+            self.launch(Arc::clone(&job), transfer, permit, &mut state)?;
             return Ok(());
         }
         let sources = self.0.registry.cached_packages().map_err(internal)?;
@@ -421,7 +427,15 @@ impl ModelManager {
             ApiError::too_many_requests(format!("admit new model data: {error:#}"))
         })?;
         let permit = self.permit()?;
-        let resolved = if let Some(old) = cached.as_ref() {
+        let mut stopping = self.0.registry.stop_receiver();
+        self.0
+            .registry
+            .ensure_running()
+            .map_err(|error| ApiError::unavailable(error.to_string()))?;
+        let resolved = tokio::select! {
+            biased;
+            _ = stopping.changed() => return Err(ApiError::unavailable(crate::shutdown::ServerStopping.to_string())),
+            result = async { if let Some(old) = cached.as_ref() {
             self.0
                 .hub
                 .plan_at_commit(
@@ -435,6 +449,7 @@ impl ModelManager {
                 .hub
                 .plan(request.clone(), self.0.cache.hub_limits())
                 .await
+        } } => result,
         };
         let plan = resolved.map_err(|error| {
             if error
@@ -506,7 +521,7 @@ impl ModelManager {
         }
         {
             let mut state = lock(&job.state);
-            self.launch(Arc::clone(&job), transfer, permit, &mut state);
+            self.launch(Arc::clone(&job), transfer, permit, &mut state)?;
         }
         Ok(())
     }
@@ -516,7 +531,16 @@ impl ModelManager {
         transfer: PendingTransfer,
         permit: OwnedSemaphorePermit,
         state: &mut JobState,
-    ) {
+    ) -> Result<(), ApiError> {
+        if self.0.registry.is_stopping() {
+            *state = JobState::Incomplete {
+                transfer,
+                error: None,
+            };
+            return Err(ApiError::unavailable(
+                crate::shutdown::ServerStopping.to_string(),
+            ));
+        }
         // Frontends aggregate per-file totals. Publish the complete plan before
         // any byte event, so total size cannot grow as later files start.
         {
@@ -532,6 +556,11 @@ impl ModelManager {
         }
         let (pause, mut control) = watch::channel(false);
         let (done, completion) = watch::channel(false);
+        {
+            let mut operations = lock(&self.0.transfer_completions);
+            operations.retain(|completion| !*completion.borrow());
+            operations.push(completion.clone());
+        }
         *state = JobState::Running {
             pause,
             done: completion,
@@ -551,6 +580,7 @@ impl ModelManager {
                 })
                 .await;
             let outcome = match outcome {
+                TransferOutcome::Complete(complete) if manager.0.registry.is_stopping() => TransferOutcome::Paused(complete.into_pending()),
                 TransferOutcome::Complete(complete) => {
                     match tokio::task::spawn_blocking(move || complete.publish()).await {
                         Ok(Ok(package)) => {
@@ -641,6 +671,7 @@ impl ModelManager {
             drop(manager);
             let _ = done.send(true);
         });
+        Ok(())
     }
     fn progress(&self, job: &Arc<TransferJob>, state: HubProgress<'_>) {
         let mut progress = lock(&job.progress);
@@ -672,6 +703,43 @@ impl ModelManager {
             json!({"status":if loaded {"loaded"} else {"unloaded"}}),
         );
     }
+    pub(crate) fn request_shutdown(&self) -> anyhow::Result<()> {
+        self.0.permits.close();
+        for job in self.0.registry.transfers()? {
+            if let JobState::Running { pause, .. } = &*lock(&job.state) {
+                pause.send_replace(true);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) async fn finish_shutdown(&self) -> anyhow::Result<()> {
+        // Detached management mutations retain these existing per-id guards.
+        let operations = self
+            .0
+            .operations
+            .lock()
+            .await
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>();
+        for operation in operations {
+            let _settled = operation.lock().await;
+        }
+        let _cache_settled = self.0.cache_operations.lock().await;
+        self.request_shutdown()?;
+        // JobState can already be Incomplete/Removed before its worker drops
+        // backing. Await the original launch witness, not its current status.
+        let completions = lock(&self.0.transfer_completions).clone();
+        for mut completion in completions {
+            completion
+                .wait_for(|done| *done)
+                .await
+                .context("model transfer ended without its backing-owner teardown witness")?;
+        }
+        lock(&self.0.transfer_completions).clear();
+        Ok(())
+    }
+
     pub(crate) async fn pause(&self, id: &str) -> Result<bool, ApiError> {
         let id = self.0.registry.managed_operation_id(id).map_err(internal)?;
         let guard = self.operation(&id).await;
@@ -893,6 +961,62 @@ mod tests {
     };
     use tokio_stream::StreamExt;
     use tower::ServiceExt;
+    #[tokio::test]
+    async fn shutdown_settles_real_transfer_backing_even_after_its_status_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let (client, server) = hub(Transfer::Slow).await;
+        let original = state(root.path(), client);
+        let router = crate::app(original.clone());
+        let mut feed = Feed::open(router.clone()).await;
+        assert_eq!(
+            call(router.clone(), "POST", "/models", request()).await.0,
+            StatusCode::OK
+        );
+        feed.until(|event| {
+            event["event"] == "download_progress"
+                && event["data"]["progress"].as_object().is_some_and(|files| {
+                    files.iter().any(|(url, file)| {
+                        url.ends_with("/tokenizer.json")
+                            && file["done"].as_u64().unwrap() > 0
+                            && file["done"].as_u64().unwrap() < file["total"].as_u64().unwrap()
+                    })
+                })
+        })
+        .await;
+        let manager = original.model_manager.clone().unwrap();
+        let completion = lock(&manager.0.transfer_completions)
+            .last()
+            .unwrap()
+            .clone();
+        assert!(
+            !*completion.borrow(),
+            "the real transfer must still own its backing before stop"
+        );
+        let handles = original.registry.begin_shutdown().unwrap();
+        assert!(handles.is_empty());
+        manager.request_shutdown().unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            manager.finish_shutdown(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            *completion.borrow(),
+            "shutdown returned before the original task's actual owner-drop witness"
+        );
+        assert!(lock(&manager.0.transfer_completions).is_empty());
+        assert_eq!(
+            call(router.clone(), "POST", "/models", request()).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(feed);
+        drop(router);
+        drop(manager);
+        drop(original);
+        server.abort();
+    }
     fn state(root: &std::path::Path, hub: HubClient) -> crate::AppState {
         state_with_model_limit(root, hub, 128)
     }

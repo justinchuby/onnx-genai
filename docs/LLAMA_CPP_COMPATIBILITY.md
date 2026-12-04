@@ -990,8 +990,8 @@ Core schema v1.11 declares input defaults, instruction/payload rules, option
 ordering, score ranges and canonical legends. Decision v2 in core schema v1.14 additionally executes ordered state images,
 including `files`/`images` and embedded chat image parts, with actual media-aware
 usage. Decision v3 in core schema v1.15 adds ordered mixed image/audio state and
-per-question spoken instructions using [supported encoded audio](AUDIO_PREPROCESSING.md#encoded-audio-formats). Video, unsupported audio codecs,
-joint/packed heads and shared generation/decision
+per-question spoken instructions using [supported encoded audio](AUDIO_PREPROCESSING.md#encoded-audio-formats). Decision v4 in core schema v1.25 supports authored joint question sets and
+packed decision heads. Video, unsupported audio codecs and shared generation/decision
 entry points remain open; see [SystemOne](SYSTEMONE.md). Route presence does not
 claim every upstream decision-model format is admitted.
 
@@ -1002,9 +1002,10 @@ and does not read or change generation settings. `GET /props` advertises the
 configured `endpoint_props` value in router and model modes. When disabled, POST
 returns upstream-compatible `501 not_supported_error`. This is not an API
 for changing generation defaults.
-Tool execution belongs to an external harness. nxrt does not register `/tools`
-or `/cors-proxy`, launch MCP children, execute filesystem/shell tools, or provide
-Docker/Podman/SSH tool runtimes. These are deliberate scope exclusions, not
+Tool execution belongs to an external harness. `GET /tools` returns a JSON
+403 explaining that built-in server tools are disabled; it does not discover or
+execute tools. nxrt does not register `/cors-proxy`, launch MCP children, execute
+filesystem/shell tools, or provide Docker/Podman/SSH tool runtimes. These are deliberate scope exclusions, not
 pending compatibility work. `/props` reports `server_tools: false` in
 `nxrt_capabilities` and `cors_proxy_enabled: false` in both router and model modes.
 The former tool/MCP/proxy CLI options and library configuration types are removed.

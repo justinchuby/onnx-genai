@@ -970,7 +970,11 @@ async fn run_chat_completion(
         .buffered(&result)
         .map_err(|error| ApiError::internal(format!("response parsing failed: {error:#}")))?;
     let tool_calls = committed_chat_tool_calls(&result);
-    let content = if tool_calls.is_some() {
+    let content = if handle.tool_protocol.as_ref().is_some_and(|protocol| {
+        protocol.parsed() == onnx_genai_metadata::ToolProtocol::ChannelXmlV1
+    }) {
+        Some(output.content).filter(|text| !text.is_empty())
+    } else if tool_calls.is_some() {
         handle
             .tool_protocol
             .as_ref()
@@ -1109,6 +1113,8 @@ async fn stream_chat_completion(
     let mut driver_rx = generation.events;
     crate::metrics::add_prompt_tokens(carried_tokens.reprefilled + prepared.prompt_tokens);
 
+    let final_admission = FinalToolAdmission::default();
+    let producer_admission = final_admission.clone();
     tokio::spawn(async move {
         let _registration = registration;
         send_stream_chunk(&tx, role_chunk(&id, created, &model, prompt_tokens)).await?;
@@ -1139,6 +1145,7 @@ async fn stream_chat_completion(
                     .and_then(serde_json::Value::as_bool)
                     == Some(true),
                 request.startup_constraint.as_ref(),
+                &producer_admission,
             )
             .await;
         }
@@ -1156,7 +1163,7 @@ async fn stream_chat_completion(
                         .and_then(serde_json::Value::as_bool)
                         .filter(|enabled| *enabled)
                         .and(token.timings);
-                    let revealed = match channel_gate.push_text(&token.text) {
+                    let revealed = match channel_gate.push_token(&token) {
                         Ok(delta) => delta,
                         Err(error) => break Err(StreamOutputFailure::Projection(error)),
                     };
@@ -1204,6 +1211,7 @@ async fn stream_chat_completion(
 
         match result {
             Ok(result) => {
+                producer_admission.publish(&result.tool_calls)?;
                 if let Some(requested_top_logprobs) = requested_top_logprobs {
                     if !send_chat_logprob_chunks(
                         &tx,
@@ -1312,7 +1320,9 @@ async fn stream_chat_completion(
         Ok::<(), anyhow::Error>(())
     });
 
-    Ok(ping.response(ReceiverStream::new(rx)))
+    let mut response = ping.response(ReceiverStream::new(rx));
+    response.extensions_mut().insert(final_admission);
+    Ok(response)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1330,8 +1340,11 @@ async fn stream_declared_tool_chat_completion(
     timings_per_token: bool,
     return_progress: bool,
     selected_default: Option<&crate::OutputConstraintDefault>,
+    final_admission: &FinalToolAdmission,
 ) -> anyhow::Result<()> {
     let (id, created, model) = response;
+    let typed_protocol = protocol == Some(onnx_genai_metadata::ToolProtocol::ChannelXmlV1);
+    let mut sent_fragments = std::collections::BTreeMap::new();
     let mut buffered_text = String::new();
     let result = loop {
         match tokio::select! {
@@ -1339,7 +1352,7 @@ async fn stream_declared_tool_chat_completion(
             event = driver_rx.recv() => event,
         } {
             Some(DriverEvent::Token(token)) => {
-                let revealed = match channel_gate.push_text(&token.text) {
+                let revealed = match channel_gate.push_token(&token) {
                     Ok(delta) => delta,
                     Err(error) => break Err(StreamOutputFailure::Projection(error)),
                 };
@@ -1351,6 +1364,33 @@ async fn stream_declared_tool_chat_completion(
                     timings_per_token.then_some(token.timings).flatten(),
                 )
                 .await?;
+                if typed_protocol {
+                    if !revealed.content.is_empty() {
+                        send_stream_chunk(
+                            tx,
+                            content_chunk(id, created, model, revealed.content.clone(), None),
+                        )
+                        .await?;
+                    }
+                    if let Some(snapshot) = token
+                        .channels
+                        .as_ref()
+                        .and_then(|channels| channels.protocol.as_ref())
+                    {
+                        for fragment in &snapshot.fragments {
+                            if let Some(chunk) = crate::sse::tool_fragment_delta_chunk(
+                                id,
+                                created,
+                                model,
+                                fragment,
+                                sent_fragments.get(&fragment.index),
+                            )? {
+                                send_stream_chunk(tx, chunk).await?;
+                            }
+                            sent_fragments.insert(fragment.index, fragment.clone());
+                        }
+                    }
+                }
                 buffered_text.push_str(&revealed.content);
             }
             Some(DriverEvent::PromptProgress(progress)) => {
@@ -1380,6 +1420,7 @@ async fn stream_declared_tool_chat_completion(
 
     match result {
         Ok(result) => {
+            final_admission.publish(&result.tool_calls)?;
             let remaining = match channel_gate.finish(&result.text) {
                 Ok(delta) => delta,
                 Err(error) => {
@@ -1393,7 +1434,30 @@ async fn stream_declared_tool_chat_completion(
                 && !remaining.reasoning.is_empty())
             .then(|| reasoning_chunk(id, created, model, remaining.reasoning));
             buffered_text.push_str(&remaining.content);
-            if let Some(tool_calls) = tool_calls {
+            if typed_protocol {
+                if tool_calls.is_some() {
+                    anyhow::ensure!(
+                        result
+                            .channels
+                            .as_ref()
+                            .and_then(|channels| channels.protocol.as_ref())
+                            .is_some_and(|snapshot| snapshot.terminal),
+                        "channel XML tools were not finalized by the Engine transaction"
+                    );
+                }
+                send_stream_chunk(
+                    tx,
+                    crate::sse::done_chunk_with_stop(
+                        id,
+                        created,
+                        model,
+                        &result.finish_reason,
+                        user_stop_sequences,
+                    )
+                    .with_timings(result.timings),
+                )
+                .await?;
+            } else if let Some(tool_calls) = tool_calls {
                 let content = protocol
                     .map(|protocol| protocol.surrounding_content_parts(&buffered_text))
                     .transpose()?
@@ -2493,7 +2557,10 @@ fn prepare_generate_request(
         !session || !request.continue_final_message.is_enabled(),
         "continue_final_message cannot append a replayed assistant prefix to a persistent inference session; omit the session header and send the full conversation"
     );
-    let prompt = if session && !request.has_tool_context() {
+    let channel_xml = context.tool_protocol.is_some_and(|protocol| {
+        protocol.parsed() == onnx_genai_metadata::ToolProtocol::ChannelXmlV1
+    });
+    let prompt = if session && !request.has_tool_context() && !channel_xml {
         build_session_prompt(&request.messages, context.image_placeholder)?
     } else {
         render_prompt(request, context)?
@@ -2538,6 +2605,49 @@ fn prepare_generate_request(
                 response_buffer_bytes,
                 Some(tokenizer),
             )?,
+        );
+    }
+    if channel_xml {
+        anyhow::ensure!(
+            context.chat_template.is_some(),
+            "channel-xml@v1 requires a declared chat template that renders its real assistant channel prefill; supply chat_template.jinja"
+        );
+        let policy = tool_protocol::request_policy(request, context.tool_protocol)?;
+        let structured_final = request.response_schema().is_some();
+        let framing = onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlOptions {
+            input: onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlInput::SeededPrefill,
+            max_bytes: response_buffer_bytes,
+            extract_reasoning: request
+                .extensions
+                .get("reasoning_format")
+                .and_then(serde_json::Value::as_str)
+                != Some("none"),
+            include_prefill_output: !request.continue_final_message.is_enabled(),
+            structured_final,
+            allow_tools: !structured_final && policy.observes_output(),
+            require_calls: !structured_final
+                && matches!(
+                    policy.requirement(),
+                    onnx_genai_engine::ToolCallPolicy::Required
+                        | onnx_genai_engine::ToolCallPolicy::Specific { .. }
+                ),
+            max_calls: policy.maximum_calls(),
+            specific_tool: match policy.requirement() {
+                onnx_genai_engine::ToolCallPolicy::Specific { function } => Some(function.clone()),
+                _ => None,
+            },
+        };
+        options.response_projection = Some(
+            onnx_genai_engine::response_template::ResponseProjection::channel_xml(
+                prompt.clone(),
+                framing,
+                Some(tokenizer),
+            )?
+            .with_prefix_output(if request.continue_final_message.is_enabled() {
+                response_template::PrefixOutput::Exclude
+            } else {
+                response_template::PrefixOutput::Include
+            }),
         );
     }
     anyhow::ensure!(
@@ -3216,6 +3326,35 @@ fn build_prompt_with_tool_prefix(
     Ok(prompt)
 }
 
+/// Private completion authority for in-process wire adapters. Never serialized.
+/// A final length label and provisional JSON do not prove tool admission.
+#[derive(Clone, Default)]
+pub(super) struct FinalToolAdmission(
+    std::sync::Arc<std::sync::OnceLock<Vec<onnx_genai_metadata::ToolCall>>>,
+);
+impl FinalToolAdmission {
+    fn publish(&self, calls: &[onnx_genai_metadata::ToolCall]) -> anyhow::Result<()> {
+        self.0.set(calls.to_vec()).map_err(|_|anyhow::anyhow!("chat completion tool admission was finalized twice; retain one Engine result per response"))
+    }
+    pub(super) fn admits(&self, call: &serde_json::Value, index: usize) -> bool {
+        self.0
+            .get()
+            .and_then(|calls| calls.get(index))
+            .is_some_and(|actual| {
+                actual.id == call["id"].as_str().unwrap_or_default()
+                    && actual.name == call["function"]["name"].as_str().unwrap_or_default()
+                    && serde_json::from_str::<serde_json::Value>(&actual.arguments)
+                        .ok()
+                        .zip(
+                            call["function"]["arguments"].as_str().and_then(|args| {
+                                serde_json::from_str::<serde_json::Value>(args).ok()
+                            }),
+                        )
+                        .is_some_and(|(actual, wire)| actual == wire)
+            })
+    }
+}
+
 fn committed_chat_tool_calls(result: &GenerateResult) -> Option<Vec<ChatMessageToolCall>> {
     (!result.tool_calls.is_empty()).then(|| {
         result
@@ -3236,6 +3375,7 @@ fn committed_chat_tool_calls(result: &GenerateResult) -> Option<Vec<ChatMessageT
 /// A resolved declaration plus the exact prompt that was actually rendered.
 #[derive(Clone)]
 struct ChatProjection {
+    typed_protocol: bool,
     minimum_indent: usize,
     template: Option<Arc<response_template::ResponseTemplate>>,
     prefix: Arc<str>,
@@ -3256,6 +3396,12 @@ impl ChatProjection {
             ""
         };
         Ok(Self {
+            typed_protocol: prepared
+                .request
+                .options
+                .response_projection
+                .as_ref()
+                .is_some_and(|projection| projection.channel_xml_options().is_some()),
             minimum_indent: request.minimum_indent,
             template: handle.response_template.clone(),
             prefix: Arc::from(prefix),
@@ -3279,9 +3425,10 @@ impl ChatProjection {
     }
     fn start(&self) -> anyhow::Result<ChannelGate> {
         Ok(ChannelGate {
-            parser: self
-                .template
-                .as_ref()
+            typed_protocol: self.typed_protocol,
+            parser: (!self.typed_protocol)
+                .then_some(self)
+                .and_then(|this| this.template.as_ref())
                 .map(|template| {
                     response_template::ResponseParser::new(
                         None,
@@ -3297,6 +3444,17 @@ impl ChatProjection {
         })
     }
     fn buffered(&self, result: &GenerateResult) -> anyhow::Result<ChannelDelta> {
+        if self.typed_protocol {
+            let channels = result
+                .channels
+                .as_ref()
+                .context("channel-xml result has no committed Engine channel output")?;
+            return Ok(ChannelDelta {
+                content: channels.content.as_str().to_owned(),
+                reasoning: channels.reasoning.as_str().to_owned(),
+            });
+        }
+
         let Some(template) = &self.template else {
             return Ok(ChannelDelta {
                 content: text_before_stop(&result.text, &self.stop_sequences).to_owned(),
@@ -3319,6 +3477,7 @@ impl ChatProjection {
 }
 
 struct ChannelGate {
+    typed_protocol: bool,
     stop_buffer: StopBoundaryBuffer,
     parser: Option<response_template::ResponseParser>,
 }
@@ -3328,6 +3487,22 @@ struct ChannelDelta {
     reasoning: String,
 }
 impl ChannelGate {
+    fn push_token(
+        &mut self,
+        token: &onnx_genai_engine::GenerateToken,
+    ) -> anyhow::Result<ChannelDelta> {
+        if self.typed_protocol {
+            let channels = token
+                .channels
+                .as_ref()
+                .context("channel-xml token lacks its precommitted Engine channel events")?;
+            return Ok(ChannelDelta {
+                content: channels.content.as_str().to_owned(),
+                reasoning: channels.reasoning.as_str().to_owned(),
+            });
+        }
+        self.push_text(&token.text)
+    }
     fn push_text(&mut self, text: &str) -> anyhow::Result<ChannelDelta> {
         let safe = self.stop_buffer.push(text);
         let Some(parser) = &mut self.parser else {
@@ -3343,6 +3518,9 @@ impl ChannelGate {
         })
     }
     fn finish(mut self, final_text: &str) -> anyhow::Result<ChannelDelta> {
+        if self.typed_protocol {
+            return Ok(ChannelDelta::default());
+        }
         let safe = self.stop_buffer.finish(final_text)?;
         let Some(mut parser) = self.parser.take() else {
             return Ok(ChannelDelta {
@@ -4691,6 +4869,7 @@ mod channel_gate_tests {
         }))
         .unwrap();
         let projection = ChatProjection {
+            typed_protocol: false,
             minimum_indent: 0,
             template: Some(template),
             prefix: Arc::from("[a]<c>old"),
@@ -4722,6 +4901,7 @@ mod channel_gate_tests {
     #[test]
     fn undeclared_protocol_is_not_interpreted() {
         let projection = ChatProjection {
+            typed_protocol: false,
             minimum_indent: 0,
             template: None,
             prefix: Arc::from(""),

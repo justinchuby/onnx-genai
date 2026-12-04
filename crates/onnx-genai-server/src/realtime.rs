@@ -54,13 +54,22 @@ impl Default for RealtimeLimits {
     }
 }
 
+pub(crate) struct ChannelContract {
+    pub projection: onnx_genai_engine::response_template::ResponseProjection,
+    pub policy: onnx_genai_engine::ToolCallPolicy,
+}
+pub(crate) enum ResponseConstraint {
+    Prepare(Option<onnx_genai_engine::GenerateConstraint>),
+    /// The native owner already admitted this response's channel contract.
+    PreparedChannel,
+}
 pub(crate) enum RealtimeInputOwned {
     Audio(Vec<f32>),
     Text(Vec<u32>),
     Commit,
     Generate {
         tokens: Vec<u32>,
-        constraint: Option<onnx_genai_engine::GenerateConstraint>,
+        constraint: ResponseConstraint,
     },
     Configure {
         mode: RealtimeMode,
@@ -81,7 +90,9 @@ impl RealtimeInputOwned {
             Self::Audio(samples) => RealtimeInput::Audio(samples),
             Self::Text(tokens) => RealtimeInput::Text(tokens),
             Self::Generate { tokens, constraint } => {
-                session.set_constraint(constraint.clone())?;
+                if let ResponseConstraint::Prepare(constraint) = constraint {
+                    session.set_constraint(constraint.clone())?;
+                }
                 RealtimeInput::Generate(tokens)
             }
             Self::Commit => RealtimeInput::Commit,
@@ -105,6 +116,10 @@ enum ConnectionRequest {
     Quantum(Step),
     ArmConstraint {
         constraint: Option<onnx_genai_engine::GenerateConstraint>,
+        reply: oneshot::Sender<anyhow::Result<()>>,
+    },
+    ArmChannel {
+        contract: ChannelContract,
         reply: oneshot::Sender<anyhow::Result<()>>,
     },
 }
@@ -153,6 +168,16 @@ impl RealtimeConnection {
     }
     pub(crate) fn set_budget(&mut self, budget: RealtimeTokenBudget) {
         self.budget = budget;
+    }
+    pub(crate) async fn arm_channel(&mut self, contract: ChannelContract) -> anyhow::Result<()> {
+        let (reply, response) = oneshot::channel();
+        self.steps
+            .send(ConnectionRequest::ArmChannel { contract, reply })
+            .await
+            .context("native realtime owner closed before channel admission")?;
+        response
+            .await
+            .context("native realtime owner closed during channel admission")?
     }
     pub(crate) async fn step(
         &mut self,
@@ -295,6 +320,18 @@ impl RealtimeCommand {
                     // Compilation is transactional and does not execute the
                     // workflow. Admission rejection need not poison native KV.
                     if !reply.is_closed() && reply.send(session.set_constraint(constraint)).is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                Some(ConnectionRequest::ArmChannel { contract, reply }) => {
+                    if !reply.is_closed()
+                        && reply
+                            .send(
+                                session.set_channel_contract(contract.projection, contract.policy),
+                            )
+                            .is_err()
                     {
                         break;
                     }
@@ -458,7 +495,7 @@ mod tests {
             connection
                 .step(RealtimeInputOwned::Generate {
                     tokens: vec![],
-                    constraint: None
+                    constraint: ResponseConstraint::Prepare(None)
                 })
                 .await?
                 .done

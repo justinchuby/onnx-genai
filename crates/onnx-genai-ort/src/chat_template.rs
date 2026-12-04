@@ -10,6 +10,8 @@ use serde_json::Value;
 
 use crate::{OrtError, Result};
 
+mod python_values;
+
 const DEFAULT_CHAT_TEMPLATE: &str = r#"{% for message in messages %}{{ message.role }}: {{ message.content }}
 {% endfor %}{% if add_generation_prompt %}assistant: {% endif %}"#;
 
@@ -604,6 +606,7 @@ impl ChatTemplate {
         // natively. `minijinja-contrib`'s pycompat callback resolves those method
         // calls; without it real-world templates (e.g. qwen3) fail to render.
         env.set_unknown_method_callback(python_method);
+        python_values::install(&mut env);
         env.add_filter("tojson", tojson);
         env.add_filter("replace", python_replace_filter);
         env.add_function("raise_exception", raise_exception);
@@ -622,6 +625,12 @@ impl ChatTemplate {
             OrtError::InvalidArgument(format!("invalid chat-template generation block: {error}"))
         })?;
         let template_source = normalize_hf_jinja(&generation_source);
+        let template_source = python_values::normalize(&template_source, env.syntax().clone())
+            .map_err(|error| {
+                OrtError::InvalidArgument(format!(
+                    "cannot normalize Python chat-template value semantics: {error}"
+                ))
+            })?;
         env.add_template("chat", &template_source)
             .map_err(|err| OrtError::InvalidArgument(format!("invalid chat template: {err}")))?;
         let template = env

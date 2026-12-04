@@ -61,6 +61,7 @@ mod replay;
 mod routes;
 pub mod runtime_args;
 mod session;
+mod shutdown;
 mod slot_storage;
 mod slots;
 mod speculation;
@@ -269,6 +270,7 @@ pub fn app(state: AppState) -> Router {
             );
     }
     let router = router.route("/metrics", get(routes::prometheus_metrics));
+    let stopping_registry = state.registry.clone();
     let replays = state.replays.clone();
     let api_keys = state.config.api_keys.clone();
     let cors = state.config.cors.clone();
@@ -276,6 +278,10 @@ pub fn app(state: AppState) -> Router {
         .fallback(webui::serve)
         .with_state(state)
         .layer(middleware::from_fn_with_state(replays, replay::intercept))
+        .layer(middleware::from_fn_with_state(
+            stopping_registry,
+            shutdown::admission,
+        ))
         .layer(middleware::from_fn_with_state(api_keys, auth::enforce))
         .layer(middleware::from_fn_with_state(cors, cors::enforce))
         .layer(middleware::from_fn(trace_request))
@@ -310,20 +316,32 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     // Authentication is opt-in through ServerConfig.api_keys. The CLI defaults
     // to loopback; operators choose keys or an authenticated reverse proxy.
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    serve_listener(listener, app(state)).await?;
+    shutdown::serve(listener, state, shutdown::signals()).await?;
     Ok(())
 }
 
-// Shared by public serving and the real wildcard-bind TCP regression: the test
-// exercises the production connection adapter, not a separately assembled one.
+// Both lifecycle serving and the wildcard-bind regression use this exact
+// accepted-connection adapter. The latter leaves its stop future pending.
+#[cfg(test)]
 pub(crate) async fn serve_listener(
     listener: tokio::net::TcpListener,
     router: Router,
 ) -> std::io::Result<()> {
+    serve_listener_with_shutdown(listener, router, std::future::pending()).await
+}
+pub(crate) async fn serve_listener_with_shutdown<F>(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<CorsConnectionInfo>(),
     )
+    .with_graceful_shutdown(shutdown)
     .await
 }
 

@@ -91,6 +91,28 @@ pub fn realtime_contract(metadata: &InferenceMetadata) -> Result<Option<Realtime
                 "requires a supported default_mode and nonempty model-authored prompt_template; declare how session settings and text reach the workflow",
             ));
         }
+        let channel_xml = metadata
+            .package
+            .as_ref()
+            .and_then(|package| package.tool_protocol.as_ref())
+            .is_some_and(|protocol| protocol.identity == "channel-xml" && protocol.version == "v1");
+        if channel_xml && spec.inputs.token_mask.is_none() {
+            return Err(fail(
+                "channel-xml@v1 realtime requires inputs.token_mask so the canonical channel/argument cursor constrains native selection before publication",
+            ));
+        }
+        if channel_xml && spec.text_framing.is_none() {
+            return Err(fail(
+                "channel-xml@v1 requires realtime.text_framing: complete_document or response_prompt; declare whether each generated response emits its assistant opener or continues the actual response_start prompt",
+            ));
+        }
+        if spec.text_framing == Some(crate::RealtimeTextFraming::ResponsePrompt)
+            && spec.modes.contains(&RealtimeMode::Duplex)
+        {
+            return Err(fail(
+                "text_framing response_prompt cannot seed automatic duplex responses; use complete_document or omit duplex mode",
+            ));
+        }
         for (field, selection) in [("voices", &spec.voices), ("languages", &spec.languages)] {
             if let crate::RealtimeSelections::Choices { values } = selection
                 && (values.is_empty()
@@ -289,6 +311,60 @@ mod tests {
             "../../../tests/fixtures/onnx_genai_workflows/realtime/inference_metadata.yaml"
         ))
         .unwrap()
+    }
+    #[test]
+    fn channel_output_requires_explicit_framing_and_native_mask_without_guessing() {
+        let mut doc:InferenceMetadata=serde_yaml::from_str(include_str!("../../../tests/fixtures/onnx_genai_workflows/realtime-constrained/inference_metadata.yaml")).unwrap();
+        doc.package.as_mut().unwrap().tool_protocol = Some(crate::ToolProtocolDeclaration {
+            identity: "channel-xml".into(),
+            version: "v1".into(),
+        });
+        assert!(
+            realtime_contract(&doc)
+                .unwrap_err()
+                .contains("text_framing")
+        );
+        doc.profiles
+            .get_mut("live")
+            .unwrap()
+            .realtime
+            .as_mut()
+            .unwrap()
+            .text_framing = Some(crate::RealtimeTextFraming::CompleteDocument);
+        assert!(realtime_contract(&doc).unwrap().is_some());
+        doc.profiles
+            .get_mut("live")
+            .unwrap()
+            .realtime
+            .as_mut()
+            .unwrap()
+            .text_framing = Some(crate::RealtimeTextFraming::ResponsePrompt);
+        assert!(
+            realtime_contract(&doc)
+                .unwrap_err()
+                .contains("automatic duplex")
+        );
+        doc.profiles
+            .get_mut("live")
+            .unwrap()
+            .realtime
+            .as_mut()
+            .unwrap()
+            .modes = vec![RealtimeMode::Realtime];
+        assert!(realtime_contract(&doc).unwrap().is_some());
+        doc.profiles
+            .get_mut("live")
+            .unwrap()
+            .realtime
+            .as_mut()
+            .unwrap()
+            .inputs
+            .token_mask = None;
+        assert!(
+            realtime_contract(&doc)
+                .unwrap_err()
+                .contains("inputs.token_mask")
+        );
     }
     #[test]
     fn realtime_token_mask_requires_a_distinct_boolean_application_endpoint() {

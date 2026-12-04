@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import unittest
+from pathlib import Path
 
 import check_publish_order
 
@@ -94,6 +95,20 @@ class PublishOrderTests(unittest.TestCase):
             ["onnx-genai-engine", "onnx-genai-llguidance"], graph, exclusions=frozenset()
         )
         self.assertTrue(any("published later" in problem for problem in problems), problems)
+
+    def test_template_core_then_contrib_then_ort_are_versioned_owned_edges(self):
+        core=package("onnx-genai-minijinja","/repo/crates/onnx-genai-minijinja/Cargo.toml")
+        contrib=package("onnx-genai-minijinja-contrib","/repo/crates/onnx-genai-minijinja-contrib/Cargo.toml")
+        ort=package("onnx-genai-ort","/repo/crates/onnx-genai-ort/Cargo.toml")
+        def edge(target,kind=None):return {"name":target["name"],"path":str(Path(target["manifest_path"]).parent),"req":"=0.1.0-dev.6","kind":kind,"publish_omitted":False}
+        contrib["dependencies"]=[edge(core),edge(core,"dev")]
+        ort["dependencies"]=[edge(core),edge(contrib)]
+        graph=metadata([core,contrib,ort])
+        good=[core["name"],contrib["name"],ort["name"]]
+        self.assertEqual(check_publish_order.validate_publish_order(good,graph,frozenset())[0],[])
+        for order in ([contrib["name"],core["name"],ort["name"]],[core["name"],ort["name"],contrib["name"]]):
+            errors,_=check_publish_order.validate_publish_order(order,graph,frozenset())
+            self.assertTrue(any("published later" in error for error in errors),errors)
 
     def test_external_vendor_metadata_cannot_hide_a_missing_release_package(self):
         owned = package("consumer", "/repo/consumer/Cargo.toml")

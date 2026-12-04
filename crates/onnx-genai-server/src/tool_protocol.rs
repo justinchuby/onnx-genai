@@ -60,6 +60,9 @@ impl ToolProtocol {
     ) -> Result<RenderedToolRequest, ToolProtocolError> {
         match self.0 {
             ParsedToolProtocol::TaggedJsonV1 => render_tagged_json_request(request),
+            ParsedToolProtocol::ChannelXmlV1 => {
+                render_request(request, "<|tools|>", "<|tool_choice|>")
+            }
             ParsedToolProtocol::AtemXmlV1 => render_atem_xml_request(request),
             ParsedToolProtocol::FunctionKeyJsonV1 => {
                 function_key::validate_request(request)?;
@@ -73,6 +76,9 @@ impl ToolProtocol {
         request: &ChatCompletionRequest,
     ) -> Result<ToolOutputConstraint, ToolProtocolError> {
         match self.0 {
+            // Channel framing and per-function argument roots are consumed by
+            // the Engine canonical cursor, not a second Server-side compiler.
+            ParsedToolProtocol::ChannelXmlV1 => Ok(ToolOutputConstraint::Unchanged),
             ParsedToolProtocol::FunctionKeyJsonV1 => function_key::constraint(
                 request,
                 if request.parallel_tool_calls == Some(false) {
@@ -254,8 +260,12 @@ pub(crate) fn request_policy(
     if protocol.is_some_and(|p| p.parsed() == ParsedToolProtocol::FunctionKeyJsonV1) {
         function_key::validate_request(request)?;
     }
-    if protocol.is_some_and(|p| p.parsed() == ParsedToolProtocol::FunctionKeyJsonV1)
-        && request.response_schema().is_some()
+    if protocol.is_some_and(|p| {
+        matches!(
+            p.parsed(),
+            ParsedToolProtocol::FunctionKeyJsonV1 | ParsedToolProtocol::ChannelXmlV1
+        )
+    }) && request.response_schema().is_some()
     {
         // This exact dialect's response JSON grammar/parser branch has priority
         // over the tools branch, as its normative source oracle specifies.

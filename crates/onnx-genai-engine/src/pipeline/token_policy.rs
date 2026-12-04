@@ -1356,10 +1356,29 @@ impl WorkflowNodeHost for HostedTokenPolicy<'_> {
         }
         Ok(())
     }
+    fn generation_finish_reason(&self) -> Option<FinishReason> {
+        self.prepared.finish.clone()
+    }
+    fn set_generation_finish_reason(&mut self, reason: FinishReason) {
+        self.prepared.finish.get_or_insert(reason);
+    }
+    fn committed_tool_calls(&self) -> Vec<onnx_genai_metadata::ToolCall> {
+        self.observer.as_deref().map_or_else(
+            Vec::new,
+            super::ToolCallStagedOutputObserver::committed_calls,
+        )
+    }
     fn before_turn_commit(&mut self, _turn: &super::TurnTransaction) -> anyhow::Result<()> {
         self.observe_boundary(super::GenerationBoundary::BeforeWorkflowNode)?;
+        let bounded = self
+            .prepared
+            .finish
+            .as_ref()
+            .is_some_and(FinishReason::permits_incomplete_channel);
         if let Some(o) = self.observer.as_deref_mut()
-            && let StagedOutputObservation::TerminalComplete(calls) = o.finish("semantic commit")?
+            && let StagedOutputObservation::TerminalComplete(calls) =
+                o.finish("semantic commit", self.prepared.finish.as_ref())?
+            && !bounded
         {
             self.prepared.stop = Some(GenerationStopReason::ToolCallsReady(calls));
             self.prepared.finish = Some(FinishReason::ToolCalls);

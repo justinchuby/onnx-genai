@@ -69,6 +69,16 @@ impl CatalogSource {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "function {function:?} argument spelling has {requested} bytes, exceeding {limit} max_constraint_bytes; shorten arguments or increase the request limit"
+)]
+pub(crate) struct ToolArgumentBytesExceeded {
+    pub(crate) function: String,
+    pub(crate) requested: usize,
+    pub(crate) limit: usize,
+}
+
 pub(crate) struct PreparedToolArgumentCatalog {
     source: CatalogSource,
     master: Option<GrammarByteCursor>,
@@ -241,17 +251,29 @@ impl PreparedToolArgumentCatalog {
             .context("admitted wire catalog lost its master graph")?
             .selected_root("wire:", max_bytes)
     }
+    pub(crate) fn permits_name_prefix(&self, prefix: &str, complete: bool) -> bool {
+        self.roots.iter().any(|(name, (_, status))| {
+            *status == GrammarRootStatus::Compiled
+                && if complete {
+                    name == prefix
+                } else {
+                    name.starts_with(prefix)
+                }
+        })
+    }
     pub(crate) fn preview(
         &self,
         name: &str,
         arguments: &str,
     ) -> anyhow::Result<Option<GrammarCandidate>> {
-        ensure!(
-            arguments.len() <= self.source.argument_limit,
-            "function {name:?} argument spelling has {} bytes, exceeding {} max_constraint_bytes; shorten arguments or increase the request limit",
-            arguments.len(),
-            self.source.argument_limit
-        );
+        if arguments.len() > self.source.argument_limit {
+            return Err(ToolArgumentBytesExceeded {
+                function: name.to_owned(),
+                requested: arguments.len(),
+                limit: self.source.argument_limit,
+            }
+            .into());
+        }
         match self.roots.get(name) {
             Some((ordinal, GrammarRootStatus::Compiled)) => self
                 .master

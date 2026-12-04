@@ -324,6 +324,10 @@ impl PendingTransfer {
     }
 }
 impl CompletedTransfer {
+    /// Preserve a completed but unpublished stage when its server stops.
+    pub(crate) fn into_pending(self) -> PendingTransfer {
+        PendingTransfer { stage: self.stage }
+    }
     /// Blocking publication; callers run this on their owned blocking task.
     pub(crate) fn publish(self) -> Result<Arc<PublishedPackage>, TransferFailure> {
         self.stage.publish()

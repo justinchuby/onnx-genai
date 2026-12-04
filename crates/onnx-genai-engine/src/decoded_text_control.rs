@@ -35,8 +35,15 @@ pub(crate) fn probe() -> Arc<dyn Fn() -> bool + Send + Sync> {
 /// this as a retryable resource refusal, never invalid grammar or mask=false.
 pub fn decoded_text_resource_limit(error: &anyhow::Error) -> bool {
     error.chain().any(|source| {
-        source.is::<crate::contextual_decoder::DecoderResourceExceeded>()
+        matches!(
+            source
+                .downcast_ref::<onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlError>(),
+            Some(onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlError::Limit { .. })
+        ) || source.is::<crate::contextual_decoder::DecoderResourceExceeded>()
             || source.is::<crate::response_template::ResponseBufferExceeded>()
+            || source.is::<crate::tool_catalog::ToolArgumentBytesExceeded>()
+            || source.is::<crate::byte_grammar::GrammarByteBudgetExceeded>()
+            || source.is::<crate::byte_stream::ByteStreamBufferExceeded>()
             || source.is::<crate::contextual_decoder::DecoderHistoryResourceExceeded>()
             || source.is::<crate::regex_program::ProgramPolicyExceeded>()
             || source.is::<crate::contextual_search::SearchResourceExceeded>()

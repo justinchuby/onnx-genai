@@ -586,6 +586,47 @@ pub(crate) fn tool_call_delta_chunks(
         .collect()
 }
 
+/// Format already admitted Engine events without reparsing model text.
+pub(crate) fn tool_fragment_delta_chunk(
+    id: &str,
+    created: u64,
+    model: &str,
+    fragment: &onnx_genai_metadata::ToolCallFragment,
+    previous: Option<&onnx_genai_metadata::ToolCallFragment>,
+) -> anyhow::Result<Option<ChatCompletionChunk>> {
+    let arguments = if let Some(previous) = previous {
+        anyhow::ensure!(
+            previous.index == fragment.index
+                && previous.id == fragment.id
+                && previous.name == fragment.name,
+            "committed tool fragment changed its wire identity; retain the Engine protocol checkpoint"
+        );
+        fragment
+            .arguments
+            .strip_prefix(&previous.arguments)
+            .context("committed tool arguments retracted an already published prefix")?
+    } else {
+        fragment.arguments.as_str()
+    };
+    if previous.is_some() && arguments.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(tool_call_delta_chunk(
+        id,
+        created,
+        model,
+        ChunkToolCall {
+            index: fragment.index,
+            id: previous.is_none().then(|| fragment.id.clone()).flatten(),
+            kind: previous.is_none().then(|| "function".to_owned()),
+            function: ChunkToolCallFunction {
+                name: previous.is_none().then(|| fragment.name.clone()),
+                arguments: Some(arguments.to_owned()),
+            },
+        },
+    )))
+}
+
 fn tool_call_delta_chunk(
     id: &str,
     created: u64,

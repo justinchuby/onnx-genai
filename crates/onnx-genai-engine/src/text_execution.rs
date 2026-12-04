@@ -14,6 +14,9 @@ pub(crate) enum TextExecutionDemand {
 }
 /// Prepared text programs, a shared catalog cache and local operation limits.
 pub struct PreparedTextExecution {
+    channel_xml: std::sync::OnceLock<
+        Option<onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlOptions>,
+    >,
     // One request shares its immutable tool graph without per-view accounting.
     tool_catalog: std::sync::Mutex<Option<Arc<crate::tool_catalog::PreparedToolArgumentCatalog>>>,
     template: Option<Arc<ResponseTemplate>>,
@@ -45,6 +48,7 @@ impl PreparedTextExecution {
             }
         }
         Ok(Arc::new(Self {
+            channel_xml: std::sync::OnceLock::new(),
             tool_catalog: std::sync::Mutex::new(None),
             template,
             cancelled: crate::decoded_text_control::probe(),
@@ -63,7 +67,36 @@ impl PreparedTextExecution {
         options: &crate::GenerateOptions,
         policy: &crate::ToolCallPolicy,
     ) -> anyhow::Result<Option<Arc<crate::tool_catalog::PreparedToolArgumentCatalog>>> {
+        let configured = options
+            .response_projection
+            .as_ref()
+            .and_then(|projection| projection.channel_xml_options())
+            .cloned();
+        self.configure_channel_xml(configured)?;
         crate::tool_catalog::PreparedToolArgumentCatalog::prepare(self, options, policy)
+    }
+    pub(crate) fn configure_channel_xml(
+        &self,
+        options: Option<onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlOptions>,
+    ) -> anyhow::Result<()> {
+        if let Some(current) = self.channel_xml.get() {
+            ensure!(
+                *current == options,
+                "channel framing changed after request preparation; construct a fresh generation request"
+            );
+        } else {
+            self.channel_xml.set(options).map_err(|_| {
+                anyhow::anyhow!(
+                    "channel framing was prepared concurrently; prepare generation before dispatch"
+                )
+            })?;
+        }
+        Ok(())
+    }
+    pub(crate) fn channel_xml_options(
+        &self,
+    ) -> Option<onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlOptions> {
+        self.channel_xml.get().cloned().flatten()
     }
     pub(crate) fn prepared_tool_catalog(
         &self,

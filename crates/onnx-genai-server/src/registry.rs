@@ -369,13 +369,16 @@ impl Registrations {
         self.cancel_load(id);
         self.entries.get_mut(id)
     }
-    fn begin_load(&mut self, id: &str) -> anyhow::Result<onnx_genai_engine::ModelLoadControl> {
+    fn begin_load(
+        &mut self,
+        id: &str,
+        control: onnx_genai_engine::ModelLoadControl,
+    ) -> anyhow::Result<onnx_genai_engine::ModelLoadControl> {
         anyhow::ensure!(
             self.entries.contains_key(id),
             "model '{id}' registration was removed before preparation; register its source and retry"
         );
         self.cancel_load(id);
-        let control = onnx_genai_engine::ModelLoadControl::uncancelled();
         self.loading.insert(id.into(), control.clone());
         Ok(control)
     }
@@ -395,6 +398,12 @@ impl Registrations {
         self.loading.remove(id);
         Ok(())
     }
+}
+// A concrete constructor supervisor remains owned until its actual blocking
+// initialization and rejected candidate teardown have completed.
+struct LoadOperation {
+    control: onnx_genai_engine::ModelLoadControl,
+    done: tokio::sync::watch::Receiver<bool>,
 }
 /// Dropping an async load waiter is an explicit cancellation policy. The
 /// blocking constructor retains the same ticket and observes its checkpoints.
@@ -417,6 +426,7 @@ struct RegistryInner {
     cached_defaults: HashMap<String, crate::ModelPresetRuntime>,
     /// Currently loaded models, keyed by id.
     models: HashMap<String, Arc<ModelHandle>>,
+    retired: Vec<crate::worker::WorkerExitWitness>,
     /// Loaded ids in insertion order (first load wins for each id).
     order: Vec<String>,
     /// Id of the default model.  Set once at construction and never overwritten,
@@ -478,6 +488,8 @@ impl std::error::Error for WarmupError {
 /// held only for short synchronous map mutations and never across an `.await`.
 #[derive(Clone)]
 pub(crate) struct ModelRegistry {
+    load_operations: Arc<std::sync::Mutex<Vec<LoadOperation>>>,
+    stopping: tokio::sync::watch::Sender<bool>,
     inner: Arc<RwLock<RegistryInner>>,
     /// Server configuration needed to (re)build handles at runtime: engine
     /// config, queue depth, the loaded-model cap and the eviction policy.
@@ -851,6 +863,7 @@ impl ModelRegistry {
             source_defaults: Default::default(),
             cached_defaults: HashMap::new(),
             models: HashMap::new(),
+            retired: Vec::new(),
             order: Vec::new(),
             default_id,
             available: Registrations {
@@ -862,6 +875,8 @@ impl ModelRegistry {
             config.engine_config.limits.vram_limit,
         ));
         let registry = Self {
+            load_operations: Arc::new(std::sync::Mutex::new(Vec::new())),
+            stopping: tokio::sync::watch::channel(false).0,
             inner: Arc::new(RwLock::new(inner)),
             config: Arc::new(config.clone()),
             load_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -1172,6 +1187,62 @@ impl ModelRegistry {
         Ok(statuses)
     }
 
+    pub(crate) fn is_stopping(&self) -> bool {
+        *self.stopping.borrow()
+    }
+    pub(crate) fn stop_receiver(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.stopping.subscribe()
+    }
+    pub(crate) fn ensure_running(&self) -> anyhow::Result<()> {
+        if self.is_stopping() {
+            return Err(crate::shutdown::ServerStopping.into());
+        }
+        Ok(())
+    }
+    pub(crate) fn begin_shutdown(&self) -> anyhow::Result<Vec<Arc<ModelHandle>>> {
+        let inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        self.stopping.send_replace(true);
+        for operation in self
+            .load_operations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            operation.control.cancel();
+        }
+        for control in inner.available.loading.values() {
+            control.cancel();
+        }
+        let drivers = inner.models.values().cloned().collect::<Vec<_>>();
+        let retired = inner.retired.clone();
+        drop(inner);
+        for driver in &drivers {
+            driver.engine.request_shutdown();
+        }
+        for owner in retired {
+            owner.request_shutdown();
+        }
+        Ok(drivers)
+    }
+
+    pub(crate) async fn finish_shutdown_retired(&self) -> anyhow::Result<()> {
+        let owners = self
+            .inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retired
+            .clone();
+        for owner in owners {
+            owner.wait().await?;
+        }
+        self.inner
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retired
+            .retain(|owner| !owner.is_complete());
+        Ok(())
+    }
+
     /// Load (or return the already-loaded) model for `id`.
     ///
     /// Model preparation and the blocking wait for the owner's ready handshake
@@ -1180,6 +1251,74 @@ impl ModelRegistry {
     /// eviction critical section afterwards. A per-id async guard serialises
     /// concurrent loads of the same id so the model is built only once.
     pub(crate) async fn load(&self, id: &str) -> anyhow::Result<Arc<ModelHandle>> {
+        self.ensure_running()?;
+        if let Some(model) = self.get_loaded(id)? {
+            return Ok(model);
+        }
+        let control = onnx_genai_engine::ModelLoadControl::uncancelled();
+        let (completion, done) = tokio::sync::watch::channel(false);
+        {
+            // Enrollment and the stop barrier use the same registry lock.
+            let _registry = self.read()?;
+            self.ensure_running()?;
+            let mut operations = self
+                .load_operations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            operations.retain(|operation| !*operation.done.borrow());
+            operations.push(LoadOperation {
+                control: control.clone(),
+                done,
+            });
+        }
+        let registry = self.clone();
+        let name = id.to_owned();
+        let actual_control = control.clone();
+        let supervisor = tokio::spawn(async move {
+            let result = registry.load_owned(&name, actual_control).await;
+            completion.send_replace(true);
+            result
+        });
+        let mut waiter = LoadWaiter {
+            control,
+            published: false,
+        };
+        let result = supervisor
+            .await
+            .context("model constructor supervisor panicked")?;
+        waiter.published = true;
+        result
+    }
+    pub(crate) async fn finish_shutdown_loads(&self) -> anyhow::Result<()> {
+        let completions = {
+            let operations = self
+                .load_operations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            operations
+                .iter()
+                .map(|operation| operation.done.clone())
+                .collect::<Vec<_>>()
+        };
+        for mut completion in completions {
+            completion
+                .wait_for(|done| *done)
+                .await
+                .context("model constructor supervisor ended without its owner teardown witness")?;
+        }
+        self.load_operations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        Ok(())
+    }
+    async fn load_owned(
+        &self,
+        id: &str,
+        supplied_control: onnx_genai_engine::ModelLoadControl,
+    ) -> anyhow::Result<Arc<ModelHandle>> {
+        self.ensure_running()?;
+        supplied_control.check(onnx_genai_engine::ModelLoadPhase::OpenSource)?;
         self.materialize_cached_source_policy(id)?;
         // Fast path: already loaded.
         if let Some(handle) = self.get_loaded(id)? {
@@ -1208,7 +1347,8 @@ impl ModelRegistry {
                     "model '{id}' was removed while waiting to load; register its source and retry"
                 )
             })?;
-            let control = inner.available.begin_load(id)?;
+            self.ensure_running()?;
+            let control = inner.available.begin_load(id, supplied_control)?;
             (registration, control)
         };
         #[cfg(test)]
@@ -1246,8 +1386,14 @@ impl ModelRegistry {
                 authority_provider,
                 control,
             )?;
-            if let Some(package) = package {
-                handle.engine.workers.bind_cached_package(&package)?;
+            if let Some(package) = package
+                && let Err(error) = handle.engine.workers.bind_cached_package(&package)
+            {
+                // This candidate is not in the registry/retirement index yet.
+                // Finish its real owner threads before the supervisor can
+                // publish its constructor-completion witness.
+                handle.shutdown();
+                return Err(error).context("bind cached package to newly built model workers");
             }
             Ok::<_, anyhow::Error>(handle)
         })
@@ -1263,15 +1409,27 @@ impl ModelRegistry {
         let handle = Arc::new(handle);
 
         // Insert + evict under the write lock (no await held).
-        let evicted = {
+        let publication = (|| -> anyhow::Result<_> {
             let mut inner = self.write()?;
+            self.ensure_running()?;
             if let Some(prepared) = &handle.prepared_model {
                 prepared.checkpoint(onnx_genai_engine::ModelLoadPhase::RegistryPublication)?;
             }
             inner.available.finish_load(id, &waiter.control)?;
             inner.insert_loaded(Arc::clone(&handle));
             waiter.published = true;
-            inner.enforce_eviction(self.config.max_loaded_models, id)
+            Ok(inner.enforce_eviction(self.config.max_loaded_models, id))
+        })();
+        let evicted = match publication {
+            Ok(evicted) => evicted,
+            Err(error) => {
+                // A fully built candidate still owns real worker threads even
+                // when its final publication ticket was cancelled.
+                tokio::task::spawn_blocking(move || handle.shutdown())
+                    .await
+                    .context("join rejected model candidate workers")?;
+                return Err(error);
+            }
         };
         // Stopping an evicted engine waits for its worker, so it happens off the
         // async executor and outside the registry lock.
@@ -1346,6 +1504,7 @@ impl ModelRegistry {
         reservation: Option<&Arc<RemotePresetSource>>,
     ) -> anyhow::Result<()> {
         let mut inner = self.write()?;
+        self.ensure_running()?;
         anyhow::ensure!(
             match inner.available.get(job.id()) {
                 None => true,
@@ -1435,6 +1594,7 @@ impl ModelRegistry {
         let _held = guard.lock().await;
         let result = (|| -> anyhow::Result<()> {
             let mut inner = self.write()?;
+            self.ensure_running()?;
             anyhow::ensure!(
                 match (inner.available.get(&id), transfer.as_ref()) {
                     (None, None) => true,
@@ -1652,6 +1812,8 @@ impl RegistryInner {
     /// `available` for later reloads.
     fn remove_loaded(&mut self, id: &str) -> Option<Arc<ModelHandle>> {
         let removed = self.models.remove(id)?;
+        self.retired.retain(|owner| !owner.is_complete());
+        self.retired.extend(removed.engine.workers.exit_witnesses());
         self.order.retain(|existing| existing != id);
         Some(removed)
     }
@@ -1749,11 +1911,14 @@ impl ModelRegistry {
     /// Build an empty registry for unit tests (no models, no available specs).
     pub(crate) fn new_for_test() -> Self {
         Self {
+            load_operations: Arc::new(std::sync::Mutex::new(Vec::new())),
+            stopping: tokio::sync::watch::channel(false).0,
             inner: Arc::new(RwLock::new(RegistryInner {
                 startup_defaults: None,
                 source_defaults: Default::default(),
                 cached_defaults: HashMap::new(),
                 models: HashMap::new(),
+                retired: Vec::new(),
                 order: Vec::new(),
                 default_id: None,
                 available: Registrations::default(),
@@ -2721,5 +2886,215 @@ mod tests {
             .unwrap();
         assert_eq!(a.host_snapshot().used, 0);
         assert_eq!(manager.process_used(Tier::Host), 0);
+    }
+}
+
+#[cfg(all(test, feature = "native-backend"))]
+mod shutdown_load_tests {
+    use super::*;
+    #[tokio::test]
+    async fn shutdown_cancels_real_native_load_and_its_same_model_waiter_without_publication() {
+        for disconnected in [false, true] {
+            check_shutdown_load(disconnected).await;
+        }
+    }
+    async fn check_shutdown_load(disconnected: bool) {
+        struct Release(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let (lock, ready) = &*self.0;
+                *lock.lock().unwrap() = true;
+                ready.notify_all();
+            }
+        }
+        let source = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let model = source.path().join("model.gguf");
+        std::fs::write(&model, crate::tests::prepared_gguf::source_bytes()).unwrap();
+        let released = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let _release_on_unwind = Release(released.clone());
+        let gate = released.clone();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = attempts.clone();
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let reached = Arc::new(std::sync::Mutex::new(Some(reached)));
+        let mut config = crate::tests::prepared_gguf::config(cache.path());
+        config.model_load_observer = Some(ModelLoadObserver(Arc::new(move |phase| {
+            if phase == onnx_genai_engine::ModelLoadPhase::BeforeCacheRename {
+                observed.fetch_add(1, Ordering::SeqCst);
+                if let Some(sender) = reached.lock().unwrap().take() {
+                    let _ = sender.send(());
+                }
+                let (lock, ready) = &*gate;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = ready.wait(open).unwrap();
+                }
+            }
+        })));
+        let state = crate::AppState::load_from_specs(
+            vec![ModelSpec {
+                preset: None,
+                id: "stopping-load".into(),
+                path: model.into(),
+                package_variant: None,
+                eager: false,
+                warmup: false,
+            }],
+            config,
+        )
+        .unwrap();
+        let first = state.registry.clone();
+        let mut first = Some(tokio::spawn(
+            async move { first.load("stopping-load").await },
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(30), reached_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        if disconnected {
+            let waiter = first.take().unwrap();
+            waiter.abort();
+            assert!(matches!(waiter.await, Err(error) if error.is_cancelled()));
+        }
+        let second = state.registry.clone();
+        let second = tokio::spawn(async move { second.load("stopping-load").await });
+        tokio::task::yield_now().await;
+        let held = state.registry.begin_shutdown().unwrap();
+        assert!(held.is_empty());
+        let (lock, ready) = &*released;
+        *lock.lock().unwrap() = true;
+        ready.notify_all();
+        if let Some(first) = first {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(30), first)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        state.registry.finish_shutdown_loads().await.unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(30), second)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "same-model waiter restarted a cancelled constructor"
+        );
+        assert!(
+            state.registry.resolve("stopping-load").unwrap().is_none(),
+            "cancelled candidate became routable"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "native-backend"))]
+mod detached_exit_tests {
+    use super::*;
+    struct Release(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let (lock, wake) = &*self.0;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+    }
+    #[tokio::test]
+    async fn dead_model_handle_still_waits_for_actual_native_worker_backing_exit() {
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release = Release(gate.clone());
+        let callback = gate.clone();
+        let (reached, reached_rx) = tokio::sync::oneshot::channel();
+        let reached = std::sync::Mutex::new(Some(reached));
+        let mut engine_config = onnx_genai_engine::EngineConfig {
+            decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+            native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+            ..Default::default()
+        };
+        engine_config.native_stream_test_gate =
+            Some(onnx_genai_engine::NativeStreamTestGate::new(move |_, _| {
+                if let Some(sender) = reached.lock().unwrap().take() {
+                    let _ = sender.send(());
+                }
+                let (lock, wake) = &*callback;
+                let (open, timeout) = wake
+                    .wait_timeout_while(
+                        lock.lock().unwrap(),
+                        std::time::Duration::from_secs(10),
+                        |open| !*open,
+                    )
+                    .unwrap();
+                assert!(
+                    *open && !timeout.timed_out(),
+                    "actual Native stream release timed out"
+                );
+            }));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-native-engine");
+        let state = crate::AppState::load_with_config(
+            &root,
+            Some("detached-native".into()),
+            crate::ServerConfig {
+                parallel: crate::ParallelWorkerCount::ONE,
+                engine_config,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let model = state.registry.resolve("detached-native").unwrap().unwrap();
+        let weak = Arc::downgrade(&model);
+        let generation = model
+            .engine
+            .generate_on(
+                None,
+                onnx_genai::GenerateRequest {
+                    prompt: onnx_genai::GeneratePrompt::TokenIds(vec![0]),
+                    options: onnx_genai::GenerateOptions {
+                        max_new_tokens: 8,
+                        stop_on_eos: false,
+                        ..Default::default()
+                    },
+                },
+                onnx_genai_engine::ToolCallPolicy::Disabled,
+                None,
+                crate::driver::GenerationDelivery::Streaming,
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), reached_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        state.registry.unload("detached-native").unwrap();
+        drop(model);
+        assert!(weak.upgrade().is_none());
+        let witness = state.registry.inner.read().unwrap().retired[0].clone();
+        assert!(witness.is_detached());
+        assert!(!witness.is_complete());
+        assert!(state.registry.begin_shutdown().unwrap().is_empty());
+        let registry = state.registry.clone();
+        let completion = registry.finish_shutdown_retired();
+        tokio::pin!(completion);
+        let pending = std::future::poll_fn(|context| {
+            std::task::Poll::Ready(
+                std::future::Future::poll(completion.as_mut(), context).is_pending(),
+            )
+        })
+        .await;
+        assert!(pending, "live Native engine cannot be treated as completed");
+        drop(release);
+        tokio::time::timeout(std::time::Duration::from_secs(10), completion)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(witness.is_complete());
+        drop(generation); // Original event consumer stayed alive throughout cancellation/exit.
     }
 }

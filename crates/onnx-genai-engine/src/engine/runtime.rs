@@ -10435,6 +10435,7 @@ mod channel_delivery_stager_tests {
         result.channels = Some(crate::ResponseChannels {
             content: text(&scope, "é新")?,
             reasoning: Default::default(),
+            protocol: None,
         });
         result.channel_fragments =
             crate::ChannelTextFragments::produce(1, |_| Ok(crate::ResponseChannels::default()))?;
@@ -10444,6 +10445,7 @@ mod channel_delivery_stager_tests {
             Ok(crate::ResponseChannels {
                 content: text(&scope, if i == 0 { "" } else { "é新" })?,
                 reasoning: Default::default(),
+                protocol: None,
             })
         })?;
         staged.prepare_channels(&result)?;
@@ -10465,6 +10467,7 @@ mod channel_delivery_stager_tests {
             Ok(crate::ResponseChannels {
                 content: text(&scope, "unexpected")?,
                 reasoning: Default::default(),
+                protocol: None,
             })
         })?;
         assert!(staged.prepare_channels(&result).is_err());

@@ -98,11 +98,11 @@ length/mtime/file-identity checks run during preparation and publication. All
 model/cache artifacts remain immutable while loaded; this is not a filesystem
 snapshot or protection against adversarial concurrent mutation.
 
-Actual original mappings, numeric scratch and cache file payloads have real
-early Host/process/Disk admission. Managed Native and hosted sessions also pass
-an explicit actual Host capability for lazy decode/verify executor header boxes;
-absent siblings allocate no header payload and request no header grant. The
-primary executor stays inline. Low-level Session APIs resolve an omitted storage
+Original mappings, numeric scratch and cache file payloads retain real early
+Host/process/Disk admission and their actual storage owners. Lazy decode/verify
+siblings follow the declared storage policy; ordinary executor/header wrappers do
+not require additional per-object credits. An absent sibling allocates no payload.
+The primary executor stays inline. Low-level Session APIs resolve an omitted storage
 policy only when an eligible sibling is created. A governed ordinary Host source
 must supply funding matching the actual selected buffer allocator and process
 manager. Ungoverned sessions may use `SiblingStoragePolicy::SystemHost`; explicit

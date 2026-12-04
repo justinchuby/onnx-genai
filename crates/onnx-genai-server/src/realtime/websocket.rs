@@ -294,6 +294,7 @@ impl From<super::conversation::ProtocolError> for Failure {
 struct ToolText {
     protocol: onnx_genai_metadata::ToolProtocol,
     stream: ToolCallStream,
+    channel: Option<onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlCursor>,
     raw: String,
     published: usize,
     bindings: Vec<ToolBinding>,
@@ -311,10 +312,21 @@ impl ToolText {
         renderer: &mut ResponseEvents,
         text_enabled: bool,
     ) -> anyhow::Result<Vec<Value>> {
-        let snapshots = self.stream.fragments(self.protocol)?;
-        let admitted = parameters.admit_fragments(&snapshots)?;
+        let legacy;
+        let snapshots = if let Some(channel) = &self.channel {
+            channel.borrowed_fragments()
+        } else {
+            legacy = self.stream.fragments(self.protocol)?;
+            &legacy
+        };
+        let admitted = parameters.admit_fragments(snapshots)?;
         let mut events = Vec::new();
-        if let Some(prefix) = self.protocol.content_prefix_before_envelope(&self.raw) {
+        let prefix = self
+            .channel
+            .as_ref()
+            .map(|cursor| cursor.borrowed_content())
+            .or_else(|| self.protocol.content_prefix_before_envelope(&self.raw));
+        if let Some(prefix) = prefix {
             ensure!(
                 self.published <= prefix.len(),
                 "realtime function-key trigger was published as plain text before its identity completed; invalidate this response"
@@ -594,6 +606,81 @@ impl Runner {
             self.limits.native_samples,
         )
     }
+    fn channel_contract(
+        &self,
+        arguments: &ToolArguments,
+        options: &ResponseOptions,
+        actual_prefill: Option<&str>,
+    ) -> anyhow::Result<
+        Option<(
+            super::ChannelContract,
+            onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlCursor,
+        )>,
+    > {
+        use onnx_genai_metadata::tool_protocol::channel_xml as wire;
+        if self
+            .model
+            .tool_protocol
+            .as_ref()
+            .map(|protocol| protocol.parsed())
+            != Some(onnx_genai_metadata::ToolProtocol::ChannelXmlV1)
+        {
+            return Ok(None);
+        }
+        let input = match self
+            .contract
+            .spec()
+            .text_framing
+            .context("channel-xml realtime requires declared text_framing")?
+        {
+            onnx_genai_metadata::RealtimeTextFraming::CompleteDocument => {
+                wire::ChannelXmlInput::CompleteDocument
+            }
+            onnx_genai_metadata::RealtimeTextFraming::ResponsePrompt => {
+                wire::ChannelXmlInput::SeededPrefill
+            }
+        };
+        let prefix = if input == wire::ChannelXmlInput::CompleteDocument {
+            ""
+        } else {
+            actual_prefill.context("response_prompt channel framing requires the actual response_start text forwarded to Native")?
+        };
+        let request: crate::types::ChatCompletionRequest = serde_json::from_value(json!({
+            "messages":[], "tools":crate::tool_protocol::responses_tools(Value::Array(arguments.definitions().to_vec()))?,
+            "tool_choice":super::settings::choice_name(&options.tool_choice),
+        }))?;
+        let policy =
+            crate::tool_protocol::request_policy(&request, self.model.tool_protocol.as_ref())?;
+        let framing = wire::ChannelXmlOptions {
+            input,
+            max_bytes: self.limits.text.output_bytes.get(),
+            extract_reasoning: true,
+            include_prefill_output: false,
+            structured_final: false,
+            allow_tools: policy.observes_output(),
+            require_calls: matches!(
+                policy.requirement(),
+                onnx_genai_engine::ToolCallPolicy::Required
+                    | onnx_genai_engine::ToolCallPolicy::Specific { .. }
+            ),
+            max_calls: policy.maximum_calls(),
+            specific_tool: match policy.requirement() {
+                onnx_genai_engine::ToolCallPolicy::Specific { function } => Some(function.clone()),
+                _ => None,
+            },
+        };
+        let cursor = wire::ChannelXmlCursor::seed(framing.clone(), prefix.as_bytes())?;
+        let projection = onnx_genai_engine::response_template::ResponseProjection::channel_xml(
+            prefix.to_owned(),
+            framing,
+            Some(&self.model.tokenizer),
+        )?
+        .with_prefix_output(onnx_genai_engine::response_template::PrefixOutput::Exclude);
+        Ok(Some((
+            super::ChannelContract { projection, policy },
+            cursor,
+        )))
+    }
     async fn admitted_decoder(
         &mut self,
         options: &ResponseOptions,
@@ -601,8 +688,10 @@ impl Runner {
     ) -> Result<TokenTextDecoder, Failure> {
         let mut preserved = BTreeSet::new();
         if realtime
-            && !self.tool_arguments.definitions().is_empty()
-            && options.tool_choice != crate::types::ToolChoiceMode::None
+            && (self.model.tool_protocol.as_ref().is_some_and(|protocol| {
+                protocol.parsed() == onnx_genai_metadata::ToolProtocol::ChannelXmlV1
+            }) || (!self.tool_arguments.definitions().is_empty()
+                && options.tool_choice != crate::types::ToolChoiceMode::None))
         {
             let protocol = self
                 .model
@@ -630,6 +719,7 @@ impl Runner {
         &mut self,
         out: &mpsc::Sender<Outgoing>,
         decoder: TokenTextDecoder,
+        channel: Option<onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlCursor>,
     ) -> Result<(), Failure> {
         let active = self
             .conversation
@@ -637,9 +727,11 @@ impl Runner {
             .context("native response has no admitted conversation response")
             .map_err(Failure::native)?
             .clone();
+        let has_channel = channel.is_some();
         let tools = if matches!(active.kind, ResponseKind::Realtime)
-            && !self.tool_arguments.definitions().is_empty()
-            && active.options.tool_choice != crate::types::ToolChoiceMode::None
+            && (has_channel
+                || (!self.tool_arguments.definitions().is_empty()
+                    && active.options.tool_choice != crate::types::ToolChoiceMode::None))
         {
             let protocol = self
                 .model
@@ -651,6 +743,7 @@ impl Runner {
             Some(ToolText {
                 protocol,
                 stream: ToolCallStream::default(),
+                channel,
                 raw: String::new(),
                 published: 0,
                 bindings: Vec::new(),
@@ -737,7 +830,7 @@ impl Runner {
                 item,
                 &self.settings,
             )?;
-            self.open_output(out, decoder).await?;
+            self.open_output(out, decoder, None).await?;
         }
         for event in events {
             self.emit(out, event).await.map_err(Failure::native)?;
@@ -813,7 +906,13 @@ impl Runner {
                 let starts_duplex = self.settings.mode == RealtimeMode::Duplex
                     && !audio.is_empty()
                     && self.conversation.active().is_none();
-                let constraint = if starts_duplex {
+                let channel = if starts_duplex {
+                    self.channel_contract(&self.tool_arguments, &self.settings.response, None)
+                        .map_err(Failure::admission)?
+                } else {
+                    None
+                };
+                let constraint = if starts_duplex && channel.is_none() {
                     self.duplex_constraint()?
                 } else {
                     None
@@ -821,6 +920,27 @@ impl Runner {
                 let response_options = self.settings.response.clone();
                 let decoder = if starts_duplex {
                     Some(self.admitted_decoder(&response_options, true).await?)
+                } else {
+                    None
+                };
+                // A channel plan is a separate native forcing capability, not
+                // a legacy GenerateConstraint. Compile its actual sampler mask
+                // before accepting PCM or opening the conversation response.
+                self.configure().await?;
+                let cursor = if starts_duplex {
+                    if let Some((contract, cursor)) = channel {
+                        self.native
+                            .arm_channel(contract)
+                            .await
+                            .map_err(Failure::admission)?;
+                        Some(cursor)
+                    } else {
+                        self.native
+                            .arm_constraint(constraint)
+                            .await
+                            .map_err(Failure::admission)?;
+                        None
+                    }
                 } else {
                     None
                 };
@@ -836,24 +956,20 @@ impl Runner {
                 if !audio.is_empty() {
                     self.conversation.audio_appended(true);
                 }
-                self.configure().await?;
-                if starts_duplex {
-                    self.native
-                        .arm_constraint(constraint)
-                        .await
-                        .map_err(Failure::native)?;
-                    if self.conversation.begin_duplex(
+                if starts_duplex
+                    && self.conversation.begin_duplex(
                         ResponseId::new(id("resp_").map_err(Failure::native)?),
                         &self.settings,
-                    )? {
-                        self.open_output(
-                            out,
-                            decoder
-                                .context("duplex publication decoder was not admitted")
-                                .map_err(Failure::native)?,
-                        )
-                        .await?;
-                    }
+                    )?
+                {
+                    self.open_output(
+                        out,
+                        decoder
+                            .context("duplex publication decoder was not admitted")
+                            .map_err(Failure::native)?,
+                        cursor,
+                    )
+                    .await?;
                 }
             }
             "input_audio_buffer.clear" => self
@@ -962,6 +1078,48 @@ impl Runner {
                     self.contract.spec().output_sample_rate_hz.is_some(),
                 )?;
                 let decoder = self.admitted_decoder(&response_options, true).await?;
+                let mut settings = self.settings.clone();
+                settings.response = response_options.clone();
+                let constraint = if self.contract.spec().inputs.token_mask.is_some() {
+                    self.response_constraint(&self.tool_arguments, &settings.response)
+                        .map_err(Failure::native)?
+                } else {
+                    None
+                };
+                let prompt = self
+                    .conditioning
+                    .prepare(
+                        &self.model.tokenizer,
+                        &self.contract,
+                        &settings,
+                        PromptOperation::ResponseStart,
+                        "",
+                        None,
+                    )
+                    .map_err(Failure::native)?;
+                let channel = self
+                    .channel_contract(&self.tool_arguments, &settings.response, Some(&prompt.text))
+                    .map_err(Failure::admission)?;
+                let (contract, cursor) = match channel {
+                    Some((contract, cursor)) => (Some(contract), Some(cursor)),
+                    None => (None, None),
+                };
+                // Input commitment is independent of response admission. Do it
+                // before installing a channel mask, so Commit cannot be mistaken
+                // for completion of an empty generated channel document.
+                if contract.is_some() && self.conversation.has_audio_to_commit() {
+                    self.commit(out).await?;
+                }
+                let constraint = if let Some(contract) = contract {
+                    self.configure().await?;
+                    self.native
+                        .arm_channel(contract)
+                        .await
+                        .map_err(Failure::admission)?;
+                    super::ResponseConstraint::PreparedChannel
+                } else {
+                    super::ResponseConstraint::Prepare(constraint)
+                };
                 let admission = self.conversation.begin_response(
                     ResponseId::new(id("resp_").map_err(Failure::native)?),
                     ItemId::new(id("item_").map_err(Failure::native)?),
@@ -988,42 +1146,12 @@ impl Runner {
                 for event in admission.events {
                     self.emit(out, event).await.map_err(Failure::native)?;
                 }
-                self.open_output(out, decoder).await?;
-                let mut settings = self.settings.clone();
-                settings.response = self
-                    .conversation
-                    .active()
-                    .context("admitted response disappeared")
-                    .map_err(Failure::native)?
-                    .options
-                    .clone();
-                let constraint = if self.contract.spec().inputs.token_mask.is_some() {
-                    self.response_constraint(
-                        &self
-                            .active
-                            .as_ref()
-                            .context("admitted response disappeared")
-                            .map_err(Failure::native)?
-                            .tool_arguments,
-                        &settings.response,
-                    )
-                    .map_err(Failure::native)?
-                } else {
-                    None
-                };
-                let tokens = self
-                    .conditioning
-                    .tokens(
-                        &self.model.tokenizer,
-                        &self.contract,
-                        &settings,
-                        PromptOperation::ResponseStart,
-                        "",
-                        None,
-                    )
-                    .map_err(Failure::native)?;
+                self.open_output(out, decoder, cursor).await?;
                 self.quantum(
-                    RealtimeInputOwned::Generate { tokens, constraint },
+                    RealtimeInputOwned::Generate {
+                        tokens: prompt.tokens,
+                        constraint,
+                    },
                     false,
                     out,
                 )
@@ -1127,23 +1255,29 @@ impl Runner {
                         )));
                     }
                     tools.raw.push_str(&text);
-                    match tools.stream.push(tools.protocol, &text) {
-                        ToolParseOutcome::NoCall if !tools.raw.trim().is_empty() => {
-                            if active.text_enabled {
-                                events.extend(
-                                    renderer
-                                        .text(&tools.raw[tools.published..])
-                                        .map_err(Failure::native)?,
-                                );
+                    if let Some(channel) = tools.channel.as_mut() {
+                        channel
+                            .push_unpublished(text.as_bytes(), false)
+                            .map_err(|error| Failure::native(error.into()))?;
+                    } else {
+                        match tools.stream.push(tools.protocol, &text) {
+                            ToolParseOutcome::NoCall if !tools.raw.trim().is_empty() => {
+                                if active.text_enabled {
+                                    events.extend(
+                                        renderer
+                                            .text(&tools.raw[tools.published..])
+                                            .map_err(Failure::native)?,
+                                    );
+                                }
+                                tools.published = tools.raw.len();
                             }
-                            tools.published = tools.raw.len();
+                            ToolParseOutcome::Malformed(error) => {
+                                return Err(Failure::native(anyhow::anyhow!(
+                                    "realtime model tool protocol is malformed: {error}"
+                                )));
+                            }
+                            _ => {}
                         }
-                        ToolParseOutcome::Malformed(error) => {
-                            return Err(Failure::native(anyhow::anyhow!(
-                                "realtime model tool protocol is malformed: {error}"
-                            )));
-                        }
-                        _ => {}
                     }
                     events.extend(
                         tools
@@ -1187,13 +1321,41 @@ impl Runner {
         let final_events = match active.renderer {
             Rendered::Response(mut renderer) => {
                 if let Some(tools) = active.tools {
-                    let final_fragments = tools
-                        .stream
-                        .fragments(tools.protocol)
-                        .map_err(|error| Failure::native(error.into()))?;
-                    match tools.stream.finish(tools.protocol) {
+                    let mut tools = tools;
+                    let (final_fragments, outcome) = if let Some(channel) = tools.channel.as_mut() {
+                        let complete = channel.can_terminate();
+                        if !end.permits_unfinished_tools() || complete {
+                            channel
+                                .push_unpublished(&[], true)
+                                .map_err(|error| Failure::native(error.into()))?;
+                        }
+                        let fragments = channel.borrowed_fragments().to_vec();
+                        let parsed: Vec<onnx_genai_metadata::ToolCall> = channel
+                            .borrowed_calls()
+                            .map(|call| onnx_genai_metadata::ToolCall {
+                                id: call.id.to_owned(),
+                                name: call.name.to_owned(),
+                                arguments: call.arguments.to_owned(),
+                            })
+                            .collect();
+                        let outcome = if !complete && end.permits_unfinished_tools() {
+                            ToolParseOutcome::Incomplete
+                        } else if parsed.is_empty() {
+                            ToolParseOutcome::NoCall
+                        } else {
+                            ToolParseOutcome::TerminalComplete(parsed)
+                        };
+                        (fragments, outcome)
+                    } else {
+                        let fragments = tools
+                            .stream
+                            .fragments(tools.protocol)
+                            .map_err(|error| Failure::native(error.into()))?;
+                        (fragments, tools.stream.finish(tools.protocol))
+                    };
+                    match outcome {
                         ToolParseOutcome::NoCall => {
-                            if active.text_enabled {
+                            if active.text_enabled && tools.channel.is_none() {
                                 for event in renderer
                                     .text(&tools.raw[tools.published..])
                                     .map_err(Failure::native)?
@@ -1244,6 +1406,7 @@ impl Runner {
                                 self.emit(out, event).await.map_err(Failure::native)?;
                             }
                             if active.text_enabled
+                                && tools.channel.is_none()
                                 && let Some(parts) = tools
                                     .protocol
                                     .surrounding_content_parts(&tools.raw)
@@ -1359,6 +1522,7 @@ mod tests {
         let mut tools = ToolText {
             protocol,
             stream: ToolCallStream::default(),
+            channel: None,
             raw: String::new(),
             published: 0,
             bindings: Vec::new(),
@@ -3702,6 +3866,323 @@ node { input: "starting" input: "operation""#);
                 baseline = Some(used);
             }
         }
+        tokio::task::spawn_blocking(move || model.engine.shutdown())
+            .await
+            .unwrap();
+        task.abort();
+        let _ = task.await;
+    }
+    #[cfg(feature = "native-backend")]
+    fn channel_quantum_package(document: bool, closed_call: bool) -> tempfile::TempDir {
+        use onnx_genai_metadata::tool_protocol::channel_xml as wire;
+        let package = if document {
+            fragmented_duplex_constraint_package()
+        } else {
+            fragment_tool_package(false, false)
+        };
+        let first = format!(
+            "{}thought{}{}answer{}{}<toolcalls><call id=\"channel_model\"><name>lookup</name><arguments>{{\"city\":\"",
+            if document {
+                format!("{}{}", wire::ASSISTANT_OPEN, wire::ANALYSIS_OPEN)
+            } else {
+                String::new()
+            },
+            wire::CHANNEL_END,
+            wire::FINAL_OPEN,
+            wire::CHANNEL_END,
+            wire::TOOLS_OPEN
+        );
+        let first = if closed_call {
+            format!("{first}Paris\"}}</arguments></call>")
+        } else {
+            first
+        };
+        let ending = format!("\"}}</arguments></call></toolcalls>{}", wire::CHANNEL_END);
+        let good_suffix = if closed_call {
+            format!("</toolcalls>{}", wire::CHANNEL_END)
+        } else {
+            format!("Paris{ending}")
+        };
+        let bad_suffix = if closed_call {
+            "unexpected text after call".to_owned()
+        } else {
+            format!("Rome{ending}")
+        };
+        let path = package.path().join("tokenizer.json");
+        let mut tokenizer: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let replacements = [
+            (16, first),
+            (17, bad_suffix),
+            (18, good_suffix),
+            (20, "<|im_start|>".into()),
+            (21, "<|im_end|>".into()),
+            (22, "<|channel_start|>".into()),
+            (23, "<|channel_end|>".into()),
+            (24, "<|content|>".into()),
+            (25, wire::ASSISTANT_OPEN.into()),
+            (26, wire::ANALYSIS_OPEN.into()),
+            (27, wire::FINAL_OPEN.into()),
+            (28, wire::TOOLS_OPEN.into()),
+        ];
+        for (id, text) in replacements {
+            let vocab = tokenizer["model"]["vocab"].as_object_mut().unwrap();
+            let previous = vocab
+                .iter()
+                .find_map(|(name, value)| (value.as_u64() == Some(id)).then(|| name.clone()))
+                .unwrap();
+            vocab.remove(&previous);
+            vocab.insert(text.clone(), json!(id));
+            tokenizer["added_tokens"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|token| token["id"] != id);
+            tokenizer["added_tokens"].as_array_mut().unwrap().push(json!({"id":id,"content":text,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false}));
+        }
+        tokenizer["decoder"] = json!({"type":"Fuse"});
+        std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+        let path = package.path().join("inference_metadata.yaml");
+        let mut metadata: serde_yaml::Value =
+            serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        metadata["package"]["tool_protocol"] =
+            serde_yaml::to_value(json!({"identity":"channel-xml","version":"v1"})).unwrap();
+        let spec = &mut metadata["profiles"]["live"]["realtime"];
+        spec["text_framing"] = serde_yaml::Value::String(
+            if document {
+                "complete_document"
+            } else {
+                "response_prompt"
+            }
+            .into(),
+        );
+        if !document {
+            spec["modes"] = serde_yaml::to_value(vec!["realtime"]).unwrap();
+            spec["default_mode"] = serde_yaml::Value::String("realtime".into());
+        }
+        spec["prompt_template"] = serde_yaml::Value::String(format!(
+            "{{% if operation == 'response_start' %}}{}{{% else %}}{{{{ text }}}}{{% endif %}}",
+            if document {
+                String::new()
+            } else {
+                format!("{}{}", wire::ASSISTANT_OPEN, wire::ANALYSIS_OPEN)
+            }
+        ));
+        std::fs::write(path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
+        if !document {
+            let path = package.path().join("model.onnx.textproto");
+            let graph = std::fs::read_to_string(&path).unwrap();
+            // The real graph verifies the actual forwarded Generate prefill,
+            // independently of the publication cursor being seeded correctly.
+            let tokenizer =
+                onnx_genai_ort::Tokenizer::from_file(package.path().join("tokenizer.json"))
+                    .unwrap();
+            let seed = tokenizer
+                .encode_with_options(
+                    &format!("{}{}", wire::ASSISTANT_OPEN, wire::ANALYSIS_OPEN),
+                    onnx_genai_ort::TokenizationOptions {
+                        add_special: false,
+                        parse_special: true,
+                    },
+                )
+                .unwrap();
+            assert_eq!(seed, [25, 26]);
+            assert_eq!(graph.matches("node { input: \"masked_logits\" output: \"selected\" op_type: \"ArgMax\" attribute { name: \"keepdims\" i: 1 type: INT } }").count(), 1);
+            let graph = graph.replace("node { input: \"masked_logits\" output: \"selected\" op_type: \"ArgMax\" attribute { name: \"keepdims\" i: 1 type: INT } }", concat!(
+                "initializer { name: \"seed_first_index\" data_type: 7 int64_data: 0 }\n",
+                "initializer { name: \"seed_second_index\" data_type: 7 int64_data: 1 }\n",
+                "initializer { name: \"seed_first_expected\" data_type: 7 int64_data: 25 }\n",
+                "initializer { name: \"seed_second_expected\" data_type: 7 int64_data: 26 }\n",
+                "initializer { name: \"seed_expected_count\" data_type: 7 int64_data: 2 }\n",
+                "initializer { name: \"seed_true\" data_type: 9 int32_data: 1 }\n",
+                "initializer { name: \"seed_bad_selection\" data_type: 7 dims: 1 int64_data: 31 }\n",
+                "node { input: \"generating\" output: \"seed_ok\" op_type: \"If\"\n",
+                "attribute { name: \"then_branch\" type: GRAPH g { name: \"verify_forwarded_seed\"\n",
+                "node { input: \"tokens\" input: \"seed_first_index\" output: \"seed_first\" op_type: \"Gather\" }\n",
+                "node { input: \"tokens\" input: \"seed_second_index\" output: \"seed_second\" op_type: \"Gather\" }\n",
+                "node { input: \"seed_first\" input: \"seed_first_expected\" output: \"seed_first_ok\" op_type: \"Equal\" }\n",
+                "node { input: \"seed_second\" input: \"seed_second_expected\" output: \"seed_second_ok\" op_type: \"Equal\" }\n",
+                "node { input: \"seed_first_ok\" input: \"seed_second_ok\" output: \"seed_pair_ok\" op_type: \"And\" }\n",
+                "node { input: \"tokens\" output: \"seed_actual_count\" op_type: \"Size\" }\n",
+                "node { input: \"seed_actual_count\" input: \"seed_expected_count\" output: \"seed_count_ok\" op_type: \"Equal\" }\n",
+                "node { input: \"seed_pair_ok\" input: \"seed_count_ok\" output: \"seed_verified\" op_type: \"And\" }\n",
+                "output { name: \"seed_verified\" type { tensor_type { elem_type: 9 shape {} } } } } }\n",
+                "attribute { name: \"else_branch\" type: GRAPH g { name: \"poll_has_no_new_seed\" node { input: \"seed_true\" output: \"seed_verified\" op_type: \"Identity\" } output { name: \"seed_verified\" type { tensor_type { elem_type: 9 shape {} } } } } } }\n",
+                "node { input: \"masked_logits\" output: \"valid_selection\" op_type: \"ArgMax\" attribute { name: \"keepdims\" i: 1 type: INT } }\n",
+                "node { input: \"seed_ok\" input: \"valid_selection\" input: \"seed_bad_selection\" output: \"selected\" op_type: \"Where\" }",
+            ));
+            let line = graph
+                .lines()
+                .find(|line| line.starts_with("initializer { name: \"ranked_logits\""))
+                .unwrap();
+            let values = (0..32)
+                .map(|id| {
+                    format!(
+                        " float_data: {}",
+                        match id {
+                            16 => 3,
+                            17 => 2,
+                            18 => 1,
+                            3 => 0,
+                            _ => -1000,
+                        }
+                    )
+                })
+                .collect::<String>();
+            std::fs::write(
+                path,
+                graph.replace(
+                    line,
+                    &format!(
+                        "initializer {{ name: \"ranked_logits\" data_type: 1 dims: 32{values} }}"
+                    ),
+                ),
+            )
+            .unwrap();
+        }
+        package
+    }
+
+    #[cfg(feature = "native-backend")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_channel_xml_realtime_uses_declared_prefill_or_document_and_masks_real_argument_chunks()
+     {
+        for (document, closed_call) in [(false, false), (true, false), (true, true)] {
+            let package = channel_quantum_package(document, closed_call);
+            let (state, address, task) =
+                server_for_package_with_config(package.path(), native_constraint_config()).await;
+            let mut client = connect(address).await;
+            assert_eq!(event(&mut client).await["type"], "session.created");
+            send(&mut client,json!({"type":"session.update","session":{"output_modalities":["text"],"max_output_tokens":8,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"city":{"const":"Paris"}},"required":["city"],"additionalProperties":false}}],"tool_choice":"required"}})).await;
+            assert_eq!(event(&mut client).await["type"], "session.updated");
+            for cancelled in if document {
+                vec![true, false]
+            } else {
+                vec![false]
+            } {
+                if document {
+                    duplex_audio(&mut client).await;
+                } else {
+                    send(&mut client,json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}})).await;
+                    assert_eq!(event(&mut client).await["type"], "conversation.item.added");
+                    assert_eq!(event(&mut client).await["type"], "conversation.item.done");
+                    send(&mut client, json!({"type":"response.create"})).await;
+                }
+                let mut text = String::new();
+                let mut arguments = String::new();
+                let mut pieces = 0;
+                let mut done_calls = 0;
+                let done = loop {
+                    let output = event(&mut client).await;
+                    assert_ne!(output["type"], "error", "document={document}: {output}");
+                    match output["type"].as_str() {
+                        Some("response.output_text.delta") => {
+                            text.push_str(output["delta"].as_str().unwrap())
+                        }
+                        Some("response.function_call_arguments.delta") => {
+                            assert_eq!(output["call_id"], "channel_model");
+                            arguments.push_str(output["delta"].as_str().unwrap());
+                            pieces += 1;
+                            if document && pieces == 1 {
+                                assert_eq!(
+                                    arguments,
+                                    if closed_call {
+                                        "{\"city\":\"Paris\"}"
+                                    } else {
+                                        "{\"city\":\""
+                                    }
+                                );
+                                if cancelled {
+                                    send(&mut client, json!({"type":"response.cancel"})).await;
+                                } else {
+                                    duplex_audio(&mut client).await;
+                                }
+                            }
+                        }
+                        Some("response.function_call_arguments.done") => {
+                            done_calls += 1;
+                            assert_eq!(output["arguments"], "{\"city\":\"Paris\"}");
+                        }
+                        Some("response.done") => break output,
+                        _ => {}
+                    }
+                };
+                assert_eq!(text, "answer");
+                assert!(!arguments.contains("Rome"));
+                if cancelled {
+                    assert_eq!(done["response"]["status"], "cancelled");
+                    assert_eq!(done_calls, 0);
+                    // Invalid schema is rejected atomically; the original offered
+                    // catalog and this native connection remain usable for retry.
+                    send(&mut client,json!({"type":"session.update","session":{"tools":[{"type":"function","name":"lookup","parameters":{"type":"not-a-json-schema-type"}}]}})).await;
+                    assert_eq!(event(&mut client).await["type"], "error");
+                } else {
+                    assert_eq!(done["response"]["status"], "completed");
+                    assert_eq!(done_calls, 1);
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&arguments).unwrap(),
+                        json!({"city":"Paris"})
+                    );
+                    assert!(
+                        pieces >= if closed_call { 1 } else { 2 },
+                        "real argument prefix and suffix must be separate native quanta"
+                    );
+                }
+            }
+            drop(client);
+            let model = state.registry.resolve("native-realtime").unwrap().unwrap();
+            tokio::task::spawn_blocking(move || model.engine.shutdown())
+                .await
+                .unwrap();
+            task.abort();
+            let _ = task.await;
+        }
+    }
+    #[cfg(feature = "native-backend")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_channel_xml_token_limit_after_inner_call_does_not_admit_call_and_retries() {
+        let package = channel_quantum_package(false, true);
+        let (state, address, task) =
+            server_for_package_with_config(package.path(), native_constraint_config()).await;
+        let mut client = connect(address).await;
+        configure_fragment_client(&mut client).await;
+        for limited in [true, false] {
+            if !limited {
+                send(&mut client,json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}})).await;
+                assert_eq!(event(&mut client).await["type"], "conversation.item.added");
+                assert_eq!(event(&mut client).await["type"], "conversation.item.done");
+            }
+            send(&mut client,json!({"type":"response.create","response":{"max_output_tokens":if limited {1} else {8}}})).await;
+            let mut completed = 0;
+            let done = loop {
+                let output = event(&mut client).await;
+                assert_ne!(output["type"], "error", "limited={limited}: {output}");
+                if output["type"] == "response.function_call_arguments.done" {
+                    completed += 1;
+                }
+                if output["type"] == "response.done" {
+                    break output;
+                }
+            };
+            let call = done["response"]["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == "function_call")
+                .unwrap();
+            assert_eq!(call["call_id"], "channel_model");
+            assert_eq!(call["arguments"], "{\"city\":\"Paris\"}");
+            if limited {
+                assert_eq!(completed, 0);
+                assert_eq!(call["status"], "incomplete");
+                assert_eq!(done["response"]["usage"]["output_tokens"], 1);
+                send(&mut client,json!({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"channel_model","output":"must not execute"}})).await;
+                assert_eq!(event(&mut client).await["type"], "error");
+            } else {
+                assert_eq!(completed, 1);
+                assert_eq!(call["status"], "completed");
+            }
+        }
+        drop(client);
+        let model = state.registry.resolve("native-realtime").unwrap().unwrap();
         tokio::task::spawn_blocking(move || model.engine.shutdown())
             .await
             .unwrap();

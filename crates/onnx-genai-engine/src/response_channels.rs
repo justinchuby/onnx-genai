@@ -8,6 +8,9 @@ use std::sync::Arc;
 pub struct ResponseChannels {
     pub content: Utf8Text,
     pub reasoning: Utf8Text,
+    /// Canonical cumulative channel protocol observations. Fragments are
+    /// provisional; calls are executable only after the generation commits.
+    pub protocol: Option<Arc<onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlSnapshot>>,
 }
 
 struct ChannelData {
