@@ -313,7 +313,7 @@ fn native_set_malformed_geometry_and_sparse_label_padding_are_pre_execution_inva
     source["model"]["vocab"]
         .as_object_mut()
         .unwrap()
-        .remove("[PAD]");
+        .remove("<pad>");
     source["added_tokens"]
         .as_array_mut()
         .unwrap()
