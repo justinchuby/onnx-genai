@@ -356,6 +356,17 @@ fn ort_register_ep_library() {
 fn cold_invalid_backend_is_an_ort_error_and_can_be_repaired() {
     const CHILD: &str = "NXRT_CPU_PLUGIN_BACKEND_ERROR_CHILD";
     if std::env::var_os(CHILD).is_none() {
+        // Optional local/all-feature runs follow the same prerequisite policy
+        // as the other real-ORT tests. Required reference lanes still fail
+        // here when ORT is missing, before launching the isolated child.
+        let ort_lib_dir = skip_if_missing!(
+            find_ort_lib_dir(),
+            "cold backend regression: ORT not found; set NXRT_ORT_LIB_DIR to its library directory"
+        );
+        let ep_lib_path = skip_if_missing!(
+            find_ep_cdylib(),
+            "cold backend regression: EP cdylib not found; run cargo build -p onnx-runtime-ep-cpu-plugin"
+        );
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "cold_invalid_backend_is_an_ort_error_and_can_be_repaired",
@@ -363,6 +374,8 @@ fn cold_invalid_backend_is_an_ort_error_and_can_be_repaired() {
                 "--test-threads=1",
             ])
             .env(CHILD, "1")
+            .env("NXRT_ORT_LIB_DIR", ort_lib_dir)
+            .env("NXRT_CPU_PLUGIN_PATH", ep_lib_path)
             .env("NXRT_REQUIRE_ORT_TESTS", "1")
             .env("NXRT_CPU_GEMM_BACKEND", "invalid-cold-backend")
             .output()
