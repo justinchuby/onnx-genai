@@ -1623,6 +1623,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri cannot spawn the isolated environment witness process"
+    )]
     fn backend_configuration_is_frozen_across_environment_changes_and_native_forks() {
         const CHILD: &str = "NXRT_CPU_BACKEND_CONTEXT_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
