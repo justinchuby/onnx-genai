@@ -1,4 +1,4 @@
-//! Authored joint/packed decision-head contract (schema v1.24).
+//! Authored joint/packed decision-head contract (schema v1.25).
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;

@@ -1,10 +1,7 @@
 //! One actual workflow per authored joint/packed set; answers publish as a batch.
-use super::set_layout::{OutputLabelAuthority, SetLayout};
+use super::set_layout::SetLayout;
 use super::*;
-use crate::{
-    GenerationBoundary, GenerationControl, ProcessorAllocationRole, ProcessorAllocationScope,
-    ProcessorExternalAdmission,
-};
+use crate::{GenerationBoundary, GenerationControl};
 use onnx_genai_metadata::DecisionSetMediaOrder;
 use std::sync::Arc;
 mod recipe;
@@ -19,12 +16,10 @@ pub struct DecisionBatchRequest {
     pub questions: Vec<DecisionBatchQuestion>,
     pub limits: DecisionLimits,
 }
-/// The batch owns every answer and its actual vector backing before its credit.
-/// Shared set usage has one location, not a fabricated per-question allocation.
+/// The batch owns every answer. Usage is counted once per actual set.
 pub struct DecisionBatchResult {
     answers: Vec<DecisionResult>,
     prompt_tokens: usize,
-    _headers: ProcessorExternalAdmission,
 }
 pub struct DecisionBatchAnswer<'a>(&'a DecisionResult);
 impl DecisionBatchResult {
@@ -49,10 +44,6 @@ impl<'a> DecisionBatchAnswer<'a> {
         self.0.legend()
     }
 }
-struct RowCandidate {
-    data: Vec<f64>,
-    credit: ProcessorExternalAdmission,
-}
 struct PreparedSet {
     ids: Vec<u32>,
     values: Vec<(String, Value)>,
@@ -68,63 +59,46 @@ fn cells(shape: &[i64]) -> anyhow::Result<usize> {
     })
 }
 fn i64_input(
-    scope: &ProcessorAllocationScope,
     endpoint: &str,
     shape: &[i64],
     fill: impl FnOnce(&mut [i64]) -> anyhow::Result<()>,
 ) -> anyhow::Result<Value> {
     let count = cells(shape)?;
-    let bytes = count
-        .checked_mul(std::mem::size_of::<i64>())
-        .context("decision int64 input byte count overflows")?;
-    let credit = scope.reserve_external(u64::try_from(bytes)?, ProcessorAllocationRole::Scratch).with_context(||format!("admit decision workflow input {endpoint:?} with shape {shape:?} ({bytes} bytes); reduce set/input limits or increase Host resources"))?;
     let mut data = Vec::new();
     data.try_reserve_exact(count)
-        .context("allocate admitted decision int64 workflow input")?;
+        .with_context(||format!("allocate decision input {endpoint:?} shape {shape:?}; reduce input/set sizes or free Host memory"))?;
     data.resize(count, 0);
     fill(&mut data)?;
-    // Value drops its actual backing before retained_owner. The original
-    // Host/process credit therefore survives the last no-copy Value alias.
-    Ok(Value::from_vec_i64(data, shape)?.with_owner(Arc::new(credit))?)
+    Ok(Value::from_vec_i64(data, shape)?)
 }
 fn f32_input(
-    scope: &ProcessorAllocationScope,
     endpoint: &str,
     shape: &[i64],
     fill: impl FnOnce(&mut [f32]) -> anyhow::Result<()>,
 ) -> anyhow::Result<Value> {
     let count = cells(shape)?;
-    let bytes = count
-        .checked_mul(std::mem::size_of::<f32>())
-        .context("decision float input byte count overflows")?;
-    let credit = scope.reserve_external(u64::try_from(bytes)?, ProcessorAllocationRole::Scratch).with_context(||format!("admit decision workflow input {endpoint:?} with shape {shape:?} ({bytes} bytes); reduce set/input limits or increase Host resources"))?;
     let mut data = Vec::new();
     data.try_reserve_exact(count)
-        .context("allocate admitted decision attention bias")?;
+        .with_context(||format!("allocate decision attention input {endpoint:?} shape {shape:?}; reduce set size or free Host memory"))?;
     data.resize(count, 0.0);
     fill(&mut data)?;
-    Ok(Value::from_vec_f32(data, shape)?.with_owner(Arc::new(credit))?)
+    Ok(Value::from_vec_f32(data, shape)?)
 }
-fn media_input(
-    scope: &ProcessorAllocationScope,
-    endpoint: &str,
-    bytes: &[u8],
-) -> anyhow::Result<Value> {
+fn media_input(endpoint: &str, bytes: &[u8]) -> anyhow::Result<Value> {
     let length = i64::try_from(bytes.len()).with_context(|| {
         format!("decision media input {endpoint:?} exceeds addressable tensor dimensions")
     })?;
-    let credit = scope.reserve_external(u64::try_from(bytes.len())?, ProcessorAllocationRole::Scratch).with_context(||format!("admit decision media input {endpoint:?} ({} bytes); reduce media bytes or increase Host resources", bytes.len()))?;
     let mut data = Vec::new();
     data.try_reserve_exact(bytes.len())
         .with_context(|| format!("allocate admitted decision media input {endpoint:?}"))?;
     data.extend_from_slice(bytes);
-    Ok(
-        Value::from_raw_bytes(data, &[length], onnx_genai_ort::DataType::Uint8)?
-            .with_owner(Arc::new(credit))?,
-    )
+    Ok(Value::from_raw_bytes(
+        data,
+        &[length],
+        onnx_genai_ort::DataType::Uint8,
+    )?)
 }
 fn layout_inputs(
-    scope: &ProcessorAllocationScope,
     layout: &SetLayout,
     set: &onnx_genai_metadata::DecisionSetSpec,
 ) -> anyhow::Result<Vec<(String, Value)>> {
@@ -146,20 +120,19 @@ fn layout_inputs(
     let mut values = Vec::with_capacity(6);
     values.push((
         set.inputs.attention_bias.clone(),
-        f32_input(scope, &set.inputs.attention_bias, &[1, 1, n, n], |output| {
+        f32_input(&set.inputs.attention_bias, &[1, 1, n, n], |output| {
             layout.write_attention_bias(output)
         })?,
     ));
     values.push((
         set.inputs.token_spans.clone(),
-        i64_input(scope, &set.inputs.token_spans, &[n, 4], |output| {
+        i64_input(&set.inputs.token_spans, &[n, 4], |output| {
             layout.write_token_spans(&set.span_codes, output)
         })?,
     ));
     values.push((
         set.inputs.answer_positions.clone(),
         i64_input(
-            scope,
             &set.inputs.answer_positions,
             &[i64::try_from(questions.len())?],
             |output| {
@@ -172,11 +145,14 @@ fn layout_inputs(
     ));
     values.push((
         set.inputs.label_ids.clone(),
-        i64_input(scope, &set.inputs.label_ids, &[offered, width], |output| {
+        i64_input(&set.inputs.label_ids, &[offered, width], |output| {
             for (row, group) in output
                 .chunks_exact_mut(maximum)
                 .zip(questions.iter().flat_map(|q| q.labels()))
             {
+                // Padding is masked, but still uses a genuinely defined label
+                // ID; sparse vocabularies need not define numeric token zero.
+                row.fill(i64::from(group[0]));
                 for (cell, &id) in row.iter_mut().zip(group) {
                     *cell = i64::from(id);
                 }
@@ -186,7 +162,7 @@ fn layout_inputs(
     ));
     values.push((
         set.inputs.label_mask.clone(),
-        i64_input(scope, &set.inputs.label_mask, &[offered, width], |output| {
+        i64_input(&set.inputs.label_mask, &[offered, width], |output| {
             for (row, group) in output
                 .chunks_exact_mut(maximum)
                 .zip(questions.iter().flat_map(|q| q.labels()))
@@ -198,7 +174,7 @@ fn layout_inputs(
     ));
     values.push((
         set.inputs.label_questions.clone(),
-        i64_input(scope, &set.inputs.label_questions, &[offered], |output| {
+        i64_input(&set.inputs.label_questions, &[offered], |output| {
             let mut offset = 0;
             for (question, q) in questions.iter().enumerate() {
                 let end = offset + q.labels().len();
@@ -209,6 +185,52 @@ fn layout_inputs(
         })?,
     ));
     Ok(values)
+}
+fn staging_bytes(layouts: &[SetLayout], request: &DecisionBatchRequest) -> anyhow::Result<usize> {
+    let mut bytes = 0usize;
+    for layout in layouts {
+        let n = layout.tokens().len();
+        let q = layout.questions().len();
+        let offered = layout
+            .questions()
+            .iter()
+            .map(|q| q.labels().len())
+            .try_fold(0usize, usize::checked_add)
+            .context("decision option geometry overflows")?;
+        let width = layout
+            .questions()
+            .iter()
+            .flat_map(|q| q.labels())
+            .map(Vec::len)
+            .max()
+            .context("decision set has no label groups")?;
+        let floats = n.checked_mul(n).and_then(|n| n.checked_mul(4));
+        let ints = n
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(q))
+            .and_then(|n| n.checked_add(offered.checked_mul(width)?.checked_mul(2)?))
+            .and_then(|n| n.checked_add(offered))
+            .and_then(|n| n.checked_mul(8));
+        bytes = bytes
+            .checked_add(
+                floats.context("decision attention size overflows; reduce input/set limits")?,
+            )
+            .and_then(|n| n.checked_add(ints?))
+            .context("decision input staging size overflows; reduce input/set limits")?;
+    }
+    for media in &request.media {
+        bytes = bytes
+            .checked_add(media.bytes.len())
+            .context("decision shared media size overflows")?;
+    }
+    for question in &request.questions {
+        if let Some(audio) = &question.spoken {
+            bytes = bytes
+                .checked_add(audio.len())
+                .context("decision spoken media size overflows")?;
+        }
+    }
+    Ok(bytes)
 }
 impl Engine {
     pub fn decide_batch(
@@ -272,66 +294,12 @@ impl Engine {
         );
         self.workflow_runtime().validate_private_workflow_capability()
             .context("admit the decision set's actual execution placement before allocating request tensors")?;
-        let scope = self.external_host_allocation_scope()?;
         let count = request.questions.len();
-        let total_options = request
+        let mut rows = request
             .questions
             .iter()
-            .map(|q| q.question.option_values().len())
-            .try_fold(0usize, |n, v| n.checked_add(v))
-            .context("decision batch option count overflows")?;
-        // Real Rust payload capacities only. Third-party JSON/Jinja/tokenizer
-        // workspaces and allocator bookkeeping remain bounded opaque boundaries.
-        let header_bytes = count
-            .checked_mul(
-                std::mem::size_of::<DecisionResult>() + std::mem::size_of::<RowCandidate>(),
-            )
-            .context("decision answer-header capacity overflows")?;
-        let headers = scope.reserve_external(
-            u64::try_from(header_bytes)?,
-            ProcessorAllocationRole::Output,
-        )?;
-        let layout_bytes = count
-            .checked_mul(token_limit)
-            .and_then(|n| {
-                n.checked_mul(
-                    std::mem::size_of::<u32>() * 4
-                        + std::mem::size_of::<usize>() * 4
-                        + std::mem::size_of::<set_layout::PieceRole>() * 2
-                        + std::mem::size_of::<set_layout::QuestionLayout>() * 2,
-                )
-            })
-            .context(
-                "decision layout capacity allowance overflows; reduce questions/token limits",
-            )?;
-        let _layout_credit = scope.reserve_external(
-            u64::try_from(layout_bytes)?,
-            ProcessorAllocationRole::Scratch,
-        )?;
-        let _conversion_credit = scope.reserve_external(
-            u64::try_from(
-                total_options
-                    .checked_mul(8)
-                    .context("decision probability conversion allowance overflows")?,
-            )?,
-            ProcessorAllocationRole::Scratch,
-        )?;
-        let mut rows = Vec::with_capacity(count);
-        for q in &request.questions {
-            let length = q.question.option_values().len();
-            let credit = scope.reserve_external(
-                u64::try_from(
-                    length
-                        .checked_mul(8)
-                        .context("decision probability row bytes overflow")?,
-                )?,
-                ProcessorAllocationRole::Probabilities,
-            )?;
-            let mut data = Vec::new();
-            data.try_reserve_exact(length)?;
-            data.resize(length, 0.0);
-            rows.push(RowCandidate { data, credit });
-        }
+            .map(|q| vec![0.0; q.question.option_values().len()])
+            .collect::<Vec<_>>();
         let mut answers = Vec::with_capacity(count);
         let option_values = request
             .questions
@@ -359,34 +327,51 @@ impl Engine {
             .context("decision set lost its actual head output contract")?;
         let layouts = {
             let tokenizer = self.workflow_runtime().package_tokenizer().context("decision.set recipe requires the workflow package tokenizer; declare its actual tokenizer artifact")?;
-            let authority = OutputLabelAuthority::for_fixed_head(
-                tokenizer,
-                NonZeroUsize::new(label_width).context("decision head output width is zero")?,
-            );
             recipe::prepare_layouts(
-                set,
+                &contract,
                 tokenizer,
                 &request.state,
                 &views,
-                token_limit,
-                request.limits.template,
-                &authority,
+                DecisionLimits {
+                    max_input_tokens: NonZeroUsize::new(token_limit)
+                        .context("decision effective token limit is zero")?,
+                    template: request.limits.template,
+                },
                 &media_kinds,
+                &control,
             )?
         };
+        // One coarse admission covers the otherwise ungoverned owned input
+        // vectors. Native allocator-managed working tensors are not recharged.
+        // Small headers, probabilities and views need no individual credits.
+        let bytes = staging_bytes(&layouts, &request)?;
+        let holder = crate::engine::memory_plan::Holder::Activations;
+        let _staging_memory = onnx_runtime_memory_governor::MemoryGovernor::reserve(
+            self.governor.memory(), onnx_runtime_memory_api::Tier::Host,
+            u64::try_from(bytes)?, holder.role(), holder.id(),
+        ).context("admit decision batch input staging; reduce set/input/media sizes or increase --host-ram-limit")?;
+        let shared_media = contract
+            .media()
+            .iter()
+            .zip(&request.media)
+            .map(|(binding, media)| {
+                binding.input.admit_bytes(media.bytes.len())?;
+                Ok((
+                    binding.input.endpoint().to_owned(),
+                    media_input(binding.input.endpoint(), &media.bytes)?,
+                ))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let mut prepared = Vec::with_capacity(layouts.len());
         let mut offset = 0;
         for layout in layouts {
             control.check(GenerationBoundary::BeforeWorkflowNode)?;
             let question_count = layout.questions().len();
             let options = layout.questions().iter().map(|q| q.labels().len()).sum();
-            let mut values = layout_inputs(&scope, &layout, set)?;
-            for (binding, media) in contract.media().iter().zip(&request.media) {
-                binding.input.admit_bytes(media.bytes.len())?;
-                values.push((
-                    binding.input.endpoint().to_owned(),
-                    media_input(&scope, binding.input.endpoint(), &media.bytes)?,
-                ));
+            let mut values = layout_inputs(&layout, set)?;
+            for (name, value) in &shared_media {
+                let alias=value.try_alias_clone()?.with_context(||format!("decision shared media input '{name}' cannot retain its actual backing; use owned encoded bytes"))?;
+                values.push((name.clone(), alias));
             }
             let spoken = request.questions[offset..offset + question_count]
                 .iter()
@@ -403,7 +388,7 @@ impl Engine {
                 binding.admit_bytes(bytes.len())?;
                 values.push((
                     binding.endpoint().to_owned(),
-                    media_input(&scope, binding.endpoint(), bytes)?,
+                    media_input(binding.endpoint(), bytes)?,
                 ));
             }
             prepared.push(PreparedSet {
@@ -439,14 +424,12 @@ impl Engine {
             for (name, value) in prepared.values {
                 execution = execution.with_input(name, value);
             }
-            let outputs = self
-                .run_private_pipeline_outputs(execution)
-                .with_context(|| {
-                    format!(
-                        "execute decision '{}' actual set beginning at question {row_offset}",
-                        contract.profile()
-                    )
-                })?;
+            let outputs = self.run_pipeline_outputs(execution).with_context(|| {
+                format!(
+                    "execute decision '{}' actual set beginning at question {row_offset}",
+                    contract.profile()
+                )
+            })?;
             let logits = outputs
                 .aggregate(label_output)
                 .context("decision set workflow omitted its actual label_logits output")?;
@@ -476,7 +459,7 @@ impl Engine {
                 .iter_mut()
                 .enumerate()
             {
-                let end = start + row.data.len();
+                let end = start + row.len();
                 let values = &values[start..end];
                 ensure!(
                     values
@@ -490,7 +473,7 @@ impl Engine {
                     "decision question {} calibrated probabilities sum to {sum}; author per-question calibration/softmax in the workflow",
                     row_offset + local
                 );
-                for (out, &p) in row.data.iter_mut().zip(values) {
+                for (out, &p) in row.iter_mut().zip(values) {
                     *out = f64::from(p) / sum;
                 }
                 start = end;
@@ -518,13 +501,7 @@ impl Engine {
             row_offset += prepared.questions;
         }
         for (q, row) in request.questions.into_iter().zip(rows) {
-            answers.push(finish_result(
-                &contract,
-                q.question,
-                row.data,
-                0,
-                DecisionResultCredit::Set { _grant: row.credit },
-            )?);
+            answers.push(finish_result(&contract, q.question, row, 0)?);
         }
         control.check(GenerationBoundary::BeforeOutputPublication)?;
         control.require_commit()?;
@@ -532,7 +509,6 @@ impl Engine {
         Ok(DecisionBatchResult {
             answers,
             prompt_tokens,
-            _headers: headers,
         })
     }
 }

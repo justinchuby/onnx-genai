@@ -2411,15 +2411,6 @@ impl WorkflowRuntime {
         self.run_workflow_outputs(request)
     }
 
-    pub(crate) fn run_private_pipeline_outputs(
-        &mut self,
-        request: PipelineGenerateRequest,
-    ) -> anyhow::Result<PipelineOutputs> {
-        self.reject_candidate_tree_raw_execution("WorkflowRuntime::run_private_pipeline_outputs")?;
-        self.reject_dflash_raw_execution("WorkflowRuntime::run_private_pipeline_outputs")?;
-        self.run_private_workflow_outputs(request)
-    }
-
     /// Return an aggregate output for a semantic role.
     pub fn output_for_role<'a>(
         &self,

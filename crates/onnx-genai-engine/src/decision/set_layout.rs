@@ -109,6 +109,10 @@ impl SetLayout {
             total > 0 && total <= maximum_tokens,
             "decision set has {total} tokens, outside 1..={maximum_tokens}; reduce state/questions or raise the admitted token limit"
         );
+        ensure!(
+            !declarations.is_empty(),
+            "decision set requires at least one typed question declaration; correct the authored set recipe"
+        );
         let mut questions = Vec::with_capacity(declarations.len());
         for (i, (kind, labels)) in declarations.into_iter().enumerate() {
             ensure!(
@@ -288,7 +292,8 @@ impl SetLayout {
         Ok(())
     }
     /// Fill an already admitted workflow input. Caller funds actual storage before allocation.
-    /// Causal shared prefix is visible to all questions; cross-question attention is forbidden.
+    /// Shared prefix is visible to all questions. Packed sets isolate question
+    /// scopes; joint sets permit cross-question attention in the declared direction.
     pub fn write_attention_bias(&self, destination: &mut [f32]) -> anyhow::Result<()> {
         let n = self.tokens.len();
         let required = n

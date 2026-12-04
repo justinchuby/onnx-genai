@@ -976,20 +976,6 @@ impl WorkflowRuntime {
         Ok(())
     }
 
-    pub(crate) fn run_private_workflow_outputs(
-        &self,
-        request: PipelineGenerateRequest,
-    ) -> anyhow::Result<PipelineOutputs> {
-        anyhow::ensure!(
-            request.session_id.is_none(),
-            "private tensor workflow execution cannot borrow session state; submit an independent stateless head request"
-        );
-        self.validate_private_workflow_capability()?;
-        let mut plan = WorkflowExecutionPlan::new(self, request)?;
-        plan.private_host_workspace = true;
-        plan.execute_outputs()
-    }
-
     pub(crate) fn run_workflow_retained(
         &self,
         request: PipelineGenerateRequest,
@@ -1471,6 +1457,10 @@ impl<'a> WorkflowExecutionPlan<'a> {
         if engine.plan.workflow.storage_policy
             == onnx_genai_metadata::WorkflowStoragePolicy::PrivateHost
         {
+            anyhow::ensure!(
+                request.session_id.is_none(),
+                "private tensor workflow execution cannot borrow session state; submit a stateless head request"
+            );
             engine.validate_private_workflow_capability()?;
         }
         let PipelineGenerateRequest {

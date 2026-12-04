@@ -13,24 +13,24 @@ pub struct QuestionInput<'a> {
 }
 fn encode_piece(
     source: &DecisionPieceText,
+    piece_name: &str,
     kwargs: &BTreeMap<String, serde_json::Value>,
     tokenizer: &Tokenizer,
-    budget: &mut PieceBudget,
+    limits: TemplateLimits,
+    remaining_bytes: &mut usize,
 ) -> anyhow::Result<Vec<u32>> {
-    let (text, parse_special) = match source {
-        DecisionPieceText::Literal { text, parse_special } => (std::borrow::Cow::Borrowed(text.as_str()), *parse_special),
-        DecisionPieceText::Rendered { template } => (
-            std::borrow::Cow::Owned(ChatTemplate::from_source(template)
-                .render_with_limited_kwargs(&[], None, false, None, kwargs, TemplateLimits { max_output_bytes: std::num::NonZeroUsize::new(budget.bytes).context("decision batch exhausted its total rendered-byte budget; reduce state/questions or raise the configured limit")?, max_operations: budget.operations })
-                .context("render authored decision piece; correct decision.set.recipe")?), false),
+    let(text,parse_special)=match source {
+        DecisionPieceText::Literal{text,parse_special}=>(std::borrow::Cow::Borrowed(text.as_str()),*parse_special),
+        DecisionPieceText::Rendered{template}=>(std::borrow::Cow::Owned(ChatTemplate::from_source(template).render_with_limited_kwargs(&[],None,false,None,kwargs,TemplateLimits {
+            max_output_bytes:std::num::NonZeroUsize::new(*remaining_bytes).context("decision batch rendered-byte limit exhausted; reduce request text or raise its configured limit")?,
+            max_operations:limits.max_operations,
+        }).with_context(||format!("render decision.set.recipe.{piece_name}; simplify the template or raise its local VM limit"))?),false),
     };
     ensure!(
-        text.len() <= budget.bytes,
-        "decision piece requires {} bytes but only {} of the batch render budget remain; reduce the request",
-        text.len(),
-        budget.bytes
+        text.len() <= *remaining_bytes,
+        "decision.set.recipe.{piece_name} exceeds the batch rendered-byte limit; reduce request text or increase the configured limit"
     );
-    budget.bytes -= text.len();
+    *remaining_bytes -= text.len();
     tokenizer
         .encode_with_options(
             &text,
@@ -39,14 +39,9 @@ fn encode_piece(
                 parse_special,
             },
         )
-        .context("tokenize one independent decision piece; correct the recipe/tokenizer")
-}
-struct PieceBudget {
-    bytes: usize,
-    operations: std::num::NonZeroU64,
-}
-fn rendered(source: &DecisionPieceText) -> usize {
-    usize::from(matches!(source, DecisionPieceText::Rendered { .. }))
+        .with_context(|| {
+            format!("tokenize decision.set.recipe.{piece_name}; correct its recipe/tokenizer")
+        })
 }
 fn append_piece(
     pieces: &mut Vec<TokenizedPiece>,
@@ -73,15 +68,28 @@ fn append_piece(
 /// Creates every set before any workflow submission. Usage is later counted once
 /// per returned layout, not once per question. Existing v1-v3 never call this path.
 pub fn prepare_layouts(
-    spec: &DecisionSetSpec,
+    contract: &DecisionContract,
     tokenizer: &Tokenizer,
     state: &serde_json::Value,
     questions: &[QuestionInput<'_>],
-    maximum_tokens: usize,
-    template_limits: TemplateLimits,
-    label_authority: &OutputLabelAuthority,
+    limits: super::DecisionLimits,
     media_types: &[EncodedMediaKind],
+    control: &crate::GenerationControl,
 ) -> anyhow::Result<Vec<SetLayout>> {
+    let spec = contract
+        .spec()
+        .set
+        .as_ref()
+        .context("decision recipe requires an authored set contract")?;
+    let (_, width) = contract
+        .label_output()
+        .context("decision recipe requires its actual output-head width")?;
+    let label_authority = OutputLabelAuthority::for_fixed_head(
+        tokenizer,
+        std::num::NonZeroUsize::new(width).context("decision output head has zero width")?,
+    );
+    let maximum_tokens = limits.max_input_tokens.get();
+    let template_limits = limits.template;
     ensure!(
         !questions.is_empty(),
         "decision questions must not be empty"
@@ -112,30 +120,7 @@ pub fn prepare_layouts(
         }
     }
 
-    let render_count = groups
-        .len()
-        .checked_mul(rendered(&spec.recipe.shared))
-        .and_then(|n| {
-            n.checked_add(
-                questions
-                    .len()
-                    .checked_mul(rendered(&spec.recipe.question) + rendered(&spec.recipe.answer))?,
-            )
-        })
-        .and_then(|n| {
-            questions.iter().try_fold(n, |n, q| {
-                n.checked_add(q.options.len().checked_mul(rendered(&spec.recipe.option))?)
-            })
-        })
-        .context("decision recipe piece count overflows")?;
-    // A conservative partition of one request-wide operation cap. Unused fuel
-    // is not refreshed by another piece or another actual packed execution.
-    let per_piece = template_limits.max_operations.get() / u64::try_from(render_count.max(1))?;
-    let operations = std::num::NonZeroU64::new(per_piece).context("decision rendered-piece count exceeds its total template-operation limit; reduce questions/options or raise the explicit operation limit")?;
-    let mut budget = PieceBudget {
-        bytes: template_limits.max_output_bytes.get(),
-        operations,
-    };
+    let mut remaining_bytes = template_limits.max_output_bytes.get();
     // Tokenize the complete authored output-label catalog once. Every group,
     // including an option not offered by this request, must be valid for the
     // actual declared output head; per-question preparation only clones IDs.
@@ -185,22 +170,41 @@ pub fn prepare_layouts(
         compiled_labels.push(ids);
     }
     let mut prepared = Vec::with_capacity(groups.len());
+    let mut kwargs = BTreeMap::from([
+        ("state".into(), state.clone()),
+        ("media_types".into(), serde_json::to_value(media_types)?),
+    ]);
     for group in groups {
-        let mut kwargs = BTreeMap::from([
-            ("state".into(), state.clone()),
-            ("media_types".into(), serde_json::to_value(media_types)?),
-        ]);
+        control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
+        for key in [
+            "question_index",
+            "instructions",
+            "spoken_instructions",
+            "type",
+            "option_index",
+            "option",
+        ] {
+            kwargs.remove(key);
+        }
         let mut pieces = Vec::new();
         let mut token_count = 0;
         append_piece(
             &mut pieces,
             &mut token_count,
             PieceRole::Shared,
-            encode_piece(&spec.recipe.shared, &kwargs, tokenizer, &mut budget)?,
+            encode_piece(
+                &spec.recipe.shared,
+                "shared",
+                &kwargs,
+                tokenizer,
+                template_limits,
+                &mut remaining_bytes,
+            )?,
             maximum_tokens,
         )?;
         let mut declarations = Vec::new();
         for (local, original) in group.clone().enumerate() {
+            control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
             let q = &questions[original];
             ensure!(
                 !q.options.is_empty() && q.options.len() <= spec.labels.len(),
@@ -227,11 +231,19 @@ pub fn prepare_layouts(
                     question: qi,
                     kind: q.kind,
                 },
-                encode_piece(&spec.recipe.question, &kwargs, tokenizer, &mut budget)?,
+                encode_piece(
+                    &spec.recipe.question,
+                    "question",
+                    &kwargs,
+                    tokenizer,
+                    template_limits,
+                    &mut remaining_bytes,
+                )?,
                 maximum_tokens,
             )?;
             let mut labels = Vec::with_capacity(q.options.len());
             for (option, value) in q.options.iter().enumerate() {
+                control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
                 kwargs.insert("option_index".into(), serde_json::json!(option));
                 kwargs.insert("option".into(), value.clone());
                 append_piece(
@@ -241,11 +253,19 @@ pub fn prepare_layouts(
                         question: qi,
                         option: OptionIndex(option),
                     },
-                    encode_piece(&spec.recipe.option, &kwargs, tokenizer, &mut budget)?,
+                    encode_piece(
+                        &spec.recipe.option,
+                        "option",
+                        &kwargs,
+                        tokenizer,
+                        template_limits,
+                        &mut remaining_bytes,
+                    )?,
                     maximum_tokens,
                 )?;
                 labels.push(compiled_labels[option].clone());
             }
+            control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
             // Prevent the answer template accidentally inheriting the last option.
             kwargs.remove("option");
             kwargs.remove("option_index");
@@ -253,7 +273,14 @@ pub fn prepare_layouts(
                 &mut pieces,
                 &mut token_count,
                 PieceRole::Answer { question: qi },
-                encode_piece(&spec.recipe.answer, &kwargs, tokenizer, &mut budget)?,
+                encode_piece(
+                    &spec.recipe.answer,
+                    "answer",
+                    &kwargs,
+                    tokenizer,
+                    template_limits,
+                    &mut remaining_bytes,
+                )?,
                 maximum_tokens,
             )?;
             declarations.push((q.kind, labels));
@@ -272,7 +299,7 @@ pub fn prepare_layouts(
             pieces,
             declarations,
             maximum_tokens,
-            label_authority,
+            &label_authority,
             matches!(spec.execution, DecisionSetExecution::Packed { .. }),
             spec.attention,
         )?);

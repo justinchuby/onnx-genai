@@ -1,5 +1,6 @@
 //! Native numerical/ownership tests over the committed dynamic ONNX head.
 use super::*;
+use crate::decision::set_layout::OutputLabelAuthority;
 use onnx_runtime_memory_api::Tier;
 use onnx_runtime_memory_governor::MemoryGovernor;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -192,74 +193,42 @@ fn native_joint_sets_and_multitoken_labels_consume_actual_role_and_answer_ports(
         assert_eq!(engine.native_component_run_count(), Some(1));
     }
 }
-fn records(
-    manager: &onnx_runtime_memory_governor::ProcessMemoryManager,
-) -> (Vec<String>, Vec<String>) {
-    let snapshot = manager.snapshot().unwrap();
-    let mut allocations = snapshot
-        .allocations
-        .into_iter()
-        .map(|r| format!("{r:?}"))
-        .collect::<Vec<_>>();
-    allocations.sort();
-    let mut external = snapshot
-        .external_capacities
-        .into_iter()
-        .map(|r| format!("{r:?}"))
-        .collect::<Vec<_>>();
-    external.sort();
-    (allocations, external)
-}
+
 #[test]
-fn native_decision_batch_quota_and_after_first_set_cancel_keep_live_owners_and_both_ledgers() {
+fn native_decision_batch_refusal_cancel_and_retry_preserve_live_data() {
     let dir = fixture("packed", "causal", false);
     let mut engine = engine(dir.path());
     let scope = engine.processor_allocation_scope().unwrap();
     let mut live = scope
-        .allocate::<f32>(3, ProcessorAllocationRole::Scratch)
+        .allocate::<f32>(3, crate::ProcessorAllocationRole::Scratch)
         .unwrap();
     live.as_mut_slice().copy_from_slice(&[11., 22., 33.]);
     let pointer = live.as_slice().as_ptr();
     let memory = engine.governor().memory().clone();
-    let manager = engine.governor().process_memory_manager();
-    let baseline = (memory.used(Tier::Host), manager.process_used(Tier::Host));
-    let original = records(&manager);
-    let blocker = scope
-        .reserve_external(
+    let holder = crate::engine::memory_plan::Holder::Activations;
+    let blocker = memory
+        .reserve(
+            Tier::Host,
             memory.available(Tier::Host) - 64,
-            ProcessorAllocationRole::Scratch,
+            holder.role(),
+            holder.id(),
         )
         .unwrap();
-    let denied = (memory.used(Tier::Host), manager.process_used(Tier::Host));
-    let denied_records = records(&manager);
     let error = match engine.decide_batch(request(&engine, "world")) {
-        Ok(_) => panic!("real batch admission must refuse before model work"),
+        Ok(_) => panic!("large phase admission must refuse"),
         Err(error) => error,
     };
-    assert!(format!("{error:#}").contains("admit"));
+    assert!(format!("{error:#}").contains("decision batch input staging"));
     assert_eq!(engine.native_component_run_count(), Some(0));
-    assert_eq!(
-        (memory.used(Tier::Host), manager.process_used(Tier::Host)),
-        denied
-    );
-    assert_eq!(records(&manager), denied_records);
     drop(blocker);
-    assert_eq!(
-        (memory.used(Tier::Host), manager.process_used(Tier::Host)),
-        baseline
-    );
-    assert_eq!(records(&manager), original);
     let success = engine.decide_batch(request(&engine, "world")).unwrap();
+    let (expected, usage) = reference(true, false, 5, false);
+    assert_numeric(&success, &expected, usage);
     drop(success);
-    assert_eq!(
-        (memory.used(Tier::Host), manager.process_used(Tier::Host)),
-        baseline
-    );
-    assert_eq!(records(&manager), original);
     let control = GenerationControl::new();
     let cancel = control.clone();
-    let first_committed = Arc::new(AtomicBool::new(false));
-    let checkpoint = first_committed.clone();
+    let committed = Arc::new(AtomicBool::new(false));
+    let checkpoint = committed.clone();
     let control = control.with_checkpoint(move |boundary| {
         if boundary == GenerationBoundary::BeforeSemanticCommit {
             checkpoint.store(true, Ordering::Release);
@@ -272,27 +241,22 @@ fn native_decision_batch_quota_and_after_first_set_cancel_keep_live_owners_and_b
     });
     let before = engine.native_component_run_count().unwrap();
     let error = match engine.decide_batch_with_control(request(&engine, "world"), control) {
-        Ok(_) => panic!("cancel after first actual set must not publish a batch"),
+        Ok(_) => panic!("cancelled batch must not publish answers"),
         Err(error) => error,
     };
     assert!(
-        error.chain().any(|e| e.is::<crate::GenerationCancelled>()),
+        error
+            .chain()
+            .any(|error| error.is::<crate::GenerationCancelled>()),
         "{error:#}"
     );
     assert_eq!(engine.native_component_run_count(), Some(before + 1));
-    assert_eq!(
-        (memory.used(Tier::Host), manager.process_used(Tier::Host)),
-        baseline
-    );
-    assert_eq!(records(&manager), original);
     assert_eq!(live.as_slice().as_ptr(), pointer);
     assert_eq!(live.as_slice(), &[11., 22., 33.]);
-    // Explicit teardown of this test-owned live control, after all failure
-    // baselines/data checks. No pool trim or candidate-baseline relaxation.
-    live.require_backing_release();
-    drop(live);
+    let retry = engine.decide_batch(request(&engine, "world")).unwrap();
+    assert_numeric(&retry, &expected, usage);
+    assert_eq!(live.as_slice(), &[11., 22., 33.]);
 }
-
 #[test]
 fn native_set_label_catalog_rejects_input_only_ids_even_when_position_not_offered() {
     let dir = fixture("joint", "causal", false);
@@ -300,7 +264,7 @@ fn native_set_label_catalog_rejects_input_only_ids_even_when_position_not_offere
     let mut tokenizer: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     tokenizer["model"]["vocab"]["only"] = serde_json::json!(64);
-    std::fs::write(&path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+    std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
     let path = dir.path().join("inference_metadata.json");
     let mut metadata: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -309,14 +273,10 @@ fn native_set_label_catalog_rejects_input_only_ids_even_when_position_not_offere
         serde_json::json!("only");
     std::fs::write(path, serde_json::to_vec(&metadata).unwrap()).unwrap();
     let mut engine = engine(dir.path());
-    let memory = engine.governor().memory().clone();
-    let manager = engine.governor().process_memory_manager();
-    let before = (memory.used(Tier::Host), manager.process_used(Tier::Host));
-    let ids = records(&manager);
     let mut batch = request(&engine, "world");
-    batch.questions.truncate(1); // Position 2 is authored but not offered.
+    batch.questions.truncate(1);
     let error = match engine.decide_batch(batch) {
-        Ok(_) => panic!("input-only label ID must be rejected before model work"),
+        Ok(_) => panic!("undefined output labels must fail before execution"),
         Err(error) => error,
     };
     let cause = format!("{error:#}");
@@ -325,39 +285,185 @@ fn native_set_label_catalog_rejects_input_only_ids_even_when_position_not_offere
         "{cause}"
     );
     assert_eq!(engine.native_component_run_count(), Some(0));
-    assert_eq!(
-        (memory.used(Tier::Host), manager.process_used(Tier::Host)),
-        before
-    );
-    assert_eq!(records(&manager), ids);
 }
-
 #[test]
-fn native_private_set_contract_rejects_explicit_ort_without_forward_or_accounting_changes() {
+fn native_private_set_contract_rejects_explicit_ort_without_forward() {
     let dir = fixture("packed", "causal", false);
     let mut config = crate::fixture_engine_config();
     config.decode_backend = crate::EngineDecodeBackend::Ort;
-    config.limits.host_ram_limit = crate::ResourceLimit::Bytes(1024 * 1024);
     let mut engine = Engine::from_dir(dir.path(), config).unwrap();
-    let memory = engine.governor().memory().clone();
-    let manager = engine.governor().process_memory_manager();
-    let before = (memory.used(Tier::Host), manager.process_used(Tier::Host));
-    let ids = records(&manager);
     let error = match engine.decide_batch(request(&engine, "world")) {
-        Ok(_) => panic!("ORT does not declare private Host storage"),
+        Ok(_) => panic!("unsupported private storage backend must be explicit"),
         Err(error) => error,
     };
     let cause = format!("{error:#}");
     assert!(
-        cause.contains("private_host")
-            && cause.contains("ORT private storage is not implemented")
-            && cause.contains("--backend native --device cpu"),
+        cause.contains("private_host") && cause.contains("ORT private storage is not implemented"),
         "{cause}"
     );
     assert_eq!(engine.native_component_run_count(), None);
-    assert_eq!(
-        (memory.used(Tier::Host), manager.process_used(Tier::Host)),
-        before
+}
+#[test]
+fn native_set_malformed_geometry_and_sparse_label_padding_are_pre_execution_invariants() {
+    use crate::decision::set_layout::{OptionIndex, PieceRole, QuestionIndex, TokenizedPiece};
+    let dir = fixture("joint", "causal", false);
+    let path = dir.path().join("tokenizer.json");
+    let mut source: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    source["model"]["vocab"]
+        .as_object_mut()
+        .unwrap()
+        .remove("[PAD]");
+    source["added_tokens"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|value| value["id"] != serde_json::json!(0));
+    std::fs::write(path, serde_json::to_vec(&source).unwrap()).unwrap();
+    let engine = engine(dir.path());
+    let tokenizer = engine.workflow_runtime().package_tokenizer().unwrap();
+    assert!(!tokenizer.token_id_inventory().contains(0));
+    let contract = decision_contract(engine.metadata()).unwrap().unwrap();
+    let (_, bound) = contract.label_output().unwrap();
+    let authority =
+        OutputLabelAuthority::for_fixed_head(tokenizer, NonZeroUsize::new(bound).unwrap());
+    let make = || {
+        vec![
+            TokenizedPiece {
+                role: PieceRole::Shared,
+                tokens: vec![4],
+            },
+            TokenizedPiece {
+                role: PieceRole::Question {
+                    question: QuestionIndex(0),
+                    kind: DecisionKind::Choice,
+                },
+                tokens: vec![5],
+            },
+            TokenizedPiece {
+                role: PieceRole::Option {
+                    question: QuestionIndex(0),
+                    option: OptionIndex(0),
+                },
+                tokens: vec![4],
+            },
+            TokenizedPiece {
+                role: PieceRole::Option {
+                    question: QuestionIndex(0),
+                    option: OptionIndex(1),
+                },
+                tokens: vec![5],
+            },
+            TokenizedPiece {
+                role: PieceRole::Answer {
+                    question: QuestionIndex(0),
+                },
+                tokens: vec![6],
+            },
+        ]
+    };
+    let declarations = || vec![(DecisionKind::Choice, vec![vec![4, 5], vec![6]])];
+    for failure in 0..6 {
+        let mut pieces = make();
+        let mut declared = declarations();
+        match failure {
+            0 => {
+                pieces.truncate(1);
+                declared.clear();
+            }
+            1 => {
+                pieces[1].role = PieceRole::Question {
+                    question: QuestionIndex(0),
+                    kind: DecisionKind::Score,
+                }
+            }
+            2 => {
+                pieces.remove(3);
+            }
+            3 => {
+                pieces.pop();
+            }
+            4 => pieces.swap(2, 3),
+            5 => pieces.push(TokenizedPiece {
+                role: PieceRole::Answer {
+                    question: QuestionIndex(0),
+                },
+                tokens: vec![6],
+            }),
+            _ => unreachable!(),
+        }
+        let error = SetLayout::assemble(
+            pieces,
+            declared,
+            64,
+            &authority,
+            true,
+            onnx_genai_metadata::DecisionAttentionDirection::Causal,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("decision"), "{error}");
+    }
+    let layout = SetLayout::assemble(
+        make(),
+        declarations(),
+        64,
+        &authority,
+        true,
+        onnx_genai_metadata::DecisionAttentionDirection::Causal,
+    )
+    .unwrap();
+    let set = contract.spec().set.as_ref().unwrap();
+    let values = layout_inputs(&layout, set).unwrap();
+    let labels = values
+        .iter()
+        .find(|(name, _)| name == &set.inputs.label_ids)
+        .unwrap()
+        .1
+        .to_vec_i64()
+        .unwrap();
+    let mask = values
+        .iter()
+        .find(|(name, _)| name == &set.inputs.label_mask)
+        .unwrap()
+        .1
+        .to_vec_i64()
+        .unwrap();
+    assert_eq!(labels, vec![4, 5, 6, 6]);
+    assert_eq!(mask, vec![1, 1, 1, 0]);
+    assert!(labels.iter().all(|&id| {
+        tokenizer
+            .token_id_inventory()
+            .contains(u32::try_from(id).unwrap())
+    }));
+    drop(values);
+    assert_eq!(engine.native_component_run_count(), Some(0));
+}
+
+#[test]
+fn native_joint_recipe_does_not_partition_local_template_fuel() {
+    let dir = fixture("joint", "causal", false);
+    let path = dir.path().join("inference_metadata.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    metadata["profiles"]["decision_head"]["decision"]["set"]["recipe"]["shared"]["template"] = serde_json::json!(
+        "{% for i in range(40) %}{% if i == 39 %}{{ state }}{% endif %}{% endfor %}"
     );
-    assert_eq!(records(&manager), ids);
+    std::fs::write(path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    let mut engine = engine(dir.path());
+    let mut batch = request(&engine, "world");
+    batch.limits.template.max_operations = std::num::NonZeroU64::new(1000).unwrap();
+    let result = engine.decide_batch(batch).unwrap();
+    let (expected, usage) = reference(false, false, 5, false);
+    assert_numeric(&result, &expected, usage);
+    assert_eq!(engine.native_component_run_count(), Some(1));
+    let mut batch = request(&engine, "world");
+    batch.limits.template.max_operations = std::num::NonZeroU64::new(1).unwrap();
+    let error = match engine.decide_batch(batch) {
+        Ok(_) => panic!("the local VM ceiling must still stop excessive template work"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("max_operations="));
+    assert_eq!(engine.native_component_run_count(), Some(1));
+}
+mod media {
+    include!("media_tests.rs");
 }

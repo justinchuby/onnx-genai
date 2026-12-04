@@ -278,28 +278,6 @@ pub struct DecisionResult {
     options: input::QuestionOptions,
     probabilities: Vec<f64>,
     prompt_tokens: usize,
-    _credit: DecisionResultCredit,
-}
-enum DecisionResultCredit {
-    Independent {
-        _lease: onnx_runtime_memory_governor::MemoryLease,
-    },
-    Set {
-        _grant: crate::ProcessorExternalAdmission,
-    },
-}
-impl std::fmt::Debug for DecisionResultCredit {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Independent { .. } => formatter
-                .debug_struct("IndependentCredit")
-                .finish_non_exhaustive(),
-            Self::Set { _grant } => formatter
-                .debug_struct("SetCredit")
-                .field("bytes", &_grant.bytes())
-                .finish(),
-        }
-    }
 }
 impl DecisionResult {
     pub fn answer(&self) -> &DecisionAnswer {
@@ -384,12 +362,6 @@ impl Engine {
             ..
         } = request;
         let count = question.option_values().len();
-        let holder = crate::engine::memory_plan::Holder::Activations;
-        let credit = onnx_runtime_memory_governor::MemoryGovernor::reserve(
-            self.governor.memory(), onnx_runtime_memory_api::Tier::Host,
-            u64::try_from(count)?.checked_mul(24).context("decision staging size overflow")?,
-            holder.role(),holder.id(),
-        ).context("reserve decision probability conversion/aggregation ownership; reduce options or increase host budget")?;
         let mut probabilities = Vec::new();
         probabilities
             .try_reserve_exact(count)
@@ -505,13 +477,7 @@ impl Engine {
                 probabilities[target] += f64::from(*p) / sum / (n as f64);
             }
         }
-        finish_result(
-            &contract,
-            question,
-            probabilities,
-            prompt_tokens,
-            DecisionResultCredit::Independent { _lease: credit },
-        )
+        finish_result(&contract, question, probabilities, prompt_tokens)
     }
 }
 fn finish_result(
@@ -519,7 +485,6 @@ fn finish_result(
     question: DecisionQuestion,
     probabilities: Vec<f64>,
     prompt_tokens: usize,
-    credit: DecisionResultCredit,
 ) -> anyhow::Result<DecisionResult> {
     let count = question.option_values().len();
     let answer = match question.kind() {
@@ -567,7 +532,6 @@ fn finish_result(
         options: question.into_options(),
         probabilities,
         prompt_tokens,
-        _credit: credit,
     })
 }
 
