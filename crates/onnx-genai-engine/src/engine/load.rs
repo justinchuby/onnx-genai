@@ -3579,7 +3579,7 @@ fn build_mtp_model_from_resolved(
         state_output: mtp_config.mtp_state_output.clone(),
     };
     let head_signature = head_session
-        .decode(decode_options)
+        .decode_with_config(decode_options, &mtp_config)
         .context("inspect the selected MTP head metadata")?
         .signature()
         .clone();

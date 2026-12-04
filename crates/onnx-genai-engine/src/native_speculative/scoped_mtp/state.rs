@@ -7,22 +7,10 @@ use std::rc::Rc;
 #[derive(Clone)]
 pub(crate) enum NativeMtpState {
     PrivateInitial(NativeGraphExecutionState),
-    Complete(FundedRc<Boundary>),
+    Complete(Rc<Boundary>),
 }
 pub(crate) struct Boundary {
     pub(super) state: NativeMtpUndo,
-    // Complete backing drops before its admission; runner identity is proven
-    // by the funded original KV origin rather than a dangling weak control block.
-    pub(super) admission: Rc<crate::ProcessorExternalAdmission>,
-}
-pub(super) fn boundary_bytes() -> anyhow::Result<usize> {
-    let header = (2 * std::mem::size_of::<usize>())
-        .checked_next_multiple_of(std::mem::align_of::<Boundary>())
-        .context("Native MTP boundary owner alignment overflows")?;
-    let bytes = std::mem::size_of::<Boundary>()
-        .checked_add(header)
-        .context("Native MTP boundary envelope overflows")?;
-    Ok(bytes)
 }
 impl NativeMtpState {
     pub(crate) fn private_initial(graph: NativeGraphExecutionState) -> Self {
@@ -87,7 +75,6 @@ impl NativeMtpState {
         if let Self::Complete(boundary) = self {
             let state = &boundary.state;
             for charge in [
-                boundary.admission.bytes(),
                 state.cache.retained_bytes()?,
                 state
                     .carry
@@ -132,20 +119,8 @@ impl NativeScopedMtpProposer {
                 physical.head.capture_execution_state()?,
             ));
         }
-        let bytes = boundary_bytes()?;
-        let admission = physical.cache.scope().reserve_external(u64::try_from(bytes)?, crate::ProcessorAllocationRole::SemanticState)
-            .context("admit complete Native MTP checkpoint owner before capturing graph/KV/fixed cells/carry/alignment")?;
         let state = physical.capture_boundary()?;
-        Ok(NativeMtpState::Complete({
-            let owner_credit = Rc::new(admission);
-            FundedRc::new(
-                owner_credit.clone(),
-                Boundary {
-                    state,
-                    admission: owner_credit,
-                },
-            )?
-        }))
+        Ok(NativeMtpState::Complete(Rc::new(Boundary { state })))
     }
 }
 impl<E: crate::speculative::TokenEmbedder, L: crate::speculative::LmHead> NativeMtpPhysical<E, L> {

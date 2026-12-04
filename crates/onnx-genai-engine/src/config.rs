@@ -301,10 +301,117 @@ pub(crate) struct ResolvedMtpCell {
     pub(crate) initializer: onnx_genai_metadata::WorkflowInput,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct ResolvedMtpCellStorage {
     pub(crate) sequence_axis: Option<usize>,
     pub(crate) update: Option<onnx_genai_metadata::StateUpdate>,
+    /// Complete indexed controls resolved from their actual state-service group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) indexed: Option<ResolvedMtpIndexedStorage>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct ResolvedMtpIndexedStorage {
+    pub(crate) group: String,
+    pub(crate) logical_lengths: String,
+    pub(crate) capacity_name: String,
+    pub(crate) capacity: onnx_genai_metadata::WorkflowInput,
+    /// Actual Invoke port bindings, never inferred from the workflow value name.
+    pub(crate) capacity_ports: Vec<String>,
+}
+
+fn collect_mtp_literal_ports(
+    steps: &[onnx_genai_metadata::WorkflowStep],
+    proposer: &str,
+    value: &str,
+    ports: &mut Vec<String>,
+) {
+    use onnx_genai_metadata::WorkflowStep;
+    for step in steps {
+        match step {
+            WorkflowStep::Invoke {
+                component, inputs, ..
+            } if component == proposer => {
+                ports.extend(
+                    inputs
+                        .iter()
+                        .filter(|(_, bound)| bound.as_str() == value)
+                        .map(|(port, _)| port.clone()),
+                );
+            }
+            WorkflowStep::Sequence { steps } => {
+                collect_mtp_literal_ports(steps, proposer, value, ports)
+            }
+            WorkflowStep::Loop { setup, steps, .. } => {
+                collect_mtp_literal_ports(setup, proposer, value, ports);
+                collect_mtp_literal_ports(steps, proposer, value, ports);
+            }
+            WorkflowStep::Branch { cases, default, .. } => {
+                for branch in cases.values() {
+                    collect_mtp_literal_ports(std::slice::from_ref(branch), proposer, value, ports);
+                }
+                if let Some(branch) = default {
+                    collect_mtp_literal_ports(
+                        std::slice::from_ref(branch.as_ref()),
+                        proposer,
+                        value,
+                        ports,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn validate_mtp_literal_ports(
+    steps: &[onnx_genai_metadata::WorkflowStep],
+    proposer: &str,
+    value: &str,
+    ports: &[String],
+) -> anyhow::Result<()> {
+    use onnx_genai_metadata::WorkflowStep;
+    for step in steps {
+        match step {
+            WorkflowStep::Invoke {
+                component, inputs, ..
+            } if component == proposer => {
+                for port in ports {
+                    anyhow::ensure!(
+                        inputs.get(port).is_some_and(|bound| bound == value),
+                        "Native MTP indexed capacity port '{port}' has a conditional/different Invoke source; declare one immutable '{value}' binding or provide its actual runtime participant"
+                    );
+                }
+            }
+            WorkflowStep::Sequence { steps } => {
+                validate_mtp_literal_ports(steps, proposer, value, ports)?
+            }
+            WorkflowStep::Loop { setup, steps, .. } => {
+                validate_mtp_literal_ports(setup, proposer, value, ports)?;
+                validate_mtp_literal_ports(steps, proposer, value, ports)?;
+            }
+            WorkflowStep::Branch { cases, default, .. } => {
+                for branch in cases.values() {
+                    validate_mtp_literal_ports(
+                        std::slice::from_ref(branch),
+                        proposer,
+                        value,
+                        ports,
+                    )?;
+                }
+                if let Some(branch) = default {
+                    validate_mtp_literal_ports(
+                        std::slice::from_ref(branch.as_ref()),
+                        proposer,
+                        value,
+                        ports,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 impl ResolvedMtpConfig {
@@ -320,6 +427,15 @@ impl ResolvedMtpConfig {
     #[cfg(feature = "native-backend")]
     pub(crate) fn require_native_state_contract(&self) -> anyhow::Result<()> {
         for cell in &self.recurrent_cells {
+            anyhow::ensure!(
+                cell.storage.indexed.is_some()
+                    == matches!(
+                        cell.storage.update,
+                        Some(onnx_genai_metadata::StateUpdate::IndexedScatter { .. })
+                    ),
+                "Native MTP state '{}' indexed plan differs from its declared update; reload canonical metadata",
+                cell.binding.state
+            );
             match (&cell.storage.update, cell.storage.sequence_axis) {
                 (None | Some(onnx_genai_metadata::StateUpdate::Append), Some(axis)) => {
                     let compatible_recurrence = match &cell.state.recurrence {
@@ -363,13 +479,82 @@ impl ResolvedMtpConfig {
                         cell.binding.state
                     );
                 }
+                (
+                    Some(onnx_genai_metadata::StateUpdate::IndexedScatter {
+                        write_indices, ..
+                    }),
+                    Some(axis),
+                ) => {
+                    let indexed = cell.storage.indexed.as_ref().with_context(|| format!(
+                        "Native MTP indexed state '{}' lacks its resolved logical-length/capacity participant; reload canonical state-service metadata", cell.binding.state))?;
+                    anyhow::ensure!(
+                        matches!(
+                            cell.state.recurrence,
+                            onnx_genai_metadata::ShapeRecurrence::Invariant
+                        ) && axis < cell.state.contract.shape.len(),
+                        "Native MTP indexed state '{}' requires fixed invariant buffer geometry and a valid sequence axis; dynamic/multirow storage remains unsupported",
+                        cell.binding.state
+                    );
+                    anyhow::ensure!(
+                        matches!(
+                            cell.initializer.source,
+                            onnx_genai_metadata::WorkflowInputSource::Literal
+                        ) && matches!(
+                            indexed.capacity.source,
+                            onnx_genai_metadata::WorkflowInputSource::Literal
+                        ),
+                        "Native MTP indexed state '{}' needs owned literal cold buffer/capacity seeds; nonliteral request/application/artifact initialization needs its actual session resolver",
+                        cell.binding.state
+                    );
+                    anyhow::ensure!(
+                        !cell.initializer.externally_suppliable
+                            && !indexed.capacity.externally_suppliable,
+                        "Native MTP indexed group '{}' needs immutable literal cold sources; externally supplied seeds require the actual session-input resolver",
+                        indexed.group
+                    );
+                    for name in [write_indices, &indexed.logical_lengths] {
+                        let control = self.recurrent_cells.iter().find(|other| &other.binding.state == name)
+                            .with_context(|| format!("Native MTP indexed group '{}' control state '{name}' is missing from state.recurrent; retain buffer, destination and valid length together", indexed.group))?;
+                        anyhow::ensure!(
+                            !control.initializer.externally_suppliable
+                                && control.storage.indexed.is_none()
+                                && control.storage.sequence_axis.is_none()
+                                && matches!(
+                                    control.storage.update,
+                                    Some(onnx_genai_metadata::StateUpdate::Replace)
+                                )
+                                && matches!(
+                                    control.state.recurrence,
+                                    onnx_genai_metadata::ShapeRecurrence::Invariant
+                                ),
+                            "Native MTP indexed group '{}' control '{name}' must be an invariant replacement participant",
+                            indexed.group
+                        );
+                    }
+                }
                 _ => anyhow::bail!(
-                    "Native MTP state '{}' requires an indexed/bounded/dynamic storage participant not yet implemented; preserve its declared update and supply the complete participant",
+                    "Native MTP state '{}' requires an unsupported bounded/dynamic storage participant; declare the fixed single-row indexed or existing append/replacement contract",
                     cell.binding.state
                 ),
             }
         }
         Ok(())
+    }
+
+    /// Indexed state is separately owned, not a name-inferred append KV pair.
+    pub(crate) fn indexed_state_bindings(&self) -> Vec<(String, String)> {
+        self.recurrent_cells
+            .iter()
+            .filter(|cell| cell.storage.indexed.is_some())
+            .map(|cell| (cell.binding.input.clone(), cell.binding.output.clone()))
+            .collect()
+    }
+    #[cfg(feature = "native-backend")]
+    fn is_indexed_capacity_port(&self, name: &str) -> bool {
+        self.recurrent_cells
+            .iter()
+            .filter_map(|cell| cell.storage.indexed.as_ref())
+            .any(|indexed| indexed.capacity_ports.iter().any(|port| port == name))
     }
 
     /// Validate the complete loaded head inventory, rather than accepting
@@ -402,7 +587,10 @@ impl ResolvedMtpConfig {
                 );
             }
             anyhow::ensure!(
-                session.supplies_invocation_input(&port.name) || cached || bindings == 1,
+                session.supplies_invocation_input(&port.name)
+                    || cached
+                    || bindings == 1
+                    || self.is_indexed_capacity_port(&port.name),
                 "Native MTP loaded input '{}' has no invocation source or typed recurrent owner; declare its state binding and initializer before enabling speculation",
                 port.name
             );
@@ -474,7 +662,9 @@ impl ResolvedMtpConfig {
                 cell.binding.state,
                 cell.binding.output
             );
-            if let Some(axis) = cell.storage.sequence_axis {
+            if let Some(axis) = cell.storage.sequence_axis
+                && cell.storage.indexed.is_none()
+            {
                 anyhow::ensure!(
                     session.owns_cache_binding(&cell.binding.input, &cell.binding.output, axis),
                     "Native MTP state '{}' does not own loaded cache pair '{}' -> '{}' on declared axis {axis}; supply the exact cache binding instead of inferring alignment from a cursor",
@@ -654,7 +844,28 @@ impl ResolvedMtpConfig {
                         .collect::<Vec<_>>();
                     anyhow::ensure!(groups.len() == 1, "MTP state '{}' must have one actual declared read/write storage owner; found {}", binding.state, groups.len());
                     let group = groups[0].1;
-                    let storage = ResolvedMtpCellStorage { sequence_axis: group.sequence_axis, update: group.update.clone() };
+                    let indexed = if let Some(onnx_genai_metadata::StateUpdate::IndexedScatter {
+                        write_indices, capacity, write_indices_ports, kv_length_ports,
+                    }) = &group.update {
+                        let logical_lengths = group.logical_lengths.clone().with_context(|| format!(
+                            "MTP indexed group '{}' has no logical_lengths state", groups[0].0))?;
+                        for (name, declared_port) in [(write_indices, write_indices_ports.get(&speculative.proposer)),
+                            (&logical_lengths, kv_length_ports.get(&speculative.proposer))] {
+                            let control = recurrent.iter().find(|control| &control.state == name)
+                                .with_context(|| format!("MTP indexed group '{}' control '{name}' is not in state.recurrent", groups[0].0))?;
+                            anyhow::ensure!(declared_port == Some(&control.input),
+                                "MTP indexed group '{}' control '{name}' must declare the exact proposer input '{}' in its indexed port map", groups[0].0, control.input);
+                        }
+                        let capacity_input = workflow.inputs.get(capacity).with_context(|| format!(
+                            "MTP indexed group '{}' capacity '{capacity}' must be a declared immutable input; state-valued/dynamic capacity needs a separate participant", groups[0].0))?;
+                        let mut capacity_ports = Vec::new();
+                        collect_mtp_literal_ports(&workflow.steps, &speculative.proposer, capacity, &mut capacity_ports);
+                        capacity_ports.sort(); capacity_ports.dedup();
+                        validate_mtp_literal_ports(&workflow.steps, &speculative.proposer, capacity, &capacity_ports)?;
+                        Some(ResolvedMtpIndexedStorage { group: groups[0].0.clone(), logical_lengths,
+                            capacity_name: capacity.clone(), capacity: capacity_input.clone(), capacity_ports })
+                    } else { None };
+                    let storage = ResolvedMtpCellStorage { sequence_axis: group.sequence_axis, update: group.update.clone(), indexed };
                     Ok(ResolvedMtpCell {
                         storage,
                         binding: binding.clone(),

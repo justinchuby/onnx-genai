@@ -1732,3 +1732,6 @@ fn native_mtp_accepted_public_paths_preserve_metadata_none_fork_and_complete_imp
     }
     Ok(())
 }
+
+#[path = "indexed_tests.rs"]
+mod indexed_tests;

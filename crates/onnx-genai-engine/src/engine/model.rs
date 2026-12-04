@@ -364,6 +364,29 @@ pub(crate) enum MtpHeadModel {
     Native(Arc<crate::pipeline::NativeProposerGraph>),
 }
 impl MtpHeadModel {
+    pub(crate) fn decode_with_config(
+        &self,
+        options: onnx_genai_ort::MtpDecodeOptions,
+        config: &ResolvedMtpConfig,
+    ) -> anyhow::Result<onnx_genai_ort::MtpDecodeSession<'static>> {
+        let bindings = config.indexed_state_bindings();
+        if bindings.is_empty() {
+            return self.decode(options);
+        }
+        match self {
+            #[cfg(feature = "native-backend")]
+            Self::Native(head) => Ok(
+                onnx_genai_ort::MtpDecodeSession::from_executor_with_state_bindings(
+                    head.executor(),
+                    options,
+                    &bindings,
+                )?,
+            ),
+            Self::Ort(_) => anyhow::bail!(
+                "Reference MTP does not own indexed AcceptedPrefix; select the declared Native CPU participant instead of inferring append KV"
+            ),
+        }
+    }
     pub(crate) fn decode(
         &self,
         options: onnx_genai_ort::MtpDecodeOptions,
@@ -585,16 +608,19 @@ impl MtpModel {
         lm_head: MtpLmHead,
     ) -> anyhow::Result<crate::speculative::MtpProposer<'static, MtpEmbedder, MtpLmHead>> {
         crate::speculative::MtpProposer::from_decode_session(
-            session.decode(onnx_genai_ort::MtpDecodeOptions {
-                kv_mode,
-                batch_size: 1,
-                hc_mult: config.hc_mult,
-                hidden_state_rank4: config.target_hidden_layout == MtpHiddenLayout::Bshc,
-                embedding_input: config.mtp_embedding_input.clone(),
-                hidden_input: config.mtp_hidden_input.clone(),
-                hidden_output: config.mtp_hidden_output.clone(),
-                state_output: config.mtp_state_output.clone(),
-            })?,
+            session.decode_with_config(
+                onnx_genai_ort::MtpDecodeOptions {
+                    kv_mode,
+                    batch_size: 1,
+                    hc_mult: config.hc_mult,
+                    hidden_state_rank4: config.target_hidden_layout == MtpHiddenLayout::Bshc,
+                    embedding_input: config.mtp_embedding_input.clone(),
+                    hidden_input: config.mtp_hidden_input.clone(),
+                    hidden_output: config.mtp_hidden_output.clone(),
+                    state_output: config.mtp_state_output.clone(),
+                },
+                config,
+            )?,
             embedder,
             lm_head,
             config.cache_scope(),

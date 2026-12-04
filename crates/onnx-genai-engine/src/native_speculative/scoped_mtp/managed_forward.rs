@@ -1,10 +1,6 @@
 use super::cache_owner::CacheOwner;
-use super::funded_owner::FundedRc;
 use crate::speculative::{LmHead, TokenEmbedder, argmax};
-use crate::{
-    ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, ProcessorExternalAdmission,
-    TokenId,
-};
+use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, TokenId};
 use anyhow::Context;
 use onnx_genai_ort::MtpDecodeSession;
 use std::{mem::size_of, rc::Rc};
@@ -17,13 +13,12 @@ pub(super) struct MtpForwardRequest<'a, E, L> {
     pub(super) state: &'a [f32],
     pub(super) position: MtpInputPosition,
 }
-/// Immutable copied carry/logits retain their own actual payload/header
-/// admissions. They never borrow the next executor run's mutable output view.
+/// Immutable copied carry/logits retain their own actual payload
+/// owners. They never borrow the next executor run's mutable output view.
 pub(super) struct ManagedMtpCarry {
     pub(super) state: crate::native_file_publication::NativeFilePayload<ProcessorArray<f32>>,
     pub(super) logits: crate::native_file_publication::NativeFilePayload<ProcessorArray<f32>>,
     pub(super) prediction: TokenId,
-    pub(super) _header: Rc<ProcessorExternalAdmission>,
 }
 impl ManagedMtpCarry {
     pub(super) fn retained_bytes(&self) -> anyhow::Result<u64> {
@@ -33,10 +28,7 @@ impl ManagedMtpCarry {
             .checked_add(self.logits.len())
             .and_then(|n| n.checked_mul(size_of::<f32>()))
             .context("Native MTP carry byte count overflows")?;
-        self._header
-            .bytes()
-            .checked_add(u64::try_from(values)?)
-            .context("Native MTP carry charge overflows")
+        Ok(u64::try_from(values)?)
     }
     pub(super) fn state(&self) -> &[f32] {
         self.state.as_slice()
@@ -57,7 +49,7 @@ pub(super) fn forward<E: TokenEmbedder, L: LmHead>(
     owner: &mut CacheOwner,
     mut cells: Option<&mut super::fixed_cells::FixedCells>,
     request: MtpForwardRequest<'_, E, L>,
-) -> anyhow::Result<FundedRc<ManagedMtpCarry>> {
+) -> anyhow::Result<Rc<ManagedMtpCarry>> {
     let actual = session.snapshot_past();
     let funded = owner.capture()?;
     anyhow::ensure!(
@@ -75,26 +67,11 @@ pub(super) fn forward<E: TokenEmbedder, L: LmHead>(
             "Native MTP fixed-cell participant has another allocation scope; preserve its original Engine/process owner"
         );
     }
-    let _cell_bindings = scope.reserve_external(
-        cells
-            .as_ref()
-            .map_or(Ok(0), |cells| cells.binding_bytes())?,
-        ProcessorAllocationRole::Scratch,
-    )?;
     let cell_inputs = cells
         .as_ref()
         .map(|cells| cells.inputs())
         .transpose()?
         .unwrap_or_default();
-    anyhow::ensure!(
-        u64::try_from(
-            cell_inputs
-                .capacity()
-                .checked_mul(size_of::<(&str, &onnx_genai_ort::Value)>())
-                .context("MTP fixed-cell input binding capacity overflows")?
-        )? <= _cell_bindings.bytes(),
-        "MTP fixed-cell input binding capacity exceeds its actual admission"
-    );
     let mut pending_cells = cells
         .as_ref()
         .map(|cells| cells.prepare_next())
@@ -122,18 +99,6 @@ pub(super) fn forward<E: TokenEmbedder, L: LmHead>(
         .0
         .checked_add(1)
         .context("Native MTP actual forward position overflows")?;
-    let header_bytes = size_of::<ManagedMtpCarry>()
-        .checked_add(2 * size_of::<usize>())
-        .context("Native MTP carry/logits owner header overflows")?;
-    let header = scope
-        .reserve_external(
-            u64::try_from(header_bytes)?,
-            ProcessorAllocationRole::SemanticState,
-        )
-        .context(
-            "admit fresh MTP carry/logits wrapper before head mutation; release Host headroom",
-        )?;
-    let next_map = owner.prepare_map()?;
     // Re-evaluate at every real forward. A single bound measured before a
     // growing proposal would under-admit later attention-mask/position work.
     let _workspace = scope
@@ -174,7 +139,7 @@ pub(super) fn forward<E: TokenEmbedder, L: LmHead>(
     if result.is_ok() {
         observation.completed();
     }
-    let adoption = owner.adopt(next_map, session.snapshot_past());
+    let adoption = owner.adopt(session.snapshot_past());
     let output = match (result, adoption) {
         (Ok(output), Ok(())) => output,
         (Err(primary), Ok(())) => return Err(primary).context("Native MTP actual head forward failed; restore complete prepared undo"),
@@ -194,16 +159,9 @@ pub(super) fn forward<E: TokenEmbedder, L: LmHead>(
     if let (Some(cells), Some(next)) = (cells.as_mut(), next_cells) {
         cells.install(next)?;
     }
-    Ok({
-        let owner_credit = Rc::new(header);
-        FundedRc::new(
-            owner_credit.clone(),
-            ManagedMtpCarry {
-                state: crate::native_file_publication::NativeFilePayload::new(state, None),
-                logits: crate::native_file_publication::NativeFilePayload::new(logits, None),
-                prediction,
-                _header: owner_credit,
-            },
-        )?
-    })
+    Ok(Rc::new(ManagedMtpCarry {
+        state: crate::native_file_publication::NativeFilePayload::new(state, None),
+        logits: crate::native_file_publication::NativeFilePayload::new(logits, None),
+        prediction,
+    }))
 }

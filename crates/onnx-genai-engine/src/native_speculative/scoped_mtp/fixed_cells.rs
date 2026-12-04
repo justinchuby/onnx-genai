@@ -1,11 +1,10 @@
 //! Immutable, explicitly bound fixed cells; growing KV stays with CacheOwner.
-use super::funded_owner::FundedRc;
 use crate::pipeline::WorkflowStateValue;
-use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorExternalAdmission};
+use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
 use anyhow::Context;
 use onnx_genai_metadata::{ShapeRecurrence, TensorDimension};
 use onnx_genai_ort::{DataType, MtpDecodeSession, Value};
-use std::{mem::size_of, rc::Rc};
+use std::rc::Rc;
 
 #[derive(Clone, Copy)]
 pub(super) enum CellRole {
@@ -31,100 +30,133 @@ pub(super) struct CellSpec {
     pub(super) shape: Vec<i64>,
     pub(super) dtype: DataType,
 }
+struct IndexedSpec {
+    name: String,
+    buffer: usize,
+    axis: usize,
+    indices: usize,
+    lengths: usize,
+    capacity: i64,
+}
 pub(super) struct Schema {
     pub(super) specs: Vec<CellSpec>,
-    pub(super) _metadata: Rc<ProcessorExternalAdmission>,
+    indexed: Vec<IndexedSpec>,
+    capacity_inputs: Vec<(String, WorkflowStateValue)>,
 }
 pub(super) struct State {
     pub(super) phase: ConditioningPhase,
-    pub(super) schema: FundedRc<Schema>,
+    pub(super) schema: Rc<Schema>,
     pub(super) values: Vec<WorkflowStateValue>,
-    pub(super) _metadata: Rc<ProcessorExternalAdmission>,
 }
 #[derive(Clone)]
-pub(super) struct FixedCellState(pub(super) FundedRc<State>);
+pub(super) struct FixedCellState(pub(super) Rc<State>);
 impl FixedCellState {
     pub(super) fn retained_bytes(&self) -> anyhow::Result<u64> {
-        self.0.values.iter().try_fold(
-            self.0
-                ._metadata
-                .bytes()
-                .checked_add(self.0.schema._metadata.bytes())
-                .context("MTP cell schema charge overflows")?,
-            |bytes, value| {
+        self.0
+            .values
+            .iter()
+            .chain(self.0.schema.capacity_inputs.iter().map(|(_, value)| value))
+            .try_fold(0_u64, |bytes, value| {
                 bytes
                     .checked_add(value.retained_bytes()?)
-                    .context("MTP fixed-cell retained charge overflows")
-            },
-        )
+                    .context("MTP fixed-cell retained payload overflows")
+            })
     }
 }
 pub(super) struct FixedCells {
-    pub(super) schema: FundedRc<Schema>,
+    pub(super) schema: Rc<Schema>,
     current: FixedCellState,
     initial: FixedCellState,
     pub(super) scope: ProcessorAllocationScope,
 }
 pub(super) struct PendingCells {
     event: StateEvent,
-    pub(super) schema: FundedRc<Schema>,
+    pub(super) schema: Rc<Schema>,
     pub(super) values: Vec<Option<WorkflowStateValue>>,
     pub(super) scope: ProcessorAllocationScope,
-    metadata: ProcessorExternalAdmission,
 }
-pub(super) fn state_bound(n: usize) -> anyhow::Result<u64> {
-    let bytes = n
-        .checked_mul(size_of::<WorkflowStateValue>() + size_of::<Option<WorkflowStateValue>>())
-        .and_then(|v| {
-            v.checked_add(size_of::<State>() + size_of::<PendingCells>() + 2 * size_of::<usize>())
-        })
-        .context(
-            "MTP fixed-cell state descriptor bound overflows; reduce declared cell inventory",
-        )?;
-    Ok(u64::try_from(bytes)?)
-}
-pub(super) fn retained_state_bytes(capacity: usize) -> anyhow::Result<u64> {
-    let header = (2 * size_of::<usize>())
-        .checked_next_multiple_of(std::mem::align_of::<State>())
-        .context("MTP fixed-cell owner alignment overflows")?;
-    let bytes = capacity.checked_mul(size_of::<WorkflowStateValue>())
-        .and_then(|bytes| bytes.checked_add(size_of::<State>()))
-        .and_then(|bytes| bytes.checked_add(header))
-        .context("MTP fixed-cell retained descriptor bound overflows; reduce the canonical state inventory")?;
-    Ok(u64::try_from(bytes)?)
-}
-// Credit is the first argument: values/schema drop before their descriptor
-// admission on every capacity-audit error, as well as in the final State owner.
 pub(super) fn own_state(
-    mut metadata: ProcessorExternalAdmission,
     phase: ConditioningPhase,
-    schema: FundedRc<Schema>,
+    schema: Rc<Schema>,
     values: Vec<WorkflowStateValue>,
 ) -> anyhow::Result<FixedCellState> {
-    let actual = retained_state_bytes(values.capacity())?;
+    validate_indexed_values(&schema, &values, false)?;
+    Ok(FixedCellState(Rc::new(State {
+        phase,
+        schema,
+        values,
+    })))
+}
+
+fn integer_control(value: &Value, name: &str, row: bool) -> anyhow::Result<i64> {
     anyhow::ensure!(
-        actual <= metadata.bytes(),
-        "MTP fixed-cell retained capacity {actual} exceeds its prepared {} bytes; correct the descriptor inventory before publishing the state",
-        metadata.bytes()
+        (!row && (value.shape().is_empty() || value.shape() == [1]))
+            || (row && value.shape() == [1]),
+        "MTP indexed control '{name}' must be {} integer value, got shape {:?}",
+        if row { "one per-row" } else { "one scalar" },
+        value.shape()
     );
-    metadata.shrink_to(actual);
-    Ok(FixedCellState({
-        let owner_credit = Rc::new(metadata);
-        FundedRc::new(
-            owner_credit.clone(),
-            State {
-                phase,
-                schema,
-                values,
-                _metadata: owner_credit,
-            },
-        )?
-    }))
+    let bytes = value
+        .as_raw_bytes()
+        .with_context(|| format!("read actual Host MTP indexed control '{name}'"))?;
+    Ok(match value.dtype() {
+        DataType::Int64 => i64::from_ne_bytes(bytes.try_into().with_context(|| {
+            format!(
+                "MTP indexed control '{name}' int64 payload length differs from its scalar shape"
+            )
+        })?),
+        DataType::Int32 => i64::from(i32::from_ne_bytes(bytes.try_into().with_context(|| {
+            format!(
+                "MTP indexed control '{name}' int32 payload length differs from its scalar shape"
+            )
+        })?)),
+        dtype => anyhow::bail!(
+            "MTP indexed control '{name}' requires int32/int64, got {dtype:?}; preserve the declared integer source"
+        ),
+    })
+}
+fn validate_indexed_values(
+    schema: &Schema,
+    values: &[WorkflowStateValue],
+    forward: bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        values.len() == schema.specs.len(),
+        "MTP indexed state lost its complete buffer/control inventory"
+    );
+    for group in &schema.indexed {
+        let buffer = &values[group.buffer];
+        let indices = integer_control(
+            &values[group.indices],
+            &schema.specs[group.indices].name,
+            true,
+        )?;
+        let lengths = integer_control(
+            &values[group.lengths],
+            &schema.specs[group.lengths].name,
+            true,
+        )?;
+        anyhow::ensure!(
+            buffer.shape().get(group.axis) == Some(&group.capacity)
+                && (0..=group.capacity).contains(&lengths)
+                && (0..=group.capacity).contains(&indices)
+                && (!forward || indices < group.capacity),
+            "MTP indexed group '{}' has destination {indices}, logical length {lengths}, capacity {}; {}. Reset/restore a complete legal buffer and cursor participant before retrying",
+            group.name,
+            group.capacity,
+            if forward {
+                "the actual next destination must lie inside its fixed buffer before a head forward"
+            } else {
+                "checkpoint/import controls must lie within their loaded fixed extent"
+            }
+        );
+    }
+    Ok(())
 }
 
 impl FixedCells {
     pub(super) fn is_initial(&self) -> bool {
-        FundedRc::ptr_eq(&self.current.0, &self.initial.0)
+        Rc::ptr_eq(&self.current.0, &self.initial.0)
     }
     pub(super) fn initial(&self) -> FixedCellState {
         self.initial.clone()
@@ -134,47 +166,13 @@ impl FixedCells {
         config: &crate::config::ResolvedMtpConfig,
         scope: ProcessorAllocationScope,
     ) -> anyhow::Result<Option<Self>> {
-        let mut bytes = size_of::<Schema>() + 2 * size_of::<usize>();
-        for cell in &config.recurrent_cells {
-            bytes = bytes
-                .checked_add(size_of::<CellSpec>())
-                .and_then(|n| n.checked_add(cell.binding.state.len()))
-                .and_then(|n| n.checked_add(cell.binding.input.len()))
-                .and_then(|n| n.checked_add(cell.binding.output.len()))
-                .and_then(|n| {
-                    n.checked_add(
-                        cell.state
-                            .contract
-                            .shape
-                            .len()
-                            .checked_mul(size_of::<i64>())?,
-                    )
-                })
-                .context("MTP fixed-cell schema descriptors overflow; reduce cell inventory")?;
-        }
         if config.recurrent_cells.is_empty() {
             return Ok(None);
         }
-        let mut metadata = scope
-            .reserve_external(
-                u64::try_from(bytes)?,
-                ProcessorAllocationRole::SemanticState,
-            )
-            .context(
-                "admit MTP fixed-cell original schema before copying its port/shape descriptors",
-            )?;
         let mut specs = Vec::new();
         specs.try_reserve_exact(config.recurrent_cells.len())?;
-        let _seed_descriptors = scope.reserve_external(
-            state_bound(config.recurrent_cells.len())?,
-            ProcessorAllocationRole::Scratch,
-        )?;
         let mut seeds = Vec::new();
         seeds.try_reserve_exact(config.recurrent_cells.len())?;
-        anyhow::ensure!(
-            seeds.capacity() <= config.recurrent_cells.len(),
-            "MTP seed cell capacity exceeds its admission"
-        );
         // Seeds are temporary Values below, separately admitted before materialization.
         for cell in &config.recurrent_cells {
             match (&cell.storage.update, cell.storage.sequence_axis) {
@@ -193,8 +191,18 @@ impl FixedCells {
                         cell.binding.state
                     );
                 }
+                (Some(onnx_genai_metadata::StateUpdate::IndexedScatter { .. }), Some(axis)) => {
+                    anyhow::ensure!(
+                        cell.storage.indexed.is_some()
+                            && matches!(cell.state.recurrence, ShapeRecurrence::Invariant)
+                            && session.batch_size() == 1
+                            && axis > 0,
+                        "MTP indexed state '{}' requires its resolved fixed single-row Host participant; dynamic or multirow indexed storage is not supported",
+                        cell.binding.state
+                    );
+                }
                 _ => anyhow::bail!(
-                    "MTP state '{}' declared storage update/axis has no complete Native owner yet; implement its exact indexed/dynamic participant before enabling this profile",
+                    "MTP state '{}' declared storage update/axis has no complete Native owner yet; implement its exact dynamic participant before enabling this profile",
                     cell.binding.state
                 ),
             }
@@ -311,8 +319,6 @@ impl FixedCells {
                 .context("MTP fixed-cell initializer bytes overflow")?;
             let temporary = payload
                 .checked_mul(2)
-                .and_then(|n| n.checked_add(shape.len().checked_mul(2 * size_of::<i64>())?))
-                .and_then(|n| n.checked_add(2 * size_of::<Value>() + 16))
                 .context("MTP fixed-cell initializer workspace overflows")?;
             let scratch = scope
                 .reserve_external(u64::try_from(temporary)?, ProcessorAllocationRole::Scratch)?;
@@ -342,33 +348,110 @@ impl FixedCells {
         if specs.is_empty() {
             return Ok(None);
         }
-        let actual = size_of::<Schema>()
-            + 2 * size_of::<usize>()
-            + specs.capacity() * size_of::<CellSpec>()
-            + specs
-                .iter()
-                .map(|s| {
-                    s.name.capacity()
-                        + s.input.capacity()
-                        + s.output.capacity()
-                        + s.shape.capacity() * size_of::<i64>()
-                })
-                .sum::<usize>();
-        anyhow::ensure!(
-            u64::try_from(actual)? <= metadata.bytes(),
-            "MTP fixed-cell schema actual capacity exceeds its admission; retry exact-capacity storage"
-        );
-        metadata.shrink_to(u64::try_from(actual)?);
-        let schema = {
-            let owner_credit = Rc::new(metadata);
-            FundedRc::new(
-                owner_credit.clone(),
-                Schema {
-                    specs,
-                    _metadata: owner_credit,
-                },
-            )?
-        };
+        let mut indexed = Vec::new();
+        let mut capacity_inputs: Vec<(String, WorkflowStateValue)> = Vec::new();
+        for cell in &config.recurrent_cells {
+            let Some(binding) = &cell.storage.indexed else {
+                continue;
+            };
+            let Some(onnx_genai_metadata::StateUpdate::IndexedScatter { write_indices, .. }) =
+                &cell.storage.update
+            else {
+                anyhow::bail!(
+                    "MTP indexed group '{}' lost its declared update",
+                    binding.group
+                );
+            };
+            let slot = |name: &str| {
+                specs
+                    .iter()
+                    .position(|spec| spec.name == name)
+                    .with_context(|| {
+                        format!(
+                            "MTP indexed group '{}' control/buffer '{name}' has no retained cell",
+                            binding.group
+                        )
+                    })
+            };
+            let buffer = slot(&cell.binding.state)?;
+            let indices = slot(write_indices)?;
+            let lengths = slot(&binding.logical_lengths)?;
+            let capacity_shape = binding.capacity.contract.shape.iter().map(|dim| match dim {
+                TensorDimension::Fixed(value) => Ok(*value),
+                _ => anyhow::bail!("MTP indexed group '{}' capacity '{}' needs one fixed scalar literal, not dynamic geometry", binding.group, binding.capacity_name),
+            }).collect::<anyhow::Result<Vec<_>>>()?;
+            let literal = binding.capacity.default.as_ref().with_context(|| {
+                format!(
+                    "MTP indexed group '{}' capacity '{}' has no literal payload",
+                    binding.group, binding.capacity_name
+                )
+            })?;
+            let capacity_value = crate::pipeline::workflow_literal_value_with_shape(
+                literal,
+                &binding.capacity.contract,
+                &capacity_shape,
+            )?;
+            let capacity = integer_control(&capacity_value, &binding.capacity_name, false)?;
+            let axis = cell
+                .storage
+                .sequence_axis
+                .context("resolved indexed buffer lost sequence_axis")?;
+            anyhow::ensure!(
+                capacity > 0
+                    && specs[buffer].shape.first() == Some(&1)
+                    && specs[buffer].shape.get(axis) == Some(&capacity),
+                "MTP indexed group '{}' capacity {capacity} differs from fixed single-row buffer '{}' axis {axis}; declare its actual extent",
+                binding.group,
+                cell.binding.state
+            );
+            for port in &binding.capacity_ports {
+                anyhow::ensure!(
+                    !specs.iter().any(|spec| &spec.input == port)
+                        && !session.supplies_invocation_input(port),
+                    "MTP indexed group '{}' capacity port '{port}' shadows an existing input owner",
+                    binding.group
+                );
+                let loaded = session.input_metadata().iter().find(|input| &input.name == port)
+                    .with_context(|| format!("MTP indexed group '{}' capacity Invoke port '{port}' is absent from its loaded head", binding.group))?;
+                anyhow::ensure!(
+                    loaded.dtype == capacity_value.dtype()
+                        && loaded.shape.len() == capacity_value.shape().len()
+                        && loaded
+                            .shape
+                            .iter()
+                            .zip(capacity_value.shape())
+                            .all(|(&declared, &actual)| declared < 0 || declared == actual),
+                    "MTP indexed group '{}' capacity port '{port}' shape/dtype differs from its actual source",
+                    binding.group
+                );
+                if let Some((_, old)) = capacity_inputs.iter().find(|(name, _)| name == port) {
+                    anyhow::ensure!(
+                        old.dtype() == capacity_value.dtype()
+                            && old.shape() == capacity_value.shape()
+                            && old.as_raw_bytes()? == capacity_value.as_raw_bytes()?,
+                        "MTP indexed capacity port '{port}' has conflicting immutable sources; declare one actual owner"
+                    );
+                } else {
+                    capacity_inputs.push((
+                        port.clone(),
+                        WorkflowStateValue::capture(&capacity_value, &scope)?,
+                    ));
+                }
+            }
+            indexed.push(IndexedSpec {
+                name: binding.group.clone(),
+                buffer,
+                axis,
+                indices,
+                lengths,
+                capacity,
+            });
+        }
+        let schema = Rc::new(Schema {
+            specs,
+            indexed,
+            capacity_inputs,
+        });
         let mut pending = Self::prepare(&schema, &scope, StateEvent::ColdInitialization)?;
         for (slot, seed) in pending.values.iter_mut().zip(seeds) {
             *slot = Some(seed);
@@ -382,51 +465,35 @@ impl FixedCells {
         }))
     }
     fn prepare(
-        schema: &FundedRc<Schema>,
+        schema: &Rc<Schema>,
         scope: &ProcessorAllocationScope,
         event: StateEvent,
     ) -> anyhow::Result<PendingCells> {
-        let metadata = scope.reserve_external(
-            state_bound(schema.specs.len())?,
-            ProcessorAllocationRole::SemanticState,
-        )?;
         let mut values = Vec::new();
         values.try_reserve_exact(schema.specs.len())?;
         values.resize_with(schema.specs.len(), || None);
-        anyhow::ensure!(
-            values.capacity() <= schema.specs.len(),
-            "MTP pending cell capacity exceeds its prepared admission"
-        );
         Ok(PendingCells {
             event,
             schema: schema.clone(),
             values,
             scope: scope.clone(),
-            metadata,
         })
     }
     pub(super) fn prepare_next(&self) -> anyhow::Result<PendingCells> {
         Self::prepare(&self.schema, &self.scope, StateEvent::Forward)
     }
-    pub(super) fn binding_bytes(&self) -> anyhow::Result<u64> {
-        Ok(u64::try_from(
-            self.schema
-                .specs
-                .len()
-                .checked_mul(size_of::<(&str, &Value)>())
-                .context("MTP fixed-cell binding workspace overflows")?,
-        )?)
-    }
     pub(super) fn same_scope(&self, scope: &ProcessorAllocationScope) -> bool {
         self.scope.same_scope(scope)
     }
     pub(super) fn inputs(&self) -> anyhow::Result<Vec<(&str, &Value)>> {
+        validate_indexed_values(&self.schema, &self.current.0.values, true)?;
         let count = self
             .schema
             .specs
             .iter()
             .filter(|s| matches!(s.role, CellRole::Auxiliary))
-            .count();
+            .count()
+            + self.schema.capacity_inputs.len();
         let mut inputs = Vec::new();
         inputs.try_reserve_exact(count)?;
         for (spec, value) in self.schema.specs.iter().zip(&self.current.0.values) {
@@ -434,6 +501,12 @@ impl FixedCells {
                 inputs.push((spec.input.as_str(), &**value));
             }
         }
+        inputs.extend(
+            self.schema
+                .capacity_inputs
+                .iter()
+                .map(|(name, value)| (name.as_str(), &**value)),
+        );
         Ok(inputs)
     }
     pub(super) fn aligned_conditioning(&self) -> Option<&Value> {
@@ -451,9 +524,25 @@ impl FixedCells {
     }
     pub(super) fn validate(&self, state: &FixedCellState) -> anyhow::Result<()> {
         anyhow::ensure!(
-            FundedRc::ptr_eq(&self.schema, &state.0.schema),
+            Rc::ptr_eq(&self.schema, &state.0.schema),
             "MTP fixed-cell boundary belongs to another loaded owner; restore its original participant"
         );
+        validate_indexed_values(&self.schema, &state.0.values, false)?;
+        Ok(())
+    }
+    pub(super) fn validate_cold(&self, state: &FixedCellState) -> anyhow::Result<()> {
+        self.validate(state)?;
+        for group in &self.schema.indexed {
+            for slot in [group.buffer, group.indices, group.lengths] {
+                anyhow::ensure!(
+                    state.0.values[slot].as_raw_bytes()?
+                        == self.initial.0.values[slot].as_raw_bytes()?,
+                    "MTP indexed group '{}' cold import changes initial state '{}'; restore the complete actual advanced participant/history instead of a forged cold cursor",
+                    group.name,
+                    self.schema.specs[slot].name
+                );
+            }
+        }
         Ok(())
     }
     pub(super) fn restore(&mut self, state: FixedCellState) -> anyhow::Result<()> {
@@ -494,7 +583,6 @@ impl PendingCells {
         Ok(())
     }
     pub(super) fn finish(self) -> anyhow::Result<FixedCellState> {
-        let metadata = self.metadata;
         let event = self.event;
         let schema = self.schema;
         let mut pending = self.values;
@@ -516,7 +604,7 @@ impl PendingCells {
         } else {
             ConditioningPhase::Absent
         };
-        own_state(metadata, phase, schema, values)
+        own_state(phase, schema, values)
     }
 }
 

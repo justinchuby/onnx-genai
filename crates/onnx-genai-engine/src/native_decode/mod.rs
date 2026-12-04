@@ -401,18 +401,6 @@ enum NativeSnapshotDescriptors {
     Intrinsic(Arc<crate::ProcessorExternalAdmission>),
     Imported { _funding: Arc<NativeReadFunding> },
 }
-/// Sealed credit for this one already-funded inline snapshot header. Cloning
-/// its original admission keeps it alive when the snapshot moves into a larger
-/// heap owner; it is never an authorization for another copied header.
-#[derive(Clone)]
-pub(crate) struct NativeSnapshotHeaderCredit {
-    _owner: NativeSnapshotDescriptors,
-}
-impl NativeSnapshotHeaderCredit {
-    pub(crate) fn bytes(&self) -> usize {
-        NativePastSnapshot::descriptor_header_bytes()
-    }
-}
 impl NativeSnapshotDescriptors {
     fn bytes(&self) -> u64 {
         match self {
@@ -461,15 +449,6 @@ impl NativeSnapshotFundingOwner {
 }
 
 impl NativePastSnapshot {
-    pub(crate) fn retain_inline_header_credit(&self) -> NativeSnapshotHeaderCredit {
-        NativeSnapshotHeaderCredit {
-            _owner: self.snapshot_descriptors.clone(),
-        }
-    }
-    /// Every sealed capture/read factory funds this complete value header.
-    pub(crate) const fn descriptor_header_bytes() -> usize {
-        std::mem::size_of::<Self>()
-    }
     /// Keep the major capture lease with the shared snapshot funding owner.
     pub(crate) fn retain_snapshot_lease(
         &mut self,

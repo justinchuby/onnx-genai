@@ -444,5 +444,23 @@ historical target seeds. Result errors and caught panics attempt both independen
 undo participants; failed restoration poisons that generation instead of reusing
 partial state. Portable import stages every participant through checksum, EOF
 and installation before publication. Reference/standalone count-rewind execution
-remains rejected. Indexed/dynamic updates and nonliteral initializers still need
-their complete owned participants and remain part of the unfinished implementation.
+remains rejected. Native CPU additionally admits fixed single-row indexed-scatter
+participants with literal cold seeds. Their actual declared buffer, destination
+state and logical-length state are captured/restored together; the graph performs
+the indexed update. Fixed capacity is not a token count, and the runtime never
+substitutes its forward counter for a destination or valid length. Explicit state
+ports take precedence over legacy append-cache name inference. Portable reads
+validate the actual integer control payloads before installation. An exhausted
+next destination equal to capacity is representable, but another forward refuses
+until a complete legal state is restored/reset.
+
+The initial indexed profile requires invariant fixed-width buffer/control geometry,
+actual state-service cursor/length port bindings, and an immutable literal scalar
+capacity. This first indexed profile derives its mask inside the graph from
+those real length controls; an automatically generated legacy append-style
+`attention_mask` is refused rather than built from the forward counter.
+Multirow/dynamic indexed products and nonliteral Request/Application/
+Artifact seeds still need their complete owned participants and real source
+resolver. They remain explicit capability refusals, not zero-filled defaults.
+Computed Native and public lifecycle test definitions describe this profile;
+only revision-bound execution receipts establish acceptance.

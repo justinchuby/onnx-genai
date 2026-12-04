@@ -218,6 +218,7 @@ impl<'a> MtpDecodeSession<'a> {
             "hidden_states",
             "mtp_hidden",
             None,
+            &[],
         )?
         .map(|(signature, _, _)| signature))
     }
@@ -252,6 +253,34 @@ impl<'a> MtpDecodeSession<'a> {
         session: Box<dyn ProposerGraphExecution + 'a>,
         options: MtpDecodeOptions,
     ) -> Result<Self> {
+        Self::from_executor_with_state_bindings(session, options, &[])
+    }
+
+    /// Declared separately owned full-state ports take precedence over legacy
+    /// append-KV naming. The caller must retain and supply every such input and
+    /// capture its corresponding output in one complete transactional owner.
+    /// No indexed cursor or valid length is inferred from this runner's count.
+    pub fn from_executor_with_state_bindings(
+        session: Box<dyn ProposerGraphExecution + 'a>,
+        options: MtpDecodeOptions,
+        state_bindings: &[(String, String)],
+    ) -> Result<Self> {
+        for (index, (input, output)) in state_bindings.iter().enumerate() {
+            if !session.inputs().iter().any(|port| &port.name == input)
+                || !session.outputs().iter().any(|port| &port.name == output)
+                || state_bindings[..index]
+                    .iter()
+                    .any(|(old_input, old_output)| old_input == input || old_output == output)
+                || input == &options.embedding_input
+                || input == &options.hidden_input
+                || output == &options.hidden_output
+                || options.state_output.as_ref() == Some(output)
+            {
+                return Err(OrtError::InvalidArgument(format!(
+                    "MTP separate state binding '{input}' -> '{output}' is missing, duplicated or shadows an invocation/carry port; provide the exact loaded state owner"
+                )));
+            }
+        }
         if options.hc_mult == 0 {
             return Err(OrtError::InvalidArgument(
                 "MTP hc_mult must be greater than zero".into(),
@@ -263,6 +292,7 @@ impl<'a> MtpDecodeSession<'a> {
             &options.hidden_input,
             &options.hidden_output,
             options.state_output.as_deref(),
+            state_bindings,
         )?
         .ok_or_else(|| {
             OrtError::InvalidArgument(format!(
@@ -270,6 +300,11 @@ impl<'a> MtpDecodeSession<'a> {
                 options.embedding_input, options.hidden_input, options.hidden_output
             ))
         })?;
+        if !state_bindings.is_empty() && io.mask_input.is_some() {
+            return Err(OrtError::InvalidArgument(
+                "MTP separately owned indexed state cannot use the legacy forward-count attention_mask builder; derive its mask inside the graph from the declared logical-length input, or provide a complete indexed-mask binding capability".into(),
+            ));
+        }
         if options.hidden_state_rank4 && io.hidden_rank != 4 {
             return Err(OrtError::InvalidArgument(format!(
                 "MTP hidden_states input must be rank 4 for BSHC, got rank {}",
@@ -374,59 +409,10 @@ impl<'a> MtpDecodeSession<'a> {
         self.hc_mult
     }
 
-    /// Conservative storage for one retained cache map and its own names,
-    /// Arc<Value> headers and shape descriptors. Tensor payload/external owner
-    /// storage remains the responsibility of its original graph allocator.
-    /// This is an admission bound, not an exact process-RSS measurement.
-    pub fn cache_descriptor_bytes(&self) -> Result<u64> {
-        let fail = || {
-            OrtError::InvalidArgument("MTP cache descriptor bound overflows its declared ports; reduce the cache inventory or shorten port names".into())
-        };
-        let slots = if self.kv_pairs.is_empty() {
-            0
-        } else {
-            self.kv_pairs
-                .len()
-                .checked_mul(2)
-                .and_then(|n| n.checked_add(1))
-                .and_then(usize::checked_next_power_of_two)
-                .ok_or_else(fail)?
-        };
-        let mut bytes = std::mem::size_of::<HashMap<String, Arc<Value>>>()
-            .checked_add(2 * std::mem::size_of::<usize>())
-            .ok_or_else(fail)?;
-        bytes = bytes
-            .checked_add(
-                slots
-                    .checked_mul(
-                        std::mem::size_of::<(String, Arc<Value>)>() + std::mem::size_of::<usize>(),
-                    )
-                    .ok_or_else(fail)?,
-            )
-            .ok_or_else(fail)?;
-        for pair in &self.kv_pairs {
-            bytes = bytes
-                .checked_add(pair.past.len())
-                .and_then(|n| {
-                    n.checked_add(std::mem::size_of::<Value>() + 2 * std::mem::size_of::<usize>())
-                })
-                .and_then(|n| {
-                    n.checked_add(
-                        pair.input
-                            .shape
-                            .len()
-                            .checked_mul(std::mem::size_of::<i64>())?,
-                    )
-                })
-                .ok_or_else(fail)?;
-        }
-        u64::try_from(bytes).map_err(|_| fail())
-    }
-
     /// Temporary host storage needed by a valid declared head forward. Callers
     /// must keep this admission alive until returned hidden/state vectors drop
-    /// or their backing is moved into another funded owner. Retained cache-map
-    /// admission is separate and must travel with that exact map.
+    /// or their backing is moved into another payload owner. Retained cache-map
+    /// metadata uses ordinary ownership; tensors keep their original allocator owners.
     pub fn host_workspace_bytes(&self, sequence_len: usize) -> Result<u64> {
         let fail = || {
             OrtError::InvalidArgument("MTP host workspace overflows or has invalid batch/sequence geometry; reduce the declared dimensions/cache or use a nonempty forward".into())
@@ -944,6 +930,7 @@ fn detect_mtp_head<T: GraphIo + ?Sized>(
     hidden_input_name: &str,
     hidden_output_name: &str,
     state_output_name: Option<&str>,
+    state_bindings: &[(String, String)],
 ) -> Result<Option<(MtpHeadSignature, Vec<MtpKvPair>, MtpIo)>> {
     let embeds_input = session
         .inputs()
@@ -999,7 +986,7 @@ fn detect_mtp_head<T: GraphIo + ?Sized>(
         )));
     }
 
-    let kv_pairs = infer_mtp_kv_pairs(session)?;
+    let kv_pairs = infer_mtp_kv_pairs(session, state_bindings)?;
     let (kv_heads, head_dim, dtype) = if let Some(pair) = kv_pairs.first() {
         let shape = &pair.input.shape;
         let kv_heads = usize::try_from(shape[1].max(1)).unwrap_or(1);
@@ -1047,9 +1034,18 @@ fn detect_mtp_head<T: GraphIo + ?Sized>(
     Ok(Some((signature, kv_pairs, io)))
 }
 
-fn infer_mtp_kv_pairs<T: GraphIo + ?Sized>(session: &T) -> Result<Vec<MtpKvPair>> {
+fn infer_mtp_kv_pairs<T: GraphIo + ?Sized>(
+    session: &T,
+    state_bindings: &[(String, String)],
+) -> Result<Vec<MtpKvPair>> {
     let mut pairs = Vec::new();
     for output in session.outputs() {
+        if state_bindings
+            .iter()
+            .any(|(_, bound)| bound == &output.name)
+        {
+            continue;
+        }
         if !is_present_output(&output.name) {
             continue;
         }
@@ -1063,6 +1059,11 @@ fn infer_mtp_kv_pairs<T: GraphIo + ?Sized>(session: &T) -> Result<Vec<MtpKvPair>
         else {
             continue;
         };
+        // The explicit owner claims the input as well as its selected output;
+        // another legacy-looking debug output must not create a second cache.
+        if state_bindings.iter().any(|(bound, _)| bound == &input.name) {
+            continue;
+        }
         if input.dtype != DataType::Float32
             && input.dtype != DataType::Float16
             && input.dtype != DataType::BFloat16
