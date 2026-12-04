@@ -3361,3 +3361,6 @@ mod host_tensor_tests;
 
 mod owned_host_array;
 pub use owned_host_array::{HostElement, OwnedHostArray, PendingHostArray};
+
+#[cfg(all(test, target_os = "macos"))]
+mod mlx_controlflow_semantic_tests;
