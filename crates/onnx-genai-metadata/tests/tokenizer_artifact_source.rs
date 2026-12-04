@@ -51,24 +51,54 @@ fn standalone_default_serialization_keeps_older_package_documents_unchanged() {
 
 #[test]
 fn explicit_container_format_requires_its_declared_schema_version() {
-    let mut document = serde_json::json!({
-        "schema_version":"v1.1", "model":{"vocab_size":8},
-        "package":{"tokenizer":{"byte_level":false}}
-    });
-    document["package"]["tokenizer"]["artifacts"] = serde_json::json!([
-        {"location":"weights.data", "format":"gguf_hugging_face_json"}
-    ]);
-    let error = onnx_genai_metadata::parse_metadata_json(&document)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("v1.23") && error.contains("package.tokenizer.artifacts"),
-        "{error}"
-    );
-    document["schema_version"] = serde_json::json!("v1.23");
-    let metadata = onnx_genai_metadata::parse_metadata_json(&document).unwrap();
-    assert_eq!(
-        metadata.package.unwrap().tokenizer.unwrap().artifacts[0].format,
-        TokenizerArtifactFormat::GgufHuggingFaceJson
-    );
+    // Both actual container representations have the same authored floor;
+    // a misleading file extension must not choose or bypass that representation.
+    for (format, expected) in [
+        (
+            "gguf_hugging_face_json",
+            TokenizerArtifactFormat::GgufHuggingFaceJson,
+        ),
+        ("gguf_vocabulary", TokenizerArtifactFormat::GgufVocabulary),
+    ] {
+        let mut document = serde_json::json!({
+            "model":{"vocab_size":8},
+            "package":{"tokenizer":{"byte_level":false,"artifacts":[
+                {"location":"tokenizer.json", "format":format}
+            ]}}
+        });
+        for version in ["v1.1", "v1.22"] {
+            document["schema_version"] = serde_json::json!(version);
+            let error = onnx_genai_metadata::parse_metadata_json(&document)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("v1.23") && error.contains("package.tokenizer.artifacts"),
+                "{error}"
+            );
+        }
+        document["schema_version"] = serde_json::json!("v1.23");
+        let mut metadata = onnx_genai_metadata::parse_metadata_json(&document).unwrap();
+        assert_eq!(
+            metadata
+                .package
+                .as_ref()
+                .unwrap()
+                .tokenizer
+                .as_ref()
+                .unwrap()
+                .artifacts[0]
+                .format,
+            expected
+        );
+        metadata.schema_version = Some("v1.22".into());
+        let errors = onnx_genai_metadata::validate_metadata(&metadata)
+            .expect_err("typed callers cannot bypass the container format floor");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("v1.23")
+                    && error.contains("package.tokenizer.artifacts")),
+            "{errors:?}"
+        );
+    }
 }
