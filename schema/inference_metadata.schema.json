@@ -1889,6 +1889,14 @@
       ],
       "type": "string"
     },
+    "DecisionAttentionDirection": {
+      "description": "Direction is authored independently of packed question isolation.",
+      "enum": [
+        "causal",
+        "bidirectional"
+      ],
+      "type": "string"
+    },
     "DecisionBoolean": {
       "additionalProperties": false,
       "properties": {
@@ -2238,12 +2246,243 @@
       ],
       "type": "string"
     },
+    "DecisionPieceText": {
+      "description": "Request values can only populate template variables. They cannot create roles,\nintroduce a new piece, or opt into special-token parsing.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "parse_special": {
+              "type": "boolean"
+            },
+            "source": {
+              "const": "literal",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "text",
+            "parse_special"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "source": {
+              "const": "rendered",
+              "type": "string"
+            },
+            "template": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "template"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "DecisionScore": {
       "enum": [
         "expected_level",
         "median_level"
       ],
       "type": "string"
+    },
+    "DecisionSetExecution": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "const": "joint",
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "max_questions": {
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "mode": {
+              "const": "packed",
+              "type": "string"
+            },
+            "spoken": {
+              "$ref": "#/$defs/PackedSpokenPolicy"
+            }
+          },
+          "required": [
+            "mode",
+            "max_questions",
+            "spoken"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DecisionSetInputs": {
+      "additionalProperties": false,
+      "description": "Every field names a real workflow input; metadata validation must prove its\ndtype/rank/dynamic axes and reject duplicate or unconsumed bindings.",
+      "properties": {
+        "answer_positions": {
+          "description": "Int64 [Q], actual final answer-marker token positions.",
+          "type": "string"
+        },
+        "attention_bias": {
+          "description": "Float32 [1,1,S,S], causal shared-prefix + isolated question attention.",
+          "type": "string"
+        },
+        "label_ids": {
+          "description": "Int64 [O,K], multi-token label groups, padded with zero and masked.",
+          "type": "string"
+        },
+        "label_mask": {
+          "description": "Int64 [O,K], one for actual label IDs, zero for padding.",
+          "type": "string"
+        },
+        "label_questions": {
+          "description": "Int64 [O], maps each offered option to its question ordinal.",
+          "type": "string"
+        },
+        "token_spans": {
+          "description": "Int64 [S,4]: role code, question ordinal, option ordinal, scope ordinal.\nRole code values are declared below, not inferred from token spelling.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "attention_bias",
+        "token_spans",
+        "answer_positions",
+        "label_ids",
+        "label_mask",
+        "label_questions"
+      ],
+      "type": "object"
+    },
+    "DecisionSetMediaOrder": {
+      "enum": [
+        "declared_mixed",
+        "grouped_kinds"
+      ],
+      "type": "string"
+    },
+    "DecisionSetRecipe": {
+      "additionalProperties": false,
+      "properties": {
+        "answer": {
+          "$ref": "#/$defs/DecisionPieceText"
+        },
+        "option": {
+          "$ref": "#/$defs/DecisionPieceText"
+        },
+        "question": {
+          "$ref": "#/$defs/DecisionPieceText"
+        },
+        "shared": {
+          "$ref": "#/$defs/DecisionPieceText"
+        }
+      },
+      "required": [
+        "shared",
+        "question",
+        "option",
+        "answer"
+      ],
+      "type": "object"
+    },
+    "DecisionSetSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "attention": {
+          "$ref": "#/$defs/DecisionAttentionDirection"
+        },
+        "execution": {
+          "$ref": "#/$defs/DecisionSetExecution"
+        },
+        "inputs": {
+          "$ref": "#/$defs/DecisionSetInputs"
+        },
+        "labels": {
+          "description": "One label string per admitted option, in authored order. Independently\ntokenize each with parse_special=false; no one-token-label assumption.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "media_order": {
+          "$ref": "#/$defs/DecisionSetMediaOrder"
+        },
+        "recipe": {
+          "$ref": "#/$defs/DecisionSetRecipe"
+        },
+        "span_codes": {
+          "$ref": "#/$defs/DecisionSpanCodes"
+        }
+      },
+      "required": [
+        "execution",
+        "media_order",
+        "attention",
+        "recipe",
+        "inputs",
+        "span_codes",
+        "labels"
+      ],
+      "type": "object"
+    },
+    "DecisionSpanCodes": {
+      "additionalProperties": false,
+      "properties": {
+        "answer": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "choice": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "noul": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "option": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "score": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "shared": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "shared",
+        "choice",
+        "score",
+        "noul",
+        "option",
+        "answer"
+      ],
+      "type": "object"
     },
     "DecisionSpec": {
       "additionalProperties": false,
@@ -2283,6 +2522,7 @@
           "type": "array"
         },
         "prompt_template": {
+          "default": "",
           "description": "Jinja context: state, instructions, type, options (key/description), variant.",
           "type": "string"
         },
@@ -2291,6 +2531,17 @@
         },
         "score_confidence": {
           "$ref": "#/$defs/DecisionConfidence"
+        },
+        "set": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DecisionSetSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Independently tokenized typed sets with a real label/attention workflow."
         },
         "spoken_instructions": {
           "description": "Encoded audio endpoint for a spoken question (decision v3).",
@@ -2304,7 +2555,6 @@
         }
       },
       "required": [
-        "prompt_template",
         "max_options",
         "variants",
         "choice_confidence",
@@ -3632,6 +3882,13 @@
         }
       ]
     },
+    "PackedSpokenPolicy": {
+      "enum": [
+        "reject",
+        "independent"
+      ],
+      "type": "string"
+    },
     "PaddedDimension": {
       "additionalProperties": false,
       "description": "One padded dimension of a value and the companion that bounds it.\n\nThe dimension is named by its shape symbol rather than by an axis index. The\nsame extent sits at different positions in different values — `patches` is\naxis 1 of the pixel tensor and axis 0 of a pooled one — and an index would\nname whichever the author happened to be looking at.\n\nPadding is always appended: the real entries of a padded dimension form a\nprefix. That is what lets one integer per enclosing entry say everything a\nfull boolean mask would say, and it is a rule rather than a convention\nbecause left padding would shift every position-dependent computation and an\ninterior hole cannot be expressed by a length at all.",
@@ -4079,8 +4336,20 @@
           ]
         },
         "prompt_template": {
+          "default": "",
           "description": "Jinja context: operation, text, call_id and the complete session settings.",
           "type": "string"
+        },
+        "text_framing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RealtimeTextFraming"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Text framing required by a declared channel protocol. No text guessing."
         },
         "voices": {
           "$ref": "#/$defs/RealtimeSelections",
@@ -4091,13 +4360,27 @@
       },
       "required": [
         "default_mode",
-        "prompt_template",
         "modes",
         "input_sample_rate_hz",
         "input_frame_samples",
         "inputs"
       ],
       "type": "object"
+    },
+    "RealtimeTextFraming": {
+      "description": "Source of the assistant-channel prefix for native realtime text output.",
+      "oneOf": [
+        {
+          "const": "complete_document",
+          "description": "Every generated response contains its actual assistant opener.",
+          "type": "string"
+        },
+        {
+          "const": "response_prompt",
+          "description": "The exact rendered response_start prompt seeds the generated suffix.",
+          "type": "string"
+        }
+      ]
     },
     "RerankingSpec": {
       "additionalProperties": false,
@@ -7138,6 +7421,11 @@
             "$ref": "#/$defs/WorkflowStep"
           },
           "type": "array"
+        },
+        "storage_policy": {
+          "$ref": "#/$defs/WorkflowStoragePolicy",
+          "default": "reusable",
+          "description": "Explicit storage lifetime required by private tensor-only invocations."
         }
       },
       "required": [
@@ -7424,6 +7712,22 @@
             "mode"
           ],
           "type": "object"
+        }
+      ]
+    },
+    "WorkflowStoragePolicy": {
+      "description": "Storage capability selected independently of the task/model identity.",
+      "oneOf": [
+        {
+          "enum": [
+            "reusable"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "private_host",
+          "description": "Synchronous Host-only tensor workspace with original-owner restoration.",
+          "type": "string"
         }
       ]
     }

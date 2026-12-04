@@ -2288,7 +2288,7 @@ mod tests {
     #[test]
     fn backing_owner_keeps_foreign_guard_when_raw_transfer_is_refused() {
         struct ForeignBytes {
-            bytes: Box<[u8; 16]>,
+            bytes: Arc<[u8; 16]>,
             drops: Arc<AtomicUsize>,
         }
         impl Drop for ForeignBytes {
@@ -2297,14 +2297,18 @@ mod tests {
             }
         }
         let drops = Arc::new(AtomicUsize::new(0));
-        let mut foreign = ForeignBytes {
-            bytes: Box::new([7; 16]),
+        let foreign = ForeignBytes {
+            bytes: Arc::new([7; 16]),
             drops: drops.clone(),
         };
-        let pointer = foreign.bytes.as_mut_ptr();
+        // Moving a Box owner after borrowing its contents would invalidate that
+        // Unique-derived pointer. Arc keeps a stable shared allocation while
+        // the guard itself moves; the borrowed buffer is strictly read-only.
+        let pointer = Arc::as_ptr(&foreign.bytes).cast::<u8>();
         // SAFETY: the guard owns the exact allocation until the backing owner drops.
-        let buffer =
-            unsafe { DeviceBuffer::from_borrowed_parts(pointer.cast(), DeviceId::cpu(), 16, 1) };
+        let buffer = unsafe {
+            DeviceBuffer::from_borrowed_parts(pointer.cast_mut().cast(), DeviceId::cpu(), 16, 1)
+        };
         let shared =
             TensorBackingOwner::with_guard(cpu_allocator(), buffer, Some(Box::new(foreign)));
         let owner = Arc::try_unwrap(shared).unwrap();
