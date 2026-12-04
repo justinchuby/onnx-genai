@@ -393,6 +393,8 @@ jobs:
         run: |
           packages="$(python .github/scripts/workspace_test_packages.py cargo-args offline-linux)"
           test -n "$packages" || { echo "::error::lane 'offline-linux' resolved to an empty package set"; exit 1; }
+          plugin_path="$(python .github/scripts/test_with_cpu_plugin_artifact.py --locked $packages)"
+          export NXRT_CPU_PLUGIN_PATH="$plugin_path"
           cargo test --locked $packages
       - name: Clippy Linux offline crates
         shell: bash
@@ -630,6 +632,8 @@ jobs:
       # all non-maintained primaries. No global cap/allow is introduced.
       - name: Test maintained-source lint rejection boundaries
         run: python -m unittest discover -s .github/scripts -p test_maintained_lint.py
+      - name: Test same-scope CPU plugin artifact selection
+        run: python -m unittest discover -s .github/scripts -p test_test_with_cpu_plugin_artifact.py
       - name: Test offline tokenizer fixture setup controls
         run: python -m unittest discover -s .github/scripts -p test_prepare_tokenizer_test_fixtures.py
       - name: Check maintained template source and distribution policies
