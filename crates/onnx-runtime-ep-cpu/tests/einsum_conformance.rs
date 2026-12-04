@@ -165,9 +165,14 @@ impl BackendAdapter for CpuAdapter {
             "equation".into(),
             Attribute::String(request.case.equation.as_bytes().to_vec()),
         );
-        let kernel = EinsumFactory::with_execution_mode(CpuMemoryResources::default(), mode)
-            .create(&node, &request.case.input_shapes)
-            .map_err(|error| AdapterError(error.to_string()))?;
+        let kernel = EinsumFactory::with_execution_mode(
+            CpuMemoryResources::default(),
+            mode,
+            onnx_runtime_ep_cpu::CpuBackend::from_env()
+                .map_err(|error| AdapterError(error.to_string()))?,
+        )
+        .create(&node, &request.case.input_shapes)
+        .map_err(|error| AdapterError(error.to_string()))?;
         let inputs = request
             .inputs
             .iter()

@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn bfloat16_admission_starts_at_opset_28() {
-        let provider = crate::provider::CpuExecutionProvider::new();
+        let provider = crate::provider::CpuExecutionProvider::new().unwrap();
         let node = Node::new(
             onnx_runtime_ir::NodeId(0),
             "Unique",

@@ -296,7 +296,7 @@ fn run_cpu(
     outputs: &[(DataType, Vec<usize>)],
     attrs: &[(&str, Attribute)],
 ) -> Vec<Vec<u8>> {
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let (graph, node_id) = build_graph(op, opset, inputs, outputs, attrs);
     let model = Model::new(&graph);
     let concrete_shapes = inputs
@@ -989,7 +989,10 @@ fn mod_28_matches_onnx_values() {
     );
     let shapes = [static_shape([1]), static_shape([1])];
     let dtypes = [DataType::Float32; 2];
-    for provider in [&ep as &dyn ExecutionProvider, &CpuExecutionProvider::new()] {
+    for provider in [
+        &ep as &dyn ExecutionProvider,
+        &CpuExecutionProvider::new().unwrap(),
+    ] {
         let legacy = provider.supports_op(&node, 27, &shapes, &dtypes, &[]);
         assert!(legacy.reason().unwrap().contains("fmod=0"));
         assert!(

@@ -314,9 +314,12 @@ fn kernel_with_mode(case: &Case, mode: &str) -> (PreparedKernel, Duration) {
         Attribute::String(case.equation.as_bytes().to_vec()),
     );
     let start = Instant::now();
-    let kernel = EinsumFactory::default()
-        .create(&node, &case.input_shapes)
-        .expect("Einsum kernel construction must succeed");
+    let kernel = EinsumFactory::new(
+        Default::default(),
+        onnx_runtime_ep_cpu::CpuBackend::from_env().expect("resolve CPU GEMM backend"),
+    )
+    .create(&node, &case.input_shapes)
+    .expect("Einsum kernel construction must succeed");
     let elapsed = start.elapsed();
     drop(guard);
     (PreparedKernel::new(kernel, case), elapsed)

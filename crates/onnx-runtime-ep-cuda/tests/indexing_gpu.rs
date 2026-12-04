@@ -505,7 +505,7 @@ fn run_cpu(
     outputs: &[(DataType, Vec<usize>)],
     attrs: &[(&str, Attribute)],
 ) -> Vec<Vec<u8>> {
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let (graph, node_id) = graph(op, opset, inputs, outputs, attrs);
     let model = Model::new(&graph);
     let concrete_shapes = inputs
@@ -1303,7 +1303,7 @@ fn scatter_opset29_half_mean_rounds_directly() {
 #[cfg_attr(not(feature = "gpu-tests"), ignore = "requires a CUDA device")]
 #[test]
 fn scatter_opset29_claims_admit_mean_and_new_nd_index_type_only_since_29() {
-    let cpu = CpuExecutionProvider::new();
+    let cpu = CpuExecutionProvider::new().unwrap();
     let cuda = CudaExecutionProvider::new_default().unwrap();
     for op in ["ScatterND", "ScatterElements", "GatherND"] {
         let is_gather = op == "GatherND";

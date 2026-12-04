@@ -69,6 +69,7 @@ fn run_f32(
         .collect();
 
     CpuExecutionProvider::new()
+        .unwrap()
         .get_kernel(node, input_shapes, node.version.unwrap_or(1) as u64)
         .expect("Qwen3.5 kernel should be registered")
         .execute(&inputs, &mut outputs)
@@ -132,6 +133,7 @@ fn run_u16(
         .collect();
 
     CpuExecutionProvider::new()
+        .unwrap()
         .get_kernel(node, input_shapes, 1)
         .expect("Qwen3.5 kernel should be registered")
         .execute(&inputs, &mut outputs)

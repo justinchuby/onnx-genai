@@ -159,7 +159,7 @@ struct HostDownloadCountingEp {
 
 impl HostDownloadCountingEp {
     fn new(host_downloads: Arc<AtomicUsize>) -> Self {
-        let mut cpu = CpuExecutionProvider::new();
+        let mut cpu = CpuExecutionProvider::new().unwrap();
         cpu.initialize(&EpConfig::default()).unwrap();
         Self {
             cpu,
@@ -1425,7 +1425,7 @@ fn eye_like_22_native_cpu_matches_onnx_reference() {
 
 #[test]
 fn eye_like_22_cpu_claim_gates_input_and_output_bf16_independently() {
-    let cpu = CpuExecutionProvider::default();
+    let cpu = CpuExecutionProvider::new().unwrap();
     let mut node = Node::new(
         NodeId(0),
         "EyeLike",

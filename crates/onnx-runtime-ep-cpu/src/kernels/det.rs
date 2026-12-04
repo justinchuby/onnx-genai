@@ -148,7 +148,7 @@ mod tests {
     }
 
     fn execute(input: &Owned, dtype: DataType, shape: &[usize], opset: u64) -> Owned {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let view = input.view();
         let claim = ep.supports_op(
             &node(),
@@ -206,7 +206,7 @@ mod tests {
     #[test]
     fn native_det_cpu_rejects_bad_schema_and_views() {
         use DataType::*;
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         for (opset, dtype, shape, reason) in [
             (10, Float32, vec![2, 2], "since opset 11"),
             (21, BFloat16, vec![2, 2], "requires opset 22"),

@@ -45,7 +45,7 @@ struct AcceleratorEp {
 
 impl AcceleratorEp {
     fn new(allowed: Vec<&'static str>) -> Self {
-        let mut inner = CpuExecutionProvider::new();
+        let mut inner = CpuExecutionProvider::new().unwrap();
         inner.initialize(&EpConfig::default()).unwrap();
         Self {
             inner,
@@ -280,7 +280,7 @@ impl ExecutionProvider for AsyncAcceleratorEp {
 }
 
 fn cpu_slot(ep: u32) -> ProviderPlacement {
-    let mut inner = CpuExecutionProvider::new();
+    let mut inner = CpuExecutionProvider::new().unwrap();
     inner.initialize(&EpConfig::default()).unwrap();
     ProviderPlacement {
         ep: EpId(ep),

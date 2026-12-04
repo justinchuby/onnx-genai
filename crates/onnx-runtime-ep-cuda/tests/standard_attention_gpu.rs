@@ -683,6 +683,7 @@ fn run_cpu_opt(
     }
     let model = Model::new(&graph);
     let kernel = CpuExecutionProvider::new()
+        .unwrap()
         .get_kernel(model.graph.node(node_id), &[], opset)
         .unwrap();
 

@@ -87,7 +87,7 @@ pub struct EagerContext {
 /// retirement contract before it may enter this execution path.
 fn detect_available_eps() -> Result<Vec<SynchronousProvider>> {
     // DEFERRED (EAGER.md §4.3 / §2.2): GPU/CUDA EP discovery + auto-transfer.
-    let mut cpu = CpuExecutionProvider::new();
+    let mut cpu = CpuExecutionProvider::new()?;
     cpu.initialize(&EpConfig::default())?;
     Ok(vec![SynchronousProvider::cpu(cpu)])
 }

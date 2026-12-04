@@ -37,7 +37,7 @@ fn deform_conv_release_latency() {
     use onnx_runtime_ep_cpu::CpuExecutionProvider;
     use onnx_runtime_ir::{Node, NodeId, ValueId, compute_contiguous_strides};
 
-    let cpu = CpuExecutionProvider::new();
+    let cpu = CpuExecutionProvider::new().unwrap();
     let cuda = require_cuda();
     let rt = cuda.runtime();
     for (side, ic, oc, groups, offset_groups) in [

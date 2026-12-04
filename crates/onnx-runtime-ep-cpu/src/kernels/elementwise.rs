@@ -1091,8 +1091,8 @@ mod tests {
             vec![Some(ValueId(0)), Some(ValueId(1))],
             vec![ValueId(2)],
         );
-        let ort = crate::CpuExecutionProvider::for_ort_plugin();
-        let native = crate::CpuExecutionProvider::new();
+        let ort = crate::CpuExecutionProvider::for_ort_plugin().unwrap();
+        let native = crate::CpuExecutionProvider::new().unwrap();
         let shapes = [static_shape([1]), static_shape([1])];
         let dtypes = [DataType::Float32; 2];
         let a = Owned::f32(&[1], &[-5.5]);

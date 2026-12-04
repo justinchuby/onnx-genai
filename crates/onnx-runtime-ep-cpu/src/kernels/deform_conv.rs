@@ -4,16 +4,16 @@ use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, Ten
 use onnx_runtime_ir::deform_conv::{Attributes, Geometry, validate_types};
 use onnx_runtime_ir::{DataType, Node};
 
-use crate::backend::CpuBackend;
 use crate::dtype::{to_dense, to_dense_f32_widen, write_dense, write_dense_f32_narrow};
 
 const OP: &str = "DeformConv";
 #[path = "deform_conv_workspace.rs"]
 mod workspace;
 
-pub struct Factory(pub u64);
+pub struct Factory(pub u64, pub crate::backend::CpuBackend);
 
 struct DeformConv {
+    backend: crate::backend::CpuBackend,
     attrs: Attributes,
     version: u64,
 }
@@ -37,6 +37,7 @@ impl KernelFactory for Factory {
 
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(DeformConv {
+            backend: self.1,
             attrs: Attributes::parse(node).map_err(fail)?,
             version: self.0,
         }))
@@ -75,7 +76,7 @@ impl DeformConv {
             unreachable!("geometry checks required inputs");
         };
         if x.dtype == DataType::Float64 {
-            let plan = workspace::Plan::<f64>::new(&g)?;
+            let plan = workspace::Plan::<f64>::new(&g, self.backend)?;
             let mut bound = unsafe { plan.bind(workspace) }?;
             let x = to_dense::<f64>(x)?;
             let w = to_dense::<f64>(w)?;
@@ -93,7 +94,7 @@ impl DeformConv {
             )?;
             write_dense(&mut outputs[0], bound.output())
         } else {
-            let plan = workspace::Plan::<f32>::new(&g)?;
+            let plan = workspace::Plan::<f32>::new(&g, self.backend)?;
             let mut bound = unsafe { plan.bind(workspace) }?;
             let load = |v| to_dense_f32_widen(OP, v);
             let x = load(x)?;
@@ -129,9 +130,9 @@ impl Kernel for DeformConv {
             .resolve(slots.map(|v| v.map(|v| v.shape)))
             .map_err(fail)?;
         let req = if slots[0].is_some_and(|v| v.dtype == DataType::Float64) {
-            workspace::Plan::<f64>::new(&g)?.requirement()
+            workspace::Plan::<f64>::new(&g, self.backend)?.requirement()
         } else {
-            workspace::Plan::<f32>::new(&g)?.requirement()
+            workspace::Plan::<f32>::new(&g, self.backend)?.requirement()
         };
         Ok(onnx_runtime_ep_api::WorkspacePreparation::Ready(req))
     }
@@ -141,7 +142,7 @@ impl Kernel for DeformConv {
         outputs: &mut [TensorMut],
         kernel_execution_context: onnx_runtime_ep_api::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
-let workspace = kernel_execution_context.workspace();
+        let workspace = kernel_execution_context.workspace();
 
         self.execute_bound(inputs, outputs, workspace)
     }
@@ -155,7 +156,12 @@ trait Number:
 {
     fn from_f64(x: f64) -> Self;
     type Phase;
-    fn phase(m: usize, k: usize, n: usize) -> Result<Self::Phase>;
+    fn phase(
+        m: usize,
+        k: usize,
+        n: usize,
+        backend: crate::backend::CpuBackend,
+    ) -> Result<Self::Phase>;
     fn region(phase: &Self::Phase) -> std::alloc::Layout;
     fn multiply(
         phase: &Self::Phase,
@@ -171,12 +177,17 @@ impl Number for f32 {
         x as f32
     }
     type Phase = Option<super::matmul::dense_workspace::Plan>;
-    fn phase(m: usize, k: usize, n: usize) -> Result<Self::Phase> {
+    fn phase(
+        m: usize,
+        k: usize,
+        n: usize,
+        backend: crate::backend::CpuBackend,
+    ) -> Result<Self::Phase> {
         if m <= 1 || k == 0 || n == 0 {
             return Ok(None);
         }
         super::matmul::dense_workspace::Plan::tiered(
-            CpuBackend::auto_detect(),
+            backend,
             m,
             k,
             n,
@@ -210,7 +221,12 @@ impl Number for f64 {
         x
     }
     type Phase = [usize; 2];
-    fn phase(_: usize, k: usize, n: usize) -> Result<Self::Phase> {
+    fn phase(
+        _: usize,
+        k: usize,
+        n: usize,
+        _backend: crate::backend::CpuBackend,
+    ) -> Result<Self::Phase> {
         Ok([k, n])
     }
     fn region(_: &Self::Phase) -> std::alloc::Layout {

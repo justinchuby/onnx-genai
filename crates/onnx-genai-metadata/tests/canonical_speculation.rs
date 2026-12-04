@@ -372,6 +372,27 @@ fn mtp_conditioning_requires_one_explicit_cold_reset_seed_owner() {
     use onnx_genai_metadata::MtpProposalState;
     let explicit = accepted_conditioning_contract();
     validate_metadata(&explicit).expect("one conditioning owner with explicit seed event is complete metadata; execution gate remains separate");
+    let mut wrong_owner = explicit.clone();
+    let SpeculativeProposalExecution::Mtp {
+        state:
+            MtpProposalState::AcceptedPrefix {
+                conditioning: Some(conditioning),
+                ..
+            },
+        ..
+    } = &mut wrong_owner.speculative.as_mut().unwrap().proposal_execution
+    else {
+        panic!("explicit conditioning fixture")
+    };
+    conditioning.state = "mtp_cache.key".into();
+    let errors = validate_metadata(&wrong_owner)
+        .expect_err("a real unrelated KV cell must not replace the target-hidden recurrence owner");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("unique recurrent owner of target_hidden_input")),
+        "{errors:#?}"
+    );
     let mut absent = explicit.clone();
     let SpeculativeProposalExecution::Mtp {
         state: MtpProposalState::AcceptedPrefix { conditioning, .. },

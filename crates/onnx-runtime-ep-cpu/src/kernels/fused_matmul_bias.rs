@@ -33,21 +33,35 @@ use crate::dtype::{round_projection_boundary, to_dense_f32_widen};
 /// f32 `MatMul(A, B) + bias` kernel with initializer-only MatMul prepacking.
 #[derive(Default)]
 pub struct FusedMatMulBiasKernel {
+    backend: crate::backend::CpuBackend,
     prepack: MatMulPrepack,
+}
+
+impl FusedMatMulBiasKernel {
+    pub fn new(resources: crate::CpuMemoryResources, backend: crate::backend::CpuBackend) -> Self {
+        Self {
+            prepack: MatMulPrepack::new(resources),
+            backend,
+        }
+    }
 }
 
 /// Factory for [`FusedMatMulBiasKernel`] (no attributes).
 pub struct FusedMatMulBiasFactory {
+    backend: crate::backend::CpuBackend,
     resources: crate::CpuMemoryResources,
 }
 impl FusedMatMulBiasFactory {
-    pub fn new(resources: crate::CpuMemoryResources) -> Self {
-        Self { resources }
+    pub fn new(resources: crate::CpuMemoryResources, backend: crate::backend::CpuBackend) -> Self {
+        Self { backend, resources }
     }
 }
 impl Default for FusedMatMulBiasFactory {
     fn default() -> Self {
-        Self::new(crate::CpuMemoryResources::default())
+        Self::new(
+            crate::CpuMemoryResources::default(),
+            crate::backend::CpuBackend::detect(),
+        )
     }
 }
 
@@ -63,6 +77,7 @@ impl KernelFactory for FusedMatMulBiasFactory {
 
     fn create(&self, _node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(FusedMatMulBiasKernel {
+            backend: self.backend,
             prepack: MatMulPrepack::new(self.resources.clone()),
         }))
     }
@@ -147,7 +162,7 @@ impl FusedMatMulBiasKernel {
             &inputs[0],
             &inputs[1],
             &geom,
-            crate::backend::CpuBackend::auto_detect(),
+            self.backend,
             DecodeRoutes::MatricesOnly,
             false,
             Self::direct_output_is_eligible(inputs, outputs),
@@ -208,7 +223,7 @@ impl FusedMatMulBiasKernel {
                 }
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 if !decoded
-                    && CpuBackend::auto_detect() == CpuBackend::Accelerate
+                    && self.backend == CpuBackend::Accelerate
                     && inputs[1].dtype == onnx_runtime_ir::DataType::Float16
                     && inputs[0].shape.len() >= 2
                     && inputs[1].shape.len() == 2
@@ -259,6 +274,7 @@ impl FusedMatMulBiasKernel {
                             &self.prepack,
                             out,
                             execution,
+                            self.backend,
                         )?;
                     } else {
                         matmul_projection_into(
@@ -267,6 +283,7 @@ impl FusedMatMulBiasKernel {
                             &self.prepack,
                             out,
                             execution,
+                            self.backend,
                         )?;
                     }
                 }

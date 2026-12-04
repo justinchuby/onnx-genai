@@ -720,7 +720,7 @@ mod tests {
 
     #[test]
     fn text_descriptors_are_native_only_by_slot_dtype_property() {
-        let (_, descriptors) = crate::kernels::build_cpu_registry_with_descriptors();
+        let (_, descriptors) = crate::kernels::build_cpu_registry_with_descriptors().unwrap();
         let native_only: Vec<&str> = descriptors
             .iter()
             .filter(|descriptor| !descriptor.supports_raw_tensor_abi)

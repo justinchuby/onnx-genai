@@ -48,7 +48,7 @@ fn matmul_golden(dtype: FloatDType, tolerance: f32) {
     let a = Tensor::floats(dtype, &[2, 3], &[1.0, 2.0, 3.0, -1.0, 0.5, 2.0]);
     let b = Tensor::floats(dtype, &[3, 2], &[2.0, -1.0, 0.0, 3.0, 4.0, 0.5]);
     let mut output = Tensor::zeros(dtype, &[2, 2]);
-    let provider = CpuExecutionProvider::new();
+    let provider = CpuExecutionProvider::new().unwrap();
     let inputs = [a.view(), b.view()];
     let mut prepared = PreparedKernel::new(
         &provider,

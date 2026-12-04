@@ -91,8 +91,11 @@ pub(crate) fn copy_storage_elements(
 pub(crate) fn shared_cpu_ep() -> Arc<CpuExecutionProvider> {
     static EP: OnceLock<Arc<CpuExecutionProvider>> = OnceLock::new();
     EP.get_or_init(|| {
-        let mut ep = CpuExecutionProvider::new();
-        // Pure-Rust CPU EP: `initialize` only flips a flag and never fails.
+        let mut ep = CpuExecutionProvider::with_resources_and_backend(
+            Default::default(),
+            onnx_runtime_ep_cpu::CpuBackend::detect(),
+        );
+        // This allocation-only provider uses explicit host detection, not process overrides.
         let _ = ep.initialize(&Default::default());
         Arc::new(ep)
     })

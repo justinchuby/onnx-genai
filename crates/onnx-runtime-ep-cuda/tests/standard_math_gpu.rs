@@ -211,7 +211,7 @@ fn check(ep: Option<&CudaExecutionProvider>) {
 #[test]
 fn standard_math_cuda_reference_values() {
     let ep = require_cuda();
-    check_claims(&CpuExecutionProvider::new());
+    check_claims(&CpuExecutionProvider::new().unwrap());
     check(None);
     check_claims(&ep);
     check(Some(&ep));

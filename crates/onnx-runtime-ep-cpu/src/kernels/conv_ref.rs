@@ -52,9 +52,22 @@ enum AutoPad {
     Valid,
 }
 
-pub struct ConvFactory;
+pub struct ConvFactory {
+    backend: crate::backend::CpuBackend,
+}
+impl ConvFactory {
+    pub fn new(backend: crate::backend::CpuBackend) -> Self {
+        Self { backend }
+    }
+}
+impl Default for ConvFactory {
+    fn default() -> Self {
+        Self::new(crate::backend::CpuBackend::detect())
+    }
+}
 
 pub struct ConvKernel {
+    backend: crate::backend::CpuBackend,
     x_shape: Vec<usize>,
     w_shape: Vec<usize>,
     output_shape: Vec<usize>,
@@ -278,6 +291,7 @@ impl KernelFactory for ConvFactory {
             }
         };
         Ok(Box::new(ConvKernel {
+            backend: self.backend,
             x_shape: x_shape.clone(),
             w_shape: w_shape.clone(),
             output_shape,
@@ -1307,7 +1321,8 @@ impl GemmFixture {
             dilations: dilations.try_into().unwrap(),
             pads: pads.try_into().unwrap(),
         };
-        let plan = workspace::GemmPlan::new(&g, group)?;
+        let plan =
+            workspace::GemmPlan::new(&g, group, crate::backend::CpuBackend::from_env().unwrap())?;
         let backing = vec![0u128; (plan.requirement().capacity.preferred() as usize).div_ceil(16)];
         Ok(Self { plan, backing })
     }
@@ -1372,7 +1387,7 @@ mod tests {
         for (name, value) in attributes {
             node.attributes.insert((*name).into(), value.clone());
         }
-        let kernel = ConvFactory
+        let kernel = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
             .create(&node, &[x_shape.to_vec(), w_shape.to_vec()])
             .unwrap();
         let x = Owned::f32(x_shape, x);
@@ -1686,7 +1701,7 @@ mod tests {
     #[test]
     fn conv_bfloat16_widens_and_narrows() {
         let node = Node::new(NodeId(0), OP, vec![], vec![]);
-        let kernel = ConvFactory
+        let kernel = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
             .create(&node, &[vec![1, 1, 2, 2], vec![1, 1, 1, 1]])
             .unwrap();
         let x = Owned::bf16(&[1, 1, 2, 2], &[1., 2., 3., 4.]);
@@ -1966,7 +1981,7 @@ mod tests {
             (vec![1, 2, 3, 4, 5], vec![3, 2, 1, 1, 1]),
             (vec![1, 2, 3], vec![3, 2, 1, 1]),
         ] {
-            let error = ConvFactory
+            let error = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
                 .create(&node, &[x.clone(), w.clone()])
                 .err()
                 .expect("unsupported logical ranks must fail at the factory")
@@ -1989,7 +2004,7 @@ mod tests {
             .insert("dilations".into(), Attribute::Ints(vec![3]));
         node.attributes
             .insert("pads".into(), Attribute::Ints(vec![1, 2]));
-        let kernel = ConvFactory
+        let kernel = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
             .create(&node, &[vec![2, 6, 9], vec![4, 3, 3]])
             .unwrap();
         let kernel = kernel
@@ -2012,7 +2027,7 @@ mod tests {
             .insert("dilations".into(), Attribute::Ints(vec![2, 2]));
         node.attributes
             .insert("pads".into(), Attribute::Ints(vec![1, 0, 2, 3]));
-        let kernel = ConvFactory
+        let kernel = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
             .create(&node, &[vec![1, 6, 7, 9], vec![4, 3, 2, 3]])
             .unwrap();
         let kernel = kernel
@@ -2932,7 +2947,7 @@ mod tests {
         let mut node = Node::new(NodeId(0), OP, vec![], vec![]);
         node.attributes
             .insert("activation".into(), Attribute::String(b"Relu".to_vec()));
-        let kernel = ConvFactory
+        let kernel = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
             .create(&node, &[x_shape.to_vec(), w_shape.to_vec()])
             .unwrap();
         let x_owned = Owned::f32(&x_shape, &x);

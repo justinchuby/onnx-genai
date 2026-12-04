@@ -341,6 +341,7 @@ mod tests {
         let allocator = Arc::new(Allocator::default());
         let provider = EpHandle::Shared(Arc::new(Mutex::new(Box::new(
             onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin()
+                .unwrap()
                 .with_memory(allocator.clone())
                 .unwrap(),
         ))));

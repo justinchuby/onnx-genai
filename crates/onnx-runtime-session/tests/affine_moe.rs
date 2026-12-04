@@ -968,6 +968,7 @@ mod softmax_first {
                     .unwrap();
                     let mut cpu =
                         onnx_runtime_ep_cpu::CpuExecutionProvider::with_resources(resources)
+                            .unwrap()
                             .with_graph_compiler(probe.clone());
                     cpu.initialize(&EpConfig::default()).unwrap();
                     assert!(
@@ -1077,7 +1078,7 @@ mod softmax_first {
     #[test]
     fn native_moe_if_claim_declines_missing_bodies_and_unsupported_leaf() {
         use onnx_runtime_ep_api::{EpConfig, ExecutionProvider, GraphKernelCompiler};
-        let mut cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::new();
+        let mut cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::new().unwrap();
         cpu.initialize(&EpConfig::default()).unwrap();
         let compiler = onnx_runtime_session::NativeGraphCompiler::default();
         for missing in [false, true] {

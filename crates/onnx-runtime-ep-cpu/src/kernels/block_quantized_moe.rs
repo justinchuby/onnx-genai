@@ -1763,6 +1763,7 @@ mod tests {
         }
         let (graph, node) = model_node(&shapes, attrs);
         let kernel = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(
                 graph.node(node),
                 &shapes
@@ -2006,6 +2007,7 @@ mod tests {
         ];
         let (graph, node) = model_node(&shapes, &attrs("identity", 1, true, 0));
         let kernel = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(graph.node(node), &[], 1)
             .unwrap();
         let metadata: Vec<_> = shapes
@@ -2346,6 +2348,7 @@ mod tests {
         ];
         let (graph, node) = model_node(&shapes, &attrs("identity", 1, false, 0));
         let kernel = CpuExecutionProvider::new()
+            .unwrap()
             .get_kernel(graph.node(node), &[], 1)
             .unwrap();
         let mut metadata: Vec<_> = shapes
@@ -2847,7 +2850,8 @@ mod tests {
                 },
             )
             .unwrap(),
-        );
+        )
+        .unwrap();
         let mut first = provider.get_kernel(graph.node(node), &[], 1).unwrap();
         let mut second = provider.get_kernel(graph.node(node), &[], 1).unwrap();
         first.set_constant_inputs(&[false, false, true, false, true]);
@@ -3587,7 +3591,7 @@ mod tests {
     #[test]
     fn block_quantized_moe_claim_gate_accepts_valid_and_omitted_optionals() {
         let (graph, node, shapes, dtypes) = claim_fixture();
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         assert!(
             ep.supports_op(graph.node(node), 1, &shapes, &dtypes, &[])
                 .is_supported()
@@ -3597,7 +3601,7 @@ mod tests {
     #[test]
     fn block_quantized_moe_claim_gate_rejects_bad_dtype_format_and_arity() {
         let (graph, node, shapes, mut dtypes) = claim_fixture();
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         dtypes[2] = DataType::Float32;
         let rejected = ep.supports_op(graph.node(node), 1, &shapes, &dtypes, &[]);
         assert!(rejected.reason().unwrap().contains("dtype"));
@@ -3665,7 +3669,7 @@ mod tests {
                     .map_or(DataType::Undefined, |(dtype, _)| *dtype)
             })
             .collect::<Vec<_>>();
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
 
         shapes[3][1] = H.saturating_add(1).into();
         let rejected = ep.supports_op(graph.node(node), 1, &shapes, &dtypes, &[]);

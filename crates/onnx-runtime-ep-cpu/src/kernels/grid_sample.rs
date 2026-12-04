@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn registry_gates_volumetric_input_to_opset20() {
-        let registry = build_cpu_registry();
+        let registry = build_cpu_registry().unwrap();
         let node = Node::new(NodeId(0), "GridSample", vec![], vec![]);
         let input_2d = Owned::f32(&[1, 1, 1, 1], &[1.]);
         let grid_2d = Owned::f32(&[1, 1, 1, 2], &[0., 0.]);

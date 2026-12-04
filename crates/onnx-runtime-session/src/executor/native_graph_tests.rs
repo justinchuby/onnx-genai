@@ -7,6 +7,7 @@ use onnx_runtime_ir::{TensorData, static_shape};
 
 fn provider(weights: Arc<WeightStore>) -> Arc<CpuExecutionProvider> {
     let mut provider = CpuExecutionProvider::new()
+        .unwrap()
         .with_graph_compiler(Arc::new(NativeGraphCompiler::new(weights)));
     provider.initialize(&EpConfig::default()).unwrap();
     Arc::new(provider)
@@ -425,6 +426,7 @@ fn scoped_capture_bank_needs_no_cold_or_warm_staging_and_forgets_addresses() {
     }
     let allocations = Arc::new(Allocations::default());
     let mut ep = CpuExecutionProvider::new()
+        .unwrap()
         .with_memory(allocations.clone())
         .unwrap()
         .with_graph_compiler(Arc::new(NativeGraphCompiler::default()));
@@ -641,6 +643,7 @@ fn native_output_retains_the_admitted_tensor_instead_of_copying_its_payload() {
     }
     let allocations = Arc::new(Allocations::default());
     let mut ep = CpuExecutionProvider::new()
+        .unwrap()
         .with_memory(allocations.clone())
         .unwrap()
         .with_graph_compiler(Arc::new(NativeGraphCompiler::default()));
@@ -1110,7 +1113,7 @@ fn tensor_body_compilation_rejects_invalid_regions_and_missing_compilers() {
         unsupported.contains("UnsupportedExpertBody") && unsupported.contains("opset 24"),
         "{unsupported}"
     );
-    let cpu = CpuExecutionProvider::new();
+    let cpu = CpuExecutionProvider::new().unwrap();
     let unsupported = match cpu.get_tensor_body_kernel(TensorBodyRequest {
         initializer_resolver: None,
         execution_resources: None,

@@ -87,7 +87,8 @@ pub const ORT_API_VERSION_SUPPORTED: u32 = ort::ORT_API_VERSION;
 /// use onnx_runtime_ep_cpu::CpuExecutionProvider;
 /// use onnx_runtime_ep_plugin::export_ep_factories;
 ///
-/// export_ep_factories!(|| CpuExecutionProvider::new());
+/// export_ep_factories!(|| CpuExecutionProvider::with_resources_and_backend(
+///     Default::default(), onnx_runtime_ep_cpu::CpuBackend::detect()));
 /// ```
 ///
 /// This expands to `CreateEpFactories` and `ReleaseEpFactory` symbols. The

@@ -1928,7 +1928,7 @@ mod tests {
             .iter()
             .map(|input| input.map_or(DataType::Undefined, |value| graph.value(value).dtype))
             .collect::<Vec<_>>();
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         assert!(
             ep.supports_op(node, 1, &shapes, &dtypes, &[])
                 .is_supported()

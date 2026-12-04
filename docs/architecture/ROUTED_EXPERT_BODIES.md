@@ -116,6 +116,38 @@ Use a plugin built against the configured ORT ABI and an environment with access
 to the real Apple GPU. A missing library/device is an explicit test failure, not
 a skipped numerical comparison or CPU fallback.
 
+## Certified source-view import reuse
+
+The separate opt-in source-import test supplies real `WeightStore` mappings and
+an initializer-source catalog to one factory-built routed kernel. It places
+expert 1 on MLX and varies its group size across three, two and one rows.
+Distinct packed weights, scales and zero points distinguish banks, experts and
+generations; ordinary mutable banks, a second offset and a separate mapping
+owner are checked against the unfused graph. Weak references tied to the
+actual mapped files observe retention after Store/catalog drop and release
+with the last cached kernel owner. The existing operation-wide scopes are
+reused; this adds no per-expert admission.
+
+Use a resource-enabled MLX build with structured `mlx.immutable_import` events
+([MLX EP #174](https://github.com/onnxruntime/onnxruntime-ep-mlx/pull/174)) and a
+fresh trace path:
+
+```sh
+NXRT_MLX_PLUGIN_PATH=/path/to/libonnxruntime_mlx_ep.dylib \
+ONNXRUNTIME_EP_MLX_TRACE=/tmp/fresh-expert-imports.json \
+  cargo test -p onnx-runtime-session --lib \
+  executor::native_graph_tests::expert_dispatch_fixture::source_import_tests::placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners \
+  -- --ignored --exact --test-threads=1
+```
+
+On M1 Max, nine real MLX general-path computes/evals passed. The trace contained
+18 unique imported source views across two mapping owners and three owner/offset
+sets, totaling 16,416 bytes; every expected key occurred once. This establishes
+source-view reuse and mapping lifetime for this placed expert in one resource
+context. It does not establish quantized derived-weight materialization reuse,
+full Session mapped-model source hookup, multi-expert residency, asynchronous
+overlap, paging, process RSS or a latency improvement.
+
 ## Softmax-first consumed routes
 
 The native CPU SoftmaxFirst pattern exposes a `RoutedProgram` over the same

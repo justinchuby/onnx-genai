@@ -342,6 +342,7 @@ fn real_dense_session_funds_native_or_retains_generic_without_warm_issuer_calls(
                     graph
                 };
                 let probe = CpuExecutionProvider::new()
+                    .unwrap()
                     .get_kernel(&Node::new(NodeId(0), op, vec![], vec![]), &[], 17)
                     .unwrap();
                 let req = probe
@@ -442,6 +443,7 @@ fn native_conv_session_funds_one_matrix_lane_and_reuses_it_without_warm_issuer_c
     let graph = make_graph();
     let node = graph.nodes.values().next().unwrap();
     let probe = CpuExecutionProvider::new()
+        .unwrap()
         .get_kernel(node, &[vec![2, 4, 5, 7], vec![6, 2, 2, 3]], 17)
         .unwrap();
     let req = probe
@@ -549,6 +551,7 @@ fn deform_conv_session_reuses_one_whole_operation_without_warm_issuer_calls() {
     let graph = make_graph();
     let node = graph.nodes.values().next().unwrap();
     let probe = CpuExecutionProvider::new()
+        .unwrap()
         .get_kernel(
             node,
             &[vec![2, 6, 1, 131], vec![4, 3, 1, 1], vec![2, 6, 1, 131]],

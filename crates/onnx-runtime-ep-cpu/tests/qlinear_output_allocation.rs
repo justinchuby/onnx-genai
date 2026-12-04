@@ -47,7 +47,7 @@ fn strided_qlinear_output_uses_the_existing_operation_workspace() {
                 Tensor::u8(&[], &[0]),
             ];
             let inputs = data.each_ref().map(Tensor::view);
-            let provider = CpuExecutionProvider::new();
+            let provider = CpuExecutionProvider::new().unwrap();
             let kernel = provider
                 .get_kernel(
                     &Node::new(NodeId(0), "QLinearMatMul", vec![], vec![]),
@@ -89,7 +89,7 @@ fn broadcast_b_alias_is_preserved_until_all_batches_complete() {
         Tensor::floats(FloatDType::F32, &[], &[1.]),
         Tensor::u8(&[], &[0]),
     ];
-    let provider = CpuExecutionProvider::new();
+    let provider = CpuExecutionProvider::new().unwrap();
     let kernel = provider
         .get_kernel(
             &Node::new(NodeId(0), "QLinearMatMul", vec![], vec![]),

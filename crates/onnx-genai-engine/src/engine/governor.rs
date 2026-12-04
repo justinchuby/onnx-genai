@@ -1703,7 +1703,7 @@ mod tests {
         .unwrap();
         let resources =
             worker.cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(true));
-        let ep = onnx_runtime_ep_cpu::CpuExecutionProvider::with_resources(resources);
+        let ep = onnx_runtime_ep_cpu::CpuExecutionProvider::with_resources(resources).unwrap();
         let workspace = ep
             .allocate_workspace(
                 onnx_runtime_ep_api::CapacityRange::exact(64),

@@ -61,7 +61,7 @@ fn strided_operands_and_typed_quantization_refill_admitted_payload_lanes() {
                     data[4].view(),
                     data[5].view(),
                 ];
-                let provider = CpuExecutionProvider::new();
+                let provider = CpuExecutionProvider::new().unwrap();
                 let kernel = provider
                     .get_kernel(
                         &Node::new(NodeId(0), "QLinearMatMul", vec![], vec![]),
@@ -150,7 +150,7 @@ fn native_avx2_pairs_and_packed_panels_borrow_the_operation_loan() {
                 data[5].view(),
                 data[6].view(),
             ];
-            let provider = CpuExecutionProvider::new();
+            let provider = CpuExecutionProvider::new().unwrap();
             let kernel = provider
                 .get_kernel(
                     &Node::new(NodeId(0), "QLinearMatMul", vec![], vec![]),

@@ -410,7 +410,7 @@ fn registry_reachability_and_claim_declines_are_intentional() {
             .is_supported(),
         "Einsum is introduced in opset 12"
     );
-    let cpu = CpuExecutionProvider::new();
+    let cpu = CpuExecutionProvider::new().unwrap();
     assert!(
         cpu.supports_op(model.graph.node(node), 12, &shapes, &dtypes, &[])
             .is_supported(),

@@ -955,16 +955,16 @@ pub fn is_phase1_op(op_type: &str) -> bool {
 }
 
 macro_rules! register_operator_group {
-    ($function:ident, $feature:literal, |$registry:ident| $body:block) => {
+    ($function:ident, $feature:literal, |$registry:ident, $backend:ident| $body:block) => {
         #[cfg(feature = $feature)]
-        fn $function($registry: &mut OpRegistry) $body
+        fn $function($registry: &mut OpRegistry, $backend: crate::CpuBackend) $body
 
         #[cfg(not(feature = $feature))]
-        fn $function(_: &mut OpRegistry) {}
+        fn $function(_: &mut OpRegistry, _: crate::CpuBackend) {}
     };
 }
 
-register_operator_group!(register_cnn_ops, "ops-cnn", |registry| {
+register_operator_group!(register_cnn_ops, "ops-cnn", |registry, backend| {
     registry.register(
         OpKey::new("GridSample", "", 16),
         onnx_runtime_ep_api::WorkspacePlanning::None,
@@ -1018,7 +1018,7 @@ register_operator_group!(register_cnn_ops, "ops-cnn", |registry| {
         registry.register(
             OpKey::new("DeformConv", "", version),
             onnx_runtime_ep_api::WorkspacePlanning::Metadata,
-            Box::new(deform_conv::Factory(version)),
+            Box::new(deform_conv::Factory(version, backend)),
         );
     }
     for version in [1, 22] {
@@ -1032,12 +1032,12 @@ register_operator_group!(register_cnn_ops, "ops-cnn", |registry| {
         OpKey::new("Conv", "", 1),
         onnx_runtime_ir::conv::SCHEMA_BF16_SINCE_OPSET - 1,
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
-        Box::new(conv::ConvFactory),
+        Box::new(conv::ConvFactory::new(backend)),
     );
     registry.register(
         OpKey::new("Conv", "", onnx_runtime_ir::conv::SCHEMA_BF16_SINCE_OPSET),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
-        Box::new(conv::ConvFactory),
+        Box::new(conv::ConvFactory::new(backend)),
     );
     registry.register(
         OpKey::new("CenterCropPad", "", 18),
@@ -1124,15 +1124,30 @@ register_operator_group!(register_cnn_ops, "ops-cnn", |registry| {
 /// under the default domain (`""`) at `since_version` 1; the registry's
 /// `lookup` picks the highest applicable version, so future opset-specialized
 /// kernels can be added alongside these.
-pub fn build_cpu_registry() -> OpRegistry {
-    build_cpu_registry_with_resources(crate::CpuMemoryResources::default(), true)
+pub fn build_cpu_registry() -> onnx_runtime_ep_api::Result<OpRegistry> {
+    Ok(build_cpu_registry_with_resources(
+        crate::CpuMemoryResources::default(),
+        true,
+        crate::CpuBackend::from_env()?,
+    ))
 }
 
 /// Build the CPU registry AND return its plugin-visible registrations for
 /// kernel-registry type-constraint advertisement. Native-only revisions remain
 /// dispatchable without changing the shipped ORT plugin contract.
-pub fn build_cpu_registry_with_descriptors() -> (OpRegistry, Vec<CpuOpDescriptor>) {
-    let reg = build_cpu_registry_with_resources(crate::CpuMemoryResources::default(), false);
+pub fn build_cpu_registry_with_descriptors()
+-> onnx_runtime_ep_api::Result<(OpRegistry, Vec<CpuOpDescriptor>)> {
+    Ok(build_cpu_registry_with_descriptors_and_backend(
+        crate::CpuBackend::from_env()?,
+    ))
+}
+
+/// Describe a registry using an already resolved backend, without reading settings.
+pub fn build_cpu_registry_with_descriptors_and_backend(
+    backend: crate::CpuBackend,
+) -> (OpRegistry, Vec<CpuOpDescriptor>) {
+    let reg =
+        build_cpu_registry_with_resources(crate::CpuMemoryResources::default(), false, backend);
     let descriptors = descriptors_from_registry(&reg);
     (reg, descriptors)
 }
@@ -1202,6 +1217,7 @@ fn descriptors_from_registry(reg: &OpRegistry) -> Vec<CpuOpDescriptor> {
 pub(crate) fn build_cpu_registry_with_resources(
     resources: crate::CpuMemoryResources,
     standalone: bool,
+    backend: crate::CpuBackend,
 ) -> OpRegistry {
     let host_cache = resources.expert_cache().clone();
     let derived_weights = resources.weight_memory().clone();
@@ -1277,7 +1293,7 @@ pub(crate) fn build_cpu_registry_with_resources(
             factory,
         );
     }
-    register_cnn_ops(&mut rec);
+    register_cnn_ops(&mut rec, backend);
     #[cfg(feature = "ops-cnn")]
     if standalone {
         for (op, version) in [
@@ -1297,7 +1313,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register(
         OpKey::new("MatMul", "", 1),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
-        Box::new(matmul::MatMulFactory::new(resources.clone())),
+        Box::new(matmul::MatMulFactory::new(resources.clone(), backend)),
     );
     rec.register(
         OpKey::new("Einsum", "", 12),
@@ -1305,12 +1321,16 @@ pub(crate) fn build_cpu_registry_with_resources(
         Box::new(einsum::EinsumFactory::new_with_native_dtype_extensions(
             resources.clone(),
             standalone,
+            backend,
         )),
     );
     rec.register(
         OpKey::new("MatMulNBits", "com.microsoft", 1),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
-        Box::new(matmul_nbits::MatMulNBitsFactory::new(resources.clone())),
+        Box::new(matmul_nbits::MatMulNBitsFactory::new(
+            resources.clone(),
+            backend,
+        )),
     );
     rec.register(
         OpKey::new("BlockQuantizedMatMul", onnx_runtime_ir::RUNTIME_DOMAIN, 1),
@@ -1318,6 +1338,7 @@ pub(crate) fn build_cpu_registry_with_resources(
         Box::new(block_quantized_matmul::BlockQuantizedMatMulFactory::new(
             derived_weights.clone(),
             dense_weight_cache_bytes,
+            backend,
         )),
     );
     rec.register(
@@ -1414,6 +1435,7 @@ pub(crate) fn build_cpu_registry_with_resources(
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(fused_matmul_bias::FusedMatMulBiasFactory::new(
             resources.clone(),
+            backend,
         )),
     );
     // The optimizer's `MatMul + Add(bias) + Relu` fusion emits `FusedGemm` in
@@ -1423,7 +1445,10 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register(
         OpKey::new("FusedGemm", "com.microsoft", 1),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
-        Box::new(fused_gemm::FusedGemmFactory::new(resources.clone())),
+        Box::new(fused_gemm::FusedGemmFactory::new(
+            resources.clone(),
+            backend,
+        )),
     );
     // The optimizer's SDPA-core fusion (MatMul(QKᵀ) → scale → [+mask] → Softmax
     // → MatMul(·V)) emits `FusedAttention` in the contrib domain; bind its
@@ -1433,7 +1458,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register(
         OpKey::new("FusedAttention", "com.microsoft", 1),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
-        Box::new(fused_attention::FusedAttentionFactory),
+        Box::new(fused_attention::FusedAttentionFactory::new(backend)),
     );
     rec.register(
         OpKey::new("GroupQueryAttention", "com.microsoft", 1),
@@ -1869,7 +1894,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register(
         OpKey::new("Gemm", "", 1),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
-        Box::new(gemm::GemmFactory::new(resources.clone())),
+        Box::new(gemm::GemmFactory::new(resources.clone(), backend)),
     );
     quantization::register_linear_quantization(&mut rec, standalone);
     rec.register(
@@ -2897,7 +2922,7 @@ pub(crate) mod testutil {
             preparation,
             onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(_)
         )
-        .then(crate::CpuExecutionProvider::new);
+        .then(|| crate::CpuExecutionProvider::new().unwrap());
         let host = provider
             .as_ref()
             .and_then(|provider| provider.synchronous_host_workspace())
@@ -3568,7 +3593,7 @@ mod tests {
     fn minimal_registry_excludes_deselected_cnn_group() {
         use onnx_runtime_operator_selection::CPU_OPERATOR_CATALOG;
 
-        let registry = build_cpu_registry();
+        let registry = build_cpu_registry().unwrap();
         assert!(registry.lookup("MatMul", "ai.onnx", 21).is_some());
         for entry in CPU_OPERATOR_CATALOG
             .iter()
@@ -3913,7 +3938,7 @@ mod tests {
     #[cfg(feature = "full")]
     #[test]
     fn registry_has_all_phase1_ops() {
-        let reg = build_cpu_registry();
+        let reg = build_cpu_registry().unwrap();
         // Every Phase-1 op has at least one factory at the current opset.
         // `Softmax` is registered twice (legacy v1 + per-axis
         // v13), and `LayerNormalization`, `FusedMatMulBias`, `FusedGemm`,
@@ -4212,7 +4237,7 @@ mod tests {
     fn shared_registry_with_descriptors() -> &'static (OpRegistry, Vec<CpuOpDescriptor>) {
         use std::sync::OnceLock;
         static FIXTURE: OnceLock<(OpRegistry, Vec<CpuOpDescriptor>)> = OnceLock::new();
-        FIXTURE.get_or_init(build_cpu_registry_with_descriptors)
+        FIXTURE.get_or_init(|| build_cpu_registry_with_descriptors().unwrap())
     }
 
     #[test]
@@ -4298,7 +4323,7 @@ mod tests {
         // `InstanceNormalization`, `GroupNormalization`, `Conv`, pooling,
         // `Resize`, ...) was claimed by `supports_op` and then silently handed
         // back to ORT's CPU EP at capability time.
-        let provider = crate::CpuExecutionProvider::new();
+        let provider = crate::CpuExecutionProvider::new().unwrap();
         let reg = provider.registry();
         let (_reg2, descriptors) = shared_registry_with_descriptors();
 
@@ -4416,8 +4441,8 @@ mod tests {
     /// it must not depend on hash-map iteration order.
     #[test]
     fn descriptors_are_deterministically_ordered() {
-        let (_r, a) = build_cpu_registry_with_descriptors();
-        let (_r2, b) = build_cpu_registry_with_descriptors();
+        let (_r, a) = build_cpu_registry_with_descriptors().unwrap();
+        let (_r2, b) = build_cpu_registry_with_descriptors().unwrap();
         let key = |d: &CpuOpDescriptor| (d.domain.clone(), d.op_type.clone(), d.since_version);
         assert_eq!(
             a.iter().map(key).collect::<Vec<_>>(),
@@ -4427,7 +4452,7 @@ mod tests {
 
     #[test]
     fn packed_cast_dtypes_do_not_expand_plugin_descriptors() {
-        let (registry, descriptors) = build_cpu_registry_with_descriptors();
+        let (registry, descriptors) = build_cpu_registry_with_descriptors().unwrap();
         for opset in [21, 25] {
             assert!(registry.supports("Cast", "", opset));
             assert!(registry.supports("CastLike", "", opset));

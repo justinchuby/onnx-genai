@@ -1575,35 +1575,38 @@ impl Executor {
                 .inputs
                 .get(&root)
                 .or_else(|| external.outputs.get(&root));
-            let (root_len, base_ptr, device, backing, root_strides) =
-                if let Some(value) = external_root {
-                    (
-                        value.len,
-                        value.ptr as *const std::ffi::c_void,
-                        value.device,
-                        TensorBacking::Opaque,
-                        value.strides.as_deref(),
-                    )
-                } else {
-                    let buf = self.buffers.get(&root).ok_or_else(|| {
-                        SessionError::Internal(format!("missing buffer for input value#{}", vid.0))
-                    })?;
-                    let backing = self
-                        .graph
-                        .initializers
-                        .get(&root)
-                        .filter(|_| buf.is_borrowed())
-                        .and_then(|weight| self.weights.external_mmap_provenance(weight))
-                        .map(|(mapping_id, offset, len)| {
-                            TensorBacking::ExternalMmap(ExternalMmapRegion {
-                                mapping_id,
-                                offset,
-                                len,
-                            })
+            let (root_len, base_ptr, device, backing, root_strides) = if let Some(value) =
+                external_root
+            {
+                (
+                    value.len,
+                    value.ptr as *const std::ffi::c_void,
+                    value.device,
+                    TensorBacking::Opaque,
+                    value.strides.as_deref(),
+                )
+            } else {
+                let buf = self.buffers.get(&root).ok_or_else(|| {
+                    SessionError::Internal(format!("missing buffer for input value#{}", vid.0))
+                })?;
+                let backing = self
+                    .graph
+                    .initializers
+                    .get(&root)
+                    // Caller overrides can also be borrowed Host buffers.
+                    // Only semantic constants retain initializer provenance.
+                    .filter(|_| buf.is_borrowed() && is_immutable_initializer(&self.graph, root))
+                    .and_then(|weight| self.weights.external_mmap_provenance(weight))
+                    .map(|(mapping_id, offset, len)| {
+                        TensorBacking::ExternalMmap(ExternalMmapRegion {
+                            mapping_id,
+                            offset,
+                            len,
                         })
-                        .unwrap_or(TensorBacking::Opaque);
-                    (buf.len(), buf.as_ptr(), buf.device(), backing, None)
-                };
+                    })
+                    .unwrap_or(TensorBacking::Opaque);
+                (buf.len(), buf.as_ptr(), buf.device(), backing, None)
+            };
             let view = self.views.get(&vid);
             let shape = view.map_or(input_shapes[i].as_slice(), |view| view.shape.as_slice());
             let strides = view.map(|view| view.strides.as_slice()).or(root_strides);

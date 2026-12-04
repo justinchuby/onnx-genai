@@ -10,7 +10,7 @@ fn grouped() -> (Box<dyn Kernel>, Conv2dGeometry) {
         .insert("dilations".into(), Attribute::Ints(vec![2, 1]));
     node.attributes
         .insert("pads".into(), Attribute::Ints(vec![1, 0, 0, 1]));
-    let kernel = ConvFactory
+    let kernel = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
         .create(&node, &[vec![2, 4, 5, 7], vec![6, 2, 2, 3]])
         .unwrap();
     let g = kernel
@@ -231,7 +231,7 @@ fn pointwise_output_aliases_publish_after_all_input_weight_and_bias_reads() {
         let x = Owned::f32(&[1, 2, 1, 1], &[2., 3.]);
         let w = Owned::f32(&[2, 2, 1, 1], &[1., 2., 3., 4.]);
         let bias = Owned::f32(&[2], &[-1., 1.]);
-        let kernel = ConvFactory
+        let kernel = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
             .create(
                 &Node::new(NodeId(0), OP, vec![], vec![]),
                 &[vec![1, 2, 1, 1], vec![2, 2, 1, 1]],
@@ -263,7 +263,7 @@ fn pointwise_output_aliases_publish_after_all_input_weight_and_bias_reads() {
 fn terminal_depthwise_and_empty_routes_need_no_matrix_workspace() {
     let mut node = Node::new(NodeId(0), OP, vec![], vec![]);
     node.attributes.insert("group".into(), Attribute::Int(3));
-    let kernel = ConvFactory
+    let kernel = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
         .create(&node, &[vec![1, 3, 5, 5], vec![3, 1, 3, 3]])
         .unwrap();
     let req = kernel
@@ -279,7 +279,7 @@ fn terminal_depthwise_and_empty_routes_need_no_matrix_workspace() {
         .execute(&[x.view(), w.view()], &mut [y.view_mut()])
         .unwrap();
     assert_eq!(y.to_f32(), vec![9.; 27]);
-    let kernel = ConvFactory
+    let kernel = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
         .create(&node, &[vec![0, 3, 5, 5], vec![3, 1, 3, 3]])
         .unwrap();
     assert!(
@@ -301,7 +301,7 @@ fn terminal_depthwise_and_empty_routes_need_no_matrix_workspace() {
 
 #[test]
 fn empty_output_retains_host_and_descriptor_validation_without_reading_weights() {
-    let kernel = ConvFactory
+    let kernel = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
         .create(
             &Node::new(NodeId(0), OP, vec![], vec![]),
             &[vec![0, 2, 5, 5], vec![3, 2, 3, 3]],
@@ -359,7 +359,7 @@ fn zero_contraction_retains_bias_and_relu_without_a_matrix_lane() {
     let mut node = Node::new(NodeId(0), OP, vec![], vec![]);
     node.attributes
         .insert("activation".into(), Attribute::String(b"Relu".to_vec()));
-    let kernel = ConvFactory
+    let kernel = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
         .create(&node, &[vec![2, 0, 3, 3], vec![2, 0, 1, 1]])
         .unwrap();
     let x = Owned::f32(&[2, 0, 3, 3], &[]);
@@ -390,7 +390,7 @@ fn fallible_bnns_attempt_keeps_untouched_or_funded_complete_fallback() {
             "pads".into(),
             Attribute::Ints(pads.iter().map(|&v| v as i64).collect()),
         );
-        let kernel = ConvFactory
+        let kernel = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
             .create(&node, &[vec![1, 3, 5, 5], vec![2, 3, 3, 3]])
             .unwrap();
         let concrete = kernel.as_any().downcast_ref::<ConvKernel>().unwrap();

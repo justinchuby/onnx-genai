@@ -14,6 +14,7 @@ fn kernel(group: i64, offset_group: i64) -> DeformConv {
     n.attributes
         .insert("offset_group".into(), Attribute::Int(offset_group));
     DeformConv {
+        backend: crate::backend::CpuBackend::from_env().unwrap(),
         attrs: Attributes::parse(&n).unwrap(),
         version: 22,
     }
@@ -100,7 +101,10 @@ fn full_and_tail_tiles_keep_group_stencils_masks_and_dirty_minimum_reuse() {
             let result = kernel.execute_in_context(
                 &[x.view(), w.view(), offset.view(), b.view(), mask.view()],
                 &mut [y.view_mut()],
-                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(WorkspaceView::new(DevicePtrMut(origin.cast()), available)), None),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                    Some(WorkspaceView::new(DevicePtrMut(origin.cast()), available)),
+                    None,
+                ),
             );
             if available < minimum {
                 assert!(result.is_err());
@@ -166,10 +170,13 @@ fn f64_fractional_offsets_keep_precision_and_nonfinite_offsets_zero_sample() {
         .execute_in_context(
             &[x.view(), w.view(), offset.view()],
             &mut [y.view_mut()],
-            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(WorkspaceView::new(
-                DevicePtrMut(bytes.as_mut_ptr().cast()),
-                bytes.len() * 16,
-            )), None),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                Some(WorkspaceView::new(
+                    DevicePtrMut(bytes.as_mut_ptr().cast()),
+                    bytes.len() * 16,
+                )),
+                None,
+            ),
         )
         .unwrap();
     let actual: Vec<_> = y
@@ -230,10 +237,13 @@ fn output_aliases_every_input_only_after_all_sampling_and_bias_reads() {
             .execute_in_context(
                 &inputs,
                 std::slice::from_mut(&mut out),
-                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(WorkspaceView::new(
-                    DevicePtrMut(bytes.as_mut_ptr().cast()),
-                    bytes.len() * 16,
-                )), None),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                    Some(WorkspaceView::new(
+                        DevicePtrMut(bytes.as_mut_ptr().cast()),
+                        bytes.len() * 16,
+                    )),
+                    None,
+                ),
             )
             .unwrap();
         assert_eq!(
@@ -273,10 +283,13 @@ fn zero_contraction_retains_bias_and_empty_output_needs_no_lane() {
         .execute_in_context(
             &inputs,
             &mut [y.view_mut()],
-            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(WorkspaceView::new(
-                DevicePtrMut(bytes.as_mut_ptr().cast()),
-                bytes.len() * 16,
-            )), None),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                Some(WorkspaceView::new(
+                    DevicePtrMut(bytes.as_mut_ptr().cast()),
+                    bytes.len() * 16,
+                )),
+                None,
+            ),
         )
         .unwrap();
     assert_eq!(y.to_f32(), [-2., -2., -2., 3., 3., 3.]);
@@ -327,10 +340,13 @@ fn f64_full_and_tail_panels_use_the_actual_n_stride() {
             .execute_in_context(
                 &inputs,
                 &mut [y.view_mut()],
-                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(WorkspaceView::new(
-                    DevicePtrMut(bytes.as_mut_ptr().cast()),
-                    bytes.len() * 16,
-                )), None),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                    Some(WorkspaceView::new(
+                        DevicePtrMut(bytes.as_mut_ptr().cast()),
+                        bytes.len() * 16,
+                    )),
+                    None,
+                ),
             )
             .unwrap();
         let actual = y.to_f64();
@@ -377,10 +393,13 @@ fn half_storage_uses_the_f32_lane_and_narrows_only_at_publication() {
             .execute_in_context(
                 &inputs,
                 &mut [y.view_mut()],
-                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(WorkspaceView::new(
-                    DevicePtrMut(bytes.as_mut_ptr().cast()),
-                    bytes.len() * 16,
-                )), None),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                    Some(WorkspaceView::new(
+                        DevicePtrMut(bytes.as_mut_ptr().cast()),
+                        bytes.len() * 16,
+                    )),
+                    None,
+                ),
             )
             .unwrap();
         let actual = if bf16 {

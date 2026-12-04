@@ -687,6 +687,7 @@ fn run_cpu_case_with_bits(
     graph.add_output(output);
     let model = Model::new(&graph);
     let kernel = CpuExecutionProvider::new()
+        .unwrap()
         .get_kernel(model.graph.node(node), &[], 1)
         .unwrap();
 

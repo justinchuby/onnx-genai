@@ -1230,7 +1230,7 @@ mod tests {
 
     #[test]
     fn packed_cast_claims_are_capability_based_across_opsets() {
-        let provider = crate::CpuExecutionProvider::new();
+        let provider = crate::CpuExecutionProvider::new().unwrap();
         let mut node = Node::new(NodeId(0), "Cast", vec![], vec![]);
         node.attributes
             .insert("to".into(), Attribute::Int(DataType::Uint4 as i64));
@@ -1280,7 +1280,7 @@ mod tests {
 
     #[test]
     fn float6_claims_follow_cast_28_widening_semantics() {
-        let provider = crate::CpuExecutionProvider::new();
+        let provider = crate::CpuExecutionProvider::new().unwrap();
         let shape = static_shape([3]);
         let mut cast = Node::new(NodeId(0), "Cast", vec![], vec![]);
         cast.attributes

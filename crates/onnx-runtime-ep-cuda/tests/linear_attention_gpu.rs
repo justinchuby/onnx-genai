@@ -654,7 +654,7 @@ fn opset27_range_half_stash_matches_expected() {
 fn opset27_recurrent_and_range_release_ab() {
     assert!(!cfg!(debug_assertions), "run this probe with --release");
     let cuda = require_cuda();
-    let cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::new();
+    let cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::new().unwrap();
     let dtype = DataType::Float32;
     for (device, ep) in [
         ("CPU", &cpu as &dyn ExecutionProvider),
