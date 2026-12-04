@@ -155,8 +155,8 @@ pub use collector::{
     TraceCollector,
 };
 pub use context::{
-    SpanGuard, TraceContext, annotate_current_span, annotate_current_span_with, global_context,
-    set_global_context, tracing_active,
+    SpanGuard, TraceContext, annotate_current_span, annotate_current_span_with, current_context,
+    global_context, set_global_context, tracing_active,
 };
 pub use diagnose::{
     AutoDiagnosis, BoundType, DiagnosedIssue, DiagnosisConfig, IssueCategory, KernelSample,

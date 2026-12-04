@@ -1,0 +1,108 @@
+{
+  "scope": "captured raw observations and live-verified provenance; large executable/SDK binaries are retained externally, not included",
+  "files": [
+    {
+      "member": "analysis.json",
+      "original_path": "/tmp/nxrt-expert-cost-calibration-pilot-analysis-20261204-r1.json",
+      "bytes": 322173,
+      "sha256": "18c320d68cf2db209def8015639ef36a0b7222e56e9c7b877efdfcf684bf71ea"
+    },
+    {
+      "member": "analyze.py",
+      "original_path": "/tmp/nxrt-expert-cost-pilot-analyze-20261204-r1.py",
+      "bytes": 12839,
+      "sha256": "e9016822c13940c996f5f8092b05d5faa35bf9c4f416ddba52d91672336b35e6"
+    },
+    {
+      "member": "cpu-after-trace.json",
+      "original_path": "/tmp/nxrt-expert-cost-calibration-pilot-20261204-r1/cpu-after-trace.json",
+      "bytes": 103414,
+      "sha256": "d2dfcf0929dd068874b8341f34f977c1d36cb0c850c7c2418876d5b421ae41d8"
+    },
+    {
+      "member": "cpu-after.json",
+      "original_path": "/tmp/nxrt-expert-cost-calibration-pilot-20261204-r1/cpu-after.json",
+      "bytes": 6279,
+      "sha256": "6340544d0dcfaa3f2eb76b591de6ba0ddb134bd687f5a84f058f874cf98e82f0"
+    },
+    {
+      "member": "cpu-after.log",
+      "original_path": "/tmp/nxrt-expert-cost-calibration-pilot-20261204-r1/cpu-after.log",
+      "bytes": 74400,
+      "sha256": "00f05e8566d64485e2d21c9e00211cf9ada2d8acc09cd216f3d28db5d42dee57"
+    },
+    {
+      "member": "cpu-before-trace.json",
+      "original_path": "/tmp/nxrt-expert-cost-calibration-pilot-20261204-r1/cpu-before-trace.json",
+      "bytes": 103411,
+      "sha256": "ad1efbc6acd02899a7df55c55961c4da7d3e3a69e6e97cfc7d7cd37d12c3017a"
+    },
+    {
+      "member": "cpu-before.json",
+      "original_path": "/tmp/nxrt-expert-cost-calibration-pilot-20261204-r1/cpu-before.json",
+      "bytes": 6280,
+      "sha256": "d7267d567b009a367548f1e202f4844cc1792fb7811811f0ac9f8ae262d84033"
+    },
+    {
+      "member": "cpu-before.log",
+      "original_path": "/tmp/nxrt-expert-cost-calibration-pilot-20261204-r1/cpu-before.log",
+      "bytes": 74400,
+      "sha256": "b0642a665bfcbce184aaa477545c93ddbbd0f5314c61da3550cd84642d8a1632"
+    },
+    {
+      "member": "hardware.json",
+      "original_path": "/tmp/nxrt-expert-cost-calibration-hardware-20261204.json",
+      "bytes": 186,
+      "sha256": "affbb973b34e821e21c48f674e77efc294451dfac28fa66800bcaf3debeeb912"
+    },
+    {
+      "member": "mlx-trace.json",
+      "original_path": "/tmp/nxrt-expert-cost-calibration-pilot-20261204-r1/mlx-trace.json",
+      "bytes": 103825,
+      "sha256": "a1157b8f95ae201d89061157b44113953a46398a23d33ba5d82af4d67b90103e"
+    },
+    {
+      "member": "mlx.json",
+      "original_path": "/tmp/nxrt-expert-cost-calibration-pilot-20261204-r1/mlx.json",
+      "bytes": 6271,
+      "sha256": "7f303fdb81a50c3d854268d40c312a0d4dc0500b9084259491781faf50504aa1"
+    },
+    {
+      "member": "mlx.log",
+      "original_path": "/tmp/nxrt-expert-cost-calibration-pilot-20261204-r1/mlx.log",
+      "bytes": 74400,
+      "sha256": "cdb0ca69e5104c79f6e8a66a3e57a0e9b229372abe42e4424a4d581e69660f81"
+    },
+    {
+      "member": "plugin-provenance.json",
+      "original_path": "/tmp/nxrt-mlx-initializer-context-sources-production-20261204-r7/provenance.json",
+      "bytes": 4643,
+      "sha256": "f81d1470bfd3916f2dc0710c0f38fd638a383cd16599bca827adda3e8269df9a"
+    },
+    {
+      "member": "protocol.json",
+      "original_path": "/tmp/nxrt-expert-cost-calibration-protocol-20261204-r2.json",
+      "bytes": 3126,
+      "sha256": "c7dfad5d87530224e0d4f7630aa05f402b09420f0b30b7397fd3c8a6765a483a"
+    },
+    {
+      "member": "receipt.json",
+      "original_path": "/tmp/nxrt-expert-cost-calibration-pilot-20261204-r1/receipt.json",
+      "bytes": 71344,
+      "sha256": "620f3e2e8efd38ab00baddfac65902f955261c7e85c5edc5ebfeca0b7421f051"
+    },
+    {
+      "member": "release-build.json",
+      "original_path": "/tmp/nxrt-expert-cost-calibration-release-build-20261204-r3.json",
+      "bytes": 5755,
+      "sha256": "e4ef2c9a0ae29f4ee247db7579ed540135db08a2946fb1ee20ce89a7300af545"
+    },
+    {
+      "member": "source-proof.json",
+      "original_path": "/tmp/nxrt-expert-cost-calibration-full-proof-20261204-r3.json",
+      "bytes": 540,
+      "sha256": "36523ba27d5686bea4e87a21575d271baeba62460db4309507a5efb550a339cd"
+    }
+  ],
+  "archive_sha256": "7b163c0aaf31a06ba0fd6931495c69392334d44b05effb34730142bbddae2f62"
+}
