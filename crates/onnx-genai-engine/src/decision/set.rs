@@ -370,7 +370,7 @@ impl Engine {
             let options = layout.questions().iter().map(|q| q.labels().len()).sum();
             let mut values = layout_inputs(&layout, set)?;
             for (name, value) in &shared_media {
-                let alias=value.try_alias_clone().with_context(||format!("decision shared media input '{name}' cannot retain its actual backing; use owned encoded bytes"))?;
+                let alias=value.try_alias_clone().transpose()?.with_context(||format!("decision shared media input '{name}' cannot retain its actual backing; use owned encoded bytes"))?;
                 values.push((name.clone(), alias));
             }
             let spoken = request.questions[offset..offset + question_count]
