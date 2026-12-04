@@ -64,15 +64,15 @@ impl CpuWorkerPlan {
     /// No memory budget is copied or created here. Engine integrations must
     /// supply resources over the same model-wide authorities, retain the fixed
     /// weight accounting owner, and admit their ordinary buffers/KV separately.
-    /// A governed resource set without a workspace pool is not rejected just
+    /// Governed derived weights without a workspace pool are not rejected just
     /// because it is incomplete for some kernels: the CPU provider validates
     /// the pool at the first actual workspace demand and fails closed there.
     /// Zero-workspace graphs can therefore use governed derived-weight resources
     /// without constructing an otherwise unused workspace pool.
     pub fn build_worker(&self, resources: CpuMemoryResources) -> Result<InferenceSession> {
-        if !resources.is_governed() {
+        if !resources.has_governed_weights() {
             return Err(SessionError::UnsupportedCpuWorkerPlan {
-                reason: "worker workspace/derived-weight resources are ungoverned; supply explicit resources from the model's shared Host authority and workspace pool".into(),
+                reason: "CPU worker derived-weight resources are ungoverned; construct DerivedWeightMemory::governed from the model's shared Host authority before building the worker".into(),
             });
         }
         let provider = Arc::new(CpuExecutionProvider::initialized_with_resources(resources)?);

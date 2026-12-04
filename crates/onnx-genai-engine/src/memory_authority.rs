@@ -612,7 +612,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(resources.is_governed());
+        assert!(resources.has_governed_weights());
         assert_eq!(
             first.used(Tier::Host),
             0,
