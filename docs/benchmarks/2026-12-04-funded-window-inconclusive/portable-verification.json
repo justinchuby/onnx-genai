@@ -1,0 +1,10 @@
+{
+  "scope": "archive/member integrity and independent raw arithmetic only; omitted runtime images not validated",
+  "status": "passed",
+  "arithmetic_result_sha256": "077c68992098c1a556e258485dd82c6d9eb3f0b8072b8ee0a67d5c66b69afc42",
+  "synthetic_tests": 20,
+  "archive_sha256": "5c0462dd582b96bf2cc02191c3c12ed863b6a13903f18620480f8fdcf68e99d0",
+  "credential_pattern_scan_hits": [],
+  "privacy_filter": "all original ps inventories omitted and SHA-listed; only aggregate context published",
+  "arithmetic_result_path": "arithmetic.json"
+}

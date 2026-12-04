@@ -1,0 +1,49 @@
+{
+  "scope": "source composition only, no rebuild or timing rerun",
+  "measured_base": "e16574a180f8c09ce8ffbd8c8e6edea8e0cad8a6",
+  "delivery_base": "22116ec9507753f3a182146b745519c83af130eb",
+  "main_changed_paths": [
+    "crates/onnx-genai-engine/src/config.rs",
+    "crates/onnx-genai-engine/src/engine/load.rs",
+    "crates/onnx-genai-engine/src/engine/model.rs",
+    "crates/onnx-genai-engine/src/engine/native_proposer.rs",
+    "crates/onnx-genai-engine/src/engine/native_proposer/portable.rs",
+    "crates/onnx-genai-engine/src/engine/native_proposer/tests.rs",
+    "crates/onnx-genai-engine/src/engine/native_proposer_state/indexed_tests.rs",
+    "crates/onnx-genai-engine/src/engine/native_proposer_state/tests.rs",
+    "crates/onnx-genai-engine/src/native_decode/mod.rs",
+    "crates/onnx-genai-engine/src/native_speculative/scoped_mtp.rs",
+    "crates/onnx-genai-engine/src/native_speculative/scoped_mtp/cache_owner.rs",
+    "crates/onnx-genai-engine/src/native_speculative/scoped_mtp/cache_owner/indexed_tests.rs",
+    "crates/onnx-genai-engine/src/native_speculative/scoped_mtp/cache_owner/tests.rs",
+    "crates/onnx-genai-engine/src/native_speculative/scoped_mtp/fixed_cells.rs",
+    "crates/onnx-genai-engine/src/native_speculative/scoped_mtp/funded_owner.rs",
+    "crates/onnx-genai-engine/src/native_speculative/scoped_mtp/managed_forward.rs",
+    "crates/onnx-genai-engine/src/native_speculative/scoped_mtp/portable.rs",
+    "crates/onnx-genai-engine/src/native_speculative/scoped_mtp/state.rs",
+    "crates/onnx-genai-engine/src/native_speculative/scoped_mtp/target_anchor.rs",
+    "crates/onnx-genai-engine/src/native_speculative/scoped_mtp/target_replay.rs",
+    "crates/onnx-genai-engine/src/speculative/mod.rs",
+    "crates/onnx-genai-ort/src/mtp.rs",
+    "docs/NATIVE_SESSION_STATE.md",
+    "tests/fixtures/mtp-indexed/head-16.onnx.textproto",
+    "tests/fixtures/mtp-indexed/head-7.onnx.textproto"
+  ],
+  "selected_runtime_crates_and_workspace_manifests_changed": false,
+  "dependency_relation": "all intervening source changes are in upper GenAI crates/docs/model fixtures; Session manifest depends on neither changed GenAI crate",
+  "common_file_sha256": {
+    "Cargo.lock": "b05348248006ea8422da786d1bf6d85b8f5bc04706b91e5b8f1fafd55b507bf9",
+    "crates/onnx-runtime-session/Cargo.toml": "395614bb5bdef7d0de4cd8bf1c2241792dc2c2262c9090e1efff537f663f9c0e",
+    "crates/onnx-runtime-session/benches/expert_cost_calibration.rs": "6f170b1f322cc9c64125160f38019856a3f47c2c60e43e5e1161c6296deea8fc",
+    "docs/benchmarks/expert-funded-window.md": "ea8fbe74a10bf3d2bbb38d7df4db8ba2488e20575be913a8360c0cecff5818c8"
+  },
+  "production_cpu_diff_empty": true,
+  "actual_baseline_build_receipt": {
+    "path": "/tmp/nxrt-funded-window-release-baseline-release-build-20261204-r1.json",
+    "sha256": "304c76d4b12e8e5cafc67fb191bd5981ae5f7ffc2e88fc59c3ba94aad0d1e720"
+  },
+  "actual_qualification_receipt": {
+    "path": "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/receipt.json",
+    "sha256": "2eb4b7990a56bce7aa1221d0213ac1fd1b59662906e98a06e96db42f01ae1a3b"
+  }
+}
