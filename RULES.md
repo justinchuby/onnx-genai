@@ -104,3 +104,16 @@ See [`docs/architecture/CRATE_RESERVATION.md`](docs/architecture/CRATE_RESERVATI
 - Simplification never costs a guard or a hot path: keep the tests that pinned the old behavior (Rule 8), and prefer a rule computed once to one re-derived per element.
 
 See [`.github/skills/design-discipline`](.github/skills/design-discipline/SKILL.md) for the worked example.
+
+## 11. Keep resource limits proportional to their purpose
+
+**Resource limits are coarse guardrails against runaway requests, not a requirement to account for every object, byte, or operation. They must not dominate execution APIs or business logic.**
+
+- Limit input size, expansion, item counts and concurrency at admission; check major allocations and bound potentially runaway library operations with their native limits.
+- Accept conservative estimates, bounded caches and accounting error. Do not claim a hard process RSS or total CPU ceiling from partial accounting.
+- Do not issue credits for ordinary views, small wrappers, individual strings or container headers. Avoid duplicate reservations for memory already governed by its allocator.
+- Keep byte, token and library fuel limits separate; do not build a universal work currency or a context carrying every resource proof. Pass only the controls a consumer needs.
+- Remove pure accounting wrappers, repeated budget identity checks and redundant charging. Preserve actual backing ownership, exact buffer extents, execution identity, asynchronous completion, cancellation and output commit semantics.
+- Validate observable behavior: reject oversized inputs early, stop pathological operations, preserve valid output and permit healthy requests after failure. Do not require exact ledger equality after every error or restore removed accounting just to satisfy such tests.
+
+See [`docs/architecture/RESOURCE_LIMITS.md`](docs/architecture/RESOURCE_LIMITS.md).

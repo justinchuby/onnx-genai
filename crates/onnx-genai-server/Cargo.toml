@@ -62,7 +62,6 @@ cuda-13000 = [
 ]
 # Enables native decoder execution for models containing native-only operators.
 native-backend = ["onnx-genai-engine/native-backend"]
-mlas = ["native-backend", "onnx-genai-engine/mlas"]
 
 [dependencies]
 onnx-genai-cache-fs = { path = "../onnx-genai-cache-fs", version = "=0.1.0-dev.6" }

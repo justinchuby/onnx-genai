@@ -309,8 +309,9 @@ impl ContextualDecoderPlan {
             execution.validate_scope(scope)?;
             execution.validate_resources(options.text_resources()?)?;
         }
-        if text_execution.is_none()
-            && !Self::required(tokenizer)?
+        // A catalog/cache owner does not change the tokenizer's decoding
+        // semantics or require speculative contextual completion search.
+        if !Self::required(tokenizer)?
             && !options
                 .response_projection
                 .as_ref()

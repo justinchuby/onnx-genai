@@ -115,20 +115,6 @@ use crate::task_runtime::atomic_wait;
 /// layout.
 /// See `.squad/decisions.md` (Voight 2026-07-24; Chu 2026-07-27 opt-in adaptive).
 pub const PERSISTENT_POOL_ENV: &str = "ONNX_GENAI_CPU_DECODE_PERSISTENT_POOL";
-/// Selects how the persistent decode pool assigns output-column work inside an
-/// op. Unset / `fixed` keeps the existing deterministic one-shard-per-worker
-/// SPMD split; `steal` decomposes the op into coarser tiles and lets resident
-/// workers claim tiles dynamically, so a delayed worker does not strand a whole
-/// static shard behind the per-op barrier.
-///
-/// `steal` is honoured in a **default (MLAS-free) build**: the dynamic claim is
-/// an `AtomicUsize` cursor over the tile table, run on the ordinary native SPMD
-/// pool. Building with the `mlas` feature additionally swaps the *executor* for
-/// `mlas_sys::WorkStealingThreadPool`, but that is a research reference and not
-/// what production selects -- the scheduling policy itself carries no MLAS
-/// dependency. Until 2026-08-24 the parse arms below were themselves gated on
-/// `feature = "mlas"`, which made this switch silently inert in every
-/// production build while the native claim path it selects sat unreachable.
 pub const DECODE_SCHEDULE_ENV: &str = "ONNX_GENAI_CPU_DECODE_SCHEDULE";
 /// Permutes which decode lane computes which output chunk, **without moving any
 /// lane off its CPU**.
@@ -582,38 +568,8 @@ fn dispatcher_yields_before_park() -> u32 {
     })
 }
 
-/// Default dynamic tiles per resident worker when the **MLAS** work-stealing
-/// pool is the executor.
-///
-/// One tile per worker preserves the coarse MLAS QNBit shard size that made
-/// fixed-SPMD fast, while Deckard's pool can still steal a not-yet-claimed tile
-/// from a delayed worker. Finer 2x/3x tiling improved theoretical steal
-/// opportunities but split Qwen3 projection shards too narrowly and regressed
-/// measured throughput. That result was measured on this executor and is
-/// preserved here; it does not transfer to the native cursor below, which
-/// dispatches through our own pinned SPMD pool rather than MLAS's.
-#[cfg(feature = "mlas")]
-const DEFAULT_STEAL_TILES_PER_WORKER_MLAS: usize = 1;
-/// Default dynamic tiles per resident worker when the **native** atomic cursor
-/// is the executor (every build without `--features mlas`).
-///
-/// Deliberately not one. With one tile per worker `target <= total_workers`, so
-/// [`SpmdDecodePools::work_stealing_segments_aligned`] returns the fixed split
-/// and every lane claims exactly one tile -- the cursor runs but can never
-/// rebalance, because there is no unclaimed tile for an early lane to take.
-/// `steal` was therefore *numerically identical* to `fixed` on this executor: a
-/// knob that reported a schedule it did not implement.
-///
-/// Four is measured, not assumed (#2017, 20 paired launches at width 16 on a
-/// 16-core host, interleaved with an A/A null of 0.998): 1.293x throughput at
-/// 0.789x CPU against the fixed split, bit-identical outputs, and no effect
-/// outside the noise band at widths 2/4/8 on either llama or qwen shapes. Two
-/// tiles per worker measured 1.00x -- with a straggler at ~1.67x a lane's share,
-/// coarse tiles let the slow lane claim a second one and overshoot, so the grain
-/// has to be finer than the imbalance to absorb it. Eight measured 1.17x, below
-/// four, as per-tile cursor traffic starts to cost more than it recovers.
 const DEFAULT_STEAL_TILES_PER_WORKER_NATIVE: usize = 4;
-/// Minimum output columns in one dynamic tile. Keeps MLAS/KAI/hand GEMV calls
+/// Minimum output columns in one dynamic tile. Keeps native/KAI GEMV calls
 /// coarse enough that the extra atomic `fetch_add` scheduling is amortized.
 const MIN_STEAL_OUTPUTS_PER_TASK: usize = 32;
 
@@ -673,24 +629,6 @@ struct NodeSense {
     publish_ns: AtomicU64,
 }
 
-/// Observable scheduling behaviour of the persistent SPMD decode pool.
-///
-/// Every field is monotonic since process start and is read as a *delta* across
-/// a measured phase, the way [`crate::task_runtime::testing::counters`] already
-/// is. They exist so a harness can assert **what the scheduler did** instead of
-/// inferring it from a timing difference: on a shared runner a park/wake
-/// regression and a noisy neighbour produce the same slowdown, and only one of
-/// them changes `parks`.
-///
-/// This closes a gap that made the blocktime knob untunable. Whether a worker
-/// spins through an inter-token gap or parks and pays a futex wake was
-/// observable only as wall time and process-wide `sys` time, both of which are
-/// contaminated by anything else on the host and by the harness's own gap
-/// generator. `spin_hits` and `parks` are per-worker, per-op, and immune to
-/// both.
-///
-/// Not collected on the `--features mlas` work-stealing schedule, which is a
-/// separate executor with its own wait policy and is never the production path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpmdCounters {
     /// Ops published to the worker set through the barrier.
@@ -1699,12 +1637,7 @@ pub struct SpmdDecodePools {
     /// `&'static` through [`pools`]). Only touched at teardown, never on the hot
     /// path. Drained on the first shutdown so the operation is idempotent.
     join_handles: Mutex<Vec<JoinHandle<()>>>,
-    /// Deckard's Eigen-style persistent work-stealing pool. In `Steal` mode this
-    /// is the only resident worker set: decode ops publish coarse MLAS/KAI tiles
-    /// directly to this pool so delayed workers do not strand a static SPMD
-    /// shard behind a hard barrier.
-    #[cfg(feature = "mlas")]
-    work_stealing_pool: Option<mlas_sys::WorkStealingThreadPool>,
+
     /// Compute shards assigned to each node, node-major, matching global worker
     /// index order (shards `0..counts[0]` are node 0, and so on).
     ///
@@ -1938,37 +1871,11 @@ fn decode_schedule_from_raw(raw: Option<&str>) -> Option<DecodeSchedule> {
     }
 }
 
-/// The schedule to build with: an explicit [`DECODE_SCHEDULE_ENV`] value if it
-/// names one, else the default for this executor and topology.
-///
-/// The default is the dynamic cursor on a **single-node native** pool, and the
-/// fixed split everywhere else. Both exclusions are deliberate:
-///
-/// - **Not a confirmed single node.** [`SpmdDecodePools::place_rows`]
-///   first-touches each lane's row range on that lane's node, so under a fixed
-///   split a lane only ever streams node-local weights. A dynamic cursor breaks
-///   that pairing: a lane can claim a tile another node first-touched and read
-///   it across the interconnect. That argument is vacuous only when there is
-///   genuinely no remote memory to reach, so the guard is *positive*: one
-///   worker shard **and** [`decode_affinity::host_is_single_numa_node`]
-///   affirming it. One shard alone is not evidence -- `node_shards_with` also
-///   builds a single shard when the topology could not be read at all, which is
-///   exactly what a container with an unmounted `/sys/devices/system/node` and a
-///   cpuset spanning two sockets looks like. Unknown resolves to `Fixed`.
-/// - **`--features mlas`.** There, `Steal` does not tile our pool at all -- it
-///   substitutes MLAS's own executor, which spawns and places its own threads,
-///   has no dispatcher shard, no pinning of ours and no barrier counters. That
-///   is a different change with a different risk profile, and none of the
-///   evidence for this default was collected on it.
-///
-/// An explicit value keeps its exact current meaning in every configuration, so
-/// `=fixed` is a complete escape hatch and `=steal` still selects MLAS's pool
-/// where that is what it selects today.
 fn resolve_decode_schedule(raw: Option<&str>, single_node: bool) -> DecodeSchedule {
     if let Some(explicit) = decode_schedule_from_raw(raw) {
         return explicit;
     }
-    if cfg!(feature = "mlas") || !single_node {
+    if !single_node {
         return DecodeSchedule::Fixed;
     }
     DecodeSchedule::Steal
@@ -2079,48 +1986,6 @@ impl SpmdDecodePools {
         } else {
             None
         };
-
-        #[cfg(feature = "mlas")]
-        if schedule == DecodeSchedule::Steal {
-            // The research executor owns its thread budget and includes the
-            // caller as worker zero. It does not use our native dispatcher
-            // shard, so do not append another caller slot to that budget.
-            return Self {
-                shared: None,
-                join_handles: Mutex::new(Vec::new()),
-                work_stealing_pool: Some(
-                    mlas_sys::WorkStealingThreadPool::new(total_threads)
-                        .expect("spawn persistent work-stealing decode pool"),
-                ),
-                node_worker_counts: node_thread_counts.clone(),
-                node_thread_counts,
-                dispatcher_shard: None,
-                // The work-stealing pool spawns and places its own threads; we
-                // assign no pin target, so there is no placement of ours to
-                // report. Empty (rather than a vec of `None`) says "no claim"
-                // instead of "claimed nothing", and `worker_cpus()` documents
-                // the distinction.
-                worker_cpus: Vec::new(),
-                // The MLAS work-stealing pool hands out tiles dynamically, so
-                // there is no static lane->chunk map to permute. Recording the
-                // identity here says "this pool makes no such assignment"
-                // rather than silently implying the knob applies.
-                chunk_permutation: ChunkPermutation::Identity,
-                // Likewise: threads we neither spawned nor pinned have no
-                // placement of ours to observe.
-                worker_placements: Vec::new(),
-                #[cfg(test)]
-                affinity_calls,
-                total_workers: total_threads,
-                schedule,
-                // No inline dispatcher on this path, so nothing reserved one.
-                dispatcher_cpu: None,
-                dispatcher_pin_required: false,
-                dispatcher_tid: AtomicI64::new(0),
-                dispatcher_observed_cpu: AtomicI64::new(-1),
-                dispatcher_cpu_changes: AtomicU64::new(0),
-            };
-        }
 
         let shared = Arc::new(SharedState {
             node_sense: (0..node_count)
@@ -2445,8 +2310,7 @@ impl SpmdDecodePools {
         Self {
             shared: Some(shared),
             join_handles: Mutex::new(handles),
-            #[cfg(feature = "mlas")]
-            work_stealing_pool: None,
+
             node_worker_counts,
             node_thread_counts,
             dispatcher_shard,
@@ -2529,8 +2393,8 @@ impl SpmdDecodePools {
     /// realized one would reproduce, inside the very mechanism built to catch
     /// it, the unverified-label defect of #1729 and #1792.
     ///
-    /// An **empty** slice means the pool makes no placement claim at all (the
-    /// `mlas` work-stealing pool places its own threads); an **all-`None`**
+    /// An **empty** slice means the pool makes no worker-placement claim;
+    /// an **all-`None`**
     /// slice means this pool spawned workers and deliberately left them free
     /// (`ONNX_GENAI_CPU_DECODE_AFFINITY=off`, or a host without pinning).
     ///
@@ -2699,10 +2563,6 @@ impl SpmdDecodePools {
         }))
     }
 
-    /// What each spawned worker observed about its own placement.
-    ///
-    /// Empty for a pool that spawned nothing of its own (the `--features mlas`
-    /// work-stealing schedule).
     pub fn worker_placements(&self) -> &[WorkerPlacement] {
         &self.worker_placements
     }
@@ -2751,29 +2611,12 @@ impl SpmdDecodePools {
         self.node_worker_counts.len()
     }
 
-    /// Snapshot this pool's scheduling counters. See [`SpmdCounters`].
-    ///
-    /// Monotonic since the pool was built, so a harness subtracts two snapshots
-    /// around the phase it cares about. Returns [`SpmdCounters::default`] on the
-    /// `--features mlas` work-stealing schedule, which has no barrier of ours to
-    /// instrument.
     pub fn counters(&self) -> SpmdCounters {
         self.shared
             .as_ref()
             .map_or_else(SpmdCounters::default, |shared| shared.counters())
     }
 
-    /// Per-worker barrier attribution, in global worker index order. See
-    /// [`SpmdWorkerProfile`].
-    ///
-    /// Monotonic since the pool was built, like [`Self::counters`], so a harness
-    /// subtracts two snapshots around the phase it cares about. Empty on the
-    /// `--features mlas` work-stealing schedule, which has no barrier of ours.
-    ///
-    /// The dispatcher's own shard is deliberately absent: it never waits to be
-    /// woken and never acknowledges the barrier, so every field here would be
-    /// either meaningless or zero for it, and including a permanently-zero row
-    /// would read as "this worker is never late" rather than "not measured".
     pub fn worker_profiles(&self) -> Vec<SpmdWorkerProfile> {
         self.shared
             .as_ref()
@@ -2784,31 +2627,11 @@ impl SpmdDecodePools {
         self.schedule == DecodeSchedule::Steal
     }
 
-    /// Whether `Steal` is served by MLAS's own thread pool rather than by the
-    /// cursor over our tiles. Distinct executors, distinct grain, distinct
-    /// threads -- so a reader that only knows "stealing" knows very little.
-    fn work_stealing_executor_is_foreign(&self) -> bool {
-        #[cfg(feature = "mlas")]
-        {
-            self.work_stealing_pool.is_some()
-        }
-        #[cfg(not(feature = "mlas"))]
-        {
-            false
-        }
-    }
-
     /// Tiles per worker to cut the output into when no explicit override is set.
     ///
-    /// Keyed off the executor that will actually run the tiles rather than off
-    /// the `mlas` feature, because the two are not the same question: a build
-    /// with the feature on still runs the native cursor whenever the MLAS pool
-    /// was not the one constructed.
+    /// The native atomic cursor uses this coarse default. Explicit tile-grain
+    /// configuration is resolved separately from the fixed/stealing schedule.
     fn default_steal_tiles_per_worker(&self) -> usize {
-        #[cfg(feature = "mlas")]
-        if self.work_stealing_pool.is_some() {
-            return DEFAULT_STEAL_TILES_PER_WORKER_MLAS;
-        }
         DEFAULT_STEAL_TILES_PER_WORKER_NATIVE
     }
 
@@ -3074,15 +2897,6 @@ impl SpmdDecodePools {
     where
         F: Fn(usize) + Sync,
     {
-        #[cfg(feature = "mlas")]
-        if let Some(pool) = &self.work_stealing_pool {
-            pool.parallel_for(0, self.total_workers, 1, |_worker, begin, end| {
-                for global_index in begin..end {
-                    job(global_index);
-                }
-            });
-            return;
-        }
         let shared = self
             .shared
             .as_ref()
@@ -3408,8 +3222,8 @@ impl SpmdDecodePools {
         let failure = crate::scoped_scratch::DispatchFailure::new();
         self.dispatch_output_rows_worker_indexed(result, k, &|worker, start, output| {
             // SAFETY: native fixed/stealing callbacks use the unique global
-            // worker id; the MLAS loop supplies its executing worker id. Each
-            // worker executes callbacks sequentially and dispatch joins all.
+            // worker id. Each worker executes callbacks sequentially and
+            // dispatch joins all callbacks before returning.
             failure.record(unsafe {
                 slots.with_slot(worker, |scratch| compute(start, output, scratch))
             });
@@ -3434,22 +3248,12 @@ impl SpmdDecodePools {
 
     /// Public view of the contiguous `(start, len)` output-column segment each
     /// global worker owns when a length-`n` GEMV output is sharded across the
-    /// pool. Callers that pre-partition a weight along N (e.g. one MLAS SQNBit
-    /// packed shard per worker) use this to build shards that line up exactly
-    /// with [`Self::dispatch_output_rows_indexed`].
+    /// pool. Callers that pre-partition a weight along N use the same boundaries
+    /// as dispatch, including when a native GEMV has a serial shape gate.
     ///
-    /// Every segment boundary is snapped to a multiple of `align` (the last,
-    /// `n`-terminated segment excepted). This matters for kernels whose SIMD
-    /// column-tiling is *not* bit-stable across an arbitrary N-partition: MLAS's
-    /// SQNBit GEMV processes output columns in fixed-width N-tiles, so a shard
-    /// boundary that falls *mid-tile* forces MLAS's remainder path to reduce a
-    /// block-sum in a different order than the full-width call, shifting that
-    /// column by ~1 ULP. Aligning every interior boundary to the N-tile width
-    /// keeps every tile whole inside a single shard, so each shard reproduces
-    /// the full-width tiling exactly and the concatenated output is
-    /// bit-identical to the unsharded call (verified `max_ulp = 0`). Pass
-    /// `align = 1` for kernels whose per-column result is already
-    /// partition-independent (e.g. the hand int4/int8 GEMV).
+    /// `align` preserves whole kernel tiles inside each shard. Kernels whose
+    /// per-column result is partition-independent can use `align = 1`; kernels
+    /// with boundary-sensitive tiling require their actual tile alignment.
     pub fn output_column_segments(&self, n: usize, align: usize) -> Vec<(usize, usize)> {
         self.output_segments_aligned(n, align)
     }
@@ -3477,24 +3281,7 @@ impl SpmdDecodePools {
         if self.uses_work_stealing() {
             let next = AtomicUsize::new(0);
             let next = &next;
-            #[cfg(feature = "mlas")]
-            if let Some(pool) = &self.work_stealing_pool {
-                pool.parallel_for(0, segments.len(), 1, |_worker, begin, end| {
-                    for task_index in begin..end {
-                        let (start, len) = table.segments[task_index];
-                        if len == 0 {
-                            continue;
-                        }
-                        // SAFETY: dynamic segments are disjoint, in-bounds
-                        // column ranges; each task index is claimed once by
-                        // exactly one work-stealing chunk.
-                        let outputs =
-                            unsafe { std::slice::from_raw_parts_mut(table.base.add(start), len) };
-                        compute(task_index, start, outputs);
-                    }
-                });
-                return;
-            }
+
             let job = move |_global_index: usize| loop {
                 let task_index = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&(start, len)) = table.segments.get(task_index) else {
@@ -3652,24 +3439,7 @@ impl SpmdDecodePools {
             segments: &segments,
         };
         let table = &table;
-        #[cfg(feature = "mlas")]
-        if let Some(pool) = &self.work_stealing_pool {
-            pool.parallel_for(0, segments.len(), 1, |worker, begin, end| {
-                for task_index in begin..end {
-                    let (start, len) = table.segments[task_index];
-                    if len == 0 {
-                        continue;
-                    }
-                    // SAFETY: each dynamic tile is a disjoint, in-bounds row
-                    // range, and the work-stealing pool hands every tile chunk
-                    // to exactly one worker.
-                    let outputs =
-                        unsafe { std::slice::from_raw_parts_mut(table.base.add(start), len) };
-                    compute(worker, start, outputs);
-                }
-            });
-            return;
-        }
+
         let next = AtomicUsize::new(0);
         let next = &next;
         let job = move |global_index: usize| loop {
@@ -3983,7 +3753,7 @@ pub fn decode_path_label() -> &'static str {
 }
 
 /// How the built pool actually splits rows, and at what grain -- e.g.
-/// `"steal-native:4"`, `"steal-mlas:1"`, `"fixed"`, `"unresolved"`.
+/// `"steal-native:4"`, `"fixed"`, `"unresolved"`.
 ///
 /// Space-free on purpose: this is printed as one whitespace-delimited field in
 /// benchmark output.
@@ -4006,12 +3776,7 @@ pub fn decode_schedule_label() -> String {
     }
     let tiles =
         steal_tiles_per_worker_override().unwrap_or_else(|| pool.default_steal_tiles_per_worker());
-    let executor = if pool.work_stealing_executor_is_foreign() {
-        "steal-mlas"
-    } else {
-        "steal-native"
-    };
-    format!("{executor}:{tiles}")
+    format!("steal-native:{tiles}")
 }
 
 /// The width a decode request asked for, what it actually got, and which path
@@ -4276,15 +4041,10 @@ static PERSISTENT_POOL_DEFAULT: AtomicBool = AtomicBool::new(true);
 /// (`onnx-genai-engine`'s native decode loop): resident workers, one barrier
 /// per projection, no fork/join. A host that never enters such a scope -- the
 /// plugin EP, where ONNX Runtime owns the graph and the threads -- gets only
-/// the costs: resident workers competing with ORT's own intra-op pool, and an
-/// MLAS weight partitioned into one shard per persistent decode worker
-/// (`available_parallelism() / 2` by default), which caps an unscoped decode
-/// GEMV at that worker count however many threads the host has.
-///
-/// Measured on the plugin path (32 vCPU AMD EPYC 9V74, MLAS build, int4
-/// block-32, K=N=2048, M=1, p50 of 41 runs, each backend alone in its process):
-/// 0.376 ms with the pool built against 0.092 ms without it, with ONNX
-/// Runtime's own CPU EP at 0.097 ms.
+/// the costs of resident workers competing with ORT's own intra-op pool.
+/// The plugin therefore defaults this pool off; a host driving native SPMD
+/// scopes can explicitly request it. This policy does not claim that a Rayon,
+/// task-runtime or ORT host-pool width is the persistent pool's worker count.
 ///
 /// An explicit `PERSISTENT_POOL_ENV` setting always wins. Must be called before
 /// the first [`pools()`] query; afterwards the built layout is fixed for the
@@ -5253,19 +5013,7 @@ fn report_spmd_fallback(message: &str) {
 /// otherwise. See `docs/architecture/ERROR_AND_LOGGING_CONVENTIONS.md` for level guidance.
 fn report_pool_built(mode: PersistenceMode) {
     let label = match mode {
-        // Names the *executor*, not the schedule. Only the MLAS build swaps the
-        // pool out for a foreign one; the native dynamic cursor is still this
-        // pool, with our threads, our pinning and our barrier, so it must keep
-        // reporting `spmd-pool`. Keying this off the schedule alone would
-        // relabel every default single-node native build and break the callers
-        // that assert an exact path.
-        PersistenceMode::On
-            if cfg!(feature = "mlas")
-                && decode_schedule_from_raw(std::env::var(DECODE_SCHEDULE_ENV).ok().as_deref())
-                    == Some(DecodeSchedule::Steal) =>
-        {
-            "work-stealing-pool"
-        }
+        // The fixed and stealing schedules both use this native executor.
         PersistenceMode::On => "spmd-pool",
         PersistenceMode::Adaptive => "adaptive",
         PersistenceMode::Off => "flat",
@@ -5994,12 +5742,9 @@ mod tests {
             decode_schedule_from_raw(Some("fixed")),
             Some(DecodeSchedule::Fixed)
         );
-        // The scheduling *policy* has no MLAS dependency -- the dynamic claim is
-        // an atomic cursor over the tile table dispatched on the native SPMD
-        // pool. Only the optional alternative executor is MLAS-provided, so
-        // `steal` must parse identically in a default build. Asserted
-        // unconditionally on purpose: a `cfg!(feature = "mlas")` expectation here
-        // is what let the selector go inert in production unnoticed.
+        // Steal is an atomic cursor over native SPMD tiles. Assert selection
+        // as well as direct construction so the user-facing knob cannot become
+        // inert while the implementation's arithmetic tests continue passing.
         assert_eq!(
             decode_schedule_from_raw(Some("steal")),
             Some(DecodeSchedule::Steal)
@@ -6028,16 +5773,12 @@ mod tests {
         }
     }
 
-    /// The default is topology- and executor-dependent, and both exclusions are
-    /// load-bearing rather than conservative decoration: a multi-node pool would
-    /// break the `place_rows` first-touch pairing a fixed split guarantees, and
-    /// an MLAS build would substitute a foreign executor instead of tiling ours.
+    /// The default depends on topology: stealing across nodes would break the
+    /// `place_rows` first-touch pairing guaranteed by the fixed split.
     #[test]
     fn the_default_schedule_steals_only_on_a_single_node_native_pool() {
         let single = resolve_decode_schedule(None, true);
-        if cfg!(feature = "mlas") {
-            assert_eq!(single, DecodeSchedule::Fixed);
-        } else {
+        {
             assert_eq!(single, DecodeSchedule::Steal);
         }
         assert_eq!(
@@ -6132,12 +5873,8 @@ mod tests {
         // unclaimed tile left for a lane that finished early.
         let tiles = pool.default_steal_tiles_per_worker();
         let dynamic = pool.work_stealing_segments_aligned(n, align);
-        #[cfg(feature = "mlas")]
-        assert_eq!(tiles, DEFAULT_STEAL_TILES_PER_WORKER_MLAS);
-        if cfg!(feature = "mlas") {
-            // The MLAS executor keeps its coarse one-tile grain, so there is
-            // nothing to steal and no tile-count assertion to make.
-        } else {
+
+        {
             assert_eq!(tiles, DEFAULT_STEAL_TILES_PER_WORKER_NATIVE);
             assert!(
                 dynamic.len() > pool.total_workers,
@@ -6158,8 +5895,7 @@ mod tests {
         pool.shutdown();
     }
 
-    /// The dynamic claim must be reachable *and correct* in a default,
-    /// MLAS-free build. The other `work_stealing_*` tests construct
+    /// The native dynamic claim must be reachable *and correct*. The other `work_stealing_*` tests construct
     /// `DecodeSchedule::Steal` directly, which is precisely how the selector
     /// came to be inert in production without any test noticing: the
     /// implementation was covered, its reachability was not. This one starts
@@ -6168,7 +5904,7 @@ mod tests {
     /// from a cursor that overruns and no duplicates from two workers claiming
     /// one tile.
     #[test]
-    fn work_stealing_is_reachable_from_the_env_string_without_mlas() {
+    fn work_stealing_is_reachable_from_the_env_string() {
         let schedule = decode_schedule_from_raw(Some("steal")).expect("`steal` names a schedule");
         assert_eq!(
             schedule,
@@ -9171,8 +8907,8 @@ mod tests {
     fn worker_row_segments_aligned_snaps_interior_boundaries_and_covers_every_row() {
         // Every interior boundary must be a multiple of `align`; the segments
         // must still be contiguous, disjoint, and cover exactly 0..n. This is
-        // the invariant the MLAS SQNBit decode shard path relies on to keep each
-        // N-tile whole (and thus bit-identical to the full-width call).
+        // the alignment invariant required by boundary-sensitive kernel tiles;
+        // their numerical equivalence is checked by the relevant kernel tests.
         let pool = single_group_pool(3);
         for &align in &[4usize, 16] {
             for &n in &[97usize, 128, 151936, 1, 0, 5, 17] {

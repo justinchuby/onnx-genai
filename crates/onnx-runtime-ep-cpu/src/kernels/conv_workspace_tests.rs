@@ -33,10 +33,7 @@ fn coarse_col_and_nn_tiers_keep_dirty_reuse_groups_and_epilogues() {
         .1;
     if std::env::var_os(CHILD).is_none() {
         let mut backends = vec!["generic"];
-        #[cfg(all(
-            not(feature = "mlas"),
-            any(target_arch = "x86", target_arch = "x86_64")
-        ))]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if crate::backend::has_simd_x86() {
             backends.push("simd");
         }
@@ -60,7 +57,7 @@ fn coarse_col_and_nn_tiers_keep_dirty_reuse_groups_and_epilogues() {
         }
         return;
     }
-    crate::dispatch_ledger::enable();
+
     for workers in [1, 4] {
         rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
@@ -99,7 +96,7 @@ fn coarse_col_and_nn_tiers_keep_dirty_reuse_groups_and_epilogues() {
                     let x = Owned::f32(&g.x, &vec![1. + round as f32 * 0.25; g.x.iter().product()]);
                     let mut y = Owned::f32(&g.output, &vec![91.; g.output.iter().product()]);
                     backing.fill(u128::MAX);
-                    crate::dispatch_ledger::reset();
+
                     let inputs = [x.view(), w.view(), bias.view()];
                     let offer = WorkspaceView::new(DevicePtrMut(origin.cast()), available);
                     let result = kernel.execute_in_context(
@@ -119,7 +116,6 @@ fn coarse_col_and_nn_tiers_keep_dirty_reuse_groups_and_epilogues() {
                         assert!(result.unwrap_err().to_string().contains("workspace"));
                         assert!(y.to_f32().iter().all(|&v| v == 91.));
                         assert!(bytes.iter().all(|&v| v == 0xff));
-                        assert!(crate::dispatch_ledger::snapshot().is_empty());
                     } else {
                         result.unwrap();
                         let expected = scalar_ref_execute(
@@ -136,19 +132,7 @@ fn coarse_col_and_nn_tiers_keep_dirty_reuse_groups_and_epilogues() {
                             false,
                         );
                         assert_eq!(y.to_f32(), expected);
-                        let seen = crate::dispatch_ledger::snapshot();
-                        let gemm: Vec<_> = seen
-                            .iter()
-                            .filter(|o| o.family == crate::dispatch_ledger::KernelFamily::MatMulF32)
-                            .collect();
-                        assert!(!gemm.is_empty(), "{seen:?}");
                         let native = preferred > minimum && available >= preferred;
-                        let isa = if native {
-                            crate::dispatch_ledger::Isa::Avx2Fma
-                        } else {
-                            crate::dispatch_ledger::Isa::Scalar
-                        };
-                        assert!(gemm.iter().all(|o| o.isa == isa), "{seen:?}");
                         if !native {
                             assert!(bytes[minimum..].iter().all(|&v| v == 0xff));
                         }
@@ -157,7 +141,6 @@ fn coarse_col_and_nn_tiers_keep_dirty_reuse_groups_and_epilogues() {
                 }
             });
     }
-    crate::dispatch_ledger::disable();
 }
 
 #[test]

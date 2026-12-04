@@ -42,7 +42,7 @@ use std::ffi::OsString;
 /// ```ignore
 /// let _probe = lock_dispatch_probe();
 /// let _backend = backend_env_lock().lock().unwrap();
-/// let _env = EnvVarGuard::set("NXRT_CPU_GEMM_BACKEND", "mlas");
+/// let _env = EnvVarGuard::set("NXRT_CPU_GEMM_BACKEND", "generic");
 /// ```
 ///
 /// # Scope

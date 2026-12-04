@@ -1,16 +1,14 @@
-"""Smoke test for a built ``nxrt-ep-cpu`` wheel, run by cibuildwheel.
+"""Check the installed native CPU wheel's library, build identity and notice.
 
-Asserts two things about the *installed* wheel: the cdylib is present, and it
-is the build this platform asked cargo for. The second half matters because a
-fallback (pure-Rust) build is invisible at runtime and costs an order of
-magnitude on the quantized matmul operators — `setup.py` records the intent in
-``nxrt_ep_cpu._build``, and the cdylib reports the truth through
-``nxrt_ep_build_features``.
+The bundled library must match the features recorded by setup.py. A test-probe
+build must not be shipped as the native wheel. This check makes no performance
+comparison with historical implementations.
 """
 
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import nxrt_ep_cpu
 from nxrt_ep_cpu import _build
@@ -22,5 +20,14 @@ reported = nxrt_ep_cpu.build_features()
 assert reported == _build.EXPECTED_FEATURES, (
     f"bundled cdylib reports build features {reported!r}, but this wheel was "
     f"built asking for {_build.EXPECTED_FEATURES!r}"
+)
+notice_path = Path(nxrt_ep_cpu.__file__).with_name("MLAS_LICENSE")
+notice = notice_path.read_text(encoding="utf-8")
+assert (
+    "Copyright (c) Microsoft Corporation" in notice
+    and "Permission is hereby granted" in notice
+), (
+    f"Packaged attribution notice {notice_path} is incomplete; include the complete "
+    "CPU kernel MLAS_LICENSE in the wheel package data."
 )
 print("OK", path, f"features={reported!r}")

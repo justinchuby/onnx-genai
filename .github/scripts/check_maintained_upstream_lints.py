@@ -22,6 +22,44 @@ from maintained_lint import (
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def failure_summary(log: Path, limit: int = 12_000) -> str:
+    """Surface bounded compiler errors; preserve the complete log as evidence."""
+    errors = []
+    size = 0
+    with log.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            try:
+                row = json.loads(line)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(row, dict) or row.get("reason") != "compiler-message":
+                continue
+            message = row.get("message", {})
+            if not isinstance(message, dict) or message.get("level") != "error":
+                continue
+            rendered = message.get("rendered")
+            if not isinstance(rendered, str) or not rendered:
+                code = message.get("code") or {}
+                code = code.get("code", "") if isinstance(code, dict) else ""
+                spans = message.get("spans") or []
+                primary = next((span for span in spans if span.get("is_primary")), {})
+                location = ":".join(str(primary.get(key, "?")) for key in ("file_name", "line_start", "column_start"))
+                rendered = f"error[{code}]: {message.get('message', '')}\n --> {location}"
+            errors.append(rendered.rstrip())
+            size += len(rendered)
+            if size >= limit:
+                break
+    if errors:
+        text = "Compiler errors:\n" + "\n".join(errors)
+    else:
+        with log.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - limit))
+            text = "Command log tail:\n" + stream.read().decode("utf-8", errors="replace").strip()
+    marker = "\n[diagnostic excerpt truncated; complete log retained]"
+    return text if len(text) <= limit else text[:limit - len(marker)] + marker
+
+
 def strip_denied_warnings(arguments):
     result = []
     index = 0
@@ -226,7 +264,8 @@ def main():
         receipt["steps"].append({"name": name, "command": argv, "cwd": str(cwd), "returncode": process.returncode,
                                  "log": str(log), "log_sha256": digest(log.read_bytes())})
         save()
-        require(process.returncode == 0, f"actual lint step {name} failed {process.returncode}; inspect {log}")
+        if process.returncode != 0:
+            require(False, f"actual lint step {name} failed {process.returncode}; inspect {log}\n{failure_summary(log)}")
         return log
     save()
     try:

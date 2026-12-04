@@ -6,14 +6,12 @@ use onnx_runtime_ep_api::{CapacityRange, WorkspaceLayout, WorkspaceRequirement, 
 
 pub(super) enum DenseSelection {
     NotHalf,
-    Widened,
     Half(HalfFormat),
 }
 pub(super) fn select_dense(
     a: &TensorView,
     b: &TensorView,
     geom: &MatMulGeometry,
-    backend: CpuBackend,
 ) -> DenseSelection {
     let Some(format) = half_storage_format(a.dtype, b.dtype) else {
         return DenseSelection::NotHalf;
@@ -25,9 +23,6 @@ pub(super) fn select_dense(
             && (!half_source::aligned_host(a) || !half_source::aligned_host(b)))
     {
         return DenseSelection::NotHalf;
-    }
-    if widened_sgemm_beats_half_gemm(format, geom, backend) {
-        return DenseSelection::Widened;
     }
     DenseSelection::Half(format)
 }
@@ -149,7 +144,7 @@ impl OperationPlan {
         if geom.result_len == 0 || geom.k == 0 {
             return Ok(Self::EMPTY);
         }
-        let DenseSelection::Half(format) = select_dense(a, b, geom, backend) else {
+        let DenseSelection::Half(format) = select_dense(a, b, geom) else {
             return Self::f32(geom, backend);
         };
         Self::tile(format, geom)

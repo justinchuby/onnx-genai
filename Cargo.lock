@@ -2084,15 +2084,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mlas-sys"
-version = "0.1.0-dev.6"
-dependencies = [
- "cc",
- "libm",
- "rayon",
-]
-
-[[package]]
 name = "monostate"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2932,7 +2923,6 @@ dependencies = [
  "half",
  "libc",
  "libm",
- "mlas-sys",
  "num-traits",
  "onnx-runtime-einsum-conformance",
  "onnx-runtime-ep-api",

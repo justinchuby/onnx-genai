@@ -830,12 +830,8 @@ fn the_inline_operand_boundary_is_off_by_none() {
 /// This is the strongest portable assertion: if `dlsym` finds them, they are
 /// The cdylib reports the optional features it was built with.
 ///
-/// A packaged cdylib is opaque, and the difference between an MLAS build and a
-/// pure-Rust one is an order of magnitude on the quantized matmul paths. The
-/// wheel's smoke test reads this symbol to prove what it shipped, so the
-/// symbol must exist, must be a valid C string, and must agree with the
-/// feature set this test binary was compiled with -- a stale string that
-/// always says "mlas" would make that proof worthless.
+/// Read real exported build metadata, including diagnostic feature builds.
+/// A constant empty string must fail when either optional probe is compiled.
 #[test]
 fn l1_build_features_match_the_compiled_feature_set() {
     let path = find_cdylib();
@@ -849,7 +845,14 @@ fn l1_build_features_match_the_compiled_feature_set() {
     let reported = unsafe { std::ffi::CStr::from_ptr(ptr) }
         .to_str()
         .expect("build features are ASCII");
-    let expected = if cfg!(feature = "mlas") { "mlas" } else { "" };
+    let mut enabled = Vec::new();
+    if cfg!(feature = "dispatch_probe") {
+        enabled.push("dispatch_probe");
+    }
+    if cfg!(feature = "einsum_concurrency_probe") {
+        enabled.push("einsum_concurrency_probe");
+    }
+    let expected = enabled.join(",");
     assert_eq!(
         reported,
         expected,

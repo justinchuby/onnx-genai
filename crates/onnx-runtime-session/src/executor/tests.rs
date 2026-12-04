@@ -16408,10 +16408,6 @@ fn weight_derived_cache_owners_are_released_before_their_buffers_are_freed() {
         .split_once("fn release_owned_resources(&mut self)")
         .expect("Executor has a Drop impl")
         .1;
-    assert!(
-        !drop_body.contains("clear_mlas_packed_caches()"),
-        "dropping one executor must not clear another session's reference packs"
-    );
     let free = drop_body
         .find("self.buffers.drain()")
         .expect("the drop body frees the executor's buffers");
@@ -16572,9 +16568,8 @@ fn execution_trims_absent_trailing_outputs_without_changing_the_source() {
     assert_eq!(source.node(NodeId(0)).outputs, vec![Some(output), None]);
 }
 
-#[cfg(feature = "mlas")]
 #[test]
-fn qlinear_shape_variants_share_one_host_pack_within_the_session_node() {
+fn qlinear_native_shape_variants_use_only_governed_operation_workspace() {
     use onnx_runtime_memory_api::{DeviceKey, Tier};
     use onnx_runtime_memory_governor::{
         HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
@@ -16641,7 +16636,6 @@ fn qlinear_shape_variants_share_one_host_pack_within_the_session_node() {
         .unwrap();
     let cpu: Arc<dyn ExecutionProvider> =
         Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-    let predicted = onnx_runtime_ep_cpu::qlinear_packed_b_predicted_bytes(&graph);
     let mut executor = Executor::build(
         graph.clone(),
         Arc::new(WeightStore::new()),
@@ -16651,27 +16645,19 @@ fn qlinear_shape_variants_share_one_host_pack_within_the_session_node() {
     )
     .unwrap();
     assert_eq!(governor.used(Tier::Host), 0);
-    let mut packed_bytes = 0;
     for rows in [3, 1, 5, 1] {
         let input =
             Tensor::from_raw(DataType::Uint8, vec![rows, 64], &vec![129; rows * 64]).unwrap();
         let output = executor.run(&[("a", &input)]).unwrap();
         assert_eq!(output[0].as_bytes(), &vec![129; rows * 96]);
-        if packed_bytes == 0 {
-            packed_bytes = governor.used(Tier::Host) - manager.process_used(Tier::Host);
-        }
         assert!(
-            packed_bytes > 0,
-            "the actual execution must have built a pack"
-        );
-        assert!(
-            predicted >= packed_bytes,
-            "the node prediction must cover its actual packed layout"
+            manager.process_used(Tier::Host) > 0,
+            "execution must exercise real governed workspace"
         );
         assert_eq!(
             governor.used(Tier::Host),
-            packed_bytes + manager.process_used(Tier::Host),
-            "new activation shapes must share one constant B allocation"
+            manager.process_used(Tier::Host),
+            "native QLinearMatMul must not retain a separate derived B pack across shapes"
         );
     }
     assert!(
@@ -16686,17 +16672,15 @@ fn qlinear_shape_variants_share_one_host_pack_within_the_session_node() {
     );
     assert_eq!(
         governor.used(Tier::Host),
-        2 * packed_bytes + manager.process_used(Tier::Host),
-        "a separate session must own its own node state"
+        manager.process_used(Tier::Host),
+        "separate sessions must not create retained native B packs"
     );
     drop(executor);
-    assert_eq!(
-        governor.used(Tier::Host),
-        packed_bytes + manager.process_used(Tier::Host)
-    );
+    assert_eq!(governor.used(Tier::Host), manager.process_used(Tier::Host));
     drop(peer);
     assert_eq!(governor.used(Tier::Host), manager.process_used(Tier::Host));
     pool.trim_idle(u64::MAX).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
     assert_eq!(governor.used(Tier::Host), 0);
 }
 
@@ -17199,18 +17183,8 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
     assert_eq!(books.used(Tier::Host), 0);
 }
 
-#[cfg(feature = "mlas")]
 #[test]
-fn nbits_shape_variants_share_one_reference_pack_within_the_session_node() {
-    let predicted = onnx_runtime_ep_cpu::kernels::matmul_nbits::planned_nbits_node_retained_bytes(
-        4, 32, 0, 16, 128, false, false, false,
-    );
-    if predicted == 0 || predicted >= 128 * 16 * 4 {
-        eprintln!(
-            "MLAS Fp32 SQNBit pack unavailable on this tier; reference ownership regression not exercised"
-        );
-        return;
-    }
+fn nbits_native_shape_variants_borrow_wire_weights_without_retained_packs() {
     use onnx_runtime_memory_api::{DeviceKey, Tier};
     use onnx_runtime_memory_governor::{
         HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
@@ -17221,7 +17195,7 @@ fn nbits_shape_variants_share_one_reference_pack_within_the_session_node() {
     graph.opset_imports.insert("com.microsoft".into(), 1);
     let a = graph.create_named_value("a", DataType::Float32, vec![]);
     let y = graph.create_named_value("y", DataType::Float32, vec![]);
-    // Dynamic rows compile distinct shape variants of one reference-pack node.
+    // Dynamic rows compile distinct shape variants of one native wire-weight node.
     graph.mark_value_shape_unknown(a);
     graph.mark_value_shape_unknown(y);
     let mut init = |name: &str, dtype, dims: Vec<usize>, bytes| {
@@ -17279,7 +17253,6 @@ fn nbits_shape_variants_share_one_reference_pack_within_the_session_node() {
     )
     .unwrap();
     assert_eq!(books.used(Tier::Host), 0);
-    let mut retained = None;
     for shape in [vec![3, 128], vec![4, 128], vec![5, 128], vec![3, 128]] {
         let rows = shape[0];
         let input = Tensor::from_raw(
@@ -17294,25 +17267,19 @@ fn nbits_shape_variants_share_one_reference_pack_within_the_session_node() {
             output[0].as_bytes(),
             &[2.0f32.to_le_bytes(); 16].repeat(rows).concat()
         );
-        let bytes = books.used(Tier::Host) - manager.process_used(Tier::Host);
-        if let Some(first) = retained {
-            assert_eq!(bytes, first, "shape variants must share one reference pack");
-        } else {
-            assert!(
-                bytes > 0 && bytes < 128 * 16 * 4,
-                "the reference pack must be resident without an f32 expansion: {bytes}"
-            );
-            assert_eq!(
-                bytes, predicted,
-                "one node owns exactly its predicted reference payload"
-            );
-            retained = Some(bytes);
-        }
+        assert!(
+            manager.process_used(Tier::Host) > 0,
+            "execution must exercise real governed workspace"
+        );
+        assert_eq!(
+            books.used(Tier::Host),
+            manager.process_used(Tier::Host),
+            "native wire weights must not create a retained reference pack or f32 expansion"
+        );
     }
-    let retained = retained.unwrap();
     assert!(
         executor.cache.stats().entries >= 3,
-        "distinct resolved activation ranks must build separate kernels"
+        "distinct resolved activation shapes must build separate kernels"
     );
     let mut peer = Executor::build(graph, Arc::new(WeightStore::new()), cpu, None, None).unwrap();
     let input = Tensor::from_raw(
@@ -17327,22 +17294,19 @@ fn nbits_shape_variants_share_one_reference_pack_within_the_session_node() {
     );
     assert_eq!(
         books.used(Tier::Host),
-        2 * retained + manager.process_used(Tier::Host),
-        "sessions must own distinct reference packs"
+        manager.process_used(Tier::Host),
+        "separate sessions borrow wire weights without retained reference packs"
     );
     drop(executor);
-    assert_eq!(
-        books.used(Tier::Host),
-        retained + manager.process_used(Tier::Host)
-    );
+    assert_eq!(books.used(Tier::Host), manager.process_used(Tier::Host));
     assert_eq!(
         peer.run(&[("a", &input)]).unwrap()[0].as_bytes(),
         &[2.0f32.to_le_bytes(); 48].concat()
     );
     assert_eq!(
         books.used(Tier::Host),
-        retained + manager.process_used(Tier::Host),
-        "other session teardown keeps warm ownership"
+        manager.process_used(Tier::Host),
+        "other session teardown preserves native numerical execution and workspace ownership"
     );
     drop(peer);
     assert_eq!(books.used(Tier::Host), manager.process_used(Tier::Host));

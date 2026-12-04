@@ -743,7 +743,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         // Pure-Rust kernels need no device resources or external libraries. This
         // is the earliest per-session hook that runs before any GEMM, so it is
         // where the explicit decode budget is turned into a process-wide bound
-        // on prefill/MLAS Rayon parallelism (and, on Linux, CPU affinity) -- a
+        // on native prefill Rayon parallelism (and, on Linux, CPU affinity) -- a
         // no-op unless a budget is set.
         crate::kernels::matmul_nbits::try_bound_process_to_decode_budget()
             .map_err(EpError::KernelFailed)?;

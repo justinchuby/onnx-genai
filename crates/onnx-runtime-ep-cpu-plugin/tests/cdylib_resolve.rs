@@ -13,10 +13,6 @@ const PACKAGE: &str = "onnx-runtime-ep-cpu-plugin";
 
 /// Features to rebuild the cdylib with, mirroring this test binary's own.
 ///
-/// `cargo test -p onnx-runtime-ep-cpu-plugin --features mlas` compiles the
-/// test with MLAS; without this the rebuild below would replace the cdylib
-/// with a default-feature build and the suite would load the wrong library.
-///
 /// Every feature of this package that changes the cdylib must be mirrored
 /// here. Omitting one does not fail loudly: the rebuild silently produces a
 /// library without it and the tests then measure the wrong binary. That is not
@@ -51,7 +47,7 @@ macro_rules! cdylib_features {
 // The single declaration site. Adding a feature to Cargo.toml without adding it
 // here fails `cdylib_feature_mirror`; adding it here mirrors it into the cdylib
 // rebuild automatically.
-cdylib_features!("mlas", "dispatch_probe", "einsum_concurrency_probe");
+cdylib_features!("dispatch_probe", "einsum_concurrency_probe");
 
 /// Locate the cpu-plugin cdylib, building it if needed.
 ///

@@ -132,7 +132,7 @@ impl<'a> FloatingWorkspace<'a> {
         let borrowed_int4 = if output_elements == 0 || kernel.round_affine_weights {
             None
         } else {
-            super::BorrowedInt4::new(kernel, inputs, can_prepack)
+            super::BorrowedInt4::new(kernel, inputs)
         };
         #[cfg(target_arch = "x86_64")]
         let quant = if output_elements == 0 {
@@ -149,7 +149,6 @@ impl<'a> FloatingWorkspace<'a> {
             || output_elements / n <= 1
             || kernel.k == 0
             || kernel.round_affine_weights
-            || kernel.weight_prepacked
             // A cache miss may stream rows even when the expanded full f32 B
             // cannot form a Rust slice. Do not reject that reachable decoder
             // merely to plan an impossible dense materialization.

@@ -53,64 +53,51 @@ fn wheel_test_command_names_a_file_that_exists() {
     );
 }
 
-/// Every operating system the wheel's *research* MLAS opt-in permits is
-/// compiled by a CI lane.
-///
-/// No shipped wheel enables MLAS — see `default_artifacts_are_mlas_free.rs`.
-/// `MLAS_TARGETS` is the allow-list for `NXRT_EP_CPU_RESEARCH_MLAS=1`, and a
-/// research build that cannot link is not useful either, so the promise that
-/// the vendored C++/asm builds on those systems still has to hold. Nothing else
-/// in the repository checks it, and the cost of breaking it is discovering, at
-/// the moment someone wants a differential number, that the reference does not
-/// compile on their machine.
-///
-/// The check is structural rather than textual: it reads `ci.yml`, resolves
-/// each job's runner operating systems (including `runs-on: ${{ matrix.os }}`
-/// expansions) and each MLAS build step's `runner.os` condition, then asserts
-/// the union covers every operating system in `MLAS_TARGETS`. Counting
-/// occurrences instead would stay green when a matrix row is deleted -- the
-/// darwin build exists only as a `runner.os != 'Linux'` step on the coverage
-/// matrix, so removing the `macos-latest` row silently drops it.
+/// Every CPU wheel runner OS must have a native plugin build in ordinary CI.
+/// Resolve runner matrices and step-level OS restrictions instead of counting
+/// command strings, so removing a matrix row cannot leave a false proof.
 #[test]
-fn every_mlas_wheel_target_is_built_by_a_ci_lane() {
-    let systems = mlas_target_systems();
-    assert!(!systems.is_empty(), "MLAS_TARGETS is empty");
-
-    let built = systems_building_mlas_in_ci();
-    let missing: Vec<&&str> = systems.iter().filter(|os| !built.contains(**os)).collect();
+fn every_cpu_wheel_platform_has_a_native_ci_plugin_build() {
+    let publish: serde_yaml::Value = serde_yaml::from_str(
+        &std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.github/workflows/publish-ep-plugins.yml"),
+        )
+        .expect("read plugin publishing workflow"),
+    )
+    .expect("publishing workflow YAML");
+    let cpu = publish
+        .get("jobs")
+        .and_then(|jobs| jobs.get("cpu"))
+        .expect("publishing workflow has CPU wheel job");
+    let systems = runner_systems(cpu);
+    assert_eq!(
+        systems,
+        std::collections::BTreeSet::from(["linux", "windows", "darwin"]),
+        "CPU wheel platform inventory changed; review packaging and native CI coverage together"
+    );
+    let steps = cpu
+        .get("steps")
+        .and_then(serde_yaml::Value::as_sequence)
+        .expect("CPU wheel job has steps");
+    assert!(
+        steps.iter().any(|step| step
+            .get("uses")
+            .and_then(serde_yaml::Value::as_str)
+            .is_some_and(|action| action.starts_with("pypa/cibuildwheel@"))),
+        "CPU release job must actually build wheels"
+    );
+    let built = systems_building_native_plugin_in_ci();
+    let missing: Vec<_> = systems.difference(&built).collect();
     assert!(
         missing.is_empty(),
-        "setup.py permits the MLAS research opt-in on {systems:?} but no ci.yml \
-         lane compiles the MLAS cdylib on {missing:?}; an unproven target only \
-         fails once someone tries to take a differential measurement there \
-         (lanes cover {built:?})"
+        "CPU wheels target {systems:?}, but native plugin build steps in CI cover only {built:?}; missing {missing:?}"
     );
 }
 
-/// The operating systems named by `MLAS_TARGETS` in `setup.py`.
-fn mlas_target_systems() -> std::collections::BTreeSet<&'static str> {
-    // Leaked so the returned names borrow from a `'static` string: this is a
-    // test binary that reads the file once.
-    let setup: &'static str = Box::leak(read("setup.py").into_boxed_str());
-    // The block ends at the first `)` in column zero; a `)` inside it always
-    // follows a tuple element, never a line start.
-    let targets = setup
-        .split("MLAS_TARGETS = frozenset(")
-        .nth(1)
-        .expect("setup.py declares MLAS_TARGETS")
-        .split("\n)")
-        .next()
-        .expect("MLAS_TARGETS is a closed expression");
-    targets
-        .split("(\"")
-        .skip(1)
-        .filter_map(|rest| rest.split('"').next())
-        .collect()
-}
-
 /// `sys.platform`-style names of every operating system on which some `ci.yml`
-/// step compiles the plugin cdylib with `--features mlas`.
-fn systems_building_mlas_in_ci() -> std::collections::BTreeSet<&'static str> {
+/// step compiles the native plugin cdylib.
+fn systems_building_native_plugin_in_ci() -> std::collections::BTreeSet<&'static str> {
     let ci: &'static str = Box::leak(
         std::fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml"),
@@ -135,7 +122,10 @@ fn systems_building_mlas_in_ci() -> std::collections::BTreeSet<&'static str> {
                 .get("run")
                 .and_then(serde_yaml::Value::as_str)
                 .unwrap_or_default();
-            if !run.contains("-p onnx-runtime-ep-cpu-plugin") || !run.contains("--features mlas") {
+            if !run.contains("cargo build")
+                || !run.contains("-p onnx-runtime-ep-cpu-plugin")
+                || run.contains("--features mlas")
+            {
                 continue;
             }
             let condition = step

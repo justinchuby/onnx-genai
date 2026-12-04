@@ -661,7 +661,6 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         }
 
         // NCHWC domain ops: f32-only.
-        (_, "com.microsoft.nchwc") => F32_ONLY,
 
         // Fail closed: unknown op → f32 only.
         _ => F32_ONLY,
@@ -810,20 +809,11 @@ operator_group_modules!(
     space_depth,
 );
 
-#[cfg(all(feature = "ops-cnn", feature = "mlas"))]
-pub mod conv;
-#[cfg(all(feature = "ops-cnn", not(feature = "mlas")))]
+#[cfg(feature = "ops-cnn")]
 #[path = "conv_ref.rs"]
 pub mod conv;
 #[cfg(feature = "ops-cnn")]
 mod conv_rank;
-// Research-only independent native Conv. The registry keeps its existing
-// feature-selected factory; backend_ab exposes the explicit comparison pair.
-#[cfg(all(feature = "ops-cnn", feature = "mlas"))]
-#[path = "conv_ref.rs"]
-pub(crate) mod conv_native;
-#[cfg(all(feature = "ops-cnn", feature = "mlas"))]
-pub mod nchwc;
 
 /// The set of ops the CPU EP implements for the Phase-1 BERT-on-CPU milestone.
 pub const PHASE1_OPS: &[&str] = &[
@@ -975,39 +965,6 @@ macro_rules! register_operator_group {
 }
 
 register_operator_group!(register_cnn_ops, "ops-cnn", |registry| {
-    #[cfg(feature = "mlas")]
-    {
-        registry.register(
-            OpKey::new(nchwc::REORDER_TO_BLOCKED_OP, nchwc::NCHWC_DOMAIN, 1),
-            onnx_runtime_ep_api::WorkspacePlanning::None,
-            Box::new(nchwc::NchwcReorderToBlockedFactory),
-        );
-        registry.register(
-            OpKey::new(nchwc::REORDER_TO_NCHW_OP, nchwc::NCHWC_DOMAIN, 1),
-            onnx_runtime_ep_api::WorkspacePlanning::None,
-            Box::new(nchwc::NchwcReorderToNchwFactory),
-        );
-        registry.register(
-            OpKey::new(nchwc::NCHWC_CONV_OP, nchwc::NCHWC_DOMAIN, 1),
-            onnx_runtime_ep_api::WorkspacePlanning::None,
-            Box::new(nchwc::NchwcConvFactory),
-        );
-        registry.register(
-            OpKey::new(nchwc::NCHWC_MAX_POOL_OP, nchwc::NCHWC_DOMAIN, 1),
-            onnx_runtime_ep_api::WorkspacePlanning::None,
-            Box::new(nchwc::NchwcPoolFactory::max()),
-        );
-        registry.register(
-            OpKey::new(nchwc::NCHWC_AVERAGE_POOL_OP, nchwc::NCHWC_DOMAIN, 1),
-            onnx_runtime_ep_api::WorkspacePlanning::None,
-            Box::new(nchwc::NchwcPoolFactory::average()),
-        );
-        registry.register(
-            OpKey::new(nchwc::NCHWC_GLOBAL_AVERAGE_POOL_OP, nchwc::NCHWC_DOMAIN, 1),
-            onnx_runtime_ep_api::WorkspacePlanning::None,
-            Box::new(nchwc::NchwcPoolFactory::global_average()),
-        );
-    }
     registry.register(
         OpKey::new("GridSample", "", 16),
         onnx_runtime_ep_api::WorkspacePlanning::None,
@@ -1074,20 +1031,12 @@ register_operator_group!(register_cnn_ops, "ops-cnn", |registry| {
     registry.register_through(
         OpKey::new("Conv", "", 1),
         onnx_runtime_ir::conv::SCHEMA_BF16_SINCE_OPSET - 1,
-        if cfg!(feature = "mlas") {
-            onnx_runtime_ep_api::WorkspacePlanning::None
-        } else {
-            onnx_runtime_ep_api::WorkspacePlanning::Metadata
-        },
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(conv::ConvFactory),
     );
     registry.register(
         OpKey::new("Conv", "", onnx_runtime_ir::conv::SCHEMA_BF16_SINCE_OPSET),
-        if cfg!(feature = "mlas") {
-            onnx_runtime_ep_api::WorkspacePlanning::None
-        } else {
-            onnx_runtime_ep_api::WorkspacePlanning::Metadata
-        },
+        onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(conv::ConvFactory),
     );
     registry.register(
@@ -1257,7 +1206,6 @@ pub(crate) fn build_cpu_registry_with_resources(
     let host_cache = resources.expert_cache().clone();
     let derived_weights = resources.weight_memory().clone();
     let dense_weight_cache_bytes = resources.weight_cache_limits().dense_bytes;
-    let retain_caches = resources.cache_retention().is_admitted();
     let mut rec = OpRegistry::new();
     rec.register(
         OpKey::new(
@@ -1947,10 +1895,9 @@ pub(crate) fn build_cpu_registry_with_resources(
         OpKey::new("QLinearMatMul", "", 10),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(
-            qlinear_matmul::QLinearMatMulFactory::new(retain_caches, derived_weights.clone())
-                .with_scale_support(
-                    onnx_runtime_ir::qlinear_matmul::ScaleSupport::for_standalone(standalone),
-                ),
+            qlinear_matmul::QLinearMatMulFactory::new().with_scale_support(
+                onnx_runtime_ir::qlinear_matmul::ScaleSupport::for_standalone(standalone),
+            ),
         ),
     );
     if standalone {
@@ -1959,10 +1906,9 @@ pub(crate) fn build_cpu_registry_with_resources(
             OpKey::new("QLinearMatMul", "", version),
             onnx_runtime_ep_api::WorkspacePlanning::Metadata,
             Box::new(
-                qlinear_matmul::QLinearMatMulFactory::new(retain_caches, derived_weights.clone())
-                    .with_scale_support(
-                        onnx_runtime_ir::qlinear_matmul::ScaleSupport::FloatAndHalf,
-                    ),
+                qlinear_matmul::QLinearMatMulFactory::new().with_scale_support(
+                    onnx_runtime_ir::qlinear_matmul::ScaleSupport::FloatAndHalf,
+                ),
             ),
         );
     }
@@ -4013,10 +3959,7 @@ mod tests {
         // the `com.microsoft::RotaryEmbedding` contrib alias adds one,
         // `com.microsoft::MultiHeadAttention` (separate-QKV SDPA) adds one, and
         // `com.microsoft::Attention` (packed-QKV SDPA) adds one.
-        // The six `pkg.nxrt._private` NCHWc blocked-layout ops (reorder to/from blocked,
-        // blocked Conv, blocked Max/Average/GlobalAverage pool) emitted by the
-        // NCHWc layout-propagation pass add six more entries, but only when the
-        // `mlas` feature is enabled (the NCHWc kernels are MLAS-backed). Standard
+        // Standard Conv is registered twice so schema-governed descriptors can
         // Conv is registered twice so schema-governed plugin descriptors can
         // advertise opsets 1-21 and 22+ accurately. Standalone execution uses
         // the same factory for both ranges and may accept additional
@@ -4028,7 +3971,6 @@ mod tests {
         // `STFT` and `DequantizePacked` each add a standard-domain registration.
         // The EP-owned affine and GGUF Gather and grouped-projection fusions each add one.
         // DeformConv and MaxRoiPool each add two schema-version entries.
-        let mlas_registrations = if cfg!(feature = "mlas") { 6 } else { 0 };
         // Opset 29 adds the three indexing revisions; ScatterElements also
         // gets a distinct opset 18 registration for max/min.
         // Opset-28 Cast, standalone Celu, and standalone Mod each add one registration.
@@ -4057,7 +3999,6 @@ mod tests {
             reg.len(),
             PHASE1_OPS.len()
                 + 151
-                + mlas_registrations
                 + onnx_runtime_ir::roi_align::VERSIONS.len()
                 + onnx_runtime_ep_api::reverse_sequence::VERSIONS.len()
                 + onnx_runtime_ep_api::negative_log_likelihood_loss::VERSIONS.len()

@@ -2390,15 +2390,8 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
             prefix: String::new(),
             spelling: crate::GrammarSpelling::Literal,
         }))?;
-        let owner = std::sync::Arc::downgrade(
-            session
-                .grammar
-                .as_ref()
-                .unwrap()
-                .text_execution
-                .as_ref()
-                .unwrap(),
-        );
+        let before = session.grammar.as_ref().unwrap().mask()?.to_vec();
+        assert!(before[4], "the active grammar must allow hello");
         let error = session
             .set_constraint(Some(crate::GenerateConstraint::LarkCatalog {
                 grammar: "start: @parameter_0".into(),
@@ -2409,18 +2402,10 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
             }))
             .unwrap_err();
         assert!(format!("{error:#}").contains("empty"), "{error:#}");
-        assert!(
-            std::sync::Arc::ptr_eq(
-                &owner.upgrade().unwrap(),
-                session
-                    .grammar
-                    .as_ref()
-                    .unwrap()
-                    .text_execution
-                    .as_ref()
-                    .unwrap()
-            ),
-            "failed cold replacement must retain the already admitted owner"
+        assert_eq!(
+            session.grammar.as_ref().unwrap().mask()?.as_ref(),
+            before.as_slice(),
+            "failed replacement must preserve the active grammar's actual token mask"
         );
         let output = session.step(
             RealtimeInput::Generate(&[7]),
@@ -2431,10 +2416,6 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
         assert!(output.done);
         assert_eq!(output.output_tokens, 1);
         assert!(session.grammar.is_none());
-        assert!(
-            owner.upgrade().is_none(),
-            "completed realtime response must release its request cache and owner"
-        );
         Ok(())
     }
 }

@@ -1514,7 +1514,6 @@ impl Engine {
                 .saturating_add(onnx_runtime_ep_cpu::matmul_dense_cache_predicted_bytes(
                     graph,
                 ))
-                .saturating_add(onnx_runtime_ep_cpu::qlinear_packed_b_predicted_bytes(graph))
         };
         let resident_f32_cache_bytes = if native_cuda_load {
             0

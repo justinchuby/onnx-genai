@@ -12,13 +12,8 @@ categories = ["science", "hardware-support"]
 crate-type = ["cdylib", "lib"]
 
 [features]
-# Link the vendored ONNX Runtime MLAS kernels into the cdylib as a *research
-# reference*, for differential tests and A/B benchmarks only. Off by default and
-# it stays off: the shipped CPU EP is native, the wheel never enables this (see
-# python/nxrt-ep-cpu/setup.py), and
-# `tests/default_artifacts_are_mlas_free.rs` falsifies both claims against the
-# resolved graph and the built cdylib's symbol table.
-mlas = ["onnx-runtime-ep-cpu/mlas"]
+# All feature combinations retain the native CPU implementation. Artifact and
+# resolved dependency proofs live in tests/artifacts_are_mlas_free.rs.
 
 # Compile the dispatch probe into the cdylib and install the counting allocator
 # as its global allocator, so a harness can attribute allocations to dispatch
@@ -50,8 +45,7 @@ onnx-runtime-ep-api = { workspace = true }
 onnx-runtime-ir = { workspace = true }
 onnx-std = { workspace = true }
 serde_yaml = { workspace = true }
-# `default_artifacts_are_mlas_free.rs` deterministically resolves the workspace
-# declarations from `cargo metadata --no-deps`, which is JSON.
+# artifacts_are_mlas_free.rs inspects Cargo's actual all-features resolve graph.
 serde_json = { workspace = true }
 
 [lints]

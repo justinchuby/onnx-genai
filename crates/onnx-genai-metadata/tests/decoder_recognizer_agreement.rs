@@ -515,6 +515,14 @@ const MATRIX: &[Row] = &[
         None,
     ),
     row(
+        "tests/fixtures/onnx_genai_workflows/speech_sampled/inference_metadata.yaml",
+        3,
+        Composite,
+        None,
+        false,
+        None,
+    ),
+    row(
         "tests/fixtures/onnx_genai_workflows/speech_wav/inference_metadata.yaml",
         2,
         Composite,

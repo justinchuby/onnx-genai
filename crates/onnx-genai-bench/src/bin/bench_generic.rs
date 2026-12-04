@@ -627,14 +627,7 @@ impl Stats {
     }
 }
 
-/// Which CPU-kernel arm this binary was built with.
-///
-/// Printed on every result line because the distinction is not cosmetic: `mlas`
-/// is not a default feature of `onnx-runtime-ep-cpu`, so an MLAS-linked build
-/// does not measure what ships. This binary used to *require* the `mlas`
-/// feature, which meant every ratio ever published from it came from the
-/// research arm while being read as a production number. Labelling the arm in
-/// the output makes that impossible to do again by accident.
+/// CPU kernels in this build use the native implementation.
 /// What a row needs in order to carry a width label honestly.
 ///
 /// Two independent mechanisms answer to `ONNX_GENAI_CPU_DECODE_THREADS`, and a
@@ -1210,11 +1203,7 @@ fn effective_ort_default(startup_cpus: Option<usize>, online_cpus: Option<usize>
 }
 
 fn build_arm() -> &'static str {
-    if cfg!(feature = "mlas") {
-        "mlas-reference"
-    } else {
-        "native"
-    }
+    "native"
 }
 
 /// Labels *why* the row's `ort_intra_threads` has the value it does.
