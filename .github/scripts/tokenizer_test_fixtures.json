@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "dataset": "hf-internal-testing/tokenizers-test-data",
+  "revision": "80c7e5d33dc79f23b8afbda6211a0b878280fc26",
+  "provenance": "Public upstream huggingface/tokenizers Makefile test dataset; root legacy files retain their original-source licenses. Public visibility is not a blanket redistribution grant. Assets are fetched for tests only, not bundled in repository or wheels.",
+  "source_readme": "https://huggingface.co/datasets/hf-internal-testing/tokenizers-test-data/blob/80c7e5d33dc79f23b8afbda6211a0b878280fc26/README.md",
+  "files": [
+    {
+      "name": "albert-base-v1-tokenizer.json",
+      "bytes": 1312669,
+      "sha256": "6e2aa3d5ca4c6841bc36a5028179cb4d63c129931fa18fce38fdb38cec4d2ac3",
+      "upstream_git_blob_oid": "94497932512c0b3a8797ae709a0c157fe79e074d"
+    },
+    {
+      "name": "bert-base-uncased-vocab.txt",
+      "bytes": 231508,
+      "sha256": "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3",
+      "upstream_git_blob_oid": "fb140275c155a9c7c5a3b3e0e77a9e839594a938"
+    },
+    {
+      "name": "bert-wiki.json",
+      "bytes": 438720,
+      "sha256": "8b9df7c42f09e420cc371063a3ea7a6af20cf1439cba2f119860262b41a67c17",
+      "upstream_git_blob_oid": "7c023514d35a1c0caab212db83ddca79bad83dfb"
+    },
+    {
+      "name": "gpt2-merges.txt",
+      "bytes": 456318,
+      "sha256": "1ce1664773c50f3e0cc8842619a93edc4624525b728b188a9e0be33b7726adc5",
+      "upstream_git_blob_oid": "226b0752cac7789c48f0cb3ec53eda48b7be36cc"
+    },
+    {
+      "name": "gpt2-vocab.json",
+      "bytes": 1042301,
+      "sha256": "196139668be63f3b5d6574427317ae82f612a97c5d1cdaf36ed2256dbf636783",
+      "upstream_git_blob_oid": "1f1d9aaca301414e7f6c9396df506798ff4eb9a6"
+    },
+    {
+      "name": "llama-3-tokenizer.json",
+      "bytes": 9085658,
+      "sha256": "76e48799b099d43365bd24ccd8ecc5aedac831718da780552f03b0a6eb4412aa",
+      "upstream_git_blob_oid": "eadf06251778c6b270fa46b7ed4a9ded03f341be",
+      "upstream_lfs_sha256": "76e48799b099d43365bd24ccd8ecc5aedac831718da780552f03b0a6eb4412aa"
+    },
+    {
+      "name": "roberta.json",
+      "bytes": 1355863,
+      "sha256": "847bbeab6174d66a88898f729d52fa8d355fafe1bea101cf960dd404581df70e",
+      "upstream_git_blob_oid": "ad0bcbeb288f0d1373d88e0762e66357f55b8311"
+    },
+    {
+      "name": "small.txt",
+      "bytes": 7444,
+      "sha256": "b04eea5a6f763f209e045e4f6090c04a54fbc2400e7662ed21e82b1a1dac4157",
+      "upstream_git_blob_oid": "e0ae08fb783926bdbef3d1ce2db3499880c5928a"
+    },
+    {
+      "name": "tokenizer-wiki.json",
+      "bytes": 668110,
+      "sha256": "8a963d7790d1e67c683ba923eeb22db9e67d00ee70abdf8dcebe86b8421f2012",
+      "upstream_git_blob_oid": "d6cb99ff20569fb44ac1972fed4023b9b9094ac1"
+    },
+    {
+      "name": "unigram.json",
+      "bytes": 258532,
+      "sha256": "ca6558bf1ae049eb267c675aa151034993b94ca1925222697754bba3fc51ff59",
+      "upstream_git_blob_oid": "b6a32a24e0a04e3605bee340f3d2c24cb47471d2"
+    }
+  ]
+}

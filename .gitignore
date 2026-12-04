@@ -170,3 +170,6 @@ roy_validate.log
 /.validation-worktrees/
 /.worktrees/
 /.ort_upstream/
+
+# Public tokenizer test fixtures are prepared by CI, not repository assets.
+/.cache/tokenizer-test-fixtures/
