@@ -1443,7 +1443,9 @@ impl Engine {
             .prepare_text_execution(Some(tokenizer), &issued_scope, demand)
             .map_err(crate::ProcessorConfigurationError::classify)?;
         if let Some(execution) = &text_execution {
-            execution.prepare_tool_catalog(options, policy)?;
+            execution
+                .prepare_tool_catalog(options, policy)
+                .map_err(crate::ProcessorConfigurationError::classify)?;
         }
         let scope = match &options.response_projection {
             Some(projection) => projection.prepared().context("actual Engine request response matcher was not issued before decoder preparation")?.scope().clone(),

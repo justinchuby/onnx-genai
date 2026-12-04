@@ -513,7 +513,9 @@ impl Engine {
             )
             .map_err(crate::ProcessorConfigurationError::classify)?;
         if let Some(execution) = &text_execution {
-            execution.prepare_tool_catalog(&request.request.options, &request.tool_call_policy)?;
+            execution
+                .prepare_tool_catalog(&request.request.options, &request.tool_call_policy)
+                .map_err(crate::ProcessorConfigurationError::classify)?;
         }
         let options = request.request.options.clone();
         let tokenizer = runtime.package_tokenizer();

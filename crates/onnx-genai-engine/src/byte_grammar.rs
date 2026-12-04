@@ -27,6 +27,14 @@ impl CancellationProbe {
     }
 }
 
+fn catalog_compile_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<onnx_genai_llguidance::RootObjectKeyPolicyError>() {
+        error.context("root generation key-encoding capability cannot represent these tool parameters; revise declared names or choose a different generation policy")
+    } else {
+        error
+    }
+}
+
 /// Recognition of a candidate after the committed logical grammar bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrammarCandidate {
@@ -394,7 +402,7 @@ impl GrammarByteCursor {
             onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 TopLevelGrammar { grammars, max_tokens: None }
                     .compile_with_empty_json_roots(None, ParserLimits::default())
-            })).context("compile offered tool parameter catalog before generation; repair invalid/unsupported schemas or reduce aggregate schema complexity")?;
+            })).map_err(catalog_compile_error).context("compile offered tool parameter catalog before generation; repair invalid/unsupported schemas or reduce aggregate schema complexity")?;
         ensure!(
             statuses.len() == schemas.len() + 1,
             "tool parameter compiler returned inconsistent root status count"
@@ -480,7 +488,7 @@ impl GrammarByteCursor {
         let (grammar, statuses) = onnx_genai_llguidance::panic_utils::catch_unwind(
             std::panic::AssertUnwindSafe(|| TopLevelGrammar { grammars, max_tokens: None }
                 .compile_with_empty_json_roots(None, ParserLimits::default()))
-        ).context("compile wire and argument roots with one cumulative builder; repair malformed/unsupported schemas instead of dropping tools")?;
+        ).map_err(catalog_compile_error).context("compile wire and argument roots with one cumulative builder; repair malformed/unsupported schemas instead of dropping tools")?;
         ensure!(
             statuses.len() == schemas.len() + 2,
             "wire catalog compiler returned inconsistent root count"

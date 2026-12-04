@@ -331,7 +331,9 @@ impl RealtimeSession<'_> {
                 crate::text_execution::TextExecutionDemand::Required,
             )?;
             if let Some(execution) = &text_execution {
-                execution.prepare_tool_catalog(&options, &crate::ToolCallPolicy::Disabled)?;
+                execution
+                    .prepare_tool_catalog(&options, &crate::ToolCallPolicy::Disabled)
+                    .map_err(crate::ProcessorConfigurationError::classify)?;
             }
             let _execution = text_execution.as_ref().map(|owner| owner.enter());
             let decoder = crate::publication_decoder::PreparedPublicationDecoder::prepare(

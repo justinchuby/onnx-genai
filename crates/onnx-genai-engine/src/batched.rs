@@ -475,7 +475,9 @@ impl<'a> ContinuousBatchManager<'a> {
             )
             .map_err(crate::ProcessorConfigurationError::classify)?;
         if let Some(execution) = &text_execution {
-            execution.prepare_tool_catalog(&options, &crate::ToolCallPolicy::Disabled)?;
+            execution
+                .prepare_tool_catalog(&options, &crate::ToolCallPolicy::Disabled)
+                .map_err(crate::ProcessorConfigurationError::classify)?;
         }
         let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
             self.tokenizer,

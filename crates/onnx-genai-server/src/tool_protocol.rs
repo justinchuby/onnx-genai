@@ -1188,7 +1188,16 @@ mod tests {
                 .contains("selected tool parameter schemas are unsatisfiable"),
             "{error}"
         );
-        assert!(catalog_cursor_for_test(&grammar, &parameters, 4096).is_err());
+        // Other independent parameter roots keep the linked graph productive.
+        // Admission above rejects the selected empty root; its wire view must
+        // still reject an attempted call rather than invent valid arguments.
+        let mut cursor = catalog_cursor_for_test(&grammar, &parameters, 4096).unwrap();
+        assert!(matches!(
+            cursor
+                .preview_root(b"<tool_call>\n{\"name\":\"broken\",\"arguments\":{}}\n</tool_call>")
+                .unwrap(),
+            onnx_genai_engine::byte_grammar::GrammarCandidate::Rejected { .. }
+        ));
     }
 
     #[test]

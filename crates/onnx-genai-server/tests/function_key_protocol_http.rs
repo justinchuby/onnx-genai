@@ -33,7 +33,7 @@ fn fixture(good: &str, bad: &str) -> (tempfile::TempDir, axum::Router) {
     std::fs::write(path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
     std::fs::write(
         root.path().join("tokenizer_config.json"),
-        json!({"chat_template":"{{ tools[0].function.name }} {{ messages[-1].content }}"})
+        json!({"chat_template":"{% if tools is defined and tools %}{{ tools[0].function.name }} {% endif %}{{ messages[-1].content }}"})
             .to_string(),
     )
     .unwrap();
