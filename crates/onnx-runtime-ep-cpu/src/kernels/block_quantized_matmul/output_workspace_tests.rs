@@ -1100,14 +1100,63 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
 
 #[test]
 fn dense_operation_workspace_uses_funded_peak_or_minimum_and_reuses_warm_credit() {
-    use crate::kernels::testutil::RecordingGovernor;
     use onnx_runtime_ep_api::{
         ExecutionProvider, WorkspaceAdmissionRequest, WorkspaceTightFloor, WorkspaceUpgradeAttempts,
     };
     use onnx_runtime_memory_api::Tier;
     use onnx_runtime_memory_governor::{
-        HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
+        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryAuthorityId,
+        MemoryGovernor, MemoryLease, ProcessMemoryManager,
     };
+    // Optional packing requires non-reclaiming range admission, not merely
+    // spare quota. RecordingGovernor intentionally lacks that capability; on
+    // native x86 its larger packing layout therefore cannot be upgraded even
+    // with a roomy budget (zero-panel backends masked this fixture mistake).
+    struct CountingRangeGovernor {
+        ledger: LedgerGovernor,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl CountingRangeGovernor {
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+    impl MemoryGovernor for CountingRangeGovernor {
+        fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
+            self.ledger.authority_id(tier)
+        }
+        fn reserve(
+            &self,
+            tier: Tier,
+            bytes: u64,
+            role: onnx_runtime_memory_api::MemoryRole,
+            holder: HolderId,
+        ) -> std::result::Result<MemoryLease, onnx_runtime_memory_api::MemoryError> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.ledger.reserve(tier, bytes, role, holder)
+        }
+        fn try_reserve_range(
+            &self,
+            tier: Tier,
+            capacity: onnx_runtime_ep_api::CapacityRange,
+            role: onnx_runtime_memory_api::MemoryRole,
+            holder: HolderId,
+        ) -> std::result::Result<Option<MemoryLease>, onnx_runtime_memory_api::MemoryError>
+        {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Delegate the atomic non-reclaiming grant and the lease's actual
+            // release accounting to the same real ledger as mandatory grants.
+            self.ledger.try_reserve_range(tier, capacity, role, holder)
+        }
+        fn available(&self, tier: Tier) -> u64 {
+            self.ledger.available(tier)
+        }
+        fn used(&self, tier: Tier) -> u64 {
+            self.ledger.used(tier)
+        }
+    }
     let mut bytes = [1u8; 68];
     for block in bytes.chunks_exact_mut(34) {
         block[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
@@ -1126,10 +1175,19 @@ fn dense_operation_workspace_uses_funded_peak_or_minimum_and_reuses_warm_credit(
     for roomy in [false, true] {
         let budget =
             minimum.capacity.minimum() + 256 + if roomy { preferred.bytes() as u64 } else { 0 };
-        let books = RecordingGovernor::new_host(budget);
-        let memory = books.weight_memory(HolderId::new(91));
+        let books = Arc::new(CountingRangeGovernor {
+            ledger: LedgerGovernor::new(LeaseLedger::new_for_device(
+                onnx_runtime_memory_api::DeviceKey::HOST,
+                0,
+                budget,
+                0,
+            )),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let memory =
+            crate::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(91)).unwrap();
         let manager = ProcessMemoryManager::new().unwrap();
-        let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
+        let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = crate::CpuMemoryResources::new(memory.clone(), Default::default())
             .unwrap()
             .with_workspace_pool(pool.clone())
@@ -1201,11 +1259,28 @@ fn dense_operation_workspace_uses_funded_peak_or_minimum_and_reuses_warm_credit(
                         .is_ok()
                 );
             }
-            let counts = (books.claims(), books.releases());
+            assert!(minimum.capacity.minimum() <= owner.len() as u64);
+            assert!(minimum.alignment <= owner.alignment());
+            if !roomy && preferred.bytes() > minimum.capacity.minimum() as usize {
+                assert_eq!(owner.len() as u64, minimum.capacity.minimum());
+                assert!(
+                    preferred
+                        .bind(Some(WorkspaceView::new(
+                            DevicePtrMut(owner.as_ptr().cast_mut()),
+                            owner.len(),
+                        )))
+                        .is_err(),
+                    "a tight budget must keep the valid minimum instead of unfunded packing"
+                );
+            }
+            // Every mandatory/range admission is counted. A return without a
+            // replacement would violate the exact used-bytes check above; a
+            // return/reborrow would increase this counter even if usage matched.
+            let counts = books.calls();
             if let Some(warm) = warm_counts {
                 assert_eq!(
                     counts, warm,
-                    "warm weights and optional refusal must not reissue quota"
+                    "warm weights and optional refusal must not reissue mandatory or range quota"
                 );
             } else {
                 warm_counts = Some(counts);

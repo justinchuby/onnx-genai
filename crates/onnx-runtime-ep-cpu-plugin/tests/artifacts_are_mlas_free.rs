@@ -104,16 +104,60 @@ fn inspect_resolution(metadata: &serde_json::Value, root_name: &str) -> Result<u
     {
         if !active.contains(feature.as_str()) {
             return Err(format!(
-                "--all-features failed to activate {root_name}/{feature}"
+                "scoped feature matrix failed to activate {root_name}/{feature}"
             ));
         }
     }
     Ok(seen.len())
 }
 
+// Feature discovery alone may omit dependencies; the audit below must still use
+// Cargo's complete resolve graph. Package qualification avoids enabling unrelated
+// workspace members' optional features through workspace-wide --all-features.
+fn qualified_features(metadata: &serde_json::Value, package: &str) -> String {
+    let root = metadata["packages"]
+        .as_array()
+        .expect("workspace packages")
+        .iter()
+        .find(|entry| entry["name"] == package)
+        .expect("audited package is a workspace member");
+    root["features"]
+        .as_object()
+        .expect("public Cargo feature table")
+        .keys()
+        .map(|feature| format!("{package}/{feature}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 #[test]
 fn all_cpu_and_plugin_features_resolve_without_mlas_or_old_opt_ins() {
+    let discovery =
+        std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--locked",
+                "--offline",
+                "--no-deps",
+            ])
+            .current_dir(root())
+            .output()
+            .expect("discover workspace public feature tables");
+    assert!(
+        discovery.status.success(),
+        "feature discovery failed: {}",
+        String::from_utf8_lossy(&discovery.stderr)
+    );
+    let discovery: serde_json::Value =
+        serde_json::from_slice(&discovery.stdout).expect("feature discovery JSON");
     for package in ["onnx-runtime-ep-cpu", "onnx-runtime-ep-cpu-plugin"] {
+        let features = qualified_features(&discovery, package);
+        assert!(
+            !features.is_empty(),
+            "{package} feature matrix must not be empty"
+        );
         let manifest = root().join("crates").join(package).join("Cargo.toml");
         let result = std::process::Command::new(
             std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
@@ -124,28 +168,44 @@ fn all_cpu_and_plugin_features_resolve_without_mlas_or_old_opt_ins() {
             "1",
             "--locked",
             "--offline",
-            "--all-features",
-            "--manifest-path",
+            "--features",
         ])
+        .arg(&features)
+        .arg("--manifest-path")
         .arg(&manifest)
         .current_dir(root())
         .output()
         .expect("run cargo metadata; install Cargo and fetch the locked registry before this gate");
         assert!(
             result.status.success(),
-            "cargo metadata for {} failed; run cargo fetch --locked if offline packages are missing:\n{}",
+            "cargo metadata for {} with scoped features {features} failed; provision the locked dependencies for this public feature matrix before the offline audit:\n{}",
             manifest.display(),
             String::from_utf8_lossy(&result.stderr)
         );
         let metadata: serde_json::Value =
             serde_json::from_slice(&result.stdout).expect("cargo metadata JSON");
-        let count = inspect_resolution(&metadata, package)
-            .unwrap_or_else(|error| panic!("{package} actual all-features graph: {error}"));
+        let count = inspect_resolution(&metadata, package).unwrap_or_else(|error| {
+            panic!("{package} actual package-qualified feature graph: {error}")
+        });
         assert!(
             count > 5,
             "resolve reached only {count} packages; probe was vacuous"
         );
     }
+}
+
+#[test]
+fn feature_discovery_qualifies_every_public_feature_without_other_members() {
+    let metadata = serde_json::json!({"packages":[
+        {"name":"cpu","features":{"default":["full"],"full":[],"research":[]}},
+        {"name":"unrelated","features":{"needs_uncached_dependency":[]}}
+    ]});
+    let features = qualified_features(&metadata, "cpu");
+    let actual: HashSet<_> = features.split(',').collect();
+    assert_eq!(
+        actual,
+        HashSet::from(["cpu/default", "cpu/full", "cpu/research"])
+    );
 }
 
 #[test]
@@ -175,6 +235,13 @@ fn resolved_graph_probe_rejects_dependency_and_feature_regressions() {
     let mut forwarding = clean.clone();
     forwarding["packages"][0]["features"]["full"] = serde_json::json!(["math/mlas"]);
     assert!(inspect_resolution(&forwarding, "cpu").is_err());
+    let mut inactive = clean.clone();
+    inactive["packages"][0]["features"]["research"] = serde_json::json!([]);
+    assert!(
+        inspect_resolution(&inactive, "cpu")
+            .unwrap_err()
+            .contains("failed to activate cpu/research")
+    );
     let mut empty = clean;
     empty["resolve"] = serde_json::Value::Null;
     assert!(inspect_resolution(&empty, "cpu").is_err());

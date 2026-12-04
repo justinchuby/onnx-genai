@@ -8,6 +8,16 @@ use crate::memory_authority::{
 };
 use crate::model_f32_weights::F32WeightAllocator;
 
+#[allow(
+    clippy::field_reassign_with_default,
+    reason = "CUDA SessionOptions has private fields; initialize its defaults across feature sets"
+)]
+fn session_options_with_load_limits(limits: onnx_runtime_loader::OnnxLoadLimits) -> SessionOptions {
+    let mut options = SessionOptions::default();
+    options.onnx_load_limits = limits;
+    options
+}
+
 #[cfg(feature = "native-backend")]
 struct NativeLoadAuthority<'a> {
     provider: Option<&'a SharedMemoryAuthorityProvider>,
@@ -590,14 +600,8 @@ impl Engine {
         };
         // The decode core owns the package's tokenizer; handing this runtime a
         // second copy would decode the same ids through a different object.
-        let models = onnx_genai_ort::PipelineModels::hosted(
-            directory,
-            SessionOptions {
-                onnx_load_limits: *limits,
-                ..SessionOptions::default()
-            },
-            None,
-        );
+        let session_options = session_options_with_load_limits(*limits);
+        let models = onnx_genai_ort::PipelineModels::hosted(directory, session_options, None);
         Ok(Box::new(crate::pipeline::WorkflowRuntime::hosted(
             model_directory.root.clone(),
             workflow,
@@ -740,10 +744,7 @@ impl Engine {
         provider: Option<SharedMemoryAuthorityProvider>,
         control: crate::ModelLoadControl,
     ) -> anyhow::Result<Arc<PreparedModel>> {
-        let session_options = SessionOptions {
-            onnx_load_limits: config.onnx_load_limits,
-            ..SessionOptions::default()
-        };
+        let session_options = session_options_with_load_limits(config.onnx_load_limits);
         let selection = package_selection_from_session_options(
             &session_options,
             config.package_variant.as_deref(),

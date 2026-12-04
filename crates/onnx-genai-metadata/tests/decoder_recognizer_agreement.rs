@@ -458,6 +458,26 @@ const MATRIX: &[Row] = &[
         false,
         None,
     ),
+    // Decision-set scoring consumes prompt tokens at the workflow boundary,
+    // but its graph declares no autoregressive sequence/logits roles or state.
+    row(
+        "tests/fixtures/onnx_genai_workflows/decision_sets/inference_metadata.json",
+        1,
+        SingleGraph,
+        None,
+        false,
+        None,
+    ),
+    // Both branch alternatives are declared executable graphs. Mutual
+    // exclusion does not turn this scoring workflow into one decoder graph.
+    row(
+        "tests/fixtures/onnx_genai_workflows/decision_sets_media/inference_metadata.json",
+        2,
+        Composite,
+        None,
+        false,
+        None,
+    ),
     row(
         "tests/fixtures/onnx_genai_workflows/decoder/inference_metadata.yaml",
         11,

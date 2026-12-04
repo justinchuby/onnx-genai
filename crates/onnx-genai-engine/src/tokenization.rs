@@ -1077,10 +1077,19 @@ mod tests {
             Some(&tokenizer),
         )
         .unwrap();
-        let options = crate::GenerateOptions {
+        let mut options = crate::GenerateOptions {
             response_projection: Some(projection),
             ..Default::default()
         };
+        let scope = crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024);
+        options
+            .prepare_text_execution(
+                Some(&tokenizer),
+                &scope,
+                crate::text_execution::TextExecutionDemand::IfProjected,
+            )
+            .expect("prepare framing under the actual request allocation authority")
+            .expect("response projection requires prepared text execution");
         let selected = options.effective_preserved_tokens();
         assert!(selected.contains(&31));
         let text = decode_output(&tokenizer, &[31, 22, 23], &selected).unwrap();

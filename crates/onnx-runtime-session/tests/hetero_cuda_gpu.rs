@@ -15,7 +15,7 @@ use onnx_runtime_ep_cuda::CudaExecutionProvider;
 use onnx_runtime_ir::{
     Attribute, DataType, Graph, Node, NodeId, Shape, TensorLayout, static_shape,
 };
-use onnx_runtime_loader::WeightStore;
+use onnx_runtime_loader::{OnnxLoadLimits, WeightStore};
 use onnx_runtime_session::hetero::{ProviderPlacement, execute, plan};
 use onnx_runtime_session::{InferenceSession, Tensor};
 
@@ -253,7 +253,8 @@ fn cuda_cpu_cuda_chain_executes_on_both_real_providers() {
         },
     ];
     let graph = graph();
-    let plan = plan(&graph, &providers).expect("mixed CUDA/CPU plan");
+    let limits = OnnxLoadLimits::default();
+    let plan = plan(&graph, &providers, &limits).expect("mixed CUDA/CPU plan");
     assert_eq!(
         plan.node_placement
             .values()
@@ -277,6 +278,7 @@ fn cuda_cpu_cuda_chain_executes_on_both_real_providers() {
         &Arc::new(WeightStore::new()),
         &providers,
         &[("x", &input)],
+        &limits,
     )
     .expect("heterogeneous CUDA execution");
     assert_eq!(output[0].to_vec_f32(), vec![-0.0, -2.0, -0.0, -4.0]);
