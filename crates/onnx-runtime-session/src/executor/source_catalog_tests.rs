@@ -83,6 +83,11 @@ impl ExecutionProvider for Probe {
     fn resource_domain(&self) -> Option<&ResourceDomain> {
         self.inner.resource_domain()
     }
+    fn synchronous_host_workspace(
+        &self,
+    ) -> Option<&dyn onnx_runtime_ep_api::SynchronousHostWorkspace> {
+        self.inner.synchronous_host_workspace()
+    }
     fn supports_overridable_initializer_inputs(&self) -> bool {
         true
     }
@@ -154,8 +159,11 @@ impl Files {
         Self(path)
     }
     fn model(&self, overridable: bool) -> std::path::PathBuf {
+        self.model_at_offset(overridable, 64)
+    }
+    fn model_at_offset(&self, overridable: bool, offset: usize) -> std::path::PathBuf {
         let weights = self.0.join("weights.bin");
-        let mut bytes = vec![0; 64];
+        let mut bytes = vec![0; offset];
         bytes.extend(2_f32.to_le_bytes());
         bytes.extend(3_f32.to_le_bytes());
         std::fs::write(&weights, bytes).unwrap();
@@ -185,9 +193,10 @@ impl Files {
         let initializer = &mut model.graph.as_mut().unwrap().initializer[0];
         initializer.raw_data.clear();
         initializer.data_location = 1; // ONNX TensorProto.DataLocation.EXTERNAL.
+        let offset = offset.to_string();
         initializer.external_data = [
             ("location", "weights.bin"),
-            ("offset", "64"),
+            ("offset", offset.as_str()),
             ("length", "8"),
         ]
         .into_iter()
@@ -314,5 +323,92 @@ fn serialized_external_model_merges_sources_and_never_certifies_mutable_override
             session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
             vec![3., 4.]
         );
+    }
+}
+
+#[test]
+fn temporary_arena_certifies_only_original_mapped_initializer_aliases() {
+    for offset in [64, 65] {
+        let files = Files::new();
+        let path = files.model_at_offset(false, offset);
+        let manager = ProcessMemoryManager::new().unwrap();
+        let inner = cpu(&manager);
+        let domain = inner.resource_domain().unwrap().clone();
+        let funding = domain.funding(DeviceKey::HOST).unwrap();
+        let admission = Arc::new(ResourceMappingAdmission::new(funding.clone()).unwrap());
+        let prior_path = files.0.join("prior.bin");
+        std::fs::write(&prior_path, [7_u8; 8]).unwrap();
+        let mut store = WeightStore::with_mapping_admission(admission.clone());
+        store.map_external(&prior_path).unwrap();
+        let prior = store.retained_external_mappings().next().unwrap();
+        let original = Arc::new(
+            ExecutionResources::new(domain, vec![])
+                .unwrap()
+                .with_initializer_sources(&store)
+                .unwrap(),
+        );
+        drop(store);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(Probe {
+            inner,
+            original: original.clone(),
+            prior,
+            certified: offset == 64,
+            calls: calls.clone(),
+        });
+        let mut session = crate::InferenceSession::builder()
+            .model(&path)
+            .execution_provider(provider)
+            .execution_resources(original)
+            .external_weight_mapping_admission(admission)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        let w = *session
+            .exec
+            .graph
+            .initializers
+            .keys()
+            .find(|&&value| session.exec.graph.value(value).name.as_deref() == Some("w"))
+            .unwrap();
+        let original_bytes = session
+            .exec
+            .weights
+            .bytes(&session.exec.graph.initializers[&w])
+            .unwrap();
+        let mapped_pointer = original_bytes.as_ptr() as usize;
+        let initial_pointer = session.exec.buffers[&w].as_ptr() as usize;
+        assert_eq!(
+            session.exec.buffers[&w].is_borrowed(),
+            offset == 64,
+            "unaligned f32 source requires an actual owned copy"
+        );
+        assert_eq!(initial_pointer == mapped_pointer, offset == 64);
+        let x = Tensor::from_f32(&[2], &[1., 1.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            vec![3., 4.]
+        );
+        let ticket = session.begin_temporary_host_arena(&funding, 1).unwrap();
+        assert!(
+            session.exec.buffers[&w].is_borrowed(),
+            "temporary storage aliases even an owned copy"
+        );
+        assert_eq!(session.exec.buffers[&w].as_ptr() as usize, initial_pointer);
+        let x = Tensor::from_f32(&[2], &[4., 5.]).unwrap();
+        let input = crate::HostTensorRef::new(DataType::Float32, &[2], x.as_bytes()).unwrap();
+        let output = session
+            .run_in_temporary_host_arena(&ticket, &[("x", input)])
+            .unwrap();
+        assert_eq!(output[0].to_vec_f32(), vec![6., 8.]);
+        drop(output);
+        session.finish_temporary_host_arena(ticket).unwrap();
+        assert_eq!(session.exec.buffers[&w].as_ptr() as usize, initial_pointer);
+        assert_eq!(session.exec.buffers[&w].is_borrowed(), offset == 64);
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            vec![6., 8.]
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 }

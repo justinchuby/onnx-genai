@@ -7639,6 +7639,28 @@ original map/grant/policy owner plus a code-image pin. Lookup and retain never
 map another file, copy payload bytes, or issue another payload grant.
 
 
+### Engine Host mappings and CPU session domains
+
+Engine Host planning creates one `NativeHostSources` pair before the first
+external mapping: its resource domain and exact mapping-admission allocation
+remain together through the final governor and shared workers. The original
+mapping receives its source-aware grant directly from the existing Host books.
+Sharing that same live mapping retains its original capacity owner without
+adopting an old receipt or reserving the same backing again. Planning may release
+its mapping before final loading opens a new actual mapping; that new lifetime
+is admitted normally and receives its own capacity owner. CPU resource attachment
+verifies the actual process manager and registered Host authority once during
+construction.
+
+CPU Native decoder and component sessions receive this domain before model
+loading, allowing the common Session source catalog to retain the real mapped
+owners. This adds no per-token admission or domain checks. Unknown custom
+mapping receipts remain eligible only for the copying path. Plugin and CUDA
+resource setup is separate: a plugin requires its explicit native arena scopes,
+so an empty resource envelope must not enable plugin resource mode. Composite
+workflow planning with its separate fixed-reservation profile is not yet a
+certified Engine source path.
+
 ### Original initializer ownership during plugin compilation
 
 Plugin graph projection borrows the model's explicit `InitializerResolver` only

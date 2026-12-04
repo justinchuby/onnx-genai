@@ -226,7 +226,7 @@ impl PreparedImport {
             provider,
             &config.gguf_import.cache_root,
         )?;
-        let mapping = planning.mapping_admission()?;
+        let mapping = planning.mapping_admission();
         let scope = planning.import_scope()?;
         let absolute = std::path::absolute(path).context("resolve explicit GGUF source path")?;
         let root = absolute
