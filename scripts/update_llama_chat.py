@@ -8,20 +8,21 @@ an upstream version change.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
 UPSTREAM = "https://github.com/ggml-org/llama.cpp.git"
-COMMIT = "e89795bf78b5642f851d208c18e80de01eabbc3a"
+COMMIT = "72a780e6a6b5e64aee96379f67765760003d7948"
 REPOSITORY = Path(__file__).resolve().parents[1]
 DESTINATION = REPOSITORY / "crates/onnx-genai-server/vendor/llama-chat"
 PATCH = REPOSITORY / "scripts/llama_chat/server-config.patch"
 
 
-def run(*args, cwd):
-    subprocess.run(args, cwd=cwd, check=True)
+def run(*args, cwd, env=None):
+    subprocess.run(args, cwd=cwd, env=env, check=True)
 
 
 def install_build(source, destination):
@@ -39,9 +40,10 @@ def install_build(source, destination):
     cli.mkdir(exist_ok=True)
     shutil.copyfile(app / "cli/server.js", cli / "server.mjs")
     version = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
-    (destination / "UPSTREAM").write_text(f"{UPSTREAM}\n{version}\nui/apps/chat\nBuilt with npm ci && npm run build; scripts/llama_chat/server-config.patch applied.\nOfficial config.json transport and unmodified CLI static server.\n")
+    (destination / "UPSTREAM").write_text(f"{UPSTREAM}\n{version}\nui/apps/chat\nBuilt with npm ci && npm run build; scripts/llama_chat/server-config.patch applied; VITE_PUBLIC_AGENTIC=false (official chat-only build).\nOfficial config.json transport and unmodified CLI static server.\n")
     provenance = {"repository": UPSTREAM, "commit": version,
                   "patch_sha256": hashlib.sha256(PATCH.read_bytes()).hexdigest(),
+                  "build_environment": {"VITE_PUBLIC_AGENTIC": "false"},
                   "upstream_ui_version": json.loads((app / "package.json").read_text())["version"],
                   "static_server_sha256": hashlib.sha256((app / "cli/server.js").read_bytes()).hexdigest(),
                   "package_lock_sha256": hashlib.sha256((app / "package-lock.json").read_bytes()).hexdigest()}
@@ -62,7 +64,7 @@ def install_build(source, destination):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--built-source", type=Path, help="Use an already-built checkout of the pinned commit")
+    parser.add_argument("--built-source", type=Path, help="Use a pinned checkout built with VITE_PUBLIC_AGENTIC=false npm run build")
     parser.add_argument("--check", action="store_true", help="Verify vendored asset names and SHA-256 hashes without network or npm")
     args = parser.parse_args()
     if args.check:
@@ -73,6 +75,8 @@ def main():
         provenance = json.loads((DESTINATION / "PROVENANCE.json").read_text())
         if provenance["commit"] != COMMIT or provenance["patch_sha256"] != hashlib.sha256(PATCH.read_bytes()).hexdigest():
             raise SystemExit("UI provenance differs from the pinned commit/server configuration patch; rebuild and review")
+        if provenance.get("build_environment") != {"VITE_PUBLIC_AGENTIC": "false"}:
+            raise SystemExit("UI must use the official chat-only build; tool execution belongs to the external harness")
         if provenance.get("static_server_sha256") != hashlib.sha256((DESTINATION / "cli/server.mjs").read_bytes()).hexdigest():
             raise SystemExit("Vendored official static server differs from its provenance; regenerate the pinned build")
         if json.loads((assets / "config.json").read_text()) != {}:
@@ -96,7 +100,7 @@ def main():
         run("git", "apply", str(PATCH), cwd=source)
         app = source / "ui/apps/chat"
         run("npm", "ci", "--no-audit", "--no-fund", cwd=app)
-        run("npm", "run", "build", cwd=app)
+        run("npm", "run", "build", cwd=app, env={**os.environ, "VITE_PUBLIC_AGENTIC": "false"})
         install_build(source, DESTINATION)
 
 

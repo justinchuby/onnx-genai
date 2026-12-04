@@ -1,16 +1,16 @@
 # Official Llama Chat on a separate origin
 
-The frontend is pinned to llama.cpp nightly `b12887`
-(`e89795bf78b5642f851d208c18e80de01eabbc3a`, 2026-12-01), including Llama Chat
-0.4.0. The same revision was parsed for the static route inventory: 60 source
+The frontend is pinned to llama.cpp nightly `b12974`
+(`72a780e6a6b5e64aee96379f67765760003d7948`, 2026-12-04), including Llama Chat
+0.4.0. The static route inventory remains pinned to b12887: 60 source
 registrations give 55 distinct method/path contracts. Its registration source
 bytes match the previous b12843 audit. The stable release checked during this
 refresh was v1.1.0 (2026-11-26).
 
-The [b12843-to-b12887 source comparison](https://github.com/ggml-org/llama.cpp/compare/b12843...b12887)
-includes editor code-fence, SVG display and chat-tab shortcut changes under
-`ui/apps/chat/`. This refresh rebuilds those actual sources, applies the existing
-server-address patch, and records the dependency lock and generated asset hashes.
+The b12887-to-b12974 refresh includes bounded visible/online SSE resume,
+terminal 404/410 handling and installed-app history changes. Background task and
+MCP execution remain external-harness features; the backend does not implement
+a tool runtime. The transport patch still applies directly to the new source. The build uses upstream's official `VITE_PUBLIC_AGENTIC=false` chat-only mode, so initialization does not discover `/tools` or run the browser agent harness.
 Source review, unit tests and a successful build require separate browser/server
 acceptance; they do not establish complete protocol or model parity.
 
@@ -107,3 +107,26 @@ wire bytes, rendered SSE and selected-token metrics. It uses no inference
 interception, tool runtime or bias. A source definition is not a passing browser
 receipt; media history, multiple attachments of one modality, other devices and
 recognition quality remain separate acceptance work.
+
+New reconnect acceptance uses the exact vendored official UI and a real Native
+producer, with loopback HTTP faults confined to transport:
+
+```sh
+node scripts/test_llama_ui_recovery.mjs /path/to/playwright/index.mjs \
+  /path/to/onnx-genai /tmp/ui-recovery-receipt.json
+```
+
+The driver checks actual browser offline/online recovery, byte-offset replay,
+exact final text, one generation POST, six no-progress retries with incremental
+backoff, terminal real backend 404, and an injected replay-only 410. The 410 case
+proves UI response handling, not a production backend 410 path. Every browser
+request is recorded before navigation; `/tools`, `/tools/*` and `/cors-proxy`
+requests or ledger overflow fail acceptance. A passing receipt is required;
+the existence of this driver is not runtime evidence.
+
+The chat-only mode disables built-in browser/MCP tool selection and execution
+loops. Upstream retains the trace renderer for existing tool-call conversations,
+and ChatService still serializes tool-call history and parses streamed tool-call
+deltas. Backend tool definitions and declared model tool-call wire protocols are
+separate API features; this UI refresh does not remove them. Source retention is
+not a browser acceptance claim for every tool-call presentation.
