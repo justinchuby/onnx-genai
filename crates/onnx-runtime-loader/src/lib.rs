@@ -46,6 +46,9 @@ use onnx_runtime_tracer::{Args, SpanGuard};
 
 use crate::graph_builder::{BuiltGraph, FunctionLoading};
 
+mod graph_keyed_weights;
+pub use graph_keyed_weights::bind_graph_keyed_weights;
+
 mod declared_ports;
 pub use declared_ports::{
     DeclaredGraphPorts, DeclaredPort, declared_graph_ports, read_declared_graph_ports,

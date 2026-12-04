@@ -1,0 +1,275 @@
+//! Actual format-independent dense topology consumption through public semantic
+//! roles and SafeTensors. This is not a complete Hugging Face input frontend.
+use onnx_genai_mobius::models::dense::{
+    self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights, LinearWeights,
+    TensorBinding,
+};
+use onnx_runtime_ir::DataType;
+use onnx_runtime_loader::{KeyedWeightFile, safetensors_index};
+use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use std::{collections::BTreeMap, path::Path};
+// The canonical scalar fixture also carries reusable wire helpers. This test
+// deliberately uses only its parameter arrays and independent scalar math.
+#[allow(dead_code)]
+mod oracle {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/gguf_decoder_oracle.rs"
+    ));
+}
+
+fn write_source(
+    fixture: &oracle::Fixture,
+    path: &Path,
+) -> (Vec<u8>, BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut header = serde_json::Map::new();
+    let mut payload = Vec::new();
+    let mut source_names = BTreeMap::new();
+    let mut roles = BTreeMap::new();
+    for (i, (original, _, shape, bytes)) in fixture.wire.iter().enumerate() {
+        let source = format!("stored parameter {i}");
+        let initializer = format!("initializer {i}");
+        let start = payload.len();
+        payload.extend_from_slice(bytes);
+        header.insert(
+            source.clone(),
+            serde_json::json!({"dtype":"F32","shape":shape,"data_offsets":[start,payload.len()]}),
+        );
+        source_names.insert(initializer.clone(), source);
+        roles.insert(original.clone(), initializer);
+    }
+    let mut encoded = serde_json::to_vec(&header).unwrap();
+    encoded.resize(encoded.len().next_multiple_of(8), b' ');
+    let mut bytes = (encoded.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(encoded);
+    bytes.extend(payload);
+    std::fs::write(path, &bytes).unwrap();
+    (bytes, source_names, roles)
+}
+fn projection(roles: &BTreeMap<String, String>, original: &str) -> LinearWeights {
+    LinearWeights {
+        weight: roles[original].clone(),
+        bias: None,
+    }
+}
+fn definition(
+    fixture: &oracle::Fixture,
+    bytes: &[u8],
+    sources: &BTreeMap<String, String>,
+    roles: &BTreeMap<String, String>,
+) -> DenseDefinition {
+    // Actual stored dtype/shape comes from canonical SafeTensors parsing. The
+    // explicit semantic model declaration supplies topology, not a GGUF index.
+    let header_len = usize::try_from(u64::from_le_bytes(bytes[..8].try_into().unwrap())).unwrap();
+    let header_end = 8usize.checked_add(header_len).unwrap();
+    let index = safetensors_index(&bytes[..header_end], bytes.len() as u64).unwrap();
+    let tensors = sources
+        .iter()
+        .map(|(initializer, source)| {
+            let tensor = &index[source];
+            (
+                initializer.clone(),
+                TensorBinding {
+                    name: initializer.clone(),
+                    storage_dtype: tensor.dtype,
+                    storage_shape: tensor.shape.clone(),
+                    logical_shape: tensor.shape.clone(),
+                    packed_format: None,
+                },
+            )
+        })
+        .collect();
+    let mut layers = vec![];
+    for (i, &width) in fixture.head_dims.iter().enumerate() {
+        let key = |role: &str| format!("blk.{i}.{role}.weight");
+        layers.push(DenseLayerDefinition {
+            query_heads: fixture.hidden / width,
+            kv_heads: 1,
+            rotary_width: Some(width),
+            declared_key_width: Some(width),
+            declared_value_width: Some(width),
+            declared_feed_forward: Some(2 * fixture.hidden),
+            weights: DenseLayerWeights {
+                attention_norm: roles[&key("attn_norm")].clone(),
+                feed_forward_norm: roles[&key("ffn_norm")].clone(),
+                query: projection(roles, &key("attn_q")),
+                key: projection(roles, &key("attn_k")),
+                value: projection(roles, &key("attn_v")),
+                attention_output: projection(roles, &key("attn_output")),
+                gate: projection(roles, &key("ffn_gate")),
+                up: projection(roles, &key("ffn_up")),
+                down: projection(roles, &key("ffn_down")),
+            },
+        });
+    }
+    DenseDefinition {
+        hidden: fixture.hidden,
+        max_sequence_length: 64,
+        declared_input_vocab: Some(fixture.vocab),
+        epsilon: 1e-5,
+        rotary_base: 10000.,
+        rotary_scale: 1.,
+        attention_scale: None,
+        cache_dtype: DataType::Float32,
+        weights: DenseWeights {
+            embedding: roles["token_embd.weight"].clone(),
+            output_norm: roles["output_norm.weight"].clone(),
+            output: projection(roles, "output.weight"),
+            rotary_factors: None,
+        },
+        layers,
+        tensors,
+    }
+}
+fn execute(
+    session: &mut InferenceSession,
+    ids: &[i64],
+    offset: usize,
+    cache: &BTreeMap<String, Tensor>,
+    head_widths: &[usize],
+) -> BTreeMap<String, Tensor> {
+    let input = Tensor::from_i64(&[1, ids.len()], ids).unwrap();
+    let positions = Tensor::from_i64(
+        &[1, ids.len()],
+        &(offset..offset + ids.len())
+            .map(|i| i as i64)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut cold = BTreeMap::new();
+    if offset == 0 {
+        for (i, &width) in head_widths.iter().enumerate() {
+            for kind in ["key", "value"] {
+                cold.insert(
+                    format!("past_key_values.{i}.{kind}"),
+                    Tensor::zeros(DataType::Float32, vec![1, 1, 0, width]).unwrap(),
+                );
+            }
+        }
+    }
+    let mut inputs = vec![("input_ids", &input), ("position_ids", &positions)];
+    inputs.extend(cold.iter().map(|(name, value)| (name.as_str(), value)));
+    inputs.extend(cache.iter().map(|(name, value)| (name.as_str(), value)));
+    let names = session
+        .outputs()
+        .iter()
+        .map(|p| p.name.clone())
+        .collect::<Vec<_>>();
+    names
+        .into_iter()
+        .zip(session.run(&inputs).unwrap())
+        .collect()
+}
+fn assert_outputs(
+    actual: &BTreeMap<String, Tensor>,
+    expected: &BTreeMap<String, Vec<f32>>,
+    fixture: &oracle::Fixture,
+    current: usize,
+    total: usize,
+) {
+    assert_eq!(actual.len(), expected.len());
+    for (name, values) in expected {
+        let output = &actual[name];
+        assert_eq!(output.dtype, DataType::Float32);
+        let expected = if name.starts_with("present.") {
+            let layer = name.split('.').nth(1).unwrap().parse::<usize>().unwrap();
+            assert_eq!(output.shape, vec![1, 1, total, fixture.head_dims[layer]]);
+            values.as_slice()
+        } else {
+            let width = if name == "logits" {
+                fixture.vocab
+            } else {
+                fixture.hidden
+            };
+            assert_eq!(output.shape, vec![1, current, width]);
+            &values[values.len() - current * width..]
+        };
+        let actual = output.to_vec_f32();
+        assert_eq!(actual.len(), expected.len());
+        for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                a.is_finite() && e.is_finite() && (a - e).abs() <= 0.00015 * (1. + e.abs()),
+                "{name}[{i}] Native={a} scalar={e}"
+            );
+        }
+    }
+}
+#[test]
+fn shared_dense_safetensors_public_roles_match_scalar_prefill_decode_and_complete_kv() {
+    let fixture = oracle::Fixture::new(24, vec![2, 4, 6]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("parameters.safetensors");
+    let (bytes, sources, roles) = write_source(&fixture, &path);
+    let spec = dense::resolve(definition(&fixture, &bytes, &sources, &roles), 8, 256).unwrap();
+    let model = dense::build(&spec, 2000, 65536).unwrap();
+    assert!(
+        model
+            .source_bindings
+            .iter()
+            .all(|t| t.name.starts_with("initializer "))
+    );
+    let mut file = KeyedWeightFile::safetensors(&path);
+    for (initializer, source) in &sources {
+        file = file.rename(source, initializer);
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(model.graph, vec![file])
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    // Every executable source is the one actual SafeTensors map. No GGUF source
+    // or architecture resolver was passed to this builder/session.
+    let mut map = None;
+    for initializer in sources.keys() {
+        let weight = session
+            .initializer_store()
+            .named_initializer(initializer)
+            .unwrap();
+        let current = session
+            .initializer_store()
+            .external_mmap_provenance(weight.weight())
+            .unwrap()
+            .0;
+        if let Some(expected) = map {
+            assert_eq!(current, expected);
+        } else {
+            map = Some(current);
+        }
+    }
+    let mut cache = BTreeMap::new();
+    let mut history = vec![];
+    for chunk in [&[1i64, 3][..], &[2i64][..], &[5i64][..]] {
+        let offset = history.len();
+        history.extend(chunk.iter().map(|&v| v as usize));
+        let expected = fixture.reference(&history, 1., 1);
+        let outputs = execute(&mut session, chunk, offset, &cache, &fixture.head_dims);
+        assert_outputs(&outputs, &expected, &fixture, chunk.len(), history.len());
+        cache = outputs
+            .into_iter()
+            .filter_map(|(name, value)| {
+                name.strip_prefix("present.")
+                    .map(|tail| (format!("past_key_values.{tail}"), value))
+            })
+            .collect();
+    }
+    let full = execute(
+        &mut session,
+        &[1, 3, 2, 5],
+        0,
+        &BTreeMap::new(),
+        &fixture.head_dims,
+    );
+    assert_outputs(
+        &full,
+        &fixture.reference(&[1, 3, 2, 5], 1., 1),
+        &fixture,
+        4,
+        4,
+    );
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        1,
+        "only actual SafeTensors input, no ONNX/GGUF runtime artifact"
+    );
+}

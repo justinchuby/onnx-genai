@@ -1211,7 +1211,16 @@ fn build_selected_handle(
         None => ModelDirectory::load_with_package_selection(model_dir, &selection)
             .map_err(|e| anyhow::anyhow!("Failed to resolve model directory: {e}"))?,
     };
-    let model_max_context = load_model_max_context(model_directory.metadata_path.as_deref())?;
+    let model_max_context = match prepared
+        .as_ref()
+        .and_then(|prepared| prepared.inference_metadata())
+    {
+        Some(metadata) => metadata
+            .model
+            .as_ref()
+            .and_then(|model| model.max_sequence_length),
+        None => load_model_max_context(model_directory.metadata_path.as_deref())?,
+    };
     validate_preset_context(spec, model_max_context)?;
     let (tool_protocol, tool_protocol_metadata_path) =
         load_tool_protocol(model_directory.metadata_path.as_deref())?;

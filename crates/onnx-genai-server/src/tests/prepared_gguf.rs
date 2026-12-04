@@ -1,10 +1,10 @@
 //! Actual bare-file Native CPU owner-thread and HTTP acceptance.
 use super::*;
-use onnx_genai_engine::{GgufImportPolicy, ResourceLimit, ResourceLimits};
+use onnx_genai_engine::{ResourceLimit, ResourceLimits};
 mod oracle {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/gguf_decoder_oracle.rs"
+        "/../onnx-genai-mobius/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -24,7 +24,7 @@ mod oracle {
         }
     }
 }
-pub(crate) fn config(cache: &std::path::Path) -> ServerConfig {
+pub(crate) fn config() -> ServerConfig {
     ServerConfig {
         enable_admin_endpoints: true,
         parallel: ParallelWorkerCount::ONE,
@@ -34,11 +34,7 @@ pub(crate) fn config(cache: &std::path::Path) -> ServerConfig {
             limits: ResourceLimits {
                 vram_limit: ResourceLimit::Bytes(128 * 1024 * 1024),
                 host_ram_limit: ResourceLimit::Bytes(256 * 1024 * 1024),
-                disk_spill_limit: Some(ResourceLimit::Bytes(32 * 1024 * 1024)),
-            },
-            gguf_import: GgufImportPolicy {
-                cache_root: cache.to_path_buf(),
-                ..Default::default()
+                disk_spill_limit: None,
             },
             ..Default::default()
         },
@@ -87,7 +83,7 @@ async fn bare_gguf_lazy_model_load_tokenize_complete_and_stream_use_real_native_
     encoded.extend(tokenizer.as_bytes());
     let original = fixture.bare_container_overriding_fact("tokenizer.huggingface.json", 8, encoded);
     let source = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+
     let path = source.path().join("arbitrary-name");
     std::fs::write(&path, &original).unwrap();
     let state = AppState::load_from_specs(
@@ -99,7 +95,7 @@ async fn bare_gguf_lazy_model_load_tokenize_complete_and_stream_use_real_native_
             eager: false,
             warmup: false,
         }],
-        config(cache.path()),
+        config(),
     )
     .unwrap();
     let router = app(state);
@@ -196,9 +192,9 @@ async fn bare_gguf_lazy_model_load_tokenize_complete_and_stream_use_real_native_
 }
 
 #[tokio::test]
-async fn bare_gguf_http_disk_refusal_leaves_no_model_and_corrected_authorization_retries() {
+async fn bare_gguf_http_real_host_refusal_leaves_no_model_and_corrected_authority_retries() {
     let source = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+
     let path = source.path().join("model.gguf");
     std::fs::write(
         &path,
@@ -213,15 +209,18 @@ async fn bare_gguf_http_disk_refusal_leaves_no_model_and_corrected_authorization
         eager: false,
         warmup: false,
     };
-    let mut policy = config(cache.path());
-    policy.engine_config.limits.disk_spill_limit = None;
+    let mut policy = config();
+    policy.engine_config.limits.host_ram_limit = ResourceLimit::Bytes(1);
     let state = AppState::load_from_specs(vec![spec.clone()], policy).unwrap();
     let router = app(state.clone());
     let (status, body) = post(router, "/models/load", json!({"model":"bare"})).await;
     assert!(!status.is_success(), "{body}");
-    assert!(body.to_string().contains("disk-spill-limit"), "{body}");
+    assert!(
+        body.to_string().contains("Host") || body.to_string().contains("host"),
+        "{body}"
+    );
     assert!(state.registry.lookup_loaded("bare").unwrap().is_none());
-    let state = AppState::load_from_specs(vec![spec], config(cache.path())).unwrap();
+    let state = AppState::load_from_specs(vec![spec], config()).unwrap();
     let (status, body) = post(app(state), "/models/load", json!({"model":"bare"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
@@ -230,10 +229,10 @@ async fn bare_gguf_http_disk_refusal_leaves_no_model_and_corrected_authorization
 async fn bare_gguf_native_worker_factory_retains_prepared_source_after_path_replacement() {
     let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
     let source = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+
     let path = source.path().join("model.gguf");
     std::fs::write(&path, fixture.bare_container()).unwrap();
-    let mut policy = config(cache.path());
+    let mut policy = config();
     policy.parallel = ParallelWorkerCount::new(2).unwrap();
     let state = AppState::load_with_config(&path, Some("bare-workers".into()), policy).unwrap();
     let router = app(state);
@@ -256,5 +255,61 @@ async fn bare_gguf_native_worker_factory_retains_prepared_source_after_path_repl
     for (status, value) in [first, second] {
         assert_eq!(status, StatusCode::OK, "{value}");
         assert_eq!(value["tokens"], json!([token]));
+    }
+}
+
+#[tokio::test]
+async fn bare_gguf_typed_context_rejects_oversized_preset_and_keeps_healthy_owner() {
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("model.gguf");
+    std::fs::write(&path, source_bytes()).unwrap();
+    let make_spec = |id: &str, context| ModelSpec {
+        preset: Some(crate::ModelPresetRuntime {
+            context: Some(context),
+            ..Default::default()
+        }),
+        id: id.into(),
+        path: path.clone().into(),
+        package_variant: None,
+        eager: false,
+        warmup: false,
+    };
+    let state = AppState::load_from_specs(
+        vec![make_spec("oversized", 129), make_spec("healthy", 64)],
+        config(),
+    )
+    .unwrap();
+    let router = app(state.clone());
+    let (status, body) = post(router.clone(), "/models/load", json!({"model":"oversized"})).await;
+    assert!(!status.is_success(), "{body}");
+    assert!(
+        body.to_string().contains("exceeds") && body.to_string().contains("128"),
+        "{body}"
+    );
+    assert!(state.registry.lookup_loaded("oversized").unwrap().is_none());
+    let (status, body) = post(router.clone(), "/models/load", json!({"model":"healthy"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let owner = state.registry.lookup_loaded("healthy").unwrap().unwrap();
+    assert_eq!(
+        owner.model_max_context,
+        Some(64),
+        "valid preset narrows the declared model bound"
+    );
+    for _ in 0..2 {
+        let (status, body) = post(
+            router.clone(),
+            "/completion",
+            json!({
+                "model":"healthy", "prompt":[1,3,2], "n_predict":1,
+                "temperature":0, "ignore_eos":true, "return_tokens":true
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["tokens"].as_array().unwrap().len(), 1);
+        assert!(Arc::ptr_eq(
+            &owner,
+            &state.registry.lookup_loaded("healthy").unwrap().unwrap()
+        ));
     }
 }

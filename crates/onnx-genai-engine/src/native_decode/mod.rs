@@ -81,7 +81,7 @@ pub(crate) fn configured_cuda_kv_max_len() -> anyhow::Result<Option<usize>> {
     cuda::cuda_kv_max_len_from_env()
 }
 use io::*;
-pub(crate) use load::NativeDecodeLoadOptions;
+pub(crate) use load::{NativeDecodeLoadOptions, NativeDecodeModelSource};
 pub use load::{NativeDecodeMetadataRefusal, native_cuda_provider_construction_attempts};
 pub use paged_gqa::{
     GQA_PRESENT_ALLOCATIONS, PagedGqaConfig, flat_gqa_decode_step, gqa_present_allocations,

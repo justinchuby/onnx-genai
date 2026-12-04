@@ -320,7 +320,7 @@
       ],
       "remaining": [
         "Finish destructive native-cache rollback audit for device-owned state; refresh full expiry/pressure/cancellation acceptance.",
-        "Native CPU core and loaded Draft/MTP/Eagle states have separate actual definitions for complete local/file boundaries. Device-owned state and whole-worker governance require their own acceptance."
+        "Native CPU core and loaded Draft/MTP/Eagle states have complete local/file boundaries; indexed Native MTP AcceptedPrefix capture/import/fork and rollback are implemented in the admitted cohort (PR #3076). Device-owned state, nonliteral/dynamic capacities, broader workflow participants and whole-worker governance require separate acceptance; historical focused receipts do not establish a fresh full final-source run."
       ]
     },
     {
@@ -1133,13 +1133,13 @@
         "native_managed_proposer_without_snapshot_service"
       ],
       "remaining": [
-        "Additional GGUF architectures/tensor roles beyond the declared dense Native CPU recipe, GPU/MoE/sliding/rotary modes, combined LoRA and actual cross-filesystem acceptance; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 nonzero-composition/fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
+        "Additional GGUF architectures/tensor roles beyond the declared dense Native CPU typed builder, GPU/MoE/sliding/rotary modes, combined LoRA and actual cross-filesystem acceptance; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, encoded video and additional decision-head model coverage; broader realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
         "Component-backed and primitive-only Native scopes, auxiliary scale bytes and original initializer handles have focused lifetime/quota evidence only. Broader load/worker/metadata/cache/device/RSS ownership and final-source transport/media combinations remain open; instrumented mapping-policy lifetime is not itself a process-quota test.",
         "MP4 Opus source definitions cover complete nonfragmented finite rational-clock affine/dwell/implicit/repeated-edit preprocessing with independent packet-copy quota, not full ISO BMFF/A/V playback or process-wide memory accounting; fresh revision-bound execution remains required.",
         "Broader multi-attachment/video/device and combined audio/LoRA execution; generic/candidate/DFlash selection controls require real hosted policy support rather than silently ignoring constraints.",
         "Multiple images, multiple recordings, media history, video and broader model/device/format/control combinations remain open; the one-image/one-audio Native CPU fixture does not establish general multimodal parity.",
-        "Bare GGUF executable graph import; fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, video/joint decision heads; realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
-        "CTTS composition source definitions require fresh complete reader/preprocess and Native authored audio execution on the final revision; independent authored CTTS fixture generation checks unchanged encoded packets, original DTS and exact PTS offsets with ffprobe; it is not a candidate PCM oracle. Negative-only overlap exclusions preserve stateful decode, while visible ambiguity remains unsupported."
+        "Beyond the implemented declared dense Native CPU GGUF cohort (PR #3042): fresh filename/sidecar transaction acceptance and broader concurrent deletion permutations; MP4 fragmented/live timelines and random-access pre-roll; broader codec/Opus encoding and DSP permutations, encoded video and additional decision-head model coverage; broader realtime forcing/pressure/device acceptance. CLI policy and Opus Native-head links are synthetic fixture evidence, not all-format or HTTP media acceptance.",
+        "Nonfragmented finite Opus CTTS composition/edit handling is implemented (PR #3035). CTTS composition source definitions require fresh complete reader/preprocess and Native authored audio execution on the final revision; independent authored CTTS fixture generation checks unchanged encoded packets, original DTS and exact PTS offsets with ffprobe; it is not a candidate PCM oracle. Negative-only overlap exclusions preserve stateful decode, while visible ambiguity remains unsupported."
       ]
     },
     {
@@ -4884,11 +4884,12 @@
       "package": "onnx-genai-engine",
       "package_manifest": "crates/onnx-genai-engine/Cargo.toml",
       "target": "test:mtp_full",
-      "test": "actual_mtp_head_seed_metrics_reconcile_generic_and_native_stats",
-      "execution_contract": "Actual tiny-mtp-full target/head execution on explicit ORT and Native CPU; new nonignored fixture, runtime execution pending; source definition only, no fresh run",
-      "assertions": "Ordinary target output is the independent oracle; metrics, per-turn stats and timings reconcile, accepted positions sum correctly, and each MTP verification retains its physical seed beyond actual head-generated proposals.",
+      "test": "actual_mtp_head_seed_metrics_count_only_native_sequential_inputs",
+      "execution_contract": "Actual tiny-mtp-full target/head execution on Native CPU; source-linked sequential input accounting, not an ORT batch-count claim or fresh final-source runtime receipt.",
+      "assertions": "Ordinary Native target output is the independent oracle; metrics, per-turn stats and timings reconcile actual consumed seed inputs and head proposals, and real Native trace events witness execution without attributing extra historical replay rows as exact verification work.",
       "source_markers": [
-        "actual_mtp_head_seed_metrics_reconcile_generic_and_native_stats"
+        "actual_mtp_head_seed_metrics_count_only_native_sequential_inputs",
+        "only the guaranteed seed was a target input"
       ]
     },
     "metrics_proposal_provenance": {
@@ -6620,7 +6621,7 @@
         "native-backend"
       ],
       "execution_contract": "Real declared workflow/ONNX execution with exact nonignored discovery; source definition only until a fresh final-revision command/log/source-bound runtime receipt passes",
-      "assertions": "Real WAV→features→Neg→Neg→decoder forces computed-media interpretation in Native CPU and ORT reference; normal/transcription templates and buffered/SSE produce raw hello versus actual grammar-selected world with exact usage. Computed-media /props retains samplers and custom_sampler_order=true; public temperature sampler request executes on both Native and ORT.",
+      "assertions": "Real WAV\u2192features\u2192Neg\u2192Neg\u2192decoder forces computed-media interpretation in Native CPU and ORT reference; normal/transcription templates and buffered/SSE produce raw hello versus actual grammar-selected world with exact usage. Computed-media /props retains samplers and custom_sampler_order=true; public temperature sampler request executes on both Native and ORT.",
       "source_markers": [
         "computed_audio_native_and_ort_real_graphs_apply_grammar_before_buffered_or_sse_selection"
       ]
@@ -7254,7 +7255,7 @@
         "native-backend"
       ],
       "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
-      "assertions": "Real Native CPU/explicit ORT stateless providers distinguish full prefix recomputation3→4 (hello/world, complete context4) from forgotten history3→1 (hello/mismatch, unclassified/incomplete); actual provider invocation counts and physical token widths remain asserted.",
+      "assertions": "Real Native CPU/explicit ORT stateless providers distinguish full prefix recomputation3\u21924 (hello/world, complete context4) from forgotten history3\u21921 (hello/mismatch, unclassified/incomplete); actual provider invocation counts and physical token widths remain asserted.",
       "source_markers": [
         "stateless_full_prefix_and_single_token_forgetting_have_distinct_actual_coverage"
       ]
@@ -7270,7 +7271,7 @@
         "native-backend"
       ],
       "execution_contract": "Source definition only until a fresh final-source command/discovery/result/log/source-bound receipt passes; compile-only and inventory checks are not inference evidence.",
-      "assertions": "Actual Native CPU/explicit ORT full-prefix decoder→HiddenStates or declared Aux row→Hosted selection still emits hello/world and retains two real decoder forwards/cost/context4; actual Native5/7 component runs prove the paths execute. Incomplete coverage and zero logical-rate output steps prevent transparent-target claims; the separate prep→decoder Logits→selection case remains complete.",
+      "assertions": "Actual Native CPU/explicit ORT full-prefix decoder\u2192HiddenStates or declared Aux row\u2192Hosted selection still emits hello/world and retains two real decoder forwards/cost/context4; actual Native5/7 component runs prove the paths execute. Incomplete coverage and zero logical-rate output steps prevent transparent-target claims; the separate prep\u2192decoder Logits\u2192selection case remains complete.",
       "source_markers": [
         "real_hidden_or_auxiliary_target_rows_keep_work_without_forging_logical_rate"
       ]
@@ -8581,7 +8582,7 @@
       "target": "test:audio_feature_normalization",
       "test": "composed_preemphasis_log_mel_sample_statistics_match_independent_references",
       "execution_contract": "Source definition only until exact revision-bound execution; synthetic CPU DSP/Native workflow, not full frontend/stream/device/transport/memory-governance acceptance.",
-      "assertions": "Complete preemphasis→symmetric Hann/zero-centered FFT→natural log/additive floor→sample-variance normalization across three odd/even FFT/window/hop geometries and two clip lengths, independent NumPy preemphasis bits plus f64 direct DFT/Slaney/Welford references; unchanged raw branches, masks and counts.",
+      "assertions": "Complete preemphasis\u2192symmetric Hann/zero-centered FFT\u2192natural log/additive floor\u2192sample-variance normalization across three odd/even FFT/window/hop geometries and two clip lengths, independent NumPy preemphasis bits plus f64 direct DFT/Slaney/Welford references; unchanged raw branches, masks and counts.",
       "source_markers": []
     },
     "gguf_metadata_scalars": {
@@ -9443,7 +9444,7 @@
       "target": "lib",
       "test": "pipeline::state_file::tests::workflow_file_preserves_real_effect_and_output_protocol_continuations_across_workers",
       "execution_contract": "Canonical boundary harness over actual loaded ordinary Native CPU component packages; no external tool implementation, device, all-model or global RSS claim.",
-      "assertions": "Actual canonical transaction/publication boundary over loaded Native CPU workers preserves effect3→4, nontrivial revision head/cursor/lineage/retract/closure/payload, new-stream allocator and event sequence2→3. Checksummed malformed facts refuse before payloads and refund without publication. The harness implements no external service/tool effects.",
+      "assertions": "Actual canonical transaction/publication boundary over loaded Native CPU workers preserves effect3\u21924, nontrivial revision head/cursor/lineage/retract/closure/payload, new-stream allocator and event sequence2\u21923. Checksummed malformed facts refuse before payloads and refund without publication. The harness implements no external service/tool effects.",
       "source_markers": []
     },
     "workflow_file_legacy_allocators": {
@@ -10418,7 +10419,7 @@
       "assertions": "Raw spaces and control spellings are preserved; join byte fragments before UTF-8 projection, replace incomplete UTF-8, and default missing tokens to empty content.",
       "source_markers": [
         "<0x20>",
-        " é .",
+        " \u00e9 .",
         "std::fs::remove_file",
         "json!({})"
       ],
@@ -10814,7 +10815,7 @@
       "source": "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
       "test": "engine::prepared_import::tests::bare_gguf_engine_frontdoor_matches_scalar_logits_full_and_incremental_kv",
-      "execution_contract": "Declared dense GGUF recipe on Native CPU; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
+      "execution_contract": "Declared dense Native CPU GGUF construction; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
       "assertions": "Actual Engine::from_dir bare source matches independent scalar full/incremental logits and KV for F32/F16/BF16 KV; original source bytes unchanged.",
       "source_markers": [],
       "package": "onnx-genai-engine",
@@ -10824,9 +10825,9 @@
       "kind": "rust",
       "source": "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
-      "test": "engine::prepared_import::tests::bare_gguf_disk_disabled_ort_header_and_host_refusals_allow_corrected_retry",
-      "execution_contract": "Declared dense GGUF recipe on Native CPU; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
-      "assertions": "Absent Disk authorization, ORT backend, small header and Host limits refuse; corrected Native CPU policy retries.",
+      "test": "engine::prepared_import::tests::bare_gguf_without_disk_supports_real_loading_and_resource_refusals_allow_corrected_retry",
+      "execution_contract": "Declared dense Native CPU typed-graph/source-owner test definition; requires exact final-source execution. Historical rendered-cache/old-test receipts do not establish these changed assertions; no general architecture/device/cross-filesystem claim.",
+      "assertions": "Default absent Disk allowance loads the actual Native model; explicit ORT, small header and Host limits refuse, and corrected Native CPU policy retries.",
       "source_markers": [],
       "package": "onnx-genai-engine",
       "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
@@ -10835,9 +10836,9 @@
       "kind": "rust",
       "source": "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
-      "test": "engine::prepared_import::tests::bare_gguf_cancelled_hash_render_and_cache_publication_never_publish_and_retry",
-      "execution_contract": "Declared dense GGUF recipe on Native CPU; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
-      "assertions": "Seven typed load-phase cancellations return ModelLoadCancelled; corrected uncancelled import retries.",
+      "test": "engine::prepared_import::tests::bare_gguf_cancelled_hash_build_metadata_and_session_never_publish_and_retry",
+      "execution_contract": "Declared dense Native CPU typed-graph/source-owner test definition; requires exact final-source execution. Historical rendered-cache/old-test receipts do not establish these changed assertions; no general architecture/device/cross-filesystem claim.",
+      "assertions": "Cancellation at actual source hashing, typed graph construction, metadata, session and model publication checkpoints prevents publication; same source retries.",
       "source_markers": [],
       "package": "onnx-genai-engine",
       "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
@@ -10846,9 +10847,9 @@
       "kind": "rust",
       "source": "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
-      "test": "engine::prepared_import::tests::bare_gguf_pinned_source_identity_changed_payload_and_poisoned_cache_are_distinct",
-      "execution_contract": "Declared dense GGUF recipe on Native CPU; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
-      "assertions": "Pinned prepared descriptor survives pathname replacement; changed content creates distinct cache identity; poisoned cache rejects.",
+      "test": "engine::prepared_import::tests::bare_gguf_pinned_original_source_survives_path_replacement_and_changed_payload_has_new_identity",
+      "execution_contract": "Declared dense Native CPU typed-graph/source-owner test definition; requires exact final-source execution. Historical rendered-cache/old-test receipts do not establish these changed assertions; no general architecture/device/cross-filesystem claim.",
+      "assertions": "Pinned original map executes original scalar logits after pathname replacement; newly prepared changed source has distinct digest/identity and executes its actual changed payload.",
       "source_markers": [],
       "package": "onnx-genai-engine",
       "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
@@ -10858,7 +10859,7 @@
       "source": "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
       "test": "engine::prepared_import::tests::bare_gguf_readonly_source_needs_no_source_directory_writes",
-      "execution_contract": "Declared dense GGUF recipe on Native CPU; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim. Platform-conditional source: #[cfg(unix)], Unix permissions/filesystem semantics only; absent compiled identities are not passes or ignored-test substitutes.",
+      "execution_contract": "Declared dense Native CPU GGUF construction; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim. Platform-conditional source: #[cfg(unix)], Unix permissions/filesystem semantics only; absent compiled identities are not passes or ignored-test substitutes.",
       "assertions": "Unix source directory mode0500 imports through separate cache; original bytes and single source entry unchanged; two directories, not second-filesystem proof. Unix-only source definition; requires the stated permissions/rename behavior, with no non-Unix execution claim.",
       "source_markers": [],
       "package": "onnx-genai-engine",
@@ -10868,9 +10869,9 @@
       "kind": "rust",
       "source": "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
-      "test": "engine::prepared_import::tests::bare_gguf_concurrent_identical_import_shares_cache_disk_owner_and_releases_last_owner",
-      "execution_contract": "Declared dense GGUF recipe on Native CPU; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
-      "assertions": "Concurrent identical prepared imports share real cache Disk owner; release follows last owner.",
+      "test": "engine::prepared_import::tests::bare_gguf_concurrent_in_memory_preparation_uses_no_disk_and_keeps_real_sources",
+      "execution_contract": "Declared dense Native CPU typed-graph/source-owner test definition; requires exact final-source execution. Historical rendered-cache/old-test receipts do not establish these changed assertions; no general architecture/device/cross-filesystem claim.",
+      "assertions": "Concurrent preparations keep actual admitted sources and execute independent scalar-checked Native forwards with zero Disk use and no generated artifacts; not a shared-map pointer identity assertion.",
       "source_markers": [],
       "package": "onnx-genai-engine",
       "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
@@ -10879,9 +10880,9 @@
       "kind": "rust",
       "source": "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
-      "test": "engine::prepared_import::tests::bare_gguf_failed_cache_cleanup_retains_real_disk_owner_until_corrected_retry",
-      "execution_contract": "Declared dense GGUF recipe on Native CPU; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim. Platform-conditional source: #[cfg(unix)], Unix permissions/filesystem semantics only; absent compiled identities are not passes or ignored-test substitutes.",
-      "assertions": "Failed cleanup retains real Disk backing/reservation until corrected cleanup retry. Unix-only source definition; requires the stated permissions/rename behavior, with no non-Unix execution claim.",
+      "test": "engine::prepared_import::tests::bare_gguf_prepared_foreign_authority_refuses_then_original_authority_retries",
+      "execution_contract": "Declared dense Native CPU typed-graph/source-owner test definition; requires exact final-source execution. Historical rendered-cache/old-test receipts do not establish these changed assertions; no general architecture/device/cross-filesystem claim.",
+      "assertions": "Prepared capability rejects a foreign Host/process authority before loading; original authority retries and real Native output matches independent scalar logits.",
       "source_markers": [],
       "package": "onnx-genai-engine",
       "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
@@ -10891,7 +10892,7 @@
       "source": "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
       "test": "engine::prepared_import::tests::bare_gguf_packed_q4_engine_frontdoor_matches_authored_scalar_levels_and_kv",
-      "execution_contract": "Declared dense GGUF recipe on Native CPU; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
+      "execution_contract": "Declared dense Native CPU GGUF construction; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
       "assertions": "Packed Q4_0 actual Engine front door matches authored scalar levels, logits and KV.",
       "source_markers": [],
       "package": "onnx-genai-engine",
@@ -10902,7 +10903,7 @@
       "source": "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
       "test": "engine::prepared_import::tests::bare_gguf_raw_scored_vocabulary_runs_same_source_native_decoder_and_token_events",
-      "execution_contract": "Declared dense GGUF recipe on Native CPU; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
+      "execution_contract": "Declared dense Native CPU GGUF construction; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
       "assertions": "Raw scored GGUF tokenizer source encodes/decodes abc and actual Native logits/KV match scalar reference; despite the test name, this body does not assert a publication token-event transport.",
       "source_markers": [],
       "package": "onnx-genai-engine",
@@ -10913,7 +10914,7 @@
       "source": "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
       "test": "engine::prepared_import::tests::bare_gguf_input_only_token_id_uses_embedding_capacity_not_output_width",
-      "execution_contract": "Declared dense GGUF recipe on Native CPU; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
+      "execution_contract": "Declared dense Native CPU GGUF construction; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
       "assertions": "Input-only ID uses embedding capacity independently from narrower output width.",
       "source_markers": [],
       "package": "onnx-genai-engine",
@@ -10923,9 +10924,9 @@
       "kind": "rust",
       "source": "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
-      "test": "engine::prepared_import::tests::bare_gguf_cache_namespace_replacement_cannot_delete_unowned_files_or_refund_old_backing",
-      "execution_contract": "Declared dense GGUF recipe on Native CPU; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim. Platform-conditional source: #[cfg(unix)], Unix rename/filesystem semantics only; absent compiled identities are not passes or ignored-test substitutes.",
-      "assertions": "Cache namespace replacement does not delete unowned entries or refund live old backing. Unix-only source definition; requires the stated permissions/rename behavior, with no non-Unix execution claim.",
+      "test": "engine::prepared_import::tests::bare_gguf_changed_source_is_refused_before_execution_and_fresh_retry_is_healthy",
+      "execution_contract": "Declared dense Native CPU typed-graph/source-owner test definition; requires exact final-source execution. Historical rendered-cache/old-test receipts do not establish these changed assertions; no general architecture/device/cross-filesystem claim.",
+      "assertions": "Actual opened-source extent mutation refuses before execution; restored original bytes permit fresh preparation and scalar-checked Native retry.",
       "source_markers": [],
       "package": "onnx-genai-engine",
       "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
@@ -10935,7 +10936,7 @@
       "source": "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
       "test": "engine::prepared_import::tests::bare_gguf_geometry_rejects_boolean_and_floating_wire_facts_with_actual_field_context",
-      "execution_contract": "Declared dense GGUF recipe on Native CPU; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
+      "execution_contract": "Declared dense Native CPU GGUF construction; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
       "assertions": "Boolean/floating geometry wire facts reject with actual metadata field context.",
       "source_markers": [],
       "package": "onnx-genai-engine",
@@ -10946,7 +10947,7 @@
       "source": "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
       "test": "engine::prepared_import::tests::bare_gguf_sparse_input_only_id_is_valid_even_above_tokenizer_entry_count",
-      "execution_contract": "Declared dense GGUF recipe on Native CPU; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
+      "execution_contract": "Declared dense Native CPU GGUF construction; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
       "assertions": "Sparse input-only ID above tokenizer entry count remains valid at declared embedding capacity; output width remains distinct.",
       "source_markers": [],
       "package": "onnx-genai-engine",
@@ -10957,7 +10958,7 @@
       "source": "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
       "test": "engine::prepared_import::tests::bare_gguf_non_utf8_physical_filename_does_not_become_logical_state_identity",
-      "execution_contract": "Declared dense GGUF recipe on Native CPU; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim. Platform-conditional source: #[cfg(all(unix, not(target_os = \"macos\")))], non-macOS Unix on a filesystem supporting non-UTF8 physical filenames only; absent compiled identities are not passes or ignored-test substitutes.",
+      "execution_contract": "Declared dense Native CPU GGUF construction; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim. Platform-conditional source: #[cfg(all(unix, not(target_os = \"macos\")))], non-macOS Unix on a filesystem supporting non-UTF8 physical filenames only; absent compiled identities are not passes or ignored-test substitutes.",
       "assertions": "On non-macOS Unix with a supporting filesystem, a non-UTF8 physical source filename preserves logical state identity after rename. This test is not compiled or executed on macOS and supplies no macOS pass.",
       "source_markers": [],
       "package": "onnx-genai-engine",
@@ -10968,7 +10969,7 @@
       "source": "crates/onnx-genai-engine/tests/gguf_graph_recipe.rs",
       "target": "test:gguf_graph_recipe",
       "test": "native_gguf_recipe_matches_scalar_decoder_and_incremental_kv_for_three_head_sizes",
-      "execution_contract": "Declared dense GGUF recipe on Native CPU; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
+      "execution_contract": "Declared dense Native CPU GGUF construction; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
       "assertions": "Authored recipe graph executes Native CPU full/incremental logits/KV with mixed/runtime head dimensions and F32/F16/BF16 cache; not standalone bare import proof.",
       "source_markers": [],
       "package": "onnx-genai-engine",
@@ -10979,7 +10980,7 @@
       "source": "crates/onnx-genai-engine/tests/gguf_graph_recipe.rs",
       "target": "test:gguf_graph_recipe",
       "test": "native_gguf_packed_q4_0_recipe_matches_authored_levels_and_incremental_kv",
-      "execution_contract": "Declared dense GGUF recipe on Native CPU; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
+      "execution_contract": "Declared dense Native CPU GGUF construction; source definition, not a fresh passing result; no GPU/MoE/LoRA/general architecture or cross-filesystem claim.",
       "assertions": "Authored packed Q4_0 recipe matches scalar levels/full and incremental KV with F32/F16 cache; not standalone bare import proof.",
       "source_markers": [],
       "package": "onnx-genai-engine",
@@ -11000,9 +11001,9 @@
       "kind": "rust",
       "source": "crates/onnx-genai-server/src/tests/prepared_gguf.rs",
       "target": "lib",
-      "test": "tests::prepared_gguf::bare_gguf_http_disk_refusal_leaves_no_model_and_corrected_authorization_retries",
-      "execution_contract": "Real Native CPU in-process HTTP route fixture; R9 exact receipt scope only, not full endpoint/model parity or browser acceptance.",
-      "assertions": "POST /models/load refuses absent Disk authorization with disk-spill-limit context, publishes no model, and succeeds with corrected authorization.",
+      "test": "tests::prepared_gguf::bare_gguf_http_real_host_refusal_leaves_no_model_and_corrected_authority_retries",
+      "execution_contract": "Declared dense Native CPU typed-graph/source-owner test definition; requires exact final-source execution. Historical rendered-cache/old-test receipts do not establish these changed assertions; no general architecture/device/cross-filesystem claim.",
+      "assertions": "Tiny real Host limit refuses POST /models/load without model publication; corrected shared authority loads the same actual source. No conversion-cache Disk authorization is required.",
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
@@ -11024,7 +11025,7 @@
       "target": "lib",
       "test": "registry::tests::bare_gguf_unload_and_waiter_cancellation_cannot_publish_stale_candidates",
       "execution_contract": "Native CPU registry lifecycle test, independent of HTTP route assertions.",
-      "assertions": "Direct registry unload and aborted waiter at cache-publication checkpoint cannot publish stale candidates; process usage drains to zero, subsequent load/unload succeeds. Not an HTTP unload assertion.",
+      "assertions": "Direct registry unload and aborted waiter at actual ParseMetadata checkpoint cannot publish stale candidates; process usage drains to zero, subsequent load/unload succeeds. Not an HTTP unload assertion.",
       "source_markers": [],
       "package": "onnx-genai-server",
       "package_manifest": "crates/onnx-genai-server/Cargo.toml"
@@ -11140,14 +11141,10 @@
       "package_manifest": "crates/onnx-genai-cli/Cargo.toml",
       "source": "crates/onnx-genai-cli/tests/bare_gguf_e2e.rs",
       "target": "test:bare_gguf_e2e",
-      "test": "bare_gguf_generate_preserves_source_disk_authority_and_embedded_template",
+      "test": "bare_gguf_generate_without_disk_preserves_source_and_embedded_template",
       "execution_contract": "Native-backend-gated Cargo-built real CLI subprocess; authored tiny GGUF and independent Rust F32 scalar oracle, default runtime backend with explicit CPU device. Source definition requires fresh exact execution; not installed-wheel or arbitrary model acceptance.",
-      "assertions": "Absent Disk refuses with its real setting; explicit32MiB retries, arbitrary source filenames remain files, raw/default-native output matches scalar input[1,3,2] and embedded literal template changes rendered input to sparse[1,3,12] with different expected output in buffered/streamed CLI; source bytes/members remain unchanged.",
-      "source_markers": [
-        "the scalar oracle must distinguish template consumption",
-        "disk-spill-limit",
-        "CARGO_BIN_EXE_onnx-genai"
-      ]
+      "assertions": "Default absent Disk allowance succeeds; arbitrary source filenames remain files, raw Native output matches independent scalar input[1,3,2], embedded literal template changes input to sparse[1,3,12] and changes expected buffered/streamed output; source bytes/members remain unchanged.",
+      "source_markers": []
     },
     "mp4_composition_reorder": {
       "kind": "rust",
@@ -11529,9 +11526,9 @@
       "kind": "rust",
       "source": "crates/onnx-genai-engine/src/engine/prepared_import_tests.rs",
       "target": "lib",
-      "test": "engine::prepared_import::tests::bare_gguf_explicit_accelerator_refuses_before_cache_admission_without_cpu_fallback",
+      "test": "engine::prepared_import::tests::bare_gguf_explicit_accelerator_refuses_before_source_admission_without_cpu_fallback",
       "execution_contract": "Source-defined Native GGUF placement contract; fresh exact-revision execution is required. CPU-positive cases require native-backend without native-cuda; accelerator refusal is a capability rejection, not accelerator execution.",
-      "assertions": "Explicit accelerator selection fails before cache creation rather than silently choosing CPU.",
+      "assertions": "Explicit unsupported accelerator selection fails before source admission rather than silently selecting CPU.",
       "source_markers": [],
       "package": "onnx-genai-engine",
       "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
@@ -11625,7 +11622,7 @@
       "test": "pipeline::token_policy::tests::fixed_output_domain_excludes_dense_and_sparse_input_only_literal_witnesses_but_dynamic_keeps_admitted_future_width",
       "required_features": [],
       "execution_contract": "Source-defined actual PreparedTokenPolicy target-row processor and canonical tokenizer/grammar compilation. Requires exact compiled discovery and execution; no Native graph, embedding capacity, HTTP or all-sparse-byte-codec claim.",
-      "assertions": "Actual output row7 cannot use dense input-only7 or sparse input-only12 as a future b witness for ab→JSON7. Prompt and ordinary encode/decode/pieces preserve input IDs. Dynamic admitted maximum8 accepts a on current row7, then actually processes/commits b on row8 and publishes7.",
+      "assertions": "Actual output row7 cannot use dense input-only7 or sparse input-only12 as a future b witness for ab\u2192JSON7. Prompt and ordinary encode/decode/pieces preserve input IDs. Dynamic admitted maximum8 accepts a on current row7, then actually processes/commits b on row8 and publishes7.",
       "source_markers": []
     },
     "constraint_raw_output_domain": {
@@ -11657,7 +11654,7 @@
       "target": "lib",
       "test": "tokenization::sparse_inventory_tests::sparse_byte_level_and_fallback_queries_preserve_original_ids_empty_tokens_and_fragments",
       "execution_contract": "Focused generic tokenizer/constraint source definition; not compiled or executed, not HTTP/frontend or arbitrary codec acceptance.",
-      "assertions": "Real WordLevel byte decoder programs with ByteLevel/ByteFallback preserve input12, high40, invalid holes and legitimate empty pieces; exact fallback fragments and incremental publication reconstruct é; output7 projection leaves input tokenizer intact.",
+      "assertions": "Real WordLevel byte decoder programs with ByteLevel/ByteFallback preserve input12, high40, invalid holes and legitimate empty pieces; exact fallback fragments and incremental publication reconstruct \u00e9; output7 projection leaves input tokenizer intact.",
       "source_markers": [],
       "package": "onnx-genai-engine",
       "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
@@ -11668,7 +11665,7 @@
       "target": "lib",
       "test": "tokenization::sparse_inventory_tests::sparse_byte_fallback_actual_grammar_accepts_high_id_sequence_and_excludes_holes",
       "execution_contract": "Focused generic tokenizer/constraint source definition; not compiled or executed, not HTTP/frontend or arbitrary codec acceptance.",
-      "assertions": "Actual Lark/llguidance model-token compilation and masks accept sparse40→2 and a real empty token, exclude holes and reject raw references outside generated membership.",
+      "assertions": "Actual Lark/llguidance model-token compilation and masks accept sparse40\u21922 and a real empty token, exclude holes and reject raw references outside generated membership.",
       "source_markers": [],
       "package": "onnx-genai-engine",
       "package_manifest": "crates/onnx-genai-engine/Cargo.toml"
@@ -12132,7 +12129,7 @@
       "target": "lib",
       "test": "realtime::websocket::tests::function_key_realtime_split_trigger_never_leaks_markup_and_preserves_text_call_text",
       "execution_contract": "Authored source definition; fresh exact-source positive discovery and execution still required. Oracle: official c1d374661d60cfe7c5902daa29324c1c70aa4b1a.",
-      "assertions": "Actual realtime renderer/compiled argument catalog withholds split control marker, keeps prefix→arguments→suffix ordering and never leaks raw opener.",
+      "assertions": "Actual realtime renderer/compiled argument catalog withholds split control marker, keeps prefix\u2192arguments\u2192suffix ordering and never leaks raw opener.",
       "source_markers": []
     },
     "function_key_native_http": {
@@ -12775,7 +12772,7 @@
       ],
       "assertions": "Opt-in bounded package download, immutable retry/resume and progress. Explicit named variants select their authored roots. Defaults preserve all declared component/variant/shared roots because runtime provider/precision selection is not known to the downloader; only undeclared roots are pruned. Oversized unclassified indexes retain the complete legacy plan. Cache-only GGUF quants/shards and optional sidecars have independent typed plans; their completion grants no graph execution authority. Root preset.ini and CLI-only exact hf-file selectors have separate persisted purposes; neither grants graph execution. Startup preset interpretation layers explicit origins and keeps unloaded remote sources unadmitted.",
       "remaining": [
-        "Bare GGUF executable graph import; broader concurrent model/transfer/delete, unsupported preset runtime controls and final browser catalogue acceptance. New source-linked HF/preset definitions still require fresh exact-revision execution."
+        "Additional GGUF architectures/tasks/devices beyond the implemented declared dense Native CPU cohort (PR #3042); broader concurrent model/transfer/delete, unsupported preset runtime controls and final browser catalogue acceptance. New source-linked HF/preset definitions still require fresh exact-revision execution."
       ]
     },
     {
@@ -12795,7 +12792,7 @@
         "bare_gguf_http",
         "bare_gguf_http_disk"
       ],
-      "assertions": "Load/unload registry state is committed before acknowledgement. Cache-only GGUF artifacts reject with an actionable 501. Nonempty draft-only entries also reject execution; deleting their final role removes the entry and later load returns404. Explicit supported dense bare GGUF sources load on Native CPU with separate Disk authorization; absent authorization refuses without model publication and corrected policy retries.",
+      "assertions": "Load/unload registry state is committed before acknowledgement. Cache-only GGUF artifacts reject with an actionable 501. Nonempty draft-only entries also reject execution; deleting their final role removes the entry and later load returns404. Explicit supported dense bare GGUF sources load on Native CPU without conversion-cache Disk authorization; actual Host refusal leaves no model publication and corrected authority retries.",
       "remaining": [
         "Broader concurrent download/load/unload/reader acceptance."
       ]
@@ -13049,7 +13046,7 @@
         "Fresh exact-source ABI3 multiple-image Native HTTP and official chooser execution remains required; source-linked contracts and synthetic reference execution are not runtime acceptance.",
         "The repetition_penalty alias case is source-defined and still requires fresh execution on this integration revision.",
         "Broader hosted-policy/contextual Regex/tool-Lark/cancellation cross-products and unsupported response-boundary capabilities remain open.",
-        "Function-key candidate has no runtime proof until the frozen source and activation delta are compiled/executed; do not transfer b12887 or Native MTP evidence."
+        "Function-key inference/tool-call display and canonical channel handling have focused Native implementation/acceptance in PR #3074; fresh final-source combined template/reasoning/schema/backend acceptance remains required."
       ]
     },
     {
@@ -13259,7 +13256,7 @@
       ],
       "assertions": "Real Native websocket text/duplex cancellation and budget behavior.",
       "remaining": [
-        "Forcing beyond declared turn-based tagged-json token-mask workflows, duplex tools, pressure/overlap and device wire acceptance.",
+        "Canonical channel-xml complete-document/response-prompt framing and declared realtime tool forcing are implemented (PR #3074), including truncation/cancel/retry contracts. Undeclared workflows, overlapping/backpressure/device sessions and broader final-source wire combinations still require actual acceptance; built-in external tool execution is excluded.",
         "Fresh shared text-resource-policy tests are required; the Native Unlimited contextual history tests are separate source definitions and do not establish fresh WebSocket acceptance."
       ]
     }

@@ -6,7 +6,7 @@ use std::process::{Command, Output};
 mod oracle {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/gguf_decoder_oracle.rs"
+        "/../onnx-genai-mobius/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -27,35 +27,27 @@ mod oracle {
     }
 }
 
-fn generate(model: &Path, cache: &Path, disk: bool, raw: bool, stream: bool) -> Output {
+fn generate(model: &Path, raw: bool, stream: bool) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_onnx-genai"));
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("ONNX_GENAI_") {
             command.env_remove(name);
         }
     }
-    command
-        .args(["generate"])
-        .arg(model)
-        .args([
-            "a c b",
-            "--device",
-            "cpu",
-            "--host-ram-limit",
-            "1GiB",
-            "--max-new-tokens",
-            "1",
-            "--temperature",
-            "0",
-            "--no-stats",
-            "--cpu-cores",
-            "1",
-            "--gguf-import-cache-dir",
-        ])
-        .arg(cache);
-    if disk {
-        command.args(["--disk-spill-limit", "32MiB"]);
-    }
+    command.args(["generate"]).arg(model).args([
+        "a c b",
+        "--device",
+        "cpu",
+        "--host-ram-limit",
+        "1GiB",
+        "--max-new-tokens",
+        "1",
+        "--temperature",
+        "0",
+        "--no-stats",
+        "--cpu-cores",
+        "1",
+    ]);
     if raw {
         command.arg("--raw");
     }
@@ -87,7 +79,7 @@ fn visible(output: Output) -> String {
 }
 
 #[test]
-fn bare_gguf_generate_preserves_source_disk_authority_and_embedded_template() {
+fn bare_gguf_generate_without_disk_preserves_source_and_embedded_template() {
     let mut fixture = oracle::Fixture::with_vocab(12, vec![2, 4, 6], 13);
     fixture
         .weights
@@ -105,15 +97,11 @@ fn bare_gguf_generate_preserves_source_disk_authority_and_embedded_template() {
         .flat_map(|value| value.to_le_bytes())
         .collect();
     let root = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+
     let ordinary_source = root.path().join("no-extension-source");
     let ordinary = oracle::Fixture::new(12, vec![2, 4, 6]);
     let ordinary_bytes = ordinary.bare_container();
     std::fs::write(&ordinary_source, &ordinary_bytes).unwrap();
-    let denied = generate(&ordinary_source, cache.path(), false, true, false);
-    assert!(!denied.status.success());
-    let error = String::from_utf8_lossy(&denied.stderr);
-    assert!(error.contains("disk-spill-limit"), "{error}");
     let spellings = ["[UNK]", "a", "b", "c", "d", "e", "[EOS]"];
     let raw = selected(&fixture, &[1, 3, 2]);
     let templated = selected(&fixture, &[1, 3, 12]);
@@ -122,22 +110,19 @@ fn bare_gguf_generate_preserves_source_disk_authority_and_embedded_template() {
         "the scalar oracle must distinguish template consumption"
     );
     assert_eq!(
-        visible(generate(&ordinary_source, cache.path(), true, true, false)),
+        visible(generate(&ordinary_source, true, false)),
         spellings[selected(&ordinary, &[1, 3, 2])]
     );
     let source = root.path().join("another-arbitrary-file.data");
     let custom_bytes = oracle::custom_source(&fixture);
     std::fs::write(&source, &custom_bytes).unwrap();
+    assert_eq!(visible(generate(&source, true, false)), spellings[raw]);
     assert_eq!(
-        visible(generate(&source, cache.path(), true, true, false)),
-        spellings[raw]
-    );
-    assert_eq!(
-        visible(generate(&source, cache.path(), true, false, false)),
+        visible(generate(&source, false, false)),
         spellings[templated]
     );
     assert_eq!(
-        visible(generate(&source, cache.path(), true, false, true)),
+        visible(generate(&source, false, true)),
         spellings[templated]
     );
     assert_eq!(std::fs::read(&source).unwrap(), custom_bytes);

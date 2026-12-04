@@ -16,7 +16,7 @@ pub const LLAMA_DENSE_GRAPH_RECIPE: &str =
 pub const LLAMA_DENSE_METADATA_RECIPE: &str =
     include_str!("graph_recipe/recipes/llama-dense.metadata.json.jinja");
 
-use crate::{OrtError, Result};
+use crate::{MobiusError, Result};
 use minijinja::{AutoEscape, Environment, Error, ErrorKind, UndefinedBehavior};
 use std::{io::Write, num::NonZeroU64};
 
@@ -109,7 +109,7 @@ pub fn render_graph_recipe_into(
         },
     );
     let template = env.template_from_str(source).map_err(|error| {
-        OrtError::InvalidArgument(format!(
+        MobiusError::InvalidArgument(format!(
             "compile declared ONNX graph recipe: {error:#}; repair the recipe syntax"
         ))
     })?;
@@ -121,7 +121,7 @@ pub fn render_graph_recipe_into(
     template
         .render_captured_to(minijinja::Value::from(minijinja::value::Serde(facts)), &mut writer)
         .map_err(|error| {
-            OrtError::InvalidArgument(format!(
+            MobiusError::InvalidArgument(format!(
                 "render declared ONNX graph recipe (max_output_bytes={max_bytes}, max_operations={max_operations}): {error:#}; supply all required typed facts and sufficient admitted output/operation limits"
             ))
         })?;
@@ -172,7 +172,7 @@ mod tests {
         .unwrap();
         let graph = model.graph.unwrap();
         assert_eq!(graph.name, facts["graph_name"].as_str().unwrap());
-        let io = crate::graph_io_from_model_bytes(
+        let io = crate::io::model_graph_info_from_bytes(
             &textproto_to_binary(
                 std::str::from_utf8(&output[..len]).unwrap(),
                 &onnx_runtime_loader::OnnxLoadLimits::default(),
@@ -181,11 +181,10 @@ mod tests {
             &onnx_runtime_loader::OnnxLoadLimits::default(),
         )
         .unwrap();
-        use crate::GraphIo;
         assert_eq!(
-            io.inputs()
+            io.inputs
                 .iter()
-                .map(|port| port.shape[0])
+                .map(|port| port.dimensions[0].unwrap())
                 .collect::<Vec<_>>(),
             [3, 5, 7]
         );

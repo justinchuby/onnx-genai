@@ -1,10 +1,7 @@
 // Independent authored scalar GGUF decoder oracle shared by production-route tests.
 use std::collections::BTreeMap;
 mod wire {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/build_gguf_lora.rs"
-    ));
+    include!("build_gguf_lora.rs");
 }
 pub struct Fixture {
     pub hidden: usize,

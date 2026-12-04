@@ -54,7 +54,7 @@ impl Fixture {
             ..DecoderAbi::default()
         };
         let mut decoder = NativeDecodeSession::load_with_resources(
-            path,
+            crate::native_decode::NativeDecodeModelSource::File((path).to_path_buf()),
             NativeDecodeDevice::Cpu,
             NativeDecodeLoadOptions {
                 onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),

@@ -919,6 +919,51 @@ pub fn graph_io_from_model_bytes(
     graph_io_from_declared_ports(&ports, None, None)
 }
 
+/// Inspect actual in-memory graph I/O without encoding ONNX or creating a session.
+///
+/// `onnx_std::ir` is the canonical `onnx_runtime_ir` reexport. Ordinary inputs
+/// exclude initializer defaults, matching the declaration-only file/byte APIs.
+/// Static extents must fit TensorInfo's i64 contract; symbolic axes project to
+/// -1. Unknown rank/type is an error, never an invented scalar or boolean dtype.
+pub fn graph_io_from_ir(graph: &onnx_std::ir::Graph) -> Result<GraphIoMetadata> {
+    let ports = |ids: &[onnx_std::ir::ValueId], regular_inputs: bool| -> Result<Vec<TensorInfo>> {
+        let mut output = Vec::new();
+        output.try_reserve_exact(ids.len()).map_err(|error| {
+            OrtError::InvalidArgument(format!(
+                "reserve in-memory graph I/O inventory: {error}; reduce the declared port count"
+            ))
+        })?;
+        for &id in ids {
+            let value = graph.try_value(id).ok_or_else(|| {
+                OrtError::InvalidArgument(format!(
+                    "in-memory graph I/O references absent value {id:?}; repair the graph interface"
+                ))
+            })?;
+            if regular_inputs && graph.is_initializer(id) {
+                continue;
+            }
+            let name = value.name.as_ref().filter(|name| !name.is_empty()).ok_or_else(|| OrtError::InvalidArgument(format!("in-memory graph I/O value {id:?} has no nonempty port name; name its declared interface")))?;
+            let dtype = value.tensor_dtype().ok_or_else(|| OrtError::InvalidArgument(format!("graph I/O '{name}' has unknown or non-tensor dtype; declare its dense tensor element type")))?;
+            let dtype = onnx_elem_type_to_data_type(dtype.to_onnx(), name)?;
+            let dimensions = value.tensor_shape().ok_or_else(|| OrtError::InvalidArgument(format!("graph I/O '{name}' has unknown rank; declare a tensor shape (an empty shape denotes a scalar)")))?;
+            let shape = dimensions.iter().map(|dimension| match dimension {
+                onnx_std::ir::Dim::Static(extent) => i64::try_from(*extent).map_err(|_| OrtError::InvalidArgument(format!("graph I/O '{name}' static dimension {extent} exceeds i64; reduce the declared extent"))),
+                onnx_std::ir::Dim::Symbolic(_) => Ok(-1),
+            }).collect::<Result<Vec<_>>>()?;
+            output.push(TensorInfo {
+                name: name.clone(),
+                dtype,
+                shape,
+            });
+        }
+        Ok(output)
+    };
+    Ok(GraphIoMetadata::new(
+        ports(&graph.inputs, true)?,
+        ports(&graph.outputs, false)?,
+    ))
+}
+
 /// Read only the named graph ports needed by a caller.
 ///
 /// Unlike [`graph_io_from_model_path`], unrelated non-dense declarations are
@@ -2389,5 +2434,129 @@ mod memory_graph_io_tests {
                 .to_string();
         assert!(untyped.contains("missing_type"), "{untyped}");
         assert!(untyped.contains("dense tensor type"), "{untyped}");
+    }
+}
+
+#[cfg(test)]
+mod ir_graph_io_tests {
+    use super::*;
+    use onnx_std::ir::{DataType as IrType, Dim, Graph, TensorData, WeightRef};
+    #[test]
+    fn graph_io_from_ir_preserves_regular_port_order_symbolic_zero_and_scalar_shapes() {
+        let mut graph = Graph::new();
+        let batch = graph.intern_symbol("batch");
+        let input = graph.create_named_value(
+            "tokens",
+            IrType::Int64,
+            vec![Dim::Symbolic(batch), Dim::Static(7)],
+        );
+        let flag = graph.create_named_value("flag", IrType::Bool, vec![]);
+        let weight = graph.create_named_value("weight_default", IrType::Float32, vec![]);
+        graph.set_initializer(
+            weight,
+            WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                IrType::Float32,
+                vec![],
+                1_f32.to_le_bytes().to_vec(),
+            ))),
+        );
+        for id in [input, weight, flag] {
+            graph.add_input(id);
+        }
+        let output = graph.create_named_value(
+            "cache",
+            IrType::Float16,
+            vec![Dim::Symbolic(batch), Dim::Static(0), Dim::Static(8)],
+        );
+        graph.add_output(output);
+        graph.add_output(flag);
+        graph.add_output(weight);
+        let io = graph_io_from_ir(&graph).unwrap();
+        assert_eq!(
+            io.inputs(),
+            &[
+                TensorInfo {
+                    name: "tokens".into(),
+                    dtype: DataType::Int64,
+                    shape: vec![-1, 7]
+                },
+                TensorInfo {
+                    name: "flag".into(),
+                    dtype: DataType::Bool,
+                    shape: vec![]
+                }
+            ]
+        );
+        assert_eq!(
+            io.outputs(),
+            &[
+                TensorInfo {
+                    name: "cache".into(),
+                    dtype: DataType::Float16,
+                    shape: vec![-1, 0, 8]
+                },
+                TensorInfo {
+                    name: "flag".into(),
+                    dtype: DataType::Bool,
+                    shape: vec![]
+                },
+                TensorInfo {
+                    name: "weight_default".into(),
+                    dtype: DataType::Float32,
+                    shape: vec![]
+                }
+            ]
+        );
+    }
+    #[test]
+    fn graph_io_from_ir_refuses_unknown_rank_and_unknown_or_unsupported_dtype() {
+        let mut graph = Graph::new();
+        let id = graph.create_named_value("unresolved", IrType::Float32, vec![]);
+        graph.add_input(id);
+        graph.add_output(id);
+        graph.mark_value_shape_unknown(id);
+        let error = graph_io_from_ir(&graph).unwrap_err().to_string();
+        assert!(
+            error.contains("unresolved") && error.contains("unknown rank"),
+            "{error}"
+        );
+        graph
+            .value_mut(id)
+            .set_tensor_facts(IrType::Undefined, vec![]);
+        let error = graph_io_from_ir(&graph).unwrap_err().to_string();
+        assert!(
+            error.contains("unresolved") && error.contains("dtype"),
+            "{error}"
+        );
+        graph
+            .value_mut(id)
+            .set_tensor_facts(IrType::Float64, vec![]);
+        let error = graph_io_from_ir(&graph).unwrap_err().to_string();
+        assert!(
+            error.contains("unresolved") && error.contains("element type 11"),
+            "{error}"
+        );
+        graph
+            .value_mut(id)
+            .set_tensor_facts(IrType::Float32, vec![Dim::Static(3)]);
+        assert_eq!(graph_io_from_ir(&graph).unwrap().inputs()[0].shape, vec![3]);
+    }
+    #[test]
+    fn graph_io_from_ir_refuses_unrepresentable_static_extent() {
+        // On a narrower host every representable usize already fits i64.
+        if let Some(extent) = usize::try_from(i64::MAX)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+        {
+            let mut graph = Graph::new();
+            let id =
+                graph.create_named_value("too_wide", IrType::Float32, vec![Dim::Static(extent)]);
+            graph.add_output(id);
+            let error = graph_io_from_ir(&graph).unwrap_err().to_string();
+            assert!(
+                error.contains("too_wide") && error.contains("exceeds i64"),
+                "{error}"
+            );
+        }
     }
 }

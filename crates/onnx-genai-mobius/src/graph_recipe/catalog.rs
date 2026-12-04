@@ -2,7 +2,7 @@
 //! and defaults live in the bundled data, not generic model/session dispatch.
 use super::gguf_facts::{FactLimits, FactSelection, gguf_graph_facts};
 use super::{LLAMA_DENSE_GRAPH_RECIPE, LLAMA_DENSE_METADATA_RECIPE};
-use crate::{OrtError, Result};
+use crate::{MobiusError, Result};
 use onnx_runtime_loader::{GgufIndex, GgufMetadataValue};
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -45,8 +45,8 @@ struct Dependency {
     required: bool,
 }
 
-fn invalid(detail: impl std::fmt::Display) -> OrtError {
-    OrtError::InvalidArgument(format!(
+fn invalid(detail: impl std::fmt::Display) -> MobiusError {
+    MobiusError::InvalidArgument(format!(
         "GGUF recipe catalog: {detail}; select an explicitly supported conversion recipe or export a complete ONNX package"
     ))
 }
@@ -201,7 +201,7 @@ mod tests {
     mod wire {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/build_gguf_lora.rs"
+            "/tests/support/build_gguf_lora.rs"
         ));
     }
     fn source(architecture: &str, eos: bool, future_semantics: bool) -> Vec<u8> {

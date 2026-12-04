@@ -1,0 +1,77 @@
+# Mobius architecture coverage
+
+This is a source and evidence inventory at the revisions below, not a promise
+that every GGUF using a listed architecture is executable. GGUF is an input
+frontend; the Rust dense topology and semantic tensor roles are shared with
+other keyed-weight formats. The goal remains complete GGUF architecture and
+companion-component coverage, including newer upstream additions.
+
+## Reference census
+
+| Inventory | Canonical names | Meaning |
+| --- | ---: | --- |
+| Python Mobius `a311ab3f00462ad49c1f57228b145c5851fe369e` | 148 | Actual `iter_arch_specs()` results, plus 6 aliases (154 dispatch spellings) |
+| Python's pinned llama.cpp census `8d9af256337d1a501250f9bbf4c0859a654bddd6` | 147 | The reference registry adds the separately pinned `qwen4exp` artifact route |
+| llama.cpp `b12974`, `src/llama-arch.cpp::LLM_ARCH_NAMES` | 185 | Excludes the `UNKNOWN` sentinel; includes `clip`, a quant-only projector stub |
+
+The earlier 130-entry AST inventory counted constructor expressions, including
+two generator templates. It was not an architecture census. Actual expansion
+is 128 concrete declarations plus 20 generated deferred routes. Aliases are not
+additional architectures.
+
+Python declares graph verdicts of **105 supported / 41 deferred / 2 rejected**,
+and runtime verdicts of **11 supported / 135 deferred / 2 rejected**. Its 12
+runtime evidence records have artifact-specific parity and packaging scopes.
+These declarations do not transfer Python implementation, ORT results, or
+real-weight evidence to Rust. Configuration, tensor mapping, graph construction,
+quantized import and runtime execution remain separate capabilities.
+
+All 148 Python canonical names occur in the pinned `b12974` census. Its 37
+additional names are:
+
+`beam`, `clef`, `clef-omni`, `clover_moe`, `deepseek41`, `domynedge`, `ergo`,
+`flint`, `gemma-embedding2`, `glm5-next`, `hrm_text`, `hy_v4`, `hy_v4_flash`,
+`inkling2`, `inkling2_loop`, `k2-horizon`, `kimi-k31`, `kokoro`, `kolibri1`,
+`lfm3`, `limite`, `maion-coder`, `maple`, `metis16`, `minicpm5_moe`,
+`mistral-large4`, `moshi`, `muse-spark`, `raon1`, `ricursive`, `sensenova_u1`,
+`spark2_5`, `tiny-voca`, `vllm-decision2`, `xing4_0`, `zaya1`, `zonos3`.
+
+This difference is revision-specific. Neither 148 nor 185 is a fixed future
+standard or a limit on the port's scope.
+
+## Rust implementation and acceptance
+
+| Product/profile | Current scope |
+| --- | --- |
+| LLAMA dense decoder | Direct typed IR: causal RMSNorm, full adjacent-pair RoPE, SwiGLU and GQA; declared geometry, optional bias/tied output, supported scale/frequency factors and source storage remain validated |
+| Shared dense topology | Also exercised with arbitrary semantic bindings and SafeTensors; this demonstrates format-independent topology, not a completed Hugging Face frontend |
+| Qwen2 | Parked source candidate only; split-half RoPE and QKV-bias tests still require integration and actual acceptance. Not supported by the current Rust frontend |
+| mmproj and other companion components | Not implemented by the current Rust builder |
+| Other architectures/variants | Remaining work; no LLAMA fallback or family-name alias constitutes support |
+
+Rust acceptance uses actual Native execution, including full logits, hidden
+states and KV values across prefill and cached decode. See
+[`direct_dense_native.rs`](../../crates/onnx-genai-mobius/tests/direct_dense_native.rs),
+[`python_dense_native.rs`](../../crates/onnx-genai-mobius/tests/python_dense_native.rs)
+(the same committed GGUF bytes as the Python oracle), and
+[`shared_dense_safetensors_native.rs`](../../crates/onnx-genai-mobius/tests/shared_dense_safetensors_native.rs).
+Their small numerical fixtures do not establish real-weight parity for every
+LLAMA variant or every quantization format. Unsupported architecture fields and
+state/topology variants must continue to fail explicitly.
+
+## Reproducible source anchors
+
+The Python reference sources below are at `a311ab3f00462ad49c1f57228b145c5851fe369e`.
+Hashes are SHA-256 of exact source bytes, not runtime proof:
+
+| Source | SHA-256 |
+| --- | --- |
+| `src/mobius/integrations/gguf/_arch_registry.py` | `fa0c897a304b8c1f55819860530d0283f1fccd5e384acf5fef99686943c112bb` |
+| `src/mobius/integrations/gguf/_runtime_evidence.py` | `023173323d840f27c6a83713c2d7405290c14c82519006a175882c8de218ac92` |
+| `src/mobius/integrations/gguf/_upstream_data/llamacpp_pin.json` | `112bff72cd721923689b54a599ea3535eae18da258f56d11792623b8efd812dd` |
+| llama.cpp `b12974` `src/llama-arch.cpp` | `2447b4d21c11e7f379d3d53c4042f105f9f066ab219fa9e89295e622682f347b` |
+
+Reproduce the Python count by importing the leaf registry and enumerating
+`iter_arch_specs()`, preserving each capability verdict, aliases and evidence
+IDs. Count the actual `LLM_ARCH_NAMES` map separately, excluding its sentinel.
+Do not count AST factory templates or infer runtime support from either census.

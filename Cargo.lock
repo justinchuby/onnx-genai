@@ -2608,6 +2608,7 @@ dependencies = [
  "onnx-genai-kv",
  "onnx-genai-llguidance",
  "onnx-genai-metadata",
+ "onnx-genai-mobius",
  "onnx-genai-ort",
  "onnx-genai-preprocess",
  "onnx-genai-regex-automata",
@@ -2744,6 +2745,24 @@ dependencies = [
  "similar-asserts",
  "textwrap",
  "unicode_categories",
+]
+
+[[package]]
+name = "onnx-genai-mobius"
+version = "0.1.0-dev.6"
+dependencies = [
+ "half",
+ "onnx-genai-genai-config",
+ "onnx-genai-metadata",
+ "onnx-genai-minijinja",
+ "onnx-genai-minijinja-contrib",
+ "onnx-runtime-ir",
+ "onnx-runtime-loader",
+ "onnx-runtime-session",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

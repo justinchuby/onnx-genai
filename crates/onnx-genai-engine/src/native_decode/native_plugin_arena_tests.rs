@@ -164,7 +164,7 @@ fn decoder_on(
 ) -> anyhow::Result<NativeDecodeSession> {
     let io = tiny_decoder_io();
     NativeDecodeSession::load_with_resources(
-        path,
+        crate::native_decode::NativeDecodeModelSource::File((path).to_path_buf()),
         device,
         NativeDecodeLoadOptions {
             onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),

@@ -1,5 +1,5 @@
 // Legacy direct-recipe fixture source; production-route tests use bare source instead.
-use onnx_genai_ort::graph_recipe::{
+use onnx_genai_mobius::graph_recipe::{
     LLAMA_DENSE_GRAPH_RECIPE,
     gguf_facts::{FactLimits, FactSelection, gguf_graph_facts},
     render_graph_recipe_into,
@@ -97,7 +97,11 @@ impl Fixture {
             &mut scratch,
         )
         .unwrap();
-        let binary = textproto_to_binary(std::str::from_utf8(&scratch[..len]).unwrap(), &onnx_runtime_loader::OnnxLoadLimits::default()).unwrap();
+        let binary = textproto_to_binary(
+            std::str::from_utf8(&scratch[..len]).unwrap(),
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .unwrap();
         (container, binary)
     }
 }

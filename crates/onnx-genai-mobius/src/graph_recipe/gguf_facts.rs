@@ -1,6 +1,6 @@
 //! Selected, bounded graph facts from the canonical GGUF header index. Neither
 //! tensor payloads nor unrequested tokenizer vocabularies are copied here.
-use crate::{OrtError, Result};
+use crate::{MobiusError, Result};
 use onnx_runtime_loader::{GgufIndex, GgufMetadataValue, GgufTensorMetadata};
 use serde_json::{Map, Number, Value};
 use std::collections::HashSet;
@@ -47,8 +47,8 @@ impl Budget {
         }
     }
 }
-fn invalid(field: &str, detail: impl std::fmt::Display) -> OrtError {
-    OrtError::InvalidArgument(format!("GGUF graph fact {field:?}: {detail}"))
+fn invalid(field: &str, detail: impl std::fmt::Display) -> MobiusError {
+    MobiusError::InvalidArgument(format!("GGUF graph fact {field:?}: {detail}"))
 }
 fn scalar(value: GgufMetadataValue<'_>, field: &str) -> Result<Value> {
     use GgufMetadataValue as G;

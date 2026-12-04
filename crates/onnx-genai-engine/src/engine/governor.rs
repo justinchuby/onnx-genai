@@ -216,12 +216,6 @@ pub(crate) struct HostPlanningDomain {
     host_sources: super::fixed_weights::NativeHostSources,
 }
 impl HostPlanningDomain {
-    /// Import scratch is admitted against the exact local/process books later
-    /// consumed by the decoder governor. Clones share ledgers, not backing.
-    #[cfg(feature = "native-backend")]
-    pub(super) fn import_scope(&self) -> anyhow::Result<crate::ProcessorAllocationScope> {
-        crate::ProcessorAllocationScope::external_host(Arc::new(self.local.clone()), &self.manager)
-    }
     #[cfg(feature = "native-backend")]
     pub(super) fn resolve(
         limits: &ResourceLimits,
@@ -233,24 +227,6 @@ impl HostPlanningDomain {
             capacity_providers_for_device(limits, cuda_device_index),
             provider,
         )
-    }
-    #[cfg(feature = "native-backend")]
-    pub(super) fn resolve_for_import(
-        limits: &ResourceLimits,
-        provider: Option<&SharedMemoryAuthorityProvider>,
-        cache_root: &Path,
-    ) -> anyhow::Result<Self> {
-        let mut capacities = capacity_providers_for_device(limits, None);
-        let absolute = std::path::absolute(cache_root)
-            .context("resolve configured GGUF cache filesystem before Disk capacity planning")?;
-        let measured_path = absolute
-            .ancestors()
-            .find(|path| path.exists())
-            .context("configured GGUF cache has no existing filesystem ancestor")?;
-        capacities.disk_spill = limits.disk_spill_limit.map(|_| {
-            measured_or_unknown(crate::platform_capacity::disk_capacity_bytes(measured_path))
-        });
-        Self::resolve_with_capacities(limits, capacities, provider)
     }
     #[cfg(feature = "native-backend")]
     fn resolve_with_capacities(
@@ -287,79 +263,10 @@ impl HostPlanningDomain {
         })
     }
     #[cfg(feature = "native-backend")]
-    pub(super) fn import_cache_partition(&self) -> String {
-        use onnx_runtime_memory_governor::MemoryGovernor;
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(
-            format!(
-                "{:?}",
-                self.local.authority_id(onnx_runtime_memory_api::Tier::Disk)
-            )
-            .as_bytes(),
-        );
-        digest.iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    #[cfg(feature = "native-backend")]
-    pub(super) fn import_disk(&self, bytes: u64) -> anyhow::Result<ImportDiskGrant> {
-        use onnx_runtime_memory_api::{DeviceKey, MemoryRole, Tier};
-        // Host/Disk share this existing ledger identity. Register the canonical
-        // Host authority, then its explicit Disk-tier view; never invent a new
-        // grantable ledger or register a Host ID as a Disk physical authority.
-        let canonical = self.manager.register_authority(
-            DeviceKey::HOST,
-            "Native fixed Host mappings",
-            Arc::new(()),
-            Arc::new(self.local.clone()),
-        )?;
-        let authority = self.manager.register_authority_alias(
-            &canonical,
-            DeviceKey {
-                tier: Tier::Disk,
-                index: 0,
-            },
-            "prepared GGUF cache Disk view",
-            Arc::new(()),
-        )?;
-        let holder = self
-            .manager
-            .register_holder(&authority, "prepared GGUF cache files", None)?;
-        let owner = Arc::new(ImportDiskDomain {
-            manager: self.manager.clone(),
-            _authority: authority,
-            holder,
-        });
-        let grant = self.manager.reserve_external_capacity(&owner._authority, &owner.holder, Tier::Disk, MemoryRole::Weights, bytes)
-            .context("admit generated GGUF graph/metadata cache bytes before writing; set EngineConfig.limits.disk_spill_limit or explicitly pass nxrt --disk-spill-limit (for example 64MiB) instead of increasing Host memory")?;
-        Ok(ImportDiskGrant {
-            _grant: grant,
-            _owner: owner,
-        })
-    }
-
-    #[cfg(feature = "native-backend")]
     pub(super) fn mapping_admission(
         &self,
     ) -> Arc<dyn onnx_runtime_loader::ExternalMappingAdmission> {
         self.host_sources.mapping_admission()
-    }
-}
-
-#[cfg(feature = "native-backend")]
-pub(super) struct ImportDiskGrant {
-    _grant: onnx_runtime_memory_governor::ExternalCapacityReservation,
-    _owner: Arc<ImportDiskDomain>,
-}
-#[cfg(feature = "native-backend")]
-struct ImportDiskDomain {
-    manager: onnx_runtime_memory_governor::ProcessMemoryManager,
-    _authority: onnx_runtime_memory_governor::RegisteredMemoryAuthority,
-    holder: onnx_runtime_memory_governor::RegisteredMemoryHolder,
-}
-#[cfg(feature = "native-backend")]
-impl Drop for ImportDiskDomain {
-    fn drop(&mut self) {
-        let _ = self.manager.unregister_holder(&self.holder);
     }
 }
 

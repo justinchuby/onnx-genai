@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 mod wire {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/build_gguf_lora.rs"
+        "/../onnx-genai-mobius/tests/support/build_gguf_lora.rs"
     ));
 }
 const PREFIX: &str = "arbitrary.saved.parameter";

@@ -37,6 +37,34 @@ impl CpuPlanningGraph {
                 limits,
             )
         });
+        Self::from_loaded(loaded)
+    }
+
+    /// Resolve a programmatically built graph against its original admitted
+    /// containers without publishing or reopening an ONNX artifact.
+    pub(super) fn from_keyed_graph(
+        graph: onnx_runtime_ir::Graph,
+        files: &[onnx_runtime_loader::KeyedWeightFile],
+        admission: Arc<dyn ExternalMappingAdmission>,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
+    ) -> Result<Self, onnx_runtime_loader::LoaderError> {
+        Self::from_loaded(onnx_runtime_loader::bind_graph_keyed_weights(
+            graph,
+            files,
+            Some(admission),
+            limits,
+        ))
+    }
+
+    fn from_loaded(
+        loaded: Result<
+            (
+                onnx_runtime_ir::Graph,
+                Arc<onnx_runtime_loader::WeightStore>,
+            ),
+            onnx_runtime_loader::LoaderError,
+        >,
+    ) -> Result<Self, onnx_runtime_loader::LoaderError> {
         match loaded {
             Err(
                 error @ (onnx_runtime_loader::LoaderError::LoadLimit { .. }

@@ -1,11 +1,29 @@
-//! Sealed two-root bare-container capability used by Engine and Server front doors.
+//! Sealed in-memory bare-container capability used by Engine and Server front doors.
 use super::*;
 use crate::{ModelLoadControl, ModelLoadPhase};
 use anyhow::ensure;
 use std::{path::Path, sync::Arc};
 
-/// A resolved model source. Its fields are private: a cache directory alone does
-/// not authorize another source root or constitute a self-contained package.
+// Rust normalizes CRLF source lines. Hash that same text representation so
+// identical compiler sources remain portable across Git checkout policies.
+#[cfg(feature = "native-backend")]
+fn hash_compiler_source(hash: &mut sha2::Sha256, label: &str, bytes: &[u8]) {
+    use sha2::Digest;
+    crate::state_identity::part(hash, label.as_bytes());
+    let crlf = bytes.windows(2).filter(|pair| *pair == b"\r\n").count();
+    hash.update(((bytes.len() - crlf) as u64).to_le_bytes());
+    let mut start = 0;
+    for (offset, pair) in bytes.windows(2).enumerate() {
+        if pair == b"\r\n" {
+            hash.update(&bytes[start..offset]);
+            start = offset + 1;
+        }
+    }
+    hash.update(&bytes[start..]);
+}
+
+/// A resolved model source. Its private imported product keeps the original
+/// admitted mapping, executable graph and typed contracts together.
 pub struct PreparedModel {
     directory: ModelDirectory,
     original_source: std::path::PathBuf,
@@ -15,6 +33,55 @@ pub struct PreparedModel {
     imported: Option<Arc<PreparedImport>>,
 }
 impl PreparedModel {
+    #[cfg(feature = "native-backend")]
+    pub(super) fn native_source(&self) -> crate::native_decode::NativeDecodeModelSource {
+        match &self.imported {
+            Some(imported) => crate::native_decode::NativeDecodeModelSource::KeyedGraph(Box::new(
+                imported.graph.clone(),
+            )),
+            None => crate::native_decode::NativeDecodeModelSource::File(
+                self.directory.model_path.clone(),
+            ),
+        }
+    }
+    pub(super) fn metadata_hints(
+        &self,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
+    ) -> anyhow::Result<MetadataHints> {
+        #[cfg(feature = "native-backend")]
+        if let Some(imported) = &self.imported {
+            return Ok(MetadataHints::scan(
+                imported
+                    .graph
+                    .model_metadata_props
+                    .iter()
+                    .map(|entry| onnx_std::HintEntry {
+                        scope: onnx_std::HintScope::Model,
+                        source: onnx_std::HintSource::OnnxMetadata,
+                        key: entry.key.clone(),
+                        value: entry.value.clone(),
+                    }),
+            ));
+        }
+        load_model_metadata_hints(&self.directory.model_path, limits)
+    }
+    #[cfg(feature = "native-backend")]
+    pub(super) fn native_graph_io(
+        &self,
+        kv_inputs: &[String],
+        kv_outputs: &[String],
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
+    ) -> anyhow::Result<onnx_genai_ort::GraphIoMetadata> {
+        match &self.imported {
+            Some(imported) => Ok(onnx_genai_ort::graph_io_from_ir(&imported.graph)?),
+            None => Ok(onnx_genai_ort::graph_io_from_model_path_for_kv_pairs(
+                &self.directory.model_path,
+                kv_inputs,
+                kv_outputs,
+                limits,
+            )?),
+        }
+    }
     pub fn model_directory(&self) -> &ModelDirectory {
         &self.directory
     }
@@ -29,7 +96,6 @@ impl PreparedModel {
         #[cfg(feature = "native-backend")]
         if let Some(imported) = &self.imported {
             imported.source.verify_unchanged()?;
-            imported._cache.verify()?;
         }
         Ok(())
     }
@@ -49,24 +115,6 @@ impl PreparedModel {
             return imported.chat_template.as_ref();
         }
         None
-    }
-    pub(super) fn failed_load(self: Arc<Self>, cause: anyhow::Error) -> anyhow::Error {
-        #[cfg(feature = "native-backend")]
-        {
-            if let Ok(prepared) = Arc::try_unwrap(self)
-                && let Some(imported) = prepared.imported
-                && let Ok(imported) = Arc::try_unwrap(imported)
-            {
-                let PreparedImport { _cache: cache, .. } = imported;
-                if let Ok(mut cache) = Arc::try_unwrap(cache)
-                    && let Err(cleanup) = cache.cleanup()
-                {
-                    return cleanup
-                        .context(format!("original prepared GGUF load failed: {cause:#}"));
-                }
-            }
-        }
-        cause
     }
     pub(super) fn validate_authority(
         &self,
@@ -101,6 +149,16 @@ impl PreparedModel {
         }
         Ok(())
     }
+    /// Borrow the sealed imported model's typed inference facts without reading
+    /// any files. Ordinary package/file models and non-Native builds return None.
+    pub fn inference_metadata(&self) -> Option<&InferenceMetadata> {
+        #[cfg(feature = "native-backend")]
+        if let Some(imported) = &self.imported {
+            return Some(&imported.metadata);
+        }
+        None
+    }
+
     pub fn tokenizer(&self) -> anyhow::Result<Tokenizer> {
         #[cfg(feature = "native-backend")]
         if let Some(imported) = &self.imported {
@@ -178,16 +236,14 @@ pub(crate) struct PreparedImport {
     // Placement is resolved once against the actual preparation options. A
     // later worker must not re-probe a changed environment or accelerator.
     pub(super) device: crate::NativeDecodeDevice,
-    // Generated files and their Disk owner outlive all graph/path consumers.
-    _cache: Arc<super::import_cache::ImportCacheEntry>,
+    /// Source-preserving executable IR. Clones share constant payloads; the
+    /// admitted GGUF capability supplies external initializers at session load.
+    pub(super) graph: onnx_runtime_ir::Graph,
 }
 #[cfg(feature = "native-backend")]
 impl PreparedImport {
     pub(crate) fn metadata(&self) -> &InferenceMetadata {
         &self.metadata
-    }
-    pub(crate) fn directory(&self) -> &ModelDirectory {
-        &self.directory
     }
     fn prepare(
         path: &Path,
@@ -196,11 +252,8 @@ impl PreparedImport {
         provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
         control: &ModelLoadControl,
     ) -> anyhow::Result<Self> {
-        use crate::ProcessorAllocationRole;
         use onnx_genai_metadata::TokenizerArtifactFormat;
-        use onnx_genai_ort::graph_recipe::{
-            self, catalog::GRAPH_RECIPE_CATALOG, gguf_facts::FactLimits,
-        };
+        use onnx_genai_mobius::gguf;
         use sha2::{Digest, Sha256};
         ensure!(
             config.decode_backend != EngineDecodeBackend::Ort,
@@ -221,13 +274,9 @@ impl PreparedImport {
             config.package_variant.is_none(),
             "a bare GGUF file has no package variants; remove package_variant or select an authored model package"
         );
-        let planning = super::governor::HostPlanningDomain::resolve_for_import(
-            &config.limits,
-            provider,
-            &config.gguf_import.cache_root,
-        )?;
+        let planning =
+            super::governor::HostPlanningDomain::resolve(&config.limits, None, provider)?;
         let mapping = planning.mapping_admission();
-        let scope = planning.import_scope()?;
         let absolute = std::path::absolute(path).context("resolve explicit GGUF source path")?;
         let root = absolute
             .parent()
@@ -252,11 +301,10 @@ impl PreparedImport {
         let policy = &config.gguf_import;
         let index = source.gguf_index_with_limits(policy.header_bytes.get(), || {
             control
-                .check(ModelLoadPhase::ResolveRecipe)
+                .check(ModelLoadPhase::ResolveModel)
                 .map_err(|e| Box::new(e) as onnx_runtime_loader::SourceCheckError)
         })?;
-        checkpoint(ModelLoadPhase::ResolveRecipe)?;
-        let recipe = graph_recipe::catalog::select_graph_recipe(&index)?;
+        checkpoint(ModelLoadPhase::ResolveModel)?;
         let format = if index.metadata.contains_key("tokenizer.huggingface.json") {
             TokenizerArtifactFormat::GgufHuggingFaceJson
         } else {
@@ -298,32 +346,31 @@ impl PreparedImport {
             .inner()
             .get_decoder()
             .is_some_and(crate::tokenization::has_byte_decoder);
-        let mut facts = recipe.facts(
-            &index,
-            FactLimits {
-                max_values: policy.max_fact_values.get(),
-                max_text_bytes: policy.max_fact_text_bytes.get(),
-            },
-        )?;
         ensure!(
             config.kv_cache_dtype == KvDType::F32,
-            "bare GGUF import currently requires the F32 logical paged KV codec; select kv_cache_dtype=F32 and use gguf_import.kv_storage for explicit F32/F16/BF16 graph storage"
+            "bare GGUF import requires the F32 logical paged KV codec; select kv_cache_dtype=F32 and use gguf_import.kv_storage for explicit F32/F16/BF16 graph storage"
         );
-        let dtype = policy.kv_storage.onnx_code();
-        let tokenizer_vocab = tokenizer.inner().get_vocab_size(true);
-        let embedding_rows = facts["tensors"]["token_embd.weight"]["shape"][0]
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .context("GGUF recipe requires an addressable input embedding row count")?;
-        let output_key = if facts["tensors"].get("output.weight").is_some() {
-            "output.weight"
-        } else {
-            "token_embd.weight"
+        let dtype = match policy.kv_storage {
+            super::ImportedKvStorage::Float32 => onnx_runtime_ir::DataType::Float32,
+            super::ImportedKvStorage::Float16 => onnx_runtime_ir::DataType::Float16,
+            super::ImportedKvStorage::Bfloat16 => onnx_runtime_ir::DataType::BFloat16,
         };
-        let output_rows = facts["tensors"][output_key]["shape"][0]
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .context("GGUF recipe requires an addressable output vocabulary row count")?;
+        checkpoint(ModelLoadPhase::BuildGraph)?;
+        let product = gguf::build(
+            &index,
+            gguf::BuildOptions {
+                cache_dtype: dtype,
+                max_layers: config.onnx_load_limits.expanded_nodes.get(),
+                max_tensors: policy.max_fact_values.get(),
+                max_nodes: config.onnx_load_limits.expanded_nodes.get(),
+                max_inline_bytes: policy.graph_bytes.get(),
+            },
+        )
+        .context("construct a Native executable graph from the admitted GGUF source")?;
+        checkpoint(ModelLoadPhase::BuildGraph)?;
+        let tokenizer_vocab = tokenizer.inner().get_vocab_size(true);
+        let embedding_rows = product.input_vocab;
+        let output_rows = product.output_vocab;
         ensure!(
             tokenizer.contiguous_token_id_prefix_len() >= output_rows
                 && tokenizer
@@ -334,101 +381,58 @@ impl PreparedImport {
             tokenizer.maximum_token_id()
         );
 
-        facts["policy"] = serde_json::json!({"cache_dtype":dtype,"graph_artifact":"decoder.onnx","source_artifact":"source.gguf","tokenizer_format":match format {TokenizerArtifactFormat::GgufHuggingFaceJson=>"gguf_hugging_face_json",_=>"gguf_vocabulary"},"tokenizer_byte_level":byte_level,"tokenizer_vocab_size":tokenizer_vocab,"special_tokens":tokenizer_product.facts});
-        facts["policy"]["limits"] = serde_json::json!({"graph_bytes":policy.graph_bytes.get(),"metadata_bytes":policy.metadata_bytes.get(),"header_bytes":policy.header_bytes.get(),"max_fact_values":policy.max_fact_values.get(),"max_fact_text_bytes":policy.max_fact_text_bytes.get(),"render_operations":policy.render_operations.get()});
-        // These are real, pre-admitted numeric scratch capacities. Facts/JSON,
-        // tokenizer, textproto/protobuf/IR constructors retain an opaque boundary.
-        let mut graph_text =
-            scope.allocate::<u8>(policy.graph_bytes.get(), ProcessorAllocationRole::Scratch)?;
-        checkpoint(ModelLoadPhase::RenderGraph)?;
-        let length = graph_recipe::render_graph_recipe_into(
-            recipe.graph_source(),
-            &facts,
-            policy.render_operations,
-            graph_text.as_mut_slice(),
-        )?;
-        checkpoint(ModelLoadPhase::RenderGraph)?;
-        let binary = onnx_runtime_loader::proto::textproto_to_binary(
-            std::str::from_utf8(&graph_text.as_slice()[..length])?,
-            &config.onnx_load_limits,
-        )?;
-        ensure!(
-            binary.len() <= policy.graph_bytes.get(),
-            "generated GGUF ONNX binary has {} bytes exceeding graph_bytes={}; raise the explicit graph output limit",
-            binary.len(),
-            policy.graph_bytes
+        let mut facts = product.metadata_facts();
+        facts.insert(
+            "package".into(),
+            serde_json::json!({"tokenizer":{
+                "vocab_size":tokenizer_vocab,
+                "byte_level":byte_level,
+                "artifacts":[{"location":"source.gguf","format":match format {
+                    TokenizerArtifactFormat::GgufHuggingFaceJson => "gguf_hugging_face_json",
+                    _ => "gguf_vocabulary",
+                }}],
+                "special_tokens":tokenizer_product.facts,
+            }}),
         );
-        let io = onnx_genai_ort::graph_io_from_model_bytes(&binary, &config.onnx_load_limits)?;
-        let mut recipe_scratch = scope.allocate::<u8>(
-            policy.metadata_bytes.get(),
-            ProcessorAllocationRole::Scratch,
-        )?;
-        let mut metadata_output = scope.allocate::<u8>(
-            policy.metadata_bytes.get(),
-            ProcessorAllocationRole::Scratch,
-        )?;
+        facts.insert(
+            "graph_weights".into(),
+            serde_json::json!({
+                "decoder": [{"path":"source.gguf","format":"gguf"}]
+            }),
+        );
         checkpoint(ModelLoadPhase::ParseMetadata)?;
-        let (metadata, metadata_bytes) = graph_recipe::metadata::render_decoder_metadata_into(
-            recipe.metadata_source(),
-            &facts,
-            policy.render_operations,
-            &io,
-            "decoder.onnx",
-            recipe_scratch.as_mut_slice(),
-            metadata_output.as_mut_slice(),
+        let metadata = onnx_genai_mobius::metadata::decoder_metadata(
+            product.decoder_abi(),
+            0,
+            &product.graph_info()?,
+            "decoder",
+            facts,
+            &tokenizer_product.facts,
         )?;
-        checkpoint(ModelLoadPhase::ParseMetadata)?;
+        metadata.check_json_size(policy.metadata_bytes.get())?;
         let mut hash = Sha256::new();
-        let source_digest = source.digest();
-        let policy_identity = serde_json::to_vec(&facts["policy"])?;
-        for bytes in [
-            b"nxrt.prepared-gguf.v1".as_slice(),
-            source_digest.as_slice(),
-            GRAPH_RECIPE_CATALOG.as_bytes(),
-            recipe.id().as_bytes(),
-            recipe.graph_source().as_bytes(),
-            recipe.metadata_source().as_bytes(),
-            policy_identity.as_slice(),
-            binary.as_slice(),
-            &metadata_output.as_slice()[..metadata_bytes],
-        ] {
-            hash.update((bytes.len() as u64).to_le_bytes());
-            hash.update(bytes);
+        for (label, bytes) in gguf::compiler_source_inputs()
+            .into_iter()
+            .chain(onnx_genai_mobius::compiler_source_inputs())
+        {
+            hash_compiler_source(&mut hash, label, bytes);
         }
+        crate::state_identity::part(&mut hash, b"nxrt.direct-gguf.v1");
+        crate::state_identity::part(&mut hash, &source.digest());
+        crate::state_identity::canonical(&mut hash, metadata.document())?;
+        let metadata = metadata.into_metadata();
         let identity: [u8; 32] = hash.finalize().into();
-        let key = identity
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        let disk_bytes = u64::try_from(binary.len())?
-            .checked_add(u64::try_from(metadata_bytes)?)
-            .context("generated GGUF cache length overflow")?;
-        let cache_root = policy.cache_root.join(planning.import_cache_partition());
-        let cache = super::import_cache::ImportCacheEntry::publish(
-            &cache_root,
-            &key,
-            &binary,
-            &metadata_output.as_slice()[..metadata_bytes],
-            || planning.import_disk(disk_bytes),
-            control,
-        )?;
-        if let Err(cause) = checkpoint(ModelLoadPhase::PublishCache) {
-            if let Ok(mut owner) = Arc::try_unwrap(cache)
-                && let Err(cleanup) = owner.cleanup()
-            {
-                return Err(
-                    cleanup.context(format!("original GGUF source validation failed: {cause:#}"))
-                );
-            }
-            return Err(cause);
-        }
+        checkpoint(ModelLoadPhase::ParseMetadata)?;
         let directory = ModelDirectory {
-            root: cache.root.clone(),
-            model_path: cache.root.join("decoder.onnx"),
+            root: root.to_path_buf(),
+            // The physical source is identity/display data, never an ONNX
+            // artifact to reopen. Execution consumes `graph` below.
+            model_path: source.source().path().to_path_buf(),
             tokenizer_asset: asset,
-            metadata_path: Some(cache.root.join("inference_metadata.json")),
+            metadata_path: None,
             genai_config_path: None,
         };
+
         Ok(Self {
             directory,
             metadata,
@@ -440,7 +444,7 @@ impl PreparedImport {
             identity,
             kv_storage: policy.kv_storage,
             device,
-            _cache: cache,
+            graph: product.graph,
         })
     }
 }

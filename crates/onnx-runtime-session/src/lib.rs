@@ -651,6 +651,17 @@ struct SessionExecutionConfig {
     execution_resources: Option<std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
 }
 
+enum ModelGraphSource {
+    Bound {
+        graph: onnx_runtime_ir::Graph,
+        weights: std::sync::Arc<onnx_runtime_loader::WeightStore>,
+    },
+    Keyed {
+        graph: onnx_runtime_ir::Graph,
+        files: Vec<KeyedWeightFile>,
+    },
+}
+
 /// Builder for advanced session configuration (§20.6).
 #[derive(Default)]
 pub struct SessionBuilder {
@@ -658,10 +669,7 @@ pub struct SessionBuilder {
     sibling_storage: Option<SiblingStoragePolicy>,
     model_path: Option<PathBuf>,
     model_bytes: Option<Vec<u8>>,
-    model_graph: Option<(
-        onnx_runtime_ir::Graph,
-        std::sync::Arc<onnx_runtime_loader::WeightStore>,
-    )>,
+    model_graph: Option<ModelGraphSource>,
     execution_resources: Option<std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     keyed_weight_files: Vec<KeyedWeightFile>,
     external_mapping_admission:
@@ -727,7 +735,22 @@ impl SessionBuilder {
     ) -> Self {
         self.model_path = None;
         self.model_bytes = None;
-        self.model_graph = Some((graph, weights));
+        self.model_graph = Some(ModelGraphSource::Bound { graph, weights });
+        self
+    }
+
+    /// Bind caller-built IR to named original GGUF/SafeTensors sources before
+    /// the ordinary optimization/provider pipeline. No ONNX file is produced.
+    /// Mapping admission, load limits and execution resources remain those of
+    /// this builder; no standalone/default provider is constructed here.
+    pub fn model_graph_with_keyed_weights(
+        mut self,
+        graph: onnx_runtime_ir::Graph,
+        files: Vec<KeyedWeightFile>,
+    ) -> Self {
+        self.model_path = None;
+        self.model_bytes = None;
+        self.model_graph = Some(ModelGraphSource::Keyed { graph, files });
         self
     }
     /// Retain explicitly prepared native arenas throughout this session.
@@ -971,7 +994,22 @@ impl SessionBuilder {
                         .is_supported()
                 };
             match (self.model_path, self.model_bytes, self.model_graph) {
-                (_, _, Some((graph, weights))) => {
+                (_, _, Some(ModelGraphSource::Bound { graph, weights })) => {
+                    if !self.keyed_weight_files.is_empty() {
+                        return Err(onnx_runtime_loader::LoaderError::GraphBuild(
+                            "model_graph(graph, store) already supplies bound weight owners and cannot also use keyed_weight_file; use model_graph_with_keyed_weights(graph, files) to bind unresolved initializers, or supply only the original bound store".into(),
+                        ).into());
+                    }
+                    (graph, weights, PathBuf::from("."), ModelMetadata::default())
+                }
+                (_, _, Some(ModelGraphSource::Keyed { graph, mut files })) => {
+                    files.extend(self.keyed_weight_files);
+                    let (graph, weights) = onnx_runtime_loader::bind_graph_keyed_weights(
+                        graph,
+                        &files,
+                        self.external_mapping_admission.clone(),
+                        &self.load_limits,
+                    )?;
                     (graph, weights, PathBuf::from("."), ModelMetadata::default())
                 }
                 (Some(path), _, None) => {
