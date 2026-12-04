@@ -29,8 +29,12 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+struct ActiveSpan {
+    args: Weak<Mutex<Args>>,
+    context: Weak<Inner>,
+}
 thread_local! {
-    static ACTIVE_SPANS: RefCell<Vec<Weak<Mutex<Args>>>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_SPANS: RefCell<Vec<ActiveSpan>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The process-wide ambient context, installed by whoever turns tracing on.
@@ -83,11 +87,38 @@ pub fn tracing_active() -> bool {
     ACTIVE_SPANS.with(|spans| !spans.borrow().is_empty())
 }
 
+/// The innermost live span's context on this thread, without consulting the
+/// process-global worker context. Same-thread child instrumentation therefore
+/// retains the parent's collector, clock and session even for session-local
+/// tracing. No active span means no context; there is no ambient fallback.
+#[must_use]
+#[inline]
+pub fn current_context() -> Option<TraceContext> {
+    ACTIVE_SPANS.with(|spans| {
+        let mut spans = spans.borrow_mut();
+        loop {
+            let live = spans.last().and_then(|active| {
+                active
+                    .args
+                    .upgrade()
+                    .and_then(|_args| active.context.upgrade())
+            });
+            match live {
+                Some(inner) => return Some(TraceContext { inner }),
+                None if !spans.is_empty() => {
+                    spans.pop();
+                }
+                None => return None,
+            }
+        }
+    })
+}
+
 fn current_span_args() -> Option<Arc<Mutex<Args>>> {
     ACTIVE_SPANS.with(|spans| {
         let mut spans = spans.borrow_mut();
         loop {
-            match spans.last().and_then(Weak::upgrade) {
+            match spans.last().and_then(|active| active.args.upgrade()) {
                 Some(active) => break Some(active),
                 None if !spans.is_empty() => {
                     spans.pop();
@@ -372,7 +403,12 @@ impl TraceContext {
             return SpanGuard::inert();
         }
         let args = Arc::new(Mutex::new(Args::new()));
-        ACTIVE_SPANS.with(|spans| spans.borrow_mut().push(Arc::downgrade(&args)));
+        ACTIVE_SPANS.with(|spans| {
+            spans.borrow_mut().push(ActiveSpan {
+                args: Arc::downgrade(&args),
+                context: Arc::downgrade(&self.inner),
+            })
+        });
         SpanGuard {
             state: Some(SpanState {
                 ctx: self.clone(),
@@ -536,6 +572,7 @@ impl SpanGuard {
                 let mut spans = spans.borrow_mut();
                 if let Some(index) = spans.iter().rposition(|active| {
                     active
+                        .args
                         .upgrade()
                         .is_some_and(|args| Arc::ptr_eq(&args, &state.args))
                 }) {
@@ -569,5 +606,87 @@ impl SpanGuard {
 impl Drop for SpanGuard {
     fn drop(&mut self) {
         self.record();
+    }
+}
+
+#[cfg(test)]
+mod current_context_tests {
+    use super::*;
+
+    #[test]
+    fn local_parent_routes_children_to_its_own_collector_without_global_configuration() {
+        assert!(current_context().is_none());
+        let (context, collector) = TraceContext::in_memory();
+        let parent = context.span("local parent", "test");
+        current_context()
+            .unwrap()
+            .instant("local child", "test", None);
+        drop(parent);
+        assert!(current_context().is_none());
+        assert_eq!(
+            collector
+                .events()
+                .into_iter()
+                .map(|event| event.name)
+                .collect::<Vec<_>>(),
+            ["local child", "local parent"]
+        );
+    }
+
+    #[test]
+    fn nested_contexts_restore_the_actual_parent_and_non_lifo_drop_keeps_the_inner() {
+        let (outer, outer_events) = TraceContext::in_memory();
+        let (inner, inner_events) = TraceContext::in_memory();
+        let a = outer.span("outer", "test");
+        let b = inner.span("inner", "test");
+        current_context()
+            .unwrap()
+            .instant("inner child", "test", None);
+        drop(b);
+        current_context()
+            .unwrap()
+            .instant("restored outer child", "test", None);
+        let c = inner.span("inner after restore", "test");
+        drop(a); // Finish an older guard while the inner guard is still live.
+        current_context()
+            .unwrap()
+            .instant("non-LIFO inner child", "test", None);
+        drop(c);
+        assert!(current_context().is_none());
+        let outer_names: Vec<_> = outer_events
+            .events()
+            .into_iter()
+            .map(|event| event.name)
+            .collect();
+        let inner_names: Vec<_> = inner_events
+            .events()
+            .into_iter()
+            .map(|event| event.name)
+            .collect();
+        assert_eq!(outer_names, ["restored outer child", "outer"]);
+        assert_eq!(
+            inner_names,
+            [
+                "inner child",
+                "inner",
+                "non-LIFO inner child",
+                "inner after restore"
+            ]
+        );
+    }
+
+    #[test]
+    fn expired_span_entries_cannot_leave_an_ambient_context_behind() {
+        let (context, _) = TraceContext::in_memory();
+        let args = Arc::new(Mutex::new(Args::new()));
+        ACTIVE_SPANS.with(|spans| {
+            spans.borrow_mut().push(ActiveSpan {
+                args: Arc::downgrade(&args),
+                context: Arc::downgrade(&context.inner),
+            })
+        });
+        drop(args); // Context remains alive; only the span's lifetime expired.
+        assert!(current_context().is_none());
+        assert!(!tracing_active());
     }
 }

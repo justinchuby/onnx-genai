@@ -363,6 +363,28 @@ impl Dispatched {
             tile_rows,
             target_decisions,
         )?;
+        #[cfg(feature = "tracing")]
+        let calibration = crate::trace::expert_calibration_context();
+        #[cfg(feature = "tracing")]
+        if let Some(context) = &calibration {
+            let policy = match self.placement {
+                ExpertPlacementPolicy::StaticEligible => "static_eligible",
+                ExpertPlacementPolicy::EstimatedCosts { .. } => "estimated_costs",
+            };
+            for group in routes.groups() {
+                // The default static path scans no group tasks unless Full
+                // calibration tracing was explicitly enabled.
+                crate::trace::expert_selection(
+                    context,
+                    group.expert(),
+                    group.len(),
+                    actual_tile_launches(group, tile_rows),
+                    tile_rows.get(),
+                    selected_targets[group.expert()],
+                    policy,
+                );
+            }
+        }
         let mut execute = |schedule: ExpertSchedule<'_>| {
             let mut decode = [0f32; 256];
             for start in (0..g.tokens).step_by(tile_rows.get()) {
@@ -386,6 +408,19 @@ impl Dispatched {
                         let Some(group) = group.for_rows(start..end)? else {
                             continue;
                         };
+                        #[cfg(feature = "tracing")]
+                        let fragment_span = calibration.as_ref().map(|context| {
+                            let target = selected_targets[group.expert()];
+                            crate::trace::expert_fragment_span(
+                                context,
+                                group.expert(),
+                                group.len(),
+                                start,
+                                end,
+                                target,
+                                if target { self._target.name() } else { "cpu" },
+                            )
+                        });
                         if selected_targets[group.expert()] {
                             self.foreign(
                                 g,
@@ -431,6 +466,8 @@ impl Dispatched {
                                 }
                             }
                         }
+                        #[cfg(feature = "tracing")]
+                        crate::trace::expert_fragment_completed(fragment_span);
                     }
                 }
                 for row in start..end {
