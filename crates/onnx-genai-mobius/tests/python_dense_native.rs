@@ -55,6 +55,18 @@ fn direct_ir_native_qwen3_per_head_rms_matches_same_python_gguf_all_outputs() {
     );
 }
 
+#[test]
+fn direct_ir_native_gemma_effective_norm_tied_output_matches_same_python_gguf_all_outputs() {
+    assert_same_python_source(
+        include_bytes!("fixtures/gemma_effective_norm_f32.gguf"),
+        include_str!("fixtures/gemma_effective_norm_f32_golden.json"),
+        "original GGUF split-half Q/K, effective norm scales, exact sqrt lookup gain, tanh GeGLU and raw tied output",
+        1,
+        4,
+        7,
+    );
+}
+
 fn assert_same_python_source(
     bytes: &[u8],
     golden_json: &str,

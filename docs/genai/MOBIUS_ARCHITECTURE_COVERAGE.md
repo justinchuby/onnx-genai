@@ -47,6 +47,7 @@ standard or a limit on the port's scope.
 | Shared dense topology | Also exercised with arbitrary semantic bindings and SafeTensors; this demonstrates format-independent topology, not a completed Hugging Face frontend |
 | Qwen2 dense decoder | Bounded full-causal split-half RoPE, actual optional Q/K/V biases and shared RMSNorm/SwiGLU/GQA; explicit field/tensor closure, original keyed backing, F32/representative Q4 weights and F32/F16/BF16 KV numeric acceptance |
 | Qwen3 dense decoder | Bounded full-causal split-half profile with actual per-head Q/K RMS scales before RoPE, GQA and explicit field/tensor closure; full Native outputs, same-GGUF Python/NumPy comparison and separate Engine cancellation/read-only/no-Disk acceptance |
+| Gemma dense decoder | Bounded full-causal split-half profile: tanh GeGLU, effective GGUF RMS scales without a second offset, exact sqrt(hidden) on lookup only and raw tied embedding logits; Native scalar/Q4, same-source hidden64 Python/NumPy and separate Engine acceptance |
 | mmproj and other companion components | Not implemented by the current Rust builder |
 | Other architectures/variants | Remaining work; no LLAMA fallback or family-name alias constitutes support |
 
@@ -97,3 +98,13 @@ Reproduce the Python count by importing the leaf registry and enumerating
 `iter_arch_specs()`, preserving each capability verdict, aliases and evidence
 IDs. Count the actual `LLM_ARCH_NAMES` map separately, excluding its sentinel.
 Do not count AST factory templates or infer runtime support from either census.
+
+Gemma's [primitive tests](../../crates/onnx-genai-mobius/tests/gemma_native.rs)
+check all logits/hidden/KV, actual unrounded gain initializer bits, a real
+wrong-gain graph and a hidden32 non-square gain control. Its
+[Python provenance](../../crates/onnx-genai-mobius/tests/fixtures/GEMMA_PROVENANCE.md)
+limits actual cross-implementation evidence to the same exported hidden64 GGUF
+(exact gain8), preserving Python's rounded-gain difference for hidden32.
+LLAMA/Qwen2/Qwen3 use SwiGLU; this Gemma profile uses tanh GeGLU. No result
+implies Gemma2/Gemma3, arbitrary real-weight/device/CLI parity, companion mmproj
+or completion of the full architecture scope.

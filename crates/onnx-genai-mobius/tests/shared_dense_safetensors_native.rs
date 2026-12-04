@@ -1,8 +1,8 @@
 //! Actual format-independent dense topology consumption through public semantic
 //! roles and SafeTensors. This is not a complete Hugging Face input frontend.
 use onnx_genai_mobius::models::dense::{
-    self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights, LinearWeights,
-    QueryKeyNorm, TensorBinding,
+    self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights, GatedActivation,
+    LinearWeights, QueryKeyNorm, TensorBinding,
 };
 use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::{KeyedWeightFile, safetensors_index};
@@ -104,6 +104,8 @@ fn definition(
         });
     }
     DenseDefinition {
+        embedding_gain: 1.,
+        gated_activation: GatedActivation::Silu,
         hidden: fixture.hidden,
         max_sequence_length: 64,
         declared_input_vocab: Some(fixture.vocab),
