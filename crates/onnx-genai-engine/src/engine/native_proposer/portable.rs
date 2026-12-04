@@ -164,17 +164,6 @@ impl NativeDraftExecutor {
         let proof = physical
             .decoder
             .validate_portable_layout(native, validated.limits, memory)?;
-        let descriptors = physical.scope.reserve_external(
-            u64::try_from(
-                (std::mem::size_of::<DraftBoundary>()
-                    - NativePastSnapshot::descriptor_header_bytes())
-                .checked_add(std::mem::size_of::<DraftPortableFunding>())
-                .context(
-                    "Native Draft imported descriptor size overflows; reduce the retained state",
-                )?,
-            )?,
-            ProcessorAllocationRole::SemanticState,
-        )?;
         let mut prefix = crate::processor_memory::PendingProcessorArray::new(
             physical
                 .scope
@@ -188,8 +177,8 @@ impl NativeDraftExecutor {
                     .map(crate::processor_memory::PendingProcessorArray::new)
             })
             .transpose()?;
-        // Keep the complete state/grant envelope alive while private scalar
-        // reads can still fail. Its backing fields precede every grant.
+        // Keep actual imported snapshot/prefix/logits backing and the original
+        // coarse metadata lease alive while private scalar reads can still fail.
         let snapshot = physical.decoder.read_portable_payload(
             proof,
             reader,
@@ -231,10 +220,7 @@ impl NativeDraftExecutor {
                     )
                 })
                 .transpose()?,
-            descriptors,
-            portable_funding: Some(Arc::new(DraftPortableFunding {
-                _raw_metadata: raw_metadata,
-            })),
+            portable_funding: Some(raw_metadata),
         }));
         Self::validate_locked(&mut physical, &state)?;
         Ok(state)

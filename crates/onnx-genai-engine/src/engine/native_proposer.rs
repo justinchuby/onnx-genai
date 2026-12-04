@@ -4,10 +4,7 @@
 //! commits one branch or restores the pre-proposal capsule. Tokens are inputs
 //! to branch execution, never a replacement for a retained fork snapshot.
 use crate::native_decode::{NativeDecodeSession, NativePastSnapshot};
-use crate::{
-    ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, ProcessorExternalAdmission,
-    TokenId, TokenIds,
-};
+use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray, TokenId, TokenIds};
 use anyhow::Context;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -153,7 +150,7 @@ struct DraftPhysical {
     poisoned: Option<String>,
     completed_decodes: u64,
     context_limit: Option<usize>,
-    portable_funding: Option<Arc<DraftPortableFunding>>,
+    portable_funding: Option<Arc<onnx_runtime_memory_governor::MemoryLease>>,
     #[cfg(test)]
     fail_after_forward: bool,
 }
@@ -166,9 +163,7 @@ struct DraftBoundary {
     snapshot: NativePastSnapshot,
     prefix: TokenIds,
     logits: Option<crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>>,
-    // Last: backing is released before its descriptor capacity is refunded.
-    descriptors: ProcessorExternalAdmission,
-    portable_funding: Option<Arc<DraftPortableFunding>>,
+    portable_funding: Option<Arc<onnx_runtime_memory_governor::MemoryLease>>,
 }
 impl std::fmt::Debug for NativeDraftState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -196,7 +191,6 @@ impl NativeDraftState {
             .retained_bytes()?
             .checked_add(u64::try_from(self.0.prefix.retained_capacity_bytes())?)
             .and_then(|bytes| bytes.checked_add(logits))
-            .and_then(|bytes| bytes.checked_add(self.0.descriptors.bytes()))
             .context("Native Draft retained-state size overflows; reduce the private prefix")
     }
     pub(crate) fn native_snapshot(&self) -> &NativePastSnapshot {
@@ -209,16 +203,11 @@ impl NativeDraftState {
         &self.0.prefix
     }
 }
-struct DraftPortableFunding {
-    _raw_metadata: Arc<onnx_runtime_memory_governor::MemoryLease>,
-}
-
 struct DraftUndo {
     snapshot: NativePastSnapshot,
     prefix: TokenIds,
     logits: Option<crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>>,
-    _descriptors: ProcessorExternalAdmission,
-    portable_funding: Option<Arc<DraftPortableFunding>>,
+    portable_funding: Option<Arc<onnx_runtime_memory_governor::MemoryLease>>,
 }
 impl DraftPhysical {
     fn healthy(&self) -> anyhow::Result<()> {
@@ -230,10 +219,6 @@ impl DraftPhysical {
         Ok(())
     }
     fn capture_undo(&mut self) -> anyhow::Result<DraftUndo> {
-        let descriptors = self.scope.reserve_external(
-            u64::try_from(std::mem::size_of::<DraftUndo>())?,
-            ProcessorAllocationRole::SemanticState,
-        )?;
         let snapshot = self
             .decoder
             .snapshot_past()
@@ -242,7 +227,6 @@ impl DraftPhysical {
             snapshot,
             prefix: self.prefix.clone(),
             logits: self.logits.clone(),
-            _descriptors: descriptors,
             portable_funding: self.portable_funding.clone(),
         })
     }
@@ -366,13 +350,6 @@ impl NativeDraftExecutor {
         NativeDraftVocabulary::graph_size(&decoder, Some(vocabulary.size.get()), "proposer")?;
         decoder.bind_semantic_payload_scope(scope.clone())
             .context("bind Native Draft's owning processor scope; construct it from a fresh independently loaded decoder")?;
-        let descriptors = scope.reserve_external(
-            u64::try_from(
-                std::mem::size_of::<DraftBoundary>()
-                    - NativePastSnapshot::descriptor_header_bytes(),
-            )?,
-            ProcessorAllocationRole::SemanticState,
-        )?;
         let initial = NativeDraftState(Arc::new(DraftBoundary {
             origin: decoder.physical_output_origin().clone(),
             artifact,
@@ -380,7 +357,6 @@ impl NativeDraftExecutor {
             snapshot: decoder.empty_past_snapshot()?,
             prefix: TokenIds::empty(),
             logits: None,
-            descriptors,
             portable_funding: None,
         }));
         Ok(Self {
@@ -428,13 +404,6 @@ impl NativeDraftExecutor {
     pub(crate) fn capture_state(&self) -> anyhow::Result<NativeDraftState> {
         let mut physical = self.lock()?;
         physical.healthy()?;
-        let descriptors = physical.scope.reserve_external(
-            u64::try_from(
-                std::mem::size_of::<DraftBoundary>()
-                    - NativePastSnapshot::descriptor_header_bytes(),
-            )?,
-            ProcessorAllocationRole::SemanticState,
-        )?;
         let snapshot = physical.decoder.snapshot_past()?;
         Ok(NativeDraftState(Arc::new(DraftBoundary {
             origin: physical.decoder.physical_output_origin().clone(),
@@ -443,7 +412,6 @@ impl NativeDraftExecutor {
             snapshot,
             prefix: physical.prefix.clone(),
             logits: physical.logits.clone(),
-            descriptors,
             portable_funding: physical.portable_funding.clone(),
         })))
     }

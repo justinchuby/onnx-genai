@@ -1265,10 +1265,6 @@ where
     ) -> anyhow::Result<()> {
         self.session.restore_past(state).map_err(Into::into)
     }
-    #[cfg(feature = "native-backend")]
-    pub(crate) fn cache_descriptor_bytes(&self) -> anyhow::Result<u64> {
-        Ok(self.session.cache_descriptor_bytes()?)
-    }
     pub fn from_decode_session(
         session: MtpDecodeSession<'a>,
         embedder: E,

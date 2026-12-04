@@ -1,0 +1,33 @@
+ir_version: 8
+opset_import { domain: "" version: 18 }
+graph { name: "actual_indexed_mtp_head"
+input { name: "inputs_embeds" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_value: 7 } } } } }
+input { name: "hidden_states" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_value: 7 } } } } }
+input { name: "state.buffer" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 4 } dim { dim_value: 7 } } } } }
+input { name: "state.index" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } } } } }
+input { name: "state.length" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } } } } }
+input { name: "state.capacity" type { tensor_type { elem_type: 7 shape {  } } } }
+output { name: "mtp_hidden" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_value: 7 } } } } }
+output { name: "state.buffer.next" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 4 } dim { dim_value: 7 } } } } }
+output { name: "state.index.next" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } } } } }
+output { name: "state.length.next" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } } } } }
+initializer { name: "batch_zero" data_type: 7 dims: 1 int64_data: 0 }
+initializer { name: "one" data_type: 7  int64_data: 1 }
+initializer { name: "axis_one" data_type: 7 dims: 1 int64_data: 1 }
+initializer { name: "indices_shape" data_type: 7 dims: 2 int64_data: 1 int64_data: 2 }
+initializer { name: "mask_shape" data_type: 7 dims: 3 int64_data: 1 int64_data: 4 int64_data: 1 }
+initializer { name: "positions" data_type: 7 dims: 4 int64_data: 0 int64_data: 1 int64_data: 2 int64_data: 3 }
+node { op_type: "Add" input: "inputs_embeds" input: "hidden_states" output: "updated.row3"  }
+node { op_type: "Squeeze" input: "updated.row3" input: "axis_one" output: "updated.row2"  }
+node { op_type: "Concat" input: "batch_zero" input: "state.index" output: "dest.flat" attribute { name: "axis" type: INT i: 0 } }
+node { op_type: "Reshape" input: "dest.flat" input: "indices_shape" output: "dest"  }
+node { op_type: "ScatterND" input: "state.buffer" input: "dest" input: "updated.row2" output: "state.buffer.next"  }
+node { op_type: "Add" input: "state.index" input: "one" output: "next.raw"  }
+node { op_type: "Mod" input: "next.raw" input: "state.capacity" output: "state.index.next" attribute { name: "fmod" type: INT i: 0 } }
+node { op_type: "Max" input: "state.length" input: "next.raw" output: "state.length.next"  }
+node { op_type: "Less" input: "positions" input: "state.length.next" output: "valid.bool"  }
+node { op_type: "Cast" input: "valid.bool" output: "valid.float" attribute { name: "to" type: INT i: 1 } }
+node { op_type: "Reshape" input: "valid.float" input: "mask_shape" output: "valid.mask"  }
+node { op_type: "Mul" input: "state.buffer.next" input: "valid.mask" output: "valid.buffer"  }
+node { op_type: "ReduceSum" input: "valid.buffer" input: "axis_one" output: "mtp_hidden" attribute { name: "keepdims" type: INT i: 1 } }
+}

@@ -1,6 +1,5 @@
 //! Rebuild a historical target prefix through its real decoder, then restore the
 //! complete original live target on every outcome. No logical cursor is forged.
-use super::funded_owner::FundedRc;
 use super::target_anchor::MtpTargetAnchor;
 use crate::{TokenId, native_decode::NativeDecodeSession};
 use anyhow::Context;
@@ -15,7 +14,7 @@ pub(super) fn replay_prefix(
     history: &[TokenId],
     end: usize,
     mut before_input: impl FnMut(&mut NativeDecodeSession, usize, TokenId) -> anyhow::Result<()>,
-) -> anyhow::Result<FundedRc<MtpTargetAnchor>> {
+) -> anyhow::Result<std::rc::Rc<MtpTargetAnchor>> {
     start.validate_for_target(target)?;
     let live_len = target.current_len();
     let begin = start.history().values().len();

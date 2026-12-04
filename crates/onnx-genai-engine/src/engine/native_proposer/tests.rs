@@ -1311,10 +1311,15 @@ fn draft_portable_actual_payload_restart_and_imported_funding_survive_capsule_dr
         funding.upgrade().is_some(),
         "a recaptured boundary must retain imported codec/JSON grants after executor drop"
     );
+    // The witness now observes the actual original metadata lease, not a
+    // separately allocated wrapper. Release the test's own alias first.
+    drop(raw);
+    assert!(
+        funding.upgrade().is_some(),
+        "recaptured state still owns the actual imported lease"
+    );
     drop(recaptured);
     assert!(funding.upgrade().is_none());
-    assert_eq!(Arc::strong_count(&raw), 1);
-    drop(raw);
     Ok(())
 }
 

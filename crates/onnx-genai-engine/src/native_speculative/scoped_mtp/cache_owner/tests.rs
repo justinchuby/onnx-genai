@@ -1,6 +1,8 @@
 use super::*;
 use crate::native_decode::NativeDecodeDevice;
 use crate::pipeline::{NativeProposerGraph, NativeProposerGraphLoad};
+use crate::{ProcessorAllocationRole, ProcessorExternalAdmission};
+use anyhow::Context;
 use onnx_genai_ort::{MtpDecodeOptions, MtpDecodeSession, MtpDraftKvMode, MtpStepOutput};
 use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
 use onnx_runtime_memory_api::{DeviceKey, Tier};
@@ -117,11 +119,7 @@ impl Fixture {
                 ..Default::default()
             },
         )?;
-        let owner = CacheOwner::new(
-            self.scope.clone(),
-            session.snapshot_past(),
-            session.cache_descriptor_bytes()?,
-        )?;
+        let owner = CacheOwner::new(self.scope.clone(), session.snapshot_past())?;
         Ok((head, session, owner))
     }
     fn forward(
@@ -131,13 +129,12 @@ impl Fixture {
         value: f32,
         position: i64,
     ) -> anyhow::Result<Output> {
-        let credit = owner.prepare_map()?;
         let workspace = self.scope.reserve_external(
             session.host_workspace_bytes(1)?,
             ProcessorAllocationRole::Scratch,
         )?;
         let result = session.step_with_state(&[value; 7], &[0.25; 7], position);
-        owner.adopt(credit, session.snapshot_past())?;
+        owner.adopt(session.snapshot_past())?;
         Ok(Output {
             value: result?,
             _workspace: workspace,
@@ -301,9 +298,8 @@ fn native_mtp_cache_foreign_origin_and_real_quota_deny_before_forward_then_retry
     assert!(owner.restore(foreign_owner.capture()?).is_err());
     assert_eq!(head.completed_executions()?, before);
     assert_eq!(cache_bytes(&session.snapshot_past())?, initial);
-    // Replace legitimately reclaimable idle headroom with actual owned
-    // storage before measuring the strict one-byte-short map admission.
-    // The existing pressure mechanism performs reclamation; no trim is used.
+    // Replace reclaimable idle cache with real owned storage, then deny the
+    // next actual head workspace/payload allocation rather than a map header.
     let reclaimable = f
         .resources
         .buffer_memory()
@@ -312,86 +308,59 @@ fn native_mtp_cache_foreign_origin_and_real_quota_deny_before_forward_then_retry
     f.manager
         .set_process_limit(Tier::Host, f.manager.process_used(Tier::Host))?;
     let _owned_blocker = f.scope.allocate::<u8>(
-        usize::try_from(reclaimable)?, ProcessorAllocationRole::Scratch,
-    ).context("hold measured reclaimable Host headroom as actual owned storage before one-byte-short MTP map admission")?;
-    assert_eq!(f.resources.buffer_memory().unwrap().retained_bytes(), 0);
-    let base = f.manager.process_used(Tier::Host);
-    let governed = f.books.used(Tier::Host);
-    let required = owner.replacement_bytes;
-    f.manager.set_process_limit(
-        Tier::Host,
-        base.checked_add(required)
-            .and_then(|n| n.checked_sub(1))
-            .context("test quota threshold overflow")?,
+        usize::try_from(reclaimable)?,
+        ProcessorAllocationRole::Scratch,
     )?;
-    assert!(owner.prepare_map().is_err());
+    assert!(f.forward(&mut session, &mut owner, 1., 0).is_err());
     assert_eq!(head.completed_executions()?, before);
-    assert_eq!(f.manager.process_used(Tier::Host), base);
-    assert_eq!(
-        f.books.used(Tier::Host),
-        governed,
-        "process refusal must refund its provisional governor admission"
-    );
+    assert_eq!(cache_bytes(&session.snapshot_past())?, initial);
+    assert_eq!(cache_bytes(owner.capture()?.snapshot())?, initial);
     f.manager.set_process_limit(Tier::Host, LIMIT)?;
     drop(f.forward(&mut session, &mut owner, 1., 0)?);
     assert_eq!(session.past_len(), 1);
     Ok(())
 }
 #[test]
-fn native_mtp_cache_shares_original_map_credit_and_releases_it_only_after_last_alias()
+fn native_mtp_cache_aliases_keep_actual_kv_and_original_runner_alive_until_last_owner()
 -> anyhow::Result<()> {
     let f = Fixture::new()?;
     let (head, mut session, mut owner) = f.head()?;
     drop(f.forward(&mut session, &mut owner, 1., 0)?);
     let first = owner.capture()?;
-    let used = f.books.used(Tier::Host);
-    let process = f.manager.process_used(Tier::Host);
+    let expected = cache_bytes(first.snapshot())?;
+    assert!(first.snapshot().payload_bytes()? > 0);
     let second = owner.capture()?;
-    assert!(FundedRc::ptr_eq(&first.owner, &second.owner));
-    assert_eq!(f.books.used(Tier::Host), used);
-    assert_eq!(f.manager.process_used(Tier::Host), process);
-    let weak = Rc::downgrade(first.owner.backing());
-    let credit_witness = first.owner.credit().clone();
-    session.reset();
-    owner.finish_reset(session.snapshot_past())?;
-    drop((owner, session, head));
-    assert_eq!(weak.strong_count(), 2);
-    let reservations = || -> anyhow::Result<u64> {
-        Ok(f.manager
-            .snapshot()?
-            .external_capacities
-            .iter()
-            .map(|r| r.bytes)
-            .sum())
-    };
-    let before = reservations()?;
-    let current_credit = first.owner._descriptors.bytes();
-    let map_credit = current_credit
-        + first
+    assert!(Rc::ptr_eq(&first.owner, &second.owner));
+    let weak = Rc::downgrade(&first.owner);
+    let origin = Rc::downgrade(
+        first
             .owner
             ._origin_owner
             .as_ref()
-            .context("nonempty map must retain fixed original origin")?
-            ._descriptors
-            .bytes();
+            .context("actual original runner owner")?,
+    );
+    session.reset();
+    owner.finish_reset(session.snapshot_past())?;
+    drop((owner, session, head));
+    assert_eq!(cache_bytes(second.snapshot())?, expected);
+    assert!(weak.upgrade().is_some() && origin.upgrade().is_some());
     drop(first);
-    assert_eq!(weak.strong_count(), 1);
-    assert_eq!(reservations()?, before);
+    assert_eq!(
+        cache_bytes(second.snapshot())?,
+        expected,
+        "last state alias retains original KV bytes"
+    );
+    assert!(weak.upgrade().is_some() && origin.upgrade().is_some());
     drop(second);
-    assert_eq!(weak.strong_count(), 0);
-    assert_eq!(
-        before - reservations()?,
-        map_credit - current_credit,
-        "the fixed origin allocation is gone, but the observed current Rc allocation still has a Weak owner"
+    assert!(
+        weak.upgrade().is_none(),
+        "actual map backing no longer has a strong owner"
     );
-    drop(weak);
-    assert_eq!(before - reservations()?, map_credit - current_credit);
-    drop(credit_witness);
-    assert_eq!(
-        before - reservations()?,
-        map_credit,
-        "only the actual final backing drop may refund its original map/origin admissions"
+    assert!(
+        origin.upgrade().is_none(),
+        "original empty runner boundary is not kept in a history chain"
     );
+    // Weak observations cannot retain a Value or any real numeric KV payload.
     Ok(())
 }
 
@@ -517,7 +486,7 @@ fn native_mtp_second_step_pressure_restores_executed_branch_original_carry_and_l
         .buffer_memory()
         .context("fixture requires actual managed CPU memory")?
         .trim_idle(u64::MAX)?;
-    assert!(FundedRc::ptr_eq(
+    assert!(std::rc::Rc::ptr_eq(
         physical
             .carry
             .as_ref()
@@ -601,7 +570,7 @@ output {name:"fixed.out" type {tensor_type {elem_type:1 shape {dim {dim_value:1}
         num_speculative_tokens: 3,
     });
     config.recurrent_cells.push(crate::config::ResolvedMtpCell {
-        storage: crate::config::ResolvedMtpCellStorage { sequence_axis:None, update:Some(onnx_genai_metadata::StateUpdate::Replace) },
+        storage: crate::config::ResolvedMtpCellStorage { sequence_axis:None, update:Some(onnx_genai_metadata::StateUpdate::Replace), indexed: None },
         binding: serde_json::from_value(serde_json::json!({"state":"fixed", "input":"fixed.in", "output":if passthrough {"fixed.in"}else{"fixed.out"}}))?,
         state: serde_json::from_value(serde_json::json!({"contract":{"dtype":"float32", "shape":[1,1,7]}, "scope":"session", "initializer":"fixed.seed", "recurrence":{"kind":"invariant"}}))?,
         initializer: serde_json::from_value(serde_json::json!({"contract":{"dtype":"float32", "shape":[1,1,7]}, "role":{"kind":"opaque"}, "source":{"kind":"literal"}, "default":0.0}))?,
@@ -942,7 +911,7 @@ output {name:"conditioning.next" type {tensor_type {elem_type:1 shape {dim {dim_
         "conditioning":{"state":"conditioning", "initialization":"target_hidden_on_cold_or_reset"}}))?;
     aligned.kernel_state_lifetime = lifetime;
     aligned.recurrent_cells.push(crate::config::ResolvedMtpCell {
-        storage: crate::config::ResolvedMtpCellStorage { sequence_axis:None, update:Some(onnx_genai_metadata::StateUpdate::Replace) },
+        storage: crate::config::ResolvedMtpCellStorage { sequence_axis:None, update:Some(onnx_genai_metadata::StateUpdate::Replace), indexed: None },
         binding:serde_json::from_value(serde_json::json!({"state":"conditioning", "input":"hidden_states", "output":"conditioning.next"}))?,
         state:serde_json::from_value(serde_json::json!({"contract":{"dtype":"float32","shape":["batch","sequence","hidden"]},"scope":"session","initializer":"conditioning.seed","recurrence":{"kind":"invariant"}}))?,
         initializer:serde_json::from_value(serde_json::json!({"contract":{"dtype":"float32","shape":["batch","sequence","hidden"]},"role":{"kind":"opaque"},"source":{"kind":"literal"},"default":0.0}))?,
@@ -970,11 +939,7 @@ output {name:"conditioning.next" type {tensor_type {elem_type:1 shape {dim {dim_
     drop(target.decode(&[prompt], 0)?);
     let options = crate::GenerateOptions::default();
     let chain = crate::logits::ProcessorChain::new(f.scope.clone());
-    let before_unprepared = (
-        f.books.used(Tier::Host),
-        f.manager.process_used(Tier::Host),
-        head.completed_executions()?,
-    );
+    let before_unprepared = head.completed_executions()?;
     let error = owner
         .propose(&SpeculativeProposerContext {
             width: 3,
@@ -994,103 +959,84 @@ output {name:"conditioning.next" type {tensor_type {elem_type:1 shape {dim {dim_
         format!("{error:#}").contains("prepared target"),
         "{error:#}"
     );
-    assert_eq!(
-        (
-            f.books.used(Tier::Host),
-            f.manager.process_used(Tier::Host),
-            head.completed_executions()?
-        ),
-        before_unprepared
-    );
-    // Pin real reusable idle headroom with an owned allocation. This isolates
-    // the new Box's exact one-byte denial from legitimate cache retirement.
-    let memory = f
-        .resources
-        .buffer_memory()
-        .context("managed proposal Box fixture")?;
-    let idle = memory.retained_bytes();
-    f.manager
-        .set_process_limit(Tier::Host, f.manager.process_used(Tier::Host))?;
-    let box_idle_blocker = f
-        .scope
-        .allocate::<u8>(usize::try_from(idle)?, ProcessorAllocationRole::Scratch)?;
-    assert_eq!(memory.retained_bytes(), 0);
-    let box_baseline = (f.books.used(Tier::Host), f.manager.process_used(Tier::Host));
-    let box_records = f.manager.snapshot()?;
-    let box_bytes = u64::try_from(std::mem::size_of::<
-        super::super::PreparedNativeMtpTransaction,
-    >())?;
-    f.manager.set_process_limit(
-        Tier::Host,
-        box_baseline
-            .1
-            .checked_add(box_bytes)
-            .context("proposal Box limit overflow")?
-            - 1,
-    )?;
-    let error = match owner.prepare_target(&mut target, &[prompt]) {
-        Err(error) => error,
-        Ok(_) => {
-            anyhow::bail!("one-byte short actual proposal Box allowance unexpectedly succeeded")
-        }
+    assert_eq!(head.completed_executions()?, before_unprepared);
+    // Preparation may retain real target/kernel/KV backing. Test the actual
+    // transaction and rollback, without inventing a per-Box quota boundary.
+    let original_target = MtpTargetAnchor::capture(&mut target, &[prompt])?;
+    let original_kernel = head.capture_execution_state()?.semantic_contents()?;
+    let original_cache = cache_bytes(&owner.0.try_borrow()?.inner.tensor_snapshot())?;
+    let original_cells = owner
+        .0
+        .try_borrow()?
+        .cells
+        .as_ref()
+        .context("original conditioning cells")?
+        .capture()
+        .raw_payloads()?;
+    let assert_restored = |target: &mut crate::NativeDecodeSession| -> anyhow::Result<()> {
+        assert_eq!(head.completed_executions()?, before_unprepared);
+        assert_eq!(target.current_len(), 1);
+        assert_eq!(
+            target
+                .primary_conditioning()
+                .context("restored real target seed")?,
+            &[expected_seed; 7]
+        );
+        let actual = MtpTargetAnchor::capture(target, &[prompt])?;
+        assert_eq!(
+            actual.state().host_contents(),
+            original_target.state().host_contents()
+        );
+        assert_eq!(
+            head.capture_execution_state()?.semantic_contents()?,
+            original_kernel
+        );
+        let physical = owner.0.try_borrow()?;
+        assert!(physical.phase == super::super::NativeMtpPhase::Quiescent);
+        assert!(physical.attempt.is_none());
+        assert_eq!(
+            cache_bytes(&physical.inner.tensor_snapshot())?,
+            original_cache
+        );
+        assert_eq!(
+            physical
+                .cells
+                .as_ref()
+                .context("restored conditioning cells")?
+                .capture()
+                .raw_payloads()?,
+            original_cells
+        );
+        Ok(())
     };
-    assert!(
-        format!("{error:#}").contains("admit Native MTP proposal Box before target/head replay"),
-        "{error:#}"
-    );
-    drop(error);
-    assert_eq!(
-        (f.books.used(Tier::Host), f.manager.process_used(Tier::Host)),
-        box_baseline
-    );
-    assert_eq!(
-        allocation_rows(&f.manager.snapshot()?),
-        allocation_rows(&box_records)
-    );
-    assert_eq!(
-        external_rows(&f.manager.snapshot()?),
-        external_rows(&box_records)
-    );
+    let rejected = owner.prepare_target(&mut target, &[prompt])?;
+    assert!(owner.0.try_borrow()?.phase == super::super::NativeMtpPhase::Prepared);
     assert_eq!(
         head.completed_executions()?,
-        before_unprepared.2,
-        "Box denial must precede every real head forward"
+        before_unprepared,
+        "preparing this cold boundary performs no head forward"
     );
-    assert_eq!(target.current_len(), 1);
     assert_eq!(
         target
             .primary_conditioning()
-            .context("seed after Box denial")?,
+            .context("prepared real target seed")?,
         &[expected_seed; 7]
     );
-    f.manager.set_process_limit(Tier::Host, LIMIT)?;
-    let rejected = owner.prepare_target(&mut target, &[prompt])?;
-    assert_eq!(rejected._metadata.bytes(), box_bytes);
     let error = rejected
         .commit_verified(&[], &mut target)
         .err()
-        .context("invalid real commit must cancel its prepared Box")?;
+        .context("invalid real commit must abort its prepared transaction")?;
     assert!(
         format!("{error:#}").contains("does not extend"),
         "{error:#}"
     );
     drop(error);
-    assert_eq!(
-        (f.books.used(Tier::Host), f.manager.process_used(Tier::Host)),
-        box_baseline,
-        "commit error must destroy the actual Box and refund its original allowance"
-    );
+    assert_restored(&mut target)?;
     let dropped = owner.prepare_target(&mut target, &[prompt])?;
-    assert_eq!(dropped._metadata.bytes(), box_bytes);
+    assert!(owner.0.try_borrow()?.phase == super::super::NativeMtpPhase::Prepared);
     drop(dropped);
-    assert_eq!(
-        (f.books.used(Tier::Host), f.manager.process_used(Tier::Host)),
-        box_baseline,
-        "normal final Drop must roll back the complete owner before refunding its Box allowance"
-    );
-    assert_eq!(head.completed_executions()?, before_unprepared.2);
-    assert!(owner.0.try_borrow()?.phase == super::super::NativeMtpPhase::Quiescent);
-    drop(box_idle_blocker);
+    assert_restored(&mut target)?;
+    drop(original_target);
     let mut prepared = owner.prepare_target(&mut target, &[prompt])?;
     let seed = target
         .primary_conditioning()
@@ -1144,11 +1090,7 @@ output {name:"conditioning.next" type {tensor_type {elem_type:1 shape {dim {dim_
             ..Default::default()
         },
     )?;
-    let mut reference_owner = CacheOwner::new(
-        f.scope.clone(),
-        reference_session.snapshot_past(),
-        reference_session.cache_descriptor_bytes()?,
-    )?;
+    let mut reference_owner = CacheOwner::new(f.scope.clone(), reference_session.snapshot_past())?;
     let mut reference_cells = FixedCells::new(&reference_session, &aligned, f.scope.clone())?
         .context("reference conditioning owner")?;
     let reference_initial = reference.initial_execution_state()?;
@@ -1336,14 +1278,14 @@ output {name:"conditioning.next" type {tensor_type {elem_type:1 shape {dim {dim_
             "aborting setup restores the same pre-catchup runner and cells"
         );
         assert!(
-            FundedRc::ptr_eq(
+            std::rc::Rc::ptr_eq(
                 physical
                     .carry
                     .as_ref()
                     .context("original carry after abort")?,
                 &original_carry
             ),
-            "catch-up rollback must restore the exact original carry owner and funding"
+            "catch-up rollback must restore the exact original carry and payload owners"
         );
         assert_eq!(
             cache_bytes(&physical.inner.tensor_snapshot())?,
@@ -1408,7 +1350,7 @@ output {name:"conditioning.next" type {tensor_type {elem_type:1 shape {dim {dim_
     {
         let physical = owner.0.try_borrow()?;
         assert!(physical.phase == super::super::NativeMtpPhase::Quiescent);
-        assert!(FundedRc::ptr_eq(
+        assert!(std::rc::Rc::ptr_eq(
             physical
                 .carry
                 .as_ref()
@@ -1582,7 +1524,7 @@ fn native_mtp_proposal_second_step_real_pressure_automatically_restores_original
     );
     f.manager.set_process_limit(Tier::Host, LIMIT)?;
     fail_at.store(usize::MAX, Ordering::SeqCst);
-    assert!(FundedRc::ptr_eq(
+    assert!(std::rc::Rc::ptr_eq(
         physical
             .carry
             .as_ref()
@@ -1639,7 +1581,7 @@ fn native_mtp_proposal_second_step_real_pressure_automatically_restores_original
     );
     assert_eq!(physical.inner.tensor_snapshot().len(), 3);
     physical.restore_boundary(retry_undo)?;
-    assert!(FundedRc::ptr_eq(
+    assert!(std::rc::Rc::ptr_eq(
         physical
             .carry
             .as_ref()
@@ -2130,6 +2072,7 @@ fn native_mtp_loaded_inventory_requires_every_actual_cache_owner_before_admissio
             .context("actual loaded cache output")?;
         config.recurrent_cells.push(crate::config::ResolvedMtpCell {
             storage: crate::config::ResolvedMtpCellStorage {
+                indexed: None,
                 sequence_axis: Some(axis), update: Some(onnx_genai_metadata::StateUpdate::Append),
             },
             binding: serde_json::from_value(serde_json::json!({
@@ -2355,3 +2298,6 @@ fn native_mtp_complete_replay_boundary_rejects_foreign_decoder_before_state_writ
     assert_eq!(foreign.primary_conditioning(), conditioning.as_deref());
     Ok(())
 }
+
+#[path = "indexed_tests.rs"]
+mod indexed_tests;

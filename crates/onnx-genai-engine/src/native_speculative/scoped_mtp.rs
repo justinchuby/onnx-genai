@@ -1,7 +1,5 @@
 use super::*;
 mod cache_owner;
-mod funded_owner;
-use funded_owner::FundedRc;
 mod portable;
 mod state;
 pub(crate) use portable::{
@@ -35,11 +33,10 @@ struct NativeMtpPhysical<E = MtpEmbedder, L = MtpLmHead> {
     private_scope: crate::MtpCacheScope,
     cache: CacheOwner,
     cells: Option<fixed_cells::FixedCells>,
-    carry: Option<FundedRc<managed_forward::ManagedMtpCarry>>,
-    attempt: Option<FundedRc<NativeMtpAttempt>>,
+    carry: Option<std::rc::Rc<managed_forward::ManagedMtpCarry>>,
+    attempt: Option<std::rc::Rc<NativeMtpAttempt>>,
     alignment: MtpAlignment,
     phase: NativeMtpPhase,
-    _metadata: std::rc::Rc<crate::ProcessorExternalAdmission>,
 }
 impl<E: crate::speculative::TokenEmbedder, L: crate::speculative::LmHead> NativeMtpPhysical<E, L> {
     pub(crate) fn new(
@@ -50,24 +47,12 @@ impl<E: crate::speculative::TokenEmbedder, L: crate::speculative::LmHead> Native
         config.require_native_state_contract()?;
         head.bind_scoped_host_inputs().context("bind the MTP head's invocation-scoped copied Host inputs before creating its persistent owner")?;
         let scope = head.semantic_allocation_scope()?;
-        let header = (2 * std::mem::size_of::<usize>())
-            .checked_next_multiple_of(std::mem::align_of::<std::cell::RefCell<Self>>())
-            .context("Native persistent MTP physical-owner header alignment overflows")?;
-        let bytes = std::mem::size_of::<std::cell::RefCell<Self>>()
-            .checked_add(header)
-            .context("Native persistent MTP physical-owner envelope overflows")?;
-        let metadata = scope.reserve_external(u64::try_from(bytes)?, crate::ProcessorAllocationRole::SemanticState)
-            .context("admit the original persistent MTP physical owner before construction; release Host headroom")?;
         let cells = inner.with_native_decode(|session, _, _| {
             fixed_cells::FixedCells::new(session, config, scope.clone())
         })?;
         let lifetime = config.kernel_state_lifetime;
         let initial = head.initial_execution_state()?;
-        let cache = CacheOwner::new(
-            head.semantic_allocation_scope()?,
-            inner.tensor_snapshot(),
-            inner.cache_descriptor_bytes()?,
-        )?;
+        let cache = CacheOwner::new(head.semantic_allocation_scope()?, inner.tensor_snapshot())?;
         Ok(Self {
             inner,
             head,
@@ -80,7 +65,6 @@ impl<E: crate::speculative::TokenEmbedder, L: crate::speculative::LmHead> Native
             attempt: None,
             alignment: MtpAlignment::Cold,
             phase: NativeMtpPhase::Quiescent,
-            _metadata: std::rc::Rc::new(metadata),
         })
     }
     fn forward_input(
@@ -88,7 +72,7 @@ impl<E: crate::speculative::TokenEmbedder, L: crate::speculative::LmHead> Native
         token: TokenId,
         state: &[f32],
         position: usize,
-    ) -> anyhow::Result<FundedRc<managed_forward::ManagedMtpCarry>> {
+    ) -> anyhow::Result<std::rc::Rc<managed_forward::ManagedMtpCarry>> {
         let scope = self.cache.scope().clone();
         let cache = &mut self.cache;
         let cells = self.cells.as_mut();
@@ -182,16 +166,6 @@ impl<E: crate::speculative::TokenEmbedder, L: crate::speculative::LmHead> Native
             "Native MTP previous proposal has not committed or aborted; finish its owning driver transaction before proposing again"
         );
         let scope = self.cache.scope().clone();
-        let metadata = scope
-            .reserve_external(
-                u64::try_from(
-                    std::mem::size_of::<NativeMtpAttempt>() + 2 * std::mem::size_of::<usize>(),
-                )?,
-                crate::ProcessorAllocationRole::SemanticState,
-            )
-            .context(
-                "admit immutable MTP attempt input/seed owner before executing its first head step",
-            )?;
         let seed_state = self.seed_for_input(hidden)?;
         let mut actual_inputs = scope.allocate::<TokenId>(
             context.width.saturating_sub(1),
@@ -199,7 +173,7 @@ impl<E: crate::speculative::TokenEmbedder, L: crate::speculative::LmHead> Native
         )?;
         let mut tokens = Vec::with_capacity(context.width.max(1));
         tokens.push(seed);
-        let mut carry: Option<FundedRc<managed_forward::ManagedMtpCarry>> = None;
+        let mut carry: Option<std::rc::Rc<managed_forward::ManagedMtpCarry>> = None;
         let mut previous = seed;
         for index in 0..context.width.saturating_sub(1) {
             let state = carry
@@ -216,18 +190,11 @@ impl<E: crate::speculative::TokenEmbedder, L: crate::speculative::LmHead> Native
             tokens.push(previous);
             carry = Some(next);
         }
-        self.attempt = Some({
-            let owner_credit = std::rc::Rc::new(metadata);
-            FundedRc::new(
-                owner_credit.clone(),
-                NativeMtpAttempt {
-                    inputs: actual_inputs,
-                    seed: seed_state,
-                    start: context.context_tokens.len(),
-                    _metadata: owner_credit,
-                },
-            )?
-        });
+        self.attempt = Some(std::rc::Rc::new(NativeMtpAttempt {
+            inputs: actual_inputs,
+            seed: seed_state,
+            start: context.context_tokens.len(),
+        }));
         Ok(SpeculativeProposal::seeded(tokens))
     }
     fn capture_boundary(&self) -> anyhow::Result<NativeMtpUndo> {
@@ -300,7 +267,7 @@ impl<E: crate::speculative::TokenEmbedder, L: crate::speculative::LmHead> Native
         let before_kernel = base.graph.clone();
         self.restore_boundary(base)?;
         finish.begin(&self.head, &before_kernel)?;
-        let mut carry: Option<FundedRc<managed_forward::ManagedMtpCarry>> = None;
+        let mut carry: Option<std::rc::Rc<managed_forward::ManagedMtpCarry>> = None;
         for (offset, &token) in feedback.inputs().iter().enumerate() {
             let state = carry
                 .as_ref()
@@ -407,14 +374,14 @@ impl<E: crate::speculative::TokenEmbedder, L: crate::speculative::LmHead> Specul
     }
 }
 
-/// Engine-held physical owner. Cloning a driver handle shares this same funded
-/// physical owner; it never creates another runner or a chain of admissions.
+/// Engine-held physical owner. Cloning a driver handle shares this same runner
+/// and its independently owned Tensor/KV backing.
 #[derive(Clone)]
-pub(crate) struct NativeScopedMtpProposer(FundedRc<std::cell::RefCell<NativeMtpPhysical>>);
+pub(crate) struct NativeScopedMtpProposer(std::rc::Rc<std::cell::RefCell<NativeMtpPhysical>>);
 impl NativeScopedMtpProposer {
     #[cfg(test)]
     pub(crate) fn shares_physical_owner(&self, other: &Self) -> bool {
-        FundedRc::ptr_eq(&self.0, &other.0)
+        std::rc::Rc::ptr_eq(&self.0, &other.0)
     }
     pub(crate) fn new(
         inner: MtpProposer<'static, MtpEmbedder, MtpLmHead>,
@@ -422,10 +389,7 @@ impl NativeScopedMtpProposer {
         config: &crate::config::ResolvedMtpConfig,
     ) -> anyhow::Result<Self> {
         let physical = NativeMtpPhysical::new(inner, head, config)?;
-        Ok(Self(FundedRc::new(
-            physical._metadata.clone(),
-            std::cell::RefCell::new(physical),
-        )?))
+        Ok(Self(std::rc::Rc::new(std::cell::RefCell::new(physical))))
     }
 }
 impl SpeculativeProposer for NativeScopedMtpProposer {
@@ -459,20 +423,20 @@ struct NativeMtpUndo {
     graph: crate::pipeline::NativeGraphExecutionState,
     cache: CacheState,
     cells: Option<fixed_cells::FixedCellState>,
-    attempt: Option<FundedRc<NativeMtpAttempt>>,
+    attempt: Option<std::rc::Rc<NativeMtpAttempt>>,
     alignment: MtpAlignment,
-    carry: Option<FundedRc<managed_forward::ManagedMtpCarry>>,
+    carry: Option<std::rc::Rc<managed_forward::ManagedMtpCarry>>,
 }
 #[derive(Clone)]
 enum MtpAlignment {
     Cold,
     Aligned {
         input_origin: usize,
-        target: FundedRc<target_anchor::MtpTargetAnchor>,
+        target: std::rc::Rc<target_anchor::MtpTargetAnchor>,
     },
 }
 impl MtpAlignment {
-    fn target(&self) -> Option<FundedRc<target_anchor::MtpTargetAnchor>> {
+    fn target(&self) -> Option<std::rc::Rc<target_anchor::MtpTargetAnchor>> {
         match self {
             Self::Cold => None,
             Self::Aligned { target, .. } => Some(target.clone()),
@@ -480,7 +444,7 @@ impl MtpAlignment {
     }
     fn replace_target(
         &mut self,
-        target: FundedRc<target_anchor::MtpTargetAnchor>,
+        target: std::rc::Rc<target_anchor::MtpTargetAnchor>,
     ) -> anyhow::Result<()> {
         let Self::Aligned { input_origin, .. } = self else {
             anyhow::bail!(
@@ -498,7 +462,6 @@ struct NativeMtpAttempt {
     inputs: crate::ProcessorArray<TokenId>,
     seed: crate::ProcessorArray<f32>,
     start: usize,
-    _metadata: std::rc::Rc<crate::ProcessorExternalAdmission>,
 }
 enum PreparedMtpTarget {
     Closed {
@@ -506,7 +469,7 @@ enum PreparedMtpTarget {
         origin: std::sync::Arc<()>,
         identity: Option<[u8; 32]>,
     },
-    Aligned(FundedRc<target_anchor::MtpTargetAnchor>),
+    Aligned(std::rc::Rc<target_anchor::MtpTargetAnchor>),
 }
 impl PreparedMtpTarget {
     fn history(&self) -> &target_anchor::FrozenMtpHistory {
@@ -533,11 +496,8 @@ impl PreparedMtpTarget {
 }
 /// Owns full private undo across target verification and all early exits.
 /// The target-only anchor has no back-reference into this proposer owner.
-/// The original descriptor allowance remains outside the actual Box backing.
-/// Preparation reserves it before any undo capture or historical target/head work.
 pub(super) struct NativeMtpProposal {
     inner: Box<PreparedNativeMtpTransaction>,
-    _metadata: crate::ProcessorExternalAdmission,
 }
 impl NativeMtpProposal {
     pub(super) fn set_tokens(&mut self, tokens: crate::TokenIds) {
@@ -547,33 +507,15 @@ impl NativeMtpProposal {
         self.inner.tokens()
     }
     pub(super) fn abort(self) -> anyhow::Result<()> {
-        let Self { inner, _metadata } = self;
-        let result = abort_mtp_transaction_box(inner);
-        drop(_metadata);
-        result
+        (*self.inner).abort()
     }
     pub(super) fn commit_verified(
         self,
         history: &[TokenId],
         target: &mut NativeDecodeSession,
     ) -> anyhow::Result<()> {
-        let Self { inner, _metadata } = self;
-        let result = commit_mtp_transaction_box(inner, history, target);
-        drop(_metadata);
-        result
+        (*self.inner).commit_verified(history, target)
     }
-}
-// These frames destroy/deallocate the Box before the caller refunds its credit,
-// including when the transaction returns an error or unwinds during cleanup.
-fn abort_mtp_transaction_box(inner: Box<PreparedNativeMtpTransaction>) -> anyhow::Result<()> {
-    (*inner).abort()
-}
-fn commit_mtp_transaction_box(
-    inner: Box<PreparedNativeMtpTransaction>,
-    history: &[TokenId],
-    target: &mut NativeDecodeSession,
-) -> anyhow::Result<()> {
-    (*inner).commit_verified(history, target)
 }
 struct PreparedNativeMtpTransaction {
     tokens: crate::TokenIds,
@@ -593,22 +535,17 @@ impl NativeScopedMtpProposer {
             history.len() == target.current_len(),
             "Native MTP proposal history differs from the actual prepared target cursor; materialize its pending selected token first"
         );
-        let (head, undo, alignment, previous_anchor, proposal_credit) = {
+        let (head, undo, alignment, previous_anchor) = {
             let physical = self.0.try_borrow().context("Native MTP physical owner is executing while preparing target undo; finish or abort its proposal first")?;
             anyhow::ensure!(
                 physical.phase == NativeMtpPhase::Quiescent && physical.attempt.is_none(),
                 "Native MTP proposal already owns a prepared transaction; commit or abort it before preparing another"
             );
-            let credit = physical.cache.scope().reserve_external(
-                u64::try_from(std::mem::size_of::<PreparedNativeMtpTransaction>())?,
-                crate::ProcessorAllocationRole::Scratch,
-            ).context("admit Native MTP proposal Box before target/head replay; release Host headroom before retrying")?;
             (
                 physical.head.clone(),
                 physical.capture_boundary()?,
                 physical.requires_alignment(),
                 physical.alignment.target(),
-                credit,
             )
         };
         let anchor = if alignment {
@@ -678,7 +615,6 @@ impl NativeScopedMtpProposer {
         }
         Ok(NativeMtpProposal {
             inner: Box::new(prepared),
-            _metadata: proposal_credit,
         })
     }
 }

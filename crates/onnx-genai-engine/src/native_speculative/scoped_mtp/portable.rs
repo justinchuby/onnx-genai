@@ -717,7 +717,7 @@ pub(crate) fn read(
     );
     let actual = model.native_physical_owner()?;
     anyhow::ensure!(
-        FundedRc::ptr_eq(&staged_proof.owner.0, &actual.0),
+        Rc::ptr_eq(&staged_proof.owner.0, &actual.0),
         "Native MTP read proof belongs to another physical runner; reject before payload reads"
     );
     // Repeat complete typed preflight under the current receiving owner. No
@@ -757,12 +757,6 @@ pub(crate) fn read(
         scope.host_authority_id() == memory.authority_id(onnx_runtime_memory_api::Tier::Host),
         "Native MTP portable payload uses another Host authority; import through its owning Engine scope"
     );
-    let boundary_bytes = state::boundary_bytes()?;
-    let admission = scope.reserve_external(
-        u64::try_from(boundary_bytes)?,
-        crate::ProcessorAllocationRole::SemanticState,
-    )?;
-    let credit = physical.cache.prepare_map()?;
     let RuntimeLayout {
         cache_len,
         cache,
@@ -771,6 +765,7 @@ pub(crate) fn read(
         alignment,
         ..
     } = *runtime;
+    let is_cold = matches!(&alignment, AlignmentLayout::Cold);
     let (anchor_fields, anchor_proof) = match alignment {
         AlignmentLayout::Cold => (None, None),
         AlignmentLayout::Aligned {
@@ -812,14 +807,10 @@ pub(crate) fn read(
     let snapshot = physical
         .inner
         .with_native_decode_ref(|session| Ok(session.import_past(cache_len, tensors)?))?;
-    let cache = physical.cache.imported(credit, snapshot)?;
+    let cache = physical.cache.imported(snapshot)?;
     let cells = match (physical.cells.as_ref(), fixed) {
         (None, None) => None,
         (Some(cells), Some(fixed)) => {
-            let metadata = scope.reserve_external(
-                fixed_cells::retained_state_bytes(fixed.values.len())?,
-                crate::ProcessorAllocationRole::SemanticState,
-            )?;
             let mut values = Vec::new();
             values.try_reserve_exact(fixed.values.len())?;
             for tensor in &fixed.values {
@@ -836,23 +827,17 @@ pub(crate) fn read(
                 Phase::Cold => fixed_cells::ConditioningPhase::Cold,
                 Phase::Aligned => fixed_cells::ConditioningPhase::Aligned,
             };
-            Some(fixed_cells::own_state(
-                metadata,
-                phase,
-                cells.schema.clone(),
-                values,
-            )?)
+            Some(fixed_cells::own_state(phase, cells.schema.clone(), values)?)
         }
         _ => anyhow::bail!("validated Native MTP fixed-cell inventory changed during read"),
     };
+    // Full numeric indexed controls are validated by own_state above. A cold
+    // claim must also retain the actual loaded cold buffer/cursor bytes; shape
+    // checks alone cannot prove the declared no-forward boundary.
+    if is_cold && let (Some(owner), Some(saved)) = (physical.cells.as_ref(), cells.as_ref()) {
+        owner.validate_cold(saved)?;
+    }
     let carry = if let Some(spec) = carry {
-        let header = scope.reserve_external(
-            u64::try_from(
-                std::mem::size_of::<managed_forward::ManagedMtpCarry>()
-                    + 2 * std::mem::size_of::<usize>(),
-            )?,
-            crate::ProcessorAllocationRole::SemanticState,
-        )?;
         let state = read_f32(reader, &scope, spec.state, publication.clone())?;
         let logits = read_f32(reader, &scope, spec.logits, publication.clone())?;
         anyhow::ensure!(
@@ -860,18 +845,11 @@ pub(crate) fn read(
                 == Some(usize::try_from(spec.prediction)?),
             "Native MTP imported prediction differs from its actual immutable logits; reject the complete frame"
         );
-        Some({
-            let owner_credit = Rc::new(header);
-            FundedRc::new(
-                owner_credit.clone(),
-                managed_forward::ManagedMtpCarry {
-                    state,
-                    logits,
-                    prediction: spec.prediction,
-                    _header: owner_credit,
-                },
-            )?
-        })
+        Some(Rc::new(managed_forward::ManagedMtpCarry {
+            state,
+            logits,
+            prediction: spec.prediction,
+        }))
     } else {
         None
     };
@@ -922,14 +900,7 @@ pub(crate) fn read(
         .try_borrow()
         .context("Native MTP read validation overlaps an executing driver")?
         .validate_boundary(&state)?;
-    Ok(state::NativeMtpState::Complete({
-        let owner_credit = Rc::new(admission);
-        FundedRc::new(
-            owner_credit.clone(),
-            state::Boundary {
-                state,
-                admission: owner_credit,
-            },
-        )?
-    }))
+    Ok(state::NativeMtpState::Complete(Rc::new(state::Boundary {
+        state,
+    })))
 }
