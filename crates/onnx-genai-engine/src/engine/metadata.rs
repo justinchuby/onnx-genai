@@ -461,23 +461,13 @@ pub(crate) fn decoder_graph_info_from_model_path(
     model_path: &Path,
     limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<Option<onnx_genai_genai_config::ModelGraphInfo>> {
-    let graph = match scan_model_proto(model_path, limits) {
-        Ok(model) => match model.graph {
-            Some(graph) => graph,
-            None => return Ok(None),
-        },
-        Err(error)
-            if matches!(
-                error.downcast_ref::<onnx_runtime_loader::LoaderError>(),
-                Some(onnx_runtime_loader::LoaderError::LoadLimit { .. })
-            ) =>
-        {
-            return Err(error);
-        }
+    let graph = match onnx_runtime_loader::read_declared_graph_ports(model_path, limits) {
+        Ok(graph) => graph,
+        Err(error @ onnx_runtime_loader::LoaderError::LoadLimit { .. }) => return Err(error.into()),
         Err(_) => return Ok(None),
     };
-    let (inputs, outputs) = declared_graph_ports(&graph, model_path)?;
-    let convert = |ports: Vec<DeclaredGraphPort>| {
+    let (inputs, outputs) = dense_port_contracts(&graph, model_path)?;
+    let convert = |ports: Vec<DensePortContract>| {
         ports
             .into_iter()
             .map(|port| onnx_genai_genai_config::GraphTensorInfo {
@@ -594,36 +584,16 @@ struct ScanModelProto {
 
 #[derive(Clone, PartialEq, ::prost::Message)]
 struct ScanGraphProto {
-    /// `GraphProto.node`. Only selective metadata and port declarations are retained.
+    /// `GraphProto.node`. Only selective node metadata is retained.
     #[prost(message, repeated, tag = "1")]
     node: Vec<ScanNodeProto>,
     /// `GraphProto.name`.
     #[prost(string, tag = "2")]
     name: String,
-    /// Declared ports and initializer names only; no payload or external file is read.
-    #[prost(message, repeated, tag = "11")]
-    input: Vec<onnx_runtime_loader::proto::onnx::ValueInfoProto>,
-    #[prost(message, repeated, tag = "12")]
-    output: Vec<onnx_runtime_loader::proto::onnx::ValueInfoProto>,
-    #[prost(message, repeated, tag = "5")]
-    initializer: Vec<ScanInitializerName>,
-    #[prost(message, repeated, tag = "15")]
-    sparse_initializer: Vec<ScanSparseInitializerName>,
     /// `GraphProto.metadata_props`.
     #[prost(message, repeated, tag = "16")]
     metadata_props: Vec<ScanStringEntryProto>,
 }
-#[derive(Clone, PartialEq, ::prost::Message)]
-struct ScanInitializerName {
-    #[prost(string, tag = "8")]
-    name: String,
-}
-#[derive(Clone, PartialEq, ::prost::Message)]
-struct ScanSparseInitializerName {
-    #[prost(message, optional, tag = "1")]
-    values: Option<ScanInitializerName>,
-}
-
 #[derive(Clone, PartialEq, ::prost::Message)]
 struct ScanNodeProto {
     /// `NodeProto.op_type`.
@@ -711,21 +681,14 @@ pub fn graph_port_contracts(
     model_path: &Path,
     limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<std::collections::BTreeMap<String, onnx_genai_metadata::TensorContract>> {
-    let graph = scan_model_proto(model_path, limits)
-        .with_context(|| {
+    let graph =
+        onnx_runtime_loader::read_declared_graph_ports(model_path, limits).with_context(|| {
             format!(
                 "Failed to inspect ONNX graph ports in '{}'",
                 model_path.display()
             )
-        })?
-        .graph
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Cannot inspect ONNX graph ports in '{}': model has no graph",
-                model_path.display()
-            )
         })?;
-    let (inputs, outputs) = declared_graph_ports(&graph, model_path)?;
+    let (inputs, outputs) = dense_port_contracts(&graph, model_path)?;
     Ok(inputs
         .into_iter()
         .chain(outputs)
@@ -744,41 +707,38 @@ pub fn graph_port_contracts(
         .collect())
 }
 
-struct DeclaredGraphPort {
+struct DensePortContract {
     name: String,
     dtype: onnx_runtime_ir::DataType,
     shape: Vec<onnx_genai_metadata::TensorDimension>,
 }
 
 /// Project declarations without lowering a graph or materializing any weights.
-fn declared_graph_ports(
-    graph: &ScanGraphProto,
+fn dense_port_contracts(
+    graph: &onnx_runtime_loader::DeclaredGraphPorts,
     model_path: &Path,
-) -> anyhow::Result<(Vec<DeclaredGraphPort>, Vec<DeclaredGraphPort>)> {
+) -> anyhow::Result<(Vec<DensePortContract>, Vec<DensePortContract>)> {
     use onnx_genai_metadata::TensorDimension;
     use onnx_runtime_loader::proto::onnx::{tensor_shape_proto::dimension::Value, type_proto};
-    let initializers: std::collections::HashSet<&str> = graph
-        .initializer
-        .iter()
-        .map(|tensor| tensor.name.as_str())
-        .chain(
-            graph
-                .sparse_initializer
-                .iter()
-                .filter_map(|tensor| tensor.values.as_ref().map(|values| values.name.as_str())),
-        )
-        .collect();
-    let port = |value: &onnx_runtime_loader::proto::onnx::ValueInfoProto,
+    let port = |value: &onnx_runtime_loader::DeclaredPort,
                 direction: &str|
-     -> anyhow::Result<DeclaredGraphPort> {
-        let tensor = match value.r#type.as_ref().and_then(|ty| ty.value.as_ref()) {
-            Some(type_proto::Value::TensorType(tensor)) => Some(tensor),
-            _ => None,
+     -> anyhow::Result<DensePortContract> {
+        let tensor = match value
+            .declared_type
+            .as_ref()
+            .and_then(|ty| ty.value.as_ref())
+        {
+            Some(type_proto::Value::TensorType(tensor)) => tensor,
+            _ => anyhow::bail!(
+                "Cannot derive portable metadata from ONNX model '{}': graph {direction} port '{}' requires a dense tensor contract; its declaration is missing a tensor type or uses an unsupported non-dense type",
+                model_path.display(),
+                value.name
+            ),
         };
-        let shape = tensor.and_then(|tensor| tensor.shape.as_ref()).ok_or_else(|| anyhow::anyhow!(
+        let shape = tensor.shape.as_ref().ok_or_else(|| anyhow::anyhow!(
             "Cannot derive portable metadata from ONNX model '{}': graph {direction} port '{}' has unknown rank/shape. Portable metadata requires an explicit shape/rank; `shape: []` is reserved for a known scalar.", model_path.display(), value.name
         ))?;
-        let dtype_code = tensor.ok_or_else(|| anyhow::anyhow!("Cannot inspect graph {direction} port '{}': expected a dense tensor declaration", value.name))?.elem_type;
+        let dtype_code = tensor.elem_type;
         let dtype = onnx_runtime_ir::DataType::from_onnx(dtype_code).ok_or_else(|| anyhow::anyhow!(
             "Cannot inspect ONNX model '{}': graph {direction} port '{}' has unsupported dtype code {dtype_code}; declare a supported tensor element type", model_path.display(), value.name
         ))?;
@@ -793,7 +753,7 @@ fn declared_graph_ports(
                 _ => TensorDimension::Any,
             })
             .collect();
-        Ok(DeclaredGraphPort {
+        Ok(DensePortContract {
             name: value.name.clone(),
             dtype,
             shape,
@@ -801,13 +761,13 @@ fn declared_graph_ports(
     };
     Ok((
         graph
-            .input
+            .inputs
             .iter()
-            .filter(|value| !initializers.contains(value.name.as_str()))
+            .filter(|value| !value.has_initializer)
             .map(|value| port(value, "input"))
             .collect::<anyhow::Result<_>>()?,
         graph
-            .output
+            .outputs
             .iter()
             .map(|value| port(value, "output"))
             .collect::<anyhow::Result<_>>()?,
@@ -819,6 +779,34 @@ mod graph_port_contract_tests {
     use super::*;
     use onnx_runtime_loader::proto::onnx;
     use prost::Message;
+
+    #[test]
+    fn non_dense_port_contracts_fail_explicitly_without_claiming_unknown_rank() -> anyhow::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("sequence-port.onnx");
+        let mut model = port_model(false);
+        model.graph.as_mut().unwrap().input[0].r#type = Some(onnx::TypeProto {
+            value: Some(onnx::type_proto::Value::SequenceType(Box::default())),
+            ..Default::default()
+        });
+        std::fs::write(&path, model.encode_to_vec())?;
+        let limits = onnx_runtime_loader::OnnxLoadLimits::default();
+        for error in [
+            graph_port_contracts(&path, &limits).unwrap_err(),
+            decoder_graph_info_from_model_path(&path, &limits).unwrap_err(),
+        ] {
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(&path.display().to_string())
+                    && message.contains("graph input port 'scalar_input'")
+                    && message.contains("dense tensor contract"),
+                "{message}"
+            );
+            assert!(!message.contains("unknown rank"), "{message}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn selective_metadata_and_optional_planning_propagate_load_limits() -> anyhow::Result<()> {
@@ -1281,7 +1269,6 @@ mod metadata_hint_tests {
                     ],
                     ..Default::default()
                 }],
-                ..Default::default()
             }),
         };
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");

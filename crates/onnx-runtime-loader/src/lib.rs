@@ -46,6 +46,11 @@ use onnx_runtime_tracer::{Args, SpanGuard};
 
 use crate::graph_builder::{BuiltGraph, FunctionLoading};
 
+mod declared_ports;
+pub use declared_ports::{
+    DeclaredGraphPorts, DeclaredPort, declared_graph_ports, read_declared_graph_ports,
+};
+
 pub mod encoder;
 pub mod epcontext;
 pub mod function_inline;
