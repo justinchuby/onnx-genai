@@ -26,18 +26,22 @@ their Python packages or preloading their libraries. The default wheel has no
 ORT dependency; `ort` and `ort-cuda` extras supply explicit test/reference runs.
 
 The server embeds official Llama Chat 0.4.0 from
-[llama.cpp nightly b12887](https://github.com/ggml-org/llama.cpp/tree/e89795bf78b5642f851d208c18e80de01eabbc3a/ui/apps/chat)
-with a small patch connecting direct chat/control/replay fetches to upstream
+[llama.cpp nightly b12974](https://github.com/ggml-org/llama.cpp/tree/72a780e6a6b5e64aee96379f67765760003d7948/ui/apps/chat),
+built with upstream's `VITE_PUBLIC_AGENTIC=false` chat-only configuration and a
+small patch connecting direct chat/control/replay fetches to upstream
 `config.json` server routing. The official static server can host the same
 application separately; it forwards no inference. See the
-[deployment instructions](../scripts/llama_chat/README.md).
-The frontend and static route inventory reference b12887. Its 60 source
-registrations resolve to 55 distinct method/path contracts, unchanged from the
-previous audited source. The refresh includes upstream editor code-fence, SVG
-display and chat-tab shortcut changes. Detailed behavior
-citations below retain the source revisions where each implementation was
-reviewed; a refreshed route inventory does not itself prove complete behavioral
-parity. The patch and its hash are recorded with asset provenance.
+[deployment instructions](../scripts/llama_chat/README.md). Built-in tool discovery
+and execution remain external-harness responsibilities; tool-call wire/display
+support is a separate inference protocol contract.
+
+The static endpoint inventory independently remains pinned to b12887
+(`e89795bf78b5642f851d208c18e80de01eabbc3a`): its 60 source registrations resolve
+to 55 distinct method/path contracts. Refreshing the frontend does not update
+that route baseline or prove complete behavioral parity. Detailed behavior
+citations below retain the revisions where each implementation was reviewed;
+source-bound browser/runtime receipts establish only their executed cases.
+The patch, build configuration and hashes are recorded with asset provenance.
 
 Start `onnx-genai serve MODEL` and open `http://127.0.0.1:8080/`.
 Node/npm and network access are not needed to build the Rust server or use its UI.
