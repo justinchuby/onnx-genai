@@ -1,6 +1,6 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 //! Shared typed dense causal topology, independent of input container/name scheme.
-//! Current structural contract is causal RMS/full declared-pairing RoPE/SwiGLU.
+//! Current structural contract is causal RMS/full declared-pairing RoPE with explicit gated activation and embedding gain.
 use crate::{MobiusError, Result, graph_builder::GraphBuilder};
 use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Shape, WeightRef};
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,6 +78,12 @@ impl RotaryLayout {
         }
     }
 }
+/// Activation on the gate branch, before multiplication by the up projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatedActivation {
+    Silu,
+    GeluTanh,
+}
 /// Input to the validated constructor, not an executable capability.
 #[derive(Clone, Debug)]
 pub struct DenseLayerDefinition {
@@ -91,6 +97,8 @@ pub struct DenseLayerDefinition {
 }
 #[derive(Clone, Debug)]
 pub struct DenseDefinition {
+    pub embedding_gain: f32,
+    pub gated_activation: GatedActivation,
     pub hidden: usize,
     pub max_sequence_length: usize,
     pub declared_input_vocab: Option<usize>,
@@ -115,6 +123,8 @@ struct DenseLayer {
 /// Only resolve() constructs this private validated structural capability.
 #[derive(Clone, Debug)]
 pub struct ResolvedDenseModel {
+    embedding_gain: f32,
+    gated_activation: GatedActivation,
     hidden: usize,
     max_sequence_length: usize,
     input_vocab: usize,
@@ -178,6 +188,11 @@ pub fn resolve(
         "hidden/context",
         def.hidden > 0 && def.max_sequence_length > 0,
         "hidden width and context length must be positive",
+    )?;
+    require(
+        "embedding gain",
+        def.embedding_gain.is_finite() && def.embedding_gain > 0.,
+        "lookup gain must be finite and positive; it never changes the raw tied output weights",
     )?;
     require(
         "norm/rotary",
@@ -377,6 +392,8 @@ pub fn resolve(
         )?;
     }
     Ok(ResolvedDenseModel {
+        embedding_gain: def.embedding_gain,
+        gated_activation: def.gated_activation,
         hidden: def.hidden,
         max_sequence_length: def.max_sequence_length,
         input_vocab,
@@ -529,24 +546,31 @@ pub fn build(
         "graph node limit must be positive",
     )?;
     // One coarse numeric-scratch preflight before any rotary buffer is built.
-    let inline_bytes = config.layers.iter().try_fold(12usize, |total, layer| {
-        (layer.head_width / 2)
-            .checked_mul(4)
-            .and_then(|bytes| {
-                let shapes = if matches!(
-                    layer.weights.query_key_norm,
-                    QueryKeyNorm::PerHeadRms { .. }
-                ) {
-                    112
-                } else {
-                    0
-                };
-                bytes
-                    .checked_add(shapes)
-                    .and_then(|bytes| total.checked_add(bytes))
-            })
-            .ok_or_else(|| invalid("rotary constants", "numeric scratch size overflows"))
-    })?;
+    let inline_bytes = config.layers.iter().try_fold(
+        if config.embedding_gain == 1. {
+            12usize
+        } else {
+            16usize
+        },
+        |total, layer| {
+            (layer.head_width / 2)
+                .checked_mul(4)
+                .and_then(|bytes| {
+                    let shapes = if matches!(
+                        layer.weights.query_key_norm,
+                        QueryKeyNorm::PerHeadRms { .. }
+                    ) {
+                        112
+                    } else {
+                        0
+                    };
+                    bytes
+                        .checked_add(shapes)
+                        .and_then(|bytes| total.checked_add(bytes))
+                })
+                .ok_or_else(|| invalid("rotary constants", "numeric scratch size overflows"))
+        },
+    )?;
     require(
         "rotary constants",
         inline_bytes <= max_inline_bytes,
@@ -645,9 +669,32 @@ pub fn build(
     b.op(
         "Gather",
         &[&wref(config, &config.weights.embedding), "input_ids"],
-        &[("layer.0.input", DataType::Float32, hidden.clone())],
+        &[(
+            if config.embedding_gain == 1. {
+                "layer.0.input"
+            } else {
+                "embedding.lookup"
+            },
+            DataType::Float32,
+            hidden.clone(),
+        )],
         vec![("axis", Attribute::Int(0))],
     )?;
+    if config.embedding_gain != 1. {
+        b.constant(
+            "embedding.gain",
+            DataType::Float32,
+            vec![],
+            config.embedding_gain.to_le_bytes().to_vec(),
+        )?;
+        b.binary(
+            "Mul",
+            "embedding.lookup",
+            "embedding.gain",
+            "layer.0.input",
+            hidden.clone(),
+        )?;
+    }
     let mut cache_bindings = Vec::new();
     for (i, l) in config.layers.iter().enumerate() {
         let layer = format!("layer.{i}");
@@ -961,13 +1008,20 @@ pub fn build(
             )?;
         }
         let ffshape = vec![batch, tokens, l.feed_forward.into()];
+        let (activation, attributes) = match config.gated_activation {
+            GatedActivation::Silu => ("Swish", vec![]),
+            GatedActivation::GeluTanh => (
+                "Gelu",
+                vec![("approximate", Attribute::String(b"tanh".to_vec()))],
+            ),
+        };
         b.unary(
-            "Swish",
+            activation,
             &name("ffn.gate"),
             &name("ffn.activated"),
             DataType::Float32,
             ffshape.clone(),
-            vec![],
+            attributes,
         )?;
         b.binary(
             "Mul",
@@ -1071,6 +1125,8 @@ mod tests {
             down: projection(&mut tensors, "contract matrix", 16, 24),
         };
         DenseDefinition {
+            embedding_gain: 1.,
+            gated_activation: GatedActivation::Silu,
             hidden: 16,
             max_sequence_length: 64,
             declared_input_vocab: Some(13),

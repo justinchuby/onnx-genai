@@ -2,8 +2,8 @@
 //! GGUF dense-profile fact resolution and source-key to semantic-role binding.
 //! No graph operation construction lives in this input frontend.
 use crate::models::dense::{
-    self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights, LinearWeights,
-    QueryKeyNorm, ResolvedDenseModel, RotaryLayout, TensorBinding,
+    self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights, GatedActivation,
+    LinearWeights, QueryKeyNorm, ResolvedDenseModel, RotaryLayout, TensorBinding,
 };
 use crate::{MobiusError, Result};
 use onnx_runtime_ir::DataType;
@@ -140,6 +140,7 @@ pub(super) enum DenseProfile {
     Llama,
     Qwen2,
     Qwen3,
+    Gemma,
 }
 impl DenseProfile {
     fn namespace(self) -> &'static str {
@@ -147,12 +148,13 @@ impl DenseProfile {
             Self::Llama => "llama",
             Self::Qwen2 => "qwen2",
             Self::Qwen3 => "qwen3",
+            Self::Gemma => "gemma",
         }
     }
     fn rotary_layout(self) -> RotaryLayout {
         match self {
             Self::Llama => RotaryLayout::AdjacentPairs,
-            Self::Qwen2 | Self::Qwen3 => RotaryLayout::SplitHalves,
+            Self::Qwen2 | Self::Qwen3 | Self::Gemma => RotaryLayout::SplitHalves,
         }
     }
 }
@@ -295,7 +297,9 @@ pub(super) fn resolve_dense(
                         epsilon: number(index, &key("attention.layer_norm_rms_epsilon"), None)?
                             as f32,
                     },
-                    DenseProfile::Llama | DenseProfile::Qwen2 => QueryKeyNorm::None,
+                    DenseProfile::Llama | DenseProfile::Qwen2 | DenseProfile::Gemma => {
+                        QueryKeyNorm::None
+                    }
                 },
                 attention_norm: format!("{stem}.attn_norm.weight"),
                 feed_forward_norm: format!("{stem}.ffn_norm.weight"),
@@ -309,11 +313,12 @@ pub(super) fn resolve_dense(
             },
         });
     }
-    let output_stem = if tensors.contains_key("output.weight") {
-        "output"
-    } else {
-        "token_embd"
-    };
+    let output_stem =
+        if !matches!(profile, DenseProfile::Gemma) && tensors.contains_key("output.weight") {
+            "output"
+        } else {
+            "token_embd"
+        };
     let weights = DenseWeights {
         embedding: "token_embd.weight".into(),
         output_norm: "output_norm.weight".into(),
@@ -329,8 +334,26 @@ pub(super) fn resolve_dense(
             .contains_key("rope_freqs.weight")
             .then(|| "rope_freqs.weight".into()),
     };
+    if matches!(profile, DenseProfile::Gemma) {
+        require(
+            &key("attention.scale"),
+            number(index, &key("attention.scale"), Some(0.))? == 0.,
+            "this dense profile fixes attention to inverse square-root of actual head width; a custom scale needs its declared topology",
+        )?;
+    }
+    let hidden = scalar(index, &key("embedding_length"))?;
     let def = DenseDefinition {
-        hidden: scalar(index, &key("embedding_length"))?,
+        embedding_gain: if matches!(profile, DenseProfile::Gemma) {
+            (hidden as f32).sqrt()
+        } else {
+            1.
+        },
+        gated_activation: if matches!(profile, DenseProfile::Gemma) {
+            GatedActivation::GeluTanh
+        } else {
+            GatedActivation::Silu
+        },
+        hidden,
         max_sequence_length: scalar(index, &key("context_length"))?,
         declared_input_vocab: index
             .metadata
@@ -693,6 +716,84 @@ mod tests {
         );
         index.metadata.remove("qwen3.attention.logit_softcap");
         assert!(resolve_dense(&index, DenseProfile::Qwen3, DataType::Float32, 4, 64).is_ok());
+        Ok(())
+    }
+    #[test]
+    fn gemma_preserves_effective_norm_tied_raw_weights_and_explicit_gelu_gain() -> Result<()> {
+        let mut index = fixture(true, false);
+        index.metadata = BTreeMap::from([
+            ("general.architecture", M::String("gemma")),
+            ("gemma.block_count", M::Uint32(1)),
+            ("gemma.embedding_length", M::Uint32(16)),
+            ("gemma.context_length", M::Uint32(64)),
+            ("gemma.attention.head_count", M::Uint32(4)),
+            ("gemma.attention.head_count_kv", M::Uint32(2)),
+            ("gemma.attention.layer_norm_rms_epsilon", M::Float32(1e-5)),
+            ("gemma.rope.freq_base", M::Float32(10000.)),
+        ]);
+        let config = resolve_dense(&index, DenseProfile::Gemma, DataType::Float32, 4, 64)?;
+        let model = dense::build(&config, 1024, 4096)?;
+        assert_eq!(model.output_vocab, 13);
+        assert!(model.graph.nodes.values().any(|n| n.op_type == "Gelu"
+            && matches!(&n.attributes["approximate"], Attribute::String(v) if v == b"tanh")));
+        assert!(!model.graph.nodes.values().any(|n| n.op_type == "Swish"));
+        assert!(
+            model
+                .graph
+                .nodes
+                .values()
+                .filter(|n| n.op_type == "RotaryEmbedding")
+                .all(|n| matches!(n.attributes["interleaved"], Attribute::Int(0)))
+        );
+        assert_eq!(
+            model
+                .source_bindings
+                .iter()
+                .filter(|t| t.name == "token_embd.weight")
+                .count(),
+            1
+        );
+        assert!(
+            model
+                .source_bindings
+                .iter()
+                .any(|t| t.name == "output_norm.weight")
+        );
+        // A separate output is not the primary Gemma tied-head contract; do not silently ignore it.
+        let source = &index.tensors["token_embd.weight"];
+        let extra = GgufTensorMetadata {
+            storage: KeyedTensorMetadata {
+                dtype: source.storage.dtype,
+                shape: source.storage.shape.clone(),
+                offset: source.storage.offset,
+                bytes: source.storage.bytes,
+            },
+            packed_format: source.packed_format,
+            decoded_shape: source.decoded_shape.clone(),
+        };
+        index.tensors.insert("output.weight".into(), extra);
+        assert!(
+            resolve_dense(&index, DenseProfile::Gemma, DataType::Float32, 4, 64)
+                .unwrap_err()
+                .to_string()
+                .contains("output.weight")
+        );
+        index.tensors.remove("output.weight");
+        index
+            .metadata
+            .insert("gemma.attention.scale", M::Float32(0.5));
+        assert!(resolve_dense(&index, DenseProfile::Gemma, DataType::Float32, 4, 64).is_err());
+        index.metadata.remove("gemma.attention.scale");
+        index
+            .metadata
+            .insert("gemma.attention.sliding_window", M::Uint32(16));
+        assert!(resolve_dense(&index, DenseProfile::Gemma, DataType::Float32, 4, 64).is_err());
+        index.metadata.remove("gemma.attention.sliding_window");
+        assert!(resolve_dense(&index, DenseProfile::Gemma, DataType::Float32, 4, 64).is_ok());
+        index
+            .metadata
+            .insert("general.architecture", M::String("gemma2"));
+        assert!(resolve_dense(&index, DenseProfile::Gemma, DataType::Float32, 4, 64).is_err());
         Ok(())
     }
 }

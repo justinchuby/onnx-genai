@@ -163,6 +163,94 @@ mod oracle {
             ]);
             wire::container(&facts, &self.wire)
         }
+        pub fn gemma_bare_source() -> Self {
+            let mut fixture = Self::new(64, vec![8, 8]);
+            fixture.rotary_split_half = true;
+            fixture.embedding_gain = (fixture.hidden as f32).sqrt();
+            assert_eq!(fixture.embedding_gain, 8.);
+            fixture.gelu_tanh = true;
+            // Primary Gemma has no learned Q/K per-head norm or bias here.
+            assert!(!fixture.per_head_qk_norm);
+            fixture.weights.remove("output.weight");
+            fixture.wire.retain(|(name, ..)| name != "output.weight");
+            let raw_embedding = fixture.weights["token_embd.weight"].clone();
+            // GGUF converter already applied the original parameter +1.
+            // These values are actual effective scales, not pre-offset values.
+            for (name, values) in fixture
+                .weights
+                .iter_mut()
+                .filter(|(name, _)| name.ends_with("norm.weight"))
+            {
+                for (i, value) in values.iter_mut().enumerate() {
+                    *value = 0.65 + (i % 17) as f32 * 0.047;
+                }
+                fixture
+                    .wire
+                    .iter_mut()
+                    .find(|(key, ..)| key == name)
+                    .unwrap()
+                    .3 = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            }
+            assert_eq!(
+                fixture.weights["token_embd.weight"], raw_embedding,
+                "lookup gain must not scale the tied source table"
+            );
+            assert!(!fixture.weights.keys().any(|name| name.ends_with(".bias")));
+            fixture
+        }
+        pub fn gemma_bare_container(&self) -> Vec<u8> {
+            let tokenizer = serde_json::json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":6,"content":"[EOS]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"a":1,"b":2,"c":3,"d":4,"e":5,"[EOS]":6},"unk_token":"[UNK]"}}).to_string();
+            let mut facts = vec![("general.architecture".into(), 8, wire::string("gemma"))];
+            for (key, value) in [
+                ("gemma.vocab_size", self.vocab as u32),
+                ("gemma.block_count", self.head_dims.len() as u32),
+                ("gemma.embedding_length", self.hidden as u32),
+                ("gemma.context_length", 128),
+                ("gemma.feed_forward_length", 2 * self.hidden as u32),
+                ("gemma.attention.head_count", (self.hidden / 8) as u32),
+                ("gemma.attention.head_count_kv", 1),
+            ] {
+                facts.push((key.into(), 4, value.to_le_bytes().to_vec()));
+            }
+            facts.extend([
+                (
+                    "gemma.rope.freq_base".into(),
+                    6,
+                    10000f32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "gemma.attention.layer_norm_rms_epsilon".into(),
+                    6,
+                    0.00001f32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "tokenizer.huggingface.json".into(),
+                    8,
+                    wire::string(&tokenizer),
+                ),
+                (
+                    "tokenizer.ggml.eos_token_id".into(),
+                    4,
+                    6u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "tokenizer.ggml.bos_token_id".into(),
+                    4,
+                    0u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "tokenizer.ggml.seperator_token_id".into(),
+                    4,
+                    2u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "tokenizer.chat_template".into(),
+                    8,
+                    wire::string("{% for message in messages %}{{ message.content }}{% endfor %}"),
+                ),
+            ]);
+            wire::container(&facts, &self.wire)
+        }
     }
 }
 
@@ -582,6 +670,135 @@ fn qwen3_prepared_native_engine_readonly_no_disk_matches_prefill_decode_and_toke
 fn qwen3_prepared_native_owners_cancel_after_forward_and_retry_without_publication()
 -> anyhow::Result<()> {
     let (root, path, fixture) = qwen3_source()?;
+    let before = tree(root.path())?;
+    let config = config();
+    let prepared =
+        Engine::prepare_model_source(&path, &config, None, ModelLoadControl::uncancelled())?;
+    let mut primary = Engine::from_prepared(Arc::clone(&prepared), config.clone())?;
+    let mut other = Engine::from_prepared(Arc::clone(&prepared), config)?;
+    // Real public consumers retain one prepared capability. Private backing-ID
+    // witnesses belong to Engine unit tests; identical output is NOT such proof.
+    drop(prepared);
+    let prompt = [1, 3, 2];
+    let expected = greedy(&fixture, &prompt, 3);
+    let other_session = other.create_session()?;
+    let other_result = other.generate_in_session(other_session, request(&prompt, 3))?;
+    assert_eq!(other_result.token_ids.as_ref(), expected);
+    let session = primary.create_session()?;
+    let forwards = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&forwards);
+    let control = GenerationControl::new();
+    let cancel = control.clone();
+    let control = control.with_checkpoint(move |boundary| {
+        if boundary == GenerationBoundary::AfterDecoderForward {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }
+        if boundary == GenerationBoundary::BeforeSemanticCommit {
+            cancel.cancel();
+        }
+        Ok(())
+    });
+    let mut callbacks = 0;
+    let error = primary
+        .generate_in_session_with_control_callbacks(
+            session,
+            request(&prompt, 3),
+            control,
+            None,
+            Some(&mut |_| {
+                callbacks += 1;
+                Ok(())
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .chain()
+            .any(|cause| cause.is::<onnx_genai_engine::pipeline::GenerationCancelled>()),
+        "{error:#}"
+    );
+    assert!(
+        forwards.load(Ordering::SeqCst) > 0,
+        "cancellation must follow actual Native execution"
+    );
+    assert_eq!(callbacks, 0);
+    assert_eq!(primary.session_token_count(session)?, 0);
+    assert_eq!(
+        other.session_token_count(other_session)?,
+        prompt.len() + 3,
+        "one owner's cancellation cannot rewind another owner"
+    );
+    let retry = primary.generate_in_session(session, request(&prompt, 3))?;
+    assert_eq!(retry.token_ids.as_ref(), expected);
+    assert_eq!(tree(root.path())?, before);
+    Ok(())
+}
+
+fn gemma_source() -> anyhow::Result<(tempfile::TempDir, PathBuf, oracle::Fixture)> {
+    let root = tempfile::tempdir()?;
+    let fixture = oracle::Fixture::gemma_bare_source();
+    let path = root.path().join("original-container");
+    std::fs::write(&path, fixture.gemma_bare_container())?;
+    std::fs::write(
+        root.path().join("tokenizer_config.json"),
+        b"{invalid-sidecar",
+    )?;
+    Ok((root, path, fixture))
+}
+
+#[cfg(unix)]
+#[test]
+fn gemma_prepared_native_engine_readonly_no_disk_matches_prefill_decode_and_tokens()
+-> anyhow::Result<()> {
+    let (root, path, fixture) = gemma_source()?;
+    let before = tree(root.path())?;
+    let _readonly = ReadOnlySource::new(root.path())?;
+    let config = config();
+    let prepared =
+        Engine::prepare_model_source(&path, &config, None, ModelLoadControl::uncancelled())?;
+    let mut engine = Engine::from_prepared(prepared, config)?;
+    let prompt = [1, 3, 2];
+    let expected = fixture.reference(&[1, 3, 2], 1., DataType::Float32.to_onnx());
+    let native = engine
+        .native_decode_session_mut()
+        .context("explicit Native Engine owns decoder")?;
+    let scored = native.decode(&prompt, 0)?;
+    let actual = scored.iter().flatten().copied().collect::<Vec<_>>();
+    drop(scored);
+    near(&actual, &expected["logits"]);
+    let rows = actual.chunks_exact(fixture.vocab).collect::<Vec<_>>();
+    assert!(
+        rows.windows(2).any(|rows| rows[0] != rows[1]),
+        "fixture must actually produce input-dependent logits"
+    );
+    // A real cached step must use the prefill K/V and split-half rotary positions.
+    let expected_decode = fixture.reference(&[1, 3, 2, 5], 1., DataType::Float32.to_onnx());
+    let decoded = native.decode(&[5], prompt.len())?;
+    let actual_decode = decoded.iter().flatten().copied().collect::<Vec<_>>();
+    drop(decoded);
+    near(
+        &actual_decode,
+        &expected_decode["logits"][prompt.len() * fixture.vocab..],
+    );
+    native.reset()?;
+    let session = engine.create_session()?;
+    let mut text_request = request(&prompt, 3);
+    text_request.prompt = GeneratePrompt::Text("a c b".into());
+    let generated = engine.generate_in_session(session, text_request)?;
+    assert_eq!(generated.token_ids.as_ref(), greedy(&fixture, &prompt, 3));
+    assert_eq!(engine.session_token_count(session)?, prompt.len() + 3);
+    assert_eq!(
+        tree(root.path())?,
+        before,
+        "loading/generation must not publish ONNX, metadata, cache or edit the original source"
+    );
+    Ok(())
+}
+
+#[test]
+fn gemma_prepared_native_owners_cancel_after_forward_and_retry_without_publication()
+-> anyhow::Result<()> {
+    let (root, path, fixture) = gemma_source()?;
     let before = tree(root.path())?;
     let config = config();
     let prepared =

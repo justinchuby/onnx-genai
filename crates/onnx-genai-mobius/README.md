@@ -15,8 +15,11 @@ conversion does not copy model weights or emit an ONNX file.
 The current GGUF routes are bounded full-causal dense profiles: LLAMA uses full
 adjacent-pair RoPE; Qwen2 uses full split-half RoPE and actual optional Q/K/V
 bias tensors. Qwen3 adds actual per-head Q/K RMS normalization before full
-split-half RoPE. These profiles share RMSNorm/SwiGLU, split projections, GQA, per-layer
-geometry, tied output weights and declared F32/F16/BF16 KV storage.
+split-half RoPE. LLAMA/Qwen2/Qwen3 use SwiGLU. Gemma uses tanh GeGLU,
+converter-effective GGUF RMS scales directly (no second +1), exact sqrt(hidden)
+only on embedding lookup and the original unscaled embedding for tied logits.
+The profiles share explicit norm/gated-activation topology, split projections,
+GQA, per-layer geometry and declared F32/F16/BF16 KV storage.
 Packed weights retain their physical encoding for Native operators. Unsupported
 architecture, source fields and tensor semantics fail explicitly. Other GGUF architectures,
 mmproj components and additional input frontends remain work.
@@ -59,3 +62,11 @@ nonuniform norm scales and tied output. These cases keep KV in F32 so they
 measure weight storage independently of the KV dtype tests. They check original
 storage bytes and mappings as well as full logits, hidden states and cached K/V.
 This is small-fixture CPU evidence, not arbitrary real-weight/device parity.
+
+Gemma has independent full-output scalar/Q4 controls, a same-original-GGUF
+Python/NumPy golden and public Engine owner/cancellation/no-Disk tests. The
+[provenance](tests/fixtures/GEMMA_PROVENANCE.md) scopes the actual Python fixture
+to hidden64 (exact gain8). A separate hidden32 Native/IR control requires the
+unrounded sqrtf32 gain bits rather than Python's rounded5.66. This is not
+Python parity for non-square hidden widths or support for Gemma2/Gemma3 and
+other variants. Full architecture and mmproj coverage remain unfinished.

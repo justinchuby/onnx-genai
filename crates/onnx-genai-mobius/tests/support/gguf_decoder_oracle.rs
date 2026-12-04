@@ -9,6 +9,8 @@ pub struct Fixture {
     pub head_dims: Vec<usize>,
     /// Independent scalar pairing; existing callers retain adjacent pairs.
     pub rotary_split_half: bool,
+    pub embedding_gain: f32,
+    pub gelu_tanh: bool,
     /// Independent structural oracle switch. Existing callers have no Q/K norms.
     pub per_head_qk_norm: bool,
     pub weights: BTreeMap<String, Vec<f32>>,
@@ -24,6 +26,8 @@ impl Fixture {
             vocab,
             head_dims,
             rotary_split_half: false,
+            embedding_gain: 1.,
+            gelu_tanh: false,
             per_head_qk_norm: false,
             weights: BTreeMap::new(),
             wire: vec![],
@@ -106,7 +110,12 @@ impl Fixture {
         let h = self.hidden;
         let mut xs = ids
             .iter()
-            .map(|&id| self.weights["token_embd.weight"][id * h..(id + 1) * h].to_vec())
+            .map(|&id| {
+                self.weights["token_embd.weight"][id * h..(id + 1) * h]
+                    .iter()
+                    .map(|v| v * self.embedding_gain)
+                    .collect::<Vec<_>>()
+            })
             .collect::<Vec<_>>();
         let mut outputs = BTreeMap::new();
         for (layer, &d) in self.head_dims.iter().enumerate() {
@@ -204,7 +213,19 @@ impl Fixture {
                 let product = gate
                     .iter()
                     .zip(up)
-                    .map(|(&g, u)| g / (1.0 + (-g).exp()) * u)
+                    .map(|(&g, u)| {
+                        let activated = if self.gelu_tanh {
+                            0.5 * g
+                                * (1.
+                                    + (std::f32::consts::FRAC_2_PI.sqrt()
+                                        * g
+                                        * (1. + 0.044715 * g * g))
+                                        .tanh())
+                        } else {
+                            g / (1.0 + (-g).exp())
+                        };
+                        activated * u
+                    })
                     .collect::<Vec<_>>();
                 let down = self.linear(&product, &format!("{stem}.ffn_down.weight"), h);
                 xs[t] = residual.iter().zip(down).map(|(&a, b)| a + b).collect();
