@@ -368,6 +368,7 @@ mod tests {
         assert!(provider.stable_input_backing(&alias).is_none());
         assert!(
             CpuExecutionProvider::new()
+                .unwrap()
                 .stable_input_backing(&buffer)
                 .is_none()
         );

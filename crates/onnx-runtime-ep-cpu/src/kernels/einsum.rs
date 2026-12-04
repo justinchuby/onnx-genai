@@ -521,6 +521,7 @@ pub use concurrency_probe::{
 
 /// Shape-specialized CPU Einsum kernel.
 pub struct EinsumKernel {
+    backend: crate::backend::CpuBackend,
     plan: EinsumShapePlan,
     matmul: MatMulKernel,
     mode: EinsumExecutionMode,
@@ -536,14 +537,16 @@ pub struct EinsumKernel {
 
 /// Factory for [`EinsumKernel`].
 pub struct EinsumFactory {
+    backend: crate::backend::CpuBackend,
     resources: CpuMemoryResources,
     mode: Option<EinsumExecutionMode>,
     native_dtype_extensions: bool,
 }
 
 impl EinsumFactory {
-    pub fn new(resources: CpuMemoryResources) -> Self {
+    pub fn new(resources: CpuMemoryResources, backend: crate::backend::CpuBackend) -> Self {
         Self {
+            backend,
             resources,
             mode: None,
             native_dtype_extensions: true,
@@ -553,8 +556,10 @@ impl EinsumFactory {
     pub(crate) fn new_with_native_dtype_extensions(
         resources: CpuMemoryResources,
         native_dtype_extensions: bool,
+        backend: crate::backend::CpuBackend,
     ) -> Self {
         Self {
+            backend,
             resources,
             mode: None,
             native_dtype_extensions,
@@ -566,8 +571,13 @@ impl EinsumFactory {
     /// This avoids process-global environment mutation in conformance and
     /// benchmark adapters while keeping the ordinary provider configuration
     /// compatible with [`EINSUM_MODE_ENV`].
-    pub fn with_execution_mode(resources: CpuMemoryResources, mode: EinsumExecutionMode) -> Self {
+    pub fn with_execution_mode(
+        resources: CpuMemoryResources,
+        mode: EinsumExecutionMode,
+        backend: crate::backend::CpuBackend,
+    ) -> Self {
         Self {
+            backend,
             resources,
             mode: Some(mode),
             native_dtype_extensions: true,
@@ -577,7 +587,10 @@ impl EinsumFactory {
 
 impl Default for EinsumFactory {
     fn default() -> Self {
-        Self::new(CpuMemoryResources::default())
+        Self::new(
+            CpuMemoryResources::default(),
+            crate::backend::CpuBackend::detect(),
+        )
     }
 }
 
@@ -615,10 +628,11 @@ impl KernelFactory for EinsumFactory {
         };
         Ok(Box::new(EinsumKernel::new(
             plan,
-            MatMulKernel::new(self.resources.clone(), None),
+            MatMulKernel::new(self.resources.clone(), None, self.backend),
             mode,
             &input_shape_refs,
             flops,
+            self.backend,
         )?))
     }
 }
@@ -977,6 +991,7 @@ impl EinsumKernel {
         mode: EinsumExecutionMode,
         input_shapes: &[&[usize]],
         flops: Option<u64>,
+        backend: crate::backend::CpuBackend,
     ) -> Result<Self> {
         let output_shape = plan
             .resolve_concrete_output_shape(input_shapes)
@@ -996,6 +1011,7 @@ impl EinsumKernel {
             }
         });
         Ok(Self {
+            backend,
             plan,
             matmul,
             mode,
@@ -1921,7 +1937,7 @@ impl EinsumKernel {
         OperationPlan::f32_shapes(
             &[geometry.m(), geometry.k()],
             &[geometry.k(), geometry.n()],
-            crate::backend::CpuBackend::auto_detect(),
+            self.backend,
         )
     }
     fn execute_gemm(
@@ -3344,10 +3360,12 @@ mod tests {
                 MatMulKernel::new(
                     CpuMemoryResources::default().with_cache_retention(cache_retention),
                     None,
+                    crate::backend::CpuBackend::from_env().unwrap(),
                 ),
                 mode,
                 &input_shape_refs,
                 None,
+                crate::backend::CpuBackend::from_env().unwrap(),
             )
             .unwrap(),
         )
@@ -3369,9 +3387,13 @@ mod tests {
             "equation".into(),
             Attribute::String(equation.as_bytes().to_vec()),
         );
-        EinsumFactory::with_execution_mode(CpuMemoryResources::default(), mode)
-            .create(&node, shapes)
-            .unwrap()
+        EinsumFactory::with_execution_mode(
+            CpuMemoryResources::default(),
+            mode,
+            crate::backend::CpuBackend::from_env().unwrap(),
+        )
+        .create(&node, shapes)
+        .unwrap()
     }
 
     fn route(kernel: &dyn Kernel) -> u8 {
@@ -3796,9 +3818,10 @@ mod tests {
         assert!(books.claims() > 0);
         assert_eq!(books.used(Tier::Host), 0);
         let state = kernel.shareable_constant_state().unwrap();
-        let mut wrong_flags = EinsumFactory::new(resources)
-            .create(&node, &[vec![2, 3], vec![2, 3]])
-            .unwrap();
+        let mut wrong_flags =
+            EinsumFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap())
+                .create(&node, &[vec![2, 3], vec![2, 3]])
+                .unwrap();
         wrong_flags.set_constant_inputs(&[true, false]);
         assert!(
             wrong_flags
@@ -3810,9 +3833,10 @@ mod tests {
         let foreign =
             CpuMemoryResources::new(books.weight_memory(HolderId::new(14)), Default::default())
                 .unwrap();
-        let mut foreign = EinsumFactory::new(foreign)
-            .create(&node, &[vec![2, 3], vec![2, 3]])
-            .unwrap();
+        let mut foreign =
+            EinsumFactory::new(foreign, crate::backend::CpuBackend::from_env().unwrap())
+                .create(&node, &[vec![2, 3], vec![2, 3]])
+                .unwrap();
         foreign.set_constant_inputs(&[false, true]);
         let error = foreign
             .adopt_shareable_constant_state(state)
@@ -4230,7 +4254,7 @@ mod tests {
             (EinsumRoute::MatMulDirect.telemetry_index() + 1) as u8
         );
         let phase =
-            OperationPlan::f32_shapes(&[2, 3], &[3, 2], crate::backend::CpuBackend::auto_detect())
+            OperationPlan::f32_shapes(&[2, 3], &[3, 2], crate::backend::CpuBackend::detect())
                 .unwrap();
         assert_eq!(
             benchmark_last_workspace_bytes(&*kernel),
@@ -4541,7 +4565,7 @@ mod tests {
 
     #[test]
     fn provider_placement_reaches_native_einsum_dtypes() {
-        let provider = crate::CpuExecutionProvider::new();
+        let provider = crate::CpuExecutionProvider::new().unwrap();
 
         for dtype in [DataType::Float32, DataType::Float16] {
             let frozen = einsum_graph(dtype);
@@ -4606,7 +4630,7 @@ mod tests {
 
     #[test]
     fn mixed_case_implicit_equation_reaches_cpu_placement_and_executes() {
-        let provider = crate::CpuExecutionProvider::new();
+        let provider = crate::CpuExecutionProvider::new().unwrap();
         let frozen = einsum_graph_with_equation(DataType::Float32, "Za,aB", &[2, 2]);
         let view = frozen.view();
         let node_index = view.nodes().next().expect("one Einsum node");
@@ -4653,7 +4677,7 @@ mod tests {
         let dtypes = [DataType::Float32; 3];
         assert!(unsupported_reason_for_opset(&node, 12, &shapes, &dtypes).is_none());
 
-        let provider = crate::CpuExecutionProvider::new();
+        let provider = crate::CpuExecutionProvider::new().unwrap();
         let support = provider.supports_op(
             &node,
             12,
@@ -4707,6 +4731,7 @@ mod tests {
         let kernel = EinsumFactory::with_execution_mode(
             CpuMemoryResources::default(),
             EinsumExecutionMode::Optimized,
+            crate::backend::CpuBackend::from_env().unwrap(),
         )
         .create(&large, &vec![vec![1]; arity])
         .expect("planner fallback compiles");

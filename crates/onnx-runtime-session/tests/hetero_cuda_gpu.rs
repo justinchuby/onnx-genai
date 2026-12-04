@@ -239,7 +239,7 @@ fn cuda_cpu_cuda_chain_executes_on_both_real_providers() {
     let mut cuda = CudaExecutionProvider::new(0).expect("CUDA device 0");
     cuda.initialize(&EpConfig::default())
         .expect("initialize CUDA");
-    let mut cpu = CpuExecutionProvider::new();
+    let mut cpu = CpuExecutionProvider::new().unwrap();
     cpu.initialize(&EpConfig::default())
         .expect("initialize CPU");
     let providers = vec![

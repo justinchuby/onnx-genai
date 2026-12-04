@@ -141,7 +141,7 @@ impl Backing {
 
 #[test]
 fn admitted_native_snapshots_keep_float_borrows_and_replace_payload_allocations() {
-    let provider = CpuExecutionProvider::new();
+    let provider = CpuExecutionProvider::new().unwrap();
     let (m, s, e, n, k) = (4, 8, 4, 64, 64);
     let threshold = 256;
     let node = Node::new(NodeId(0), "GroupedMatMul", vec![], vec![]);

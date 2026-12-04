@@ -7,7 +7,7 @@
 //! The crate is intentionally thin: construct the EP, derive kernel-registry
 //! entries from the real CPU registry, and export via the C ABI.
 
-use onnx_runtime_ep_cpu::{CpuExecutionProvider, build_cpu_registry_with_descriptors};
+use onnx_runtime_ep_cpu::{CpuBackend, CpuExecutionProvider};
 use onnx_runtime_ep_plugin::ep::KernelRegistryEntry;
 
 // Attribute this library's allocations to whichever dispatch phase is open.
@@ -29,8 +29,9 @@ static PROBE_ALLOC: onnx_runtime_ep_plugin::dispatch_probe::CountingAllocator<st
 /// implementation via `supported_dtypes_for_op` — fail closed (f32-only for
 /// unknown ops). f16/bf16 are advertised only for ops whose kernels genuinely
 /// handle them (Add, Sub, Mul, MatMul, etc.).
-fn build_kernel_registry_entries() -> Vec<KernelRegistryEntry> {
-    let (_registry, descriptors) = build_cpu_registry_with_descriptors();
+fn build_kernel_registry_entries(backend: CpuBackend) -> Vec<KernelRegistryEntry> {
+    let (_registry, descriptors) =
+        onnx_runtime_ep_cpu::kernels::build_cpu_registry_with_descriptors_and_backend(backend);
     descriptors
         .into_iter()
         // The plugin ABI exposes only fixed-width raw tensor buffers. Native
@@ -64,7 +65,7 @@ fn build_kernel_registry_entries() -> Vec<KernelRegistryEntry> {
 fn cast_keeps_shipped_ort_descriptors() {
     use onnx_runtime_ir::DataType::*;
 
-    let entries = build_kernel_registry_entries();
+    let entries = build_kernel_registry_entries(CpuBackend::detect());
     let mut ranges = Vec::new();
     for entry in entries
         .iter()
@@ -96,11 +97,11 @@ fn cast_keeps_shipped_ort_descriptors() {
 fn ort_mod_keeps_one_unbounded_legacy_entry() {
     use onnx_runtime_ir::DataType::*;
 
-    let entries = build_kernel_registry_entries();
+    let entries = build_kernel_registry_entries(CpuBackend::detect());
     let mut entries = entries.iter().filter(|entry| entry.op_type == "Mod");
     let entry = entries.next().unwrap();
     assert!(entries.next().is_none());
-    let native = CpuExecutionProvider::new();
+    let native = CpuExecutionProvider::new().unwrap();
     let native = native.registry();
     let mut native_ranges: Vec<_> = native
         .keys()
@@ -127,7 +128,7 @@ fn ort_mod_keeps_one_unbounded_legacy_entry() {
 #[test]
 fn private_block_descriptors_keep_packed_bytes_out_of_float_slots() {
     use onnx_runtime_ir::DataType;
-    let entries = build_kernel_registry_entries();
+    let entries = build_kernel_registry_entries(CpuBackend::detect());
     for (op, slots) in [
         ("BlockQuantizedMatMul", &[1usize][..]),
         ("BlockQuantizedMoE", &[2usize, 4, 6][..]),
@@ -250,17 +251,54 @@ pub unsafe extern "C" fn CreateEpFactories(
         // Before any kernel can query the pool: this is the first call ONNX
         // Runtime makes into the library.
         disable_persistent_decode_pool();
-        let entries = build_kernel_registry_entries();
+        let backend = match CpuBackend::from_env() {
+            Ok(backend) => backend,
+            Err(error) => {
+                if !out_num_raw.is_null() {
+                    unsafe { *out_num_raw = 0 };
+                }
+                // This is before generic factory initialization: the plugin's
+                // cached host API does not exist yet. Allocate the failure using
+                // the caller's stable v1 API without caching or pinning this plugin.
+                let message = std::ffi::CString::new(
+                    format!("CreateEpFactories: invalid CPU backend configuration: {error}")
+                        .replace('\0', "\\0"),
+                )
+                .expect("NUL bytes were escaped");
+                let api = if api_base.is_null() {
+                    std::ptr::null()
+                } else {
+                    unsafe { (*api_base).GetApi }
+                        .map_or(std::ptr::null(), |get_api| unsafe { get_api(1) })
+                };
+                return if api.is_null() {
+                    std::ptr::null_mut()
+                } else if let Some(create_status) = unsafe { (*api).CreateStatus } {
+                    unsafe {
+                        create_status(
+                            onnx_runtime_ep_plugin::onnx_genai_ort_sys::ORT_INVALID_ARGUMENT,
+                            message.as_ptr(),
+                        )
+                    }
+                } else {
+                    std::ptr::null_mut()
+                };
+            }
+        };
+        let entries = build_kernel_registry_entries(backend);
         let status = unsafe {
             onnx_runtime_ep_plugin::factory::create_ep_factories_with_registry(
                 api_base,
                 out_factories_raw,
                 max_factories,
                 out_num_raw,
-                || {
-                    Box::new(CpuExecutionProvider::for_ort_plugin().with_graph_compiler(
-                        std::sync::Arc::new(onnx_runtime_session::NativeGraphCompiler::default()),
-                    ))
+                move || {
+                    Box::new(
+                        CpuExecutionProvider::for_ort_plugin_with_backend(backend)
+                            .with_graph_compiler(std::sync::Arc::new(
+                                onnx_runtime_session::NativeGraphCompiler::default(),
+                            )),
+                    )
                 },
                 entries,
             )
@@ -505,7 +543,7 @@ mod tests {
 
     #[test]
     fn causal_conv_factory_advertises_only_legacy_schemas() {
-        let mut entries = super::build_kernel_registry_entries();
+        let mut entries = super::build_kernel_registry_entries(super::CpuBackend::detect());
         onnx_runtime_ep_plugin::factory::apply_operator_exclusions(
             &mut entries,
             onnx_runtime_ep_plugin::ep::SHIPPED_ORT_EXCLUSIONS,

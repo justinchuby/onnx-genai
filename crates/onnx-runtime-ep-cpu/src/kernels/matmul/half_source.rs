@@ -177,7 +177,7 @@ mod tests {
                                 );
                             }
                             inputs[slot].data = DevicePtr(origin.cast());
-                            for backend in [CpuBackend::Generic, CpuBackend::auto_detect()] {
+                            for backend in [CpuBackend::Generic, CpuBackend::from_env().unwrap()] {
                                 let mut kernel = MatMulKernel::default();
                                 kernel.set_constant_inputs(&[constant, constant]);
                                 for _ in 0..2 {
@@ -220,7 +220,7 @@ mod tests {
                     let mut inputs = [a.view(), b.view()];
                     inputs[slot].device = DeviceId::cuda(0);
                     inputs[slot].data = DevicePtr(4usize as *const std::ffi::c_void);
-                    for backend in [CpuBackend::Generic, CpuBackend::auto_detect()] {
+                    for backend in [CpuBackend::Generic, CpuBackend::from_env().unwrap()] {
                         let mut kernel = MatMulKernel::default();
                         kernel.set_constant_inputs(&[true, true]);
                         let mut output = Owned::f32(&[m, 2], &vec![93.; m * 2]);

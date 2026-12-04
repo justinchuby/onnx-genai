@@ -28,23 +28,35 @@ use crate::dtype::{round_projection_boundary, to_dense_f32_widen};
 /// f32 `Relu(MatMul(A, B) + bias)` kernel with initializer-only prepacking.
 #[derive(Default)]
 pub struct FusedGemmKernel {
+    backend: crate::backend::CpuBackend,
     prepack: MatMulPrepack,
+}
+
+impl FusedGemmKernel {
+    pub fn new(resources: crate::CpuMemoryResources, backend: crate::backend::CpuBackend) -> Self {
+        Self {
+            prepack: MatMulPrepack::new(resources),
+            backend,
+        }
+    }
 }
 
 /// Factory for [`FusedGemmKernel`] (no attributes).
 #[derive(Default)]
 pub struct FusedGemmFactory {
+    backend: crate::backend::CpuBackend,
     resources: crate::CpuMemoryResources,
 }
 impl FusedGemmFactory {
-    pub fn new(resources: crate::CpuMemoryResources) -> Self {
-        Self { resources }
+    pub fn new(resources: crate::CpuMemoryResources, backend: crate::backend::CpuBackend) -> Self {
+        Self { backend, resources }
     }
 }
 
 impl KernelFactory for FusedGemmFactory {
     fn create(&self, _node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(FusedGemmKernel {
+            backend: self.backend,
             prepack: MatMulPrepack::new(self.resources.clone()),
         }))
     }
@@ -118,7 +130,7 @@ impl FusedGemmKernel {
             &inputs[0],
             &inputs[1],
             &geom,
-            crate::backend::CpuBackend::auto_detect(),
+            self.backend,
             DecodeRoutes::None,
             false,
             false,
@@ -144,7 +156,14 @@ impl FusedGemmKernel {
         // SAFETY: this operation always stages before publishing actual Y.
         unsafe {
             result.with_output("FusedGemm", &mut outputs[0], |out, execution| {
-                matmul_projection_into(&inputs[0], &inputs[1], &self.prepack, out, execution)?;
+                matmul_projection_into(
+                    &inputs[0],
+                    &inputs[1],
+                    &self.prepack,
+                    out,
+                    execution,
+                    self.backend,
+                )?;
                 round_projection_boundary(out, inputs, dtype);
                 let bias = to_dense_f32_widen("FusedGemm", &inputs[2])?;
                 broadcast_apply(&bias, inputs[2].shape, &out_shape, |i, v| out[i] += v)?;

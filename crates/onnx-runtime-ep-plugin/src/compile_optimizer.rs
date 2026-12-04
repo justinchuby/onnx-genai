@@ -337,7 +337,7 @@ mod tests {
         }
         let tensor = TensorData::from_raw(DataType::Float32, vec![3], vec![0; 12]);
         let metadata = HashMap::from([("x".into(), Arc::new(tensor))]);
-        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
+        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
         let optimized = optimize(&graph, &metadata, &provider, &[], &[]).unwrap();
         assert!(matches!(optimized, Cow::Borrowed(_)));
         assert!(optimized.initializers.is_empty());
@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn provider_passes_fuse_inside_the_committed_boundary() {
         let graph = silu_graph(false);
-        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
+        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
         let optimized = optimize(&graph, &HashMap::new(), &provider, &[], &[]).unwrap();
         assert_eq!(graph.num_nodes(), 2, "the original partition is immutable");
         assert_eq!(optimized.num_nodes(), 1);
@@ -418,7 +418,7 @@ mod tests {
             .insert("epsilon".into(), onnx_runtime_ir::Attribute::Float(0.));
         graph.insert_node(bn);
         graph.add_output(y);
-        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
+        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
         let optimized = optimize(&graph, &HashMap::new(), &provider, &[], &[]).unwrap();
         assert_eq!(optimized.num_nodes(), 1);
         assert_eq!(optimized.outputs, [y]);
@@ -490,7 +490,7 @@ mod tests {
             [None, Some(Format::Q4_0)],
         ] {
             let fixture = onnx_runtime_ort_testkit::routed_moe::fixture_banks(2, 32, 32, formats);
-            let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
+            let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
             let optimized = optimize(&fixture.graph, &HashMap::new(), &provider, &[], &[]).unwrap();
             assert_eq!(
                 optimized.num_nodes(),
@@ -524,7 +524,7 @@ mod tests {
             32,
             [Some(onnx_runtime_ir::dequantize_packed::Format::Q4_0); 2],
         );
-        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
+        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
         static EXCLUSIONS: &[ep::OperatorExclusion] = &[ep::OperatorExclusion {
             domain: "",
             op_type: "TopK",
@@ -562,7 +562,7 @@ mod tests {
     #[test]
     fn externally_visible_intermediates_remain_available() {
         let graph = silu_graph(true);
-        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
+        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
         let optimized = optimize(&graph, &HashMap::new(), &provider, &[], &[]).unwrap();
         assert_eq!(optimized.num_nodes(), 2);
         assert_eq!(optimized.outputs, graph.outputs);
@@ -571,7 +571,7 @@ mod tests {
     #[test]
     fn admission_rejects_boundary_and_kernel_changes_but_allows_new_weights() {
         let graph = silu_graph(false);
-        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
+        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
         let mut candidate = graph.clone();
         candidate.inputs.reverse();
         assert!(

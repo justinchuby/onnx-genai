@@ -93,9 +93,15 @@ fn reference(a: &Tensor, b: &Tensor, m: usize, k: usize, n: usize) -> Vec<f32> {
     let a32 = Tensor::floats(FloatDType::F32, &[m, k], &a.to_f32());
     let b32 = Tensor::floats(FloatDType::F32, &[k, n], &b.to_f32());
     let mut out = Tensor::zeros(FloatDType::F32, &[m, n]);
-    build_kernel(&CpuExecutionProvider::new(), FloatDType::F32, m, k, n)
-        .execute(&[a32.view(), b32.view()], &mut [out.view_mut()])
-        .expect("reference execute");
+    build_kernel(
+        &CpuExecutionProvider::new().unwrap(),
+        FloatDType::F32,
+        m,
+        k,
+        n,
+    )
+    .execute(&[a32.view(), b32.view()], &mut [out.view_mut()])
+    .expect("reference execute");
     out.to_f32()
 }
 
@@ -159,7 +165,7 @@ fn main() {
                 let cold = median(
                     (0..3)
                         .map(|_| {
-                            let provider = CpuExecutionProvider::new();
+                            let provider = CpuExecutionProvider::new().unwrap();
                             let kernel = build_kernel(&provider, dtype, m, k, n);
                             // Prepare fixed scratch outside timing; execute below still live-refines.
                             let mut kernel =
@@ -173,7 +179,7 @@ fn main() {
                         .collect(),
                 );
 
-                let provider = CpuExecutionProvider::new();
+                let provider = CpuExecutionProvider::new().unwrap();
                 let kernel = build_kernel(&provider, dtype, m, k, n);
                 // Prepare fixed scratch outside timing; execute below still live-refines.
                 let mut kernel = PreparedKernel::new(&provider, kernel, &ins, &[out.view_mut()]);

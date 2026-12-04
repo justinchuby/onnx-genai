@@ -547,10 +547,19 @@ fn prefill_workspace_and_retained_weights_compete_in_the_same_governed_budget() 
             let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
             let resources = CpuMemoryResources::new(
                 books.weight_memory(HolderId::new(13)),
-                crate::CpuWeightCacheLimits { dense_bytes: 320, expert_bytes: 0 },
-            ).unwrap().with_workspace_pool(pool.clone()).unwrap();
-            let provider = crate::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
-            let mut kernel = provider.get_kernel(&governed_dense_node(16, 5, 4, 16), &[vec![3, 16]], 1).unwrap();
+                crate::CpuWeightCacheLimits {
+                    dense_bytes: 320,
+                    expert_bytes: 0,
+                },
+            )
+            .unwrap()
+            .with_workspace_pool(pool.clone())
+            .unwrap();
+            let provider =
+                crate::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
+            let mut kernel = provider
+                .get_kernel(&governed_dense_node(16, 5, 4, 16), &[vec![3, 16]], 1)
+                .unwrap();
             kernel.set_constant_inputs(&[false, true, true, false, true]);
             let packed = Owned::u8(&[5, 1, 8], &[0x99; 40]);
             let scales = Owned::f32(&[5, 1], &[1.; 5]);
@@ -564,33 +573,90 @@ fn prefill_workspace_and_retained_weights_compete_in_the_same_governed_budget() 
                 let value = if iteration % 2 == 0 { 0.5 } else { 1. };
                 activation.fill(value);
                 let inputs = [
-                    TensorView::new(DevicePtr(activation.as_ptr().cast()), DataType::Float32, &[3, 16], &[16, 1], DeviceId::cpu()),
-                    packed.view(), scales.view(), TensorView::absent(DataType::Uint8), groups.view(),
+                    TensorView::new(
+                        DevicePtr(activation.as_ptr().cast()),
+                        DataType::Float32,
+                        &[3, 16],
+                        &[16, 1],
+                        DeviceId::cpu(),
+                    ),
+                    packed.view(),
+                    scales.view(),
+                    TensorView::absent(DataType::Uint8),
+                    groups.view(),
                 ];
-                let req = request(kernel.as_ref().as_any().downcast_ref::<MatMulNBitsKernel>().unwrap(), &inputs, &output.view_mut());
+                let req = request(
+                    kernel
+                        .as_ref()
+                        .as_any()
+                        .downcast_ref::<MatMulNBitsKernel>()
+                        .unwrap(),
+                    &inputs,
+                    &output.view_mut(),
+                );
                 assert_eq!(req.capacity.minimum(), phase_bytes);
-                let mut allocation = provider.allocate_workspace(req.capacity, req.alignment, req.role()).unwrap();
+                let mut allocation = provider
+                    .allocate_workspace(req.capacity, req.alignment, req.role())
+                    .unwrap();
                 let identity = allocation.managed_owner().unwrap().identity();
-                if let Some(owner) = owner { assert_eq!(identity, owner); } else { owner = Some(identity); }
-                unsafe { std::ptr::write_bytes(allocation.as_mut_ptr(), 0xab, phase_bytes as usize); }
-                let view = WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
-                kernel.execute_in_context(&inputs, &mut [output.view_mut()], onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(view), None)).unwrap();
+                if let Some(owner) = owner {
+                    assert_eq!(identity, owner);
+                } else {
+                    owner = Some(identity);
+                }
+                unsafe {
+                    std::ptr::write_bytes(allocation.as_mut_ptr(), 0xab, phase_bytes as usize);
+                }
+                let view =
+                    WorkspaceView::new(DevicePtrMut(allocation.as_mut_ptr()), allocation.len());
+                kernel
+                    .execute_in_context(
+                        &inputs,
+                        &mut [output.view_mut()],
+                        onnx_runtime_ep_api::resources::KernelExecutionContext::new(
+                            Some(view),
+                            None,
+                        ),
+                    )
+                    .unwrap();
                 assert_eq!(output.to_f32(), vec![16. * value; 15]);
-                retained = kernel.as_any().downcast_ref::<MatMulNBitsKernel>().unwrap().dense_weights.stats().1;
+                retained = kernel
+                    .as_any()
+                    .downcast_ref::<MatMulNBitsKernel>()
+                    .unwrap()
+                    .dense_weights
+                    .stats()
+                    .1;
                 if retained > 0 && iteration > 0 {
-                    let bytes = unsafe { std::slice::from_raw_parts(allocation.as_mut_ptr().cast::<u8>(), phase_bytes as usize) };
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            allocation.as_mut_ptr().cast::<u8>(),
+                            phase_bytes as usize,
+                        )
+                    };
                     assert!(bytes.iter().all(|&v| v == 0xab));
                 }
                 provider.deallocate_workspace(allocation).unwrap();
                 let issuer = (books.claims(), books.releases());
                 if retained > 0 {
-                    if let Some(cold) = cold_issuer { assert_eq!(issuer, cold); } else { cold_issuer = Some(issuer); }
+                    if let Some(cold) = cold_issuer {
+                        assert_eq!(issuer, cold);
+                    } else {
+                        cold_issuer = Some(issuer);
+                    }
                 }
                 assert_eq!(books.used(Tier::Host), phase_bytes + retained as u64);
                 assert!(books.used(Tier::Host) <= phase_bytes + weight_room);
             }
-            if weight_room == 0 { assert_eq!(retained, 0); }
-            if weight_room > 0 && crate::kernels::matmul::NtGemm::resolve(crate::backend::CpuBackend::auto_detect()).is_some() {
+            if weight_room == 0 {
+                assert_eq!(retained, 0);
+            }
+            if weight_room > 0
+                && crate::kernels::matmul::NtGemm::resolve(
+                    crate::backend::CpuBackend::from_env().unwrap(),
+                )
+                .is_some()
+            {
                 assert_eq!(retained, 320);
             }
             drop(kernel);
@@ -627,7 +693,7 @@ fn grouped_two_bit_prefill_reaches_the_funded_dense_nn_fallback() {
     }
     let _probe = lock_dispatch_probe();
     assert_eq!(
-        crate::backend::CpuBackend::auto_detect(),
+        crate::backend::CpuBackend::from_env().unwrap(),
         crate::backend::CpuBackend::Generic
     );
     let mut kernel = test_kernel(16, 3, 16);
@@ -752,8 +818,8 @@ fn assert_optional_dense_capacity_baseline(n: usize, k: usize, stage_activation:
             let mut output = Owned::zeros_f32(&[2, n]);
             let plan = FloatingWorkspace::new(&kernel, &inputs, &output.view_mut()).unwrap();
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            let native =
-                crate::backend::CpuBackend::auto_detect() == crate::backend::CpuBackend::SimdX86;
+            let native = crate::backend::CpuBackend::from_env().unwrap()
+                == crate::backend::CpuBackend::SimdX86;
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
             let native = false;
             if native || std::alloc::Layout::array::<f32>(k * n).is_err() {

@@ -147,7 +147,11 @@ fn run_cases() {
     let a = Owned::f32(&[2, 1, 3, 17], &[1.; 102]);
     let b = Owned::f32(&[1, 4, 17, 9], &[1.; 612]);
     let bias = Owned::f32(&[9], &[2.; 9]);
-    let matmul = MatMulKernel::new(Default::default(), None);
+    let matmul = MatMulKernel::new(
+        Default::default(),
+        None,
+        crate::backend::CpuBackend::from_env().unwrap(),
+    );
     for dtype in [DataType::Float32, DataType::Float16] {
         tiers(
             &matmul,
@@ -158,7 +162,10 @@ fn run_cases() {
             true,
         );
         tiers(
-            &FusedMatMulBiasKernel::default(),
+            &FusedMatMulBiasKernel::new(
+                Default::default(),
+                crate::backend::CpuBackend::from_env().unwrap(),
+            ),
             &[a.view(), b.view(), bias.view()],
             &[2, 4, 3, 9],
             dtype,
@@ -166,7 +173,10 @@ fn run_cases() {
             true,
         );
         tiers(
-            &FusedGemmKernel::default(),
+            &FusedGemmKernel::new(
+                Default::default(),
+                crate::backend::CpuBackend::from_env().unwrap(),
+            ),
             &[a.view(), b.view(), bias.view()],
             &[2, 4, 3, 9],
             dtype,
@@ -182,9 +192,12 @@ fn run_cases() {
             "equation".into(),
             Attribute::String(equation.as_bytes().to_vec()),
         );
-        let kernel = EinsumFactory::default()
-            .create(&node, &[vec![3, 17], vec![17, 9]])
-            .unwrap();
+        let kernel = EinsumFactory::new(
+            Default::default(),
+            crate::backend::CpuBackend::from_env().unwrap(),
+        )
+        .create(&node, &[vec![3, 17], vec![17, 9]])
+        .unwrap();
         let shape = if equation.ends_with("ji") {
             [9, 3]
         } else {
@@ -205,9 +218,12 @@ fn run_cases() {
         "equation".into(),
         Attribute::String(b"abxy,xycd->dcab".to_vec()),
     );
-    let kernel = EinsumFactory::default()
-        .create(&node, &[vec![3, 1, 3, 17], vec![3, 17, 3, 3]])
-        .unwrap();
+    let kernel = EinsumFactory::new(
+        Default::default(),
+        crate::backend::CpuBackend::from_env().unwrap(),
+    )
+    .create(&node, &[vec![3, 1, 3, 17], vec![3, 17, 3, 3]])
+    .unwrap();
     let left = Owned::f32(&[3, 1, 3, 17], &[1.; 153]);
     let right = Owned::f32(&[3, 17, 3, 3], &[1.; 459]);
     tiers(
@@ -230,7 +246,9 @@ fn run_cases() {
             .insert("scale".into(), Attribute::Float(0.5));
         node.attributes
             .insert("k_transposed".into(), Attribute::Int(1));
-        let kernel = FusedAttentionFactory.create(&node, &[]).unwrap();
+        let kernel = FusedAttentionFactory::new(crate::backend::CpuBackend::from_env().unwrap())
+            .create(&node, &[])
+            .unwrap();
         tiers(
             &*kernel,
             &[q.view(), kt.view(), v.view()],
@@ -250,7 +268,9 @@ fn run_cases() {
         .insert("scale".into(), Attribute::Float(0.5));
     node.attributes
         .insert("k_transposed".into(), Attribute::Int(1));
-    let kernel = FusedAttentionFactory.create(&node, &[]).unwrap();
+    let kernel = FusedAttentionFactory::new(crate::backend::CpuBackend::from_env().unwrap())
+        .create(&node, &[])
+        .unwrap();
     tiers(
         &*kernel,
         &[q.view(), kt.view(), v.view()],

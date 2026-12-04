@@ -2,7 +2,7 @@
 use onnx_runtime_ep_cpu::kernels::build_cpu_registry;
 
 fn main() {
-    let registry = build_cpu_registry();
+    let registry = build_cpu_registry().unwrap();
     let mut keys = registry.keys().collect::<Vec<_>>();
     keys.sort_by(|a, b| {
         (&a.domain, &a.op_type, a.since_version).cmp(&(&b.domain, &b.op_type, b.since_version))

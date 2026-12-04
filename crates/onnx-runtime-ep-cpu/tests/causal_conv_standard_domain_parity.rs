@@ -271,7 +271,7 @@ fn causal_conv_rejects_dilation_in_older_schemas_and_invalid_opset29_values() {
     use onnx_runtime_ep_cpu::CpuExecutionProvider;
     use onnx_runtime_ir::{Node, NodeId};
 
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     for (domain, opset, attr, message) in [
         ("", 27, Attribute::Int(1), "opset 29"),
         ("", 28, Attribute::Int(2), "opset 29"),

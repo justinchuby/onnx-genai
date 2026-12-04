@@ -46,6 +46,7 @@ use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
 
 /// f32 SDPA kernel carrying the folded `scale` and the `k_transposed` flag.
 pub struct FusedAttentionKernel {
+    backend: crate::backend::CpuBackend,
     scale: f32,
     /// Whether the `K` input is already `[…, head_dim, seq_k]` (score MatMul
     /// consumed it as-is → plain `Q·K`); otherwise the kernel transposes K's
@@ -55,7 +56,19 @@ pub struct FusedAttentionKernel {
 
 /// Factory for [`FusedAttentionKernel`], reading the `scale` and
 /// `k_transposed` attributes the optimizer synthesized.
-pub struct FusedAttentionFactory;
+pub struct FusedAttentionFactory {
+    backend: crate::backend::CpuBackend,
+}
+impl FusedAttentionFactory {
+    pub fn new(backend: crate::backend::CpuBackend) -> Self {
+        Self { backend }
+    }
+}
+impl Default for FusedAttentionFactory {
+    fn default() -> Self {
+        Self::new(crate::backend::CpuBackend::detect())
+    }
+}
 
 impl KernelFactory for FusedAttentionFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
@@ -71,6 +84,7 @@ impl KernelFactory for FusedAttentionFactory {
             .unwrap_or(0)
             != 0;
         Ok(Box::new(FusedAttentionKernel {
+            backend: self.backend,
             scale,
             k_transposed,
         }))
@@ -240,7 +254,7 @@ impl Kernel for FusedAttentionKernel {
         if super::matmul::half_metadata(&inputs[..2]) {
             return Ok(onnx_runtime_ep_api::WorkspacePreparation::Deferred);
         }
-        let backend = crate::backend::CpuBackend::auto_detect();
+        let backend = self.backend;
         let mut k_shape = inputs[1].shape.to_vec();
         self.transpose_k_shape(&mut k_shape)?;
         let scores = matmul_result_shape(inputs[0].shape, &k_shape, "Q·K workspace")?;
@@ -294,7 +308,7 @@ impl FusedAttentionKernel {
     fn score_plan(&self, q: &TensorView, k: &TensorView) -> Result<OperationPlan> {
         if self.k_transposed {
             let geom = super::matmul::matmul_geometry(q, k)?;
-            return OperationPlan::dense(q, k, &geom, crate::backend::CpuBackend::auto_detect());
+            return OperationPlan::dense(q, k, &geom, self.backend);
         }
         if k.shape.len() < 2 || k.strides.len() != k.shape.len() {
             return Err(EpError::KernelFailed("FusedAttention score K needs rank >=2 with matching strides; provide a complete matrix view".into()));
@@ -307,7 +321,7 @@ impl FusedAttentionKernel {
         let kt = TensorView::new(k.data, k.dtype, &shape, &strides, k.device)
             .with_byte_offset(k.byte_offset);
         let geom = super::matmul::matmul_geometry(q, &kt)?;
-        OperationPlan::dense(q, &kt, &geom, crate::backend::CpuBackend::auto_detect())
+        OperationPlan::dense(q, &kt, &geom, self.backend)
     }
     fn transpose_k_shape(&self, shape: &mut [usize]) -> Result<()> {
         if shape.len() < 2 {
@@ -333,7 +347,7 @@ impl FusedAttentionKernel {
         let output_shape = matmul_result_shape(&scores, v.shape, "probabilities·V workspace")?;
         AttentionPlan::new(
             self.score_plan(q, k)?,
-            OperationPlan::f32_shapes(&scores, v.shape, crate::backend::CpuBackend::auto_detect())?,
+            OperationPlan::f32_shapes(&scores, v.shape, self.backend)?,
             scores,
             &output_shape,
         )
@@ -371,7 +385,7 @@ impl FusedAttentionKernel {
             // QK capability retires before PV reuses the same phase bytes.
             let mut execution = unsafe { plan.score.bind(Some(bound.phase)) }?;
             if self.k_transposed {
-                matmul_dense_into(q, k, probs, &mut execution)?;
+                matmul_dense_into(q, k, probs, &mut execution, self.backend)?;
             } else {
                 let rank = k.shape.len();
                 let mut kt_shape = k.shape.to_vec();
@@ -380,7 +394,7 @@ impl FusedAttentionKernel {
                 kt_strides.swap(rank - 2, rank - 1);
                 let kt = TensorView::new(k.data, k.dtype, &kt_shape, &kt_strides, k.device)
                     .with_byte_offset(k.byte_offset);
-                matmul_dense_into(q, &kt, probs, &mut execution)?;
+                matmul_dense_into(q, &kt, probs, &mut execution, self.backend)?;
             }
         }
 
@@ -436,7 +450,7 @@ impl FusedAttentionKernel {
         // Keep the old first-touch order: initialize final result only when PV
         // starts, after QK and the in-place softmax have completed.
         let out = bound.output.zeroed_prefix(plan.output_len)?;
-        matmul_dense_into(&probs_view, v, out, &mut execution)?;
+        matmul_dense_into(&probs_view, v, out, &mut execution, self.backend)?;
         write_dense_f32_narrow("FusedAttention", &mut outputs[0], out)
     }
 }
@@ -535,6 +549,7 @@ mod tests {
         let vv = Owned::f32(&[2, 2], &v);
         let mut out = Owned::zeros_f32(&[2, 2]);
         FusedAttentionKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             scale,
             k_transposed: true,
         }
@@ -558,6 +573,7 @@ mod tests {
         let vv = Owned::f32(&[2, 2], &v);
         let mut out = Owned::zeros_f32(&[2, 2]);
         FusedAttentionKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             scale,
             k_transposed: false,
         }
@@ -589,6 +605,7 @@ mod tests {
         let mv = Owned::f32(&[2, 3], &mask);
         let mut out = Owned::zeros_f32(&[2, 2]);
         FusedAttentionKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             scale,
             k_transposed: true,
         }
@@ -639,6 +656,7 @@ mod tests {
         let vv = Owned::f32(&[2, 1, sk, dv], &v);
         let mut out = Owned::zeros_f32(&[2, 1, sq, dv]);
         FusedAttentionKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             scale,
             k_transposed: true,
         }
@@ -724,6 +742,7 @@ mod tests {
         let mv = Owned::f32(&[b, 1, sq, sk], &mask);
         let mut out = Owned::zeros_f32(&[b, h, sq, dv]);
         FusedAttentionKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             scale,
             k_transposed: true,
         }
@@ -787,6 +806,7 @@ mod tests {
         let mv = Owned::f32(&[sq, 1], &per_row);
         let mut out = Owned::zeros_f32(&[b, h, sq, dv]);
         FusedAttentionKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             scale,
             k_transposed: true,
         }
@@ -824,6 +844,7 @@ mod tests {
         let v = [1.0f32, 0.0, 0.0, 1.0]; // identity => out == softmax(scores)
         let mut out = Owned::zeros_f32(&[2, 2]);
         FusedAttentionKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             scale: 1.0,
             k_transposed: true,
         }
@@ -855,6 +876,7 @@ mod tests {
         let v = Owned::bf16(&[2, 2], &[2., -1., -2., 3.]);
         let mut out = Owned::zeros(DataType::BFloat16, &[1, 2]);
         FusedAttentionKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             scale: 1.,
             k_transposed: false,
         }

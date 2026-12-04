@@ -89,7 +89,7 @@ mod mean_variance_normalization;
 fn mean_variance_normalization_cpu_goldens_and_claims() {
     use onnx_runtime_ep_cpu::CpuExecutionProvider;
 
-    mean_variance_normalization::claims(&CpuExecutionProvider::new());
+    mean_variance_normalization::claims(&CpuExecutionProvider::new().unwrap());
     mean_variance_normalization::goldens(None);
 }
 
@@ -100,7 +100,7 @@ fn cpu_dilated_averagepool_matches_expected_vectors() {
     use onnx_runtime_ep_cpu::CpuExecutionProvider;
     use onnx_runtime_ir::{DataType, as_static_shape, compute_contiguous_strides};
     use pooling::{assert_close, dilated_cases};
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     for (graph, node_id, input, expected) in dilated_cases() {
         let node = graph.node(node_id);
         let shape = |id| as_static_shape(&graph.value(id).shape).unwrap();

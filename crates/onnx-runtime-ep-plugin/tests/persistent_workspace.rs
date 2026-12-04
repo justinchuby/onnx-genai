@@ -460,7 +460,7 @@ impl Fixture {
             unsafe {
                 factory::create_ep_factories(&base, &mut factory, 1, &mut count, move || {
                     Box::new(ReturnProbe {
-                        cpu: CpuExecutionProvider::with_resources(resources.clone()),
+                        cpu: CpuExecutionProvider::with_resources(resources.clone()).unwrap(),
                         mode: mode.clone(),
                         returns: observed_returns.clone(),
                     })

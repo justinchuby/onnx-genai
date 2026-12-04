@@ -144,7 +144,8 @@ fn serial_qmoe_reuses_fc_backing_after_the_first_expert() {
                     },
                 )
                 .unwrap(),
-            );
+            )
+            .unwrap();
             let kernel = cpu.get_kernel(node, &[], 1).unwrap();
             let mut output = Tensor::zeros(FloatDType::F32, &[R, H]);
             let mut prepared = PreparedKernel::new(&cpu, kernel, &inputs, &[output.view_mut()]);

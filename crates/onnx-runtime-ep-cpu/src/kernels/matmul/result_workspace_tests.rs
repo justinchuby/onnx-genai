@@ -7,8 +7,14 @@ use onnx_runtime_ep_api::{DeviceId, DevicePtr, DevicePtrMut, TensorMetadata, Wor
 fn kernel(kind: usize) -> Box<dyn Kernel> {
     match kind {
         0 => Box::new(MatMulKernel::default()),
-        1 => Box::new(FusedMatMulBiasKernel::default()),
-        _ => Box::new(FusedGemmKernel::default()),
+        1 => Box::new(FusedMatMulBiasKernel::new(
+            Default::default(),
+            crate::backend::CpuBackend::from_env().unwrap(),
+        )),
+        _ => Box::new(FusedGemmKernel::new(
+            Default::default(),
+            crate::backend::CpuBackend::from_env().unwrap(),
+        )),
     }
 }
 
@@ -308,7 +314,7 @@ fn governed_result_storage_reuses_one_owner_without_warm_issuer_callbacks() {
     let provider =
         crate::CpuExecutionProvider::initialized_with_resources(resources.clone()).unwrap();
     let node = Node::new(onnx_runtime_ir::NodeId(0), "FusedGemm", vec![], vec![]);
-    let kernel = FusedGemmFactory::new(resources)
+    let kernel = FusedGemmFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap())
         .create(&node, &[vec![2, 2], vec![2, 2], vec![2, 2]])
         .unwrap();
     let a = Owned::f32(&[2, 2], &[1.; 4]);
@@ -398,11 +404,23 @@ fn empty_half_batches_preserve_descriptors_without_building_constant_weights_or_
             .unwrap();
             let node = Node::new(onnx_runtime_ir::NodeId(0), "projection", vec![], vec![]);
             let mut kernel: Box<dyn Kernel> = match kind {
-                0 => Box::new(MatMulKernel::new(resources, None)),
-                1 => FusedMatMulBiasFactory::new(resources)
-                    .create(&node, &[])
-                    .unwrap(),
-                _ => FusedGemmFactory::new(resources).create(&node, &[]).unwrap(),
+                0 => Box::new(MatMulKernel::new(
+                    resources,
+                    None,
+                    crate::backend::CpuBackend::from_env().unwrap(),
+                )),
+                1 => FusedMatMulBiasFactory::new(
+                    resources,
+                    crate::backend::CpuBackend::from_env().unwrap(),
+                )
+                .create(&node, &[])
+                .unwrap(),
+                _ => FusedGemmFactory::new(
+                    resources,
+                    crate::backend::CpuBackend::from_env().unwrap(),
+                )
+                .create(&node, &[])
+                .unwrap(),
             };
             kernel.set_constant_inputs(&[true, true, true]);
             let tensors = [a.view(), b.view(), bias.view()];
@@ -469,7 +487,11 @@ fn fallible_constant_half_rescue_keeps_actual_output_unpublished_on_copy_refusal
     let resources =
         crate::CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
             .unwrap();
-    let mut kernel = MatMulKernel::new(resources, None);
+    let mut kernel = MatMulKernel::new(
+        resources,
+        None,
+        crate::backend::CpuBackend::from_env().unwrap(),
+    );
     kernel.set_constant_inputs(&[false, true]);
     let a = Owned::f16(&[2, 2], &[1., 0., 0., 1.]);
     let source = Owned::f16(&[2, 4], &[1., 2., 0., 0., 3., 4., 0., 0.]);
@@ -498,7 +520,7 @@ fn fallible_constant_half_rescue_keeps_actual_output_unpublished_on_copy_refusal
         .run_with_backend(
             &[a.view(), b],
             &mut [output.view_mut()],
-            || CpuBackend::Generic,
+            CpuBackend::Generic,
             Some(WorkspaceView::new(
                 DevicePtrMut(backing.as_mut_ptr().cast()),
                 req.capacity.preferred() as usize,

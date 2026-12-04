@@ -49,6 +49,7 @@ fn nn_capacity_tiers_keep_transposes_epilogue_and_same_origin_reuse() {
 fn run_case() {
     let (m, k, n) = (3usize, 257usize, 33usize);
     let kernel = GemmKernel {
+        backend: crate::backend::CpuBackend::from_env().unwrap(),
         alpha: 0.5,
         beta: -0.25,
         trans_a: true,

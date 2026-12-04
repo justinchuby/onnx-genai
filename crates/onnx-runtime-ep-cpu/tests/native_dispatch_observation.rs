@@ -9,7 +9,7 @@ use onnx_runtime_ir::{DataType, DeviceId, Node, NodeId};
 
 #[test]
 fn native_observations_match_executed_families_and_shapes_without_loss() {
-    let provider = CpuExecutionProvider::new();
+    let provider = CpuExecutionProvider::new().unwrap();
     let a = [0.25f32; 8 * 16];
     let b = [0.5f32; 16 * 32];
     let input = [1f32; 4 * 32];

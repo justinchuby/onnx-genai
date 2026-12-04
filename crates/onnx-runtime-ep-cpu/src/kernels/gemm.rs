@@ -25,6 +25,7 @@ use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
 
 /// f32 Gemm kernel carrying its scalar/transpose attributes.
 pub struct GemmKernel {
+    backend: crate::backend::CpuBackend,
     alpha: f32,
     beta: f32,
     trans_a: bool,
@@ -127,16 +128,20 @@ impl GemmWorkspacePlan {
 /// Factory reading `alpha`/`beta` (default 1.0) and `transA`/`transB`
 /// (default 0).
 pub struct GemmFactory {
+    backend: crate::backend::CpuBackend,
     resources: crate::CpuMemoryResources,
 }
 impl GemmFactory {
-    pub fn new(resources: crate::CpuMemoryResources) -> Self {
-        Self { resources }
+    pub fn new(resources: crate::CpuMemoryResources, backend: crate::backend::CpuBackend) -> Self {
+        Self { backend, resources }
     }
 }
 impl Default for GemmFactory {
     fn default() -> Self {
-        Self::new(crate::CpuMemoryResources::default())
+        Self::new(
+            crate::CpuMemoryResources::default(),
+            crate::backend::CpuBackend::detect(),
+        )
     }
 }
 
@@ -157,6 +162,7 @@ impl KernelFactory for GemmFactory {
         let trans_a = node.attr("transA").and_then(|a| a.as_int()).unwrap_or(0) != 0;
         let trans_b = node.attr("transB").and_then(|a| a.as_int()).unwrap_or(0) != 0;
         Ok(Box::new(GemmKernel {
+            backend: self.backend,
             alpha,
             beta,
             trans_a,
@@ -282,7 +288,7 @@ impl GemmKernel {
         let dense_fallback = matches!(&half, HalfExecution::Other);
         let mut dense = if dense_fallback {
             matmul::dense_workspace::Plan::optional(
-                crate::backend::CpuBackend::auto_detect(),
+                self.backend,
                 geometry.rows,
                 geometry.k,
                 geometry.n,
@@ -844,6 +850,7 @@ mod tests {
 
     fn staged_kernel(alpha: f32, beta: f32) -> GemmKernel {
         GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha,
             beta,
             trans_a: false,
@@ -1159,6 +1166,7 @@ mod tests {
         out: &mut Owned,
     ) {
         let k = GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha,
             beta,
             trans_a: ta,
@@ -1220,6 +1228,7 @@ mod tests {
         let provider =
             crate::CpuExecutionProvider::initialized_with_resources(resources.clone()).unwrap();
         let kernel = GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 1.,
             beta: 1.,
             trans_a: true,
@@ -1318,6 +1327,7 @@ mod tests {
         )
         .unwrap();
         let mut kernel = GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 1.,
             beta: 1.,
             trans_a: true,
@@ -1353,6 +1363,7 @@ mod tests {
     fn dynamic_layouts_use_disjoint_workspace_and_refill_each_call() {
         // Stored A[3,2] and B[4,3]; both must transpose into disjoint regions.
         let kernel = GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 1.,
             beta: 1.,
             trans_a: true,
@@ -1408,6 +1419,7 @@ mod tests {
     #[test]
     fn live_workspace_tracks_half_panels_or_strided_transpose() {
         let kernel = GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 1.,
             beta: 1.,
             trans_a: true,
@@ -1469,7 +1481,7 @@ mod tests {
                 WorkspaceRequirement {
                     capacity: {
                         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                        let preferred = if crate::backend::CpuBackend::auto_detect()
+                        let preferred = if crate::backend::CpuBackend::from_env().unwrap()
                             == crate::backend::CpuBackend::SimdX86
                         {
                             16496
@@ -1495,6 +1507,7 @@ mod tests {
     #[test]
     fn missing_or_short_workspace_fails_before_output_writes() {
         let kernel = GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 1.,
             beta: 1.,
             trans_a: true,
@@ -1533,6 +1546,7 @@ mod tests {
     #[test]
     fn strided_unit_axis_transpose_still_materializes_original_view() {
         let kernel = GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 1.,
             beta: 1.,
             trans_a: true,
@@ -1576,6 +1590,7 @@ mod tests {
     #[test]
     fn zero_contraction_does_not_bypass_output_extent_check() {
         let kernel = GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 1.,
             beta: 1.,
             trans_a: false,
@@ -1600,6 +1615,7 @@ mod tests {
     #[test]
     fn contiguous_unit_axis_transpose_borrows_operands_with_result_only_workspace() {
         let kernel = GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 1.,
             beta: 1.,
             trans_a: true,
@@ -1689,6 +1705,7 @@ mod tests {
         let c = Owned::f16(&[2], &[10., 20.]);
         let mut out = Owned::zeros(DataType::Float16, &[2, 2]);
         GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 1.0,
             beta: 1.0,
             trans_a: false,
@@ -1720,6 +1737,7 @@ mod tests {
         };
         let mut out = Owned::zeros_f32(&[m, n]);
         let mut kernel = GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 1.0,
             beta: 1.0,
             trans_a: false,
@@ -1874,6 +1892,7 @@ mod tests {
         let b = Owned::bf16(&[3, 2], &[7., 8., 9., 10., 11., 12.]);
         let mut out = Owned::zeros(DataType::BFloat16, &[2, 2]);
         GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 1.0,
             beta: 1.0,
             trans_a: false,
@@ -1909,6 +1928,7 @@ mod tests {
         }
         let bias_values = [0.25f32, -0.5, 0.75];
         let kernel = GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 0.75,
             beta: -0.5,
             trans_a: true,
@@ -2109,6 +2129,7 @@ mod tests {
         let b = Owned::f32(&[n, k], &b_values);
 
         let mut kernel = GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 1.0,
             beta: 1.0,
             trans_a: false,
@@ -2156,7 +2177,16 @@ mod tests {
         let b_values = pseudo(k * n, 0.8);
 
         let mut expected = vec![0.0f32; m * n];
-        matmul::gemm(&a_values, &b_values, &mut expected, m, k, n).unwrap();
+        matmul::gemm_with_backend(
+            crate::backend::CpuBackend::from_env().unwrap(),
+            &a_values,
+            &b_values,
+            &mut expected,
+            m,
+            k,
+            n,
+        )
+        .unwrap();
 
         let a = Owned::f32(&[m, k], &a_values);
         let b = Owned::f32(&[k, n], &b_values);
@@ -2195,11 +2225,29 @@ mod tests {
 
         let mut direct = vec![0.0f32; m * n];
         for _ in 0..3 {
-            matmul::gemm(&a_values, &b_values, &mut direct, m, k, n).unwrap();
+            matmul::gemm_with_backend(
+                crate::backend::CpuBackend::from_env().unwrap(),
+                &a_values,
+                &b_values,
+                &mut direct,
+                m,
+                k,
+                n,
+            )
+            .unwrap();
         }
         let started = Instant::now();
         for _ in 0..10 {
-            matmul::gemm(&a_values, &b_values, &mut direct, m, k, n).unwrap();
+            matmul::gemm_with_backend(
+                crate::backend::CpuBackend::from_env().unwrap(),
+                &a_values,
+                &b_values,
+                &mut direct,
+                m,
+                k,
+                n,
+            )
+            .unwrap();
         }
         let backend = started.elapsed();
 
@@ -2269,6 +2317,7 @@ mod tests {
             let a = Owned::f32(&[m, k], &vec![0.25; m * k]);
             let mut out = Owned::zeros_f32(&[m, n]);
             let mut kernel = GemmKernel {
+                backend: crate::backend::CpuBackend::from_env().unwrap(),
                 alpha: 1.,
                 beta: 1.,
                 trans_a: false,
@@ -2320,6 +2369,7 @@ mod tests {
             .unwrap()
             .with_cache_retention(crate::CpuCacheRetention::new(retained));
             let mut kernel = GemmKernel {
+                backend: crate::backend::CpuBackend::from_env().unwrap(),
                 alpha: 1.,
                 beta: 1.,
                 trans_a: false,
@@ -2372,6 +2422,7 @@ mod half_decode_route_tests {
         };
         let mut out = Owned::zeros_f32(&[1, n]);
         let mut kernel = GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 1.0,
             beta: 1.0,
             trans_a: false,
@@ -2714,6 +2765,7 @@ mod half_decode_route_tests {
         let b = Owned::f16(&[k, n], &operand(k * n, -0.5));
         let mut out = Owned::zeros_f32(&[m, n]);
         let mut kernel = GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 1.0,
             beta: 1.0,
             trans_a: false,
@@ -2749,6 +2801,7 @@ mod half_decode_route_tests {
         };
         let mut out = Owned::zeros_f32(&[1, n]);
         let mut kernel = GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 1.0,
             beta: 1.0,
             trans_a: false,
@@ -2839,6 +2892,7 @@ mod half_decode_route_bench {
         };
         let mut out = Owned::zeros_f32(&[1, n]);
         let mut kernel = GemmKernel {
+            backend: crate::backend::CpuBackend::from_env().unwrap(),
             alpha: 1.0,
             beta: 1.0,
             trans_a: false,

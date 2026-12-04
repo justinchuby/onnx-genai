@@ -5,6 +5,7 @@ use onnx_runtime_ep_api::DevicePtrMut;
 
 fn kernel(arithmetic: ActivationArithmetic, dense: bool) -> BlockQuantizedMatMulKernel {
     BlockQuantizedMatMulKernel {
+        backend: crate::backend::CpuBackend::from_env().unwrap(),
         k: 32,
         n: 2,
         format: BlockFormat::Q8_0,
@@ -955,6 +956,7 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
         .unwrap();
     let cpu = crate::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
     let k = BlockQuantizedMatMulKernel {
+        backend: crate::backend::CpuBackend::from_env().unwrap(),
         k: 32,
         n: 2,
         format: BlockFormat::Q8_0,

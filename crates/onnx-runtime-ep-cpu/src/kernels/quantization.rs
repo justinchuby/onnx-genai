@@ -571,8 +571,8 @@ mod tests {
 
     #[test]
     fn ort_plugin_keeps_legacy_linear_quantization_factories() {
-        let native = crate::CpuExecutionProvider::new();
-        let plugin = crate::CpuExecutionProvider::for_ort_plugin();
+        let native = crate::CpuExecutionProvider::new().unwrap();
+        let plugin = crate::CpuExecutionProvider::for_ort_plugin().unwrap();
         let q = Node::new(onnx_runtime_ir::NodeId(0), "QuantizeLinear", vec![], vec![]);
         let dq = Node::new(
             onnx_runtime_ir::NodeId(1),
@@ -626,7 +626,7 @@ mod tests {
 
     #[test]
     fn int16_factories_validate_runtime_rank_without_compile_shapes() {
-        let provider = crate::CpuExecutionProvider::new();
+        let provider = crate::CpuExecutionProvider::new().unwrap();
         let x = Owned::f32(&[2, 2], &[1.; 4]);
         let scale = Owned::f32(&[2], &[0.5; 2]);
         let zp = Owned::zeros(DataType::Int16, &[2]);

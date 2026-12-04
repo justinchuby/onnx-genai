@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn bitshift_claim_accepts_signed_from_introduction_in_both_default_domains() {
-        let cpu = crate::CpuExecutionProvider::new();
+        let cpu = crate::CpuExecutionProvider::new().unwrap();
         let mut node = Node::new(onnx_runtime_ir::NodeId(0), "BitShift", vec![], vec![]);
         for domain in ["", "ai.onnx"] {
             node.domain = domain.into();
@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn signed_bitshift_opset_28_directions_broadcast_and_counts() {
-        let cpu = crate::CpuExecutionProvider::new();
+        let cpu = crate::CpuExecutionProvider::new().unwrap();
         for dtype in [
             DataType::Int8,
             DataType::Int16,
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn signed_bitshift_opset_11_executes_arithmetic_right_shift() {
-        let cpu = crate::CpuExecutionProvider::new();
+        let cpu = crate::CpuExecutionProvider::new().unwrap();
         let dtype = DataType::Int32;
         let x = from_bits(&[1], dtype, &[(-8i64) as u64]);
         let y = from_bits(&[4], dtype, &[1, 31, 32, u64::MAX]);

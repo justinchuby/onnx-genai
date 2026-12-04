@@ -2340,7 +2340,7 @@ mod tests {
                 "owned subgraphs share immutable metadata payloads"
             );
         }
-        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin();
+        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
         let optimized =
             crate::compile_optimizer::optimize(&body, &HashMap::new(), &provider, &[], &[])
                 .unwrap();

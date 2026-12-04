@@ -2,7 +2,7 @@
 //!
 //! The hot f32 GEMM behind [`crate::kernels::matmul`] can be serviced by more
 //! than one implementation. [`CpuBackend`] names the family of backends from
-//! the ORT2 design and [`CpuBackend::auto_detect`] picks one at runtime:
+//! the ORT2 design and [`CpuBackend::detect`] picks one at runtime:
 //!
 //! * On x86-64 hosts with AVX2 + FMA (detected at runtime) we use the built-in
 //!   **`SimdX86`** MLAS-style packed SIMD f32 GEMM — the default fast path with
@@ -15,12 +15,13 @@
 //! additionally select a runtime-gated AVX-512 BF16 microkernel.
 //!
 //! Apple `Accelerate` uses native NEON GEMV at M=1 and Accelerate SGEMM otherwise.
-//! `Xnnpack` (Android) remains a design placeholder using Generic arithmetic.
+//! Android uses the portable Generic implementation. Environment configuration
+//! is resolved separately by [`CpuBackend::from_env`] during cold preparation.
 //! Nothing above the [`onnx_runtime_ep_api::Kernel`] trait observes which backend ran — the choice is an internal perf detail.
 
 /// The CPU GEMM backend family, per `docs/architecture/ORT2.md` §25.2.
 ///
-/// Selection is done by [`CpuBackend::auto_detect`]; callers should not hardcode
+/// Selection is done by [`CpuBackend::detect`]; callers should not hardcode
 /// a variant so that the same binary adapts to the host it runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuBackend {
@@ -31,10 +32,6 @@ pub enum CpuBackend {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     SimdX86,
 
-    /// XNNPACK (Android mobile). Design placeholder — currently routes to
-    /// [`CpuBackend::Generic`] arithmetic.
-    #[cfg(target_os = "android")]
-    Xnnpack,
     /// Apple Accelerate (macOS / iOS), with native NEON GEMV at M=1.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     Accelerate,
@@ -43,59 +40,75 @@ pub enum CpuBackend {
     Generic,
 }
 
-impl CpuBackend {
-    /// Pick the best available backend for the current target and build, per
-    /// `docs/architecture/ORT2.md` §25.2.
-    ///
-    /// * Android → `Xnnpack` (placeholder; Generic arithmetic today).
-    /// * macOS / iOS → `Accelerate` (NEON GEMV / Accelerate SGEMM).
-    /// * Otherwise → built-in `SimdX86` when AVX2/FMA is available, else `Generic`.
-    pub fn auto_detect() -> Self {
-        if let Some(backend) = Self::from_env_override(std::env::var("NXRT_CPU_GEMM_BACKEND").ok())
-        {
-            return backend;
-        }
+/// An unconfigured value uses hardware capability detection only. Fallible
+/// environment configuration belongs at [`CpuBackend::from_env`] boundaries.
+impl Default for CpuBackend {
+    fn default() -> Self {
+        Self::detect()
+    }
+}
 
+impl CpuBackend {
+    /// Detect a backend from target and CPU capabilities, without reading any
+    /// environment configuration. Android uses Generic; Apple uses Accelerate;
+    /// other x86 targets use AVX2+FMA when available, with portable fallback.
+    pub fn detect() -> Self {
         #[cfg(target_os = "android")]
         {
-            Self::Xnnpack
+            Self::Generic
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
             Self::Accelerate
         }
-        #[cfg(all(
-            not(target_os = "android"),
-            not(target_os = "macos"),
-            not(target_os = "ios")
-        ))]
+        #[cfg(not(any(target_os = "android", target_os = "macos", target_os = "ios")))]
         {
-            {
-                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                {
-                    if has_simd_x86() {
-                        return Self::SimdX86;
-                    }
-                }
-                Self::Generic
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if has_simd_x86() {
+                return Self::SimdX86;
             }
+            Self::Generic
         }
     }
 
-    /// Resolve the optional `NXRT_CPU_GEMM_BACKEND` value. Unsupported choices
-    /// intentionally fall through to ordinary host auto-detection.
-    fn from_env_override(value: Option<String>) -> Option<Self> {
-        let value = value?;
+    /// Resolve `NXRT_CPU_GEMM_BACKEND` at a cold configuration boundary.
+    ///
+    /// Unset or `auto` uses capability detection; `generic` selects portable
+    /// arithmetic. `simd` requests native AVX2+FMA and gracefully falls back to
+    /// Generic when this target or CPU lacks it. Invalid/non-Unicode settings
+    /// are errors, rather than silently changing the requested implementation.
+    /// Resolve once during preparation and retain this Copy value for compute.
+    pub fn from_env() -> onnx_runtime_ep_api::Result<Self> {
+        Self::from_env_value(std::env::var("NXRT_CPU_GEMM_BACKEND"))
+    }
+
+    fn from_env_value(
+        value: std::result::Result<String, std::env::VarError>,
+    ) -> onnx_runtime_ep_api::Result<Self> {
+        let value = match value {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => return Ok(Self::detect()),
+            Err(std::env::VarError::NotUnicode(value)) => {
+                return Err(onnx_runtime_ep_api::EpError::KernelFailed(format!(
+                    "CPU GEMM backend configuration NXRT_CPU_GEMM_BACKEND={value:?} is not valid UTF-8; unset it or set auto, generic, or simd before creating the CPU provider/kernel"
+                )));
+            }
+        };
+        if value.eq_ignore_ascii_case("auto") {
+            return Ok(Self::detect());
+        }
         if value.eq_ignore_ascii_case("generic") {
-            return Some(Self::Generic);
+            return Ok(Self::Generic);
         }
         if value.eq_ignore_ascii_case("simd") {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            return Some(Self::simd_x86_or_generic(has_simd_x86()));
+            return Ok(Self::simd_x86_or_generic(has_simd_x86()));
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-            return Some(Self::Generic);
+            return Ok(Self::Generic);
         }
-        None
+        Err(onnx_runtime_ep_api::EpError::KernelFailed(format!(
+            "CPU GEMM backend configuration NXRT_CPU_GEMM_BACKEND={value:?} is unsupported; unset it or set auto, generic, or simd before creating the CPU provider/kernel"
+        )))
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -234,9 +247,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_detect_is_stable() {
+    fn detect_is_stable() {
         // Deterministic for a given build/target: two calls agree.
-        assert_eq!(CpuBackend::auto_detect(), CpuBackend::auto_detect());
+        assert_eq!(CpuBackend::detect(), CpuBackend::detect());
+        assert_eq!(CpuBackend::default(), CpuBackend::detect());
     }
 
     #[cfg(all(
@@ -245,7 +259,7 @@ mod tests {
         not(target_os = "ios")
     ))]
     #[test]
-    fn auto_detect_tracks_simd_x86_support() {
+    fn detect_tracks_simd_x86_support() {
         let expected = {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
@@ -260,22 +274,88 @@ mod tests {
                 CpuBackend::Generic
             }
         };
-        assert_eq!(CpuBackend::auto_detect(), expected);
+        assert_eq!(CpuBackend::detect(), expected);
     }
 
     #[test]
-    fn backend_env_override_is_case_insensitive() {
+    fn cold_configuration_accepts_unset_auto_generic_and_simd() {
         assert_eq!(
-            CpuBackend::from_env_override(Some("GeNeRiC".into())),
-            Some(CpuBackend::Generic)
+            CpuBackend::from_env_value(Err(std::env::VarError::NotPresent)).unwrap(),
+            CpuBackend::detect()
         );
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        for value in ["auto", "AUTO", "aUtO"] {
+            assert_eq!(
+                CpuBackend::from_env_value(Ok(value.into())).unwrap(),
+                CpuBackend::detect()
+            );
+        }
         assert_eq!(
-            CpuBackend::from_env_override(Some("SIMD".into())),
-            Some(CpuBackend::simd_x86_or_generic(has_simd_x86()))
+            CpuBackend::from_env_value(Ok("GeNeRiC".into())).unwrap(),
+            CpuBackend::Generic
         );
+        let expected = {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                CpuBackend::simd_x86_or_generic(has_simd_x86())
+            }
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            {
+                CpuBackend::Generic
+            }
+        };
+        assert_eq!(
+            CpuBackend::from_env_value(Ok("SIMD".into())).unwrap(),
+            expected
+        );
+    }
 
-        assert_eq!(CpuBackend::from_env_override(Some("unknown".into())), None);
+    #[test]
+    fn invalid_configuration_names_the_value_and_remedy() {
+        for value in ["unknown", "mlas", "xnnpack", "", " generic "] {
+            let error = CpuBackend::from_env_value(Ok(value.into()))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("NXRT_CPU_GEMM_BACKEND={value:?}")),
+                "{error}"
+            );
+            assert!(
+                error.contains("auto, generic, or simd") && error.contains("before creating"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_unicode_configuration_is_not_treated_as_unset() {
+        #[cfg(unix)]
+        let invalid = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(vec![0xff])
+        };
+        #[cfg(windows)]
+        let invalid = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0xd800])
+        };
+        // The error branch is independent of OS byte representation.
+        #[cfg(not(any(unix, windows)))]
+        let invalid = std::ffi::OsString::from("synthetic non-Unicode error");
+        let error = CpuBackend::from_env_value(Err(std::env::VarError::NotUnicode(invalid)))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("NXRT_CPU_GEMM_BACKEND")
+                && error.contains("not valid UTF-8")
+                && error.contains("unset it or set auto, generic, or simd"),
+            "{error}"
+        );
+    }
+
+    #[cfg(target_os = "android")]
+    #[test]
+    fn android_detects_the_implemented_generic_backend() {
+        assert_eq!(CpuBackend::detect(), CpuBackend::Generic);
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

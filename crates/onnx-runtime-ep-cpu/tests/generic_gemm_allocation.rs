@@ -7,9 +7,11 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use onnx_runtime_ep_api::{DeviceId, DevicePtr, DevicePtrMut, Kernel, TensorMut, TensorView};
-use onnx_runtime_ep_cpu::{backend::CpuBackend, kernels::matmul::MatMulKernel};
-use onnx_runtime_ir::DataType;
+use onnx_runtime_ep_api::{
+    DeviceId, DevicePtr, DevicePtrMut, Kernel, KernelFactory, TensorMut, TensorView,
+};
+use onnx_runtime_ep_cpu::{backend::CpuBackend, kernels::matmul::MatMulFactory};
+use onnx_runtime_ir::{DataType, Node, NodeId};
 
 const LARGE_ALLOCATION: usize = 64 * 1024;
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -79,7 +81,10 @@ fn generic_matmul_borrows_weight_columns_without_large_allocations() {
         print!("{}", String::from_utf8_lossy(&output.stdout));
         return;
     }
-    assert_eq!(CpuBackend::auto_detect(), CpuBackend::Generic);
+    assert_eq!(
+        CpuBackend::from_env().expect("resolve CPU GEMM backend"),
+        CpuBackend::Generic
+    );
     PARTICIPANT.with(|flag| flag.set(true));
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
@@ -105,12 +110,26 @@ fn generic_matmul_borrows_weight_columns_without_large_allocations() {
     let y_shape = [m, n];
     let a_strides = [k as i64, 1];
     let b_strides = [n as i64, 1];
-    let mut kernel = MatMulKernel::default();
+    let mut kernel = MatMulFactory::new(
+        Default::default(),
+        CpuBackend::from_env().expect("resolve CPU GEMM backend"),
+    )
+    .create(
+        &Node::new(NodeId(0), "MatMul", vec![], vec![]),
+        &[a_shape.to_vec(), b_shape.to_vec()],
+    )
+    .unwrap();
     kernel.set_constant_inputs(&[false, true]);
     let mut run = || {
+        // Kernel is Send, not Sync: lend it uniquely for this synchronous run
+        // rather than sharing a trait object reference across the pool boundary.
+        let kernel = &mut kernel;
+        let a = &a;
+        let b = &b;
+        let y = &mut y;
         // The owned vectors outlive each view, and y is exclusively borrowed
         // until this synchronous execution (including every worker) returns.
-        pool.install(|| {
+        pool.install(move || {
             let inputs = [
                 TensorView::new(
                     DevicePtr(a.as_ptr().cast()),
@@ -267,9 +286,12 @@ fn gemm_uses_admitted_result_staging_without_tensor_sized_allocations() {
             ];
             let mut node = Node::new(NodeId(0), "Gemm", vec![], vec![]);
             node.attributes.insert("beta".into(), Attribute::Float(0.));
-            let kernel = GemmFactory::default()
-                .create(&node, &[shape_a.to_vec(), shape_b.to_vec()])
-                .unwrap();
+            let kernel = GemmFactory::new(
+                Default::default(),
+                CpuBackend::from_env().expect("resolve CPU GEMM backend"),
+            )
+            .create(&node, &[shape_a.to_vec(), shape_b.to_vec()])
+            .unwrap();
             let facts = [OutputMetadata::tensor(DataType::Float32, &shape_y)];
             let request = kernel
                 .workspace_requirement_for_execution(&views, &[], &metadata, &facts, None)
@@ -382,9 +404,23 @@ fn projection_results_use_the_complete_loan_for_strided_publication() {
             };
             for kind in 0..3 {
                 let kernel: Box<dyn Kernel> = match kind {
-                    0 => Box::new(MatMulKernel::default()),
-                    1 => Box::new(FusedMatMulBiasKernel::default()),
-                    _ => Box::new(FusedGemmKernel::default()),
+                    0 => MatMulFactory::new(
+                        Default::default(),
+                        CpuBackend::from_env().expect("resolve CPU GEMM backend"),
+                    )
+                    .create(
+                        &Node::new(NodeId(0), "MatMul", vec![], vec![]),
+                        &[a_shape.to_vec(), b_shape.to_vec()],
+                    )
+                    .unwrap(),
+                    1 => Box::new(FusedMatMulBiasKernel::new(
+                        Default::default(),
+                        CpuBackend::from_env().expect("resolve CPU GEMM backend"),
+                    )),
+                    _ => Box::new(FusedGemmKernel::new(
+                        Default::default(),
+                        CpuBackend::from_env().expect("resolve CPU GEMM backend"),
+                    )),
                 };
                 let mut inputs = vec![
                     TensorView::new(DevicePtr(a), dtype, &a_shape, &a_strides, DeviceId::cpu()),
@@ -535,7 +571,10 @@ fn attention_scores_and_results_use_the_admitted_loan_without_large_rust_allocat
         let mut node = Node::new(NodeId(0), "FusedAttention", vec![], vec![]);
         node.attributes
             .insert("scale".into(), Attribute::Float(0.5));
-        let kernel = FusedAttentionFactory.create(&node, &[]).unwrap();
+        let kernel =
+            FusedAttentionFactory::new(CpuBackend::from_env().expect("resolve CPU GEMM backend"))
+                .create(&node, &[])
+                .unwrap();
         let req = kernel
             .workspace_requirement_for_execution(
                 &inputs,

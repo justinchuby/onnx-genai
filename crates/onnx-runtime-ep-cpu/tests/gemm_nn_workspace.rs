@@ -81,7 +81,7 @@ fn owner_case(op: &str, name: &str) {
                     DeviceId::cpu(),
                 )
             };
-            let provider = CpuExecutionProvider::new();
+            let provider = CpuExecutionProvider::new().unwrap();
             let kernel = provider
                 .get_kernel(&Node::new(NodeId(0), op, vec![], vec![]), &[], 13)
                 .unwrap();

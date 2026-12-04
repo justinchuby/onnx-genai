@@ -172,6 +172,7 @@ fn affine_grouped_projection_has_no_bank_sized_copies_for_any_bank_layout() {
         node.attributes.insert(name.into(), Attribute::Int(value));
     }
     let kernel = CpuExecutionProvider::new()
+        .unwrap()
         .get_kernel(&node, &[], 1)
         .unwrap();
     for mode in [0, 1, 3, 4] {
@@ -303,6 +304,7 @@ fn affine_grouped_payloads_are_admitted_once_without_heap_copies() {
             .insert(name.into(), Attribute::Int(value as i64));
     }
     let kernel = CpuExecutionProvider::new()
+        .unwrap()
         .get_kernel(&node, &[], 1)
         .unwrap();
     let activation = vec![0.25f32; m * k];

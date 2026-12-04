@@ -17,7 +17,7 @@ fn conv_node() -> Node {
 
 #[test]
 fn bf16_conv_runs_at_opset_11_when_semantics_match() {
-    let ep = CpuExecutionProvider::new();
+    let ep = CpuExecutionProvider::new().unwrap();
     let node = conv_node();
     let shapes = [
         static_shape([1, 1, 3, 3]),

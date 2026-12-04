@@ -470,18 +470,26 @@ mod tests {
         let a = Owned::f64(&[2, 1, 2], &[1.0 + 2.0f64.powi(-40), 2.0, 3.0, 4.0]);
         let b = Owned::f64(&[2], &[1.0, 1.0]);
         let mut out = Owned::zeros(DataType::Float64, &[2, 1]);
-        MatMulKernel::new(Default::default(), None)
-            .execute(&[a.view(), b.view()], &mut [out.view_mut()])
-            .unwrap();
+        MatMulKernel::new(
+            Default::default(),
+            None,
+            crate::backend::CpuBackend::from_env().unwrap(),
+        )
+        .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+        .unwrap();
         assert_eq!(out.to_f64(), [3.0 + 2.0f64.powi(-40), 7.0]);
         let b = Owned::f64(&[1, 2, 2], &[1.0, 10.0, 2.0, 20.0]);
         let mut bv = b.view();
         bv.byte_offset = 2 * 8;
         bv.strides = &[4, -2, 1];
         let mut out = Owned::zeros(DataType::Float64, &[2, 1, 2]);
-        MatMulKernel::new(Default::default(), None)
-            .execute(&[a.view(), bv], &mut [out.view_mut()])
-            .unwrap();
+        MatMulKernel::new(
+            Default::default(),
+            None,
+            crate::backend::CpuBackend::from_env().unwrap(),
+        )
+        .execute(&[a.view(), bv], &mut [out.view_mut()])
+        .unwrap();
         assert_eq!(
             out.to_f64(),
             [
@@ -495,7 +503,11 @@ mod tests {
 
     #[test]
     fn f64_projection_alias_workspace_is_deferred_exact_and_failure_atomic() {
-        let kernel = MatMulKernel::new(Default::default(), None);
+        let kernel = MatMulKernel::new(
+            Default::default(),
+            None,
+            crate::backend::CpuBackend::from_env().unwrap(),
+        );
         let mut storage = Owned::f64(&[1, 2], &[1.0, 2.0]);
         let b = Owned::f64(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
         let mut alias = storage.view_mut();
@@ -563,16 +575,24 @@ mod tests {
         let a = Owned::f64(&[2, 0], &[]);
         let b = Owned::f64(&[0, 3], &[]);
         let mut output = Owned::zeros(DataType::Float64, &[2, 3]);
-        MatMulKernel::new(Default::default(), None)
-            .execute(&[a.view(), b.view()], &mut [output.view_mut()])
-            .unwrap();
+        MatMulKernel::new(
+            Default::default(),
+            None,
+            crate::backend::CpuBackend::from_env().unwrap(),
+        )
+        .execute(&[a.view(), b.view()], &mut [output.view_mut()])
+        .unwrap();
         assert_eq!(output.to_f64(), [0.0; 6]);
         let a = Owned::f64(&[0, 2], &[]);
         let b = Owned::f64(&[2, 3], &[1.0; 6]);
         let mut output = Owned::zeros(DataType::Float64, &[0, 3]);
-        MatMulKernel::new(Default::default(), None)
-            .execute(&[a.view(), b.view()], &mut [output.view_mut()])
-            .unwrap();
+        MatMulKernel::new(
+            Default::default(),
+            None,
+            crate::backend::CpuBackend::from_env().unwrap(),
+        )
+        .execute(&[a.view(), b.view()], &mut [output.view_mut()])
+        .unwrap();
         let a = Owned::f64(&[1, 1], &[1.0]);
         let b = Owned::f64(&[1, 1], &[1.0]);
         let bias = Owned::f64(&[], &[f64::NAN]);
@@ -591,7 +611,7 @@ mod tests {
     fn f64_projection_gemm_transpose_nd_bias_and_coefficients_use_original_storage() {
         use onnx_runtime_ep_api::ExecutionProvider;
         use onnx_runtime_ir::{Attribute, Node, NodeId};
-        let provider = crate::CpuExecutionProvider::with_resources(Default::default());
+        let provider = crate::CpuExecutionProvider::with_resources(Default::default()).unwrap();
         for nd in [false, true] {
             let a = if nd {
                 Owned::f64(
@@ -663,7 +683,11 @@ mod tests {
         .with_workspace_pool(pool.clone())
         .unwrap();
         let provider = crate::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
-        let kernel = MatMulKernel::new(Default::default(), None);
+        let kernel = MatMulKernel::new(
+            Default::default(),
+            None,
+            crate::backend::CpuBackend::from_env().unwrap(),
+        );
         let mut storage = Owned::f64(&[1, 2], &[1.0, 2.0]);
         let b = Owned::f64(&[2, 2], &[1.0, 2.0, 3.0, 4.0]);
         let mut alias = storage.view_mut();
@@ -728,7 +752,7 @@ mod tests {
             Default::default(),
         )
         .unwrap();
-        let provider = crate::CpuExecutionProvider::with_resources(resources);
+        let provider = crate::CpuExecutionProvider::with_resources(resources).unwrap();
         let mut node = Node::new(NodeId(0), "Gemm", vec![], vec![]);
         node.attributes.insert("beta".into(), Attribute::Float(0.0));
         let kernel = provider
@@ -777,7 +801,7 @@ mod tests {
         use onnx_runtime_ep_api::ExecutionProvider;
         use onnx_runtime_ir::{Node, NodeId};
         use onnx_runtime_tracer::TraceContext;
-        let provider = crate::CpuExecutionProvider::with_resources(Default::default());
+        let provider = crate::CpuExecutionProvider::with_resources(Default::default()).unwrap();
         for op in ["MatMul", "Gemm", "FusedMatMulBias", "FusedGemm"] {
             let (context, collector) = TraceContext::in_memory();
             let mut node = Node::new(NodeId(0), op, vec![], vec![]);
@@ -812,7 +836,7 @@ mod tests {
     fn f64_projection_fused_and_unfused_relu_preserve_finite_extremes_and_nan() {
         use onnx_runtime_ep_api::ExecutionProvider;
         use onnx_runtime_ir::{Node, NodeId};
-        let provider = crate::CpuExecutionProvider::with_resources(Default::default());
+        let provider = crate::CpuExecutionProvider::with_resources(Default::default()).unwrap();
         let a = Owned::f64(&[1, 1], &[1.0]);
         let b = Owned::f64(&[1, 4], &[1e200, 1e-200, -1e200, f64::NAN]);
         let bias = Owned::f64(&[4], &[0.0; 4]);

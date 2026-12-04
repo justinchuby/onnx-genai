@@ -250,7 +250,7 @@ fn main() {
     // Each session owns its kernels and its activations, and shares the
     // weights, which is how a served model is actually laid out.
     let run_session = |warm: bool, barrier: &std::sync::Barrier| -> Vec<f64> {
-        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::new();
+        let provider = onnx_runtime_ep_cpu::CpuExecutionProvider::new().unwrap();
         let mut kernels: Vec<Box<dyn Kernel>> = Vec::new();
         let mut activations: Vec<Tensor> = Vec::new();
         let mut outputs: Vec<Tensor> = Vec::new();

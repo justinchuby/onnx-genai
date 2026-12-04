@@ -612,7 +612,10 @@ fn run_cpu(
 ) -> onnx_runtime_ep_api::Result<Vec<Vec<u8>>> {
     let model = Model::new(graph);
     let concrete: Vec<Vec<usize>> = inputs.iter().map(|input| input.shape.clone()).collect();
-    let kernel = CpuExecutionProvider::new().get_kernel(model.graph.node(node), &concrete, 1)?;
+    let kernel =
+        CpuExecutionProvider::new()
+            .unwrap()
+            .get_kernel(model.graph.node(node), &concrete, 1)?;
 
     let strides: Vec<_> = inputs
         .iter()

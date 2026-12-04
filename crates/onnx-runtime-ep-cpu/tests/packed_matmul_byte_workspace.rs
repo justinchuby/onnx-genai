@@ -56,7 +56,8 @@ fn strided_packed_weights_use_one_admitted_lane_in_every_projection_path() {
                             },
                         )
                         .unwrap(),
-                    );
+                    )
+                    .unwrap();
                     let mut kernel = cpu.get_kernel(&node, &[], 1).unwrap();
                     kernel.set_constant_inputs(&[false, true]);
                     let mut y = Tensor::zeros(FloatDType::F32, &[3, N]);
@@ -164,7 +165,8 @@ fn floating_inputs_use_admitted_conversion_regions_without_payload_vecs() {
                                 },
                             )
                             .unwrap(),
-                        );
+                        )
+                        .unwrap();
                         let mut kernel = cpu
                             .get_kernel(&projection_node(arithmetic, true), &[], 1)
                             .unwrap();

@@ -80,6 +80,7 @@ impl DeviceAllocator for DirtyAllocator {
 fn a_zeroed_tensor_is_zero_even_when_the_allocator_returns_dirty_memory() {
     let provider: Arc<dyn ExecutionProvider> = Arc::new(
         CpuExecutionProvider::new()
+            .unwrap()
             .with_memory(Arc::new(DirtyAllocator))
             .unwrap(),
     );
@@ -101,6 +102,7 @@ fn a_zeroed_tensor_is_zero_even_when_the_allocator_returns_dirty_memory() {
 fn a_zeroed_tensor_of_no_elements_is_still_a_valid_tensor() {
     let provider: Arc<dyn ExecutionProvider> = Arc::new(
         CpuExecutionProvider::new()
+            .unwrap()
             .with_memory(Arc::new(DirtyAllocator))
             .unwrap(),
     );

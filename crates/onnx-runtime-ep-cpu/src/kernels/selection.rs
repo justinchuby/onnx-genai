@@ -1511,7 +1511,7 @@ mod tests {
 
     #[test]
     fn topk_24_bfloat16_values_and_indices() {
-        let ep = CpuExecutionProvider::new();
+        let ep = CpuExecutionProvider::new().unwrap();
         let mut node = Node::new(
             NodeId(0),
             "TopK",
