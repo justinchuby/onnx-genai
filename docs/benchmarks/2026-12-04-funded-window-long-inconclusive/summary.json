@@ -1,0 +1,46 @@
+{
+  "status": "valid",
+  "scope": "one predeclared N64/H1024/I16 three-cohort synchronous Session experiment; engineering acceptance, not statistical significance/general coefficients",
+  "measured_scoped_effect": "inconclusive",
+  "default_acceptance": false,
+  "default_rejection_reasons": [],
+  "confounding": [
+    "AA/BB drift exceeds predeclared 5%",
+    "Fresh movement exceeds predeclared 5%",
+    "Fresh movement is at least half the primary effect"
+  ],
+  "primary_cohort_gains": [
+    0.13884701471112693,
+    0.1408630474789063,
+    0.15131084104480197
+  ],
+  "median_primary_gain": 0.1408630474789063,
+  "all_variants_improved": true,
+  "max_AA_BB_relative_drift": 0.06026473908121984,
+  "max_Fresh_relative_movement": 0.07400488217371655,
+  "thresholds": {
+    "minimum_effect": 0.02,
+    "drift_limit": 0.05,
+    "regression_limit": 0.05
+  },
+  "sampling_unit": "independent cohort; inner ABA samples and variants are correlated repeated measurements",
+  "native_timing_counts": "not observed; actual Metal functional witness is separate, eight mandatory independent per-cell native qualifications never enter latency",
+  "hardware": {
+    "model": "Apple M1 Max",
+    "os": "macOS 27.0.1",
+    "arch": "arm64",
+    "raw": {
+      "path": "/tmp/nxrt-expert-cost-calibration-hardware-20261204.json",
+      "sha256": "affbb973b34e821e21c48f674e77efc294451dfac28fa66800bcaf3debeeb912"
+    }
+  },
+  "original_analysis": {
+    "source_path": "/tmp/nxrt-funded-window-long-timing-analysis-20261204-r1.json",
+    "member": "original/tmp/nxrt-funded-window-long-timing-analysis-20261204-r1.json",
+    "sha256": "1d034bc069fc51d89a880cf2b360fd64f9ff550daf0cb60335c34c071d997209",
+    "bytes": 2243101,
+    "archive": "timing-and-proof.tar.gz"
+  },
+  "summary_scope": "compact exact field selection; full original analysis/raw samples remain byte-identical in archive",
+  "stop_rule": "single followup also inconclusive: no further repeats or production inclusion"
+}

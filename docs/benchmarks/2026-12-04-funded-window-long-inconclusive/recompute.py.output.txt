@@ -1,0 +1,505 @@
+{
+  "scope": "portable raw sample/control arithmetic only; does not revalidate omitted binaries, SDK, original host or numerical execution",
+  "measurement_children": 30,
+  "qualification_children": 8,
+  "primary_cohort_gains": [
+    0.13884701471112693,
+    0.1408630474789063,
+    0.15131084104480197
+  ],
+  "median_primary_gain": 0.1408630474789063,
+  "max_AA_BB_relative_drift": 0.06026473908121984,
+  "twice_AA_BB": 0.12052947816243968,
+  "max_Fresh_relative_movement": 0.07400488217371655,
+  "all_variants_improved": true,
+  "confounding": [
+    "AA/BB drift exceeds predeclared 5%",
+    "Fresh movement exceeds predeclared 5%",
+    "Fresh movement is at least half the primary effect"
+  ],
+  "measured_scoped_effect": "inconclusive",
+  "default_acceptance": false,
+  "default_rejection_reasons": [],
+  "process_medians": [
+    {
+      "cohort": 1,
+      "cell": "sparse_retained",
+      "implementation": "baseline",
+      "run_id": "cohort1-0-sparse_retained-baseline",
+      "medians": {
+        "0": {
+          "wall_ns": 6790187.5,
+          "process_cpu_ns": 5733000.0
+        },
+        "1": {
+          "wall_ns": 6782187.5,
+          "process_cpu_ns": 5734000.0
+        }
+      }
+    },
+    {
+      "cohort": 1,
+      "cell": "sparse_retained",
+      "implementation": "candidate",
+      "run_id": "cohort1-1-sparse_retained-candidate",
+      "medians": {
+        "0": {
+          "wall_ns": 5748083.5,
+          "process_cpu_ns": 5191500.0
+        },
+        "1": {
+          "wall_ns": 5757396.5,
+          "process_cpu_ns": 5194000.0
+        }
+      }
+    },
+    {
+      "cohort": 1,
+      "cell": "sparse_retained",
+      "implementation": "candidate",
+      "run_id": "cohort1-2-sparse_retained-candidate",
+      "medians": {
+        "0": {
+          "wall_ns": 5933937.5,
+          "process_cpu_ns": 5457000.0
+        },
+        "1": {
+          "wall_ns": 5949333.5,
+          "process_cpu_ns": 5406000.0
+        }
+      }
+    },
+    {
+      "cohort": 1,
+      "cell": "sparse_retained",
+      "implementation": "baseline",
+      "run_id": "cohort1-3-sparse_retained-baseline",
+      "medians": {
+        "0": {
+          "wall_ns": 6790624.5,
+          "process_cpu_ns": 5729500.0
+        },
+        "1": {
+          "wall_ns": 6796812.0,
+          "process_cpu_ns": 5732500.0
+        }
+      }
+    },
+    {
+      "cohort": 1,
+      "cell": "fresh",
+      "implementation": "baseline",
+      "run_id": "cohort1-4-fresh-baseline",
+      "medians": {
+        "0": {
+          "wall_ns": 6779396.0,
+          "process_cpu_ns": 5711000.0
+        },
+        "1": {
+          "wall_ns": 6773354.0,
+          "process_cpu_ns": 5712000.0
+        }
+      }
+    },
+    {
+      "cohort": 1,
+      "cell": "fresh",
+      "implementation": "candidate",
+      "run_id": "cohort1-5-fresh-candidate",
+      "medians": {
+        "0": {
+          "wall_ns": 6793187.5,
+          "process_cpu_ns": 5744500.0
+        },
+        "1": {
+          "wall_ns": 6778167.0,
+          "process_cpu_ns": 5736500.0
+        }
+      }
+    },
+    {
+      "cohort": 1,
+      "cell": "dense_retained",
+      "implementation": "baseline",
+      "run_id": "cohort1-6-dense_retained-baseline",
+      "medians": {
+        "0": {
+          "wall_ns": 4539145.5,
+          "process_cpu_ns": 3666500.0
+        },
+        "1": {
+          "wall_ns": 4538917.0,
+          "process_cpu_ns": 3659000.0
+        }
+      }
+    },
+    {
+      "cohort": 1,
+      "cell": "dense_retained",
+      "implementation": "candidate",
+      "run_id": "cohort1-7-dense_retained-candidate",
+      "medians": {
+        "0": {
+          "wall_ns": 4551000.0,
+          "process_cpu_ns": 3675500.0
+        },
+        "1": {
+          "wall_ns": 4550125.0,
+          "process_cpu_ns": 3673000.0
+        }
+      }
+    },
+    {
+      "cohort": 1,
+      "cell": "cpu_retained",
+      "implementation": "baseline",
+      "run_id": "cohort1-8-cpu_retained-baseline",
+      "medians": {
+        "0": {
+          "wall_ns": 5639291.5,
+          "process_cpu_ns": 5640000.0
+        },
+        "1": {
+          "wall_ns": 5638249.5,
+          "process_cpu_ns": 5638500.0
+        }
+      }
+    },
+    {
+      "cohort": 1,
+      "cell": "cpu_retained",
+      "implementation": "candidate",
+      "run_id": "cohort1-9-cpu_retained-candidate",
+      "medians": {
+        "0": {
+          "wall_ns": 5649062.5,
+          "process_cpu_ns": 5649000.0
+        },
+        "1": {
+          "wall_ns": 5649458.5,
+          "process_cpu_ns": 5650000.0
+        }
+      }
+    },
+    {
+      "cohort": 2,
+      "cell": "sparse_retained",
+      "implementation": "candidate",
+      "run_id": "cohort2-0-sparse_retained-candidate",
+      "medians": {
+        "0": {
+          "wall_ns": 5867833.0,
+          "process_cpu_ns": 5211000.0
+        },
+        "1": {
+          "wall_ns": 5869417.0,
+          "process_cpu_ns": 5209500.0
+        }
+      }
+    },
+    {
+      "cohort": 2,
+      "cell": "sparse_retained",
+      "implementation": "baseline",
+      "run_id": "cohort2-1-sparse_retained-baseline",
+      "medians": {
+        "0": {
+          "wall_ns": 6779875.0,
+          "process_cpu_ns": 5724000.0
+        },
+        "1": {
+          "wall_ns": 6775562.5,
+          "process_cpu_ns": 5723000.0
+        }
+      }
+    },
+    {
+      "cohort": 2,
+      "cell": "sparse_retained",
+      "implementation": "baseline",
+      "run_id": "cohort2-2-sparse_retained-baseline",
+      "medians": {
+        "0": {
+          "wall_ns": 6790333.0,
+          "process_cpu_ns": 5718000.0
+        },
+        "1": {
+          "wall_ns": 6781145.5,
+          "process_cpu_ns": 5716500.0
+        }
+      }
+    },
+    {
+      "cohort": 2,
+      "cell": "sparse_retained",
+      "implementation": "candidate",
+      "run_id": "cohort2-3-sparse_retained-candidate",
+      "medians": {
+        "0": {
+          "wall_ns": 5783854.5,
+          "process_cpu_ns": 5199000.0
+        },
+        "1": {
+          "wall_ns": 5784624.5,
+          "process_cpu_ns": 5200500.0
+        }
+      }
+    },
+    {
+      "cohort": 2,
+      "cell": "fresh",
+      "implementation": "candidate",
+      "run_id": "cohort2-4-fresh-candidate",
+      "medians": {
+        "0": {
+          "wall_ns": 6782749.5,
+          "process_cpu_ns": 5712000.0
+        },
+        "1": {
+          "wall_ns": 6786958.5,
+          "process_cpu_ns": 5711500.0
+        }
+      }
+    },
+    {
+      "cohort": 2,
+      "cell": "fresh",
+      "implementation": "baseline",
+      "run_id": "cohort2-5-fresh-baseline",
+      "medians": {
+        "0": {
+          "wall_ns": 6776521.0,
+          "process_cpu_ns": 5724000.0
+        },
+        "1": {
+          "wall_ns": 6777958.0,
+          "process_cpu_ns": 5724500.0
+        }
+      }
+    },
+    {
+      "cohort": 2,
+      "cell": "dense_retained",
+      "implementation": "candidate",
+      "run_id": "cohort2-6-dense_retained-candidate",
+      "medians": {
+        "0": {
+          "wall_ns": 4546604.5,
+          "process_cpu_ns": 3683500.0
+        },
+        "1": {
+          "wall_ns": 4551604.5,
+          "process_cpu_ns": 3677500.0
+        }
+      }
+    },
+    {
+      "cohort": 2,
+      "cell": "dense_retained",
+      "implementation": "baseline",
+      "run_id": "cohort2-7-dense_retained-baseline",
+      "medians": {
+        "0": {
+          "wall_ns": 4551334.0,
+          "process_cpu_ns": 3681000.0
+        },
+        "1": {
+          "wall_ns": 4545791.5,
+          "process_cpu_ns": 3685000.0
+        }
+      }
+    },
+    {
+      "cohort": 2,
+      "cell": "cpu_retained",
+      "implementation": "candidate",
+      "run_id": "cohort2-8-cpu_retained-candidate",
+      "medians": {
+        "0": {
+          "wall_ns": 5667167.0,
+          "process_cpu_ns": 5667500.0
+        },
+        "1": {
+          "wall_ns": 5670208.5,
+          "process_cpu_ns": 5670500.0
+        }
+      }
+    },
+    {
+      "cohort": 2,
+      "cell": "cpu_retained",
+      "implementation": "baseline",
+      "run_id": "cohort2-9-cpu_retained-baseline",
+      "medians": {
+        "0": {
+          "wall_ns": 5639271.0,
+          "process_cpu_ns": 5640000.0
+        },
+        "1": {
+          "wall_ns": 5641771.5,
+          "process_cpu_ns": 5642000.0
+        }
+      }
+    },
+    {
+      "cohort": 3,
+      "cell": "sparse_retained",
+      "implementation": "baseline",
+      "run_id": "cohort3-0-sparse_retained-baseline",
+      "medians": {
+        "0": {
+          "wall_ns": 6789021.0,
+          "process_cpu_ns": 5731000.0
+        },
+        "1": {
+          "wall_ns": 6792250.0,
+          "process_cpu_ns": 5728000.0
+        }
+      }
+    },
+    {
+      "cohort": 3,
+      "cell": "sparse_retained",
+      "implementation": "candidate",
+      "run_id": "cohort3-1-sparse_retained-candidate",
+      "medians": {
+        "0": {
+          "wall_ns": 5848395.5,
+          "process_cpu_ns": 5211000.0
+        },
+        "1": {
+          "wall_ns": 5846521.0,
+          "process_cpu_ns": 5212500.0
+        }
+      }
+    },
+    {
+      "cohort": 3,
+      "cell": "sparse_retained",
+      "implementation": "candidate",
+      "run_id": "cohort3-2-sparse_retained-candidate",
+      "medians": {
+        "0": {
+          "wall_ns": 6022209.0,
+          "process_cpu_ns": 5574500.0
+        },
+        "1": {
+          "wall_ns": 6050729.5,
+          "process_cpu_ns": 5534000.0
+        }
+      }
+    },
+    {
+      "cohort": 3,
+      "cell": "sparse_retained",
+      "implementation": "baseline",
+      "run_id": "cohort3-3-sparse_retained-baseline",
+      "medians": {
+        "0": {
+          "wall_ns": 7196271.0,
+          "process_cpu_ns": 6206500.0
+        },
+        "1": {
+          "wall_ns": 7227833.5,
+          "process_cpu_ns": 6262500.0
+        }
+      }
+    },
+    {
+      "cohort": 3,
+      "cell": "fresh",
+      "implementation": "baseline",
+      "run_id": "cohort3-4-fresh-baseline",
+      "medians": {
+        "0": {
+          "wall_ns": 7803312.5,
+          "process_cpu_ns": 6823000.0
+        },
+        "1": {
+          "wall_ns": 7874771.0,
+          "process_cpu_ns": 6853500.0
+        }
+      }
+    },
+    {
+      "cohort": 3,
+      "cell": "fresh",
+      "implementation": "candidate",
+      "run_id": "cohort3-5-fresh-candidate",
+      "medians": {
+        "0": {
+          "wall_ns": 7263833.5,
+          "process_cpu_ns": 6303000.0
+        },
+        "1": {
+          "wall_ns": 7291999.5,
+          "process_cpu_ns": 6334000.0
+        }
+      }
+    },
+    {
+      "cohort": 3,
+      "cell": "dense_retained",
+      "implementation": "baseline",
+      "run_id": "cohort3-6-dense_retained-baseline",
+      "medians": {
+        "0": {
+          "wall_ns": 5002458.5,
+          "process_cpu_ns": 4120000.0
+        },
+        "1": {
+          "wall_ns": 5058083.5,
+          "process_cpu_ns": 4136000.0
+        }
+      }
+    },
+    {
+      "cohort": 3,
+      "cell": "dense_retained",
+      "implementation": "candidate",
+      "run_id": "cohort3-7-dense_retained-candidate",
+      "medians": {
+        "0": {
+          "wall_ns": 5003625.0,
+          "process_cpu_ns": 4111500.0
+        },
+        "1": {
+          "wall_ns": 5004083.5,
+          "process_cpu_ns": 4096000.0
+        }
+      }
+    },
+    {
+      "cohort": 3,
+      "cell": "cpu_retained",
+      "implementation": "baseline",
+      "run_id": "cohort3-8-cpu_retained-baseline",
+      "medians": {
+        "0": {
+          "wall_ns": 5738750.0,
+          "process_cpu_ns": 5728500.0
+        },
+        "1": {
+          "wall_ns": 5753688.0,
+          "process_cpu_ns": 5745500.0
+        }
+      }
+    },
+    {
+      "cohort": 3,
+      "cell": "cpu_retained",
+      "implementation": "candidate",
+      "run_id": "cohort3-9-cpu_retained-candidate",
+      "medians": {
+        "0": {
+          "wall_ns": 5682063.0,
+          "process_cpu_ns": 5677500.0
+        },
+        "1": {
+          "wall_ns": 5687458.0,
+          "process_cpu_ns": 5683000.0
+        }
+      }
+    }
+  ]
+}
