@@ -28,6 +28,11 @@ pub struct DecisionInputLimitError {
     pub limit: usize,
 }
 
+/// Valid decision input was refused by its configured preparation limit or policy.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct DecisionPreparationError(pub String);
+
 /// Independent token, rendered-byte and template-execution admission limits.
 #[derive(Debug, Clone, Copy)]
 pub struct DecisionLimits {

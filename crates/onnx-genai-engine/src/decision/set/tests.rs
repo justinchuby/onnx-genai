@@ -471,3 +471,77 @@ fn native_joint_recipe_does_not_partition_local_template_fuel() {
 mod media {
     include!("media_tests.rs");
 }
+
+#[test]
+fn native_set_request_preparation_limits_are_typed_and_leave_forward_unstarted() {
+    let dir = fixture("packed", "causal", false);
+    let mut engine = engine(dir.path());
+    for (bytes, tokens) in [(32, 64), (4096, 3)] {
+        let mut batch = request(&engine, "world");
+        batch.limits.template.max_output_bytes = NonZeroUsize::new(bytes).unwrap();
+        batch.limits.max_input_tokens = NonZeroUsize::new(tokens).unwrap();
+        batch.state = serde_json::json!("hello ".repeat(100));
+        let error = match engine.decide_batch(batch) {
+            Err(error) => error,
+            Ok(_) => panic!("request limit must refuse"),
+        };
+        assert!(
+            error.is::<crate::decision::DecisionPreparationError>(),
+            "{error:#}"
+        );
+        assert_eq!(engine.native_component_run_count(), Some(0));
+    }
+    let result = engine.decide_batch(request(&engine, "world")).unwrap();
+    let (expected, usage) = reference(true, false, 5, false);
+    assert_numeric(&result, &expected, usage);
+}
+
+fn is_limit(error: &onnx_genai_ort::OrtError) -> bool {
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(cause) = next {
+        if cause.is::<onnx_genai_ort::TemplateLimitError>() {
+            return true;
+        }
+        next = cause.source();
+    }
+    false
+}
+#[test]
+fn configured_render_limits_remain_typed_and_model_errors_remain_distinct() {
+    let kwargs = std::collections::BTreeMap::new();
+    for (source, bytes, operations) in [
+        ("{{ 'abcdefgh' }}", 4, 1000),
+        ("{% for x in range(100) %}x{% endfor %}", 1024, 1),
+    ] {
+        let error = onnx_genai_ort::ChatTemplate::from_source(source)
+            .render_with_limited_kwargs(
+                &[],
+                None,
+                false,
+                None,
+                &kwargs,
+                TemplateLimits {
+                    max_output_bytes: std::num::NonZeroUsize::new(bytes).unwrap(),
+                    max_operations: std::num::NonZeroU64::new(operations).unwrap(),
+                },
+            )
+            .unwrap_err();
+        assert!(is_limit(&error), "{error:#}");
+    }
+    for source in ["{% if", "{{ raise_exception('authored model failure') }}"] {
+        let error = onnx_genai_ort::ChatTemplate::from_source(source)
+            .render_with_limited_kwargs(
+                &[],
+                None,
+                false,
+                None,
+                &kwargs,
+                TemplateLimits {
+                    max_output_bytes: std::num::NonZeroUsize::new(1024).unwrap(),
+                    max_operations: std::num::NonZeroU64::new(1000).unwrap(),
+                },
+            )
+            .unwrap_err();
+        assert!(!is_limit(&error), "{error:#}");
+    }
+}

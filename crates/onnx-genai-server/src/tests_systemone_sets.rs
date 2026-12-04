@@ -1,15 +1,20 @@
 use super::*;
 
 fn set_router(mode: &str, protected: bool) -> (tempfile::TempDir, axum::Router) {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/onnx_genai_workflows/decision_sets");
+    set_router_custom(mode,protected,4*1024*1024,false,false)
+}
+fn set_router_custom(mode:&str,protected:bool,prompt_bytes:usize,media:bool,broken:bool)->(tempfile::TempDir,axum::Router) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(if media {"../../tests/fixtures/onnx_genai_workflows/decision_sets_media"}else{"../../tests/fixtures/onnx_genai_workflows/decision_sets"});
     let dir = tempfile::tempdir().unwrap();
-    for file in ["tokenizer.json", "model.onnx.textproto"] { std::fs::copy(root.join(file), dir.path().join(file)).unwrap(); }
+    for file in if media {vec!["tokenizer.json", "model.onnx.textproto","model-spoken.onnx.textproto","white.png","black.png"]}else{vec!["tokenizer.json", "model.onnx.textproto"]} { std::fs::copy(root.join(file), dir.path().join(file)).unwrap(); }
     let mut metadata: Value = serde_json::from_slice(&std::fs::read(root.join("inference_metadata.json")).unwrap()).unwrap();
     metadata["profiles"]["decision_head"]["decision"]["set"]["execution"] = if mode == "joint" { json!({"mode":"joint"}) } else { json!({"mode":"packed","max_questions":2,"spoken":"reject"}) };
+    if broken {metadata["profiles"]["decision_head"]["decision"]["set"]["recipe"]["shared"]["template"]=json!("{{ raise_exception('authored model failure') }}");}
     std::fs::write(dir.path().join("inference_metadata.json"), serde_json::to_vec(&metadata).unwrap()).unwrap();
     let mut config = ServerConfig { parallel: ParallelWorkerCount::ONE,
         engine_config: EngineConfig { decode_backend: EngineDecodeBackend::Native, native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu), ..Default::default() }, ..Default::default() };
     config.engine_config.limits.host_ram_limit = onnx_genai_engine::ResourceLimit::Bytes(4 * 1024 * 1024);
+    config.max_decision_prompt_bytes=std::num::NonZeroUsize::new(prompt_bytes).unwrap();
     config.max_decision_input_tokens = std::num::NonZeroUsize::new(64).unwrap();
     if protected { config.api_keys = crate::ApiKeys::from_keys(["set-key"]).unwrap(); }
     let state = AppState::load_with_config(dir.path(), Some("set-fixture".into()), config).unwrap();
@@ -135,4 +140,23 @@ fn reference(
         }
     }
     (answer, usage)
+}
+
+#[tokio::test]
+async fn native_systemone_set_http_prompt_limit_is_client_refusal_and_same_model_retries() {
+    let (_dir,router)=set_router_custom("packed",false,128,false,false);let mut oversized=set_request("world");oversized["state"]=json!("hello ".repeat(100));
+    let (status,error)=set_call(router.clone(),oversized,false).await;assert_eq!(status,StatusCode::BAD_REQUEST,"{error}");assert!(error.get("answers").is_none());assert!(error["error"]["message"].as_str().unwrap().contains("template limit"),"{error}");
+    let(status,value)=set_call(router,set_request("world"),false).await;assert_eq!(status,StatusCode::OK,"{value}");assert_set_response(&value,true,5);
+}
+#[tokio::test]
+async fn native_systemone_set_http_spoken_policy_is_client_refusal_and_text_retries() {
+    use base64::Engine as _;
+    let(dir,router)=set_router_custom("packed",false,4096,true,false);let wav=onnx_genai_preprocess::audio::encode_wav_pcm16(&[0.25;64],16000,1).unwrap();let audio=base64::engine::general_purpose::STANDARD.encode(&wav);let image=base64::engine::general_purpose::STANDARD.encode(std::fs::read(dir.path().join("white.png")).unwrap());
+    let mut valid=set_request("world");valid["files"]=json!([format!("data:image/png;base64,{image}"),format!("data:audio/wav;base64,{audio}")]);let mut spoken=valid.clone();spoken["questions"]["q1"]["instructions"]=json!({"type":"input_audio","input_audio":{"data":audio,"format":"wav"}});
+    let(status,error)=set_call(router.clone(),spoken,false).await;assert_eq!(status,StatusCode::BAD_REQUEST,"{error}");assert!(error.get("answers").is_none());assert!(error["error"]["message"].as_str().unwrap().contains("spoken=reject"),"{error}");
+    let(status,value)=set_call(router,valid,false).await;assert_eq!(status,StatusCode::OK,"{value}");assert_eq!(value["answers"].as_object().unwrap().len(),3);assert_eq!(value["usage"],json!({"input_tokens":15,"output_tokens":0}));
+}
+#[tokio::test]
+async fn native_systemone_set_http_authored_template_failure_remains_server_error() {
+    let(_dir,router)=set_router_custom("joint",false,4096,false,true);let(status,error)=set_call(router,set_request("world"),false).await;assert_eq!(status,StatusCode::INTERNAL_SERVER_ERROR,"{error}");assert!(error.get("answers").is_none());assert!(error["error"]["message"].as_str().unwrap().contains("authored model failure"),"{error}");
 }

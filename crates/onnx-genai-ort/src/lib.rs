@@ -68,7 +68,8 @@ pub mod value;
 pub use allocator::{Allocator, AllocatorType, MemoryInfo, MemoryType};
 pub use binding::IoBinding;
 pub use chat_template::{
-    ChatMessage, ChatRole, ChatTemplate, TemplateContent, TemplateContentPart, TemplateLimits,
+    ChatMessage, ChatRole, ChatTemplate, TemplateContent, TemplateContentPart, TemplateLimitError,
+    TemplateLimits,
 };
 pub use decode::{
     BatchStepLogits, BatchedDecodeSession, BatchedSharedBufferDecodeSession,

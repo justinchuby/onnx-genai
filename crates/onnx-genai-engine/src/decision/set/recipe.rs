@@ -6,6 +6,12 @@ use onnx_genai_metadata::*;
 use onnx_genai_ort::{ChatTemplate, TemplateLimits, TokenizationOptions, Tokenizer};
 use std::collections::BTreeMap;
 
+macro_rules! request_ensure {
+    ($condition:expr, $($message:tt)*) => {
+        ensure!($condition, crate::decision::DecisionPreparationError(format!($($message)*)))
+    };
+}
+
 pub struct QuestionInput<'a> {
     pub kind: DecisionKind,
     pub instructions: &'a serde_json::Value,
@@ -23,11 +29,16 @@ fn encode_piece(
     let(text,parse_special)=match source {
         DecisionPieceText::Literal{text,parse_special}=>(std::borrow::Cow::Borrowed(text.as_str()),*parse_special),
         DecisionPieceText::Rendered{template}=>(std::borrow::Cow::Owned(ChatTemplate::from_source(template).render_with_limited_kwargs(&[],None,false,None,kwargs,TemplateLimits {
-            max_output_bytes:std::num::NonZeroUsize::new(*remaining_bytes).context("decision batch rendered-byte limit exhausted; reduce request text or raise its configured limit")?,
+            max_output_bytes:std::num::NonZeroUsize::new(*remaining_bytes).context(crate::decision::DecisionPreparationError("decision batch rendered-byte limit exhausted; reduce request text or raise its configured limit".into()))?,
             max_operations:limits.max_operations,
-        }).with_context(||format!("render decision.set.recipe.{piece_name}; simplify the template or raise its local VM limit"))?),false),
+        }).map_err(|error| {
+            let error=anyhow::Error::new(error);
+            if error.chain().any(|cause| cause.is::<onnx_genai_ort::TemplateLimitError>()) {
+                error.context(crate::decision::DecisionPreparationError(format!("decision.set.recipe.{piece_name} exceeds the configured template limit; reduce request text or raise max_decision_prompt_bytes/max_decision_template_operations")))
+            } else { error }
+        }).with_context(||format!("render decision.set.recipe.{piece_name}; correct the template or its configured limits"))?),false),
     };
-    ensure!(
+    request_ensure!(
         text.len() <= *remaining_bytes,
         "decision.set.recipe.{piece_name} exceeds the batch rendered-byte limit; reduce request text or increase the configured limit"
     );
@@ -58,7 +69,7 @@ fn append_piece(
     *token_count = token_count
         .checked_add(tokens.len())
         .context("decision set token count overflows")?;
-    ensure!(
+    request_ensure!(
         *token_count <= limit,
         "decision set has {} text tokens, exceeding its {limit}-token limit; reduce state/questions or the packed set size",
         *token_count
@@ -103,7 +114,7 @@ pub fn prepare_layouts(
             spoken,
         } => {
             if questions.iter().any(|question| question.spoken) {
-                ensure!(
+                request_ensure!(
                     matches!(spoken, PackedSpokenPolicy::Independent),
                     "packed decision request includes spoken instructions but metadata declares spoken=reject; choose a profile explicitly admitting independent fallback"
                 );
@@ -127,7 +138,7 @@ pub fn prepare_layouts(
     // actual declared output head; per-question preparation only clones IDs.
     let mut label_bytes = 0usize;
     let mut label_tokens = 0usize;
-    ensure!(
+    request_ensure!(
         spec.labels.len() <= maximum_tokens,
         "decision label catalog has {} nonempty groups, exceeding its {maximum_tokens}-token limit; reduce authored labels or raise the explicit input-token limit",
         spec.labels.len()
@@ -137,7 +148,7 @@ pub fn prepare_layouts(
         label_bytes = label_bytes
             .checked_add(text.len())
             .context("decision label catalog byte count overflows")?;
-        ensure!(
+        request_ensure!(
             label_bytes <= template_limits.max_output_bytes.get(),
             "decision label catalog exceeds its {}-byte limit at label {index}; shorten authored decision.set.labels",
             template_limits.max_output_bytes
@@ -158,7 +169,7 @@ pub fn prepare_layouts(
         label_tokens = label_tokens
             .checked_add(ids.len())
             .context("decision label catalog token count overflows")?;
-        ensure!(
+        request_ensure!(
             label_tokens <= maximum_tokens,
             "decision label catalog exceeds its {maximum_tokens}-token limit at label {index}; shorten authored labels or raise the explicit input-token limit"
         );
@@ -207,7 +218,7 @@ pub fn prepare_layouts(
         for (local, original) in group.clone().enumerate() {
             control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
             let q = &questions[original];
-            ensure!(
+            request_ensure!(
                 !q.options.is_empty() && q.options.len() <= spec.labels.len(),
                 "decision question {original} offers {} options but the authored head declares {} label groups",
                 q.options.len(),
@@ -292,7 +303,7 @@ pub fn prepare_layouts(
             .map(Vec::len)
             .try_fold(0usize, |n, v| n.checked_add(v))
             .context("decision label token count overflow")?;
-        ensure!(
+        request_ensure!(
             labels <= maximum_tokens,
             "decision set labels use {labels} tokens, exceeding its {maximum_tokens}-token label-workspace limit; shorten authored label groups"
         );

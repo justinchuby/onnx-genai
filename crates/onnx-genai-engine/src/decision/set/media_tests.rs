@@ -39,7 +39,7 @@ fn native_any_spoken_question_uses_only_the_declared_whole_request_independent_f
     for policy in ["independent","reject"] {
         let dir=media_fixture("packed","grouped_kinds",policy);let mut engine=engine(dir.path());let picture=image(dir.path());let audio=wave(64);let spoken=wave(96);let mut batch=media_request(&engine,&picture,&audio);let contract=Arc::new(decision_contract(engine.metadata()).unwrap().unwrap());
         batch.questions[1]=DecisionBatchQuestion {question:DecisionQuestion::from_value(&contract,serde_json::json!({"type":"score","instructions":{"type":"input_audio"},"criteria":["hello","world","the"]}),NonZeroUsize::new(3).unwrap()).unwrap(),spoken:Some(spoken.clone())};
-        if policy=="reject" {let error=match engine.decide_batch(batch){Ok(_)=>panic!("spoken reject must prevent execution"),Err(error)=>error};assert!(format!("{error:#}").contains("spoken=reject"));assert_eq!(engine.native_component_run_count(),Some(0));}
+        if policy=="reject" {let error=match engine.decide_batch(batch){Ok(_)=>panic!("spoken reject must prevent execution"),Err(error)=>error};assert!(format!("{error:#}").contains("spoken=reject"));assert!(error.is::<crate::decision::DecisionPreparationError>());assert_eq!(engine.native_component_run_count(),Some(0));}
         else {let result=engine.decide_batch(batch).unwrap();let shift=state_shift(&picture,&audio);let spoken_shift=spoken.iter().map(|x|f64::from(*x)).sum::<f64>()*3e-6;let(expected,usage)=media_reference(false,false,5,false,true,&[shift,shift+spoken_shift,shift]);assert_eq!(usage,16);assert_numeric(&result,&expected,usage);assert_eq!(engine.native_component_run_count(),Some(3));}
     }
 }

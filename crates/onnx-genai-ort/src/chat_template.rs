@@ -29,6 +29,19 @@ pub struct TemplateLimits {
     pub max_operations: std::num::NonZeroU64,
 }
 
+/// A configured template output-byte or native VM-operation limit was reached.
+/// Syntax, model-template errors and allocator failures remain distinct causes.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "chat template exceeded configured limits (max_output_bytes={max_output_bytes}, max_operations={max_operations}): {source:#}"
+)]
+pub struct TemplateLimitError {
+    pub max_output_bytes: usize,
+    pub max_operations: u64,
+    #[source]
+    source: minijinja::Error,
+}
+
 /// Chat roles understood by common Hugging Face chat templates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatRole {
@@ -550,10 +563,12 @@ impl ChatTemplate {
             struct Output {
                 bytes: Vec<u8>,
                 limit: usize,
+                exceeded: bool,
             }
             impl std::io::Write for Output {
                 fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
                     if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+                        self.exceeded = true;
                         return Err(std::io::Error::other(format!(
                             "template exceeds {} output bytes",
                             self.limit
@@ -572,8 +587,28 @@ impl ChatTemplate {
             let mut output = Output {
                 bytes: Vec::new(),
                 limit: limits.max_output_bytes.get(),
+                exceeded: false,
             };
-            template.render_captured_to(context,&mut output).map_err(|error|OrtError::InvalidArgument(format!("chat template render exceeded limits or failed (max_output_bytes={}, max_operations={}): {error:#}",limits.max_output_bytes,limits.max_operations)))?;
+            template
+                .render_captured_to(context, &mut output)
+                .map_err(|error| {
+                    let limited =
+                        output.exceeded || error.kind() == minijinja::ErrorKind::OutOfFuel;
+                    let source: Box<dyn std::error::Error + Send + Sync> = if limited {
+                        Box::new(TemplateLimitError {
+                            max_output_bytes: limits.max_output_bytes.get(),
+                            max_operations: limits.max_operations.get(),
+                            source: error,
+                        })
+                    } else {
+                        Box::new(error)
+                    };
+                    OrtError::BackendExecution {
+                        backend: "Jinja",
+                        operation: "render model chat template".into(),
+                        source,
+                    }
+                })?;
             String::from_utf8(output.bytes).map_err(|error| {
                 OrtError::InvalidArgument(format!(
                     "chat template output is not UTF-8: {error}; repair the template"

@@ -646,6 +646,12 @@ impl DriverFailure {
                 kind: DriverFailureKind::InvalidRequest,
             };
         }
+        if error.is::<onnx_genai_engine::decision::DecisionPreparationError>() {
+            return Self {
+                message: format!("{error:#}"),
+                kind: DriverFailureKind::InvalidRequest,
+            };
+        }
         if let Some(limit) = error.chain().find_map(|source| {
             source.downcast_ref::<onnx_genai_engine::decision::DecisionInputLimitError>()
         }) {
