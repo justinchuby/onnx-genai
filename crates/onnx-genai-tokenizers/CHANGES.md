@@ -6,3 +6,5 @@
 - Add actual Split/token-ID/UTF-8-offset controls for Unicode Lu/Ll categories, including titlecase and Other_Lowercase counterexamples; tokenizer production semantics are unchanged.
 
 - Add immutable canonical TokenIdInventory of occupied original IDs, preserving sparse holes, aliases and high input-only IDs without allocating by maximum ID. Generation/output authority remains external to this membership.
+
+- Keep downloaded/generated root `data/` as local test input only; exclude it from Cargo packages and corresponding-source staging/scans. Preserve the complete pinned original archive and the distinct `testdata/` source boundary.
