@@ -2525,6 +2525,21 @@ fn validate_workflow(
     version: crate::version::SchemaVersion,
     errors: &mut Vec<String>,
 ) {
+    if workflow.storage_policy == crate::WorkflowStoragePolicy::PrivateHost {
+        if let Err(error) = crate::version::gate_feature_use(
+            version,
+            crate::version::SchemaFeature::PrivateHostWorkflows,
+            "pipeline.workflow.storage_policy",
+        ) {
+            errors.push(error);
+        }
+        if !workflow.state.is_empty()
+            || !workflow.effects.is_empty()
+            || workflow.publication_mode != crate::WorkflowPublicationMode::CommitOnly
+        {
+            errors.push("pipeline.workflow.storage_policy private_host requires a stateless commit_only workflow without external effects; use reusable storage for stateful/effectful workflows".into());
+        }
+    }
     validate_output_protocols(workflow, version, errors);
     let compiled = match crate::compile_workflow(workflow) {
         Ok(compiled) => compiled,

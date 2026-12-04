@@ -125,6 +125,9 @@ pub(crate) async fn props(
             "decision_media_order": handle.engine.decision.as_ref().map(|contract|contract.media().iter().map(|m|m.kind).collect::<Vec<_>>()),
             "decision_audio_limit": handle.engine.decision.as_ref().map(|contract|contract.media().iter().filter(|m|m.kind==onnx_genai_metadata::EncodedMediaKind::Audio).count()),
             "decision_spoken_instructions": handle.engine.decision.as_ref().is_some_and(|contract|contract.spoken_input().is_some()),
+            "decision_set_execution": handle.engine.decision.as_ref().and_then(|contract|contract.spec().set.as_ref()).map(|set|&set.execution),
+            "decision_set_attention": handle.engine.decision.as_ref().and_then(|contract|contract.spec().set.as_ref()).map(|set|set.attention),
+            "decision_set_media_order": handle.engine.decision.as_ref().and_then(|contract|contract.spec().set.as_ref()).map(|set|set.media_order),
             "reranking": handle.engine.reranking.is_some(),
             "reranking_image_limits": handle.engine.reranking.as_ref().map(|contract|json!({"query":contract.query_images().len(),"document":contract.document_images().len()}))
     });

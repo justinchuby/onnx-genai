@@ -1,0 +1,334 @@
+{
+  "schema_version": "v1.25",
+  "package": {
+    "tokenizer": {
+      "algorithm": "word_level",
+      "vocab_size": 32,
+      "artifacts": [
+        {
+          "location": "tokenizer.json"
+        }
+      ],
+      "special_tokens": {
+        "bos_token_id": 2,
+        "eos_token_id": [
+          3
+        ]
+      }
+    }
+  },
+  "profiles": {
+    "decision_head": {
+      "kind": "decision",
+      "version": "4",
+      "outputs": {
+        "probabilities": "probabilities",
+        "label_logits": "label_logits",
+        "prompt_tokens": "prompt_tokens"
+      },
+      "decision": {
+        "input_policy": {
+          "state": "payload_or_null",
+          "instructions": {
+            "kind": "required",
+            "payload": "text"
+          },
+          "default_type": "choice",
+          "choice": {
+            "kind": "dynamic",
+            "minimum": 2,
+            "order": "request",
+            "descriptions": "payload",
+            "nonempty_keys": true
+          },
+          "score": {
+            "minimum": 2,
+            "maximum": 3,
+            "descriptions": "payload",
+            "legend": "structured"
+          },
+          "noul": {
+            "order": "false_first",
+            "criteria": {
+              "kind": "strict",
+              "descriptions": "payload"
+            }
+          }
+        },
+        "max_options": 3,
+        "variants": "direct",
+        "choice_confidence": "uniform_margin",
+        "score_confidence": "mode_distance",
+        "score": "expected_level",
+        "set": {
+          "execution": {
+            "mode": "packed",
+            "max_questions": 2,
+            "spoken": "reject"
+          },
+          "media_order": "declared_mixed",
+          "attention": "causal",
+          "recipe": {
+            "shared": {
+              "source": "rendered",
+              "template": "{{ state }}"
+            },
+            "question": {
+              "source": "rendered",
+              "template": "{{ instructions }}"
+            },
+            "option": {
+              "source": "rendered",
+              "template": "{{ option.description }}"
+            },
+            "answer": {
+              "source": "literal",
+              "text": "the",
+              "parse_special": false
+            }
+          },
+          "inputs": {
+            "token_spans": "set.token_spans",
+            "attention_bias": "set.attention_bias",
+            "answer_positions": "set.answer_positions",
+            "label_ids": "set.label_ids",
+            "label_mask": "set.label_mask",
+            "label_questions": "set.label_questions"
+          },
+          "span_codes": {
+            "shared": 0,
+            "choice": 1,
+            "score": 2,
+            "noul": 3,
+            "option": 4,
+            "answer": 5
+          },
+          "labels": [
+            "hello",
+            "world",
+            "the"
+          ]
+        }
+      }
+    }
+  },
+  "pipeline": {
+    "workflow": {
+      "storage_policy": "private_host",
+      "publication_mode": "commit_only",
+      "manifest": {},
+      "inputs": {
+        "set.tokens": {
+          "contract": {
+            "dtype": "int64",
+            "shape": [
+              1,
+              "sequence"
+            ],
+            "batch_layout": {
+              "kind": "request_aligned",
+              "axis": 0
+            }
+          },
+          "role": {
+            "kind": "runtime",
+            "version": "1.0",
+            "role": "prompt_tokens"
+          },
+          "source": {
+            "kind": "request"
+          },
+          "required": true
+        },
+        "set.token_spans": {
+          "contract": {
+            "dtype": "int64",
+            "shape": [
+              "sequence",
+              4
+            ]
+          },
+          "role": {
+            "kind": "opaque"
+          },
+          "source": {
+            "kind": "application",
+            "name": "set.token_spans"
+          },
+          "required": true
+        },
+        "set.attention_bias": {
+          "contract": {
+            "dtype": "float32",
+            "shape": [
+              1,
+              1,
+              "sequence",
+              "sequence"
+            ]
+          },
+          "role": {
+            "kind": "opaque"
+          },
+          "source": {
+            "kind": "application",
+            "name": "set.attention_bias"
+          },
+          "required": true
+        },
+        "set.answer_positions": {
+          "contract": {
+            "dtype": "int64",
+            "shape": [
+              "questions"
+            ]
+          },
+          "role": {
+            "kind": "opaque"
+          },
+          "source": {
+            "kind": "application",
+            "name": "set.answer_positions"
+          },
+          "required": true
+        },
+        "set.label_ids": {
+          "contract": {
+            "dtype": "int64",
+            "shape": [
+              "offered",
+              "label_tokens"
+            ]
+          },
+          "role": {
+            "kind": "opaque"
+          },
+          "source": {
+            "kind": "application",
+            "name": "set.label_ids"
+          },
+          "required": true
+        },
+        "set.label_mask": {
+          "contract": {
+            "dtype": "int64",
+            "shape": [
+              "offered",
+              "label_tokens"
+            ]
+          },
+          "role": {
+            "kind": "opaque"
+          },
+          "source": {
+            "kind": "application",
+            "name": "set.label_mask"
+          },
+          "required": true
+        },
+        "set.label_questions": {
+          "contract": {
+            "dtype": "int64",
+            "shape": [
+              "offered"
+            ]
+          },
+          "role": {
+            "kind": "opaque"
+          },
+          "source": {
+            "kind": "application",
+            "name": "set.label_questions"
+          },
+          "required": true
+        }
+      },
+      "outputs": {
+        "probabilities": {
+          "contract": {
+            "dtype": "float32",
+            "shape": [
+              "offered"
+            ]
+          },
+          "family": {
+            "kind": "materialized"
+          },
+          "role": "tensor",
+          "stage": "pre_adapter"
+        },
+        "label_logits": {
+          "contract": {
+            "dtype": "float32",
+            "shape": [
+              "questions",
+              32
+            ]
+          },
+          "family": {
+            "kind": "materialized"
+          },
+          "role": "tensor",
+          "stage": "pre_adapter"
+        },
+        "prompt_tokens": {
+          "contract": {
+            "dtype": "int64",
+            "shape": []
+          },
+          "family": {
+            "kind": "materialized"
+          },
+          "role": "tensor",
+          "stage": "pre_adapter"
+        }
+      },
+      "components": {
+        "head": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "model.onnx.textproto"
+          }
+        }
+      },
+      "steps": [
+        {
+          "kind": "invoke",
+          "component": "head",
+          "inputs": {
+            "tokens": "set.tokens",
+            "token_spans": "set.token_spans",
+            "attention_bias": "set.attention_bias",
+            "answer_positions": "set.answer_positions",
+            "label_ids": "set.label_ids",
+            "label_mask": "set.label_mask",
+            "label_questions": "set.label_questions"
+          },
+          "outputs": {
+            "probabilities": "head.probabilities",
+            "label_logits": "head.label_logits",
+            "prompt_tokens": "head.prompt_tokens"
+          }
+        },
+        {
+          "kind": "emit",
+          "value": "head.probabilities",
+          "output": "probabilities",
+          "mode": "replace"
+        },
+        {
+          "kind": "emit",
+          "value": "head.label_logits",
+          "output": "label_logits",
+          "mode": "replace"
+        },
+        {
+          "kind": "emit",
+          "value": "head.prompt_tokens",
+          "output": "prompt_tokens",
+          "mode": "replace"
+        }
+      ]
+    }
+  }
+}

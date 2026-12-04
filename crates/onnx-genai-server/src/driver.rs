@@ -373,6 +373,12 @@ pub(crate) enum DriverCommand {
         reply: oneshot::Sender<anyhow::Result<onnx_genai_engine::decision::DecisionResult>>,
         permit: WorkerPermit,
     },
+    DecideBatch {
+        request: Box<onnx_genai_engine::decision::DecisionBatchRequest>,
+        control: GenerationControl,
+        reply: oneshot::Sender<anyhow::Result<onnx_genai_engine::decision::DecisionBatchResult>>,
+        permit: WorkerPermit,
+    },
     ScorePair {
         pair: Box<onnx_genai_engine::ranking::PreparedRerankingPair>,
         reply: oneshot::Sender<anyhow::Result<onnx_genai_engine::ranking::RerankingScore>>,
@@ -637,6 +643,12 @@ impl DriverFailure {
         {
             return Self {
                 message: prefix.to_string(),
+                kind: DriverFailureKind::InvalidRequest,
+            };
+        }
+        if error.is::<onnx_genai_engine::decision::DecisionPreparationError>() {
+            return Self {
+                message: format!("{error:#}"),
                 kind: DriverFailureKind::InvalidRequest,
             };
         }
@@ -1877,6 +1889,37 @@ impl EngineDriver {
         commands
             .send(DriverCommand::Decide {
                 request: Box::new(request),
+                reply,
+                permit,
+            })
+            .await
+            .map_err(|_| GenerateSubmitError::DriverStopped)?;
+        response
+            .await
+            .map_err(|_| GenerateSubmitError::DriverStopped)?
+            .map_err(|error| GenerateSubmitError::Failed(DriverFailure::from_engine_error(&error)))
+    }
+
+    pub(crate) async fn decide_batch(
+        &self,
+        request: onnx_genai_engine::decision::DecisionBatchRequest,
+    ) -> Result<onnx_genai_engine::decision::DecisionBatchResult, GenerateSubmitError> {
+        let (commands, permit) = self.reserve_stateless_command()?;
+        let (reply, response) = oneshot::channel();
+        let control = GenerationControl::new();
+        struct CancelDecision(GenerationControl);
+        impl Drop for CancelDecision {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        // Closing the actual HTTP future cancels queued or active work through
+        // the same control observed at every workflow-node boundary.
+        let _cancel = CancelDecision(control.clone());
+        commands
+            .send(DriverCommand::DecideBatch {
+                request: Box::new(request),
+                control,
                 reply,
                 permit,
             })
@@ -3213,6 +3256,20 @@ fn handle_driver_command(
         } => {
             if !reply.is_closed() {
                 let result = engine.decide(*request);
+                if let Ok(result) = &result {
+                    crate::metrics::add_prompt_tokens(result.prompt_tokens());
+                }
+                complete_driver_reply(engine, completion, reply, result, _permit);
+            }
+        }
+        DriverCommand::DecideBatch {
+            request,
+            control,
+            reply,
+            permit: _permit,
+        } => {
+            if !reply.is_closed() {
+                let result = engine.decide_batch_with_control(*request, control);
                 if let Ok(result) = &result {
                     crate::metrics::add_prompt_tokens(result.prompt_tokens());
                 }

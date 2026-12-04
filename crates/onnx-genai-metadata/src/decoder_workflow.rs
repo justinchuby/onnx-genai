@@ -533,6 +533,7 @@ pub fn decoder_workflow(
         },
         publication_mode: crate::schema::WorkflowPublicationMode::CommitOnly,
         publication_mode_authored: compressed_state,
+        storage_policy: Default::default(),
         inputs: builder.inputs,
         outputs: BTreeMap::from([(
             TOKENS_OUTPUT.to_string(),

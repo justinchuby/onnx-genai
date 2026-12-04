@@ -1,0 +1,71 @@
+ir_version: 11
+opset_import { domain: "" version: 18 }
+graph { name: "typed_set_attention_fixture"
+node { input: "tokens" input: "axis0" output: "flat_tokens" op_type: "Squeeze" }
+node { input: "embedding" input: "flat_tokens" output: "embedded" op_type: "Gather" attribute { name: "axis" i: 0 type: INT } }
+node { input: "token_spans" input: "rolecolumn" output: "roles" op_type: "Gather" attribute { name: "axis" i: 1 type: INT } }
+node { input: "role_weights" input: "roles" output: "role_scale" op_type: "Gather" attribute { name: "axis" i: 0 type: INT } }
+node { input: "role_scale" input: "axis1" output: "role_column" op_type: "Unsqueeze" }
+node { input: "embedded" input: "role_column" output: "typed_values_base" op_type: "Mul" }
+node { input: "state_image" output: "state_image_f32" op_type: "Cast" attribute { name: "to" i: 1 type: INT } }
+node { input: "state_image_f32" input: "axis0" output: "state_image_sum" op_type: "ReduceSum" attribute { name: "keepdims" i: 0 type: INT } }
+node { input: "state_image_sum" input: "state_image_scale" output: "state_image_offset" op_type: "Mul" }
+node { input: "state_audio" output: "state_audio_f32" op_type: "Cast" attribute { name: "to" i: 1 type: INT } }
+node { input: "state_audio_f32" input: "axis0" output: "state_audio_sum" op_type: "ReduceSum" attribute { name: "keepdims" i: 0 type: INT } }
+node { input: "state_audio_sum" input: "state_audio_scale" output: "state_audio_offset" op_type: "Mul" }
+node { input: "state_image_offset" input: "state_audio_offset" output: "state_audio_combined" op_type: "Add" }
+node { input: "spoken" output: "spoken_f32" op_type: "Cast" attribute { name: "to" i: 1 type: INT } }
+node { input: "spoken_f32" input: "axis0" output: "spoken_sum" op_type: "ReduceSum" attribute { name: "keepdims" i: 0 type: INT } }
+node { input: "spoken_sum" input: "spoken_scale" output: "spoken_offset" op_type: "Mul" }
+node { input: "state_audio_combined" input: "spoken_offset" output: "spoken_combined" op_type: "Add" }
+node { input: "typed_values_base" input: "spoken_combined" output: "typed_values" op_type: "Add" }
+node { input: "attention_bias" input: "axes03" output: "attention" op_type: "Squeeze" }
+node { input: "attention" output: "attention_weights" op_type: "Softmax" attribute { name: "axis" i: -1 type: INT } }
+node { input: "attention_weights" input: "typed_values" output: "context" op_type: "MatMul" }
+node { input: "context" input: "answer_positions" output: "answer_context" op_type: "Gather" attribute { name: "axis" i: 0 type: INT } }
+node { input: "answer_context" input: "label_row" output: "label_logits" op_type: "MatMul" }
+node { input: "answer_context" input: "label_questions" output: "option_context" op_type: "Gather" attribute { name: "axis" i: 0 type: INT } }
+node { input: "option_context" input: "axis1" output: "option_context_flat" op_type: "Squeeze" }
+node { input: "label_weights" input: "label_ids" output: "group_weights" op_type: "Gather" attribute { name: "axis" i: 0 type: INT } }
+node { input: "label_mask" output: "group_mask" op_type: "Cast" attribute { name: "to" i: 1 type: INT } }
+node { input: "group_weights" input: "group_mask" output: "masked_weights" op_type: "Mul" }
+node { input: "masked_weights" input: "axislast" output: "label_weight" op_type: "ReduceSum" attribute { name: "keepdims" i: 0 type: INT } }
+node { input: "option_context_flat" input: "label_weight" output: "scores" op_type: "Mul" }
+node { input: "scores" input: "axis0" output: "score_max" op_type: "ReduceMax" attribute { name: "keepdims" i: 0 type: INT } }
+node { input: "scores" input: "score_max" output: "shifted_scores" op_type: "Sub" }
+node { input: "shifted_scores" output: "positive_scores" op_type: "Exp" }
+node { input: "label_questions" input: "axis0" output: "qrow" op_type: "Unsqueeze" }
+node { input: "label_questions" input: "axis1" output: "qcolumn" op_type: "Unsqueeze" }
+node { input: "qrow" input: "qcolumn" output: "same_question" op_type: "Equal" }
+node { input: "same_question" output: "question_membership" op_type: "Cast" attribute { name: "to" i: 1 type: INT } }
+node { input: "positive_scores" input: "axis1" output: "score_column" op_type: "Unsqueeze" }
+node { input: "question_membership" input: "score_column" output: "denominator_column" op_type: "MatMul" }
+node { input: "denominator_column" input: "axis1" output: "denominators" op_type: "Squeeze" }
+node { input: "positive_scores" input: "denominators" output: "probabilities" op_type: "Div" }
+node { input: "tokens" output: "prompt_tokens" op_type: "Size" }
+initializer { name: "axes03" data_type: 7 dims: 2 int64_data: 0 int64_data: 1 }
+initializer { name: "axis0" data_type: 7 dims: 1 int64_data: 0 }
+initializer { name: "axis1" data_type: 7 dims: 1 int64_data: 1 }
+initializer { name: "axislast" data_type: 7 dims: 1 int64_data: -1 }
+initializer { name: "rolecolumn" data_type: 7 int64_data: 0 }
+initializer { name: "embedding" data_type: 1 dims: 32 dims: 1 float_data: -0.5 float_data: -0.375 float_data: -0.25 float_data: -0.125 float_data: 0.0 float_data: 0.125 float_data: 0.25 float_data: 0.375 float_data: 0.5 float_data: 0.625 float_data: 0.75 float_data: 0.875 float_data: 1.0 float_data: 1.125 float_data: 1.25 float_data: 1.375 float_data: 1.5 float_data: 1.625 float_data: 1.75 float_data: 1.875 float_data: 2.0 float_data: 2.125 float_data: 2.25 float_data: 2.375 float_data: 2.5 float_data: 2.625 float_data: 2.75 float_data: 2.875 float_data: 3.0 float_data: 3.125 float_data: 3.25 float_data: 3.375 }
+initializer { name: "role_weights" data_type: 1 dims: 6 float_data: 1.0 float_data: 2.0 float_data: 3.0 float_data: 4.0 float_data: 5.0 float_data: 6.0 }
+initializer { name: "label_weights" data_type: 1 dims: 32 float_data: 0.0625 float_data: -0.125 float_data: 0.1875 float_data: -0.25 float_data: 0.3125 float_data: -0.375 float_data: 0.4375 float_data: -0.5 float_data: 0.5625 float_data: -0.625 float_data: 0.6875 float_data: -0.75 float_data: 0.8125 float_data: -0.875 float_data: 0.9375 float_data: -1.0 float_data: 1.0625 float_data: -1.125 float_data: 1.1875 float_data: -1.25 float_data: 1.3125 float_data: -1.375 float_data: 1.4375 float_data: -1.5 float_data: 1.5625 float_data: -1.625 float_data: 1.6875 float_data: -1.75 float_data: 1.8125 float_data: -1.875 float_data: 1.9375 float_data: -2.0 }
+initializer { name: "label_row" data_type: 1 dims: 1 dims: 32 float_data: 0.0625 float_data: -0.125 float_data: 0.1875 float_data: -0.25 float_data: 0.3125 float_data: -0.375 float_data: 0.4375 float_data: -0.5 float_data: 0.5625 float_data: -0.625 float_data: 0.6875 float_data: -0.75 float_data: 0.8125 float_data: -0.875 float_data: 0.9375 float_data: -1.0 float_data: 1.0625 float_data: -1.125 float_data: 1.1875 float_data: -1.25 float_data: 1.3125 float_data: -1.375 float_data: 1.4375 float_data: -1.5 float_data: 1.5625 float_data: -1.625 float_data: 1.6875 float_data: -1.75 float_data: 1.8125 float_data: -1.875 float_data: 1.9375 float_data: -2.0 }
+input { name: "tokens" type { tensor_type { elem_type: 7 shape { dim { dim_value: 1 } dim { dim_param: "sequence" } } } } }
+input { name: "token_spans" type { tensor_type { elem_type: 7 shape { dim { dim_param: "sequence" } dim { dim_value: 4 } } } } }
+input { name: "attention_bias" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_param: "sequence" } dim { dim_param: "sequence" } } } } }
+input { name: "answer_positions" type { tensor_type { elem_type: 7 shape { dim { dim_param: "questions" } } } } }
+input { name: "label_ids" type { tensor_type { elem_type: 7 shape { dim { dim_param: "offered" } dim { dim_param: "label_tokens" } } } } }
+input { name: "label_mask" type { tensor_type { elem_type: 7 shape { dim { dim_param: "offered" } dim { dim_param: "label_tokens" } } } } }
+input { name: "label_questions" type { tensor_type { elem_type: 7 shape { dim { dim_param: "offered" } } } } }
+output { name: "probabilities" type { tensor_type { elem_type: 1 shape { dim { dim_param: "offered" } } } } }
+output { name: "label_logits" type { tensor_type { elem_type: 1 shape { dim { dim_param: "questions" } dim { dim_value: 32 } } } } }
+output { name: "prompt_tokens" type { tensor_type { elem_type: 7 shape { } } } }
+initializer { name: "state_image_scale" data_type: 1 float_data: 1e-05 }
+initializer { name: "state_audio_scale" data_type: 1 float_data: 2e-06 }
+initializer { name: "spoken_scale" data_type: 1 float_data: 3e-06 }
+input { name: "state_image" type { tensor_type { elem_type: 2 shape { dim { dim_param: "image_bytes" } } } } }
+input { name: "state_audio" type { tensor_type { elem_type: 2 shape { dim { dim_param: "audio_bytes" } } } } }
+input { name: "spoken" type { tensor_type { elem_type: 2 shape { dim { dim_param: "spoken_bytes" } } } } }
+}
