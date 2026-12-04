@@ -1,6 +1,7 @@
 //! Authored recipe interpreter: structural roles never come from rendered text.
 use super::super::set_layout::*;
 use anyhow::{Context, ensure};
+use onnx_genai_metadata::decision::DecisionContract;
 use onnx_genai_metadata::*;
 use onnx_genai_ort::{ChatTemplate, TemplateLimits, TokenizationOptions, Tokenizer};
 use std::collections::BTreeMap;
