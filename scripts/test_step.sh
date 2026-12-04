@@ -48,16 +48,8 @@
 # packages"); so is a wrong `--test <target>`. A wrong test filter is not. The
 # guard restores the symmetry.
 #
-# `Rust quality` has the same exposure in three MLAS steps (#2055). They are
-# the ONLY place the `--features mlas` code path is tested -- the coverage lane
-# builds this crate without MLAS -- and each selects by module path:
-#
-#     cargo test -p onnx-runtime-ep-cpu --no-default-features --features mlas \
-#         kernels::moe::
-#
-# Measured on this repo: changing that filter to `kernels::moe_renamed::`
-# prints `test result: ok. 0 passed` and exits 0. A module rename therefore
-# retires the real-MLAS bit-exactness falsifiers without turning anything red.
+# Named native oracle steps have the same exposure: guard every filter so a
+# renamed test cannot silently retire numerical and dispatch validation.
 #
 # ── What counts as "ran" ───────────────────────────────────────────────────
 #

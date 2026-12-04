@@ -218,9 +218,8 @@ STATUS=$?
 check "run_test_step propagates a real failure's exit status" \
     "$([ "$STATUS" = "101" ] && echo 0 || echo 1)" "$OUT"
 
-# ─── Wiring: the three MLAS steps (#2055) ─────────────────────────────────
-# These are the only steps in the pipeline that build onnx-runtime-ep-cpu with
-# --features mlas, they select by name/module path, and libtest exits 0 on a
+# ─── Wiring: native oracle steps (#2055) ─────────────────────────────────
+# These steps select tests by name/module path, and libtest exits 0 on a
 # filter that matches nothing. Asserting the guard exists is not enough; assert
 # each filter is actually routed through it.
 
@@ -228,17 +227,17 @@ CI="$ROOT/.github/workflows/ci.yml"
 
 check "the Rust quality lane sources this wrapper" \
     "$(grep -q 'scripts/test_step\.sh' "$CI" && echo 0 || echo 1)" \
-    "ci.yml does not source scripts/test_step.sh -- the MLAS steps are unguarded"
+    "ci.yml does not source scripts/test_step.sh -- the native steps are unguarded"
 
 for filter in \
-    optimization_registry_excludes_nchwc_without_cnn_ops \
-    kernels::moe:: \
-    kernels::qlinear_matmul::
+    native_kernel_reference:: \
+    conv_native_reference \
+    native_dispatch_observation
 do
     # The filter must appear inside a `run_test_step` invocation, not merely
     # somewhere in the file: a step that still shells out to a bare `cargo
     # test` would satisfy a naive grep for the filter alone.
-    check "the '$filter' MLAS step runs through run_test_step" \
+    check "the '$filter' native oracle step runs through run_test_step" \
         "$(awk -v f="$filter" '
             /run_test_step/ { armed = 1 }
             /^      - name:/ { armed = 0 }
@@ -420,12 +419,12 @@ cat > "$WORK/mutant.yml" <<'YAML'
       - name: An option-only step
         run: cargo test --locked -p some-crate --test some_target
       - name: A build, not a test
-        run: cargo build --locked -p some-crate --features mlas
+        run: cargo build --locked -p some-crate --features fixture_probe
       - name: An unguarded filtered step
         run: >-
           cargo test --locked
           -p some-crate
-          --features mlas
+          --features fixture_probe
           kernels::something::
       - name: A guarded-form step
         run: |

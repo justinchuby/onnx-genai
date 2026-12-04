@@ -7,11 +7,6 @@
 //! * On x86-64 hosts with AVX2 + FMA (detected at runtime) we use the built-in
 //!   **`SimdX86`** MLAS-style packed SIMD f32 GEMM — the default fast path with
 //!   no extra dependency and no cargo feature required.
-//! * With the `mlas` Cargo feature, `NXRT_CPU_GEMM_BACKEND=mlas` explicitly
-//!   selects the vendored, **multi-threaded** MLAS f32 GEMM on supported targets.
-//!   MLAS does its own cache-aware tile partitioning and dispatches the tiles across
-//!   the process Rayon pool (see `mlas-sys`), so it honours the same thread
-//!   budget as `SimdX86`/`Generic` without oversubscribing.
 //! * Everything else falls back to the **Generic** pure-Rust blocked GEMM,
 //!   which compiles anywhere and is the correctness baseline.
 //!
@@ -35,17 +30,7 @@ pub enum CpuBackend {
     /// on hosts without AVX2/FMA.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     SimdX86,
-    /// Vendored MLAS f32 SGEMM. Available only with the `mlas`
-    /// Cargo feature. Multi-threaded: MLAS partitions the GEMM and runs the
-    /// tiles on the process Rayon pool.
-    ///
-    /// This is the research **default** on non-Apple/non-Android x86-64 when
-    /// the feature is compiled in. [`CpuBackend::auto_detect`] selects it without
-    /// `NXRT_CPU_GEMM_BACKEND=mlas`, which explicitly selects it on other
-    /// targets too. Kernels that gate behaviour on `== Mlas` (for example the `f16` prefill widening in
-    /// `matmul`) are therefore live by default, not dead code.
-    #[cfg(feature = "mlas")]
-    Mlas,
+
     /// XNNPACK (Android mobile). Design placeholder — currently routes to
     /// [`CpuBackend::Generic`] arithmetic.
     #[cfg(target_os = "android")]
@@ -64,17 +49,7 @@ impl CpuBackend {
     ///
     /// * Android → `Xnnpack` (placeholder; Generic arithmetic today).
     /// * macOS / iOS → `Accelerate` (NEON GEMV / Accelerate SGEMM).
-    /// * Otherwise → vendored **`Mlas`** when the `mlas` Cargo feature is
-    ///   compiled on x86-64 (multi-threaded, and the fastest measured f32 GEMM
-    ///   path — see `docs/BENCH_CPU_F32_GEMM.md`); else the built-in `SimdX86`
-    ///   MLAS-style microkernel when the host is x86-64 with AVX2 + FMA; else
-    ///   `Generic`.
-    ///
-    /// Flipping the f32 default to MLAS matters because dense-f32 decode is
-    /// dominated (>95%) by MatMul, and MLAS's cache-aware tiling + threading
-    /// beats the built-in `SimdX86` microkernel by a wide margin (measured 3-4x
-    /// on Gemma-2-2B f32). The choice is host/build-derived only (no per-model
-    /// or per-op branching), so it generalizes across f32 models.
+    /// * Otherwise → built-in `SimdX86` when AVX2/FMA is available, else `Generic`.
     pub fn auto_detect() -> Self {
         if let Some(backend) = Self::from_env_override(std::env::var("NXRT_CPU_GEMM_BACKEND").ok())
         {
@@ -95,17 +70,6 @@ impl CpuBackend {
             not(target_os = "ios")
         ))]
         {
-            // Prefer the vendored, multi-threaded MLAS SGEMM when it is compiled
-            // in on x86-64: it is the fastest f32 GEMM available here and MLAS
-            // does its own runtime ISA dispatch (with a scalar fallback), so it
-            // is safe on any x86-64 host regardless of AVX2/FMA availability.
-            #[cfg(all(feature = "mlas", target_arch = "x86_64"))]
-            {
-                Self::Mlas
-            }
-            // Without the MLAS backend, fall back to the built-in AVX2/FMA
-            // microkernel on capable x86 hosts, else the portable Generic path.
-            #[cfg(not(all(feature = "mlas", target_arch = "x86_64")))]
             {
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 {
@@ -130,10 +94,6 @@ impl CpuBackend {
             return Some(Self::simd_x86_or_generic(has_simd_x86()));
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
             return Some(Self::Generic);
-        }
-        if value.eq_ignore_ascii_case("mlas") {
-            #[cfg(feature = "mlas")]
-            return Some(Self::Mlas);
         }
         None
     }
@@ -287,16 +247,7 @@ mod tests {
     #[test]
     fn auto_detect_tracks_simd_x86_support() {
         let expected = {
-            // MLAS, when compiled in on x86-64, is the preferred f32 default and
-            // wins regardless of AVX2/FMA (it does its own ISA dispatch).
-            #[cfg(all(feature = "mlas", target_arch = "x86_64"))]
-            {
-                CpuBackend::Mlas
-            }
-            #[cfg(all(
-                not(all(feature = "mlas", target_arch = "x86_64")),
-                any(target_arch = "x86", target_arch = "x86_64")
-            ))]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
                 if has_simd_x86() {
                     CpuBackend::SimdX86
@@ -323,11 +274,7 @@ mod tests {
             CpuBackend::from_env_override(Some("SIMD".into())),
             Some(CpuBackend::simd_x86_or_generic(has_simd_x86()))
         );
-        #[cfg(feature = "mlas")]
-        assert_eq!(
-            CpuBackend::from_env_override(Some("mLaS".into())),
-            Some(CpuBackend::Mlas)
-        );
+
         assert_eq!(CpuBackend::from_env_override(Some("unknown".into())), None);
     }
 

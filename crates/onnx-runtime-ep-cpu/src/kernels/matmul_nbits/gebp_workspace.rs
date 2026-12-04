@@ -26,7 +26,6 @@ impl<'a> QuantWorkspace<'a> {
             || kernel.k == 0
             || kernel.n == 0
             || kernel.round_affine_weights
-            || kernel.weight_prepacked
             || optional_input(inputs, 4).is_some()
         {
             return Ok(None);

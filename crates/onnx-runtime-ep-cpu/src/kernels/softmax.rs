@@ -94,10 +94,8 @@ const MIN_PARALLEL_SOFTMAX_ELEMENTS: usize = 16 * 1024;
 ///
 /// This is the shape every attention score matrix has, and the reason the
 /// operator is worth vectorising at all: the scalar form costs one `f32::exp`
-/// libm call per element. With `mlas` this hands each row to `MlasComputeSoftmax`
-/// — the *same* primitive ONNX Runtime's own `Softmax` and attention kernels
-/// use, which finds the row max, evaluates `exp` and normalizes in one pass
-/// over the row.
+/// libm call per element. Native vector kernels find the row max, evaluate
+/// exponentials and normalize each row.
 ///
 /// Native AVX2+FMA and NEON row kernels evaluate a shared polynomial without
 /// linking MLAS. Other ISAs and short rows retain the scalar implementation.
@@ -273,7 +271,7 @@ fn scale_mask_softmax_serial_with_kernel(
 /// this path now does the same. The result is bit-identical to a
 /// `copy(src -> dst)` followed by the in-place reducer - the existing
 /// `the_parallel_fan_out_is_bit_identical_to_the_serial_path` test asserts that
-/// equality on both the MLAS and the pure-Rust builds.
+/// equality for the native implementation.
 pub(crate) fn softmax_rows(src: &[f32], dst: &mut [f32], n: usize, d: usize) {
     softmax_rows_with_kernel(src, dst, n, d, softmax_rows_serial_out);
 }
@@ -346,69 +344,22 @@ fn parallel_rows_per_task(n: usize, d: usize) -> Option<usize> {
 
 /// Softmax one chunk of whole rows through whatever route this build selects.
 ///
-/// Production is [`softmax_rows_serial_native`]. The non-default `mlas`
-/// research feature swaps in MLAS's SIMD row softmax while the native routine
-/// stays compiled beside it, which is what lets
-/// `tests/native_vs_mlas_differential.rs` hold the two against each other in
-/// one process.
+/// In-place native row execution used by the scheduler.
 #[inline]
 fn softmax_rows_serial(data: &mut [f32], d: usize) {
-    record_softmax_route(data.len());
-    #[cfg(feature = "mlas")]
-    {
-        if let Some(width) =
-            checked_row_width(data.len(), d).expect("Softmax scheduler must supply complete rows")
-        {
-            mlas_sys::compute_softmax_in_place(data, data.len() / width.get(), width.get());
-        }
-    }
-    #[cfg(not(feature = "mlas"))]
     {
         softmax_rows_serial_native(data, d).expect("Softmax scheduler must supply complete rows");
     }
 }
 
 /// Out-of-place counterpart of [`softmax_rows_serial`]: read `src`, write `dst`,
-/// no copy. MLAS's non-log softmax streams `Input -> Output` and then rescales
-/// `Output` alone, so this is bit-identical to `dst.copy_from_slice(src)`
-/// followed by the in-place form.
+/// without copying into the destination before execution.
 #[inline]
 fn softmax_rows_serial_out(src: &[f32], dst: &mut [f32], d: usize) {
-    record_softmax_route(src.len());
-    #[cfg(feature = "mlas")]
-    {
-        if let Some(width) =
-            checked_row_width(src.len(), d).expect("Softmax scheduler must supply complete rows")
-        {
-            mlas_sys::compute_softmax(src, dst, src.len() / width.get(), width.get());
-        }
-    }
-    #[cfg(not(feature = "mlas"))]
     {
         softmax_rows_serial_out_native(src, dst, d)
             .expect("Softmax scheduler must supply equal complete rows");
     }
-}
-
-/// Note the route this build takes, when the dispatch ledger is switched on.
-///
-/// Off — every shipped build, unless `NXRT_CPU_DISPATCH_LEDGER=1` — this is one
-/// relaxed atomic load, because the [`crate::dispatch_ledger::Observation`] is
-/// built inside the closure and never evaluated.
-#[inline]
-fn record_softmax_route(elements: usize) {
-    crate::dispatch_ledger::record_with(|| {
-        crate::dispatch_ledger::Observation::elementwise(
-            crate::dispatch_ledger::KernelFamily::Softmax,
-            if cfg!(feature = "mlas") {
-                crate::dispatch_ledger::Backend::Mlas
-            } else {
-                crate::dispatch_ledger::Backend::Native
-            },
-            "f32",
-            elements,
-        )
-    });
 }
 
 // One coefficient set for the native AVX2 and NEON exponentials. These are
@@ -452,12 +403,14 @@ pub fn softmax_rows_serial_native(data: &mut [f32], columns: usize) -> Result<()
     let Some(width) = checked_row_width(data.len(), columns)? else {
         return Ok(());
     };
+    let mut isa = crate::dispatch_ledger::Isa::Unknown;
     for row in data.chunks_exact_mut(width.get()) {
         let ptr = row.as_mut_ptr();
         // SAFETY: the borrowed complete row proves the extent directly. Exact
         // alias is supported, and each source lane is read before its write.
-        unsafe { softmax_row_core(ptr.cast_const(), ptr, row.len()) };
+        isa = unsafe { softmax_row_core(ptr.cast_const(), ptr, row.len()) };
     }
+    record_softmax_route(data.len(), isa);
     Ok(())
 }
 
@@ -474,15 +427,31 @@ pub fn softmax_rows_serial_out_native(src: &[f32], dst: &mut [f32], columns: usi
     let Some(width) = checked_row_width(src.len(), columns)? else {
         return Ok(());
     };
+    let mut isa = crate::dispatch_ledger::Isa::Unknown;
     for (source, output) in src
         .chunks_exact(width.get())
         .zip(dst.chunks_exact_mut(width.get()))
     {
         // SAFETY: both complete rows have the same nonzero width and are
         // disjoint by their Rust borrows. The core extent comes from the slice.
-        unsafe { softmax_row_core(source.as_ptr(), output.as_mut_ptr(), source.len()) };
+        isa = unsafe { softmax_row_core(source.as_ptr(), output.as_mut_ptr(), source.len()) };
     }
+    record_softmax_route(src.len(), isa);
     Ok(())
+}
+
+/// Record once per complete native row batch, after the selected row body
+/// reports its ISA. No per-row recorder probe or host-maximum ISA inference.
+#[inline]
+fn record_softmax_route(elements: usize, isa: crate::dispatch_ledger::Isa) {
+    crate::dispatch_ledger::record_with(|| {
+        crate::dispatch_ledger::Observation::elementwise(
+            crate::dispatch_ledger::KernelFamily::Softmax,
+            "f32",
+            elements,
+            isa,
+        )
+    });
 }
 
 /// Validate the one independent row dimension before entering a row kernel.
@@ -524,9 +493,13 @@ pub(crate) fn checked_row_width(
 /// disjoint - never partially overlapping - because the AVX2 kernel loads a
 /// whole 8-lane block from `src` before storing the matching block to `dst`.
 #[inline]
-unsafe fn softmax_row_core(src: *const f32, dst: *mut f32, d: usize) {
+unsafe fn softmax_row_core(
+    src: *const f32,
+    dst: *mut f32,
+    d: usize,
+) -> crate::dispatch_ledger::Isa {
     if d == 0 {
-        return;
+        return crate::dispatch_ledger::Isa::Unknown;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
@@ -534,7 +507,7 @@ unsafe fn softmax_row_core(src: *const f32, dst: *mut f32, d: usize) {
             // SAFETY: the branch proves the running CPU has AVX2+FMA, and the
             // caller's contract on `src`/`dst`/`d` is forwarded unchanged.
             unsafe { softmax_avx2::softmax_row(src, dst, d) };
-            return;
+            return crate::dispatch_ledger::Isa::Avx2Fma;
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -542,11 +515,12 @@ unsafe fn softmax_row_core(src: *const f32, dst: *mut f32, d: usize) {
         // SAFETY: runtime detection proves NEON; preserve the identical-or-
         // disjoint source/destination contract and the complete row bounds.
         unsafe { softmax_neon::softmax_row(src, dst, d) };
-        return;
+        return crate::dispatch_ledger::Isa::Neon;
     }
     // SAFETY: same pointer/length contract; the scalar path performs the
     // identical reads and writes without any SIMD.
     unsafe { softmax_row_scalar(src, dst, d) };
+    crate::dispatch_ledger::Isa::Scalar
 }
 
 /// Scalar reference reducer: one libm `exp` per element. This is the fallback
@@ -1416,7 +1390,7 @@ mod vectorized_tests {
     use crate::kernels::testutil::Owned;
 
     /// Independent scalar oracle, deliberately written the naive way: the
-    /// implementation under test is allowed to use MLAS, a fan-out, or both.
+    /// implementation under test may fan out across workers.
     fn reference_rows(src: &[f32], n: usize, d: usize) -> Vec<f32> {
         let mut out = vec![0.0f32; n * d];
         for r in 0..n {
@@ -1554,7 +1528,7 @@ mod vectorized_tests {
     /// that would wreck a softmax if mistaken for logits - `+inf` would win
     /// every row max and `NaN` would poison every sum - and asserting the
     /// result is bit-for-bit identical to running over a clean buffer pins the
-    /// destination-independence down exactly, on both the MLAS and pure-Rust
+    /// destination-independence down exactly, across the native
     /// builds.
     #[test]
     fn out_of_place_softmax_never_reads_the_destination() {

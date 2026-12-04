@@ -8,7 +8,7 @@
 //! int4 path, which is the path that streams weights from DRAM on every token
 //! and so the only one whose bandwidth the criterion actually turns on. A build
 //! that instead keeps an f32 `weight_nk` cache resident, or that hands fp32
-//! compute to MLAS SQNBit, is answering a different question; see below.
+//! compute through a different packed GEMM path answers a different question; see below.
 //!
 //! # Why this exists
 //!
@@ -32,8 +32,7 @@
 //! borrowed zero-copy path** (`accuracy_level=0`, no zero points), which streams
 //! the packed int4 weights in place instead of materializing the ~8x f32
 //! `weight_nk` cache. That is the case #994 cares about: weights that are *not*
-//! resident as f32. `mlas` is intentionally not enabled — symmetric int4
-//! `accuracy_level=0` returns on the borrowed path before the MLAS SQNBit
+//! resident as f32. Symmetric int4 `accuracy_level=0` uses the borrowed
 //! interception, so the measured path is identical either way.
 //!
 //! # Threads

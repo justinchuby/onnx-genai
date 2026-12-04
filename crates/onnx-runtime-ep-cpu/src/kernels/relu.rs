@@ -1,9 +1,8 @@
 //! `Relu`: elementwise `max(0, x)` for floating tensors (`docs/architecture/ORT2.md` §4.4).
 //!
 //! Dispatch priority:
-//! 1. MLAS (when `feature = "mlas"` — x86-64 Linux only)
-//! 2. Zero-copy NEON SIMD (aarch64, contiguous f32, no MLAS dependency)
-//! 3. Scalar reference via `to_dense_f32_widen` (all platforms, all dtypes)
+//! 1. Zero-copy NEON SIMD (aarch64, contiguous f32)
+//! 2. Scalar reference via `to_dense_f32_widen` (all platforms, all dtypes)
 //!
 //! ## NaN semantics
 //!
@@ -28,13 +27,12 @@
 
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
 use onnx_runtime_ep_api::{Kernel, KernelFactory, Result, TensorMut, TensorView};
-#[cfg(feature = "mlas")]
-use onnx_runtime_ir::DataType;
+
 use onnx_runtime_ir::Node;
 
 use super::check_arity;
 
-/// Dispatch counter proving the fast (non-MLAS) Relu path fires.
+/// Dispatch counter proving the fast Relu path fires.
 #[doc(hidden)]
 pub static RELU_F32_FAST_TEST_HITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -122,10 +120,6 @@ impl Kernel for ReluKernel {
             return super::matmul::wide::relu(inputs, outputs, None);
         }
 
-        #[cfg(feature = "mlas")]
-        if relu_contiguous_f32_mlas(&inputs[0], &mut outputs[0])? {
-            return Ok(());
-        }
         if relu_contiguous_f32_fast(&inputs[0], &mut outputs[0])? {
             return Ok(());
         }
@@ -144,7 +138,7 @@ impl Kernel for ReluKernel {
     }
 }
 
-/// Fast contiguous f32 Relu without MLAS. Uses NEON SIMD on aarch64,
+/// Fast contiguous f32 Relu using NEON SIMD on aarch64,
 /// plain scalar loop elsewhere. Avoids the `to_dense` allocation that
 /// dominates the non-Conv portion of ResNet-18 inference (8 Relu nodes ×
 /// up to 784 KB spatial tensors after Conv+BN+Relu fusion eliminates the rest).
@@ -160,31 +154,6 @@ fn relu_contiguous_f32_fast(input: &TensorView, output: &mut TensorMut) -> Resul
         RELU_F32_FAST_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(handled)
-}
-
-#[cfg(feature = "mlas")]
-fn relu_contiguous_f32_mlas(input: &TensorView, output: &mut TensorMut) -> Result<bool> {
-    if input.dtype != DataType::Float32
-        || output.dtype != DataType::Float32
-        || input.shape != output.shape
-        || !input.is_contiguous()
-        || !output.is_contiguous()
-    {
-        return Ok(false);
-    }
-    if super::dense_elementwise::dense_storage::<f32>(input, output)?
-        != Some(super::dense_elementwise::DenseAliasing::Disjoint)
-    {
-        return Ok(false);
-    }
-    let input = to_dense_f32_widen("Relu", input)?;
-    let output_len = output.numel();
-    // SAFETY: equal contiguous Float32 shapes prove the output span, and the
-    // range check proves it does not overlap the borrowed input.
-    let output =
-        unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<f32>(), output_len) };
-    crate::kernels::simd_activations::run_chunked_fn(&input, output, mlas_sys::compute_relu);
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -305,13 +274,7 @@ mod tests {
         assert_eq!(&result[1..], &[0., 0., 1., 80.]);
     }
 
-    /// Proves the fast (non-MLAS) path fires on contiguous f32 input.
-    ///
-    /// Calls `relu_contiguous_f32_fast` directly rather than going through
-    /// `execute`, because with `--features mlas` the MLAS activation path runs
-    /// first and returns, so the fast path would never be reached and the hit
-    /// counter would never move. This test is about the fast path itself, so it
-    /// exercises the fast path itself and stays meaningful in both builds.
+    /// The contiguous f32 path must execute and increment its dispatch counter.
     #[test]
     fn relu_f32_fast_path_fires_on_contiguous_input() {
         let before = RELU_F32_FAST_TEST_HITS.load(Ordering::Relaxed);
@@ -402,11 +365,6 @@ mod tests {
     /// NaN semantics through the fast path specifically.
     ///
     /// Pins the reference contract `Relu(NaN) = NaN` (numpy `maximum(0, NaN)`).
-    /// Calls the fast path directly: under `--features mlas` the MLAS activation
-    /// path shadows it in `execute`, and MLAS implements Relu with SIMD `max`,
-    /// which returns the non-NaN operand and therefore flushes NaN to 0. That
-    /// divergence is a property of the opt-in MLAS path, not of this kernel, so
-    /// asserting it here through `execute` would test the wrong thing.
     #[test]
     fn relu_f32_fast_path_nan_semantics() {
         let before = RELU_F32_FAST_TEST_HITS.load(Ordering::Relaxed);

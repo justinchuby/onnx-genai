@@ -390,7 +390,7 @@ pub fn assert_close(actual: &[f32], expected: &[f32], tolerance: f32) {
 ///
 /// `CpuExecutionProvider::initialize` is the earliest per-session hook and the
 /// only place an explicit `ONNX_GENAI_CPU_DECODE_THREADS` budget becomes a
-/// process-wide bound on prefill/MLAS Rayon parallelism and, on Linux, on CPU
+/// process-wide bound on prefill Rayon parallelism and, on Linux, on CPU
 /// affinity. A benchmark that never calls it runs every row on an *unbounded*
 /// process, so a `t=N` row measures N decode workers competing with a
 /// full-width Rayon pool on every core -- not the configuration production runs

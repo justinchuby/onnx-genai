@@ -7225,9 +7225,8 @@ fn positive_bench_env(name: &str, raw: Option<&str>) -> Option<u32> {
 /// to the same small thread count removes that variable -- the comparison stops
 /// depending on how many cores the rest of the machine happened to leave free.
 ///
-/// `None` (unset) keeps ORT's own default. Our side reads its budget from
-/// `ONNX_GENAI_MLAS_THREADPOOL_THREADS`; [`bench_pool_budgets_agree`] is what
-/// makes sure the caller set both.
+/// `None` keeps ORT's default. This configures only ORT's intra-op request;
+/// it does not establish the budget of the separately loaded native plugin.
 fn bench_thread_budget(raw: Option<&str>) -> Option<i32> {
     let threads = positive_bench_env("NXRT_MM_BENCH_THREADS", raw)?;
     Some(i32::try_from(threads).unwrap_or_else(|_| {
@@ -7245,29 +7244,45 @@ fn bench_warmup_runs(raw: Option<&str>) -> usize {
     positive_bench_env("NXRT_MM_BENCH_WARMUP", raw).map_or(3, |n| n as usize)
 }
 
-/// Reject a half-pinned A/B, where one side is capped and the other is not.
-///
-/// This is the trap the whole change exists to close. `NXRT_MM_BENCH_THREADS`
-/// pins ORT's intra-op pool, which is what plain ORT computes MatMul on -- but
-/// our plugin's MatMul does *not* run there. It runs on the standalone MLAS
-/// pool, sized by `ONNX_GENAI_MLAS_THREADPOOL_THREADS`. Setting only the former
-/// therefore caps ORT while leaving us at full width, which flatters us by
-/// exactly the "how many cores were free" mechanism this change is meant to
-/// eliminate; setting only the latter does the reverse. Either way the printed
-/// ratio would be an artefact, so refuse to produce it.
-fn bench_pool_budgets_agree(ort_side: Option<&str>, our_side: Option<&str>) -> Result<(), String> {
-    let ort_threads = positive_bench_env("NXRT_MM_BENCH_THREADS", ort_side);
-    let our_threads = positive_bench_env("ONNX_GENAI_MLAS_THREADPOOL_THREADS", our_side);
-    match (ort_threads, our_threads) {
-        (None, None) => Ok(()),
-        (a, b) if a == b => Ok(()),
-        (a, b) => Err(format!(
-            "a pinned A/B needs both pools pinned to the same count, got \
-             NXRT_MM_BENCH_THREADS={} (ORT's intra-op pool) and \
-             ONNX_GENAI_MLAS_THREADPOOL_THREADS={} (our MLAS pool); \
-             pinning one side only measures the other side's core count",
-            a.map_or_else(|| "unset".to_owned(), |v| v.to_string()),
-            b.map_or_else(|| "unset".to_owned(), |v| v.to_string()),
+/// Native execution spans distinct pools, and this test binary cannot inspect
+/// the loaded cdylib's Rayon/decode/task widths. Its own Rust dependency has
+/// separate statics and is not evidence about the library ORT executes.
+#[derive(Clone, Copy, Debug)]
+struct BudgetEvidence {
+    domains: &'static str,
+    realized_threads: Option<u32>,
+}
+fn native_budget_evidence(op: &str) -> BudgetEvidence {
+    let domains = match op {
+        "MatMul" | "Gemm" => "native GEMM: Rayon or platform library (shape/backend dependent)",
+        "MatMulNBits" => "native NBits: decode pool or prefill GEMM (shape/backend dependent)",
+        "QLinearMatMul" | "MatMulInteger" => "native quantized GEMM: row/tile scheduling",
+        "Softmax" | "LogSoftmax" => "native Softmax: host callbacks, Rayon or scalar",
+        "Relu" | "Clip" | "Erf" | "Gelu" | "Tanh" | "Sigmoid" | "Silu" => {
+            "native elementwise: host callbacks, Rayon or scalar"
+        }
+        _ => "native graph: per-operator execution domains",
+    };
+    BudgetEvidence {
+        domains,
+        realized_threads: None,
+    }
+}
+fn require_matched_native_budget(
+    case: &str,
+    run_native: bool,
+    requested: Option<i32>,
+    evidence: BudgetEvidence,
+) -> Result<(), String> {
+    if !run_native {
+        return Ok(());
+    }
+    match (requested, evidence.realized_threads) {
+        (None, _) => Ok(()),
+        (Some(requested), Some(actual)) if requested as u32 == actual => Ok(()),
+        (Some(requested), actual) => Err(format!(
+            "{case}: NXRT_MM_BENCH_THREADS={requested} sets ORT's intra-op request, but matched native plugin threads are unproved ({}, actual={actual:?}). The removed MLAS knob has no consumer, and the harness's own Rayon width is not the cdylib's width. Unset NXRT_MM_BENCH_THREADS for an explicitly unmatched default diagnostic, or add/query loaded-plugin per-domain realized-budget evidence before reporting a pinned A/B.",
+            evidence.domains
         )),
     }
 }
@@ -7320,20 +7335,33 @@ fn the_bench_warmup_rejects_zero_because_that_would_time_the_prepack() {
 }
 
 #[test]
-fn a_pinned_ab_is_refused_unless_both_pools_are_pinned_alike() {
-    assert!(bench_pool_budgets_agree(None, None).is_ok());
-    assert!(bench_pool_budgets_agree(Some(""), Some("  ")).is_ok());
-    assert!(bench_pool_budgets_agree(Some("16"), Some("16")).is_ok());
-    assert!(bench_pool_budgets_agree(Some(" 8 "), Some("8")).is_ok());
-
-    let ort_only = bench_pool_budgets_agree(Some("16"), None).unwrap_err();
-    assert!(ort_only.contains("NXRT_MM_BENCH_THREADS=16"), "{ort_only}");
-    assert!(
-        ort_only.contains("ONNX_GENAI_MLAS_THREADPOOL_THREADS=unset"),
-        "{ort_only}"
-    );
-    assert!(bench_pool_budgets_agree(None, Some("16")).is_err());
-    assert!(bench_pool_budgets_agree(Some("16"), Some("8")).is_err());
+fn pinned_native_comparisons_require_realized_evidence_not_an_env_label() {
+    for op in [
+        "MatMul",
+        "MatMulNBits",
+        "QLinearMatMul",
+        "Softmax",
+        "Relu",
+        "If",
+    ] {
+        let unavailable = native_budget_evidence(op);
+        assert!(require_matched_native_budget(op, true, None, unavailable).is_ok());
+        assert!(
+            require_matched_native_budget(op, false, Some(4), unavailable).is_ok(),
+            "ORT-only requests need no native execution budget"
+        );
+        let error = require_matched_native_budget(op, true, Some(4), unavailable).unwrap_err();
+        assert!(
+            error.contains("actual=None") && error.contains("Unset NXRT_MM_BENCH_THREADS"),
+            "{error}"
+        );
+    }
+    let verified = BudgetEvidence {
+        domains: "synthetic loaded-plugin observation",
+        realized_threads: Some(4),
+    };
+    assert!(require_matched_native_budget("control", true, Some(4), verified).is_ok());
+    assert!(require_matched_native_budget("control", true, Some(2), verified).is_err());
 }
 
 /// Apply [`bench_thread_budget`] to a session-options handle.
@@ -9696,26 +9724,22 @@ fn plugin_path_ab_vs_plain_ort() {
         _ => (true, true),
     };
     let _lock = lock_ort_ep();
-    // Refuse a half-pinned comparison outright: the resulting ratio would be an
-    // artefact of one side's core count, and a printed warning next to a number
-    // is not a control.
-    if let Err(why) = bench_pool_budgets_agree(
-        std::env::var("NXRT_MM_BENCH_THREADS").ok().as_deref(),
-        std::env::var("ONNX_GENAI_MLAS_THREADPOOL_THREADS")
-            .ok()
-            .as_deref(),
-    ) {
-        panic!("{why}");
-    }
+    // Parse once, but validate every selected case before creating sessions.
+    // No existing native export establishes its complete per-domain budget.
+    let requested_threads =
+        bench_thread_budget(std::env::var("NXRT_MM_BENCH_THREADS").ok().as_deref());
     let warmup = bench_warmup_runs(std::env::var("NXRT_MM_BENCH_WARMUP").ok().as_deref());
     // Self-describing output: a CSV row is worthless six weeks later if the
     // thread budget it was measured under is not next to it.
     println!(
-        "# side={} intra_op_threads={} ours_pool_threads={} iters={iters} warmup={warmup}",
+        "# side={} ort_requested_threads={} budget_match={} iters={iters} warmup={warmup}",
         if side.is_empty() { "both" } else { &side },
         std::env::var("NXRT_MM_BENCH_THREADS").unwrap_or_else(|_| "ort-default".to_owned()),
-        std::env::var("ONNX_GENAI_MLAS_THREADPOOL_THREADS")
-            .unwrap_or_else(|_| "ep-default".to_owned()),
+        if run_ours {
+            "unmatched"
+        } else {
+            "native-not-run"
+        },
     );
     println!(
         "case,ours_p50_ms,ort_p50_ms,ratio_p50,ours_p90_ms,ort_p90_ms,ratio_p90,cold_ours_ms,cold_ort_ms"
@@ -9752,6 +9776,17 @@ fn plugin_path_ab_vs_plain_ort() {
     for case in cases {
         if !case_selected(case.name, &filter, exact_case) {
             continue;
+        }
+        let evidence = native_budget_evidence(case.op);
+        require_matched_native_budget(case.name, run_ours, requested_threads, evidence)
+            .unwrap_or_else(|error| panic!("{error}"));
+        if run_ours {
+            println!(
+                "# case={} native_domains={} native_realized_threads=unknown budget_match=unmatched",
+                case.name, evidence.domains
+            );
+        } else {
+            println!("# case={} budget_match=native-not-run", case.name);
         }
         let path = write_generated_model(case.name, &case.model);
         let reg = format!("cpu_ep_bench_{}", case.name);

@@ -116,20 +116,12 @@ pub fn cpu_optimization_passes() -> Vec<Box<dyn OptimizationPass>> {
     }
     // Always-on, byte-identical bias fold: `Add(MatMulNBits, [N]-bias)` becomes
     // the `MatMulNBits` optional bias input, which the kernel adds inside the
-    // MLAS GEMV epilogue instead of paying for a standalone element-wise `Add`.
+    // native GEMV epilogue instead of paying for a standalone element-wise `Add`.
     passes.push(Box::new(MatMulNBitsBiasFusion::new()));
     // Always-on Conv+BatchNormalization(+Relu) fold: pushes the inference-time BN
     // affine transform back into the Conv weight/bias and folds a trailing Relu
     // into the Conv activation epilogue, eliminating standalone BN/Relu kernels.
     passes.push(Box::new(ConvBatchNormActivationFusion::new()));
-    // Always-on NCHWc layout propagation: keeps CNN backbones in the MLAS
-    // channels-blocked layout end-to-end so per-Conv NCHW<->NCHWc reorders are
-    // eliminated (mirrors ORT's NchwcTransformer). Runs after BN/Relu folding so
-    // interior activations are already fused where possible. Gated on both
-    // `mlas` and `ops-cnn`: the MLAS-backed NCHWc/Conv kernels live in the CNN
-    // operator group, so without either feature plain Conv kernels run instead.
-    #[cfg(all(feature = "mlas", feature = "ops-cnn"))]
-    passes.push(Box::new(crate::nchwc_layout::NchwcLayoutPropagation::new()));
     passes.push(Box::new(
         onnx_runtime_optimizer::quantized_matmul::AffineMatMulFusion {
             single_row_only: false,
@@ -235,7 +227,7 @@ fn is_silu_like_activation(node: &Node) -> bool {
 /// is a rank-1 `[N]` tensor broadcast over the `MatMulNBits` output's last (`N`)
 /// dimension, and rewrites it to `MatMulNBits(A, ..., bias)` using the op's
 /// optional bias input (ONNX contrib input index 5). The kernel adds the bias
-/// inside the MLAS GEMV epilogue, so the result is byte-identical to running the
+/// inside the native GEMV epilogue, so the result is byte-identical to running the
 /// `MatMul` and `Add` separately while eliminating a full-tensor read/write and a
 /// separate kernel launch per decode step (`docs/architecture/ORT2.md` §15.1, RULE 2.1).
 ///
@@ -660,7 +652,7 @@ impl GateUpCandidate {
 /// this way in its `nchwc_transformer`, eliminating a full-tensor BN kernel per
 /// convolution (which profiling showed dominates ResNet/MobileNet inference on
 /// the native EP). A trailing `Relu` is folded into the Conv's `activation`
-/// attribute, which the MLAS NCHWc epilogue (and the im2col fallback) applies for
+/// attribute, which the native Conv epilogue applies for
 /// free.
 ///
 /// The match is purely structural and only fires when BN's scale/B/mean/var (and
@@ -1382,16 +1374,6 @@ mod tests {
     use super::{CpuSiluFusion, MICROSOFT_DOMAIN, MatMulNBitsBiasFusion};
     use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, ValueId, static_shape};
     use onnx_runtime_optimizer::{OptimizationPass, PassContext};
-
-    #[cfg(not(feature = "ops-cnn"))]
-    #[test]
-    fn optimization_registry_excludes_nchwc_without_cnn_ops() {
-        assert!(
-            !super::cpu_optimization_passes()
-                .iter()
-                .any(|pass| pass.name() == "CpuNchwcLayoutPropagation")
-        );
-    }
 
     #[test]
     fn fused_initializer_capacity_rejects_overflow_and_isize_excess() {

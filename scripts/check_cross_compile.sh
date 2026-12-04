@@ -79,7 +79,7 @@ ARCH_TARGET="aarch64-unknown-linux-gnu"
 
 # The full offline crate set from CI — every crate whose normal+dev dependency
 # tree contains no ort-sys/CUDA dependency that needs a native toolchain.
-# Matches ci.yml lines 91–118 minus mlas-sys (Linux-only, needs native gcc).
+# Keep this native package list aligned with the offline CI lane.
 CRATES_FULL=(
     onnx-genai-metadata
     onnx-genai-genai-config
@@ -119,7 +119,6 @@ CRATES_FULL=(
 #   onnx-runtime-session, onnx-runtime-capi  — depend on onnx-genai-ort-sys
 #   onnx-runtime-eager                       — depends on onnx-genai-ort-sys
 #   onnx-runtime-cpuinfo                     — cmake build script needs gcc
-#   mlas-sys                                 — Linux-only native build
 CRATES_NO_FFI=(
     onnx-genai-metadata
     onnx-genai-genai-config

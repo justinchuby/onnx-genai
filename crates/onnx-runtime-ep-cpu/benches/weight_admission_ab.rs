@@ -77,18 +77,6 @@ impl Case {
             case.execute();
         }
         assert!(case.output.iter().all(|&v| v == k as f32 * 0.125));
-        #[cfg(feature = "mlas")]
-        let panel_bytes = if retained
-            && constant
-            && onnx_runtime_ep_cpu::backend::CpuBackend::auto_detect()
-                == onnx_runtime_ep_cpu::backend::CpuBackend::Mlas
-        {
-            mlas_sys::PackedBPlan::new(n, k).unwrap().owned_heap_bytes() as u64
-        } else {
-            0
-        };
-        #[cfg(not(feature = "mlas"))]
-        let panel_bytes = 0u64;
         // The F16 switch is also copied unchanged to an older baseline whose
         // transpose is uncharged. Record its actual bytes outside the timer;
         // public provider tests separately require the new half grant.
@@ -151,7 +139,6 @@ impl Case {
                     } else {
                         0
                     }) as u64
-                        + panel_bytes
                         + transpose_bytes
                 } else {
                     0

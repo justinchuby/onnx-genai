@@ -49,7 +49,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 # Bundle whichever platform cdylib was produced for this wheel.
-nxrt_ep_cpu = ["*.so", "*.dll", "*.dylib"]
+nxrt_ep_cpu = ["*.so", "*.dll", "*.dylib", "MLAS_LICENSE"]
 
 [tool.cibuildwheel]
 # One build per platform is enough: the wheel is tagged py3-none-<platform>
@@ -60,10 +60,7 @@ nxrt_ep_cpu = ["*.so", "*.dll", "*.dylib"]
 # ABI-less build.
 build = "cp310-*"
 skip = "*-musllinux_*"
-# Also asserts the bundled cdylib is the build this platform asked for: the
-# wheel is expected to carry the MLAS kernels wherever setup.py enables them,
-# and a silently-pure-Rust wheel is an order of magnitude slower on quantized
-# matmul. `_mlas_features()` is the single source of truth for both.
+# Assert the bundled native cdylib matches the build identity requested by setup.py.
 test-command = 'python {package}/check_wheel.py'
 
 [tool.cibuildwheel.linux]

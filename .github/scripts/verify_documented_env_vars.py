@@ -54,6 +54,14 @@ from pathlib import Path
 # listing them here is that dropping the caveat and leaving the name is exactly
 # the mistake this script exists to catch, so the two must be changed together.
 KNOWN_UNIMPLEMENTED: dict[str, str] = {
+    "NXRT_EP_CPU_RESEARCH_MLAS": "removed MLAS research-wheel opt-in; retained only in "
+    "dated CPU migration history, explicitly documented as removed and not implemented",
+    "NXRT_SQNBIT_DECODE_MIN": "removed MLAS SQNBit route threshold; original parameters "
+    "remain in dated decode/migration measurements with removal caveats",
+    "ONNX_GENAI_CPU_MM_MLAS_QNBIT": "removed MLAS QNBit comparison switch; "
+    "MEMORY_ARCHITECTURE retains its historical memory experiment with an explicit caveat",
+    "ONNX_GENAI_MLAS_THREADPOOL_THREADS": "removed MLAS threadpool override; historical "
+    "benchmark records retain the exact setting with removal caveats; current examples omit it",
     "ONNX_GENAI_WEIGHT_BUDGET": "documented in WEIGHT_OFFLOAD.md as not implemented",
     "ONNX_GENAI_WEIGHT_DEVICE_BUDGET": "documented in WEIGHT_OFFLOAD.md as not implemented",
     "ONNX_GENAI_WEIGHT_HOST_BUDGET": "documented in WEIGHT_OFFLOAD.md as not implemented",

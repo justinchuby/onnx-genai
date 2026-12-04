@@ -199,8 +199,9 @@ Shared CPU MatMul helpers consume a mandatory bound operation capability.
 Half panels and optional native f32 NN packing are mutually exclusive phases;
 serial batches reuse the same loan without issuing quota requests. Missing
 optional packing capacity selects Generic arithmetic explicitly. It never calls
-an owning NN packing fallback. Existing half/decode, cached-weight, MLAS and
-platform routes retain their dispatch priority.
+an owning NN packing fallback. Existing native half/decode, cached-weight and platform routes retain their
+dispatch priority. Platform libraries may still own internal scratch; the bound
+operation lane does not account for or eliminate that independent storage.
 
 Fused attention uses the maximum of its QK and PV requirements and drops the QK
 capability before rebinding PV. Offers below the complete preferred layout use
@@ -219,9 +220,9 @@ of funding im2col. Empty output and terminal NEON depthwise routes need no matri
 lane. A fallible BNNS attempt reserves its complete fallback first, but successful
 BNNS execution leaves that fallback storage untouched. An offer that cannot fund
 the complete packing preference uses the required im2col lane with Generic GEMM.
-Output staging, input widening, BNNS internals and production MLAS Conv storage
-remain independent; this does not establish zero total allocations or latency
-improvement. Warm reuse adds no issuer request or return per batch or group.
+Output staging, input widening and BNNS internals remain independent; this
+does not establish zero total allocations or latency improvement. Conv uses the
+native implementation; the former MLAS Conv integration has been removed. Warm reuse adds no issuer request or return per batch or group.
 
 CPU DeformConv declares one operation lane containing typed output staging,
 sampled panels, tile results, neighbor metadata, bilinear stencils and optional
@@ -427,8 +428,9 @@ repeating the metadata hook. Complete binding precedes every floating payload
 read, including bias conversion. All source snapshots remain live until final
 output publication, preserving input/output overlap. Empty output still validates
 source descriptors and shapes but reads no payload and reserves no conversions.
-Plain MoE's owned routing/grouping plan and optional MLAS batch metadata remain;
-this change removes floating source payload Vecs, not every allocation.
+Plain MoE's owned routing/grouping plan remains; this change removes floating
+source payload Vecs, not every allocation. The former MLAS batch metadata and
+integration have been removed.
 
 ONNX integer `QMoE` now uses the same arena and immutable task views. Its two FC
 banks, score-order contribution storage, decoder scratch and routing arena form
@@ -5489,6 +5491,11 @@ qwen2.5-0.5b int4, 353 MB on disk:
 Flat with token count, so this is a one-time resident materialisation rather than
 a per-token or prefill-only spike. 8.05× is exactly int4 → f32.
 
+> Historical implementation snapshot: the packed-cache inventory and dispatch
+> conditions below describe the original experiment. In particular, `mlas_packed`
+> and the MLAS integration have since been removed; these measurements and code
+> excerpts do not describe the current native cache inventory.
+
 **Partly a deliberate trade, but the trigger is a coverage gap.** `matmul_nbits.rs`
 carries several packed paths (`packed_int4_weight`, `packed_int4_n16_weight`,
 `packed_kai_qsi4_weight` for ARM SDOT, `packed_u8_weight`, `mlas_packed`), and the
@@ -5588,6 +5595,8 @@ memory regression at the same time, and only the first half was being reported.
 Measured on the RTX 4060 laptop box (20 logical CPUs, 68.5 GB RAM, AVX2 + FMA +
 F16C + AVX-VNNI, no AVX-512), same binary toggled with
 `ONNX_GENAI_CPU_MM_MLAS_QNBIT=0/1`, `--backend native`:
+
+Historical flag notice: `ONNX_GENAI_CPU_MM_MLAS_QNBIT` has been removed and is not implemented in the current tree. The preceding settings describe only the original experiment, not an active runtime API.
 
 | model | borrowed path | MLAS route | decode |
 | --- | --- | --- | --- |

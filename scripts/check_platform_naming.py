@@ -59,7 +59,6 @@ PLATFORM_MARKERS = {
     "x86", "avx", "sse",                  # x86 family
     "aarch64", "neon", "sve",              # ARM family
     "accelerate", "bnns", "amx",           # macOS Accelerate framework
-    "mlas",                                # vendored MLAS (x86 only today)
     "xnnpack",                             # Android / XNNPACK
     "qnn",                                 # Qualcomm QNN
 }

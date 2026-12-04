@@ -115,6 +115,8 @@ OMP_NUM_THREADS=1, VECLIB_MAXIMUM_THREADS=1, and crucially
 ONNX_GENAI_MLAS_THREADPOOL_THREADS=1. Absolute process peak RSS is retained in
 raw runs; no RSS difference or savings is claimed.
 
+Historical flag notice: `ONNX_GENAI_MLAS_THREADPOOL_THREADS` has been removed and is not implemented in the current tree. The preceding settings describe only the original experiment, not an active runtime API.
+
 The first prototype (`74f9602b6e5487d36d5b61d23e3d40adebefe932`) regressed
 5x35x7 by about 23% because one-row column-tail calls lost four-row weight reuse.
 The final source fixes that regression; the final independent sweep above is

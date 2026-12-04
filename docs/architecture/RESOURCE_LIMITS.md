@@ -1,0 +1,35 @@
+# Resource limits
+
+Resource limits keep requests from exhausting the service. They are coarse engineering guardrails, not a sandbox, exact billing system, or proof of a process-wide RSS or CPU ceiling. Their implementation should remain smaller than the execution behavior they protect.
+
+## Bound the expensive boundaries
+
+At admission, check input bytes, media expansion, item counts, context/output sizes and concurrency before expensive copying or execution. Use existing product limits and admission machinery rather than adding another scheduler.
+
+Keep allocator/governor admission for major tensors, device storage and large workspaces. Estimate other phase peaks conservatively when useful. An admission estimate used for concurrency or preflight must not also reserve the same tensor memory already governed by its allocator. Small objects and ordinary views need no individual credit. Do not traverse or copy complete data solely to improve accounting precision.
+
+Use native fuel/size limits for potentially pathological regex, grammar and template operations. Check cancellation or deadlines at meaningful loop boundaries. Independent operations may use local limits; an exhausted operation must not retry indefinitely by refreshing its fuel. Do not force bytes, tokens and unrelated VM instructions into one work currency, or evenly split a budget across items when this rejects valid uneven workloads.
+
+## Keep controls small
+
+Share cancellation and an optional deadline where needed. Keep module limits local; consumers receive only what they need. A generic execution control must not accumulate models, allocators, caches, budget identities and proof objects. Generic controls do not belong to a regex implementation crate.
+
+Use explicit parameters in our code. Where third-party signatures require a thread-local adapter, scope it to the synchronous call, preserve nesting, and never use it to silently issue another request budget. Do not rely on thread-local state to propagate across threads or async suspension.
+
+Prepare shared immutable programs once for efficiency and consistent semantics. Do not require every consumer to acquire another credit or prove the origin of a budget. Give retained caches simple capacity bounds where needed.
+
+## Separate safety from accounting
+
+Estimates may be approximate; actual buffer lengths, strides, alignment, device/context requirements and accessible extents must remain exact. An oversized reservation does not make a buffer larger.
+
+Preserve the owner that keeps real storage, executable state or asynchronous device work alive. Return pooled storage only after its actual use completes. An accounting lease is not necessarily a storage owner: inspect its responsibility rather than preserving or deleting it by name. Retain checks preventing state restoration into the wrong decoder/provider; remove checks serving only to prove budget identity.
+
+Remove pure accounting output epochs and read leases. If a wrapper also prevents output storage reuse while a reader is alive, express that responsibility through actual ownership, borrowing, copy-on-write or synchronization. Preserve cancellation controls, committed output and atomic publication independently of quota precision. Resource exhaustion remains an error, not a masked candidate, successful EOF or fabricated empty output.
+
+## Simplification and validation
+
+Start with unmerged accounting expansions: per-wrapper credits, repeated budget bindings, duplicate charging and exact shared-fuel APIs. Fold small container overhead into phase estimates when useful. Change all callers together without keeping duplicate pre-release APIs. Review runtime resource interfaces separately from local text/template simplification.
+
+Retain tests for correct ordinary requests, early oversized-input rejection, bounded pathological operations, effective cancellation, safe shared storage and healthy retry after failure. Preserve real state rollback and protocol usage semantics. Allow estimation error and bounded idle caches; exact equality of every ledger or allocation identity after each error is not an acceptance condition.
+
+A successful simplification reduces public interfaces, accounting state and business-layer plumbing. Renaming the same machinery or replacing it with a larger central manager does not meet this principle. Defaults should support ordinary workloads without requiring users to understand internal accounting; choose thresholds using representative workloads rather than inventing precision guarantees.

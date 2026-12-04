@@ -40,48 +40,7 @@ pub(super) struct GrantedWeight<P = Vec<f32>> {
     _grant: DerivedWeightGrant,
 }
 
-/// A flat-vector owner identity reserves only the Arc control block.
-/// Heap elements and their grant can retire while dependent cache keys live;
-/// the reserved control block keeps its identity address from being recycled.
-#[cfg(feature = "mlas")]
-pub(super) struct WeightIdentity<T = f32>(std::sync::Weak<GrantedWeight<Vec<T>>>);
-#[cfg(feature = "mlas")]
-impl<T> WeightIdentity<T> {
-    pub(super) fn of(owner: &Arc<GrantedWeight<Vec<T>>>) -> Self {
-        Self(Arc::downgrade(owner))
-    }
-}
-#[cfg(feature = "mlas")]
-impl<T> Clone for WeightIdentity<T> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-#[cfg(feature = "mlas")]
-impl<T> PartialEq for WeightIdentity<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.ptr_eq(&other.0)
-    }
-}
-#[cfg(feature = "mlas")]
-impl<T> Eq for WeightIdentity<T> {}
-#[cfg(feature = "mlas")]
-impl<T> Hash for WeightIdentity<T> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.as_ptr().hash(state);
-    }
-}
-
-impl<P> GrantedWeight<P> {
-    #[cfg(all(test, feature = "mlas"))]
-    pub(super) fn test_into_parts(self) -> (P, DerivedWeightGrant) {
-        (self.values, self._grant)
-    }
-    #[cfg(feature = "mlas")]
-    pub(super) fn payload(&self) -> &P {
-        &self.values
-    }
-}
+impl<P> GrantedWeight<P> {}
 impl<T> GrantedWeight<Vec<T>> {
     pub(super) fn as_slice(&self) -> &[T] {
         &self.values
@@ -105,18 +64,6 @@ impl<T: Copy + Send + Sync + 'static> WeightPayload for Vec<T> {
     }
     fn allocation_bytes(&self) -> Option<usize> {
         self.capacity().checked_mul(std::mem::size_of::<T>())
-    }
-}
-#[cfg(feature = "mlas")]
-impl WeightPayload for mlas_sys::PackedB {
-    fn accepts_bytes(bytes: usize) -> bool {
-        bytes != 0
-    }
-    fn payload_bytes(&self) -> Option<usize> {
-        Some(self.owned_heap_bytes())
-    }
-    fn allocation_bytes(&self) -> Option<usize> {
-        Some(self.owned_heap_bytes())
     }
 }
 

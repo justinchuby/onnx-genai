@@ -267,7 +267,7 @@ pub(super) unsafe fn gelu_bias(input: &[f32], bias: &[f32], width: usize, output
 #[cfg(test)]
 mod tests {
     use super::super::{
-        SIMD_MIN_LEN, erf_f32_slice_native, erf_gelu_f32_slice_native, erf_gelu_scalar, erf_scalar,
+        SIMD_MIN_LEN, erf_f32_slice, erf_gelu_f32_slice, erf_gelu_scalar, erf_scalar,
     };
     use super::*;
     use std::sync::atomic::Ordering;
@@ -360,11 +360,11 @@ mod tests {
                     let actual = &mut backing[4..4 + n];
                     let mut expected = vec![0.0; n];
                     if op == 0 {
-                        erf_f32_slice_native(input, actual);
+                        erf_f32_slice(input, actual);
                         // SAFETY: AArch64 test host supports NEON; equal slices.
                         unsafe { erf(input, &mut expected) };
                     } else {
-                        erf_gelu_f32_slice_native(input, actual);
+                        erf_gelu_f32_slice(input, actual);
                         // SAFETY: same feature and equal-slice contract.
                         unsafe { gelu(input, &mut expected) };
                     }
@@ -407,7 +407,7 @@ mod tests {
         let input: Vec<f32> = (0..n)
             .map(|i| -6.0 + (i % 100_003) as f32 * 0.00012)
             .collect();
-        for op in [erf_f32_slice_native, erf_gelu_f32_slice_native] {
+        for op in [erf_f32_slice, erf_gelu_f32_slice] {
             let mut baseline = vec![0.0f32; n];
             super::super::serial_scope(|| op(&input, &mut baseline));
             let mut parallel = vec![0.0f32; n];
@@ -463,7 +463,7 @@ mod tests {
                     .collect();
                 let mut expected = vec![0.0; n];
                 let mut backing = vec![-12345.5; n + 8];
-                erf_gelu_f32_slice_native(&added, &mut expected);
+                erf_gelu_f32_slice(&added, &mut expected);
                 super::super::erf_gelu_bias_f32_slice(
                     &input[..n],
                     &bias,
@@ -596,166 +596,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// Same-process wall-only comparison. Production uses native; MLAS and the
-    /// exact former scalar body are explicit controls, never runtime toggles.
-    #[cfg(feature = "mlas")]
-    #[test]
-    #[ignore = "wall diagnostic; run explicitly under the shared host lock"]
-    fn neon_erf_wall_ab() {
-        eprintln!("NEON_ERF_FPCR,{}", proof_fpcr());
-        use std::hint::black_box;
-        use std::time::Instant;
-        let argument = |name: &str, default: usize| {
-            std::env::var(name)
-                .map_or(Ok(default), |v| v.parse::<usize>())
-                .unwrap_or_else(|e| panic!("{name} must be an unsigned integer: {e}"))
-        };
-        let width = argument("NXRT_ERF_BENCH_WIDTH", 1);
-        let reps = argument("NXRT_ERF_BENCH_REPS", 21);
-        let order_offset = argument("NXRT_ERF_BENCH_ORDER", 0);
-        assert!(
-            [1, 4, 8].contains(&width),
-            "benchmark width must be 1, 4 or 8"
-        );
-        assert!(
-            (1..=101).contains(&reps),
-            "benchmark repetitions must be 1..101"
-        );
-        let mut lengths = [32usize, 257, 4096, 65_537, 4_194_307];
-        let rotate = order_offset % lengths.len();
-        lengths.rotate_left(rotate);
-        crate::task_runtime::set_task_thread_budget(Some(width)).unwrap();
-        assert!(rayon::current_thread_index().is_none());
-        assert!(!crate::task_runtime::in_task());
-        assert_eq!(
-            crate::task_runtime::width(),
-            width,
-            "diagnostic must own the requested native task-pool width"
-        );
-        {
-            for mode_index in 0..2 {
-                let serial = (mode_index + order_offset) % 2 == 0;
-                let mode = if serial { "serial" } else { "runtime" };
-                for op_index in 0..2 {
-                    let op_index = (op_index + order_offset) % 2;
-                    let op = if op_index == 0 { "erf" } else { "gelu" };
-                    for n in lengths {
-                        let input: Vec<f32> = (0..n)
-                            .map(|i| {
-                                -6.0 + (i.wrapping_mul(7919) % 100_003) as f32 * (12.0 / 100_002.0)
-                            })
-                            .collect();
-                        let mut output = vec![0.0f32; n];
-                        let iters = (1_048_576 / n).clamp(1, 8192);
-                        let run = |arm: usize, out: &mut [f32]| {
-                            let kernel = || {
-                                let input = black_box(input.as_slice());
-                                let out = black_box(out);
-                                match (op_index, arm) {
-                                    (0, 0) => super::super::erf_scalar_before(input, out),
-                                    (1, 0) => super::super::erf_gelu_scalar_before(input, out),
-                                    (0, 1 | 2) => erf_f32_slice_native(input, out),
-                                    (1, 1 | 2) => erf_gelu_f32_slice_native(input, out),
-                                    (0, 3) => super::super::erf_f32_slice(input, out),
-                                    (1, 3) => super::super::erf_gelu_f32_slice(input, out),
-                                    (0, 4) => super::super::erf_guarded_before_native(input, out),
-                                    (1, 4) => super::super::gelu_guarded_before_native(input, out),
-                                    _ => unreachable!(
-                                        "the wall diagnostic has two operations and five arms"
-                                    ),
-                                }
-                            };
-                            if serial {
-                                super::super::serial_scope(kernel);
-                            } else {
-                                kernel();
-                            }
-                        };
-                        for arm in 0..5 {
-                            let before = super::super::PARALLEL_DISPATCHES.with(|c| c.get());
-                            let tasks_before = crate::task_runtime::testing::counters();
-                            run(arm, &mut output);
-                            let tasks_after = crate::task_runtime::testing::counters();
-                            let worker_tasks = (tasks_after.tasks - tasks_before.tasks)
-                                - (tasks_after.tasks_by_dispatcher
-                                    - tasks_before.tasks_by_dispatcher);
-                            let dispatched =
-                                super::super::PARALLEL_DISPATCHES.with(|c| c.get()) > before;
-                            assert_eq!(
-                                dispatched,
-                                !serial && width > 1 && n >= super::super::PAR_MIN_LEN,
-                                "{mode}/{op}/{n}/arm{arm}: measured scheduling path differs"
-                            );
-                            assert_eq!(
-                                worker_tasks > 0,
-                                dispatched,
-                                "{mode}/{op}/{n}/arm{arm}: require actual worker participation for parallel evidence"
-                            );
-                            let mut worst = 0.0f64;
-                            let mut digest = 0xcbf2_9ce4_8422_2325u64;
-                            for (&x, &y) in input.iter().zip(&output) {
-                                let oracle = if op_index == 0 {
-                                    erf_scalar(x)
-                                } else {
-                                    erf_gelu_scalar(x)
-                                };
-                                let scale = if op_index == 0 {
-                                    1.0
-                                } else {
-                                    f64::from(x).abs().max(1.0)
-                                };
-                                let error = (f64::from(y) - f64::from(oracle)).abs() / scale;
-                                let bound = if op_index == 0 {
-                                    super::super::tests::ERF_BOUND
-                                } else {
-                                    super::super::tests::ERF_GELU_BOUND
-                                };
-                                assert!(
-                                    y.is_finite() && error <= bound,
-                                    "{op} arm={arm}, x={x:e}, error={error:e}"
-                                );
-                                worst = worst.max(error);
-                                digest =
-                                    (digest ^ u64::from(y.to_bits())).wrapping_mul(0x100_0000_01b3);
-                            }
-                            eprintln!(
-                                "NEON_ERF_VALIDATE,{width},{mode},{op},{n},{arm},{digest},{worst},{},{}",
-                                u8::from(dispatched),
-                                worker_tasks
-                            );
-                            for _ in 0..3 {
-                                run(arm, &mut output);
-                            }
-                        }
-                        for rep in 0..reps {
-                            for order in 0..5 {
-                                let arm = (rep + order + order_offset) % 5;
-                                let start = Instant::now();
-                                for _ in 0..iters {
-                                    run(arm, &mut output);
-                                }
-                                let ns = start.elapsed().as_nanos();
-                                black_box(output.as_slice());
-                                // A lightweight output token, not a full hash:
-                                // full-buffer digest/oracle checks are above.
-                                let token = [0, n / 2, n - 1].into_iter().fold(
-                                    0xcbf2_9ce4_8422_2325u64,
-                                    |h, i| {
-                                        (h ^ u64::from(output[i].to_bits()))
-                                            .wrapping_mul(0x100_0000_01b3)
-                                    },
-                                );
-                                println!(
-                                    "NEON_ERF_SAMPLE,{width},{mode},{op},{n},{iters},{rep},{arm},{ns},{token}"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        eprintln!("NEON_ERF_FPCR,{}", proof_fpcr());
     }
 }

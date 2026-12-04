@@ -103,9 +103,9 @@ List and run the four named tests (a listing alone does not prove execution):
 ```sh
 cargo test --offline -p onnx-runtime-ep-cpu --lib packed_dot_contract:: -- --list
 cargo test --offline -p onnx-runtime-ep-cpu --lib packed_dot_contract::
-cargo test --offline -p onnx-runtime-ep-cpu --features mlas --lib packed_dot_contract::
 ```
 
-Use the coordinated host lock for the full CPU test matrix. The MLAS feature is
-only the existing research reference, not a new runtime dependency. The prototype
+Use the coordinated host lock for the full CPU test matrix. The four native
+tests are activation policy/padding, independent f64 grouped integer dots, a
+quantization winner-change witness, and unsupported-range refusal. The prototype
 has no CUDA path and these tests establish no GPU behavior.

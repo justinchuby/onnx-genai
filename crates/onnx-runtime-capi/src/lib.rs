@@ -145,7 +145,8 @@ fn map_session_error(err: &SessionError) -> OrtErrorCode {
         | E::OrderedProviderDeclined { .. }
         | E::ExecutionProviderArtifactsPending { .. }
         | E::ExecutionProviderArtifactFinalizationFailed { .. }
-        | E::ExecutionProviderArtifactRollbackFailed { .. } => OrtErrorCode::EpFail,
+        | E::ExecutionProviderArtifactRollbackFailed { .. }
+        | E::DeviceBindingRollbackFailed { .. } => OrtErrorCode::EpFail,
         // The graph carries a per-node opset the ONNX format cannot represent,
         // so it cannot be written out. That is a property of the graph, like
         // the other members of this arm, rather than a runtime failure.
@@ -997,6 +998,41 @@ mod tests {
 
         assert_eq!(code, OrtErrorCode::EpFail);
         assert!(message.contains(reason), "{message}");
+    }
+
+    #[test]
+    fn device_binding_rollback_preserves_both_provider_failures_at_ffi_boundary() {
+        let binding = "decoder.input_ids";
+        let initialization =
+            "CPU validation-owner registration refused: provider context is unavailable";
+        let cleanup = "CPU unpublished backing release failed: completion is unresolved";
+        let error = SessionError::DeviceBindingRollbackFailed {
+            binding: binding.into(),
+            initialization: Box::new(onnx_runtime_ep_api::EpError::KernelFailed(
+                initialization.into(),
+            )),
+            cleanup: Box::new(onnx_runtime_ep_api::EpError::KernelFailed(cleanup.into())),
+        };
+        let expected = error.to_string();
+        let (code, message) = ffi_session_error(error);
+
+        assert_eq!(code, OrtErrorCode::EpFail);
+        assert_eq!(
+            message, expected,
+            "the C status must retain the complete dual-failure diagnostic"
+        );
+        for context in [
+            binding,
+            initialization,
+            cleanup,
+            "original ownership remains retained or quarantined",
+            "inspect the provider's release diagnostics before recreating its context",
+        ] {
+            assert!(
+                message.contains(context),
+                "missing {context:?} from {message:?}"
+            );
+        }
     }
 
     #[test]

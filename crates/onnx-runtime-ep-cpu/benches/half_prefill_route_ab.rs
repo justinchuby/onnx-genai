@@ -17,7 +17,7 @@
 //!
 //! These are requested x86 comparison arms, not unconditional route labels.
 //! M=1 decode keeps its earlier GEMV path; native AVX-512 BF16 and eligible
-//! widened MLAS SGEMM retain their priority, and GEBP has a size/ISA gate.
+//! widened SGEMM retain their priority, and GEBP has a size/ISA gate.
 //! Other platforms can select their own backend paths. Establish actual
 //! dispatch before treating the flag values as GEBP-versus-blocked evidence.
 //!

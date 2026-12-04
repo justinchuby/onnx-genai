@@ -456,23 +456,22 @@ pub extern "C" fn nxrt_ep_einsum_route_count(route: usize) -> usize {
 
 // ─── Build identity ─────────────────────────────────────────────────────────
 
-/// The optional build features compiled into this cdylib, as a NUL-terminated
-/// static string: `"mlas"`, or empty when there are none.
-///
-/// A packaged cdylib is opaque: nothing about the file says whether the
-/// vendored MLAS kernels were linked in, and the difference is an order of
-/// magnitude on the quantized matmul paths. Exporting it lets the wheel's own
-/// smoke test assert that what shipped is what was intended, instead of
-/// discovering a pure-Rust build in production benchmarks.
+/// Optional instrumentation compiled into this cdylib, as a NUL-terminated
+/// comma-separated string. Shipped wheels enable neither probe.
 #[unsafe(no_mangle)]
 pub extern "C" fn nxrt_ep_build_features() -> *const ::std::os::raw::c_char {
-    BUILD_FEATURES.as_ptr() as *const ::std::os::raw::c_char
+    BUILD_FEATURES.as_ptr().cast()
 }
 
-#[cfg(feature = "mlas")]
-const BUILD_FEATURES: &[u8] = b"mlas\0";
-#[cfg(not(feature = "mlas"))]
-const BUILD_FEATURES: &[u8] = b"\0";
+const BUILD_FEATURES: &[u8] = match (
+    cfg!(feature = "dispatch_probe"),
+    cfg!(feature = "einsum_concurrency_probe"),
+) {
+    (false, false) => b"\0",
+    (true, false) => b"dispatch_probe\0",
+    (false, true) => b"einsum_concurrency_probe\0",
+    (true, true) => b"dispatch_probe,einsum_concurrency_probe\0",
+};
 
 /// Number of workspace **placement resolutions** since the last reset.
 ///
