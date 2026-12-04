@@ -6,7 +6,10 @@ PACKAGE = "onnx-genai-tokenizers"
 ORIGINAL = "tokenizers"
 VERSION = "0.23.2"
 ARCHIVE_SHA = "7afbf6e88718afcc138bad01d6ccc3051dbbc3b2ce9793d8b8a3aeb610969cfc"
-DIRECTORIES=("src","tests","testdata","benches","examples","data","resources","upstream")
+ORIGINAL_DIRECTORIES=("src","tests","testdata","benches","examples","data","resources","upstream")
+# Root data/ is downloaded/generated test input, not maintained source. The
+# immutable original archive is still inspected with its complete directory set.
+DIRECTORIES=tuple(name for name in ORIGINAL_DIRECTORIES if name!="data")
 FIXED=("Cargo.toml","build.rs","UPSTREAM.json","CHANGES.md","NOTICE.md","README.md","RESOURCE_BOUNDARY.md","verify_distribution.py")
 def sha(data):return hashlib.sha256(data).hexdigest()
 def safe(name):
@@ -44,7 +47,7 @@ def verify_source(root):
  data=read(crate,meta["archive"])
  if sha(data)!=ARCHIVE_SHA:raise ValueError("original source archive hash differs")
  members=tar_members(data);prefix=ORIGINAL+"-"+VERSION+"/"
- origin={name[len(prefix):]:sha(data)for name,data in members.items()if name.startswith(prefix)and name[len(prefix):].startswith(tuple(x+"/"for x in DIRECTORIES if x!="upstream"))}
+ origin={name[len(prefix):]:sha(data)for name,data in members.items()if name.startswith(prefix)and name[len(prefix):].startswith(tuple(x+"/"for x in ORIGINAL_DIRECTORIES if x!="upstream"))}
  if origin!=meta["source_files"]:raise ValueError("complete original source ledger differs")
  expected={name:read(crate,name)for name in FIXED}
  for name,digest in meta["license_files"].items():
@@ -75,6 +78,16 @@ def verify_source(root):
  maintained={name:sha(data)for name,data in expected.items()if name.startswith(tuple(x+"/"for x in DIRECTORIES if x!="upstream"))}
  if maintained!=meta["maintained_files"]:raise ValueError("maintained source ledger differs; review edits and refresh it explicitly")
  return expected
+def reject_generated_data(names):
+ for name in names:
+  safe(name)
+  if PurePosixPath(name).parts and PurePosixPath(name).parts[0]=="data":raise ValueError("distribution includes generated tokenizer data: "+name)
+def verify_package_list(root,listing):
+ expected=verify_source(root);names={line.strip()for line in listing.splitlines()if line.strip()}
+ reject_generated_data(names)
+ for name in expected:
+  if name not in names:raise ValueError("package list omits required source: "+name)
+ return len(names)
 def dependency(value):
  result={"version":value}if isinstance(value,str)else dict(value)
  result.setdefault("default-features",True);result.setdefault("optional",False)
@@ -121,6 +134,7 @@ def verify_artifact(root,artifact):
  prefixes=[name[:-len("UPSTREAM.json")]for name in members if name.endswith("/UPSTREAM.json")and PACKAGE in name]
  if not prefixes:raise ValueError("artifact omits complete maintained dependency corresponding source")
  for prefix in prefixes:
+  reject_generated_data(name[len(prefix):]for name in members if name.startswith(prefix))
   for name,data in expected.items():
    if prefix+name not in members:raise ValueError("artifact omits corresponding source/license: "+name)
    actual=members[prefix+name]
@@ -128,8 +142,9 @@ def verify_artifact(root,artifact):
    elif data!=actual:raise ValueError("artifact corresponding source differs: "+name)
  return len(prefixes)
 def main():
- parser=argparse.ArgumentParser();parser.add_argument("--source-root",type=Path,required=True);parser.add_argument("--artifact",type=Path);parser.add_argument("--directory",type=Path);args=parser.parse_args()
+ parser=argparse.ArgumentParser();parser.add_argument("--source-root",type=Path,required=True);parser.add_argument("--artifact",type=Path);parser.add_argument("--directory",type=Path);parser.add_argument("--package-list",type=Path);args=parser.parse_args()
  verify_source(args.source_root)
+ if args.package_list:verify_package_list(args.source_root,args.package_list.read_text())
  artifacts=[args.artifact]if args.artifact else sorted(p for p in args.directory.iterdir()if p.suffix==".whl"or p.name.endswith((".tar.gz",".crate")))if args.directory else []
  if(args.artifact or args.directory)and not artifacts:raise ValueError("no real artifacts selected; build them before artifact verification")
  for artifact in artifacts:verify_artifact(args.source_root,artifact)

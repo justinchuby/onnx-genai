@@ -137,5 +137,80 @@ class FixturePreparationTests(unittest.TestCase):
             fixtures.HttpsRedirect().redirect_request(None, None, 302, "", {}, "http://example.com/")
 
 
+class TokenizerDistributionBoundaryTests(unittest.TestCase):
+    """Source/packaging controls, not real wheel or tokenizer runtime evidence."""
+    def setUp(self):
+        import importlib.util
+        import shutil
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.root.joinpath("Cargo.toml").write_text(
+            (fixtures.ROOT / "Cargo.toml").read_text(encoding="utf-8"), encoding="utf-8")
+        source = fixtures.ROOT / "crates/onnx-genai-tokenizers"
+        self.crate = self.root / "crates/onnx-genai-tokenizers"
+        shutil.copytree(source, self.crate, ignore=lambda directory, names:
+                        [name for name in names if name == "__pycache__" or
+                         (Path(directory) == source and name == "data")])
+        path = source / "verify_distribution.py"
+        spec = importlib.util.spec_from_file_location("tokenizer_distribution", path)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.expected = self.module.verify_source(self.root)
+
+    def test_downloaded_data_is_not_source_and_original_archive_stays_exact(self):
+        original = (self.crate / "upstream/tokenizers-0.23.2.crate").read_bytes()
+        (self.crate / "data").mkdir()
+        (self.crate / "data/generated-model.bin").write_bytes(b"synthetic downloaded test input")
+        self.assertEqual(self.module.verify_source(self.root), self.expected)
+        self.assertEqual((self.crate / "upstream/tokenizers-0.23.2.crate").read_bytes(), original)
+        self.assertIn("testdata", self.module.DIRECTORIES)
+        self.assertIn("data", self.module.ORIGINAL_DIRECTORIES)
+        self.assertNotIn("data", self.module.DIRECTORIES)
+
+    def test_package_list_rejects_generated_data_and_preserves_required_tests(self):
+        listing = "\n".join(self.expected) + "\n"
+        self.module.verify_package_list(self.root, listing)
+        for leak in ("data/gpt2-vocab.json", "data/subdir/generated.json"):
+            with self.subTest(leak=leak), self.assertRaisesRegex(ValueError, "generated tokenizer data"):
+                self.module.verify_package_list(self.root, listing + leak + "\n")
+        required_test = next(name for name in self.expected if name.startswith("tests/"))
+        with self.assertRaisesRegex(ValueError, "omits required source: tests/"):
+            self.module.verify_package_list(self.root, "\n".join(name for name in self.expected if name != required_test))
+
+    def test_data_guard_is_exact_first_path_segment(self):
+        self.module.reject_generated_data(["testdata/real-fixture", "data-not-generated/model", "tests/data/fixture"])
+        for name in ("data/model", "./data/model", "data"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "generated tokenizer data"):
+                self.module.reject_generated_data([name])
+
+    def test_synthetic_wheel_leak_rejected_without_hiding_testdata(self):
+        import zipfile
+        prefix = "package/_third_party/onnx-genai-tokenizers-0.1.0-dev.6/"
+        for extra, reject in (("testdata/kept-source", False), ("data/gpt2-vocab.json", True)):
+            with self.subTest(extra=extra):
+                path = self.root / "synthetic.whl"
+                with zipfile.ZipFile(path, "w") as archive:
+                    for name, data in self.expected.items():
+                        archive.writestr(prefix + name, data)
+                    archive.writestr(prefix + extra, b"synthetic boundary sentinel")
+                if reject:
+                    with self.assertRaisesRegex(ValueError, "generated tokenizer data"):
+                        self.module.verify_artifact(self.root, path)
+                else:
+                    self.module.verify_artifact(self.root, path)
+
+    def test_stager_keeps_distinct_testdata_and_does_not_copy_generated_data(self):
+        import tomllib
+        manifest = tomllib.loads((self.crate / "Cargo.toml").read_text())
+        self.assertIn("testdata/**", manifest["package"]["include"])
+        self.assertNotIn("data/**", manifest["package"]["include"])
+        # Source-level guard only. Actual standalone stager execution and Cargo
+        # package --list are separate real boundary checks, never inferred here.
+        stager = (self.crate / "build.rs").read_text()
+        self.assertIn('            "testdata",', stager)
+        self.assertNotIn('            "data",', stager)
+
+
 if __name__ == "__main__":
     unittest.main()

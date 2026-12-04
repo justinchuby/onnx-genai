@@ -10,7 +10,7 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-include = ["src/**", "tests/**", "testdata/**", "benches/**", "examples/**", "data/**", "resources/**", "upstream/**", "Cargo.toml", "build.rs", "UPSTREAM.json", "UPSTREAM_VCS_TESTS.json", "NOTICE.md", "README.md", "CHANGES.md", "RESOURCE_BOUNDARY.md", "verify_distribution.py", "LICENSE*", "!**/__pycache__/**", "!**/*.pyc"]
+include = ["src/**", "tests/**", "testdata/**", "benches/**", "examples/**", "resources/**", "upstream/**", "Cargo.toml", "build.rs", "UPSTREAM.json", "UPSTREAM_VCS_TESTS.json", "NOTICE.md", "README.md", "CHANGES.md", "RESOURCE_BOUNDARY.md", "verify_distribution.py", "LICENSE*", "!**/__pycache__/**", "!**/*.pyc"]
 edition = "2018"
 name = "onnx-genai-tokenizers"
 version.workspace = true

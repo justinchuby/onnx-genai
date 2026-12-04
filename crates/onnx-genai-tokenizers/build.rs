@@ -87,7 +87,6 @@ fn main() {
             "testdata",
             "benches",
             "examples",
-            "data",
             "resources",
             "upstream",
         ] {
