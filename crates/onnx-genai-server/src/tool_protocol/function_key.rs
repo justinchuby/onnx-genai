@@ -12,20 +12,19 @@ pub(super) fn validate_request(request: &ChatCompletionRequest) -> Result<(), To
     {
         return Err(ToolProtocolError("function-key-json@v1 tool_choice required needs at least one offered function in tools".into()));
     }
-    if let Some(ToolChoice::Specific(choice)) = &request.tool_choice {
-        if choice.kind != "function"
+    if let Some(ToolChoice::Specific(choice)) = &request.tool_choice
+        && (choice.kind != "function"
             || !request
                 .tools
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
-                .any(|tool| tool.kind == "function" && tool.function.name == choice.function.name)
-        {
-            return Err(ToolProtocolError(format!(
-                "function-key-json@v1 tool_choice.function.name {:?} was not offered in tools; select an offered function",
-                choice.function.name
-            )));
-        }
+                .any(|tool| tool.kind == "function" && tool.function.name == choice.function.name))
+    {
+        return Err(ToolProtocolError(format!(
+            "function-key-json@v1 tool_choice.function.name {:?} was not offered in tools; select an offered function",
+            choice.function.name
+        )));
     }
     Ok(())
 }

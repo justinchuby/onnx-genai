@@ -752,6 +752,11 @@ async fn session_fork_endpoint_returns_an_independent_child() {
     let app = test_app_with_config(ServerConfig {
         parallel: onnx_genai_server::ParallelWorkerCount::ONE,
         engine_config: onnx_genai_engine::EngineConfig {
+            #[cfg(feature = "native-backend")]
+            decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+            #[cfg(feature = "native-backend")]
+            native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+            #[cfg(not(feature = "native-backend"))]
             decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
             ..Default::default()
         },
@@ -797,6 +802,11 @@ async fn session_fork_endpoint_returns_an_independent_child() {
 async fn session_fork_routes_worker_local_id_collisions_without_leaking_failed_children() {
     let app = test_app_with_config(ServerConfig {
         engine_config: onnx_genai_engine::EngineConfig {
+            #[cfg(feature = "native-backend")]
+            decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+            #[cfg(feature = "native-backend")]
+            native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+            #[cfg(not(feature = "native-backend"))]
             decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
             ..Default::default()
         },

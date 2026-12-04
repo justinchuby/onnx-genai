@@ -124,9 +124,14 @@ impl ParserFactory {
         &self,
         grammar: TopLevelGrammar,
     ) -> Result<(TokenParser, Vec<crate::api::GrammarRootStatus>)> {
+        let max_tokens = grammar.max_tokens;
         let (init, statuses) = grammar
             .compile_with_empty_json_roots(Some(self.tok_env.clone()), self.limits.clone())?;
-        Ok((self.create_parser_from_init_default(init)?, statuses))
+        let mut parser = self.create_parser_from_init_default(init)?;
+        if let Some(limit) = max_tokens {
+            parser.limit_max_tokens_total(limit);
+        }
+        Ok((parser, statuses))
     }
 
     pub fn create_parser_from_init_default(&self, init: GrammarInit) -> Result<TokenParser> {

@@ -215,7 +215,7 @@ fn actual_allocator_stress_stays_within_coarse_scratch_envelope() {
         {
             let _measuring = Measuring::enter();
             for _ in 0..64 {
-                assert!(re.captures(text).unwrap().is_some(), "{pattern}");
+                assert!(re.captures(text).unwrap().is_some(), "{}", pattern);
             }
         }
         let peak = PEAK.load(Ordering::SeqCst);
@@ -226,11 +226,15 @@ fn actual_allocator_stress_stays_within_coarse_scratch_envelope() {
         assert!(peak > 0, "observer must see real matcher allocations");
         assert!(
             peak <= 128 * 1024 * 1024,
-            "unbounded matcher scratch for {pattern}: {peak}"
+            "unbounded matcher scratch for {}: {}",
+            pattern,
+            peak
         );
         assert!(
             retained <= 8 * 1024 * 1024,
-            "excessive retained cache for {pattern}: {retained}"
+            "excessive retained cache for {}: {}",
+            pattern,
+            retained
         );
         // Keep the independent allocation observer diagnostic useful without
         // treating exact provider-credit/zero-idle equality as acceptance.

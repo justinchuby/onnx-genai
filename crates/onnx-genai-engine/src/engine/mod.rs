@@ -57,9 +57,9 @@ pub use crate::config::{
     NgramModMaximumDraft, NgramModMinimumDraft, NgramSimpleConfig, PrefillRequest, PrefillResult,
     PrioritizedGenerateRequest, PrioritizedGenerateResult, RecurrentPrefixCacheStats,
     RewindTokenCount, SamplerSequence, SamplerStage, SamplingOverrides, ScheduledGenerateArrival,
-    SessionCheckpoint, SessionId, SessionPosition, SpeculativeMode, TokenLogprob, ToolCallPolicy,
-    TopLogprobs, WeightAccessPattern, WeightPlacementReport, XtcConfig, parse_device_policy,
-    parse_resource_limit,
+    SessionCheckpoint, SessionId, SessionPosition, SessionPromptMode, SpeculativeMode,
+    TokenLogprob, ToolCallPolicy, TopLogprobs, WeightAccessPattern, WeightPlacementReport,
+    XtcConfig, parse_device_policy, parse_resource_limit,
 };
 pub use crate::connector_bridge::{ConnectorLookupOutcome, ConnectorStats};
 pub(crate) use crate::speculative::{

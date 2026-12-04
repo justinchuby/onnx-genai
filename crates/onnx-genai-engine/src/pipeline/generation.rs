@@ -1100,6 +1100,8 @@ pub struct CommittedOutputDeliveryError {
 /// runtime contracts; a package that declares none — one whose sampler and
 /// termination predicate are ONNX components — passes `None` and the same
 /// interpreter runs every step from its artifact.
+// Keep callback borrows independent of the request and prepared execution state.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_declared_generation(
     runtime: &WorkflowRuntime,
     tokenizer: Option<&Tokenizer>,

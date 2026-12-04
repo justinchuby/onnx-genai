@@ -188,6 +188,10 @@ impl TopLevelGrammar {
     ///
     /// The returned Internal grammar is ready for ParserFactory. Use the same
     /// limits for parser execution; these limits are not a whole-Host/RSS budget.
+    /// This low-level Internal value contains only the compiled grammar, not
+    /// the outer `max_tokens` policy. Use
+    /// [`crate::ParserFactory::create_parser_with_empty_json_roots`] to preserve
+    /// that token limit when constructing a parser.
     pub fn compile_with_empty_json_roots(
         self,
         tok_env: Option<TokEnv>,

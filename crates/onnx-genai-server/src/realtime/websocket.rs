@@ -1243,22 +1243,21 @@ impl Runner {
                             for event in call_events {
                                 self.emit(out, event).await.map_err(Failure::native)?;
                             }
-                            if active.text_enabled {
-                                if let Some(parts) = tools
+                            if active.text_enabled
+                                && let Some(parts) = tools
                                     .protocol
                                     .surrounding_content_parts(&tools.raw)
                                     .map_err(|error| Failure::native(error.into()))?
+                            {
+                                if tools.published != parts.prefix.len() {
+                                    return Err(Failure::native(anyhow::anyhow!(
+                                        "realtime committed tool prefix differs from its published text; invalidate response before suffix publication"
+                                    )));
+                                }
+                                for event in
+                                    renderer.text(&parts.suffix).map_err(Failure::native)?
                                 {
-                                    if tools.published != parts.prefix.len() {
-                                        return Err(Failure::native(anyhow::anyhow!(
-                                            "realtime committed tool prefix differs from its published text; invalidate response before suffix publication"
-                                        )));
-                                    }
-                                    for event in
-                                        renderer.text(&parts.suffix).map_err(Failure::native)?
-                                    {
-                                        self.emit(out, event).await.map_err(Failure::native)?;
-                                    }
+                                    self.emit(out, event).await.map_err(Failure::native)?;
                                 }
                             }
                         }

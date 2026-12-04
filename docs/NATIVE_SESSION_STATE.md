@@ -17,6 +17,22 @@ file and restores it into an existing destination. Both return
 the encoded byte count. A selected final token can still be pending; loading a
 file preserves that distinction and does not evaluate the saved prompt again.
 
+Decoder session inputs have an explicit boundary. `GenerateOptions.session_prompt_mode`
+defaults to `SessionPromptMode::Append`: the supplied prompt follows the session's
+complete logical history, including a selected token that is still pending in the
+physical decoder. Choose `SessionPromptMode::Full` when supplying an authoritative
+complete history; shorter or divergent input then requests replacement rather than
+an append. A matching token prefix never changes the selected mode. Stateless
+requests and internal cached prompts already carry complete histories. The server
+selects Full at its rendered-generation boundary. Authored workflow input/state
+semantics remain defined by their metadata.
+
+Full replacement belongs to the generation transaction: failure or cancellation
+restores the previous committed session. Reuse requires the backend's actual
+materialized state and rewind capability. Non-addressable recurrent state can
+continue along its live prefix, but an unsupported rewind is refused rather than
+replaying arbitrary state or pretending a logical token count restored execution.
+
 The ordinary Native-core frame includes every loaded independent Native MTP,
 Draft or CPU Eagle participant even when the request used explicit speculation
 `None`. MTP kernels retain their declared proposal-local or session-retained

@@ -50,8 +50,6 @@ mod generation_probabilities;
 pub use generation_probabilities::GenerationLogprobs;
 mod generation_payload;
 mod response_channels;
-#[cfg(feature = "native-backend")]
-mod shared_owner;
 pub use response_channels::{ChannelTextFragments, ResponseChannels};
 #[cfg(feature = "native-backend")]
 mod native_file_publication;
@@ -137,9 +135,9 @@ pub use engine::{
     RuntimeSamplingUnavailableReason, SamplerSequence, SamplerStage, SamplingOverrides,
     ScheduledGenerateArrival, SessionCheckpoint, SessionForkError, SessionForkParticipant,
     SessionForkParticipantKind, SessionForkPlan, SessionId, SessionPosition, SessionPrefillCarry,
-    SpeculativeMode, TokenLogprob, ToolCallPolicy, TopLogprobs, WeightAccessPattern,
-    WeightPlacementReport, XtcConfig, package_execution_error, parse_device_policy,
-    parse_resource_limit, resolve_device_vram_limit_bytes,
+    SessionPromptMode, SpeculativeMode, TokenLogprob, ToolCallPolicy, TopLogprobs,
+    WeightAccessPattern, WeightPlacementReport, XtcConfig, package_execution_error,
+    parse_device_policy, parse_resource_limit, resolve_device_vram_limit_bytes,
 };
 pub use fim::{FimConfig, InfillOrder};
 pub use logits::{

@@ -1833,9 +1833,23 @@ impl From<SamplerSequence> for Vec<SamplerStage> {
     }
 }
 
+/// Interpretation of a named bare-decoder session's supplied prompt.
+/// Stateless requests already supply a complete prompt. Workflow graph inputs
+/// retain their declared metadata semantics and are not concatenated by this option.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SessionPromptMode {
+    /// Append supplied tokens to the complete committed logical session history.
+    #[default]
+    Append,
+    /// Use supplied tokens as the authoritative complete logical prompt.
+    Full,
+}
+
 /// User-controllable decoding options for Phase 1 generation.
 #[derive(Debug, Clone)]
 pub struct GenerateOptions {
+    /// Explicit prompt boundary for named bare-decoder sessions.
+    pub session_prompt_mode: SessionPromptMode,
     /// Runtime observation identity, never serialized as model/request metadata.
     pub execution_ticket: Option<crate::execution_metrics::ExecutionTicket>,
     /// Normal stop on a newly generated newline after this wall-clock prediction
@@ -1959,6 +1973,7 @@ pub struct GenerateOptions {
 impl Default for GenerateOptions {
     fn default() -> Self {
         Self {
+            session_prompt_mode: SessionPromptMode::Append,
             execution_ticket: None,
             max_prediction_time: None,
             minimum_indent: 0,

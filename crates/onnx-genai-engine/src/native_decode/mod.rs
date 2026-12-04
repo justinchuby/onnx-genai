@@ -367,8 +367,6 @@ pub(crate) struct NativePastSnapshot {
     snapshot_descriptors: NativeSnapshotDescriptors,
     // Last: every parsed descriptor and payload owner precedes its grants.
     snapshot_funding: Option<NativeSnapshotFundingOwner>,
-    descriptor_scope: crate::ProcessorAllocationScope,
-    newly_admitted_funding_bytes: u64,
 }
 
 /// Complete same-decoder historical boundary. Its immutable Host past shares
@@ -439,23 +437,11 @@ pub(crate) struct NativeSnapshotFunding {
     _read: Option<Arc<NativeReadFunding>>,
 }
 
-/// An inline shared handle: the actual Funding/lease Arc allocations are
-/// destroyed before their original allowance. Clones share that same allowance;
-/// they do not create a funding-history chain. The allowance Arc itself is
-/// runtime accounting bookkeeping, not a claim of whole-Host/RSS accounting.
+/// Shared lifetime for the major snapshot lease and original imported backing.
+/// Small Arc/wrapper overhead needs no separate capacity token.
 #[derive(Clone)]
 pub(crate) struct NativeSnapshotFundingOwner {
     backing: Arc<NativeSnapshotFunding>,
-    _credit: NativeSnapshotFundingOwnerCredit,
-}
-#[derive(Clone)]
-enum NativeSnapshotFundingOwnerCredit {
-    Capture {
-        _credit: Arc<SnapshotFundingCredit>,
-    },
-    Imported {
-        _container: Arc<onnx_runtime_memory_governor::MemoryLease>,
-    },
 }
 impl std::ops::Deref for NativeSnapshotFundingOwner {
     type Target = NativeSnapshotFunding;
@@ -465,21 +451,14 @@ impl std::ops::Deref for NativeSnapshotFundingOwner {
 }
 impl NativeSnapshotFundingOwner {
     fn imported(read: Arc<NativeReadFunding>) -> Self {
-        let container = read._container.clone();
         Self {
             backing: Arc::new(NativeSnapshotFunding {
                 _legacy_snapshot_quota: None,
                 _read: Some(read),
             }),
-            _credit: NativeSnapshotFundingOwnerCredit::Imported {
-                _container: container,
-            },
         }
     }
 }
-
-/// Non-clone proof for exactly one new Funding Arc and one new lease Arc.
-pub(crate) struct SnapshotFundingCredit(crate::ProcessorExternalAdmission);
 
 impl NativePastSnapshot {
     pub(crate) fn retain_inline_header_credit(&self) -> NativeSnapshotHeaderCredit {
@@ -491,37 +470,20 @@ impl NativePastSnapshot {
     pub(crate) const fn descriptor_header_bytes() -> usize {
         std::mem::size_of::<Self>()
     }
-    /// A complete capture deep-copies maps, tensor shapes/data, CPU rows and
-    /// semantic-node containers. Its fresh quota replaces the prior quota;
-    /// independently shared metadata grants still survive with their backing.
-    pub(crate) fn prepare_snapshot_funding_credit(&self) -> anyhow::Result<SnapshotFundingCredit> {
-        let bytes = std::mem::size_of::<NativeSnapshotFunding>()
-            + std::mem::size_of::<onnx_runtime_memory_governor::MemoryLease>()
-            + 4 * std::mem::size_of::<usize>();
-        Ok(SnapshotFundingCredit(self.descriptor_scope.reserve_external(u64::try_from(bytes)?, crate::ProcessorAllocationRole::SemanticState)
-            .context("admit fresh Native snapshot funding/lease wrappers before installing executable state")?))
-    }
-    pub(crate) fn descriptor_scope(&self) -> &crate::ProcessorAllocationScope {
-        &self.descriptor_scope
-    }
+    /// Keep the major capture lease with the shared snapshot funding owner.
     pub(crate) fn retain_snapshot_lease(
         &mut self,
-        credit: SnapshotFundingCredit,
         lease: onnx_runtime_memory_governor::MemoryLease,
     ) {
         let read = self
             .snapshot_funding
             .as_ref()
             .and_then(|funding| funding._read.clone());
-        self.newly_admitted_funding_bytes = credit.0.bytes();
         self.snapshot_funding = Some(NativeSnapshotFundingOwner {
             backing: Arc::new(NativeSnapshotFunding {
                 _legacy_snapshot_quota: Some(Arc::new(lease)),
                 _read: read,
             }),
-            _credit: NativeSnapshotFundingOwnerCredit::Capture {
-                _credit: Arc::new(credit),
-            },
         });
     }
 
@@ -581,7 +543,6 @@ impl NativePastSnapshot {
         self.bytes
             .checked_add(self.snapshot_descriptors.bytes())
             .and_then(|bytes| bytes.checked_add(past_descriptors))
-            .and_then(|bytes| bytes.checked_add(self.newly_admitted_funding_bytes))
             .context("Native retained payload/descriptor bytes overflow; reduce the retained state")
     }
     pub(crate) fn reservation_bytes(&self) -> anyhow::Result<u64> {
@@ -1162,7 +1123,6 @@ impl NativeDecodeSession {
             self.supports_past_snapshots(),
             "empty Native snapshots require host-owned state"
         );
-        let descriptor_scope = self.semantic_payload_scope()?.clone();
         let mut descriptors = self.admit_snapshot_descriptors(true)?;
         let cpu_kv = self
             .cpu_kv
@@ -1210,8 +1170,6 @@ impl NativeDecodeSession {
             conditioning_identity: self.conditioning_identity,
             snapshot_funding: None,
             snapshot_descriptors: NativeSnapshotDescriptors::Intrinsic(descriptors.into_owner()),
-            descriptor_scope,
-            newly_admitted_funding_bytes: 0,
         };
         Ok(snapshot)
     }
@@ -1262,7 +1220,6 @@ impl NativeDecodeSession {
         if self.current_len > 0 && !complete_recurrent {
             bail!("cannot snapshot recurrent prefix before all recurrent tensors are materialized");
         }
-        let descriptor_scope = self.semantic_payload_scope()?.clone();
         let mut descriptors = self.admit_snapshot_descriptors(false)?;
         let bytes = self.past_snapshot_bytes()?;
         let allocator = self.session.host_tensor_allocator()?;
@@ -1289,8 +1246,6 @@ impl NativeDecodeSession {
             conditioning_identity: self.conditioning_identity,
             snapshot_funding: self.snapshot_funding.clone(),
             snapshot_descriptors: NativeSnapshotDescriptors::Intrinsic(descriptors.into_owner()),
-            descriptor_scope,
-            newly_admitted_funding_bytes: 0,
         };
         Ok(snapshot)
     }

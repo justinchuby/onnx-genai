@@ -9,6 +9,15 @@ use onnx_genai_metadata::{
 
 use crate::engine::{EngineDecodeBackend, PackageExecutionError};
 
+/// Both graph-native speculative drivers execute declared workflow components.
+/// Native availability is a build capability, not a model-family restriction.
+fn component_backend_available(backend: EngineDecodeBackend) -> bool {
+    matches!(
+        backend,
+        EngineDecodeBackend::Auto | EngineDecodeBackend::Ort
+    ) || (cfg!(feature = "native-backend") && backend == EngineDecodeBackend::Native)
+}
+
 type InvocationBindings<'a> = (
     &'a std::collections::BTreeMap<String, String>,
     &'a std::collections::BTreeMap<String, String>,
@@ -143,15 +152,12 @@ impl WorkflowExecutionAdmission {
         };
         match &contract.proposal_execution {
             SpeculativeProposalExecution::CandidateTree { .. } => {
-                let resolved = if matches!(
-                    backend,
-                    EngineDecodeBackend::Auto | EngineDecodeBackend::Ort
-                ) {
+                let resolved = if component_backend_available(backend) {
                     resolve_candidate_tree_execution_plan(contract, workflow)
                 } else {
                     Err(format!(
                         "backend {backend:?} is unsupported; the production candidate-tree \
-                         executor uses the ORT component execution seam"
+                         executor requires an available workflow component backend; enable native-backend for Native execution"
                     ))
                 };
                 match resolved {
@@ -166,11 +172,7 @@ impl WorkflowExecutionAdmission {
                 version, structure, ..
             } if version == DFLASH_FLAT_BLOCK_V1.version
                 && matches!(structure.as_ref(), DFlashStructure::Base)
-                && (matches!(
-                    backend,
-                    EngineDecodeBackend::Auto | EngineDecodeBackend::Ort
-                ) || (cfg!(feature = "native-backend")
-                    && backend == EngineDecodeBackend::Native)) =>
+                && component_backend_available(backend) =>
             {
                 Self::Admitted
             }

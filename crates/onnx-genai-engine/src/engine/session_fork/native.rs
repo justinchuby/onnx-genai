@@ -117,21 +117,10 @@ impl Engine {
                     format!("capture complete source proposer: {error:#}"),
                 )
             })?;
-            let boundary_credit = NativeRetainedExecution::prepare_boundary_credit(&state)
-                .map_err(|error| {
-                    snapshot_error(source, format!("admit retained source wrapper: {error:#}"))
-                })?;
-            let funding_credit = state.prepare_snapshot_funding_credit().map_err(|error| {
-                snapshot_error(
-                    source,
-                    format!("admit retained source funding wrappers: {error:#}"),
-                )
-            })?;
             NativeRetainedExecution::new(
-                boundary_credit,
                 state,
                 proposer,
-                Some((funding_credit, lease)),
+                Some(lease),
                 native.physical_output_origin().clone(),
             )
         } else if let Some(retained) = &logical.retained_execution {
@@ -171,15 +160,7 @@ impl Engine {
                     format!("capture declared initial proposer: {error:#}"),
                 )
             })?;
-            let boundary_credit = NativeRetainedExecution::prepare_boundary_credit(&state)
-                .map_err(|error| {
-                    snapshot_error(
-                        source,
-                        format!("admit initial retained source wrapper: {error:#}"),
-                    )
-                })?;
             NativeRetainedExecution::new(
-                boundary_credit,
                 state,
                 proposer,
                 None,

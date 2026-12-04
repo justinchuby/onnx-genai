@@ -295,41 +295,22 @@ struct NativeFundedBoundary {
     snapshot: crate::native_decode::NativePastSnapshot,
     proposer: super::native_proposer_state::NativeProposerState,
     physical_origin: std::sync::Arc<()>,
-    _metadata: RetainedBoundaryCredit,
-}
-#[cfg(feature = "native-backend")]
-pub(crate) struct RetainedBoundaryCredit {
-    _admission: crate::ProcessorExternalAdmission,
 }
 #[cfg(feature = "native-backend")]
 impl NativeRetainedExecution {
-    pub(crate) fn prepare_boundary_credit(
-        snapshot: &crate::native_decode::NativePastSnapshot,
-    ) -> anyhow::Result<RetainedBoundaryCredit> {
-        let bytes = std::mem::size_of::<NativeFundedBoundary>()
-            - crate::native_decode::NativePastSnapshot::descriptor_header_bytes()
-            + 2 * std::mem::size_of::<usize>();
-        Ok(RetainedBoundaryCredit { _admission: snapshot.descriptor_scope().reserve_external(u64::try_from(bytes)?, crate::ProcessorAllocationRole::SemanticState)
-            .context("admit a fresh retained Native boundary wrapper before installing or switching owners")? })
-    }
     pub(crate) fn new(
-        boundary_credit: RetainedBoundaryCredit,
         mut snapshot: crate::native_decode::NativePastSnapshot,
         proposer: super::native_proposer_state::NativeProposerState,
-        lease: Option<(
-            crate::native_decode::SnapshotFundingCredit,
-            onnx_runtime_memory_governor::MemoryLease,
-        )>,
+        lease: Option<onnx_runtime_memory_governor::MemoryLease>,
         physical_origin: std::sync::Arc<()>,
     ) -> Self {
-        if let Some((credit, lease)) = lease {
-            snapshot.retain_snapshot_lease(credit, lease);
+        if let Some(lease) = lease {
+            snapshot.retain_snapshot_lease(lease);
         }
         Self(std::rc::Rc::new(NativeFundedBoundary {
             snapshot,
             proposer,
             physical_origin,
-            _metadata: boundary_credit,
         }))
     }
     pub(crate) fn snapshot(&self) -> &crate::native_decode::NativePastSnapshot {
@@ -720,6 +701,7 @@ mod native_commit_version_tests {
         )?;
         fn request(tokens: &[u32]) -> GenerateRequest {
             let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(tokens.to_vec()));
+            request.options.session_prompt_mode = crate::SessionPromptMode::Full;
             request.options.max_new_tokens = 2;
             request.options.temperature = 0.0;
             request.options.stop_on_eos = false;

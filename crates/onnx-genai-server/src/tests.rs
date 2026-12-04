@@ -3386,6 +3386,11 @@ async fn multiple_workers_still_refuse_a_second_turn_on_one_session() {
         Some("tiny-llm".to_string()),
         ServerConfig {
             engine_config: EngineConfig {
+                #[cfg(feature = "native-backend")]
+                decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+                #[cfg(feature = "native-backend")]
+                native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+                #[cfg(not(feature = "native-backend"))]
                 decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
                 ..Default::default()
             },
@@ -3393,7 +3398,7 @@ async fn multiple_workers_still_refuse_a_second_turn_on_one_session() {
             ..ServerConfig::default()
         },
     )
-    .expect("load fixture with two ORT workers");
+    .expect("load fixture with two test workers");
     let router = app(state.clone());
     let session = "sess-two-workers";
     let (status, first) = chat_turn_for(router.clone(), "tiny-llm", Some(session), "hello").await;

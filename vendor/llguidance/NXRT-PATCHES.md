@@ -110,3 +110,9 @@ or RSS accounting. Consumers must retain their own actual request authority.
 The public registry regressions cover document-local references, duplicate IDs
 across documents, empty roots, optional/required false references, recursion,
 malformed later roots, cumulative symbol fuel and unchanged default rejection.
+
+The factory convenience entry preserves the caller's `TopLevelGrammar.max_tokens`
+using the existing parser token limit. The low-level Internal grammar contains
+compiled language only; callers using that lower-level API must carry outer
+generation policy separately. A registry test compares masks, token consumption
+and stop reasons against ordinary serialized creation at limits zero, one and two.

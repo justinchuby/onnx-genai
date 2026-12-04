@@ -452,3 +452,35 @@ fn root_control_an_empty_root_does_not_hide_a_later_invalid_schema() {
         assert!(!error.is::<UnsatisfiableSchemaError>(), "{error:#}");
     }
 }
+
+#[test]
+fn named_json_catalog_preserves_outer_token_limit_like_serialized_creation() {
+    use onnx_genai_llguidance::api::StopReason;
+    let factory = catalog_factory();
+    for limit in [0, 1, 2] {
+        let mut catalog = parameter_catalog(&[json!({"const":42})]);
+        catalog.max_tokens = Some(limit);
+        let mut standard = factory.create_parser(catalog.clone()).unwrap();
+        let (mut compiled, _) = factory
+            .create_parser_with_empty_json_roots(catalog)
+            .unwrap();
+        standard.start_without_prompt();
+        compiled.start_without_prompt();
+        for &token in &b"selector_0:42"[..limit] {
+            // Compare actual next-token masks before each accepted selection.
+            assert_eq!(
+                standard.compute_mask().unwrap(),
+                compiled.compute_mask().unwrap()
+            );
+            assert_eq!(standard.consume_token(u32::from(token)).unwrap(), 0);
+            assert_eq!(compiled.consume_token(u32::from(token)).unwrap(), 0);
+        }
+        let next = u32::from(b"selector_0:42"[limit]);
+        let original_error = standard.consume_token(next).unwrap_err();
+        let compiled_error = compiled.consume_token(next).unwrap_err();
+        assert!(format!("{original_error:#}").contains("max_tokens_total"));
+        assert!(format!("{compiled_error:#}").contains("max_tokens_total"));
+        assert_eq!(standard.stop_reason(), StopReason::MaxTokensTotal);
+        assert_eq!(compiled.stop_reason(), StopReason::MaxTokensTotal);
+    }
+}

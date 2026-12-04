@@ -666,6 +666,7 @@ fn request(tokens: &[TokenId], count: usize) -> crate::GenerateRequest {
     crate::GenerateRequest {
         prompt: crate::GeneratePrompt::TokenIds(tokens.to_vec()),
         options: crate::GenerateOptions {
+            session_prompt_mode: crate::SessionPromptMode::Full,
             greedy: true,
             max_new_tokens: count,
             stop_on_eos: false,
@@ -877,7 +878,7 @@ fn eagle_preserves_input_only_context_ids_without_confusing_embedding_rows_with_
 }
 
 #[test]
-fn eagle_capture_restore_share_the_original_cache_map_grant_until_last_owned_backing_drops()
+fn eagle_capture_restore_share_the_original_cache_backing_until_last_owner_drops()
 -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     let executor = fixture.executor(0)?;
@@ -888,12 +889,9 @@ fn eagle_capture_restore_share_the_original_cache_map_grant_until_last_owned_bac
     let correction = selected(&target.decode(&[seed], 2)?)?;
     proposal.commit_verified(&[0, 1, seed, correction], &target)?;
     let first = executor.capture_state()?;
-    let map_owner = EagleRc::downgrade(&first.0.cache.owner);
-    let map_credit = first.0.cache.owner.descriptor_bytes();
-    let used = fixture.books.used(Tier::Host);
-    let process_used = fixture.manager.process_used(Tier::Host);
+    let map_owner = Rc::downgrade(&first.0.cache.owner);
     let second = executor.capture_state()?;
-    assert!(EagleRc::ptr_eq(&first.0.cache.owner, &second.0.cache.owner));
+    assert!(Rc::ptr_eq(&first.0.cache.owner, &second.0.cache.owner));
     assert!(
         first
             .0
@@ -901,22 +899,8 @@ fn eagle_capture_restore_share_the_original_cache_map_grant_until_last_owned_bac
             .snapshot
             .shares_cache_storage(&second.0.cache.snapshot)
     );
-    let fresh = second
-        .0
-        .descriptor_bytes()
-        .checked_add(second.0.graph.bytes()?)
-        .unwrap();
-    assert_eq!(
-        fixture.books.used(Tier::Host) - used,
-        fresh,
-        "a shared cache map must not receive another fresh grant on capture"
-    );
-    assert_eq!(
-        fixture.manager.process_used(Tier::Host) - process_used,
-        fresh
-    );
     executor.restore_state(&second)?;
-    assert!(EagleRc::ptr_eq(
+    assert!(Rc::ptr_eq(
         &executor.lock()?.live_cache.owner,
         &first.0.cache.owner
     ));
@@ -930,8 +914,8 @@ fn eagle_capture_restore_share_the_original_cache_map_grant_until_last_owned_bac
     drop(second);
     assert!(map_owner.upgrade().is_none());
     let idle = fixture.memory.retained_bytes();
-    assert_eq!(fixture.books.used(Tier::Host), idle + map_credit);
-    assert_eq!(fixture.manager.process_used(Tier::Host), idle + map_credit);
+    assert_eq!(fixture.books.used(Tier::Host), idle);
+    assert_eq!(fixture.manager.process_used(Tier::Host), idle);
     drop(map_owner);
     let idle = fixture.memory.retained_bytes();
     assert!(idle > 0);
@@ -958,7 +942,7 @@ fn eagle_hidden_threaded_forwards_keep_one_original_owner_for_the_unchanged_empt
     proposal
         .physical
         .forward(input, EagleTargetCursor(3), None)?;
-    assert!(EagleRc::ptr_eq(
+    assert!(Rc::ptr_eq(
         &first.0.cache.owner,
         &proposal.physical.current.0.cache.owner
     ));
@@ -1280,7 +1264,7 @@ fn eagle_complete_file_preflight_truncation_pressure_and_last_alias_preserve_act
             .as_ref()
             .context("imported metadata owner")?,
     );
-    let cache = EagleRc::downgrade(&saved.0.cache.owner);
+    let cache = Rc::downgrade(&saved.0.cache.owner);
     let alias = saved.clone();
     drop(destination);
     drop(saved);
@@ -1500,7 +1484,7 @@ fn eagle_complete_file_binds_all_loaded_embedding_map_feature_and_mode_assets_be
             let mut reader = NoRead(0);
             let publication_scope = model(&foreign)?.lock()?.scope.clone();
             let publication =
-                crate::native_file_publication::NativeFilePublication::new(&publication_scope)?;
+                crate::native_file_publication::NativeFilePublication::new(&publication_scope);
             let error = model(&foreign)?
                 .read_portable_payload(
                     proof,
@@ -1672,7 +1656,7 @@ fn eagle_actual_per_cache_sequence_axes_and_mixed_dtypes_roundtrip_without_rank_
     let mut reader = std::io::Cursor::new(body);
     let publication_scope = destination.lock()?.scope.clone();
     let publication =
-        crate::native_file_publication::NativeFilePublication::new(&publication_scope)?;
+        crate::native_file_publication::NativeFilePublication::new(&publication_scope);
     let imported = destination.read_portable_payload(
         proof,
         &mut reader,
@@ -1795,186 +1779,5 @@ fn eagle_graph_failures_name_actual_component_and_retain_session_cause() -> anyh
         "original execution cause must survive: {message}"
     );
     same(&before, &model.capture_state()?)?;
-    Ok(())
-}
-
-#[test]
-fn eagle_shared_credit_outlives_actual_last_strong_and_weak_backing_drop() -> anyhow::Result<()> {
-    #[repr(align(64))]
-    struct Probe {
-        value: u32,
-        dropped: Rc<std::cell::Cell<bool>>,
-    }
-    impl Drop for Probe {
-        fn drop(&mut self) {
-            self.dropped.set(true);
-        }
-    }
-    let fixture = Fixture::new()?;
-    let baseline = (
-        fixture.books.used(Tier::Host),
-        fixture.manager.process_used(Tier::Host),
-    );
-    let bytes = EagleRc::<Probe>::allocation_bytes()?;
-    assert_eq!(
-        bytes, 128,
-        "two reference counters must be padded to the real aligned payload layout"
-    );
-    let credit = fixture
-        .scope
-        .reserve_external(bytes, ProcessorAllocationRole::SemanticState)?;
-    let dropped = Rc::new(std::cell::Cell::new(false));
-    let first = EagleRc::new(
-        credit,
-        Probe {
-            value: 37,
-            dropped: dropped.clone(),
-        },
-    )?;
-    let alias = first.clone();
-    let weak = first.downgrade();
-    assert_eq!(alias.value, 37);
-    let rows = Rc::new(std::cell::RefCell::new(Vec::new()));
-    let _observer = shared_owner::observe_drops({
-        let rows = rows.clone();
-        let books = fixture.books.clone();
-        let manager = fixture.manager.clone();
-        move |event| {
-            if event.last_allocation {
-                rows.borrow_mut().push((
-                    event.identity,
-                    event.phase,
-                    books.used(Tier::Host),
-                    manager.process_used(Tier::Host),
-                ));
-            }
-        }
-    });
-    drop(first);
-    assert!(!dropped.get());
-    assert_eq!(alias.value, 37);
-    drop(alias);
-    assert!(dropped.get());
-    assert!(weak.upgrade().is_none());
-    assert!(
-        rows.borrow().is_empty(),
-        "the original weak allocation is still alive"
-    );
-    assert_eq!(
-        (
-            fixture.books.used(Tier::Host),
-            fixture.manager.process_used(Tier::Host)
-        ),
-        (baseline.0 + bytes, baseline.1 + bytes)
-    );
-    drop(weak);
-    let rows = rows.borrow();
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].0, rows[1].0);
-    assert_eq!(
-        (rows[0].1, rows[0].2, rows[0].3),
-        ("backing", baseline.0 + bytes, baseline.1 + bytes)
-    );
-    assert_eq!(
-        (rows[1].1, rows[1].2, rows[1].3),
-        ("credit", baseline.0, baseline.1)
-    );
-    assert_eq!(
-        fixture.memory.retained_bytes(),
-        0,
-        "Rc metadata is not an ordinary completed activation cache"
-    );
-    Ok(())
-}
-
-#[test]
-fn eagle_shared_owner_admission_denial_preserves_old_alias_and_retries_in_same_scope()
--> anyhow::Result<()> {
-    let fixture = Fixture::new()?;
-    let bytes = EagleRc::<[u64; 4]>::allocation_bytes()?;
-    let old = EagleRc::new(
-        fixture
-            .scope
-            .reserve_external(bytes, ProcessorAllocationRole::SemanticState)?,
-        [11_u64; 4],
-    )?;
-    let old_alias = old.clone();
-    let baseline = (
-        fixture.books.used(Tier::Host),
-        fixture.manager.process_used(Tier::Host),
-    );
-    let before = fixture.manager.snapshot()?;
-    let limit = fixture.manager.process_limit(Tier::Host);
-    fixture
-        .manager
-        .set_process_limit(Tier::Host, baseline.1 + bytes - 1)?;
-    let error = match fixture
-        .scope
-        .reserve_external(bytes, ProcessorAllocationRole::SemanticState)
-    {
-        Ok(_) => anyhow::bail!(
-            "expected the actual Host process admission to reject the new shared backing"
-        ),
-        Err(error) => error,
-    };
-    assert!(
-        format!("{error:#}").to_ascii_lowercase().contains("host"),
-        "{error:#}"
-    );
-    assert_eq!(
-        (
-            fixture.books.used(Tier::Host),
-            fixture.manager.process_used(Tier::Host)
-        ),
-        baseline
-    );
-    let after = fixture.manager.snapshot()?;
-    assert_eq!(
-        after
-            .allocations
-            .iter()
-            .map(|row| row.identity)
-            .collect::<Vec<_>>(),
-        before
-            .allocations
-            .iter()
-            .map(|row| row.identity)
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        format!("{:?}", after.external_capacities),
-        format!("{:?}", before.external_capacities)
-    );
-    assert_eq!(&*old_alias, &[11_u64; 4]);
-    assert!(EagleRc::ptr_eq(&old, &old_alias));
-    fixture.manager.set_process_limit(Tier::Host, limit)?;
-    let retry = EagleRc::new(
-        fixture
-            .scope
-            .reserve_external(bytes, ProcessorAllocationRole::SemanticState)?,
-        [23_u64; 4],
-    )?;
-    let retry_alias = retry.clone();
-    assert_eq!(&*retry_alias, &[23_u64; 4]);
-    drop(retry);
-    assert_eq!(fixture.books.used(Tier::Host), baseline.0 + bytes);
-    drop(retry_alias);
-    assert_eq!(
-        (
-            fixture.books.used(Tier::Host),
-            fixture.manager.process_used(Tier::Host)
-        ),
-        baseline
-    );
-    assert_eq!(&*old_alias, &[11_u64; 4]);
-    drop(old);
-    drop(old_alias);
-    assert_eq!(
-        (
-            fixture.books.used(Tier::Host),
-            fixture.manager.process_used(Tier::Host)
-        ),
-        (0, 0)
-    );
     Ok(())
 }

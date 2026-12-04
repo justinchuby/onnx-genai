@@ -323,18 +323,13 @@ fn real_hidden_file_payload_denial_truncation_and_retry_keep_owned_values_and_so
     drop(native);
     assert_eq!(restored.get("hidden").unwrap(), expected);
     let live = (expected.len() * 4 + 16) as u64;
-    let metadata = restored.imported_owner_metadata_bytes().unwrap();
-    assert!(
-        metadata > 0,
-        "actual imported wrapper and shared publication admissions remain with the escaped alias"
-    );
     let idle = memory.retained_bytes();
-    assert_eq!(books.used(Tier::Host), live + metadata + idle);
-    assert_eq!(manager.process_used(Tier::Host), live + metadata + idle);
-    assert_eq!(memory.trim_idle(u64::MAX).unwrap(), idle);
+    assert_eq!(books.used(Tier::Host), live + idle);
+    assert_eq!(manager.process_used(Tier::Host), live + idle);
+    memory.trim_idle(u64::MAX).unwrap();
     assert_eq!(restored.get("hidden").unwrap(), expected);
-    assert_eq!(books.used(Tier::Host), live + metadata);
-    assert_eq!(manager.process_used(Tier::Host), live + metadata);
+    assert_eq!(books.used(Tier::Host), live);
+    assert_eq!(manager.process_used(Tier::Host), live);
     drop(restored);
     assert_eq!(memory.retained_bytes(), live);
     assert_eq!(books.used(Tier::Host), live);
@@ -491,7 +486,7 @@ fn read_target_payload(
     )?);
     let publication = crate::native_file_publication::NativeFilePublication::new(
         native.semantic_payload_scope()?,
-    )?;
+    );
     let state = native.read_portable_payload(
         proof,
         reader,

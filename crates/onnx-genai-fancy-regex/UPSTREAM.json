@@ -38,7 +38,7 @@
     "src/unicode_fold.rs": "05a35a8c5b247bc8be0d666c99981e3ad44e20df326bdb92b54371a060d31b20",
     "src/vm/prefix.rs": "80e0ac8e3afd11997553e34aa8e00381df8bdd4a80eb7698759fa37ff87ed41c",
     "src/vm.rs": "0f09f01fdcd0d4650fa904421da1a04692b219ed15de68db25cc050fccc84e68",
-    "tests/allocator_peak.rs": "cc5f030973ae69efdd9406affa5244e9dfc52bdde3a1754e57cedbb7fb299f26",
+    "tests/allocator_peak.rs": "30fa4de6150241c25bfac6de88d379f56f00ffa83c4002e49f9d31fd1f597eb4",
     "tests/budget_contract.rs": "2341da91e8d93c1a095f308e029555a09e915317da6662adc686c1027e169e45",
     "tests/captures.rs": "90c87757804742f7b830442388bf3b6a7f548ebd0d5158f59dbfd73ec40f37a3",
     "tests/common/mod.rs": "b8ab2a7a3a25adad8317c8eb1f4566df6a81978c3a7ab49847ec2f838d77c888",

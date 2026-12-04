@@ -181,6 +181,7 @@ fn load(root: &Path, backend: EngineDecodeBackend) -> Result<Engine> {
 }
 fn request(tokens: Vec<u32>, count: usize) -> GenerateRequest {
     let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(tokens));
+    request.options.session_prompt_mode = crate::SessionPromptMode::Full;
     request.options.max_new_tokens = count;
     request.options.greedy = true;
     request.options.stop_on_eos = false;

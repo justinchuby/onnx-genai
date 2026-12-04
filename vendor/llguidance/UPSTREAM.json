@@ -11,7 +11,8 @@
     "src/factory.rs",
     "src/grammar_builder.rs",
     "src/json/compiler.rs",
-    "src/lib.rs"
+    "src/lib.rs",
+    "src/tokenparser.rs"
   ],
   "upstream_file_sha256": {
     ".cargo_vcs_info.json": "1d7a806fb68eb75a4e5286a7f63ae5bd1f8c8b4254e9ed97fcf28609bac392a1",
@@ -88,13 +89,14 @@
   },
   "patched_file_sha256": {
     "src/api.rs": "c280ac4148f4e6bc00f3d79e023f81897b6223d7b5dfbc5713cdfe41fe6a303c",
-    "src/earley/from_guidance.rs": "eb9d21f8d05a0bb9924b11881fb4824ca0185df114c5f1c2658dc868394d6882",
+    "src/earley/from_guidance.rs": "79630a5c733a5b0f9709a2f09b9137cb315b511bbdf056eaac92020aeb04ee96",
     "src/earley/grammar.rs": "5578c84d09363b609ef2aa69e6fd4d4dc30c07b228c4f1d54e701c761216a525",
     "src/earley/lexerspec.rs": "31edeff900bc6cff14bfd1c93db2249b483aef732e5b1d71d9848ec27b647455",
-    "src/factory.rs": "82595a3bc931901b92ec4d59c6362963041e8847cd876e519f6b52dcadc75c9e",
+    "src/factory.rs": "03d03f324c6fa0a0eb32cf2d6f80fccebd019f471793ee54210531d34c6fbb2d",
     "src/grammar_builder.rs": "f65bb07cf49ad8463d9d4b6ff98b5a6b16dd3f5aec7423c0003c5fdf530e6847",
     "src/json/compiler.rs": "47e38472292a6da2e2c26053a5f8dfb3b3c06b8acbc5c000da0bdae808262f4a",
-    "src/lib.rs": "6f8e8f8fbcd1104bb047fd878fc88877ba3df58dca2e5b0a960c08f69696c662"
+    "src/lib.rs": "6f8e8f8fbcd1104bb047fd878fc88877ba3df58dca2e5b0a960c08f69696c662",
+    "src/tokenparser.rs": "0c2bc551fdca0e32e395f0e4cd626025cb951203504a65ee98f24eaf86119b94"
   },
   "omitted_files": {
     "Cargo.toml.orig": "Generated registry manifest copy is reserved by Cargo packaging; original hash retained here."
@@ -111,6 +113,6 @@
   },
   "maintained_file_sha256": {
     "Cargo.toml": "a99845ba3826823216b9c7a5e551fda1e9030b8ac0cb153e2d5f1e3867f95d9c",
-    "tests/registry_surface.rs": "ac36d4510564e30c6876f76b11a14948c6dc19cba8b76e7a953d89de972476d0"
+    "tests/registry_surface.rs": "4ac834b16d86effc842b88ef5196681350a1cd7adce6a2b5b04b2bc3a98b3165"
   }
 }

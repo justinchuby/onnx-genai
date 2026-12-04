@@ -284,7 +284,7 @@ impl Engine {
         };
         let publication = crate::native_file_publication::NativeFilePublication::new(
             &self.processor_allocation_scope()?,
-        )?;
+        );
         let mut target_reader = (&mut stream).take(target_bytes);
         let state = native.read_portable_payload(
             target_proof,

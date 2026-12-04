@@ -938,7 +938,8 @@ parity. These upstream capabilities remain incomplete:
   XML forcing are implemented; see [realtime](REALTIME.md) for the implemented
   WebSocket session modes, resource bounds and Native CPU evidence.
 - Video decision inputs, broader audio codecs and additional DSP operations/conventions,
-  joint/packed decision heads and shared generation/decision entry points.
+  and shared generation/decision entry points. Authored Native joint/packed decision
+  heads are supported separately; see [SystemOne](SYSTEMONE.md).
 - Device-state/multi-sequence slot persistence; arbitrary GGUF/PEFT LoRA imports and device-fused LoRA.
 - Bare GGUF executable import supports the explicitly declared dense causal RMS/SwiGLU
   Native CPU recipe and admitted tensor/tokenizer products. See [bare GGUF import](BARE_GGUF_IMPORT.md)

@@ -131,7 +131,19 @@ impl Engine {
         reject_native_request_speculation(&options)?;
         self.apply_eos_defaults(&mut options)?;
         options.max_context = self.max_context_for_request(&options);
-        let prompt = self.tokenize_prompt(&request.prompt)?;
+        let supplied = self.tokenize_prompt(&request.prompt)?;
+        let prompt = match session_id {
+            Some(id) => normalize_session_prompt(
+                &self
+                    .native_sessions
+                    .get(&id)
+                    .with_context(|| format!("session {id} not found"))?
+                    .tokens,
+                supplied,
+                options.session_prompt_mode,
+            )?,
+            None => supplied,
+        };
         anyhow::ensure!(
             !prompt.is_empty(),
             "Native streaming requires a nonempty prompt; send text or at least one token ID"
@@ -462,6 +474,7 @@ mod tests {
     }
     fn request(prompt: Vec<TokenId>, tokens: usize, cold: bool) -> GenerateRequest {
         let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(prompt));
+        request.options.session_prompt_mode = crate::SessionPromptMode::Full;
         request.options.max_new_tokens = tokens;
         request.options.greedy = true;
         request.options.temperature = 0.;

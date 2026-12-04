@@ -44,6 +44,7 @@ mod tests {
     }
     fn request(tokens: Vec<TokenId>) -> GenerateRequest {
         let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(tokens));
+        request.options.session_prompt_mode = crate::SessionPromptMode::Full;
         request.options.max_new_tokens = 1;
         request.options.greedy = true;
         request.options.temperature = 0.;

@@ -1707,6 +1707,7 @@ impl WorkflowRuntime {
     /// Execute canonical candidate-tree generation through one transaction
     /// authority. Component outputs remain provisional until accepted-path
     /// recomputation and the complete state/effect/output write set commit.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_candidate_tree_generation(
         &self,
         request: super::PipelineGenerateRequest,
@@ -1726,15 +1727,6 @@ impl WorkflowRuntime {
         let options = request.request.options.clone();
         let options = &options;
         self.require_execution_admitted()?;
-        anyhow::ensure!(
-            matches!(
-                self.plan.decode_backend,
-                crate::EngineDecodeBackend::Auto | crate::EngineDecodeBackend::Ort
-            ),
-            "candidate-tree execution is implemented for the ORT workflow backend; selected \
-             backend is {:?}",
-            self.plan.decode_backend
-        );
         anyhow::ensure!(
             options.max_new_tokens > 0,
             "candidate-tree generation requires max_new_tokens to be positive"
@@ -2575,6 +2567,7 @@ impl WorkflowRuntime {
     /// weights.  This is deliberately separate from chained, MTP, prompt
     /// lookup, and tree speculation; those proposal forms have different
     /// contracts and cannot be treated as a DFlash block.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_dflash_generation(
         &self,
         request: super::PipelineGenerateRequest,
@@ -6385,10 +6378,10 @@ fn prepare_speculative_publication(
 ) -> anyhow::Result<Option<std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>>>
 {
     if let Some(policy) = policy {
-        if let Some(projection) = &options.response_projection {
-            if let Some(plan) = policy.text_execution() {
-                plan.validate_template(projection.template())?;
-            }
+        if let Some(projection) = &options.response_projection
+            && let Some(plan) = policy.text_execution()
+        {
+            plan.validate_template(projection.template())?;
         }
         if let Some(prepared) = policy.publication_preparation() {
             anyhow::ensure!(
