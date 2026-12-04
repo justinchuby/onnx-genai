@@ -3,11 +3,10 @@
 
 use std::{path::Path, sync::Arc};
 
-use onnx_runtime_loader::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_memory_api::{DeviceKey, MemoryRole, Tier};
-use onnx_runtime_memory_governor::{
-    MemoryGovernor, ProcessMemoryManager, RegisteredMemoryAuthority, RegisteredMemoryHolder,
-};
+use onnx_runtime_ep_api::{resources::ResourceDomain, sources::ResourceMappingAdmission};
+use onnx_runtime_loader::ExternalMappingAdmission;
+use onnx_runtime_memory_api::DeviceKey;
+use onnx_runtime_memory_governor::{MemoryGovernor, ProcessMemoryManager};
 
 /// A best-effort planning result keeps the canonical store while predictions
 /// borrow its graph. Unsupported graph analysis remains nonfatal; external
@@ -52,59 +51,45 @@ impl CpuPlanningGraph {
     }
 }
 
-#[derive(Debug)]
-struct FixedHostMappings {
-    manager: ProcessMemoryManager,
-    authority: RegisteredMemoryAuthority,
-    holder: RegisteredMemoryHolder,
+/// Original model Host source identity, created before any file mapping.
+/// Clones share both the domain and the exact loader policy allocation.
+/// A shared live mapping retains its one original capacity owner; certification
+/// never charges it again. Planning may drop its mapping before execution loads
+/// a new actual mapping, which must be admitted anew for that new lifetime.
+#[derive(Clone)]
+pub(crate) struct NativeHostSources {
+    domain: ResourceDomain,
+    admission: Arc<ResourceMappingAdmission>,
 }
-
-impl ExternalMappingAdmission for FixedHostMappings {
-    fn reserve(
-        &self,
-        _path: &Path,
-        bytes: u64,
-    ) -> Result<Box<dyn ExternalMappingLease>, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(Box::new(self.manager.reserve_external_capacity(
-            &self.authority,
-            &self.holder,
-            Tier::Host,
-            MemoryRole::Weights,
-            bytes,
-        )?))
+impl NativeHostSources {
+    pub(crate) fn new(
+        manager: &ProcessMemoryManager,
+        governor: Arc<dyn MemoryGovernor + Send + Sync>,
+    ) -> anyhow::Result<Self> {
+        let authority = manager.register_authority(
+            DeviceKey::HOST,
+            "Native fixed Host mappings",
+            Arc::new(()),
+            governor,
+        )?;
+        let domain = ResourceDomain::new(manager);
+        let funding = domain.register_funding(authority, "external weight mappings")?;
+        let admission = Arc::new(ResourceMappingAdmission::new(funding)?);
+        Ok(Self { domain, admission })
     }
-}
-
-impl Drop for FixedHostMappings {
-    fn drop(&mut self) {
-        // WeightStore drops every map and its capacity owner before this policy.
-        // Keep the shared canonical authority; CPU providers can still use it.
-        let _ = self.manager.unregister_holder(&self.holder);
+    pub(crate) fn domain(&self) -> &ResourceDomain {
+        &self.domain
     }
-}
-
-pub(crate) fn fixed_host_mapping_admission(
-    manager: ProcessMemoryManager,
-    governor: Arc<dyn MemoryGovernor + Send + Sync>,
-) -> anyhow::Result<Arc<dyn ExternalMappingAdmission>> {
-    let authority = manager.register_authority(
-        DeviceKey::HOST,
-        "Native fixed Host mappings",
-        Arc::new(()),
-        governor,
-    )?;
-    let holder = manager.register_holder(&authority, "external weight mappings", None)?;
-    Ok(Arc::new(FixedHostMappings {
-        manager,
-        authority,
-        holder,
-    }))
+    pub(crate) fn mapping_admission(&self) -> Arc<dyn ExternalMappingAdmission> {
+        self.admission.clone()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use onnx_runtime_loader::WeightStore;
+    use onnx_runtime_memory_api::Tier;
     use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryLimits};
 
     #[test]
@@ -178,7 +163,7 @@ mod tests {
         let planning = CpuPlanningGraph::load(
             &path,
             &[],
-            fixed_host_mapping_admission(manager.clone(), books.clone())?,
+            NativeHostSources::new(&manager, books.clone())?.mapping_admission(),
         )?;
         assert!(
             matches!(
@@ -209,7 +194,9 @@ mod tests {
             ..ProcessMemoryLimits::UNLIMITED
         })
         .unwrap();
-        let policy = fixed_host_mapping_admission(manager.clone(), governor.clone()).unwrap();
+        let policy = NativeHostSources::new(&manager, governor.clone())
+            .unwrap()
+            .mapping_admission();
         let mut store = WeightStore::with_mapping_admission(policy);
         let error = store.map_external(&path).unwrap_err();
         assert!(matches!(
@@ -243,6 +230,7 @@ mod worker_tests {
     use super::*;
     use onnx_runtime_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, DerivedWeightMemory};
     use onnx_runtime_loader::proto::onnx;
+    use onnx_runtime_memory_api::Tier;
     use onnx_runtime_memory_governor::{HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor};
     use onnx_runtime_session::{InferenceSession, Tensor};
     use prost::Message;
@@ -263,7 +251,9 @@ mod worker_tests {
             0,
         )));
         let manager = ProcessMemoryManager::new().unwrap();
-        let policy = fixed_host_mapping_admission(manager.clone(), governor.clone()).unwrap();
+        let policy = NativeHostSources::new(&manager, governor.clone())
+            .unwrap()
+            .mapping_admission();
         let value_info = |name: &str, dims: &[i64]| onnx::ValueInfoProto {
             name: name.into(),
             r#type: Some(onnx::TypeProto {

@@ -1117,6 +1117,14 @@ fn load_native_component(
     }
     match device {
         NativeDecodeDevice::Cpu => {
+            if let Some(domain) = cpu.resource_domain() {
+                builder = builder.execution_resources(Arc::new(
+                    onnx_runtime_ep_api::resources::ExecutionResources::new(
+                        domain.clone(),
+                        vec![],
+                    )?,
+                ));
+            }
             builder = builder
                 .device(DevicePreference::Cpu)
                 .execution_provider(Arc::clone(&cpu));
@@ -1773,10 +1781,7 @@ mod mtp_execution_tests {
         let manager = governor.process_memory_manager();
         let resources =
             governor.cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(false));
-        let admission = crate::engine::fixed_weights::fixed_host_mapping_admission(
-            manager.clone(),
-            Arc::new(books.clone()),
-        )?;
+        let admission = governor.mapping_admission();
         manager.set_process_limit(Tier::Host, mapped - 1)?;
         let failure = match NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
             component_name: "mtp_head",

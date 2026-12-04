@@ -321,8 +321,19 @@ impl NativeDecodeSession {
         );
         builder = builder.fallback_execution_provider(Arc::clone(&cpu));
         if device == NativeDecodeDevice::Cpu {
+            if let Some(domain) = cpu.resource_domain() {
+                builder = builder.execution_resources(Arc::new(
+                    onnx_runtime_ep_api::resources::ExecutionResources::new(
+                        domain.clone(),
+                        vec![],
+                    )?,
+                ));
+            }
             builder = builder.execution_provider(Arc::clone(&cpu));
         }
+        // Plugin resource mode requires its explicit native arenas. Preserve
+        // its existing unscoped path until those scopes are prepared together.
+
         #[cfg(feature = "native-cuda")]
         if let NativeDecodeDevice::Cuda { index } = device {
             let policy = options
@@ -613,8 +624,19 @@ impl NativeDecodeSession {
         );
         builder = builder.fallback_execution_provider(Arc::clone(&cpu));
         if device == NativeDecodeDevice::Cpu {
+            if let Some(domain) = cpu.resource_domain() {
+                builder = builder.execution_resources(Arc::new(
+                    onnx_runtime_ep_api::resources::ExecutionResources::new(
+                        domain.clone(),
+                        vec![],
+                    )?,
+                ));
+            }
             builder = builder.execution_provider(Arc::clone(&cpu));
         }
+        // Plugin resource mode requires its explicit native arenas. Preserve
+        // its existing unscoped path until those scopes are prepared together.
+
         #[cfg(feature = "native-cuda")]
         if let (NativeDecodeDevice::Cuda { index }, Some(governor)) = (&device, cuda_governor) {
             let policy = cuda_offload_policy

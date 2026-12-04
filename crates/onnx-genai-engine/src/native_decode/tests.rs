@@ -7073,3 +7073,134 @@ fn native_core_fork_preserves_conditioning_and_rebuilds_changed_request_kv() -> 
     );
     Ok(())
 }
+
+#[test]
+fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyhow::Result<()> {
+    use onnx_runtime_ir::WeightRef;
+    let root = tempfile::tempdir()?;
+    let source = tiny_decoder(false);
+    let mut graph = source.graph().clone();
+    let raw_logits = graph.outputs[0];
+    graph.value_mut(raw_logits).name = Some("unbiased_logits".into());
+    let logits = graph.create_named_value(
+        "logits",
+        DataType::Float32,
+        graph.value(raw_logits).shape.clone(),
+    );
+    let bias = graph.create_named_value("external_bias", DataType::Float32, static_shape([1]));
+    graph.initializers.insert(
+        bias,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![1],
+            2_f32.to_le_bytes().to_vec(),
+        ))),
+    );
+    insert_op(&mut graph, "Add", vec![raw_logits, bias], logits, &[]);
+    let mut outputs = graph.outputs.clone();
+    outputs[0] = logits;
+    graph.set_outputs(outputs);
+    let mut model =
+        onnx_runtime_loader::encode_model_proto(&onnx_runtime_loader::Model::new(&graph))?;
+    let initializer = model
+        .graph
+        .as_mut()
+        .unwrap()
+        .initializer
+        .iter_mut()
+        .find(|tensor| tensor.name == "external_bias")
+        .unwrap();
+    initializer.raw_data.clear();
+    initializer.data_location = 1;
+    initializer.external_data = [
+        ("location", "decoder.weights.bin"),
+        ("offset", "64"),
+        ("length", "4"),
+    ]
+    .into_iter()
+    .map(
+        |(key, value)| onnx_runtime_loader::proto::onnx::StringStringEntryProto {
+            key: key.into(),
+            value: value.into(),
+        },
+    )
+    .collect();
+    let mut bytes = vec![0_u8; 64];
+    bytes.extend(2_f32.to_le_bytes());
+    std::fs::write(root.path().join("decoder.weights.bin"), bytes)?;
+    let path = root.path().join("decoder.onnx");
+    std::fs::write(&path, model.encode_to_vec())?;
+    let governor = crate::engine::EngineResourceGovernor::new(
+        crate::ResourceLimits {
+            host_ram_limit: crate::ResourceLimit::Bytes(8 << 20),
+            vram_limit: crate::ResourceLimit::Bytes(1024),
+            ..Default::default()
+        },
+        false,
+        onnx_genai_scheduler::ModelKvConfig::known(1, 1),
+        0,
+    )?;
+    let io = tiny_decoder_io();
+    let mut decoder = NativeDecodeSession::load_with_resources(
+        &path,
+        NativeDecodeDevice::Cpu,
+        NativeDecodeLoadOptions {
+            state_scope: crate::ProcessorAllocationScope::external_host(
+                Arc::new(governor.memory().clone()),
+                &governor.process_memory_manager(),
+            )?,
+            parameter_overlay_sources: &[],
+            external_mapping_admission: Some(governor.mapping_admission()),
+            keyed_weight_files: &[],
+            cpu_resources: governor.cpu_memory_resources(Default::default()),
+            #[cfg(feature = "native-cuda")]
+            cuda_offload_policy: None,
+            #[cfg(feature = "native-cuda")]
+            cuda_memory_governor: Arc::new(governor.memory().clone()),
+            #[cfg(feature = "native-cuda")]
+            process_memory_manager: governor.process_memory_manager(),
+            io: Some(&io),
+            metadata_max_len: Some(64),
+            key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
+            decode_precision: onnx_runtime_session::DecodePrecision::Model,
+            decode_batch: Some(1),
+        },
+    )?;
+    assert_eq!(
+        decoder
+            .session
+            .initializer_store()
+            .retained_external_mappings()
+            .count(),
+        1,
+        "actual Native loader must retain the external model file mapping"
+    );
+    assert_eq!(
+        decoder.decode(&[1, 2, 3], 0)?,
+        LogitsBatch::from_rows(
+            vec![vec![3.], vec![4.], vec![5.]]
+                .into_iter()
+                .map(crate::LogitsRow::from_host_row)
+                .collect()
+        )
+    );
+    assert_eq!(
+        decoder.decode(&[4], 3)?,
+        LogitsBatch::from_rows(
+            vec![vec![6.]]
+                .into_iter()
+                .map(crate::LogitsRow::from_host_row)
+                .collect()
+        )
+    );
+    assert_eq!(
+        decoder.decode(&[7], 4)?,
+        LogitsBatch::from_rows(
+            vec![vec![9.]]
+                .into_iter()
+                .map(crate::LogitsRow::from_host_row)
+                .collect()
+        )
+    );
+    Ok(())
+}
