@@ -386,10 +386,7 @@ pub(super) fn plugin_fused_output_shapes(
     input_values: &[Option<Vec<i64>>],
     input_float_values: &[Option<Vec<f64>>],
 ) -> Option<Vec<Vec<usize>>> {
-    let shape_graph = match node.attr(crate::plugin_provider::FUSION_SHAPE_GRAPH_ATTR)? {
-        Attribute::Graph(graph) => graph.as_ref(),
-        _ => return None,
-    };
+    let shape_graph = crate::plugin_provider::plugin_shape_graph(node)?;
     if shape_graph.inputs.len() != input_shapes.len() {
         return None;
     }

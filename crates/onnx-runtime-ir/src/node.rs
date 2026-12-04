@@ -1,6 +1,6 @@
 //! Graph nodes (operations) and their attributes.
 
-use std::collections::HashMap;
+use std::{any::Any, collections::HashMap, sync::Arc};
 
 use crate::arena::ArenaKey;
 use crate::device::DeviceId;
@@ -37,6 +37,14 @@ impl ArenaKey for NodeId {
     }
 }
 
+#[derive(Clone)]
+struct RuntimeArtifact(Arc<dyn Any + Send + Sync>);
+impl std::fmt::Debug for RuntimeArtifact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RuntimeArtifact(..)")
+    }
+}
+
 /// An operation in the graph.
 ///
 /// Inputs are `Option<ValueId>` because ONNX ops may have optional (skipped)
@@ -70,6 +78,9 @@ pub struct Node {
     pub device: Option<DeviceId>,
     /// Position in the final execution schedule, filled in by the scheduler.
     pub exec_order: Option<usize>,
+    // Native-only ownership: explicitly absent from ONNX encoding. Cloning a
+    // graph shares this actual artifact, never a numeric model-selected handle.
+    runtime_artifact: Option<RuntimeArtifact>,
 }
 
 impl Node {
@@ -103,7 +114,24 @@ impl Node {
             doc_string: None,
             device: None,
             exec_order: None,
+            runtime_artifact: None,
         }
+    }
+
+    /// Attach a typed native artifact to this actual runtime node. Graph
+    /// transformations replacing its semantics must replace the artifact too.
+    /// ONNX encoding never transports runtime artifacts; Node clones share them.
+    pub fn set_runtime_artifact<T: Any + Send + Sync>(&mut self, artifact: Arc<T>) {
+        self.runtime_artifact = Some(RuntimeArtifact(artifact));
+    }
+    /// Whether this node already owns native runtime compilation state.
+    pub fn has_runtime_artifact(&self) -> bool {
+        self.runtime_artifact.is_some()
+    }
+    /// Inspect a runtime artifact of the exact expected private implementation
+    /// type. Model attributes cannot construct an artifact through serialization.
+    pub fn runtime_artifact<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.runtime_artifact.as_ref()?.0.downcast_ref()
     }
 
     /// Tensor-kernel boundary: original ONNX slots followed by distinct lexical
@@ -277,5 +305,29 @@ impl Attribute {
     pub fn as_shape(&self) -> Option<Shape> {
         self.as_ints()
             .map(|v| v.iter().map(|&d| (d as usize).into()).collect())
+    }
+}
+
+#[cfg(test)]
+mod runtime_artifact_tests {
+    use super::*;
+    #[test]
+    fn node_clones_share_actual_typed_owner_and_other_graph_nodes_do_not_replace_it() {
+        struct Artifact(usize);
+        let first = Arc::new(Artifact(17));
+        let owner = Arc::downgrade(&first);
+        let mut node = Node::new(NodeId(0), "Runtime", vec![], vec![]);
+        assert!(node.runtime_artifact::<Artifact>().is_none());
+        node.set_runtime_artifact(first);
+        let clone = node.clone();
+        let mut second = Node::new(NodeId(0), "Runtime", vec![], vec![]);
+        second.set_runtime_artifact(Arc::new(Artifact(29)));
+        assert_eq!(clone.runtime_artifact::<Artifact>().unwrap().0, 17);
+        assert_eq!(second.runtime_artifact::<Artifact>().unwrap().0, 29);
+        assert!(node.runtime_artifact::<usize>().is_none());
+        drop(node);
+        assert!(owner.upgrade().is_some());
+        drop(clone);
+        assert!(owner.upgrade().is_none());
     }
 }

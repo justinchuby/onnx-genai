@@ -178,6 +178,7 @@ impl Drop for PluginRuntime {
 pub(super) struct PluginKernelShared {
     pub(super) runtime: Arc<PluginRuntime>,
     pub(super) info: *mut ort::OrtNodeComputeInfo,
+    pub(super) semantic_state: super::semantic_state::Declaration,
     pub(super) create_state: unsafe extern "C" fn(
         *mut ort::OrtNodeComputeInfo,
         *mut ort::OrtNodeComputeContext,
@@ -237,11 +238,17 @@ impl Drop for PluginKernelShared {
 }
 
 /// A native-runtime kernel backed by an ORT plugin `OrtNodeComputeInfo`.
+#[derive(Clone)]
 pub struct PluginCompiledKernel {
     pub(super) shared: Arc<PluginKernelShared>,
 }
 
 impl PluginCompiledKernel {
+    /// Cold cached inventory from this actual compiled compute-info. Missing
+    /// or unknown plugin declarations cannot certify portable snapshot/restore.
+    pub fn require_stateless_semantic_inventory(&self) -> Result<()> {
+        self.shared.semantic_state.require_stateless()
+    }
     fn compute<'a>(
         &'a self,
         mut context: HostKernelContext<'a>,

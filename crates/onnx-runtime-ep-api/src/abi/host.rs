@@ -612,6 +612,31 @@ pub(super) struct HostSupportInfo {
 }
 
 impl HostSupportInfo {
+    /// A native claim is atomic. Never compile an existing opaque runtime
+    /// artifact into a new plugin plan; independent source claims stay eligible.
+    pub(super) fn exclude_runtime_artifacts(&mut self, graph: &Graph) -> Result<()> {
+        for (index, nodes) in self.fused_groups.iter().enumerate() {
+            if let Some(&compiled) = nodes
+                .iter()
+                .find(|&&id| graph.node(id).has_runtime_artifact())
+                && nodes
+                    .iter()
+                    .any(|&id| !graph.node(id).has_runtime_artifact())
+            {
+                let node = graph.node(compiled);
+                return Err(EpError::KernelFailed(format!(
+                    "GetCapability claim #{index} crosses already compiled runtime node #{} '{}' ({}::{}) and fresh source nodes; split fresh claims at the opaque runtime boundary instead of recompiling its artifact or silently falling back to CPU",
+                    compiled.0, node.name, node.domain, node.op_type
+                )));
+            }
+        }
+        self.fused_groups.retain(|nodes| {
+            nodes
+                .iter()
+                .all(|&id| !graph.node(id).has_runtime_artifact())
+        });
+        Ok(())
+    }
     pub(super) fn into_claims(self, graph: &Graph, ep_id: EpId) -> Vec<SubgraphClaim> {
         let captures = graph.captured_inputs_by_node();
         let mut capture_users: HashMap<ValueId, Vec<NodeId>> = HashMap::new();
@@ -3080,6 +3105,9 @@ mod tests {
                     Arc::new(PluginKernelShared {
                         runtime: runtime.clone(),
                         info,
+                        semantic_state: super::super::semantic_state::Declaration::Unknown(
+                            "test plugin has no semantic declaration".into(),
+                        ),
                         create_state: initializer_create_state,
                         compute: initializer_compute,
                         release_state: Some(initializer_release_state),
@@ -4279,5 +4307,41 @@ mod tests {
             reason: "provider context became unavailable".into(),
         });
         assert!(!HostScratch::capacity_refusal(&allocator));
+    }
+    #[test]
+    fn capability_reclaims_keep_fresh_work_and_reject_mixed_opaque_boundaries() {
+        use onnx_runtime_ir::{DataType, Node, NodeId, static_shape};
+        let mut graph = Graph::new();
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+        let z = graph.create_named_value("z", DataType::Float32, static_shape([2]));
+        let mut compiled = Node::new(NodeId(0), "Opaque", vec![Some(x)], vec![y]);
+        compiled.name = "already_compiled".into();
+        compiled.set_runtime_artifact(Arc::new(17usize));
+        let existing = graph.insert_node(compiled);
+        let fresh = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![z]));
+        let mut independent = HostSupportInfo {
+            fused_groups: vec![vec![existing], vec![fresh]],
+        };
+        independent.exclude_runtime_artifacts(&graph).unwrap();
+        assert_eq!(independent.fused_groups, vec![vec![fresh]]);
+        let mut mixed = HostSupportInfo {
+            fused_groups: vec![vec![existing, fresh]],
+        };
+        let error = mixed
+            .exclude_runtime_artifacts(&graph)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("claim #0")
+                && error.contains("already_compiled")
+                && error.contains("split fresh claims"),
+            "{error}"
+        );
+        assert_eq!(
+            mixed.fused_groups,
+            vec![vec![existing, fresh]],
+            "a refused capability result is not partially changed"
+        );
     }
 }

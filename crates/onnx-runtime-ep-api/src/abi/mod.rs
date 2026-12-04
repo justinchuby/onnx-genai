@@ -31,6 +31,7 @@ pub mod input_backing;
 pub mod native_arena;
 pub mod resources;
 mod runtime;
+mod semantic_state;
 mod weights;
 
 use ffi_helpers::{MAX_PLUGIN_EP_DEVICES, ep_device_hardware, ep_device_metadata};
@@ -361,8 +362,22 @@ impl PluginExecutionPlan {
             )
         };
         check_status(library_path, "OrtEp.GetCapability", status)?;
+        support.exclude_runtime_artifacts(graph)?;
         let mut claims = support.into_claims(graph, EpId(0));
         if claims.is_empty() {
+            if !require_complete_body
+                && graph.nodes.values().any(|node| node.has_runtime_artifact())
+            {
+                // Existing opaque nodes remain independently owned. There is
+                // no new Compile work, not an authorization to re-wrap them.
+                return Ok((
+                    claims,
+                    Self {
+                        inner: Arc::new(runtime),
+                        kernels: Vec::new(),
+                    },
+                ));
+            }
             return Err(EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
                 reason:
@@ -468,6 +483,7 @@ impl PluginExecutionPlan {
             });
         }
         let inner = Arc::new(runtime);
+        let semantic_api = semantic_state::load(inner.lib.as_ref());
         let mut kernels = Vec::with_capacity(infos.len());
         for (index, info) in infos.into_iter().enumerate() {
             let create_state = unsafe { (*info).CreateState }.ok_or_else(|| EpError::EpLoadFailed {
@@ -488,6 +504,8 @@ impl PluginExecutionPlan {
                 resource_domain: host.resource_domain.clone(),
                 scratch_peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 info,
+                // SAFETY: info is this pinned image's live, non-null Compile result.
+                semantic_state: unsafe { semantic_state::query(&semantic_api, info) },
                 create_state,
                 compute,
                 release_state: unsafe { (*info).ReleaseState },
