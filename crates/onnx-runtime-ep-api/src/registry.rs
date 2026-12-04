@@ -47,7 +47,8 @@ pub trait ExpertProgramBuilder: Send {
         self: Box<Self>,
         body: Box<dyn Kernel>,
         target: std::sync::Arc<dyn crate::ExecutionProvider>,
-        compiled_experts: &[usize],
+        eligible_experts: &[usize],
+        placement: crate::ExpertPlacementPolicy,
     ) -> Result<Box<dyn Kernel>>;
 }
 

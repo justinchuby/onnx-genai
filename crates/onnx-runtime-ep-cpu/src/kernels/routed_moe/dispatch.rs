@@ -3,9 +3,9 @@
 //! borrow bounded staging from the same operation loan; no sub-Executor is used.
 use super::*;
 use onnx_runtime_ep_api::{
-    DevicePtrMut, EpError, ExecutionProvider, ExpertProgramBuilder, WorkspaceAdmissionRequest,
-    WorkspaceContextKey, WorkspaceContextReader, WorkspaceExecutionPreparation, WorkspaceLayout,
-    WorkspaceLifetime, WorkspaceTightFloor,
+    DevicePtrMut, EpError, ExecutionProvider, ExpertPlacementPolicy, ExpertProgramBuilder,
+    WorkspaceAdmissionRequest, WorkspaceContextKey, WorkspaceContextReader,
+    WorkspaceExecutionPreparation, WorkspaceLayout, WorkspaceLifetime, WorkspaceTightFloor,
     routed_execution::{ProviderLocalRoutedDriver, RoutedDriver, RoutedProgram, dispatch_routed},
     routed_experts::{ExpertGroup, ExpertGroupIndex, ExpertRoutes, ExpertSchedule, RouteDecision},
 };
@@ -40,19 +40,22 @@ impl ExpertProgramBuilder for Builder {
         self: Box<Self>,
         body: Box<dyn Kernel>,
         target: Arc<dyn ExecutionProvider>,
-        selected: &[usize],
+        eligible_experts: &[usize],
+        placement: ExpertPlacementPolicy,
     ) -> Result<Box<dyn Kernel>> {
-        if selected.is_empty()
-            || selected.windows(2).any(|p| p[0] >= p[1])
-            || selected.last().is_some_and(|&id| id >= self.experts())
+        if eligible_experts.is_empty()
+            || eligible_experts.windows(2).any(|p| p[0] >= p[1])
+            || eligible_experts
+                .last()
+                .is_some_and(|&id| id >= self.experts())
         {
             return Err(error(
-                "compiled expert placement must be nonempty, distinct, ascending and within this source bank; supply valid global expert IDs",
+                "eligible expert placement must be nonempty, distinct, ascending and within this source bank; supply valid global expert IDs",
             ));
         }
-        let mut compiled = vec![false; self.experts()];
-        for &id in selected {
-            compiled[id] = true;
+        let mut eligible = vec![false; self.experts()];
+        for &id in eligible_experts {
+            eligible[id] = true;
         }
         let mut strides = Vec::new();
         for operand in self.source.operands() {
@@ -71,7 +74,8 @@ impl ExpertProgramBuilder for Builder {
             config: self.config,
             source: self.source,
             body,
-            compiled,
+            eligible,
+            placement,
             strides,
             scratch: RefCell::new(ScratchPlans::default()),
             context: target.workspace_preparation_context(),
@@ -83,7 +87,8 @@ struct Dispatched {
     config: RoutedMoe,
     source: AffineExpertBody,
     body: Box<dyn Kernel>,
-    compiled: Vec<bool>,
+    eligible: Vec<bool>,
+    placement: ExpertPlacementPolicy,
     strides: Vec<Vec<i64>>,
     scratch: RefCell<ScratchPlans>,
     context: WorkspaceContextReader,
@@ -236,12 +241,26 @@ impl Dispatched {
         let actual = self.config.actual(inputs, &outputs[0], &g)?;
         let preferred = Plan::preferred_rows(&g, self.config.k)?;
         let scratch = self.scratch_plans(preferred)?;
-        let minimum = Plan::new(&g, self.config.k, 1, scratch.entries[0].layout)?;
+        let minimum = Plan::new(
+            &g,
+            self.config.k,
+            1,
+            scratch.entries[0].layout,
+            matches!(self.placement, ExpertPlacementPolicy::EstimatedCosts { .. }),
+        )?;
         let available = workspace.map_or(0, WorkspaceView::bytes);
         let plan = super::super::typed_workspace::largest_fitting_tile(
             preferred,
             available,
-            |rows| Plan::new(&g, self.config.k, rows, scratch.entries[rows - 1].layout),
+            |rows| {
+                Plan::new(
+                    &g,
+                    self.config.k,
+                    rows,
+                    scratch.entries[rows - 1].layout,
+                    matches!(self.placement, ExpertPlacementPolicy::EstimatedCosts { .. }),
+                )
+            },
             |plan| plan.layout.bytes(),
         )
         .unwrap_or(minimum);
@@ -307,6 +326,7 @@ impl Dispatched {
             indices,
             tile_groups,
             tile_marks,
+            target_decisions,
             scratch,
         } = buffers;
         let (x, router_rows) = rows;
@@ -333,6 +353,16 @@ impl Dispatched {
             active,
             std::num::NonZeroUsize::new(self.config.k).expect("parsed positive k"),
         )?;
+        // Decide each complete expert group once from this immutable snapshot,
+        // before the driver or any body may execute. The default static policy
+        // borrows its cold eligibility mask without scanning routed tasks.
+        let selected_targets = select_targets(
+            &self.eligible,
+            self.placement,
+            &routes,
+            tile_rows,
+            target_decisions,
+        )?;
         let mut execute = |schedule: ExpertSchedule<'_>| {
             let mut decode = [0f32; 256];
             for start in (0..g.tokens).step_by(tile_rows.get()) {
@@ -356,7 +386,7 @@ impl Dispatched {
                         let Some(group) = group.for_rows(start..end)? else {
                             continue;
                         };
-                        if self.compiled[group.expert()] {
+                        if selected_targets[group.expert()] {
                             self.foreign(
                                 g,
                                 inputs,
@@ -553,8 +583,20 @@ impl Kernel for Dispatched {
         }
         let rows = Plan::preferred_rows(&g, self.config.k)?;
         let scratch = self.scratch_plans(rows)?;
-        let minimum = Plan::new(&g, self.config.k, 1, scratch.entries[0].layout)?;
-        let preferred = Plan::new(&g, self.config.k, rows, scratch.entries[rows - 1].layout)?;
+        let minimum = Plan::new(
+            &g,
+            self.config.k,
+            1,
+            scratch.entries[0].layout,
+            matches!(self.placement, ExpertPlacementPolicy::EstimatedCosts { .. }),
+        )?;
+        let preferred = Plan::new(
+            &g,
+            self.config.k,
+            rows,
+            scratch.entries[rows - 1].layout,
+            matches!(self.placement, ExpertPlacementPolicy::EstimatedCosts { .. }),
+        )?;
         Ok(WorkspaceExecutionPreparation::Ready(WorkspaceRequirement {
             capacity: onnx_runtime_ep_api::CapacityRange::new(
                 minimum.layout.bytes() as u64,
@@ -600,6 +642,49 @@ impl RoutedProgram for Dispatched {
     ) -> Result<()> {
         self.run(inputs, outputs, kernel_execution_context, driver)
     }
+}
+
+// Stable expert buckets are sorted by original slot, hence token-row tile IDs
+// are nondecreasing. Count actual nonempty fragments, including sparse holes.
+fn actual_tile_launches(group: ExpertGroup<'_>, tile_rows: NonZeroUsize) -> usize {
+    let mut previous = None;
+    let mut launches = 0;
+    for task in group.iter() {
+        let tile = task.row / tile_rows.get();
+        if previous != Some(tile) {
+            launches += 1;
+            previous = Some(tile);
+        }
+    }
+    launches
+}
+fn select_targets<'a>(
+    eligible: &'a [bool],
+    placement: ExpertPlacementPolicy,
+    routes: &ExpertRoutes<'_>,
+    tile_rows: NonZeroUsize,
+    decisions: &'a mut [bool],
+) -> Result<&'a [bool]> {
+    if placement == ExpertPlacementPolicy::StaticEligible {
+        return Ok(eligible);
+    }
+    if decisions.len() != eligible.len() {
+        return Err(error(
+            "dynamic expert placement decision storage differs from the admitted expert bank; prepare the complete operation workspace",
+        ));
+    }
+    decisions.fill(false);
+    for group in routes.groups() {
+        if eligible[group.expert()] {
+            let launches = actual_tile_launches(group, tile_rows);
+            decisions[group.expert()] = placement.select_target(group.len(), launches)
+                .map_err(|source| error(format!(
+                    "expert {} placement for {} complete-group rows and {launches} actual tile fragments: {source}",
+                    group.expert(), group.len()
+                )))?;
+        }
+    }
+    Ok(decisions)
 }
 
 // Scratch need not grow monotonically with group size (backend algorithms can
@@ -653,7 +738,7 @@ impl ScratchPlans {
 }
 
 struct Plan {
-    layout: WorkspaceLayout<19>,
+    layout: WorkspaceLayout<20>,
     rows: NonZeroUsize,
 }
 impl Plan {
@@ -667,7 +752,7 @@ impl Plan {
             })?;
         Ok(g.tokens.min((256 * 1024 / per_row).max(1)))
     }
-    fn new(g: &Geometry, k: usize, rows: usize, scratch: Layout) -> Result<Self> {
+    fn new(g: &Geometry, k: usize, rows: usize, scratch: Layout, dynamic: bool) -> Result<Self> {
         let rows = NonZeroUsize::new(rows).filter(|rows| rows.get() <= g.tokens)
             .ok_or_else(|| error(format!("expert tile requires 1..={} rows, got {rows}; use a nonempty tile within the prepared batch", g.tokens)))?;
         let product = |a: usize, b| {
@@ -706,6 +791,11 @@ impl Plan {
             u("TopK indices", g.experts)?,
             u("tile groups", g.experts)?,
             array::<bool>("tile membership", g.experts)?,
+            // Static placement keeps the exact previous byte floor/offsets.
+            array::<bool>(
+                "complete group target decisions",
+                if dynamic { g.experts } else { 0 },
+            )?,
             scratch,
         ])
         .map_err(|e| error(format!("cannot plan expert operation: {e}")))?;
@@ -734,6 +824,7 @@ impl Plan {
             indices,
             tile_groups,
             tile_marks,
+            target_decisions,
             scratch,
         ] = self
             .layout
@@ -767,6 +858,7 @@ impl Plan {
                 indices: initialize(indices, 0),
                 tile_groups: initialize(tile_groups, 0),
                 tile_marks: initialize(tile_marks, false),
+                target_decisions: initialize(target_decisions, false),
                 scratch,
             }
         })
@@ -814,6 +906,7 @@ struct Buffers<'a> {
     indices: &'a mut [usize],
     tile_groups: &'a mut [usize],
     tile_marks: &'a mut [bool],
+    target_decisions: &'a mut [bool],
     scratch: WorkspaceView,
 }
 
@@ -892,5 +985,210 @@ mod scratch_tests {
         // stronger alignment can exceed Layout's addressable padded extent.
         let huge = Layout::from_size_align(isize::MAX as usize, 1).unwrap();
         assert!(ScratchPlans::extend(huge, ready(0, 2), 2).is_err());
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    use onnx_runtime_ep_api::ExpertCostEstimate;
+
+    #[test]
+    fn complete_group_selection_counts_sparse_tile_fragments_and_repeats() {
+        let policy = ExpertPlacementPolicy::EstimatedCosts {
+            cpu: ExpertCostEstimate::new(10, 0),
+            target: ExpertCostEstimate::new(1, 10),
+        };
+        let eligible = [false, true];
+        let mut selections = [false; 2];
+        for (expert_rows, expect_target, fragments) in [
+            ([0, 1, 2], true, 2),
+            ([0, 2, 4], false, 3),
+            ([0, 1, 2], true, 2),
+        ] {
+            let decisions: Vec<_> = (0..6)
+                .map(|row| RouteDecision {
+                    expert: usize::from(expert_rows.contains(&row)),
+                    weight: 1.,
+                })
+                .collect();
+            let mut order = [MaybeUninit::uninit(); 6];
+            let mut counts = [0; 2];
+            let mut starts = [0; 3];
+            let mut active = [0; 2];
+            let routes = ExpertRoutes::group(
+                &decisions,
+                &mut order,
+                &mut counts,
+                &mut starts,
+                &mut active,
+                NonZeroUsize::new(1).unwrap(),
+            )
+            .unwrap();
+            let group = routes.groups().find(|group| group.expert() == 1).unwrap();
+            assert_eq!(group.len(), 3);
+            assert_eq!(
+                actual_tile_launches(group, NonZeroUsize::new(2).unwrap()),
+                fragments
+            );
+            assert_eq!(group.slots(), expert_rows);
+            let selected = select_targets(
+                &eligible,
+                policy,
+                &routes,
+                NonZeroUsize::new(2).unwrap(),
+                &mut selections,
+            )
+            .unwrap();
+            assert_eq!(selected, &[false, expect_target]);
+            assert_eq!(
+                group.slots(),
+                expert_rows,
+                "selection must borrow the same frozen route slots"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_occurrences_and_nonfinite_weights_do_not_change_group_selection_or_slots() {
+        let decisions = [
+            RouteDecision {
+                expert: 1,
+                weight: 0.,
+            },
+            RouteDecision {
+                expert: 1,
+                weight: -0.,
+            },
+            RouteDecision {
+                expert: 1,
+                weight: f32::NAN,
+            },
+            RouteDecision {
+                expert: 0,
+                weight: 1.,
+            },
+            RouteDecision {
+                expert: 1,
+                weight: 2.,
+            },
+            RouteDecision {
+                expert: 0,
+                weight: 1.,
+            },
+        ];
+        let mut order = [MaybeUninit::uninit(); 6];
+        let mut counts = [0; 2];
+        let mut starts = [0; 3];
+        let mut active = [0; 2];
+        let routes = ExpertRoutes::group(
+            &decisions,
+            &mut order,
+            &mut counts,
+            &mut starts,
+            &mut active,
+            NonZeroUsize::new(2).unwrap(),
+        )
+        .unwrap();
+        let group = routes.groups().find(|group| group.expert() == 1).unwrap();
+        let bits: Vec<_> = group.iter().map(|task| task.weight.to_bits()).collect();
+        assert_eq!(group.slots(), &[0, 1, 2, 4]);
+        assert_eq!(
+            actual_tile_launches(group, NonZeroUsize::new(2).unwrap()),
+            2
+        );
+        let mut selected = [false; 2];
+        assert_eq!(
+            select_targets(
+                &[false, true],
+                ExpertPlacementPolicy::EstimatedCosts {
+                    cpu: ExpertCostEstimate::new(10, 0),
+                    target: ExpertCostEstimate::new(0, 0),
+                },
+                &routes,
+                NonZeroUsize::new(2).unwrap(),
+                &mut selected
+            )
+            .unwrap(),
+            &[false, true]
+        );
+        assert_eq!(
+            group
+                .iter()
+                .map(|task| task.weight.to_bits())
+                .collect::<Vec<_>>(),
+            bits
+        );
+    }
+
+    #[test]
+    fn static_placement_borrows_cold_mask_without_dynamic_storage_or_costs() {
+        let routes = ExpertRoutes::empty(1).unwrap();
+        let eligible = [false, true, false];
+        let selected = select_targets(
+            &eligible,
+            ExpertPlacementPolicy::StaticEligible,
+            &routes,
+            NonZeroUsize::new(2).unwrap(),
+            &mut [],
+        )
+        .unwrap();
+        assert!(std::ptr::eq(selected.as_ptr(), eligible.as_ptr()));
+        assert_eq!(selected, eligible);
+    }
+
+    #[test]
+    fn overflow_identifies_expert_and_backend_then_healthy_selection_retries() {
+        let decisions = [RouteDecision {
+            expert: 1,
+            weight: 1.,
+        }; 2];
+        let mut order = [MaybeUninit::uninit(); 2];
+        let mut counts = [0; 2];
+        let mut starts = [0; 3];
+        let mut active = [0; 2];
+        let routes = ExpertRoutes::group(
+            &decisions,
+            &mut order,
+            &mut counts,
+            &mut starts,
+            &mut active,
+            NonZeroUsize::new(1).unwrap(),
+        )
+        .unwrap();
+        let mut selected = [false; 2];
+        let error = select_targets(
+            &[false, true],
+            ExpertPlacementPolicy::EstimatedCosts {
+                cpu: ExpertCostEstimate::new(u64::MAX, 0),
+                target: ExpertCostEstimate::new(0, 0),
+            },
+            &routes,
+            NonZeroUsize::new(2).unwrap(),
+            &mut selected,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("expert 1")
+                && error.contains("CPU")
+                && error.contains("2 complete-group rows")
+                && error.contains("overflows"),
+            "{error}"
+        );
+        assert_eq!(
+            select_targets(
+                &[false, true],
+                ExpertPlacementPolicy::EstimatedCosts {
+                    cpu: ExpertCostEstimate::new(10, 0),
+                    target: ExpertCostEstimate::new(0, 0),
+                },
+                &routes,
+                NonZeroUsize::new(2).unwrap(),
+                &mut selected
+            )
+            .unwrap(),
+            &[false, true]
+        );
     }
 }

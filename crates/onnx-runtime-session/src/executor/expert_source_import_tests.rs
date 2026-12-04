@@ -216,7 +216,11 @@ fn placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners()
         .unwrap(),
     );
     let configured = host
-        .fork_with_expert_body_provider(plugin.clone(), vec![1])
+        .fork_with_expert_body_provider(
+            plugin.clone(),
+            vec![1],
+            onnx_runtime_ep_api::ExpertPlacementPolicy::StaticEligible,
+        )
         .unwrap();
     let kernel = compile(&graph, node.id, &configured);
     let mut first = None;

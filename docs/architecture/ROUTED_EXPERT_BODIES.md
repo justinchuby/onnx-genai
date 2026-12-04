@@ -15,7 +15,7 @@ workspace pool; it does not replace the Host provider used by the plugin.
 
 ```rust
 use std::{path::PathBuf, sync::Arc};
-use onnx_runtime_ep_api::Result;
+use onnx_runtime_ep_api::{ExpertPlacementPolicy, Result};
 use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_session::PluginExecutionProvider;
 
@@ -26,7 +26,9 @@ fn place_expert_one(
     let target = Arc::new(PluginExecutionProvider::new(
         mlx_library, None, "mlx", "mlx", host.clone(),
     )?);
-    host.fork_with_expert_body_provider(target, vec![1])
+    host.fork_with_expert_body_provider(
+        target, vec![1], ExpertPlacementPolicy::StaticEligible,
+    )
 }
 ```
 
@@ -46,6 +48,33 @@ layout, including odd block counts. Packed/GGUF source decoding is not
 reinterpreted as affine storage. Target-bound source banks must be contiguous
 Host tensors. Unsupported strides are rejected rather than materializing a
 whole bank inside the routed operator.
+
+## Explicit cost-based selection
+
+The configured IDs establish target eligibility; `StaticEligible` retains the
+explicit placement above. `EstimatedCosts` compares caller-supplied
+`ExpertCostEstimate::new(per_row_ns, per_launch_ns)` values for CPU and target.
+These estimates describe the actual source geometry, encoding, provider and
+thread configuration, and the intended cold or warm regime. They are not an
+automatic profiler or a promise that device weights are resident.
+
+After the source produces its route snapshot, dynamic selection chooses one
+target for each complete eligible expert group. Each group's estimate includes
+its routed tasks and the actual nonempty token-tile fragments that will execute
+it. Sparse rows can therefore cost more invocations than equally many clustered
+rows. The fixed per-invocation coefficient includes gathering, binding, transfer,
+execution and output handling as applicable to that provider; for CPU this is a
+fragment cost, rather than a GPU launch. A strict lower target estimate selects
+the target; equal estimates select CPU. Overflow rejects the operation with its
+configuration context before any body execution or output publication.
+
+Selection borrows storage from the existing operation workspace. Tile execution
+reads the complete-group decision and preserves the original contribution slots
+and rank-order reduction. An execution failure returns its error; it does not
+retry the group on another provider. The static policy does not scan routed rows
+to estimate costs. This synchronous choice adds neither selective paging nor
+asynchronous overlap. Explicit estimates need separate calibration and matched
+measurements before making a performance claim.
 
 ## Execution and ownership
 

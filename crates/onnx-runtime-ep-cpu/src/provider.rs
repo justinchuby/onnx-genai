@@ -48,7 +48,8 @@ pub struct CpuExecutionProvider {
 
 struct ExpertBodyTarget {
     provider: std::sync::Arc<dyn ExecutionProvider>,
-    experts: Vec<usize>,
+    eligible_experts: Vec<usize>,
+    placement: onnx_runtime_ep_api::ExpertPlacementPolicy,
 }
 
 /// One immutable resource family shared by the facade and every native leaf.
@@ -206,8 +207,10 @@ impl CpuExecutionProvider {
         self
     }
 
-    /// Explicit static expert placement for factories that export complete
-    /// programs. All other factories retain their ordinary CPU execution.
+    /// Explicit expert eligibility and placement policy for factories that
+    /// export complete programs. StaticEligible preserves fixed placement;
+    /// EstimatedCosts selects once per complete routed group. All other
+    /// factories retain their ordinary CPU execution.
     /// The target must compile caller-provided Host tensor boundaries. Native
     /// leaf forks retain this policy without retaining the control-flow hook.
     /// If an exporting factory rejects this source encoding, configuration
@@ -215,14 +218,16 @@ impl CpuExecutionProvider {
     pub fn fork_with_expert_body_provider(
         &self,
         provider: std::sync::Arc<dyn ExecutionProvider>,
-        mut experts: Vec<usize>,
+        mut eligible_experts: Vec<usize>,
+        placement: onnx_runtime_ep_api::ExpertPlacementPolicy,
     ) -> Result<std::sync::Arc<Self>> {
         if !self.initialized {
             return Err(EpError::KernelFailed("initialize the CPU provider before forking an expert placement context; this fork must share the original initialized memory/workspace authorities".into()));
         }
-        experts.sort_unstable();
-        if experts.is_empty() || experts.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(EpError::KernelFailed("compiled expert placement requires a nonempty set of distinct global expert IDs; supply each target expert once".into()));
+        eligible_experts.sort_unstable();
+        if eligible_experts.is_empty() || eligible_experts.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            return Err(EpError::KernelFailed("eligible expert placement requires a nonempty set of distinct global expert IDs; supply each target expert once".into()));
         }
         Ok(std::sync::Arc::new(Self {
             standalone: self.standalone,
@@ -230,7 +235,11 @@ impl CpuExecutionProvider {
             initialized: true,
             context: self.context.clone(),
             graph_compiler: self.graph_compiler.clone(),
-            expert_target: Some(std::sync::Arc::new(ExpertBodyTarget { provider, experts })),
+            expert_target: Some(std::sync::Arc::new(ExpertBodyTarget {
+                provider,
+                eligible_experts,
+                placement,
+            })),
         }))
     }
 
@@ -257,14 +266,14 @@ impl CpuExecutionProvider {
         })?;
         if let (Some(builder), Some(target)) = (&builder, &self.expert_target)
             && target
-                .experts
+                .eligible_experts
                 .last()
                 .is_some_and(|&id| id >= builder.experts())
         {
             return Err(EpError::KernelFailed(format!(
                 "node #{} expert placement {:?} is outside 0..{}; select global expert IDs valid for this node",
                 node.id.0,
-                target.experts,
+                target.eligible_experts,
                 builder.experts()
             )));
         }
@@ -686,7 +695,12 @@ impl ExecutionProvider for CpuExecutionProvider {
                         inputs: &graph.inputs,
                         outputs: &graph.outputs,
                     })?;
-            return builder.finish(body, target.provider.clone(), &target.experts);
+            return builder.finish(
+                body,
+                target.provider.clone(),
+                &target.eligible_experts,
+                target.placement,
+            );
         }
         let compiler = self.graph_compiler.as_ref().ok_or_else(|| EpError::KernelFailed(format!(
             "CPU graph node #{} has no compiler; install a GraphKernelCompiler before claiming graph-backed nodes", request.node.id.0
@@ -3555,7 +3569,11 @@ mod graph_execution_context_tests {
         let target =
             Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
         let configured = root
-            .fork_with_expert_body_provider(target, vec![1])
+            .fork_with_expert_body_provider(
+                target,
+                vec![1],
+                onnx_runtime_ep_api::ExpertPlacementPolicy::StaticEligible,
+            )
             .unwrap();
         let leaf = configured.fork_for_native_execution().unwrap();
         assert!(root.expert_target.is_none());

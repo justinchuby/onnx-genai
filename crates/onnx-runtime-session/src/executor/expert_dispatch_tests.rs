@@ -4,6 +4,7 @@ use super::*;
 // before any routing, threshold masking or final reduction is reconstructed.
 // The GPU variant also executes the actual factory-built mixed kernel and native Executor.
 pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
+    let _test_context = (!use_mlx).then(isolated_test_body_context);
     use onnx_runtime_ep_api::routed_experts::{ExpertRoutes, RouteDecision};
     use onnx_runtime_ir::routed_moe::expert_body::AffineExpertBody;
     use onnx_runtime_optimizer::{OptimizationPass, PassContext};
@@ -175,7 +176,11 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
             zero_body: !use_mlx,
         });
         let configured = host
-            .fork_with_expert_body_provider(target, vec![1])
+            .fork_with_expert_body_provider(
+                target,
+                vec![1],
+                onnx_runtime_ep_api::ExpertPlacementPolicy::StaticEligible,
+            )
             .unwrap();
         assert!(
             configured
@@ -849,6 +854,7 @@ struct ExpertBodyObservation {
     >,
     scopes: std::sync::Mutex<Vec<onnx_runtime_ep_api::resources::ResourceScopeId>>,
     calls: std::sync::atomic::AtomicUsize,
+    rows: std::sync::Mutex<Vec<usize>>,
     compiles: std::sync::atomic::AtomicUsize,
     preparations: std::sync::atomic::AtomicUsize,
     fail_after_compute: std::sync::atomic::AtomicBool,
@@ -948,6 +954,11 @@ impl Kernel for ObservedExpertBody {
             inputs[2].byte_size(),
             "scales must bind the same global expert"
         );
+        self.observation
+            .rows
+            .lock()
+            .unwrap()
+            .push(inputs[0].shape[0]);
         self.observation
             .calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1075,6 +1086,16 @@ struct ZeroExpertBody {
     prepared: std::cell::Cell<bool>,
     rows: std::cell::Cell<usize>,
 }
+// CPU protocol fixtures share a deliberately mutable preparation epoch.
+// Hold this test-only lock through kernel/session teardown, including readers.
+static EXPERT_BODY_TEST_CONTEXT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn isolated_test_body_context() -> std::sync::MutexGuard<'static, ()> {
+    let guard = EXPERT_BODY_TEST_CONTEXT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    EXPERT_BODY_TEST_CONTEXT.store(1, std::sync::atomic::Ordering::Relaxed);
+    guard
+}
 static EXPERT_BODY_TEST_CONTEXT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(1);
 fn test_body_context() -> onnx_runtime_ep_api::WorkspaceContextKey {
@@ -1192,6 +1213,7 @@ impl Kernel for ZeroExpertBody {
 
 #[test]
 fn routed_expert_target_is_strict_and_does_not_change_default_cpu_encoding_support() {
+    let _test_context = isolated_test_body_context();
     use onnx_runtime_optimizer::{OptimizationPass, PassContext};
     let fixture = onnx_runtime_ort_testkit::routed_moe::fixture_banks(
         1,
@@ -1222,7 +1244,11 @@ fn routed_expert_target_is_strict_and_does_not_change_default_cpu_encoding_suppo
         zero_body: true,
     });
     let configured = host
-        .fork_with_expert_body_provider(target.clone(), vec![1])
+        .fork_with_expert_body_provider(
+            target.clone(),
+            vec![1],
+            onnx_runtime_ep_api::ExpertPlacementPolicy::StaticEligible,
+        )
         .unwrap();
     let message = configured.claim_graph(&graph).err().unwrap().to_string();
     assert!(
@@ -1252,7 +1278,11 @@ fn routed_expert_target_is_strict_and_does_not_change_default_cpu_encoding_suppo
     );
     for experts in [vec![], vec![1, 1]] {
         let message = host
-            .fork_with_expert_body_provider(target.clone(), experts)
+            .fork_with_expert_body_provider(
+                target.clone(),
+                experts,
+                onnx_runtime_ep_api::ExpertPlacementPolicy::StaticEligible,
+            )
             .err()
             .unwrap()
             .to_string();
@@ -1263,7 +1293,11 @@ fn routed_expert_target_is_strict_and_does_not_change_default_cpu_encoding_suppo
     }
     let message = CpuExecutionProvider::new()
         .unwrap()
-        .fork_with_expert_body_provider(target, vec![1])
+        .fork_with_expert_body_provider(
+            target,
+            vec![1],
+            onnx_runtime_ep_api::ExpertPlacementPolicy::StaticEligible,
+        )
         .err()
         .unwrap()
         .to_string();
@@ -1272,6 +1306,7 @@ fn routed_expert_target_is_strict_and_does_not_change_default_cpu_encoding_suppo
 
 #[test]
 fn routed_expert_empty_batch_uses_no_workspace_or_body_calls() {
+    let _test_context = isolated_test_body_context();
     use onnx_runtime_optimizer::{OptimizationPass, PassContext};
     let mut graph =
         onnx_runtime_ort_testkit::routed_moe::fixture_banks(0, 48, 48, [None, None]).graph;
@@ -1294,7 +1329,11 @@ fn routed_expert_empty_batch_uses_no_workspace_or_body_calls() {
         zero_body: true,
     });
     let configured = host
-        .fork_with_expert_body_provider(target, vec![1])
+        .fork_with_expert_body_provider(
+            target,
+            vec![1],
+            onnx_runtime_ep_api::ExpertPlacementPolicy::StaticEligible,
+        )
         .unwrap();
     let kernel = compile(&graph, node.id, &configured);
     let tensors: Vec<_> = node
@@ -1365,3 +1404,6 @@ mod source_import_tests;
 
 #[path = "loaded_expert_source_tests.rs"]
 mod loaded_source_tests;
+
+#[path = "expert_dispatch_tests/dynamic_selection.rs"]
+mod dynamic_selection;
