@@ -272,7 +272,7 @@ impl CpuMemoryResources {
         self.native_domain.as_ref()
     }
 
-    /// Actual ordinary-buffer capability; `is_governed` describes derived weights only.
+    /// Actual ordinary-buffer capability, independent of derived-weight funding.
     pub fn buffer_memory(&self) -> Option<&crate::CpuBufferMemory> {
         self.buffers.as_ref()
     }
@@ -291,7 +291,8 @@ impl CpuMemoryResources {
         &self.host_cache
     }
     /// Whether supported derived-weight payloads obtain actual Host grants.
-    pub fn is_governed(&self) -> bool {
+    /// Ordinary buffers and operation workspace expose separate capabilities.
+    pub fn has_governed_weights(&self) -> bool {
         self.host_cache.memory().is_governed()
     }
     pub(crate) fn weight_memory(&self) -> &DerivedWeightMemory {

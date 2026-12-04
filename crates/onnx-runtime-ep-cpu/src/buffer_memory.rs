@@ -574,7 +574,7 @@ mod tests {
             .with_buffer_memory(domain.clone())
             .unwrap();
         // Ordinary capability is independent of the derived-weight predicate.
-        assert!(!resources.is_governed());
+        assert!(!resources.has_governed_weights());
         assert!(resources.buffer_memory().is_some());
         let first = CpuExecutionProvider::initialized_with_resources(resources.clone()).unwrap();
         let second = CpuExecutionProvider::initialized_with_resources(resources).unwrap();

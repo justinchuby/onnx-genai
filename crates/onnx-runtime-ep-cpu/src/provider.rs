@@ -305,7 +305,7 @@ impl CpuExecutionProvider {
         if let Some(pool) = self.context.resources.workspace_pool() {
             return Ok(pool);
         }
-        if self.context.resources.is_governed() {
+        if self.context.resources.has_governed_weights() {
             return Err(EpError::KernelFailed("CPU workspace has governed weights but no Host workspace resource domain; supply CpuMemoryResources::with_workspace_pool from the same model governor before constructing the provider".into()));
         }
         self.context

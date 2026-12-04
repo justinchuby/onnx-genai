@@ -1523,7 +1523,7 @@ mod tests {
         for governor in [&first, &second] {
             let resources = governor.cpu_memory_resources(Default::default());
             assert_eq!(resources.weight_cache_limits().expert_bytes, 0);
-            assert!(resources.is_governed());
+            assert!(resources.has_governed_weights());
             assert_eq!(governor.memory().used(Tier::Host), 0);
         }
     }
