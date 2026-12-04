@@ -1,0 +1,45 @@
+{
+  "scope": "serialized packaging/archive integrity, raw arithmetic and synthetic checks only; no inference or omitted-image validation",
+  "status": "passed",
+  "lock_inode": 350964014,
+  "checks": [
+    {
+      "script": "recompute.py",
+      "exit_code": 0
+    },
+    {
+      "script": "synthetic_tests.py",
+      "exit_code": 0
+    }
+  ],
+  "credential_pattern_scan_hits": [],
+  "archives": [
+    {
+      "path": "qualification-baseline.tar.gz",
+      "sha256": "192e2a5e1ae0fe6a4b2bec3d3e442a279dc292458ca313779e2655d1ed049517",
+      "bytes": 1056909,
+      "expanded_bytes": 27993324,
+      "members": 16
+    },
+    {
+      "path": "qualification-candidate.tar.gz",
+      "sha256": "d9d0d4854c23f54df1ce310fede41f7a39243affc42abe6dc67edaa2fc80fc90",
+      "bytes": 830331,
+      "expanded_bytes": 22183857,
+      "members": 16
+    },
+    {
+      "path": "timing-and-proof.tar.gz",
+      "sha256": "ae177887e5bac2d6850ec696c0538269019f4735ae2f4a49d375a27cfe9840b8",
+      "bytes": 1362540,
+      "expanded_bytes": 16179192,
+      "members": 158
+    }
+  ],
+  "synthetic_tests": 21,
+  "measurement_processes": 30,
+  "qualification_processes": 8,
+  "warm_samples": 9000,
+  "validation_terminal_exit_code": 0,
+  "validation_lock_holder_pid": 25189
+}
