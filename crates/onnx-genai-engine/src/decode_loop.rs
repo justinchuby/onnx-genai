@@ -2297,65 +2297,90 @@ mod tests {
         let tokenizer = tool_protocol_tokenizer()?;
         let envelope = r#"<tool_call>{"name":"weather","arguments":{"city":"Paris"}}</tool_call>"#;
         let one_call = generated_tokens(&tokenizer, envelope)?;
-        let tokens = [one_call.as_slice(), one_call.as_slice()].concat();
-        assert_eq!(tokenizer.decode(&tokens)?, format!("{envelope} {envelope}"));
-        let options = GenerateOptions {
-            max_new_tokens: tokens.len(),
-            greedy: true,
-            temperature: 0.0,
-            stop_on_eos: false,
-            ..Default::default()
-        };
-        let chain = build_processor_chain(
-            &options,
-            None,
-            false,
-            None,
-            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
-            None,
-            None,
-        )?;
-        let mut backend =
-            MockBackend::with_logits(false, SampledOutcome::HardError, logits_for_tokens(&tokens));
-        let mut state = DecodeLoopState::new(
-            0,
-            options.seed,
-            None,
-            crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
-        );
-        let mut observer = tagged_json_observer(crate::ToolCallPolicy::Auto);
-        let mut delivered = Vec::new();
-        let mut callback = |token: GenerateToken| {
-            delivered.push(token.token_id);
-            Ok(())
-        };
+        let calls = [one_call.as_slice(), one_call.as_slice()].concat();
+        assert_eq!(tokenizer.decode(&calls)?, format!("{envelope} {envelope}"));
+        let eos = tokenizer
+            .inner()
+            .token_to_id("<tool-eos>")
+            .expect("fixture EOS");
+        assert_eq!(eos, 26);
+        for budget_limited in [false, true] {
+            let mut tokens = calls.clone();
+            if !budget_limited {
+                tokens.push(eos);
+            }
+            let options = GenerateOptions {
+                // EOS, not an exhausted generation ceiling, ends the positive arm.
+                max_new_tokens: tokens.len() + usize::from(!budget_limited),
+                greedy: true,
+                temperature: 0.0,
+                stop_on_eos: true,
+                eos_token_id: Some(eos),
+                ..Default::default()
+            };
+            assert!(options.terminates(eos));
+            let chain = build_processor_chain(
+                &options,
+                None,
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                None,
+                None,
+            )?;
+            let mut backend = MockBackend::with_logits(
+                false,
+                SampledOutcome::HardError,
+                logits_for_tokens(&tokens),
+            );
+            let mut state = DecodeLoopState::new(
+                0,
+                options.seed,
+                None,
+                crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+            );
+            let mut observer = tagged_json_observer(crate::ToolCallPolicy::Auto);
+            let mut delivered = Vec::new();
+            let mut callback = |token: GenerateToken| {
+                delivered.push(token.token_id);
+                Ok(())
+            };
 
-        let result = crate::pipeline::generation::generate_with_decode_core_and_staged_observer(
-            &canonical_runtime(),
-            &mut backend,
-            &mut state,
-            &[],
-            crate::pipeline::generation::GenerationRequest {
-                control: None,
-                options: &options,
-                chain: &chain,
-                tokenizer: &tokenizer,
-                max_context: None,
-            },
-            Some(&mut observer),
-            Some(&mut callback),
-        )?;
+            let result =
+                crate::pipeline::generation::generate_with_decode_core_and_staged_observer(
+                    &canonical_runtime(),
+                    &mut backend,
+                    &mut state,
+                    &[],
+                    crate::pipeline::generation::GenerationRequest {
+                        control: None,
+                        options: &options,
+                        chain: &chain,
+                        tokenizer: &tokenizer,
+                        max_context: None,
+                    },
+                    Some(&mut observer),
+                    Some(&mut callback),
+                )?;
 
-        assert_eq!(result.finish_reason, FinishReason::ToolCalls);
-        assert_eq!(result.token_ids, tokens);
-        assert_eq!(backend.next_logits, 2);
-        assert_eq!(delivered, result.token_ids);
-        assert_eq!(result.tool_calls.len(), 2);
-        assert_eq!(result.tool_calls[0].name, "weather");
-        assert_eq!(result.tool_calls[1].name, "weather");
-        assert_eq!(result.tool_calls[0].id, "call_0");
-        assert_eq!(result.tool_calls[1].id, "call_1");
-        assert_eq!(result.tool_calls[0].arguments, r#"{"city":"Paris"}"#);
+            assert_eq!(
+                result.finish_reason,
+                if budget_limited {
+                    FinishReason::MaxTokens
+                } else {
+                    FinishReason::ToolCalls
+                }
+            );
+            assert_eq!(result.token_ids, tokens);
+            assert_eq!(backend.next_logits, tokens.len());
+            assert_eq!(delivered, result.token_ids);
+            assert_eq!(result.tool_calls.len(), 2);
+            assert_eq!(result.tool_calls[0].name, "weather");
+            assert_eq!(result.tool_calls[1].name, "weather");
+            assert_eq!(result.tool_calls[0].id, "call_0");
+            assert_eq!(result.tool_calls[1].id, "call_1");
+            assert_eq!(result.tool_calls[0].arguments, r#"{"city":"Paris"}"#);
+        }
         Ok(())
     }
 
