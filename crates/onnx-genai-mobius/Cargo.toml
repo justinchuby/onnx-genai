@@ -1,0 +1,28 @@
+[package]
+name = "onnx-genai-mobius"
+description = "Typed model graph construction and input frontends for Native GenAI inference"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["gguf", "inference", "onnx", "genai"]
+categories = ["science", "parser-implementations"]
+
+[dependencies]
+onnx-runtime-loader = { workspace = true }
+onnx-runtime-ir = { workspace = true }
+onnx-genai-metadata = { workspace = true }
+onnx-genai-genai-config = { workspace = true }
+minijinja = { workspace = true, features = ["json", "preserve_order", "fuel", "serde", "unstable_machinery"] }
+minijinja-contrib = { workspace = true, features = ["pycompat"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+onnx-runtime-session = { workspace = true }
+half = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true

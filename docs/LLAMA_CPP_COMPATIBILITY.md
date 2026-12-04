@@ -941,9 +941,10 @@ parity. These upstream capabilities remain incomplete:
   and shared generation/decision entry points. Authored Native joint/packed decision
   heads are supported separately; see [SystemOne](SYSTEMONE.md).
 - Device-state/multi-sequence slot persistence; arbitrary GGUF/PEFT LoRA imports and device-fused LoRA.
-- Bare GGUF executable import supports the explicitly declared dense causal RMS/SwiGLU
-  Native CPU recipe and admitted tensor/tokenizer products. See [bare GGUF import](BARE_GGUF_IMPORT.md)
-  for immutable source preparation, required Host/Disk authority, cache ownership and
+- Bare GGUF executable import supports the declared dense causal RMS/full adjacent-pair
+  RoPE/SwiGLU Native CPU profile through `onnx-genai-mobius` shared typed builders.
+  See [bare GGUF import](BARE_GGUF_IMPORT.md) for original Host-mapped weights,
+  in-memory graph construction without conversion-cache/Disk requirements, and
   cancellation/publication boundaries. Additional architectures/tensor roles, GPU, MoE,
   sliding/rotary modes, combined LoRA and actual cross-filesystem acceptance remain open.
   Cache-only filename quant/shard
@@ -958,7 +959,7 @@ parity. These upstream capabilities remain incomplete:
   `repository:variant` selection supports authored model-package variants,
   including selective installation and shared tokenizer assets. That package-variant
   selector does not itself infer a graph; bare-file execution uses the separately
-  admitted recipe/source preparation path described above.
+  admitted typed graph/source capability described above.
   The canonical loader retains all GGUF metadata wire types through
   `GgufIndex.metadata` and `GgufViews.metadata`, including bounded borrowed
   scalar/string arrays. Keeping the admitted header alive keeps its strings

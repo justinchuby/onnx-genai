@@ -22,6 +22,17 @@ pub(crate) struct GraphFiles {
 }
 
 impl GraphWeightFiles {
+    #[cfg(test)]
+    pub(crate) fn with_prepared_identity_for_test(
+        product: [u8; 32],
+        source: [u8; 32],
+        length: u64,
+    ) -> Self {
+        Self {
+            graphs: BTreeMap::new(),
+            prepared_identity: Some((product, source, length)),
+        }
+    }
     pub(crate) fn resolve(root: &Path, metadata: &InferenceMetadata) -> Result<Self> {
         if metadata.graph_weights.is_empty() {
             return Ok(Self::default());
@@ -86,24 +97,15 @@ impl GraphWeightFiles {
             "prepared GGUF product must declare its exact single decoder graph; repair the authored recipe"
         );
         let files = declarations
-            .get("decoder.onnx")
-            .context("prepared GGUF graph_weights must bind decoder.onnx")?;
+            .get("decoder")
+            .context("prepared GGUF graph_weights must bind the in-memory decoder")?;
         ensure!(
             files.len() == 1
                 && files[0].path == "source.gguf"
                 && files[0].format == KeyedWeightFormat::Gguf,
             "prepared GGUF product must bind only its sealed source.gguf GGUF capability; arbitrary external paths are not authorized"
         );
-        let graph = imported
-            .directory()
-            .model_path
-            .canonicalize()
-            .context("resolve prepared graph beneath its generated cache root")?;
-        let root = imported.directory().root.canonicalize()?;
-        ensure!(
-            graph.parent() == Some(root.as_path()),
-            "prepared graph escaped its generated root; repair cache ownership before loading"
-        );
+        let graph = imported.source.source().path().to_path_buf();
         let mut file = KeyedWeightFile::gguf_source(imported.source.clone());
         for (key, initializer) in &files[0].renames {
             file = file.rename(key, initializer);
@@ -138,6 +140,11 @@ impl GraphWeightFiles {
     }
 
     pub(crate) fn for_graph(&self, graph: &Path) -> Result<Option<&GraphFiles>> {
+        if self.prepared_identity.is_some() {
+            // This label identifies an already opened product. Looking it up
+            // must not depend on the original pathname still existing.
+            return Ok(self.graphs.get(graph));
+        }
         if self.graphs.is_empty() {
             return Ok(None);
         }

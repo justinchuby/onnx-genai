@@ -137,6 +137,7 @@ onnx-runtime-memory-api = { workspace = true }
 onnx-genai-metadata = { workspace = true }
 onnx-genai-preprocess = { workspace = true }
 onnx-genai-genai-config = { workspace = true }
+onnx-genai-mobius = { workspace = true }
 onnx-genai-kv = { workspace = true }
 onnx-runtime-memory-governor = { workspace = true }
 onnx-genai-scheduler = { workspace = true }

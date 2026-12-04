@@ -835,8 +835,8 @@ pub(crate) fn device_sampling_plan(
     }
 }
 
-pub(crate) fn load_fim_config_from_model_dir(
-    model_dir: &Path,
+/// Resolve only the admitted typed product, without ambient package files.
+pub(crate) fn fim_config_from_metadata(
     metadata: &onnx_genai_metadata::InferenceMetadata,
     tokenizer: &Tokenizer,
 ) -> anyhow::Result<Option<FimConfig>> {
@@ -877,6 +877,17 @@ pub(crate) fn load_fim_config_from_model_dir(
             additional_stop_tokens: declaration.additional_stop_tokens.clone(),
             extra_context_template: declaration.extra_context_template.clone(),
         }));
+    }
+    Ok(None)
+}
+
+pub(crate) fn load_fim_config_from_model_dir(
+    model_dir: &Path,
+    metadata: &onnx_genai_metadata::InferenceMetadata,
+    tokenizer: &Tokenizer,
+) -> anyhow::Result<Option<FimConfig>> {
+    if let Some(config) = fim_config_from_metadata(metadata, tokenizer)? {
+        return Ok(Some(config));
     }
     let tokenizer_config = model_dir.join("tokenizer_config.json");
     if !tokenizer_config.is_file() {

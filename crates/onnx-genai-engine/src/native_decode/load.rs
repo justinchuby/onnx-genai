@@ -76,6 +76,13 @@ pub fn native_cuda_provider_construction_attempts() -> u64 {
     NATIVE_CUDA_PROVIDER_CONSTRUCTION_ATTEMPTS.load(AtomicOrdering::Relaxed)
 }
 
+/// An executable source, distinct from a diagnostic/model identity path.
+/// Keyed graphs bind their original admitted containers through the loader.
+pub(crate) enum NativeDecodeModelSource {
+    File(PathBuf),
+    KeyedGraph(Box<onnx_runtime_ir::Graph>),
+}
+
 pub(crate) struct NativeDecodeLoadOptions<'a> {
     pub(crate) onnx_load_limits: &'a onnx_runtime_loader::OnnxLoadLimits,
     pub(crate) state_scope: crate::ProcessorAllocationScope,
@@ -258,7 +265,7 @@ impl NativeDecodeSession {
     }
 
     pub(crate) fn load_with_resources(
-        path: impl AsRef<Path>,
+        source: NativeDecodeModelSource,
         device: NativeDecodeDevice,
         options: NativeDecodeLoadOptions<'_>,
     ) -> anyhow::Result<Self> {
@@ -282,24 +289,35 @@ impl NativeDecodeSession {
             NativeDecodeDevice::Cuda { index } => DevicePreference::Gpu { index },
             NativeDecodeDevice::Plugin { .. } => DevicePreference::Cpu,
         };
-        let mut builder = InferenceSession::builder()
-            .model(path)
-            .load_limits(*options.onnx_load_limits)
-            .device(preference)
-            .decode_precision(options.decode_precision)
-            // Constant-fold before weight-placement analysis runs: quantized
-            // MoE exporters (e.g. mobius's QMoE gate/up-row interleave) emit
-            // Reshape/Transpose chains over literal weight initializers,
-            // relying on the runtime to fold them into a single initializer
-            // at load time — exactly what stock ORT's own graph optimizer
-            // does. `Basic` is structure-preserving (ConstantFolding +
-            // DeadNodeElimination only), so this never changes model outputs.
-            //
-            // This is unconditional on this (production) load path with no
-            // load-time cost budget attached — see the tracked follow-up on
-            // `MAX_WEIGHT_FOLD_ELEMS` in
-            // `onnx-runtime-optimizer::constant_folding` for the tradeoff.
-            .option("optimization", "basic");
+        let builder = InferenceSession::builder();
+        let mut builder = match source {
+            NativeDecodeModelSource::File(path) => {
+                let mut builder = builder.model(path);
+                for file in options.keyed_weight_files {
+                    builder = builder.keyed_weight_file(file.clone());
+                }
+                builder
+            }
+            NativeDecodeModelSource::KeyedGraph(graph) => {
+                builder.model_graph_with_keyed_weights(*graph, options.keyed_weight_files.to_vec())
+            }
+        }
+        .load_limits(*options.onnx_load_limits)
+        .device(preference)
+        .decode_precision(options.decode_precision)
+        // Constant-fold before weight-placement analysis runs: quantized
+        // MoE exporters (e.g. mobius's QMoE gate/up-row interleave) emit
+        // Reshape/Transpose chains over literal weight initializers,
+        // relying on the runtime to fold them into a single initializer
+        // at load time — exactly what stock ORT's own graph optimizer
+        // does. `Basic` is structure-preserving (ConstantFolding +
+        // DeadNodeElimination only), so this never changes model outputs.
+        //
+        // This is unconditional on this (production) load path with no
+        // load-time cost budget attached — see the tracked follow-up on
+        // `MAX_WEIGHT_FOLD_ELEMS` in
+        // `onnx-runtime-optimizer::constant_folding` for the tradeoff.
+        .option("optimization", "basic");
         let header_funding = options
             .state_scope
             .host_resource_funding()
@@ -312,9 +330,6 @@ impl NativeDecodeSession {
         );
         if let Some(admission) = options.external_mapping_admission {
             builder = builder.external_weight_mapping_admission(admission);
-        }
-        for file in options.keyed_weight_files {
-            builder = builder.keyed_weight_file(file.clone());
         }
         let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(
             onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(

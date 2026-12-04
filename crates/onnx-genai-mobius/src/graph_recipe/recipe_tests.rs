@@ -1,5 +1,5 @@
 use super::*;
-use crate::{DataType, GraphIo, graph_io_from_model_bytes};
+use crate::{ModelGraphInfo, io::model_graph_info_from_bytes};
 use onnx_runtime_loader::proto::{decode_model, textproto_to_binary};
 use serde_json::{Value, json};
 
@@ -48,7 +48,7 @@ fn compile(facts: &Value) -> Result<Vec<u8>> {
         std::str::from_utf8(&scratch[..length]).unwrap(),
         &onnx_runtime_loader::OnnxLoadLimits::default(),
     )
-    .map_err(|error| OrtError::InvalidArgument(error.to_string()))
+    .map_err(|error| MobiusError::InvalidArgument(error.to_string()))
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn companion_product_builds_canonical_workflow_from_actual_mixed_geometry_ports(
             "tokenizer_format":"gguf_vocabulary",
             "tokenizer_byte_level":false,"tokenizer_vocab_size":16,"special_tokens":{"eos_token_id":[15,14],"bos_token_id":1,"eot_token_id":14,"sep_token_id":2}
         });
-        let io = graph_io_from_model_bytes(
+        let io = model_graph_info_from_bytes(
             &compile(&facts).unwrap(),
             &onnx_runtime_loader::OnnxLoadLimits::default(),
         )
@@ -129,25 +129,28 @@ fn companion_product_refuses_missing_semantics_extra_graph_ports_and_output_over
     facts["metadata"]["llama.context_length"] = 128.into();
     facts["metadata"]["tokenizer.ggml.eos_token_id"] = 15.into();
     facts["policy"] = json!({"cache_dtype":1,"graph_artifact":"decoder.onnx","source_artifact":"source.gguf","tokenizer_format":"gguf_vocabulary","tokenizer_byte_level":false,"tokenizer_vocab_size":16,"special_tokens":{"eos_token_id":[15,14],"bos_token_id":1,"eot_token_id":14,"sep_token_id":2}});
-    let io = graph_io_from_model_bytes(
+    let io = model_graph_info_from_bytes(
         &compile(&facts).unwrap(),
         &onnx_runtime_loader::OnnxLoadLimits::default(),
     )
     .unwrap();
     let mut scratch = vec![0; 65536];
     let mut output = vec![0; 256 * 1024];
-    let run =
-        |source: &str, facts: &Value, io: &dyn GraphIo, scratch: &mut [u8], output: &mut [u8]| {
-            metadata::render_decoder_metadata_into(
-                source,
-                facts,
-                NonZeroU64::new(1_000_000).unwrap(),
-                io,
-                "decoder.onnx",
-                scratch,
-                output,
-            )
-        };
+    let run = |source: &str,
+               facts: &Value,
+               io: &ModelGraphInfo,
+               scratch: &mut [u8],
+               output: &mut [u8]| {
+        metadata::render_decoder_metadata_into(
+            source,
+            facts,
+            NonZeroU64::new(1_000_000).unwrap(),
+            io,
+            "decoder.onnx",
+            scratch,
+            output,
+        )
+    };
     let mut missing_eos = facts.clone();
     missing_eos["policy"]["special_tokens"]["eos_token_id"] = json!([]);
     assert!(
@@ -172,13 +175,16 @@ fn companion_product_refuses_missing_semantics_extra_graph_ports_and_output_over
             .to_string()
             .contains("input inventory disagrees")
     );
-    let mut inputs = io.inputs().to_vec();
-    inputs.push(crate::TensorInfo {
+    let mut inputs = io.inputs.clone();
+    inputs.push(crate::GraphTensorInfo {
         name: "undeclared_state".into(),
-        dtype: DataType::Float32,
-        shape: vec![-1, 5],
+        dtype: "float32".into(),
+        dimensions: vec![None, Some(5)],
     });
-    let extra = crate::GraphIoMetadata::new(inputs, io.outputs().to_vec());
+    let extra = ModelGraphInfo {
+        inputs,
+        outputs: io.outputs.clone(),
+    };
     assert!(
         run(
             LLAMA_DENSE_METADATA_RECIPE,
@@ -207,31 +213,28 @@ fn companion_product_refuses_missing_semantics_extra_graph_ports_and_output_over
 
 #[test]
 fn dense_recipe_resolves_three_head_sizes_and_explicit_cache_storage_types() {
-    for (code, dtype) in [
-        (1, DataType::Float32),
-        (10, DataType::Float16),
-        (16, DataType::BFloat16),
-    ] {
+    for (code, dtype) in [(1, "float32"), (10, "float16"), (16, "bfloat16")] {
         let mut facts = fixture();
         facts["policy"]["cache_dtype"] = code.into();
         let binary = compile(&facts).unwrap();
         let io =
-            graph_io_from_model_bytes(&binary, &onnx_runtime_loader::OnnxLoadLimits::default())
+            model_graph_info_from_bytes(&binary, &onnx_runtime_loader::OnnxLoadLimits::default())
                 .unwrap();
         let caches = io
-            .inputs()
+            .inputs
             .iter()
             .filter(|port| port.name.starts_with("past_key_values."))
             .collect::<Vec<_>>();
         assert_eq!(
-            caches.iter().map(|port| port.shape[3]).collect::<Vec<_>>(),
-            [8, 8, 12, 12, 16, 16]
-        );
-        assert!(
             caches
                 .iter()
-                .all(|port| port.dtype == dtype && port.shape[0] == -1 && port.shape[2] == -1)
+                .map(|port| port.dimensions[3].unwrap())
+                .collect::<Vec<_>>(),
+            [8, 8, 12, 12, 16, 16]
         );
+        assert!(caches.iter().all(|port| port.dtype == dtype
+            && port.dimensions[0].is_none()
+            && port.dimensions[2].is_none()));
         let model = decode_model(&binary, &onnx_runtime_loader::OnnxLoadLimits::default()).unwrap();
         let graph = model.graph.unwrap();
         assert_eq!(

@@ -68,7 +68,9 @@ impl NativeDraftExecutor {
             crate::keyed_weights::GraphWeightFiles::resolve(&directory.root, &metadata)?;
         let files = graph_weights.for_graph(&directory.model_path)?;
         let mut decoder = NativeDecodeSession::load_with_resources(
-            &directory.model_path,
+            crate::native_decode::NativeDecodeModelSource::File(
+                (directory.model_path).to_path_buf(),
+            ),
             NativeDecodeDevice::Cpu,
             NativeDecodeLoadOptions {
                 onnx_load_limits: &resources.onnx_load_limits,

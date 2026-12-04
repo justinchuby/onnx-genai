@@ -1,123 +1,94 @@
-# Bare GGUF preparation
+# Bare GGUF in-memory construction
 
-The Native CPU model front door can prepare a regular immutable GGUF file into
-an authored decoder graph and normal inference metadata. Conversion is selected
-by the bundled recipe catalog and source facts, never by the filename or a model
-name. Ordinary ONNX/package resolution keeps its existing confinement rules.
+The Native CPU model front door opens a regular immutable GGUF source and builds
+an executable typed graph with canonical inference metadata in memory. Shared
+Rust builders live in `onnx-genai-mobius`; GGUF is an input frontend. This path
+uses neither a generated ONNX file nor a writable conversion-cache directory.
+Ordinary ONNX/package resolution retains its existing confinement rules.
 
-This implementation currently has an authored dense causal RMS/SwiGLU GGUF
-recipe. Additional architectures, expert/sliding-window/rotary modes and tensor
-roles require their own complete declared products; unsupported semantics fail
-with their source field rather than being silently discarded. Bare-import
-adapter, proposer and composite products remain separate work.
+The first admitted profile is dense causal RMS/full interleaved RoPE/SwiGLU.
+Additional architectures, experts, sliding-window/rotary modes and companion
+components require complete typed implementations. Unsupported source semantics
+fail with their actual field. The former bounded graph recipes remain regression
+oracles, rather than the production architecture expansion mechanism.
 
-Native placement is resolved once during preparation from the actual session
-options and any explicit device override. An unset device is accepted when the
-canonical resolver selects CPU; the prepared source retains that placement for
-loading and worker reuse. A resolved or explicitly requested accelerator remains
-unsupported by this recipe and is rejected before source/cache admission, without
-a CPU fallback. `--device cpu` makes the example below independent of automatic
-accelerator selection.
+Native placement resolves once from actual session options and explicit device
+overrides. An unset device is admitted when the canonical resolver selects CPU;
+the prepared capability retains that placement for loading and worker reuse.
+A resolved/explicit accelerator remains outside this first profile and refuses
+before source admission, without silently selecting CPU.
 
-## Explicit resources
-
-For a supported small source, a minimal explicit launch is:
+## Resources
 
 ```sh
 onnx-genai serve /read-only/models/model.gguf --backend native --device cpu \
-  --host-ram-limit 1GiB --disk-spill-limit 32MiB \
-  --gguf-import-cache-dir /writable/cache/nxrt-import
+  --host-ram-limit 1GiB
 ```
 
-Choose Host capacity for the actual original weight mapping, CPU tensors and
-request state; the example is not a promise that an arbitrary model fits 1GiB.
-The Disk allowance funds generated graph/metadata file payloads, not a duplicate
-GGUF. `--disk-spill-limit` and `--gguf-import-cache-dir` are explicit **nxrt
-resource options**, not claims about upstream llama.cpp flag compatibility.
-Their environment variables are `ONNX_GENAI_DISK_SPILL_LIMIT` and
-`ONNX_GENAI_GGUF_IMPORT_CACHE_DIR`.
+Choose Host capacity for original weight mappings, tensors, graph construction
+and request state; this example does not imply an arbitrary model fits1GiB.
+Bare GGUF loading succeeds with the default absent Disk-spill allowance. Disk
+capacity remains available for actual runtime offload features, independently of
+this in-memory graph path. No conversion-cache flag, environment variable or policy alias remains.
 
-Disk is disabled by default. A default `None` Disk limit accurately refuses cache
-creation and names the setting needed for retry; preparation never silently
-expands the operator's limit. Programmatic callers set
-`EngineConfig.limits.disk_spill_limit` (or
-`ServerConfig.engine_config.limits.disk_spill_limit`) and
-`EngineConfig.gguf_import.cache_root`. Engine YAML uses the existing
-`serving.memory.limits.disk_spill_limit` key. Automatic/fractional import Disk
-capacity uses the configured cache filesystem, not the source filesystem or cwd.
+`GgufImportPolicy` bounds header/metadata construction, major inline numeric graph
+constants and logical expansion inventory. These are coarse safeguards, not
+per-node or ordinary-header quota accounting. `ImportedKvStorage` declares
+Float32/Float16/Bfloat16 graph KV storage separately from the paged logical F32
+codec. Input embedding capacity, output logits width and tokenizer inventory
+remain independent; input-only IDs are legal when their real embedding row exists.
 
-`GgufImportPolicy` also exposes explicit header, graph, metadata, fact and render
-fuel bounds. `ImportedKvStorage` separately declares Float32/Float16/Bfloat16
-ONNX KV storage; the paged logical KV codec remains F32. Input embedding capacity,
-output logits width and tokenizer inventory are independent facts. Input-only
-token IDs are permitted when the actual embedding table contains their rows.
+## Source and execution ownership
 
-## Source and cache capabilities
+Preparation opens the confined regular source once and retains its original
+admitted read-only mapping. Header scanning, tokenizer construction, typed
+weight bindings and complete source digest consume that source. Keyed graph
+binding resolves original GGUF tensor names/ranges against that same admitted
+source into the canonical WeightStore. It does not reopen a path to find weights
+and does not serialize an intermediate graph to disk.
 
-Preparation opens the confined regular source once and retains its admitted
-read-only mapping. Canonical header scanning, facts, tokenization, keyed weights
-and the complete content digest consume that same source. Worker factories keep
-one shared prepared capability instead of reopening the pathname or independently
-repeating import. Physical OS filenames need not be UTF-8; portable identity uses
-the separate logical label `source.gguf`.
+Prepared capabilities hold the graph, contracts, tokenizer and original source
+owner. Worker factories reuse the capability, retaining actual backing rather
+than repeating conversion. Physical filenames need not be UTF-8; portable
+identity uses the logical label `source.gguf`. Identity binds original source
+bytes, compiler-source inputs and selected semantic policy, with framed labels
+and lengths; weights are not hashed a second time for compiler identity.
 
-The cache and read-only source are independently authorized roots. No GGUF copy,
-hard link, widened common package root or escaping ONNX location is introduced.
-A generated directory alone is deliberately not a relocatable complete package:
-its normal relative `source.gguf` declaration requires the sealed prepared owner.
-The state identity binds actual source bytes, recipe/catalog sources and the
-selected semantic/bounded policy rather than source/cache path spelling.
+Pathname replacement does not replace an already-open source. The fd does not
+protect against hostile in-place writes: ordinary extent/mtime/file-identity
+witnesses are rechecked during preparation and publication, and loaded model
+sources must remain immutable. No filesystem snapshot guarantee is claimed.
+Prepared capabilities remain bound to their original Host/process authority;
+loading through another authority refuses before execution and permits a
+corrected retry through the original owner.
 
-Cache entries are process-local, content-keyed **ephemeral** products. Concurrent
-identical construction in the same authority can share the completed Disk owner;
-the last owner deletes its entry before releasing that grant. A staging directory
-becomes visible only after both bounded files are written, synced and verified,
-then renamed as one directory. Existing entries without a live admitted owner,
-changed files and incomplete entries are refused. This is not a persistent cache
-across process restarts. Filesystem directory/allocator metadata is not included
-in the file-payload accounting claim.
+## Cancellation and accounting limits
 
-A cleanup failure keeps the real backing and its original Disk reservation in
-quarantine and reports the cleanup cause. Correcting permissions and retrying
-reaps only these transaction-owned entries before returning their reservations.
-It does not refund still-present bytes merely because a load failed.
+`ModelLoadControl` is separate from generation cancellation. Hashing checks its
+capability per bounded block; typed model resolution, graph construction,
+metadata, session loading and publication expose actual checkpoints. Registry
+load tickets prevent stale constructors or disconnected waiters from publishing
+models; blocking owners finish teardown before their completion witness. Existing
+active handles retain their own normal lifetime through unload/shutdown.
 
-## Load lifetime and accounting limits
+Original mappings, numeric buffers and imported payloads retain their real early
+allocator/process owners. Ordinary graph/header envelopes do not receive tiny
+per-object grants. Lazy decode/verify siblings follow the actual selected storage
+policy and matching allocator authority; managed Engine loading cannot silently
+replace missing funding with an ungoverned system allocation.
 
-`ModelLoadControl` is distinct from generation cancellation. Hashing checks it
-per bounded block, and preparation/session/publication have typed checkpoints.
-The Server pairs each registration with a load ticket under its registry lock;
-registration mutation/unload cancels that ticket, and the final insertion checks
-the same ticket and source under the exclusive lock. Dropping an async waiter
-explicitly cancels its ticket; dropping a `spawn_blocking` JoinHandle alone is
-not treated as synchronous termination. Existing ready handles remain owned by
-their consumers until normal shutdown.
-
-An open fd pins pathname replacement, not hostile in-place writes. Ordinary
-length/mtime/file-identity checks run during preparation and publication. All
-model/cache artifacts remain immutable while loaded; this is not a filesystem
-snapshot or protection against adversarial concurrent mutation.
-
-Original mappings, numeric scratch and cache file payloads retain real early
-Host/process/Disk admission and their actual storage owners. Lazy decode/verify
-siblings follow the declared storage policy; ordinary executor/header wrappers do
-not require additional per-object credits. An absent sibling allocates no payload.
-The primary executor stays inline. Low-level Session APIs resolve an omitted storage
-policy only when an eligible sibling is created. A governed ordinary Host source
-must supply funding matching the actual selected buffer allocator and process
-manager. Ungoverned sessions may use `SiblingStoragePolicy::SystemHost`; explicit
-`HostFunding` is validated against the same source. Managed Engine loading never
-silently substitutes the system policy for a missing Host/process capability. Standard fact/index/JSON/tokenizer/protobuf/IR
-constructor allocations still have an explicitly bounded **opaque allocation
-boundary**. Logical fact/header/output limits and attached ownership do not prove
-complete Host allocator, physical residency or aggregate RSS coverage.
+Standard index/tokenizer/metadata/IR constructor allocations retain explicit
+coarse input/expansion bounds. These logical limits and owned source lifetimes
+are not complete allocator accounting, hard physical residency or aggregate RSS
+ceilings. A compiled in-memory graph is not a persistent package/cache artifact.
 
 ## Validation scope
 
-Production-route tests cover scalar logits and full/incremental KV, raw GGUF and
-embedded-JSON tokenizer products, input-only IDs, explicit resource refusals,
-source/cache identity, cancellation/retry and Native CPU HTTP loading and
-publication. These are test sources until their revision-bound execution receipt
-passes; older recipe-only or LoRA acceptance is not this import's runtime proof.
-Cross-filesystem execution requires an actual available second filesystem and
-must be recorded separately from two-directory confinement.
+The maintained Native source tests cover independent scalar logits and
+full/incremental KV, mixed runtime head widths, F32/F16/BF16 storage, packed Q4,
+embedded/raw tokenizer products, input-only IDs, no-Disk/read-only loading,
+resource refusal and retry, source replacement/mutation, foreign authority,
+construction cancellation and actual worker/HTTP behavior. Their definitions need
+fresh revision-bound execution for the combined typed-builder path; older
+recipe-only receipts do not establish that runtime result or all architecture,
+mmproj, device and format combinations.

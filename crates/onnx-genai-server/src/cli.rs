@@ -2527,8 +2527,6 @@ mod tests {
             "cpu",
             "--disk-spill-limit",
             "32MiB",
-            "--gguf-import-cache-dir",
-            "/tmp/explicit-gguf-cache",
         ]);
         assert_eq!(
             server_config_from_args(&parsed.serve)
@@ -2538,13 +2536,10 @@ mod tests {
                 .disk_spill_limit,
             Some(ResourceLimit::Bytes(32 * 1024 * 1024))
         );
-        assert_eq!(
-            server_config_from_args(&parsed.serve)
-                .unwrap()
-                .engine_config
-                .gguf_import
-                .cache_root,
-            std::path::Path::new("/tmp/explicit-gguf-cache")
+        assert!(
+            TestCli::try_parse_from(["test", "model.gguf", "--gguf-import-cache-dir", "/unused"])
+                .is_err(),
+            "removed conversion-cache flag has no compatibility alias"
         );
         let error =
             TestCli::try_parse_from(["test", "model.gguf", "--disk-spill-limit", "not-a-budget"])

@@ -29,21 +29,28 @@ pub(crate) fn decoder_identity(
         keyed,
         limits,
     )?;
-    // Canonical object ordering prevents HashMap-backed tokenizer vocabulary
-    // iteration from creating different identities on a server restart.
-    for path in [
-        directory.metadata_path.as_ref(),
-        directory.genai_config_path.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let source = std::fs::read_to_string(path)
-            .with_context(|| format!("read Native state metadata identity '{}'", path.display()))?;
-        part(
-            &mut hash,
-            onnx_genai_metadata::semantic_identity_of_str(&source)?.as_bytes(),
-        );
+    // The sealed product identity above already binds the complete canonical
+    // generated metadata document. Its typed schema deliberately need not be
+    // serializable. Only ordinary packages read metadata/config artifacts here;
+    // derived decoder facts and tokenizer/precision remain independently bound.
+    if keyed.prepared_identity().is_none() {
+        // Canonical object ordering prevents HashMap-backed tokenizer vocabulary
+        // iteration from creating different identities on a server restart.
+        for path in [
+            directory.metadata_path.as_ref(),
+            directory.genai_config_path.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let source = std::fs::read_to_string(path).with_context(|| {
+                format!("read Native state metadata identity '{}'", path.display())
+            })?;
+            part(
+                &mut hash,
+                onnx_genai_metadata::semantic_identity_of_str(&source)?.as_bytes(),
+            );
+        }
     }
     canonical(&mut hash, &serde_json::to_value(metadata.decoder_io())?)?;
     canonical(
@@ -73,6 +80,17 @@ pub(crate) fn hash_model_artifacts(
     keyed: &crate::keyed_weights::GraphWeightFiles,
     limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<()> {
+    // A sealed prepared product already binds its admitted source digest and
+    // compiler/graph/metadata identity. Resolve it before any ONNX admission,
+    // file open, mmap or external-region scan; the original source can be GGUF
+    // (or another converter input), not a second ONNX artifact to re-hash.
+    if let Some((product, source, length)) = keyed.prepared_identity() {
+        part(hash, b"nxrt.native-state.prepared-product.v2");
+        part(hash, &source);
+        part(hash, &product);
+        part(hash, &length.to_le_bytes());
+        return Ok(());
+    }
     let file = std::fs::File::open(model_path).with_context(|| {
         format!(
             "open Native state identity model '{}'",
@@ -153,13 +171,6 @@ pub(crate) fn hash_model_artifacts(
     // A keyed initializer's bytes live in its declared container rather than
     // an ONNX location/offset region. Bind state files to complete immutable
     // containers, including their directory/index metadata and encoding.
-    if let Some((product, source, length)) = keyed.prepared_identity() {
-        part(hash, b"nxrt.native-state.prepared-gguf.v1");
-        part(hash, b"source.gguf");
-        hash.update(length.to_le_bytes());
-        part(hash, &source);
-        part(hash, &product);
-    }
     let sources = keyed.sources();
     if !sources.is_empty() {
         let root = package_root
@@ -724,6 +735,190 @@ mod tests {
         let original = hash()?;
         std::fs::write(&file, b"compiled-weights-b")?;
         assert_ne!(hash()?, original);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod prepared_identity_tests {
+    use super::*;
+    use crate::keyed_weights::GraphWeightFiles;
+    use onnx_genai_ort::{ModelDirectory, TokenizerAsset};
+    use onnx_runtime_session::DecodePrecision;
+
+    fn prepared(product: u8, source: u8, length: u64) -> GraphWeightFiles {
+        // Unit hash witness only, not an admitted source or executable product.
+        GraphWeightFiles::with_prepared_identity_for_test([product; 32], [source; 32], length)
+    }
+    fn fixtures() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm")
+    }
+    fn missing_directory(root: &Path) -> ModelDirectory {
+        ModelDirectory {
+            root: root.to_path_buf(),
+            model_path: root.join("never-created-model"),
+            tokenizer_asset: TokenizerAsset::json_file(fixtures().join("tokenizer.json")),
+            metadata_path: Some(root.join("never-created-metadata.json")),
+            genai_config_path: Some(root.join("never-created-genai-config.json")),
+        }
+    }
+    #[test]
+    fn prepared_artifact_identity_needs_no_onnx_file_and_frames_source_product_and_length()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let graph = onnx_runtime_ir::Graph::new();
+        let limits = onnx_runtime_loader::OnnxLoadLimits {
+            binary_bytes: std::num::NonZeroUsize::new(1).unwrap(),
+            ..Default::default()
+        };
+        let identity = |product, source, length| -> anyhow::Result<[u8; 32]> {
+            let mut hash = Sha256::new();
+            hash_model_artifacts(
+                &mut hash,
+                &root.path().join("absent.gguf"),
+                &root.path().join("absent-package-root"),
+                &graph,
+                &prepared(product, source, length),
+                &limits,
+            )?;
+            Ok(hash.finalize().into())
+        };
+        let original = identity(1, 2, 64)?;
+        assert_eq!(original, identity(1, 2, 64)?);
+        assert_ne!(
+            original,
+            identity(3, 2, 64)?,
+            "compiler/product changes affect identity"
+        );
+        assert_ne!(
+            original,
+            identity(1, 3, 64)?,
+            "actual source digest affects identity"
+        );
+        assert_ne!(
+            original,
+            identity(1, 2, 65)?,
+            "framed source length affects identity"
+        );
+        assert_eq!(std::fs::read_dir(root.path())?.count(), 0);
+        // Ordinary ONNX identities still require their actual immutable file.
+        let mut hash = Sha256::new();
+        let error = hash_model_artifacts(
+            &mut hash,
+            &root.path().join("absent.onnx"),
+            root.path(),
+            &graph,
+            &GraphWeightFiles::default(),
+            &limits,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("open Native state identity model"));
+        Ok(())
+    }
+    fn document_keyed(document: &serde_json::Value) -> GraphWeightFiles {
+        // Unit witness for the product producer's canonical-document contract.
+        // This is not a compiler, loaded source or executable product proof.
+        let semantic = onnx_genai_metadata::semantic_identity(document);
+        let product: [u8; 32] = Sha256::digest(semantic.as_bytes()).into();
+        GraphWeightFiles::with_prepared_identity_for_test(product, [2; 32], 64)
+    }
+    #[test]
+    fn prepared_decoder_identity_binds_product_metadata_precision_and_derived_decoder_without_files()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory = missing_directory(root.path());
+        let tokenizer = Tokenizer::from_file(fixtures().join("tokenizer.json"))?;
+        let graph = onnx_runtime_ir::Graph::new();
+        let document: serde_json::Value = serde_yaml::from_str(&std::fs::read_to_string(
+            fixtures().join("inference_metadata.yaml"),
+        )?)?;
+        let keyed = document_keyed(&document);
+        let mut metadata: InferenceMetadata = serde_json::from_value(document.clone())?;
+        let identity = |metadata: &InferenceMetadata, precision, keyed: &GraphWeightFiles| {
+            decoder_identity(
+                &directory,
+                metadata,
+                &tokenizer,
+                precision,
+                &graph,
+                keyed,
+                &Default::default(),
+            )
+        };
+        let original = identity(&metadata, DecodePrecision::Model, &keyed)?;
+        assert_eq!(
+            original,
+            identity(&metadata, DecodePrecision::Model, &keyed)?
+        );
+        assert_ne!(
+            original,
+            identity(&metadata, DecodePrecision::Fp16, &keyed)?
+        );
+        let mut changed_document = document;
+        changed_document["model"]["max_sequence_length"] = serde_json::json!(32);
+        let changed_keyed = document_keyed(&changed_document);
+        let changed: InferenceMetadata = serde_json::from_value(changed_document)?;
+        assert_ne!(
+            original,
+            identity(&changed, DecodePrecision::Model, &changed_keyed)?,
+            "canonical document changes must change the sealed product identity; typed metadata is not independently reserialized"
+        );
+        let mut decoder = metadata
+            .decoder_io()
+            .cloned()
+            .context("actual fixture has a canonical decoder ABI")?;
+        decoder.logits_output = Some("different_logits".into());
+        metadata.set_derived_decoder_io(decoder);
+        assert_ne!(
+            original,
+            identity(&metadata, DecodePrecision::Model, &keyed)?,
+            "derived decoder facts remain independently bound"
+        );
+        assert!(!directory.model_path.exists());
+        assert!(!directory.metadata_path.as_ref().unwrap().exists());
+        assert!(!directory.genai_config_path.as_ref().unwrap().exists());
+        Ok(())
+    }
+    #[test]
+    fn prepared_decoder_identity_canonicalizes_objects_and_binds_actual_tokenizer()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory = missing_directory(root.path());
+        let tokenizer = Tokenizer::from_file(fixtures().join("tokenizer.json"))?;
+        let graph = onnx_runtime_ir::Graph::new();
+        let a_doc: serde_json::Value =
+            serde_json::from_str(r#"{"model":{"max_sequence_length":16,"vocab_size":32}}"#)?;
+        let b_doc: serde_json::Value =
+            serde_json::from_str(r#"{"model":{"vocab_size":32,"max_sequence_length":16}}"#)?;
+        let a_keyed = document_keyed(&a_doc);
+        let b_keyed = document_keyed(&b_doc);
+        let a: InferenceMetadata = serde_json::from_value(a_doc)?;
+        let b: InferenceMetadata = serde_json::from_value(b_doc)?;
+        let identity =
+            |metadata: &InferenceMetadata, tokenizer: &Tokenizer, keyed: &GraphWeightFiles| {
+                decoder_identity(
+                    &directory,
+                    metadata,
+                    tokenizer,
+                    DecodePrecision::Model,
+                    &graph,
+                    keyed,
+                    &Default::default(),
+                )
+            };
+        let original = identity(&a, &tokenizer, &a_keyed)?;
+        assert_eq!(original, identity(&b, &tokenizer, &b_keyed)?);
+        let mut program: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixtures().join("tokenizer.json"))?)?;
+        let vocab = program["model"]["vocab"]
+            .as_object_mut()
+            .context("fixture declares vocabulary")?;
+        let hello = vocab.remove("hello").context("fixture declares hello")?;
+        vocab.insert("different_hello".into(), hello);
+        let path = root.path().join("changed-tokenizer.json");
+        std::fs::write(&path, serde_json::to_vec(&program)?)?;
+        let changed = Tokenizer::from_file(&path)?;
+        assert_ne!(original, identity(&a, &changed, &a_keyed)?);
         Ok(())
     }
 }

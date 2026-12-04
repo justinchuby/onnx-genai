@@ -1997,16 +1997,15 @@ mod tests {
     async fn bare_gguf_unload_and_waiter_cancellation_cannot_publish_stale_candidates() {
         for disconnect in [false, true] {
             let source = tempfile::tempdir().unwrap();
-            let cache = tempfile::tempdir().unwrap();
             let path = source.path().join("model.gguf");
             std::fs::write(&path, crate::tests::prepared_gguf::source_bytes()).unwrap();
             let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
             let reached = Arc::new(std::sync::Mutex::new(Some(reached_tx)));
             let released = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
             let release = Arc::clone(&released);
-            let mut policy = crate::tests::prepared_gguf::config(cache.path());
+            let mut policy = crate::tests::prepared_gguf::config();
             policy.model_load_observer = Some(ModelLoadObserver(Arc::new(move |phase| {
-                if phase == onnx_genai_engine::ModelLoadPhase::BeforeCacheRename {
+                if phase == onnx_genai_engine::ModelLoadPhase::ParseMetadata {
                     if let Some(sender) = reached.lock().unwrap().take() {
                         let _ = sender.send(());
                     }
@@ -2908,7 +2907,6 @@ mod shutdown_load_tests {
             }
         }
         let source = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
         let model = source.path().join("model.gguf");
         std::fs::write(&model, crate::tests::prepared_gguf::source_bytes()).unwrap();
         let released = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
@@ -2918,9 +2916,9 @@ mod shutdown_load_tests {
         let observed = attempts.clone();
         let (reached, reached_rx) = tokio::sync::oneshot::channel();
         let reached = Arc::new(std::sync::Mutex::new(Some(reached)));
-        let mut config = crate::tests::prepared_gguf::config(cache.path());
+        let mut config = crate::tests::prepared_gguf::config();
         config.model_load_observer = Some(ModelLoadObserver(Arc::new(move |phase| {
-            if phase == onnx_genai_engine::ModelLoadPhase::BeforeCacheRename {
+            if phase == onnx_genai_engine::ModelLoadPhase::ParseMetadata {
                 observed.fetch_add(1, Ordering::SeqCst);
                 if let Some(sender) = reached.lock().unwrap().take() {
                     let _ = sender.send(());

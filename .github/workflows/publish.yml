@@ -211,6 +211,7 @@ jobs:
           publish_crate onnx-genai-tokenizers
           publish_crate onnx-genai-minijinja
           publish_crate onnx-genai-minijinja-contrib
+          publish_crate onnx-genai-mobius
           publish_crate onnx-genai-ort
           publish_crate onnx-genai-toktrie-hf-tokenizers
           publish_crate onnx-genai-llguidance

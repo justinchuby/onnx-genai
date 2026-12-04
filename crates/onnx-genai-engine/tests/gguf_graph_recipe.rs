@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 mod oracle {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/gguf_decoder_oracle.rs"
+        "/../onnx-genai-mobius/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -16,7 +16,7 @@ mod oracle {
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/gguf_decoder_q4_source.rs"
+        "/../onnx-genai-mobius/tests/support/gguf_decoder_q4_source.rs"
     ));
 }
 use oracle::Fixture;

@@ -424,3 +424,328 @@ fn diagnoses_mapping_and_metadata_errors() {
         assert!(error.contains(detail), "{error}");
     }
 }
+
+fn typed_keyed_graph(
+    name: &str,
+    dtype: onnx_runtime_ir::DataType,
+    dims: &[usize],
+) -> onnx_runtime_ir::Graph {
+    let mut graph = onnx_runtime_ir::Graph::new();
+    graph.opset_imports.insert("".into(), 21);
+    let id = graph.create_named_value(
+        name,
+        dtype,
+        onnx_runtime_ir::static_shape(dims.iter().copied()),
+    );
+    graph.set_initializer(
+        id,
+        onnx_runtime_ir::WeightRef::Unresolved {
+            dtype,
+            dims: dims.to_vec(),
+        },
+    );
+    graph
+}
+
+#[derive(Debug, Default)]
+struct TypedGraphMappingPolicy {
+    maps: std::sync::atomic::AtomicUsize,
+}
+impl onnx_runtime_loader::ExternalMappingAdmission for TypedGraphMappingPolicy {
+    fn reserve(
+        &self,
+        _path: &Path,
+        _bytes: u64,
+    ) -> Result<
+        Box<dyn onnx_runtime_loader::ExternalMappingLease>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        self.maps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Box::new(()))
+    }
+}
+
+#[test]
+fn typed_graph_keyed_gguf_uses_original_admitted_map_and_nested_weight_windows() {
+    use onnx_runtime_ir::{DataType, WeightRef};
+    use onnx_runtime_loader::{OpenedWeightSource, bind_graph_keyed_weights};
+    let dir = directory("typed_keyed_original_map");
+    let (_path, _) = gguf(&dir, "weights.gguf", 32);
+    let policy = std::sync::Arc::new(TypedGraphMappingPolicy::default());
+    let opened =
+        OpenedWeightSource::open_confined(&dir, "weights.gguf", "typed GGUF test").unwrap();
+    let source = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
+    let mut graph = typed_keyed_graph("matrix", DataType::Float32, &[2, 3]);
+    let packed = graph.create_named_value(
+        "packed",
+        DataType::Uint8,
+        onnx_runtime_ir::static_shape([36]),
+    );
+    graph.set_initializer(
+        packed,
+        WeightRef::Unresolved {
+            dtype: DataType::Uint8,
+            dims: vec![36],
+        },
+    );
+    graph.subgraphs.insert(
+        (onnx_runtime_ir::NodeId(0), "nested".into()),
+        typed_keyed_graph("matrix", DataType::Float32, &[2, 3]),
+    );
+    let file = KeyedWeightFile::gguf_source(source.clone());
+    let (graph, store) =
+        bind_graph_keyed_weights(graph, &[file], Some(policy.clone()), &Default::default())
+            .unwrap();
+    assert_eq!(
+        policy.maps.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "binding must retain the original map, not reopen or re-admit it"
+    );
+    for weight in graph.initializers.values().chain(
+        graph.subgraphs[&(onnx_runtime_ir::NodeId(0), "nested".into())]
+            .initializers
+            .values(),
+    ) {
+        assert_eq!(
+            store.external_mmap_provenance(weight).unwrap().0,
+            source.mapping().identity()
+        );
+        assert!(store.retained_bytes(weight).is_some());
+    }
+    assert_eq!(
+        store.weights.len(),
+        2,
+        "nested ValueIds must not overwrite root initializer inventory"
+    );
+    let matrix = store.named_initializer("matrix").unwrap();
+    assert_eq!(
+        store.bytes(matrix.weight()).unwrap(),
+        (1..=6)
+            .flat_map(|n| (n as f32).to_le_bytes())
+            .collect::<Vec<_>>()
+    );
+    drop(source);
+    assert_eq!(
+        store.bytes(matrix.weight()).unwrap().len(),
+        24,
+        "store keeps original backing after source handle drops"
+    );
+}
+
+#[test]
+fn typed_graph_keyed_weights_refuse_wrong_shape_dtype_missing_and_duplicate_then_retry() {
+    use onnx_runtime_ir::DataType;
+    use onnx_runtime_loader::bind_graph_keyed_weights;
+    let dir = directory("typed_keyed_refusal_retry");
+    let (path, _) = gguf(&dir, "weights.gguf", 32);
+    for graph in [
+        typed_keyed_graph("matrix", DataType::Float32, &[3, 2]),
+        typed_keyed_graph("matrix", DataType::Uint8, &[24]),
+        typed_keyed_graph("absent", DataType::Float32, &[2, 3]),
+    ] {
+        assert!(
+            bind_graph_keyed_weights(
+                graph,
+                &[KeyedWeightFile::gguf(&path)],
+                None,
+                &Default::default()
+            )
+            .is_err()
+        );
+    }
+    let graph = typed_keyed_graph("matrix", DataType::Float32, &[2, 3]);
+    let error = bind_graph_keyed_weights(
+        graph.clone(),
+        &[KeyedWeightFile::gguf(&path), KeyedWeightFile::gguf(&path)],
+        None,
+        &Default::default(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("more than one"), "{error}");
+    let (graph, store) = bind_graph_keyed_weights(
+        graph,
+        &[KeyedWeightFile::gguf(&path)],
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .bytes(graph.initializers.values().next().unwrap())
+            .unwrap()
+            .len(),
+        24
+    );
+}
+
+#[test]
+fn typed_graph_keyed_weights_refuse_unused_rename_invalid_range_and_nested_conflict() {
+    use onnx_runtime_ir::{DataType, WeightRef};
+    use onnx_runtime_loader::bind_graph_keyed_weights;
+    let dir = directory("typed_keyed_inventory_refusal");
+    let (path, _) = gguf(&dir, "weights.gguf", 32);
+    let empty = onnx_runtime_ir::Graph::new();
+    let error = bind_graph_keyed_weights(
+        empty,
+        &[KeyedWeightFile::gguf(&path).rename("matrix", "unused")],
+        None,
+        &Default::default(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("unused"), "{error}");
+    let mut graph = typed_keyed_graph("matrix", DataType::Float32, &[2, 3]);
+    let id = *graph.initializers.keys().next().unwrap();
+    graph.initializers.insert(
+        id,
+        WeightRef::External {
+            path: path.clone(),
+            offset: usize::MAX,
+            length: 24,
+            dtype: DataType::Float32,
+            dims: vec![2, 3],
+        },
+    );
+    let error = bind_graph_keyed_weights(
+        graph,
+        &[KeyedWeightFile::gguf(&path)],
+        None,
+        &Default::default(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("external window"), "{error}");
+    let mut graph = typed_keyed_graph("matrix", DataType::Float32, &[2, 3]);
+    graph.subgraphs.insert(
+        (onnx_runtime_ir::NodeId(0), "nested".into()),
+        typed_keyed_graph("matrix", DataType::Float32, &[3, 2]),
+    );
+    let error = bind_graph_keyed_weights(
+        graph,
+        &[KeyedWeightFile::gguf(&path)],
+        None,
+        &Default::default(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("lexical graph"), "{error}");
+}
+
+#[test]
+fn typed_graph_keyed_weights_preserve_coarse_depth_and_inline_limits_and_explicit_rename_errors() {
+    use onnx_runtime_ir::{DataType, TensorData, WeightRef};
+    use onnx_runtime_loader::{OnnxLoadLimits, bind_graph_keyed_weights};
+    let dir = directory("typed_keyed_coarse_limits");
+    let (path, _) = gguf(&dir, "weights.gguf", 32);
+    let graph = typed_keyed_graph("matrix", DataType::Float32, &[2, 3]);
+    let error = bind_graph_keyed_weights(
+        graph.clone(),
+        &[
+            KeyedWeightFile::gguf(&path).rename("matrix", "matrix"),
+            KeyedWeightFile::gguf(&path).rename("matrix", "matrix"),
+        ],
+        None,
+        &Default::default(),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("mapped more than once"),
+        "{error}"
+    );
+    let mut inline = graph.clone();
+    let id = inline.create_named_value(
+        "small",
+        DataType::Float32,
+        onnx_runtime_ir::static_shape([1]),
+    );
+    inline.set_initializer(
+        id,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Float32, vec![1], 1f32.to_le_bytes().to_vec()).into(),
+        ),
+    );
+    let limits = OnnxLoadLimits {
+        inline_tensor_bytes: std::num::NonZeroUsize::new(3).unwrap(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        bind_graph_keyed_weights(
+            inline.clone(),
+            &[KeyedWeightFile::gguf(&path)],
+            None,
+            &limits
+        ),
+        Err(onnx_runtime_loader::LoaderError::LoadLimit {
+            limit: "inline_tensor_bytes",
+            ..
+        })
+    ));
+    let (_, store) = bind_graph_keyed_weights(
+        inline,
+        &[KeyedWeightFile::gguf(&path)],
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        store.named_initializer("small").unwrap().weight().dims(),
+        [1]
+    );
+    let mut nested = graph.clone();
+    let mut middle = graph.clone();
+    middle
+        .subgraphs
+        .insert((onnx_runtime_ir::NodeId(0), "inner".into()), graph);
+    nested
+        .subgraphs
+        .insert((onnx_runtime_ir::NodeId(0), "middle".into()), middle);
+    let limits = OnnxLoadLimits {
+        nesting_depth: std::num::NonZeroUsize::new(1).unwrap(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        bind_graph_keyed_weights(nested, &[KeyedWeightFile::gguf(&path)], None, &limits),
+        Err(onnx_runtime_loader::LoaderError::LoadLimit {
+            limit: "nesting_depth",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn typed_graph_keyed_weights_refuse_foreign_mapping_policy_and_retry_original_source() {
+    use onnx_runtime_ir::DataType;
+    use onnx_runtime_loader::{OpenedWeightSource, bind_graph_keyed_weights};
+    let dir = directory("typed_keyed_foreign_authority");
+    let (path, _) = gguf(&dir, "weights.gguf", 32);
+    let policy = std::sync::Arc::new(TypedGraphMappingPolicy::default());
+    let foreign = std::sync::Arc::new(TypedGraphMappingPolicy::default());
+    let opened =
+        OpenedWeightSource::open_confined(&dir, "weights.gguf", "typed mapping retry").unwrap();
+    let source = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
+    let error = bind_graph_keyed_weights(
+        typed_keyed_graph("matrix", DataType::Float32, &[2, 3]),
+        &[KeyedWeightFile::gguf_source(source.clone())],
+        Some(foreign.clone()),
+        &Default::default(),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("another mapping admission"),
+        "{error}"
+    );
+    assert_eq!(foreign.maps.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let (graph, store) = bind_graph_keyed_weights(
+        typed_keyed_graph("matrix", DataType::Float32, &[2, 3]),
+        &[KeyedWeightFile::gguf_source(source.clone())],
+        Some(policy.clone()),
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(policy.maps.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        store
+            .external_mmap_provenance(graph.initializers.values().next().unwrap())
+            .unwrap()
+            .0,
+        source.mapping().identity()
+    );
+    assert!(path.exists());
+}

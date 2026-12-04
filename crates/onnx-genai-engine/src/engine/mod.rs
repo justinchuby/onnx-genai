@@ -78,7 +78,6 @@ pub use import_policy::{GgufImportPolicy, ImportedKvStorage};
 pub(crate) mod prepared_import;
 pub use prepared_import::PreparedModel;
 #[cfg(feature = "native-backend")]
-mod import_cache;
 pub(crate) mod memory_plan;
 mod memory_strategy;
 mod metadata;

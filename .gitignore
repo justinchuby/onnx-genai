@@ -1,5 +1,8 @@
 /target
 models/
+# Shared model graph builders are source, not downloaded model assets.
+!crates/onnx-genai-mobius/src/models/
+!crates/onnx-genai-mobius/src/models/**
 *.onnx
 # Fixture models are stored as git-friendly ONNX protobuf TextFormat
 # (`*.onnx.textproto`), which is not matched by the `*.onnx` ignore above and is

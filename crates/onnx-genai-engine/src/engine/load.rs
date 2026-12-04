@@ -815,9 +815,7 @@ impl Engine {
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<Self> {
-        if let Err(cause) = prepared.validate_authority(&config, authority_provider.as_ref()) {
-            return Err(prepared.failed_load(cause));
-        }
+        prepared.validate_authority(&config, authority_provider.as_ref())?;
         #[cfg(feature = "native-backend")]
         let config = {
             let mut config = config;
@@ -826,9 +824,7 @@ impl Engine {
             }
             config
         };
-        if let Err(cause) = prepared.checkpoint(crate::ModelLoadPhase::LoadSession) {
-            return Err(prepared.failed_load(cause));
-        }
+        prepared.checkpoint(crate::ModelLoadPhase::LoadSession)?;
         let selection = package_selection_from_session_options(
             &session_options,
             config.package_variant.as_deref(),
@@ -836,15 +832,12 @@ impl Engine {
         let interpreted = if prepared.is_imported() {
             false
         } else {
-            match Self::decode_core_covers_declared_workflow(
+            !Self::decode_core_covers_declared_workflow(
                 prepared.original_source(),
                 config.decode_backend,
                 &selection,
                 &config.onnx_load_limits,
-            ) {
-                Ok(covered) => !covered,
-                Err(cause) => return Err(prepared.failed_load(cause)),
-            }
+            )?
         };
         // Keep the large Engine result in this frame. An enclosing fallible
         // closure otherwise retains another set of Engine return-value slots
@@ -871,12 +864,12 @@ impl Engine {
                     // Session consumers must retire before the final source /
                     // cache owner can report a failed cleanup or release Disk.
                     drop(engine);
-                    return Err(prepared.failed_load(cause));
+                    return Err(cause);
                 }
                 engine._prepared_model = Some(prepared);
                 Ok(engine)
             }
-            Err(cause) => Err(prepared.failed_load(cause)),
+            Err(cause) => Err(cause),
         }
     }
 
@@ -890,8 +883,7 @@ impl Engine {
         session_options.onnx_load_limits = config.onnx_load_limits;
         let model_directory = prepared.model_directory().clone();
         let operator_vram_limit = config.limits.vram_limit;
-        let metadata_hints =
-            load_model_metadata_hints(&model_directory.model_path, &config.onnx_load_limits)?;
+        let metadata_hints = prepared.metadata_hints(&config.onnx_load_limits)?;
         report_metadata_hint_warnings(&metadata_hints);
         if metadata_hints.has_errors() {
             anyhow::bail!(
@@ -925,12 +917,16 @@ impl Engine {
         };
         let decode_backend = {
             let _span = onnx_genai_ort::prof_span!("engine.resolve_decode_backend");
-            resolve_decode_backend(
-                &model_directory.model_path,
-                config.decode_backend,
-                !metadata.graph_weights.is_empty(),
-                &config.onnx_load_limits,
-            )?
+            if prepared.is_imported() {
+                EngineDecodeBackend::Native
+            } else {
+                resolve_decode_backend(
+                    &model_directory.model_path,
+                    config.decode_backend,
+                    !metadata.graph_weights.is_empty(),
+                    &config.onnx_load_limits,
+                )?
+            }
         };
         anyhow::ensure!(
             config.startup_lora.is_empty() || decode_backend == EngineDecodeBackend::Native,
@@ -971,6 +967,8 @@ impl Engine {
                 );
                 return if startup_lora {
                     result.context("load explicit startup LoRA files on the proved Native CPU decoder; repair the named source/target or memory policy before retrying")
+                } else if prepared.is_imported() {
+                    result.context("load the admitted direct GGUF product on Native CPU; repair the named graph contract, source tensor or Native resource limit rather than selecting ORT, which does not execute this product")
                 } else {
                     augment_backend_error(result, EngineDecodeBackend::Native)
                 };
@@ -1340,11 +1338,13 @@ impl Engine {
         // `derive_fallback_io`: a declared `io` block always wins, and pure-dense
         // decoders (no recurrent state pairs) yield no derived spec and keep their
         // existing load path unchanged. See #384 and the qwen3.5-27B enablement.
-        maybe_fill_hybrid_io_from_graph(
-            &mut metadata,
-            &model_directory.model_path,
-            &config.onnx_load_limits,
-        )?;
+        if !prepared.is_imported() {
+            maybe_fill_hybrid_io_from_graph(
+                &mut metadata,
+                &model_directory.model_path,
+                &config.onnx_load_limits,
+            )?;
+        }
         anyhow::ensure!(
             config.startup_lora.is_empty()
                 || native_device == crate::native_decode::NativeDecodeDevice::Cpu,
@@ -1375,8 +1375,11 @@ impl Engine {
         let tokenizer = prepared
             .tokenizer()
             .context("load the shared prepared Native tokenizer")?;
-        let fim_config =
-            load_fim_config_from_model_dir(&model_directory.root, &metadata, &tokenizer)?;
+        let fim_config = if prepared.is_imported() {
+            crate::processors::fim_config_from_metadata(&metadata, &tokenizer)?
+        } else {
+            load_fim_config_from_model_dir(&model_directory.root, &metadata, &tokenizer)?
+        };
         let kv_model = {
             let _span = onnx_genai_ort::prof_span!("engine.native_kv_model_info");
             let decoder_abi = metadata.decoder_io();
@@ -1386,15 +1389,11 @@ impl Engine {
             let kv_outputs = decoder_abi
                 .and_then(|io| io.kv_outputs.clone())
                 .unwrap_or_default();
-            let graph_io = onnx_genai_ort::graph_io_from_model_path_for_kv_pairs(
-                &model_directory.model_path,
-                &kv_inputs,
-                &kv_outputs,
-                &config.onnx_load_limits,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!("Failed to read native decoder graph I/O for KV geometry: {e}")
-            })?;
+            let graph_io = prepared
+                .native_graph_io(&kv_inputs, &kv_outputs, &config.onnx_load_limits)
+                .map_err(|e| {
+                    anyhow::anyhow!("Failed to read native decoder graph I/O for KV geometry: {e}")
+                })?;
             infer_kv_model_info(
                 &graph_io,
                 decoder_abi,
@@ -1452,11 +1451,7 @@ impl Engine {
             // The original admitted file already includes every keyed region.
             // The ordinary ONNX estimator adds declared external lengths, so
             // adding that estimate would count GGUF payload storage twice.
-            Some(imported) => std::fs::metadata(&model_directory.model_path)
-                .context("measure actual prepared ONNX graph storage")?
-                .len()
-                .checked_add(imported.source.source().length())
-                .context("prepared graph plus physical GGUF storage size overflow")?,
+            Some(imported) => imported.source.source().length(),
             None => {
                 device_weight_package_bytes(&model_directory.model_path, &config.onnx_load_limits)?
             }
@@ -1464,12 +1459,20 @@ impl Engine {
         let cpu_planning = fixed_mapping_admission
             .as_ref()
             .map(|admission| {
-                super::fixed_weights::CpuPlanningGraph::load(
-                    &model_directory.model_path,
-                    keyed_weight_files,
-                    Arc::clone(admission),
-                    &config.onnx_load_limits,
-                )
+                match prepared.import() {
+                    Some(imported) => super::fixed_weights::CpuPlanningGraph::from_keyed_graph(
+                        imported.graph.clone(),
+                        keyed_weight_files,
+                        Arc::clone(admission),
+                        &config.onnx_load_limits,
+                    ),
+                    None => super::fixed_weights::CpuPlanningGraph::load(
+                        &model_directory.model_path,
+                        keyed_weight_files,
+                        Arc::clone(admission),
+                        &config.onnx_load_limits,
+                    ),
+                }
                 .context("load Native CPU planning graph with pre-admitted external Host backing")
             })
             .transpose()?;
@@ -1749,7 +1752,7 @@ impl Engine {
         let native_session = {
             let _span = onnx_genai_ort::prof_span!("engine.native_session_load");
             crate::native_decode::NativeDecodeSession::load_with_resources(
-                &model_directory.model_path,
+                prepared.native_source(),
                 native_device.clone(),
                 crate::native_decode::NativeDecodeLoadOptions {
                     onnx_load_limits: &config.onnx_load_limits,

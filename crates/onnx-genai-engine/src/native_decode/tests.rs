@@ -7143,7 +7143,7 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
     )?;
     let io = tiny_decoder_io();
     let mut decoder = NativeDecodeSession::load_with_resources(
-        &path,
+        crate::native_decode::NativeDecodeModelSource::File((path).to_path_buf()),
         NativeDecodeDevice::Cpu,
         NativeDecodeLoadOptions {
             onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),

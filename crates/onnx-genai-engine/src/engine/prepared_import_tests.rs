@@ -1,12 +1,12 @@
 use super::*;
-use crate::{GgufImportPolicy, ImportedKvStorage};
+use crate::ImportedKvStorage;
 use onnx_genai_scheduler::{ResourceLimit, ResourceLimits};
 use onnx_runtime_ir::DataType;
 use serde_json::Value;
 mod oracle {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/gguf_decoder_oracle.rs"
+        "/../onnx-genai-mobius/tests/support/gguf_decoder_oracle.rs"
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -18,22 +18,18 @@ mod oracle {
     ));
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/gguf_decoder_q4_source.rs"
+        "/../onnx-genai-mobius/tests/support/gguf_decoder_q4_source.rs"
     ));
 }
 
-fn config(cache: &Path) -> EngineConfig {
+fn config() -> EngineConfig {
     EngineConfig {
         decode_backend: EngineDecodeBackend::Native,
         native_device: Some(crate::NativeDecodeDevice::Cpu),
         limits: ResourceLimits {
             vram_limit: ResourceLimit::Bytes(128 * 1024 * 1024),
             host_ram_limit: ResourceLimit::Bytes(256 * 1024 * 1024),
-            disk_spill_limit: Some(ResourceLimit::Bytes(32 * 1024 * 1024)),
-        },
-        gguf_import: GgufImportPolicy {
-            cache_root: cache.to_path_buf(),
-            ..Default::default()
+            disk_spill_limit: None,
         },
         ..Default::default()
     }
@@ -128,11 +124,11 @@ fn bare_gguf_engine_frontdoor_matches_scalar_logits_full_and_incremental_kv() {
     ] {
         let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
         let root = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
+
         let path = root.path().join("no-extension-model");
         let original = fixture.bare_container();
         std::fs::write(&path, &original).unwrap();
-        let mut policy = config(cache.path());
+        let mut policy = config();
         policy.gguf_import.kv_storage = storage;
         let mut engine = Engine::from_dir(&path, policy).unwrap();
         let tokenizer = engine
@@ -186,23 +182,18 @@ fn bare_gguf_engine_frontdoor_matches_scalar_logits_full_and_incremental_kv() {
 }
 
 #[test]
-fn bare_gguf_disk_disabled_ort_header_and_host_refusals_allow_corrected_retry() {
+fn bare_gguf_without_disk_supports_real_loading_and_resource_refusals_allow_corrected_retry() {
     let root = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+
     let path = root.path().join("model.gguf");
     std::fs::write(
         &path,
         oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
     )
     .unwrap();
-    let good = config(cache.path());
-    let mut bad = good.clone();
-    bad.limits.disk_spill_limit = None;
-    let error = Engine::from_dir(&path, bad).err().unwrap();
-    assert!(
-        format!("{error:#}").contains("--disk-spill-limit"),
-        "{error:#}"
-    );
+    let good = config();
+    assert!(good.limits.disk_spill_limit.is_none());
+    Engine::from_dir(&path, good.clone()).unwrap();
     let mut bad = good.clone();
     bad.decode_backend = EngineDecodeBackend::Ort;
     let error = Engine::from_dir(&path, bad).err().unwrap();
@@ -217,25 +208,23 @@ fn bare_gguf_disk_disabled_ort_header_and_host_refusals_allow_corrected_retry() 
 }
 
 #[test]
-fn bare_gguf_cancelled_hash_render_and_cache_publication_never_publish_and_retry() {
+fn bare_gguf_cancelled_hash_build_metadata_and_session_never_publish_and_retry() {
     for phase in [
         ModelLoadPhase::HashSource,
-        ModelLoadPhase::RenderGraph,
+        ModelLoadPhase::BuildGraph,
         ModelLoadPhase::ParseMetadata,
-        ModelLoadPhase::BeforeCacheRename,
-        ModelLoadPhase::AfterCacheRename,
         ModelLoadPhase::LoadSession,
         ModelLoadPhase::PublishModel,
     ] {
         let root = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
+
         let path = root.path().join("model.gguf");
         std::fs::write(
             &path,
             oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
         )
         .unwrap();
-        let config = config(cache.path());
+        let config = config();
         let control = ModelLoadControl::uncancelled();
         let cancel = control.clone();
         let control = control.with_phase_observer(Arc::new(move |current| {
@@ -257,13 +246,14 @@ fn bare_gguf_cancelled_hash_render_and_cache_publication_never_publish_and_retry
 }
 
 #[test]
-fn bare_gguf_pinned_source_identity_changed_payload_and_poisoned_cache_are_distinct() {
+fn bare_gguf_pinned_original_source_survives_path_replacement_and_changed_payload_has_new_identity()
+{
     let source = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+
     let path = source.path().join("source.gguf");
     let original = oracle::Fixture::new(12, vec![2, 4, 6]);
     std::fs::write(&path, original.bare_container()).unwrap();
-    let policy = config(cache.path());
+    let policy = config();
     let prepared =
         Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())
             .unwrap();
@@ -306,10 +296,19 @@ fn bare_gguf_pinned_source_identity_changed_payload_and_poisoned_cache_are_disti
         prepared.import().unwrap().identity,
         fresh.import().unwrap().identity
     );
-    let graph = fresh.model_directory().model_path.clone();
-    std::fs::write(&graph, b"poison").unwrap();
-    let error = Engine::from_prepared(fresh, policy).err().unwrap();
-    assert!(format!("{error:#}").contains("cache member"), "{error:#}");
+    let mut fresh_engine = Engine::from_prepared(fresh, policy).unwrap();
+    let expected = changed.reference(&[1, 3, 2], 1.0, 1);
+    let logits = fresh_engine
+        .native_decode_session_mut()
+        .unwrap()
+        .decode(&[1, 3, 2], 0)
+        .unwrap();
+    near(
+        &logits.iter().flatten().copied().collect::<Vec<_>>(),
+        &expected["logits"],
+        "fresh changed source executes its actual new payload",
+    );
+    assert_eq!(std::fs::read_dir(source.path()).unwrap().count(), 1);
 }
 
 #[cfg(unix)]
@@ -323,13 +322,13 @@ fn bare_gguf_readonly_source_needs_no_source_directory_writes() {
         }
     }
     let source = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+
     let path = source.path().join("physical-模型-container");
     let bytes = oracle::Fixture::new(12, vec![2, 4, 6]).bare_container();
     std::fs::write(&path, &bytes).unwrap();
     std::fs::set_permissions(source.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
     let _restore = Restore(source.path().to_path_buf());
-    let engine = Engine::from_dir(&path, config(cache.path())).unwrap();
+    let engine = Engine::from_dir(&path, config()).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     assert_eq!(std::fs::read_dir(source.path()).unwrap().count(), 1);
     drop(engine);
@@ -343,7 +342,7 @@ struct SharedImportAuthority {
 impl SharedImportAuthority {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            host: crate::HostMemoryAuthority::new(256 * 1024 * 1024, 32 * 1024 * 1024),
+            host: crate::HostMemoryAuthority::new(256 * 1024 * 1024, 0),
             device: crate::DeviceMemoryAuthority::new(
                 crate::DeviceCompatibilityDomain::Host,
                 128 * 1024 * 1024,
@@ -385,20 +384,17 @@ impl crate::MemoryAuthorityProvider for SharedImportAuthority {
     }
 }
 #[test]
-fn bare_gguf_concurrent_identical_import_shares_cache_disk_owner_and_releases_last_owner() {
+fn bare_gguf_concurrent_in_memory_preparation_uses_no_disk_and_keeps_real_sources() {
     use onnx_runtime_memory_api::Tier;
     use onnx_runtime_memory_governor::MemoryGovernor;
     let source = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
     let path = source.path().join("model.gguf");
-    std::fs::write(
-        &path,
-        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
-    )
-    .unwrap();
+    let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
+    let bytes = fixture.bare_container();
+    std::fs::write(&path, &bytes).unwrap();
     let authority = SharedImportAuthority::new();
     let provider: Arc<dyn crate::MemoryAuthorityProvider> = authority.clone();
-    let policy = config(cache.path());
+    let policy = config();
     let mut threads = Vec::new();
     for _ in 0..2 {
         let path = path.clone();
@@ -414,48 +410,52 @@ fn bare_gguf_concurrent_identical_import_shares_cache_disk_owner_and_releases_la
             .unwrap()
         }));
     }
-    let mut models = threads
+    let models = threads
         .into_iter()
         .map(|thread| thread.join().unwrap())
         .collect::<Vec<_>>();
-    assert!(Arc::ptr_eq(
-        &models[0].import().unwrap()._cache,
-        &models[1].import().unwrap()._cache
-    ));
-    let root = models[0].model_directory().root.clone();
-    let bytes = std::fs::metadata(root.join("decoder.onnx")).unwrap().len()
-        + std::fs::metadata(root.join("inference_metadata.json"))
-            .unwrap()
-            .len();
-    assert_eq!(authority.host.governor().used(Tier::Disk), bytes);
-    drop(models.pop());
-    assert!(root.exists());
-    assert_eq!(authority.host.governor().used(Tier::Disk), bytes);
-    drop(models);
-    assert!(!root.exists());
     assert_eq!(
-        authority.manager.snapshot().unwrap().process_used,
-        [0, 0, 0]
+        models[0].import().unwrap().identity,
+        models[1].import().unwrap().identity
     );
+    assert_eq!(
+        models[0].import().unwrap().source.digest(),
+        models[1].import().unwrap().source.digest()
+    );
+    assert_eq!(authority.host.governor().used(Tier::Disk), 0);
+    for prepared in models {
+        let mut engine = Engine::from_prepared_with_memory_authority_provider(
+            prepared,
+            policy.clone(),
+            provider.clone(),
+        )
+        .unwrap();
+        let logits = engine
+            .native_decode_session_mut()
+            .unwrap()
+            .decode(&[1, 3, 2], 0)
+            .unwrap();
+        near(
+            &logits.iter().flatten().copied().collect::<Vec<_>>(),
+            &fixture.reference(&[1, 3, 2], 1.0, 1)["logits"],
+            "independent prepared source executes its real mapping",
+        );
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(std::fs::read_dir(source.path()).unwrap().count(), 1);
+    assert_eq!(authority.host.governor().used(Tier::Disk), 0);
 }
 
-#[cfg(unix)]
 #[test]
-fn bare_gguf_failed_cache_cleanup_retains_real_disk_owner_until_corrected_retry() {
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::MemoryGovernor;
-    use std::os::unix::fs::PermissionsExt;
+fn bare_gguf_prepared_foreign_authority_refuses_then_original_authority_retries() {
     let source = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
     let path = source.path().join("model.gguf");
-    std::fs::write(
-        &path,
-        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
-    )
-    .unwrap();
+    let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
+    std::fs::write(&path, fixture.bare_container()).unwrap();
     let authority = SharedImportAuthority::new();
-    let provider: Arc<dyn crate::MemoryAuthorityProvider> = authority.clone();
-    let policy = config(cache.path());
+    let provider: Arc<dyn crate::MemoryAuthorityProvider> = authority;
+    let foreign: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
+    let policy = config();
     let prepared = Engine::prepare_model_source(
         &path,
         &policy,
@@ -463,40 +463,30 @@ fn bare_gguf_failed_cache_cleanup_retains_real_disk_owner_until_corrected_retry(
         ModelLoadControl::uncancelled(),
     )
     .unwrap();
-    let root = prepared.model_directory().root.clone();
-    let bytes = authority.host.governor().used(Tier::Disk);
-    assert!(bytes > 0);
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let mut refused = policy.clone();
-    refused.limits.vram_limit = ResourceLimit::Bytes(1);
-    let error =
-        Engine::from_prepared_with_memory_authority_provider(prepared, refused, provider.clone())
-            .err()
-            .unwrap();
-    assert!(
-        format!("{error:#}").contains("quarantined"),
-        "cleanup must report its retained actual Disk owner and preserve the original failure: {error:#}"
-    );
-    assert!(root.join("decoder.onnx").exists());
-    assert_eq!(
-        authority.host.governor().used(Tier::Disk),
-        bytes,
-        "a real failed filesystem cleanup cannot refund retained cache backing"
-    );
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let retry = Engine::prepare_model_source(
-        &path,
-        &policy,
-        Some(provider),
-        ModelLoadControl::uncancelled(),
+    let error = Engine::from_prepared_with_memory_authority_provider(
+        prepared.clone(),
+        policy.clone(),
+        foreign,
     )
+    .err()
     .unwrap();
-    drop(retry);
-    assert_eq!(
-        authority.manager.snapshot().unwrap().process_used,
-        [0, 0, 0]
+    assert!(
+        format!("{error:#}").contains("different Host/process authority"),
+        "{error:#}"
     );
-    assert_eq!(authority.host.governor().used(Tier::Disk), 0);
+    let mut engine =
+        Engine::from_prepared_with_memory_authority_provider(prepared, policy, provider).unwrap();
+    let logits = engine
+        .native_decode_session_mut()
+        .unwrap()
+        .decode(&[1, 3, 2], 0)
+        .unwrap();
+    near(
+        &logits.iter().flatten().copied().collect::<Vec<_>>(),
+        &fixture.reference(&[1, 3, 2], 1.0, 1)["logits"],
+        "same real authority healthy retry",
+    );
+    assert_eq!(std::fs::read_dir(source.path()).unwrap().count(), 1);
 }
 
 #[test]
@@ -508,10 +498,10 @@ fn bare_gguf_packed_q4_engine_frontdoor_matches_authored_scalar_levels_and_kv() 
         let mut fixture = oracle::Fixture::new(32, vec![2, 4, 8]);
         fixture.pack_q4_0_weights();
         let source = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
+
         let path = source.path().join("packed.gguf");
         std::fs::write(&path, fixture.bare_container()).unwrap();
-        let mut policy = config(cache.path());
+        let mut policy = config();
         policy.gguf_import.kv_storage = storage;
         let mut engine = Engine::from_dir(&path, policy).unwrap();
         let expected = fixture.reference(&[1, 3, 2], 1.0, dtype.to_onnx());
@@ -553,10 +543,10 @@ fn bare_gguf_packed_q4_engine_frontdoor_matches_authored_scalar_levels_and_kv() 
 fn bare_gguf_raw_scored_vocabulary_runs_same_source_native_decoder_and_token_events() {
     let fixture = oracle::Fixture::with_vocab(12, vec![2, 4, 6], 259);
     let source = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+
     let path = source.path().join("raw-vocabulary-container");
     std::fs::write(&path, fixture.bare_raw_vocabulary_container()).unwrap();
-    let mut engine = Engine::from_dir(&path, config(cache.path())).unwrap();
+    let mut engine = Engine::from_dir(&path, config()).unwrap();
     let tokenizer = engine
         ._prepared_model
         .as_ref()
@@ -597,10 +587,10 @@ fn bare_gguf_input_only_token_id_uses_embedding_capacity_not_output_width() {
     output.2[0] = 258;
     output.3 = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let source = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+
     let path = source.path().join("input-only.gguf");
     std::fs::write(&path, fixture.bare_raw_vocabulary_container()).unwrap();
-    let mut engine = Engine::from_dir(&path, config(cache.path())).unwrap();
+    let mut engine = Engine::from_dir(&path, config()).unwrap();
     let tokenizer = engine
         ._prepared_model
         .as_ref()
@@ -631,55 +621,46 @@ fn bare_gguf_input_only_token_id_uses_embedding_capacity_not_output_width() {
 
 #[cfg(unix)]
 #[test]
-fn bare_gguf_cache_namespace_replacement_cannot_delete_unowned_files_or_refund_old_backing() {
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::MemoryGovernor;
+fn bare_gguf_changed_source_is_refused_before_execution_and_fresh_retry_is_healthy() {
+    use std::io::Write;
     let source = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
     let path = source.path().join("model.gguf");
-    std::fs::write(
-        &path,
-        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
-    )
-    .unwrap();
-    let authority = SharedImportAuthority::new();
-    let provider: Arc<dyn crate::MemoryAuthorityProvider> = authority.clone();
-    let policy = config(cache.path());
-    let prepared = Engine::prepare_model_source(
-        &path,
-        &policy,
-        Some(provider.clone()),
-        ModelLoadControl::uncancelled(),
-    )
-    .unwrap();
-    let root = prepared.model_directory().root.clone();
-    let moved = root.with_file_name("moved-original-cache");
-    let bytes = authority.host.governor().used(Tier::Disk);
-    std::fs::rename(&root, &moved).unwrap();
-    std::fs::create_dir(&root).unwrap();
-    std::fs::write(root.join("unowned.txt"), b"keep this unrelated file").unwrap();
-    drop(prepared);
-    assert_eq!(
-        std::fs::read(root.join("unowned.txt")).unwrap(),
-        b"keep this unrelated file"
+    let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
+    let bytes = fixture.bare_container();
+    std::fs::write(&path, &bytes).unwrap();
+    let policy = config();
+    let prepared =
+        Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())
+            .unwrap();
+    // Appending keeps every original mapped byte readable while making the
+    // actual opened-source extent witness invalid; no generated file is involved.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(&[0])
+        .unwrap();
+    let error = Engine::from_prepared(prepared, policy.clone())
+        .err()
+        .unwrap();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("source") && (message.contains("changed") || message.contains("length")),
+        "{message}"
     );
-    assert!(moved.join("decoder.onnx").exists());
-    assert_eq!(authority.host.governor().used(Tier::Disk), bytes);
-    std::fs::remove_file(root.join("unowned.txt")).unwrap();
-    std::fs::remove_dir(&root).unwrap();
-    std::fs::rename(&moved, &root).unwrap();
-    let retry = Engine::prepare_model_source(
-        &path,
-        &policy,
-        Some(provider),
-        ModelLoadControl::uncancelled(),
-    )
-    .unwrap();
-    drop(retry);
-    assert_eq!(
-        authority.manager.snapshot().unwrap().process_used,
-        [0, 0, 0]
+    std::fs::write(&path, &bytes).unwrap();
+    let mut retry = Engine::from_dir(&path, policy).unwrap();
+    let logits = retry
+        .native_decode_session_mut()
+        .unwrap()
+        .decode(&[1, 3, 2], 0)
+        .unwrap();
+    near(
+        &logits.iter().flatten().copied().collect::<Vec<_>>(),
+        &fixture.reference(&[1, 3, 2], 1.0, 1)["logits"],
+        "fresh source retry",
     );
+    assert_eq!(std::fs::read_dir(source.path()).unwrap().count(), 1);
 }
 
 #[test]
@@ -698,7 +679,7 @@ fn bare_gguf_geometry_rejects_boolean_and_floating_wire_facts_with_actual_field_
         ("llama.attention.layer_norm_rms_epsilon", 7, vec![1]),
     ] {
         let source = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
+
         let path = source.path().join("wrong-wire-type.gguf");
         let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
         std::fs::write(
@@ -706,7 +687,7 @@ fn bare_gguf_geometry_rejects_boolean_and_floating_wire_facts_with_actual_field_
             fixture.bare_container_overriding_fact(key, kind, value),
         )
         .unwrap();
-        let error = Engine::from_dir(&path, config(cache.path())).err().unwrap();
+        let error = Engine::from_dir(&path, config()).err().unwrap();
         assert!(format!("{error:#}").contains(key), "{key}: {error:#}");
     }
 }
@@ -731,14 +712,14 @@ fn bare_gguf_sparse_input_only_id_is_valid_even_above_tokenizer_entry_count() {
     let mut encoded = (tokenizer.len() as u64).to_le_bytes().to_vec();
     encoded.extend(tokenizer.as_bytes());
     let source = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+
     let path = source.path().join("sparse.gguf");
     std::fs::write(
         &path,
         fixture.bare_container_overriding_fact("tokenizer.huggingface.json", 8, encoded),
     )
     .unwrap();
-    let mut engine = Engine::from_dir(&path, config(cache.path())).unwrap();
+    let mut engine = Engine::from_dir(&path, config()).unwrap();
     let tokenizer = engine
         ._prepared_model
         .as_ref()
@@ -773,7 +754,7 @@ fn bare_gguf_sparse_input_only_id_is_valid_even_above_tokenizer_entry_count() {
 fn bare_gguf_non_utf8_physical_filename_does_not_become_logical_state_identity() {
     use std::os::unix::ffi::OsStringExt;
     let source = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+
     let path = source.path().join(std::ffi::OsString::from_vec(
         b"physical-\xff-container".to_vec(),
     ));
@@ -782,7 +763,7 @@ fn bare_gguf_non_utf8_physical_filename_does_not_become_logical_state_identity()
         oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
     )
     .unwrap();
-    let policy = config(cache.path());
+    let policy = config();
     let first = Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())
         .unwrap();
     let renamed = source.path().join("renamed-container");
@@ -805,10 +786,10 @@ fn bare_gguf_non_utf8_physical_filename_does_not_become_logical_state_identity()
 fn bare_gguf_default_native_device_resolves_cpu_and_preserves_logits() {
     let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
     let root = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+
     let path = root.path().join("auto-placement.gguf");
     std::fs::write(&path, fixture.bare_container()).unwrap();
-    let mut policy = config(cache.path());
+    let mut policy = config();
     policy.decode_backend = EngineConfig::default().decode_backend;
     policy.native_device = None;
     assert_eq!(policy.decode_backend, EngineDecodeBackend::Native);
@@ -849,10 +830,10 @@ fn bare_gguf_default_native_device_resolves_cpu_and_preserves_logits() {
 fn bare_gguf_prepared_auto_placement_is_frozen_and_rejects_explicit_device_change() {
     let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
     let root = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+
     let path = root.path().join("frozen-placement.gguf");
     std::fs::write(&path, fixture.bare_container()).unwrap();
-    let mut policy = config(cache.path());
+    let mut policy = config();
     policy.native_device = None;
     let session_options =
         SessionOptions::with_execution_provider(onnx_genai_ort::ep_selection("cpu"));
@@ -904,16 +885,16 @@ fn bare_gguf_prepared_auto_placement_is_frozen_and_rejects_explicit_device_chang
 }
 
 #[test]
-fn bare_gguf_explicit_accelerator_refuses_before_cache_admission_without_cpu_fallback() {
+fn bare_gguf_explicit_accelerator_refuses_before_source_admission_without_cpu_fallback() {
     let root = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
+
     let path = root.path().join("explicit-device.gguf");
     std::fs::write(
         &path,
         oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
     )
     .unwrap();
-    let mut policy = config(cache.path());
+    let mut policy = config();
     policy.native_device = Some(crate::NativeDecodeDevice::Cuda { index: Some(0) });
     let error = match Engine::from_dir_with_session_options(
         &path,
@@ -929,8 +910,107 @@ fn bare_gguf_explicit_accelerator_refuses_before_cache_admission_without_cpu_fal
         "{message}"
     );
     assert_eq!(
-        std::fs::read_dir(cache.path()).unwrap().count(),
-        0,
-        "unsupported placement is refused before creating an import cache"
+        std::fs::read_dir(root.path()).unwrap().count(),
+        1,
+        "unsupported placement leaves only the immutable original source"
     );
+}
+
+#[test]
+fn bare_gguf_primary_and_factory_worker_share_original_mapping_until_last_backing_drops() {
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("model.gguf");
+    let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
+    std::fs::write(&path, fixture.bare_container()).unwrap();
+    let provider: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
+    let policy = config();
+    let prepared = Engine::prepare_model_source(
+        &path,
+        &policy,
+        Some(provider.clone()),
+        ModelLoadControl::uncancelled(),
+    )
+    .unwrap();
+    // This clone owns the actual admitted map, not an invented identity witness.
+    let last_backing = prepared.import().unwrap().source.mapping().clone();
+    let original_id = last_backing.identity();
+    let original_ptr = last_backing.bytes().as_ptr();
+    let original_len = last_backing.bytes().len();
+    let admission = Arc::downgrade(last_backing.admission().unwrap());
+    let mut primary = Engine::from_prepared_with_memory_authority_provider(
+        prepared.clone(),
+        policy.clone(),
+        provider.clone(),
+    )
+    .unwrap();
+    let factory = primary
+        .native_cpu_worker_factory(path, policy, provider.clone())
+        .unwrap();
+    let mut worker = factory.build_worker().unwrap();
+    for engine in [&mut primary, &mut worker] {
+        let session = engine
+            .native_decode_session_mut()
+            .unwrap()
+            .inference_session();
+        let store = session.initializer_store();
+        let mappings: Vec<_> = store.retained_external_mappings().collect();
+        assert_eq!(mappings.len(), 1, "no independently mapped worker source");
+        assert_eq!(mappings[0].identity(), original_id);
+        assert_eq!(mappings[0].bytes().as_ptr(), original_ptr);
+        assert_eq!(mappings[0].bytes().len(), original_len);
+        let mut external_weights = 0;
+        for weight in store.weights.values() {
+            if let Some((mapping_id, offset, len)) = store.external_mmap_provenance(weight) {
+                external_weights += 1;
+                assert_eq!(mapping_id, original_id);
+                assert!(offset.checked_add(len).unwrap() <= original_len);
+            }
+        }
+        assert!(
+            external_weights > 0,
+            "actual initializers must bind the admitted map"
+        );
+    }
+    // The actual worker must remain executable after all front-door/factory and
+    // primary owners are gone; its own graph/store keep the original map alive.
+    drop(prepared);
+    drop(factory);
+    drop(primary);
+    let logits = worker
+        .native_decode_session_mut()
+        .unwrap()
+        .decode(&[1, 3, 2], 0)
+        .unwrap();
+    near(
+        &logits.iter().flatten().copied().collect::<Vec<_>>(),
+        &fixture.reference(&[1, 3, 2], 1.0, 1)["logits"],
+        "real factory worker after primary/prepared drop",
+    );
+    drop(logits);
+    drop(worker);
+    drop(provider);
+    assert!(
+        admission.upgrade().is_some(),
+        "last actual mapping retains its original admission owner"
+    );
+    assert_eq!(last_backing.bytes().as_ptr(), original_ptr);
+    drop(last_backing);
+    assert!(
+        admission.upgrade().is_none(),
+        "last backing drop releases its actual admission owner without a cycle"
+    );
+}
+
+#[test]
+fn bare_gguf_compiler_identity_normalizes_only_source_line_endings() {
+    use sha2::{Digest, Sha256};
+    let digest = |source: &[u8]| {
+        let mut hash = Sha256::new();
+        super::hash_compiler_source(&mut hash, "builder.rs", source);
+        <[u8; 32]>::from(hash.finalize())
+    };
+    assert_eq!(digest(b"one\ntwo\n"), digest(b"one\r\ntwo\r\n"));
+    assert_eq!(digest(b"\n\n"), digest(b"\r\n\r\n"));
+    assert_ne!(digest(b"one\rtwo"), digest(b"one\ntwo"));
+    assert_ne!(digest(b"one\ntwo"), digest(b"one\nthree"));
 }

@@ -1343,7 +1343,7 @@ fn ordinary_external_reference(
 
 /// Resolve nested graph initializers without putting graph-local ValueIds into
 /// the root weight map. Mappings are shared by path; descriptors stay in scope.
-fn validate_float6_tail(
+pub(crate) fn validate_float6_tail(
     dtype: DataType,
     dims: &[usize],
     bytes: &[u8],
