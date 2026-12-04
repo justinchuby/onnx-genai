@@ -627,6 +627,10 @@ pub const CORE_CONFORMANCE: &[(SchemaVersion, &str)] = &[
         crate::version::MTP_CONDITIONING_STATE_SCHEMA_VERSION,
         "Accepted-prefix MTP recurrence owning target_hidden_input declares exactly one conditioning.state owner and target_hidden_on_cold_or_reset initialization; cold/reset uses the matching-position target seed and aligned steps use actual carried output, while KV-only state cannot imply conditioning ownership. Typed validation and model/pipeline loaders enforce the v1.24 feature floor.",
     ),
+    (
+        crate::version::DECISION_SET_SCHEMA_VERSION,
+        "Decision v4 decision.set declares joint or packed question sets, independently tokenized recipe pieces, typed spans/roles, attention scopes, actual output-label groups and atomic results; generic workflow storage_policy private_host requires supported synchronous governed Host execution. Existing decision v1-v3 contracts retain their semantics.",
+    ),
 ];
 
 /// Look up a built-in extension by its exact declared identity and version.
