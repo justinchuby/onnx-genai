@@ -1,0 +1,1505 @@
+{
+  "scope": "original sourcepath to archive member; original JSON bytes unchanged. Payload omissions are explicit and prevent full runtime provenance replay elsewhere. Derived load summaries are filtered, not raw inventories.",
+  "original_files": {
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/00-sparse_retained-baseline/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/00-sparse_retained-baseline/process.log",
+      "sha256": "3d2501e5d139a198ad2edf72555aa2910da047b7c09a2b29aa9968d4d69e0dda",
+      "bytes": 73810
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/00-sparse_retained-baseline/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/00-sparse_retained-baseline/result.json",
+      "sha256": "61b8fb50007ae6bc8b561205cb3367462f434bd75f5d5c0aac554decc3118985",
+      "bytes": 23267
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/01-sparse_retained-candidate/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/01-sparse_retained-candidate/process.log",
+      "sha256": "63ed043c9f615dbae7397b24806c7d537c0f2430cb405aa9cec7375e66c1a251",
+      "bytes": 73811
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/01-sparse_retained-candidate/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/01-sparse_retained-candidate/result.json",
+      "sha256": "08dce98c2be2e2834f32c8b2fb3cbd8b722582555d7848cd5bb29843f2a39b6a",
+      "bytes": 23267
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/02-sparse_retained-candidate/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/02-sparse_retained-candidate/process.log",
+      "sha256": "f03489dff9241146fdef536112e07b5fde675504582e2f318fcb3a6fc6c3193f",
+      "bytes": 73811
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/02-sparse_retained-candidate/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/02-sparse_retained-candidate/result.json",
+      "sha256": "33d8fb3f7085e10c6e8e666bf875803ecce964d6a7426b5b68dd5a80bc4cdcae",
+      "bytes": 23266
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/03-sparse_retained-baseline/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/03-sparse_retained-baseline/process.log",
+      "sha256": "a12a43c1fb23214e9cee27c69225b04c87d923395f96ff856e0145681fadc9b0",
+      "bytes": 74518
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/03-sparse_retained-baseline/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/03-sparse_retained-baseline/result.json",
+      "sha256": "946fad951cac28e3d5b5e9ab10cec1305bff4fee83fab51ea8c75f7372905d87",
+      "bytes": 23269
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/04-fresh-baseline/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/04-fresh-baseline/process.log",
+      "sha256": "27a956468977e9ba34eb13854a50e0e655dd43548de703e322073e1f29c1966b",
+      "bytes": 74518
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/04-fresh-baseline/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/04-fresh-baseline/result.json",
+      "sha256": "9ee1ef85e73f24e9ef4cd8468ce5fa7dbef05bd102490a415832ad2bf49f0cf0",
+      "bytes": 20923
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/05-fresh-candidate/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/05-fresh-candidate/process.log",
+      "sha256": "ac1078a0166194f54fe3b6f2f431cd8f0ff6d63c8ce267ac31f8c8f09bb64f0b",
+      "bytes": 74519
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/05-fresh-candidate/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/05-fresh-candidate/result.json",
+      "sha256": "b6eaf212ebf363cf9277921e5888a5975e53b95f1557c8fcdb65fac045990167",
+      "bytes": 20924
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/06-dense_retained-baseline/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/06-dense_retained-baseline/process.log",
+      "sha256": "cb7b833ff5f873a8333c2be73a6858311040c2203588edfbf41c8d36b4f5b99b",
+      "bytes": 74518
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/06-dense_retained-baseline/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/06-dense_retained-baseline/result.json",
+      "sha256": "41e091b702f2b81a1cd7f6e972b85203787b55a1e09c5281811c2ea065ea1e4c",
+      "bytes": 23221
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/07-dense_retained-candidate/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/07-dense_retained-candidate/process.log",
+      "sha256": "099e0b2b82a46f514b662024b7123cd1a1959916395bbcd93693957cbb6e0036",
+      "bytes": 74519
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/07-dense_retained-candidate/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/07-dense_retained-candidate/result.json",
+      "sha256": "537cba48942d78a23612adf6a78583820a7c922c72cef375fef641f60994520b",
+      "bytes": 23221
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/08-cpu_retained-baseline/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/08-cpu_retained-baseline/process.log",
+      "sha256": "359785857ac78fc6e6ccff0e806b501840000d0894e60b9eff79ae751233ffff",
+      "bytes": 74518
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/08-cpu_retained-baseline/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/08-cpu_retained-baseline/result.json",
+      "sha256": "1ad47b9c2eaf188304ef3c704fa4180b4bb8e1caadee69e3614ac300a80e4e1e",
+      "bytes": 23264
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/09-cpu_retained-candidate/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/09-cpu_retained-candidate/process.log",
+      "sha256": "9ebc79e3da374b9951e963cf18cff0f69e29b33dd23a357cc097bbece18ebc75",
+      "bytes": 74519
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/09-cpu_retained-candidate/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/09-cpu_retained-candidate/result.json",
+      "sha256": "a16edd1646f780212668c677247384adbec674af295d673dbc5ece2401afad6b",
+      "bytes": 23264
+    },
+    "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/receipt.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/receipt.json",
+      "sha256": "60d75f16bcb5c6c656747457a02aa6a8dd70cf067aea7ebbb20dd00b09ef1673",
+      "bytes": 188827
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/00-sparse_retained-candidate/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/00-sparse_retained-candidate/process.log",
+      "sha256": "8402ed42d05bca813806ce2c3797c2ef562ce94a26eef78360a07b24dab2f487",
+      "bytes": 74519
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/00-sparse_retained-candidate/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/00-sparse_retained-candidate/result.json",
+      "sha256": "ff607885a782f784835fda5c8cb7217adec7168d9e3447dec753c7bd835e682a",
+      "bytes": 23268
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/01-sparse_retained-baseline/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/01-sparse_retained-baseline/process.log",
+      "sha256": "568821770fce320b48f3ad363b911dbe0d4ea43becdbc38f80f245693807783c",
+      "bytes": 74518
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/01-sparse_retained-baseline/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/01-sparse_retained-baseline/result.json",
+      "sha256": "ce9ca19037ef22f17762079c2a64ebd54a5dee265f217abbfa47ab2291444b02",
+      "bytes": 23269
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/02-sparse_retained-baseline/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/02-sparse_retained-baseline/process.log",
+      "sha256": "40aec2d259b539a31d61f92a4ae09375288e99d7da09ae13c3a58cd49fad1b32",
+      "bytes": 74518
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/02-sparse_retained-baseline/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/02-sparse_retained-baseline/result.json",
+      "sha256": "83b8f9d97a47d83aa561fd92588b039cb81eec811a09214ff194dd38bdb10e1b",
+      "bytes": 23268
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/03-sparse_retained-candidate/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/03-sparse_retained-candidate/process.log",
+      "sha256": "d82194069bbadc3d4b57c5184f6f35cb5977f57916d964828b66501cca7440a1",
+      "bytes": 74519
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/03-sparse_retained-candidate/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/03-sparse_retained-candidate/result.json",
+      "sha256": "099ddce0eb2712c42f90e01212855601781502a874c839ff813597cdaf86f8fb",
+      "bytes": 23269
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/04-fresh-candidate/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/04-fresh-candidate/process.log",
+      "sha256": "5385877e1eaafc20d42491a1b1ba9d1c6a8cc20d530ba80434b6c1bbedecf04c",
+      "bytes": 74519
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/04-fresh-candidate/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/04-fresh-candidate/result.json",
+      "sha256": "4126b145389fa96b5b26a080383c332962ad7ccbc0ce14444886811aea55baab",
+      "bytes": 20923
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/05-fresh-baseline/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/05-fresh-baseline/process.log",
+      "sha256": "5119cbd369604fcf93a9f5845facf1415e2ba39e368743b0985348e1d9d0f396",
+      "bytes": 74518
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/05-fresh-baseline/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/05-fresh-baseline/result.json",
+      "sha256": "c06d9b3cd9dfe1f16b7d578e47f0e0d21f522e8aae853913a8531500d5e4a526",
+      "bytes": 20925
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/06-dense_retained-candidate/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/06-dense_retained-candidate/process.log",
+      "sha256": "779d33536e9f276553b3114390003174fe59efb01fef1b7e668b88d1c073d101",
+      "bytes": 74519
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/06-dense_retained-candidate/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/06-dense_retained-candidate/result.json",
+      "sha256": "c1fe7296b7ce9f24a3e5aee78f8e28e2ccc5b3081082999b59c3e57e82c2643c",
+      "bytes": 23221
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/07-dense_retained-baseline/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/07-dense_retained-baseline/process.log",
+      "sha256": "a332892af3852a1b725bae2a300e7dbd31f11cb87816bffd06ede4c3d9df1389",
+      "bytes": 74518
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/07-dense_retained-baseline/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/07-dense_retained-baseline/result.json",
+      "sha256": "6170a1aefb18565dab436e338caa1dfabe65fbc6c19b7160e3483af0f8c07c86",
+      "bytes": 23221
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/08-cpu_retained-candidate/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/08-cpu_retained-candidate/process.log",
+      "sha256": "c00b0df4b28d7462ca6976c36bdcbb9f7c8b1807eee77c56a3cc4b214a1ebff9",
+      "bytes": 74519
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/08-cpu_retained-candidate/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/08-cpu_retained-candidate/result.json",
+      "sha256": "5e2c88f872af14c6c5e651e6f6fc3a98ae809472a172e79ef50808da49ba6b0a",
+      "bytes": 23264
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/09-cpu_retained-baseline/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/09-cpu_retained-baseline/process.log",
+      "sha256": "25b7dfe5cab309daf08f149808faf7071dd178726edd90b628a5b71dd232d47c",
+      "bytes": 74518
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/09-cpu_retained-baseline/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/09-cpu_retained-baseline/result.json",
+      "sha256": "03caa85efbb7ebe349d32600c144e013ae3f874cde0223afca677d2c9e0fb05c",
+      "bytes": 23264
+    },
+    "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/receipt.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/receipt.json",
+      "sha256": "b335e0ab0be3b86e82af09ebecc5344ee1ea5d380bcaf5ac1f2044767d15b11e",
+      "bytes": 188830
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/00-sparse_retained-baseline/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/00-sparse_retained-baseline/process.log",
+      "sha256": "28bbaac2858b01e0377bc92c920f7d252363b5e9d451676256d31df91a347f2d",
+      "bytes": 74518
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/00-sparse_retained-baseline/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/00-sparse_retained-baseline/result.json",
+      "sha256": "e79a37259517211e59b8b71049e6317bcebf3b820acfe7ae56912860430bbf46",
+      "bytes": 23268
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/01-sparse_retained-candidate/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/01-sparse_retained-candidate/process.log",
+      "sha256": "f2e8801920059a036e590c31724be9a33008275aa01ecabdc329f8dc59362cd5",
+      "bytes": 74519
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/01-sparse_retained-candidate/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/01-sparse_retained-candidate/result.json",
+      "sha256": "f37f12f93bb3b79590aef0b668273e43349b0196160006b502f941a2a6904aad",
+      "bytes": 23269
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/02-sparse_retained-candidate/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/02-sparse_retained-candidate/process.log",
+      "sha256": "1d88f4c9bc9c1fb6aa360fc680da977533e58a39b39c1312065ca867ffba5597",
+      "bytes": 74519
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/02-sparse_retained-candidate/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/02-sparse_retained-candidate/result.json",
+      "sha256": "4d052c3dd6ae36cb4a22c20405338c7d12b7df7df76e66332af4bb3d87b6e436",
+      "bytes": 23268
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/03-sparse_retained-baseline/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/03-sparse_retained-baseline/process.log",
+      "sha256": "5d4268421665638cb8b4317f2aacdf6a1a8ecc9e4fc8f99f75b19af0d4db0703",
+      "bytes": 74518
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/03-sparse_retained-baseline/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/03-sparse_retained-baseline/result.json",
+      "sha256": "493a94efb231e9b468274f3d0a403b75b6f46db091f7ac5781bd5aa80f1f72a0",
+      "bytes": 23269
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/04-fresh-baseline/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/04-fresh-baseline/process.log",
+      "sha256": "b2772528a3c4161f71115782487a7da81c512bcb6bd592f45f883c1c05e29843",
+      "bytes": 74518
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/04-fresh-baseline/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/04-fresh-baseline/result.json",
+      "sha256": "8def6e8e267767be2c6c7acf4c83e02da45595c18b9ee6cf917b0ba7ec2a3fcd",
+      "bytes": 20923
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/05-fresh-candidate/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/05-fresh-candidate/process.log",
+      "sha256": "f369dc9f17478bfb0d07d3ccc6300a7a7a5b3657f915bd57a8074545ff18c4eb",
+      "bytes": 74519
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/05-fresh-candidate/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/05-fresh-candidate/result.json",
+      "sha256": "e37055c221bf02800adabbf9a29b1d25ac921a7e278de635193da6e97c0fb12e",
+      "bytes": 20924
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/06-dense_retained-baseline/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/06-dense_retained-baseline/process.log",
+      "sha256": "b4687cd38d6c5bc99a7f2fba63663d131c8477f9ee4ab5206b8d34ce44c9f8df",
+      "bytes": 74518
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/06-dense_retained-baseline/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/06-dense_retained-baseline/result.json",
+      "sha256": "21b7b70009943074e9e3e4fc9547516cd749672287587e61c917ed82764fed41",
+      "bytes": 23221
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/07-dense_retained-candidate/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/07-dense_retained-candidate/process.log",
+      "sha256": "ab7efba69441f8cc539d0b51551060083c626a3e3f584bd37711ba0e5d02ba03",
+      "bytes": 74519
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/07-dense_retained-candidate/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/07-dense_retained-candidate/result.json",
+      "sha256": "a3ad8d89be6a2eeb34a8078713ee37117d6324ca497e461885d8234daad4e7ef",
+      "bytes": 23221
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/08-cpu_retained-baseline/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/08-cpu_retained-baseline/process.log",
+      "sha256": "c9634efe67d6cc1f2cb8589dded800a1dda1eb0b9a7d45f0a34d7e1382c2d589",
+      "bytes": 74518
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/08-cpu_retained-baseline/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/08-cpu_retained-baseline/result.json",
+      "sha256": "442850440597a3a18e03c707cc13e8c8ba4cf14fd4dd28773e746dc8668807f1",
+      "bytes": 23264
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/09-cpu_retained-candidate/process.log": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/09-cpu_retained-candidate/process.log",
+      "sha256": "f3804464b8fb5a7d6266194856de1cb327946c2d2cd215e1055023963c3b7c5c",
+      "bytes": 74519
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/09-cpu_retained-candidate/result.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/09-cpu_retained-candidate/result.json",
+      "sha256": "e9de84a248bf587770ae7e502d449d44a9fe0025502afe1bfa7bcf2a9b0a57a2",
+      "bytes": 23264
+    },
+    "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/receipt.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/receipt.json",
+      "sha256": "e82abbd915ac7584d1e27d0f0fba9b179cba9386dff10ba4ca16bfeabf3de888",
+      "bytes": 188830
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-cpu_retained/native-mlx.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-cpu_retained/native-mlx.json",
+      "sha256": "60e49c002b989900a4bf3c983db1f2c6f529241b351269895994cd93a3d25bea",
+      "bytes": 5275
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-cpu_retained/process.log": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-cpu_retained/process.log",
+      "sha256": "dd198f1c4e8945fede4b069a73761ff0739d4d7fee8b624b50f5b6048ebfd0fc",
+      "bytes": 75178
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-cpu_retained/result.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-cpu_retained/result.json",
+      "sha256": "42105b0f43f2c462b69682e1fd16d6eef0ba25d9fcff6824143c77906d92c5a3",
+      "bytes": 133606
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-cpu_retained/root-full.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-cpu_retained/root-full.json",
+      "sha256": "39225765872d99927cb8067fe4a6d1956e58329922ab47100f5e9fa77b836d38",
+      "bytes": 227692
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-dense_retained/native-mlx.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-dense_retained/native-mlx.json",
+      "sha256": "c52a979fb41f318c953b74b6f6d145dbf20039356244ba2e1e50094a1401345d",
+      "bytes": 341295
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-dense_retained/process.log": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-dense_retained/process.log",
+      "sha256": "4f5a985eb877eb1b75c3aec59e116640b0ba7980095c99fb3b66c5cc695a3efe",
+      "bytes": 76400
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-dense_retained/result.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-dense_retained/result.json",
+      "sha256": "241023020546645beed0acdde6fd33b8217b395b3e75887263c1ace0b4f33e56",
+      "bytes": 123246
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-dense_retained/root-full.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-dense_retained/root-full.json",
+      "sha256": "b73b2c7fc938cc3964582915a8dcd100c66bd98115390b4d13a2766724b94504",
+      "bytes": 164811
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-fresh/native-mlx.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-fresh/native-mlx.json",
+      "sha256": "12043c82fef44ef73d857b4144d165abc68878e5570b170cb84ee38f24291810",
+      "bytes": 287978
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-fresh/process.log": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-fresh/process.log",
+      "sha256": "3a830cd7c5a8c126e82da2aa95018fc3147a48e018787424fda5afcf7b1370d7",
+      "bytes": 75118
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-fresh/result.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-fresh/result.json",
+      "sha256": "0393beab4fda310aeecfaf91346daef28730e1b8c0a0bc3e621daf1f56e8c488",
+      "bytes": 125117
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-fresh/root-full.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-fresh/root-full.json",
+      "sha256": "667001ffa6e0571598d61e02a894f8eab1673b0e401140973b5e8e278c65fafa",
+      "bytes": 203485
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-sparse_retained/native-mlx.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-sparse_retained/native-mlx.json",
+      "sha256": "11b34161cbd4b24242bf2c8a3a2ad344cc1d78e57981fc33404d4948f7283820",
+      "bytes": 346561
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-sparse_retained/process.log": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-sparse_retained/process.log",
+      "sha256": "aacbb0e9926ac7843a762364ac5412264b6dd3d4650f8b851768e662ad0ffb70",
+      "bytes": 76396
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-sparse_retained/result.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-sparse_retained/result.json",
+      "sha256": "b0a7f34838ce83faac0d0c8491092db3a1b24611a2dde255e67838d3ecbc9213",
+      "bytes": 133513
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-sparse_retained/root-full.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-sparse_retained/root-full.json",
+      "sha256": "1443b48344714d13ae35a3e58e439af1c3411c82f1a8daf7b3f6d4cb23e55b4b",
+      "bytes": 231746
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-cpu_retained/native-mlx.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-cpu_retained/native-mlx.json",
+      "sha256": "b4a0d5e4da7c98d1e6bb4bb41a4fe00f87fa05bba0bb5e582b9440f9cd688f69",
+      "bytes": 5275
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-cpu_retained/process.log": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-cpu_retained/process.log",
+      "sha256": "e01cb31078d4648bf0f1bcbe8ac59c762210e8b8a761bb8563d8c60cc80e9593",
+      "bytes": 75181
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-cpu_retained/result.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-cpu_retained/result.json",
+      "sha256": "8afa19a4066a6b56d37018d00beeefad94fa9656c9d28766d00e2c2d8fd09aa7",
+      "bytes": 133647
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-cpu_retained/root-full.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-cpu_retained/root-full.json",
+      "sha256": "3176acaf3c241779e17c039fa47f5d4040430fefc03416a58374b75887335e4d",
+      "bytes": 128572
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-dense_retained/native-mlx.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-dense_retained/native-mlx.json",
+      "sha256": "d94e38ad359fe0f0acd958ca7277933a5069eb55a2fc196985e752b36f89e1fa",
+      "bytes": 341337
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-dense_retained/process.log": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-dense_retained/process.log",
+      "sha256": "2a15290b1b51b58ae08411a56035f372d439efd5635ce8fe6c548cdf6030a43f",
+      "bytes": 76403
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-dense_retained/result.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-dense_retained/result.json",
+      "sha256": "f880cbdf83157dd8221602e52cdd63c022d396bdb94fcfb69c11b3a7d7dbddf0",
+      "bytes": 123247
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-dense_retained/root-full.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-dense_retained/root-full.json",
+      "sha256": "c01ff69e85ae20df198f874f326fb1d99d354f9ad2623a643bc277fa83a12d5f",
+      "bytes": 164801
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-fresh/native-mlx.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-fresh/native-mlx.json",
+      "sha256": "d2608cda71565decd179ac51f6ed74cf0f5cdf7afae8b8ffeedc96abc991f4da",
+      "bytes": 287994
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-fresh/process.log": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-fresh/process.log",
+      "sha256": "0d2b24249d0ab508a537982da5102e102b4705980e5dcbe73bb9bf6a8664510b",
+      "bytes": 75121
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-fresh/result.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-fresh/result.json",
+      "sha256": "30c4b145bd932396c6376909bbb7ad39ff400b50461fb333d6f8c18cbb967113",
+      "bytes": 125118
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-fresh/root-full.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-fresh/root-full.json",
+      "sha256": "99ec9e373868fc93fb32f8c01b3db5432994fca6c6a715d9c5547dc4d1d85cd8",
+      "bytes": 203491
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-sparse_retained/native-mlx.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-sparse_retained/native-mlx.json",
+      "sha256": "ee1ab842b8de7d844f0e62baf419d4b49453a179f415017699f75d66c3d6d6bc",
+      "bytes": 162420
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-sparse_retained/process.log": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-sparse_retained/process.log",
+      "sha256": "176700d9c354aa6f9d8c407e6f541f46380290e8c68fe58505ef763226f7d8c2",
+      "bytes": 76385
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-sparse_retained/result.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-sparse_retained/result.json",
+      "sha256": "5ee60213ca29c7502e40c73438ac3b8e4709cc707e2c33b430499e8e81fedaa0",
+      "bytes": 133554
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-sparse_retained/root-full.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-sparse_retained/root-full.json",
+      "sha256": "5a22be9fa06f87a60a977dbf35591a97239614c0ef1ce81d4d9042b69ebad6a3",
+      "bytes": 130266
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/receipt.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/receipt.json",
+      "sha256": "2eb4b7990a56bce7aa1221d0213ac1fd1b59662906e98a06e96db42f01ae1a3b",
+      "bytes": 343780
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r1/baseline-fresh/native-mlx.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r1/baseline-fresh/native-mlx.json",
+      "sha256": "8b3cf8381bbabc49da20e0856ab68106e9319a2558fc9af79b016397a97373c2",
+      "bytes": 287991
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r1/baseline-fresh/process.log": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r1/baseline-fresh/process.log",
+      "sha256": "db33e1aa280e86783a780d6910cc06e7493fd17ea62e2244a434f7bd7f8447ae",
+      "bytes": 75120
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r1/baseline-fresh/result.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r1/baseline-fresh/result.json",
+      "sha256": "2bc6cc9e6d3b7bc73c73da283702c24209a9c55de4bf464a3a804ec94ea525bb",
+      "bytes": 125117
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r1/baseline-fresh/root-full.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r1/baseline-fresh/root-full.json",
+      "sha256": "620112a3321dbbb4b3972566f5dd21d38db44f6383c1a849688ba37ae52078cf",
+      "bytes": 203489
+    },
+    "/tmp/nxrt-funded-window-eight-qualifications-20261204-r1/receipt.json": {
+      "member": "original/tmp/nxrt-funded-window-eight-qualifications-20261204-r1/receipt.json",
+      "sha256": "7410882e6e29c266e2afc9f022a1f066d632e4ace4692be27642c7c1c925345c",
+      "bytes": 11530
+    },
+    "/tmp/nxrt-funded-window-timing-inputs-20261204-r2/baseline-production.diff": {
+      "member": "original/tmp/nxrt-funded-window-timing-inputs-20261204-r2/baseline-production.diff",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "bytes": 0
+    },
+    "/tmp/nxrt-funded-window-timing-inputs-20261204-r2/candidate-production.diff": {
+      "member": "original/tmp/nxrt-funded-window-timing-inputs-20261204-r2/candidate-production.diff",
+      "sha256": "993cd8554cf9c92938cf6579453e53e34f3d7bbfbffd6cae1a4c7fbb414ef300",
+      "bytes": 52657
+    },
+    "/tmp/nxrt-funded-window-timing-inputs-20261204-r2/functional-test-source.rs": {
+      "member": "original/tmp/nxrt-funded-window-timing-inputs-20261204-r2/functional-test-source.rs",
+      "sha256": "a9f03c1d171eb548ad653078e6000b5bec4237d77cd6337bdcd280af563cc425",
+      "bytes": 27219
+    },
+    "/tmp/nxrt-funded-window-timing-inputs-20261204-r2/functional-witness.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-inputs-20261204-r2/functional-witness.json",
+      "sha256": "164f9c81d5e27ae192f3c9fb74dc4aa108ff0574856702ecaf2e14f1215f1f77",
+      "bytes": 2368
+    },
+    "/tmp/nxrt-funded-window-timing-inputs-20261204-r2/hardware.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-inputs-20261204-r2/hardware.json",
+      "sha256": "f0abd6106189567789e517c3d3c2c7de8bac85ced963d43c7f206f95ca771c24",
+      "bytes": 242
+    },
+    "/tmp/nxrt-funded-window-timing-inputs-20261204-r2/manifest-template.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-inputs-20261204-r2/manifest-template.json",
+      "sha256": "c894d5b697cee1349701036fb4b8c7dba5fb7156e24bfb0a8971f47d4b7b8a4f",
+      "bytes": 339989
+    },
+    "/tmp/nxrt-funded-window-timing-inputs-20261204-r2/source-contract.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-inputs-20261204-r2/source-contract.json",
+      "sha256": "f99a21802cca023e52da2fdf889e2370f068615c76f0a1bb7844b8707ccf8c32",
+      "bytes": 1869
+    },
+    "/tmp/nxrt-funded-window-session-gpu-20261204-r8/funded-window-inventory.log": {
+      "member": "original/tmp/nxrt-funded-window-session-gpu-20261204-r8/funded-window-inventory.log",
+      "sha256": "5d782db143ee54ece50b6b862a263cca3df4312a12a66bb695de32854daa6e49",
+      "bytes": 73940
+    },
+    "/tmp/nxrt-funded-window-session-gpu-20261204-r8/funded-window-run.log": {
+      "member": "original/tmp/nxrt-funded-window-session-gpu-20261204-r8/funded-window-run.log",
+      "sha256": "583cdb35c489453643a3f350b7c69c7dbab2c4c7b4ccafc768d5421af1ca37d7",
+      "bytes": 74711
+    },
+    "/tmp/nxrt-funded-window-session-gpu-20261204-r8/funded-window-trace.json": {
+      "member": "original/tmp/nxrt-funded-window-session-gpu-20261204-r8/funded-window-trace.json",
+      "sha256": "eff245f540878f52ce91170c487e467af8ea4967d23c70e8dd697e462f5e38a8",
+      "bytes": 152172
+    },
+    "/tmp/nxrt-funded-window-session-gpu-20261204-r8/receipt.json": {
+      "member": "original/tmp/nxrt-funded-window-session-gpu-20261204-r8/receipt.json",
+      "sha256": "ff6c9164ba6fb248caf41d6a5885903400a08e4b2ae29aeb5d0e5b3356b617d1",
+      "bytes": 34368
+    },
+    "/tmp/nxrt-funded-window-independent-audit-20261204-r1.json": {
+      "member": "original/tmp/nxrt-funded-window-independent-audit-20261204-r1.json",
+      "sha256": "c5535beca84ff05b2d417e0f183559bae77a200d02fb0ab73e6423597b6e674d",
+      "bytes": 1853
+    },
+    "/tmp/nxrt-funded-window-timing-manifest-20261204-r1.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-manifest-20261204-r1.json",
+      "sha256": "1d0c26bb68234f9e6cb418906285f8a51ebfb74e818f6cc9ff85dba9a7080ae9",
+      "bytes": 945620
+    },
+    "/tmp/nxrt-funded-window-timing-analysis-20261204-r1.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-analysis-20261204-r1.json",
+      "sha256": "d4d79b67919dfd70bd6ad1aaa2c8f694bb5b7c9eea62fd6199ed24c5b627f44b",
+      "bytes": 267896
+    },
+    "/tmp/nxrt-funded-window-release-source-pair-20261204-r1.json": {
+      "member": "original/tmp/nxrt-funded-window-release-source-pair-20261204-r1.json",
+      "sha256": "413f73bc68ae834add4d738bbf10be871b6b2ff5607c7b1b34cec4adc4be5600",
+      "bytes": 2704
+    },
+    "/tmp/nxrt-funded-window-session-pipeline-20261204-r8.json": {
+      "member": "original/tmp/nxrt-funded-window-session-pipeline-20261204-r8.json",
+      "sha256": "a9ea1e7f4a90ef1d4925c18a7f253b47ddad8a68bef553b32a65b2139f4ecb84",
+      "bytes": 2379
+    },
+    "/tmp/nxrt-funded-window-firstcell-offline-20261204-r1.json": {
+      "member": "original/tmp/nxrt-funded-window-firstcell-offline-20261204-r1.json",
+      "sha256": "f97658d42cdc94eb9db90830d526affe03b571c337c15e90fa8f894a25beb6c6",
+      "bytes": 20611
+    },
+    "/tmp/nxrt-funded-window-timing-config-20261204-r1.json": {
+      "member": "original/tmp/nxrt-funded-window-timing-config-20261204-r1.json",
+      "sha256": "50506d30b03c50e75e24fd54967960b79a030452f41135142fda0446ebe35880",
+      "bytes": 2179
+    },
+    "/tmp/nxrt-funded-window-qualification-plan-20261204-r1.json": {
+      "member": "original/tmp/nxrt-funded-window-qualification-plan-20261204-r1.json",
+      "sha256": "545abe8844cf9791e4be382ec3677d384db59b7a8b04730bf672ef1642934ab8",
+      "bytes": 1205
+    },
+    "/tmp/nxrt-funded-window-analyzer-synthetic-20261204-r5.json": {
+      "member": "original/tmp/nxrt-funded-window-analyzer-synthetic-20261204-r5.json",
+      "sha256": "5ab2ab507e63095734bb70b18e5aea57151cb4a41e373d85ffd9f9e2ad8b35bc",
+      "bytes": 793
+    },
+    "/tmp/nxrt-funded-window-analyzer-schema-20261204-r1.md": {
+      "member": "original/tmp/nxrt-funded-window-analyzer-schema-20261204-r1.md",
+      "sha256": "f6c187f97ca5f0f34450fbd37971a5044b8a30696e5694f4dcafea9d9e583d4a",
+      "bytes": 6716
+    },
+    "/tmp/nxrt-funded-window-release-baseline-release-build-20261204-r1.json": {
+      "member": "original/tmp/nxrt-funded-window-release-baseline-release-build-20261204-r1.json",
+      "sha256": "304c76d4b12e8e5cafc67fb191bd5981ae5f7ffc2e88fc59c3ba94aad0d1e720",
+      "bytes": 10213
+    },
+    "/tmp/nxrt-funded-window-release-candidate-release-build-20261204-r1.json": {
+      "member": "original/tmp/nxrt-funded-window-release-candidate-release-build-20261204-r1.json",
+      "sha256": "de29f17ddff3d470aab966de9cffb2a436ca98d199be0afc6b765a7ba72a130b",
+      "bytes": 10315
+    },
+    "/tmp/nxrt-expert-funded-window-20261204/crates/onnx-runtime-session/benches/expert_cost_calibration.rs": {
+      "member": "original/tmp/nxrt-expert-funded-window-20261204/crates/onnx-runtime-session/benches/expert_cost_calibration.rs",
+      "sha256": "6f170b1f322cc9c64125160f38019856a3f47c2c60e43e5e1161c6296deea8fc",
+      "bytes": 52111
+    },
+    "/tmp/nxrt-expert-funded-window-release-protocol-20261204-r1.md": {
+      "member": "original/tmp/nxrt-expert-funded-window-release-protocol-20261204-r1.md",
+      "sha256": "67c03a86be2754a4d1f6e9f7a6a559e9590100eb55fe52698aebb9189bdc2a02",
+      "bytes": 17554
+    },
+    "/tmp/nxrt-funded-window-release-protocol-addendum-20261204-r1.md": {
+      "member": "original/tmp/nxrt-funded-window-release-protocol-addendum-20261204-r1.md",
+      "sha256": "11e940afcba596fb085c98de1138d183d71f1e5a0c20c9d4a04bd9cb019f9c1a",
+      "bytes": 2758
+    },
+    "/tmp/nxrt-funded-window-release-baseline-source-proof-20261204-r1.json": {
+      "member": "original/tmp/nxrt-funded-window-release-baseline-source-proof-20261204-r1.json",
+      "sha256": "c675bc70ba7719a7f8a57367a8f17895cd8ebb51d5e5ac31a5dbe17ed8d0f0fd",
+      "bytes": 516
+    },
+    "/tmp/nxrt-funded-window-release-candidate-source-proof-20261204-r1.json": {
+      "member": "original/tmp/nxrt-funded-window-release-candidate-source-proof-20261204-r1.json",
+      "sha256": "a96031847f90edc22bec9f8f6d86d1491a475aa4df27a07cbe747b488cb7c241",
+      "bytes": 516
+    },
+    "/tmp/nxrt-mlx-initializer-context-sources-production-20261204-r7/provenance.json": {
+      "member": "original/tmp/nxrt-mlx-initializer-context-sources-production-20261204-r7/provenance.json",
+      "sha256": "f81d1470bfd3916f2dc0710c0f38fd638a383cd16599bca827adda3e8269df9a",
+      "bytes": 4643
+    },
+    "/tmp/nxrt-controlflow-semantic-20261204/crates/onnx-runtime-ep-api/include/nxrt_input_backing.h": {
+      "member": "original/tmp/nxrt-controlflow-semantic-20261204/crates/onnx-runtime-ep-api/include/nxrt_input_backing.h",
+      "sha256": "7632ce0ff1168ad14b9124a518de1c90a8c825e598a3a5293bca79a4a6b4f82a",
+      "bytes": 4261
+    },
+    "/tmp/nxrt-controlflow-semantic-20261204/crates/onnx-runtime-ep-api/include/nxrt_native_arena.h": {
+      "member": "original/tmp/nxrt-controlflow-semantic-20261204/crates/onnx-runtime-ep-api/include/nxrt_native_arena.h",
+      "sha256": "adcd79b19bf8e485f3937058f0b209a0340b0e23d1a458d7448cdcd2650fee3b",
+      "bytes": 2913
+    },
+    "/tmp/nxrt-controlflow-semantic-20261204/crates/onnx-runtime-ep-api/include/nxrt_resources.h": {
+      "member": "original/tmp/nxrt-controlflow-semantic-20261204/crates/onnx-runtime-ep-api/include/nxrt_resources.h",
+      "sha256": "c310d9c2dbbea52fc990ca319d9de2ec92ee2e777844a149e584b36a3383fd4c",
+      "bytes": 5257
+    },
+    "/tmp/nxrt-controlflow-semantic-20261204/crates/onnx-runtime-ep-api/include/nxrt_semantic_state.h": {
+      "member": "original/tmp/nxrt-controlflow-semantic-20261204/crates/onnx-runtime-ep-api/include/nxrt_semantic_state.h",
+      "sha256": "6430391374d2eed330031e3a8a6bbe3155315d96fef84fd35bdc9f00d4730fb4",
+      "bytes": 1825
+    },
+    "/tmp/nxrt-funded-window-cpu-tracing-build-20261204-r7.json": {
+      "member": "original/tmp/nxrt-funded-window-cpu-tracing-build-20261204-r7.json",
+      "sha256": "7afbebc07d5b4df761f614d2c1e3ff0d9bea411bb29dedbc919b63f2da498601",
+      "bytes": 3824
+    },
+    "/tmp/nxrt-funded-window-session-build-20261204-r8.json": {
+      "member": "original/tmp/nxrt-funded-window-session-build-20261204-r8.json",
+      "sha256": "49a6e0e48827f4a0b7945c00732d72d47b8a2a57f8d0e2ed7308b55cef902230",
+      "bytes": 3995
+    },
+    "/tmp/nxrt-funded-window-session-strict-20261204-r8.json": {
+      "member": "original/tmp/nxrt-funded-window-session-strict-20261204-r8.json",
+      "sha256": "06677a19842da011df590ad99bfb4fcf0faf9e2b71b9b7732322008c842fcdc1",
+      "bytes": 2486
+    },
+    "/tmp/nxrt-expert-funded-window-full-proof-20261204-r8.json": {
+      "member": "original/tmp/nxrt-expert-funded-window-full-proof-20261204-r8.json",
+      "sha256": "9417c772029b90dfe9f58b0f865cd2ba13a3ec2cf84d3c14571515c58870587c",
+      "bytes": 354
+    },
+    "/tmp/nxrt-expert-funded-window-component-proof-20261204-r8.json": {
+      "member": "original/tmp/nxrt-expert-funded-window-component-proof-20261204-r8.json",
+      "sha256": "9a6ca5077ae08a78c2f2a6e2e136daa8654367b06fec8ef49c6a84ddf850e86f",
+      "bytes": 1071
+    },
+    "/tmp/nxrt-funded-window-analyze-20261204-r1.py": {
+      "member": "original/tmp/nxrt-funded-window-analyze-20261204-r1.py",
+      "sha256": "73aa44dfc91b448a56d147612af2094ff37b886238bf733a012f732837cbd02b",
+      "bytes": 25469
+    },
+    "/tmp/test_nxrt_funded_window_analyzer_20261204_r1.py": {
+      "member": "original/tmp/test_nxrt_funded_window_analyzer_20261204_r1.py",
+      "sha256": "8b3614ecb7e88d705a9a75bea940821f20699b65cfdb852d22951212cc7f316a",
+      "bytes": 18129
+    },
+    "/tmp/nxrt-funded-window-timing-20261204-r1.py": {
+      "member": "original/tmp/nxrt-funded-window-timing-20261204-r1.py",
+      "sha256": "da71930e2849bc3da1038bb6cbf2812885992f13aacca0b9884cd7e950feffe8",
+      "bytes": 11759
+    },
+    "/tmp/nxrt-funded-window-qualify-20261204-r2.py": {
+      "member": "original/tmp/nxrt-funded-window-qualify-20261204-r2.py",
+      "sha256": "82148692113243fb6227ceea4e267f59c581436718e0d54d9d6eaf1156980ec3",
+      "bytes": 19488
+    },
+    "/tmp/nxrt-funded-window-qualify-20261204-r1.py": {
+      "member": "original/tmp/nxrt-funded-window-qualify-20261204-r1.py",
+      "sha256": "bcab904289ce2dbf1c0d4c329ba579396cf4b38a36e3e77563781c29de6fbfdd",
+      "bytes": 19163
+    },
+    "/tmp/nxrt-funded-window-aggregate-20261204-r1.py": {
+      "member": "original/tmp/nxrt-funded-window-aggregate-20261204-r1.py",
+      "sha256": "923c128fca46f9c18bc03670f1aa518b1d0e4d42e3860074d7d8b0d2d525961b",
+      "bytes": 2255
+    },
+    "/tmp/nxrt-funded-window-manifest-builder-20261204-r1.py": {
+      "member": "original/tmp/nxrt-funded-window-manifest-builder-20261204-r1.py",
+      "sha256": "8d8c2d51f42bd944b2622478851db32f387438d8d7ac2d6659e867c7bffc50cc",
+      "bytes": 9974
+    },
+    "/tmp/nxrt-dynamic-expert-selection-gpu-replay-20261204-r1.py": {
+      "member": "original/tmp/nxrt-dynamic-expert-selection-gpu-replay-20261204-r1.py",
+      "sha256": "6f17879f734691ee6a13311f111909a1276032d8bd06f95e180abaf0c908f68d",
+      "bytes": 15069
+    },
+    "/tmp/nxrt-serial-runner.py": {
+      "member": "original/tmp/nxrt-serial-runner.py",
+      "sha256": "66caf32e0a73f1521d86779fb42b1438dd188e6b49f7b43c858c5c108054af5e",
+      "bytes": 722
+    }
+  },
+  "omitted_files": [
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/00-sparse_retained-baseline/load-after.txt",
+      "sha256": "a0e0c17025a01a4ef8cf539b8b804e7453a0b25a99d7685779d03ab34d230828",
+      "bytes": 87771,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/00-sparse_retained-baseline/load-before.txt",
+      "sha256": "25bc157a3d916a11fa8240a8a0dead292776a64f30d4e271ca1166dbbf35c66f",
+      "bytes": 87771,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/01-sparse_retained-candidate/load-after.txt",
+      "sha256": "d14eebe51b5417ac437d7075f378bb62e6647bb31a726aca8890056f9f824829",
+      "bytes": 87771,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/01-sparse_retained-candidate/load-before.txt",
+      "sha256": "2b63fe3a74e6b9ec5bcd4a0a408dff9297b1e471fd773a9a1e6535a38660a8d2",
+      "bytes": 87771,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/02-sparse_retained-candidate/load-after.txt",
+      "sha256": "9afbc80c96fcd9a4c9d57e4f62a1d077777cc1e264c5ca55ef44fc7bd1522cc1",
+      "bytes": 88105,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/02-sparse_retained-candidate/load-before.txt",
+      "sha256": "1ccdaa1465bbe7b34da402463dd4f3b870d9a31a7771b45a39f9fba3b6c3ec8a",
+      "bytes": 87771,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/03-sparse_retained-baseline/load-after.txt",
+      "sha256": "6fa753d1d90e3965056f78627e311d695834d46848eed5c8870f3453beb1401d",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/03-sparse_retained-baseline/load-before.txt",
+      "sha256": "3d73ae8b563550a4aba2e045f667a21e0f6960714e46702554a0494319db08b7",
+      "bytes": 88368,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/04-fresh-baseline/load-after.txt",
+      "sha256": "ab61ba9e2e2fb3ab86c23300c1e955ef38b7b38d176d1b95969832e760bec34f",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/04-fresh-baseline/load-before.txt",
+      "sha256": "41087ad51f99de1a1351c4bfc8431ed9cbfd8bf6611738fcc489acd7d188ef3d",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/05-fresh-candidate/load-after.txt",
+      "sha256": "fba6b99b93667d6ff11fe4d0ba24d4f3f91e15ab774337411cc6ec974755cfce",
+      "bytes": 88021,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/05-fresh-candidate/load-before.txt",
+      "sha256": "90cf0ba940f3005c77f34498c25fac73735ae7103076dd262ab395728561a720",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/06-dense_retained-baseline/load-after.txt",
+      "sha256": "4f074d2c7e4a7cfc566b880854a9f9b85c04e1f7f5c288176daabd58c00532cf",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/06-dense_retained-baseline/load-before.txt",
+      "sha256": "f527c9cbb614f347b0f1121abf360c890ee9893b280f9c521f21997297d888f5",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/07-dense_retained-candidate/load-after.txt",
+      "sha256": "49d35c062b99cb0fcb646676659cd3daa1109672745cd7ecff401f102bcedbcc",
+      "bytes": 87771,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/07-dense_retained-candidate/load-before.txt",
+      "sha256": "f8f383a0a820c6b1736c8aa79a0054f3b94b058275c4eea766050235481561b1",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/08-cpu_retained-baseline/load-after.txt",
+      "sha256": "6d2987c8fd650a9597ad86e2c27b66959c72ec1fd74b08e959586662f9b7b53b",
+      "bytes": 87771,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/08-cpu_retained-baseline/load-before.txt",
+      "sha256": "98a56931e12e0e85385fb3c66141d8142f3a10754c947700e890b62a61c1fc40",
+      "bytes": 87771,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/09-cpu_retained-candidate/load-after.txt",
+      "sha256": "80c5b24972fed517f5955072815fda6eec20449cd6761e75631cc5baba5504ae",
+      "bytes": 87771,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort1-20261204-r1/09-cpu_retained-candidate/load-before.txt",
+      "sha256": "29b3c13a74ece315219c0722b45b960c40d799f9900f9fd2a85751f951710c0e",
+      "bytes": 87771,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/00-sparse_retained-candidate/load-after.txt",
+      "sha256": "a0d7f6675d5fc27b619e84736b4cd80b32d2e923bbf0aeb27d030645d02f8866",
+      "bytes": 88101,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/00-sparse_retained-candidate/load-before.txt",
+      "sha256": "9a91cdce7eea642be12c672e0995031d8733777cd2db39e7dca87646908ef038",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/01-sparse_retained-baseline/load-after.txt",
+      "sha256": "638d7295eaef3a8b8107836c7b4f74d8cddf73a370f7ae5709b96b035ec3d857",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/01-sparse_retained-baseline/load-before.txt",
+      "sha256": "b0e03b9e0b1db3aa7344b32f546addeb2bda40356598186643d2ae9cc26d26bc",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/02-sparse_retained-baseline/load-after.txt",
+      "sha256": "99cf4dcc733c997671e0a4dfe61c457096eff51e717e99dd037b8174bd6e1f09",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/02-sparse_retained-baseline/load-before.txt",
+      "sha256": "d0c37cde639718181763cc45b23cb5dc6d5597fc39eec5f7ce5105ed9f0d1335",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/03-sparse_retained-candidate/load-after.txt",
+      "sha256": "1d42915c19ae98d665ddc55148491aa66b22b12b1eb6ba1ab2879ccb22f7894e",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/03-sparse_retained-candidate/load-before.txt",
+      "sha256": "98fbade4b412c153c3abcc35f364f3191f949a50a58c2359445b1fb19b8a7d20",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/04-fresh-candidate/load-after.txt",
+      "sha256": "706e49c1aa1f519a3343bf874cb663e72d49c275853c2a3c0baa35c2b6480d18",
+      "bytes": 88370,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/04-fresh-candidate/load-before.txt",
+      "sha256": "9d8c6b9d0f7eaac9a51429d38cd4411336e5ef784b1693ab68dd52a2612d2d6c",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/05-fresh-baseline/load-after.txt",
+      "sha256": "5448bc02d9192ddb8a6fcca6da6b0f7afac2501ee03636c45c05c0175e964773",
+      "bytes": 88183,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/05-fresh-baseline/load-before.txt",
+      "sha256": "95c1c1fa2e665d5699edfb680128fc68ef4b6369122b077c167d45a866385a94",
+      "bytes": 88183,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/06-dense_retained-candidate/load-after.txt",
+      "sha256": "2b0ff66171d8f4a7892fcce4ac489127378de401c08d1355ef8255fce2561049",
+      "bytes": 88022,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/06-dense_retained-candidate/load-before.txt",
+      "sha256": "4bc7d28ca0cb4c47045f08d432a8e8e8302b20ab4c31e7a55e0dc26788172f0a",
+      "bytes": 88183,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/07-dense_retained-baseline/load-after.txt",
+      "sha256": "f5dda3be58febd7e14639e08411f4b144f477e888a3016b03816649f6656d97f",
+      "bytes": 88246,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/07-dense_retained-baseline/load-before.txt",
+      "sha256": "6d218fc3c22bdde12c5af27b610c459da74de9892a1311b340185dfa32b28c01",
+      "bytes": 88022,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/08-cpu_retained-candidate/load-after.txt",
+      "sha256": "c9d790851e4871551cf732bee0b6d852e6267372c14466887c049a857a245d4f",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/08-cpu_retained-candidate/load-before.txt",
+      "sha256": "2798114b0c41b3305ff2b4092d6d3382a20231c46cdceb53c658175c8a02937d",
+      "bytes": 88311,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/09-cpu_retained-baseline/load-after.txt",
+      "sha256": "81cd240ce3719e30342ef52a427b87fb703bd58232873d9c8b41e275ac70df7a",
+      "bytes": 88183,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort2-20261204-r1/09-cpu_retained-baseline/load-before.txt",
+      "sha256": "501b0055e336d7605df8c5804fab60c701170fdbd0fa5a5c057ebf23ac86a79f",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/00-sparse_retained-baseline/load-after.txt",
+      "sha256": "670218997c80580788710d44405db68685ce2cd8590aa52e0551379b8f084d9a",
+      "bytes": 88183,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/00-sparse_retained-baseline/load-before.txt",
+      "sha256": "d9cd3836a2a2072f265b6e60f937adec42dd0c0543d3d5e4a1e0ffceb331a689",
+      "bytes": 88227,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/01-sparse_retained-candidate/load-after.txt",
+      "sha256": "32ae27f705d63e207ffd39c6d16cda44009055b08733e7ac31ad4d3e0f7f8c66",
+      "bytes": 88399,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/01-sparse_retained-candidate/load-before.txt",
+      "sha256": "e7d1f7a4a6b33f9c160a1301f86cf5a93e8ae24fe273c8fb6d60212638dafbc2",
+      "bytes": 88183,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/02-sparse_retained-candidate/load-after.txt",
+      "sha256": "4f6b677093413cc0fb37958832d5a1470394da670d123f5f306923e98b964dc9",
+      "bytes": 88183,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/02-sparse_retained-candidate/load-before.txt",
+      "sha256": "2ace9d3d2a34935975543e0ed67c829a98f9187579de81aeb26e18d4712d01ec",
+      "bytes": 88183,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/03-sparse_retained-baseline/load-after.txt",
+      "sha256": "c0a96d9fdd1d4000d3b24f32ceb0d34887aab7c9894fbaa00b42226bb8c5e61f",
+      "bytes": 88355,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/03-sparse_retained-baseline/load-before.txt",
+      "sha256": "70c6f85582f607009acab17d588e9450f301b9540d8f292b418c78f3641432ca",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/04-fresh-baseline/load-after.txt",
+      "sha256": "533e88c1835f6c2967dd9657c3893ba2601fc33fb4b66f049b5d8e0647bc6376",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/04-fresh-baseline/load-before.txt",
+      "sha256": "2c9c173b54eba0ed3988798b9dd1f133a4917a222d807604c5899bcfb6de45d6",
+      "bytes": 88183,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/05-fresh-candidate/load-after.txt",
+      "sha256": "8e5f25f62b9da2c0ac029d7affc862858b62875d61c6ba244f9183b456fcbec5",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/05-fresh-candidate/load-before.txt",
+      "sha256": "b59d17f6fc6976db202e0d1dad022214f5aa734f74bc59bb31ea2261e9c95374",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/06-dense_retained-baseline/load-after.txt",
+      "sha256": "848b4eb1a8174b24e0ea532b3ad1f71bc1e11f86cfcfe74249842fb0e9e5330c",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/06-dense_retained-baseline/load-before.txt",
+      "sha256": "b322946c0f00baf82d49a8250c59e45fb6a4ad41c55b37bf025386389b5d42db",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/07-dense_retained-candidate/load-after.txt",
+      "sha256": "647ebec719bc0ffd70e3d9d431c50cd4a20fc2c02be1173ecff4c3737c5c684c",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/07-dense_retained-candidate/load-before.txt",
+      "sha256": "f7828489c99992f10bcfd5c80ffe2e0caac0b08c75b6328d8e684b576865295d",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/08-cpu_retained-baseline/load-after.txt",
+      "sha256": "5d3ecfa0e6bb957bcb20f3a27f61d951d840152adecec8e4016194ec4e0bdb4e",
+      "bytes": 87977,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/08-cpu_retained-baseline/load-before.txt",
+      "sha256": "4b8c40ada5cf6aa0c3a50b33bdbffd22df8a00332430667d73bfa3697a7d5825",
+      "bytes": 88062,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/09-cpu_retained-candidate/load-after.txt",
+      "sha256": "f3f7b7489591271188ddad2ebb1e19b851116f13ff31c4a0cb83fa2cc8f2da75",
+      "bytes": 88363,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-timing-cohort3-20261204-r1/09-cpu_retained-candidate/load-before.txt",
+      "sha256": "240d04e2fbd6caa8cc40aa4e4c60c7b4534c80e596a56cc0bcf586f1af8421bb",
+      "bytes": 88070,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-cpu_retained/activity-before.txt",
+      "sha256": "7e1c9c66e717e37f3c7cd72c2256aa1f5964611b674980d7822a5e618739abe8",
+      "bytes": 87587,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-dense_retained/activity-before.txt",
+      "sha256": "88ef91d789c7d494aa5eb61328195dfe03decad577b04594530b14931ce46ff4",
+      "bytes": 87587,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-fresh/activity-before.txt",
+      "sha256": "4ca898a72eb88445b74674101d590e1472a74c5838cb8354372bdd68349328f0",
+      "bytes": 87754,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/baseline-sparse_retained/activity-before.txt",
+      "sha256": "1d882c12a1ce4e9c00f667ce50b5cc106fcac3694bc3f6bdde61402937f7b12f",
+      "bytes": 87587,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-cpu_retained/activity-before.txt",
+      "sha256": "6574b8a67aaf95fc1dbe1e5e968842bd1b8b6542f74e7891719d946f25620795",
+      "bytes": 87748,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-dense_retained/activity-before.txt",
+      "sha256": "637ff44bf91239604d5d21f79f426c0c17685def06589c7796244f7b475789f2",
+      "bytes": 87587,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-fresh/activity-before.txt",
+      "sha256": "41ae272ad00407bcb42a6e3270d2441b3c893071fb7f08c49bd68ba1d6fcaa7b",
+      "bytes": 87587,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-eight-qualifications-20261204-r2/candidate-sparse_retained/activity-before.txt",
+      "sha256": "d5f045e5b4a9d500b0ef6d6f14fee1c2a6fd76c832314a6e827303bc05bd3364",
+      "bytes": 87587,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-eight-qualifications-20261204-r1/baseline-fresh/activity-before.txt",
+      "sha256": "305400b1fa2f04b77dabf336bee379c68d0deeea584106e46cf8a6724ea58133",
+      "bytes": 87587,
+      "reason": "unrelated process inventory withheld; original retained locally"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-release-baseline-release-build-20261204-r1-executables/expert_cost_calibration-8bc9f9dd7f6ef711",
+      "sha256": "1a30b786744088b47ca06aa014b3dee0cb9b677a4a6d320007ae94482dc0c6a4",
+      "bytes": 18041232,
+      "reason": "runtime executable/library or SDK payload intentionally omitted"
+    },
+    {
+      "source_path": "/tmp/nxrt-funded-window-release-candidate-release-build-20261204-r1-executables/expert_cost_calibration-8bc9f9dd7f6ef711",
+      "sha256": "74765a3bb695b998b5a0375419deeb80cccd5f993b972d781f272e0279eb260d",
+      "bytes": 18041232,
+      "reason": "runtime executable/library or SDK payload intentionally omitted"
+    },
+    {
+      "source_path": "/tmp/nxrt-mlx-initializer-context-sources-production-20261204-r7/candidate.dylib",
+      "sha256": "eb0063ca15dd6952b3eb962815d11f4188af9ea6f18fd964f8a4985c409cbc51",
+      "bytes": 18508848,
+      "reason": "runtime executable/library or SDK payload intentionally omitted"
+    },
+    {
+      "source_path": "/tmp/nxrt-mlx-storage-owner-prefix-v1/lib/libmlx.dylib",
+      "sha256": "6bd01898bbed745b59b7f47de95c70c427d1d8384da2359f8ea7503b6543b4ae",
+      "bytes": 22059584,
+      "reason": "runtime executable/library or SDK payload intentionally omitted"
+    },
+    {
+      "source_path": "/tmp/nxrt-mlx-storage-owner-prefix-v1/lib/libmlxc.dylib",
+      "sha256": "82c2ab1bc5883a00077f9c2ea9588a2eab950a3a4c5e64dbf801ac2a3f43c765",
+      "bytes": 1013632,
+      "reason": "runtime executable/library or SDK payload intentionally omitted"
+    },
+    {
+      "source_path": "/tmp/nxrt-mlx-storage-owner-prefix-v1/include/mlx/allocator.h",
+      "sha256": "8dcebb24fed18965f5d06f434d1be198148f77ce15b3b21b238f90e545c389a1",
+      "bytes": 5894,
+      "reason": "runtime executable/library or SDK payload intentionally omitted"
+    }
+  ],
+  "derived_files": {
+    "context/eb1ea26a5eeca7e0c88430c70d362b63a33c3e47cf4cf2e66e8dbe1000d94fc4.json": {
+      "sha256": "8dfa7fb4c1e0c148b15b59d87cb566c4039affbec544deabc16004cdaa846529",
+      "bytes": 508
+    },
+    "context/87b69e9969cb368cb4f782796824c08c5f1e8cf6b675b6d9875c9e47ad9a695a.json": {
+      "sha256": "6812b71d654586daac8c78b71bf86162bb648250a8b2265ad8d7edae6d4f82b5",
+      "bytes": 523
+    },
+    "context/88afafc6925a2be249362457307cd2e8655b0ac041292010ce261e839b29592d.json": {
+      "sha256": "7152a84ca311c520dae56d5a7a6c45968a56602aa89b1bdee105ec00c5b0c55b",
+      "bytes": 509
+    },
+    "context/e885bb6cfbfde7ef309f62359607231c46b30ebbb0a5172a1b6498eee8c309d5.json": {
+      "sha256": "1811d9d31fce958395a8d073855b9629ef0bff090b0225b760e70b800d1f5d21",
+      "bytes": 510
+    },
+    "context/03f3d9a8be56c024e6b4399e91f4df27b6bafc91874fa76ac8d43d30284d0512.json": {
+      "sha256": "a4f2db3ad32f4475e66dcba86db68d715e87765bbf5863d5be5265fca1c2edbf",
+      "bytes": 523
+    },
+    "context/64f2d3112961ea7ec102ea7acce52e286d38e5ff779ec9935527520e43ae686a.json": {
+      "sha256": "b170a4ecc3dd4134229143362d56097281ebe3ccf6087d8797d308c2993eefc6",
+      "bytes": 510
+    },
+    "context/67437f2452b6913c872c658062ee8de9a93a559abea198bf238c7365db996eae.json": {
+      "sha256": "ce71a870e8aecd8bbc92d54368af639e7676be384b1ed970977128dc57816e50",
+      "bytes": 522
+    },
+    "context/74ba045910babd452c51fd6416b1460fac3dbf74e3e1ac9422bbe340317e130d.json": {
+      "sha256": "636f5d8fa7249ca31ef600f5766e2e65b2fdadd536393e637aebfb63de8592ab",
+      "bytes": 510
+    },
+    "context/07d99d012eae2b26274ebadc940aa3b32fa84a3e741158e1b902c49bb5e7517e.json": {
+      "sha256": "75723224506452d12be2fe40ae5394ff73aa400050f732b1898c99a076573459",
+      "bytes": 498
+    },
+    "context/430b3ba78f9b17e93b345cc0275319847044ed4cd55b422ae448d32f7b9703b2.json": {
+      "sha256": "be9c229504d653de4fbd8745817aeb97bdfff38bfd29c76ffc6591ffcfac4a9b",
+      "bytes": 499
+    },
+    "context/a91f520515497c8c8edc9ac5ace7bb20687c8e798d35f53a947560d73682351a.json": {
+      "sha256": "117cb81a97267195fa5a74a75bb53c23969f0c51d2a7302f91898e1c9ccad981",
+      "bytes": 499
+    },
+    "context/4ab79d23fb0bfbb09351f9f3317968518b064c1feeec61bbae2426fadcc493fe.json": {
+      "sha256": "4555209551acae9117e5a54cf1c5a0cef53dc79f7fdbf379b0007236be2f9c3a",
+      "bytes": 500
+    },
+    "context/69462f6b1b0be63513ffb6c1390a840588eeab0ab7ef40cf43f591b7f3f89019.json": {
+      "sha256": "e0f535de54c17bc65c4d94aef05e1bed600ebf05913136a2fe47ffd0c91879cd",
+      "bytes": 521
+    },
+    "context/632bad96ebd12a4ea2ea0acda219b8d4a21c85304afc92d3bf184ae0ad4d45ba.json": {
+      "sha256": "b82b6a04819b8ac3b1d05f9ff19e731b30be4cc1ef701db8fe6c73cd91f17d27",
+      "bytes": 508
+    },
+    "context/679d516ee9ea6737caa3a5ae9f26d233375ba08ea54db47b45c171adf8cba1dc.json": {
+      "sha256": "e93272bf6ab698ac7fed5c936b95a741ba33aba40f0ebd234107534fb29a3b6d",
+      "bytes": 522
+    },
+    "context/b39700994bcae6528c2167f093c91f6ba47d9e678ba4c34be2dd033aa9918bb6.json": {
+      "sha256": "fd5f8291cb3360968b51892bc7d1c514d5831b0a86f8fc63a82ed14e423b3c0e",
+      "bytes": 509
+    },
+    "context/0955a1fc56b84a772317992fff130cdf215d71b804fd9f3faa408a0842047b40.json": {
+      "sha256": "83dab2c555e00dda66a9846bb5635c9aaf5171d0e96a9d8852a4560ff0ede2b9",
+      "bytes": 505
+    },
+    "context/7c2458c73970871d82aa7f29d3d2f8d05ed0950ab4336a32817309d6bc0893c5.json": {
+      "sha256": "b75084604205a4f1ad2227777820cfe2a313ec0ac38c7d3f26bbd7bb30d32a85",
+      "bytes": 520
+    },
+    "context/c0045aebe1a08b26d9273f2a51654dcc8ab1f7ed34acebd0267082dcaceb9af1.json": {
+      "sha256": "27b9e2db133c51ea2517a5b6c5e3179a04485c7c4d2aa77d6bfa79b6d2b3d16e",
+      "bytes": 506
+    },
+    "context/3dcc335c1edf29602b165836b54dfff85d50bc411accea5a459ad98f6b4803ce.json": {
+      "sha256": "3076b7fe5bc881898150cbfc6d284dbe421fbafa109b91cd1d8072a04dbd685b",
+      "bytes": 521
+    },
+    "context/2bb8b6b1e913171176864fc5406aa1969a53a037e80ab50fda872e190e5fb862.json": {
+      "sha256": "1402f2d97409a70a67607d10d5101e59ddf51e0b145f1e1468cc47dd223226a1",
+      "bytes": 509
+    },
+    "context/b75a9e39e520869fbe416dbd7e28bcb2f49d88f39e0a4804cdac0a486ed648f5.json": {
+      "sha256": "784a3f49c6fd2fe4d90f589992cbb996cf58c788ce2674ca51354d55fc646fb7",
+      "bytes": 510
+    },
+    "context/7e8987b015af0e4491fd459c373db3c84cc4b929aaafbf1fdd2663aa67a44441.json": {
+      "sha256": "25bd8b6a1ba6e287952a628276b0806537ac03ca8f54bd44da1db1bef4384e07",
+      "bytes": 508
+    },
+    "context/abdf9538354df6581f53672f09967ce0ba87d69afb23e7cb0ef828d45a4f8591.json": {
+      "sha256": "20f6ac48cc4c3d8a90b097b73720fdda6eaaaed136a017236860241778758102",
+      "bytes": 509
+    },
+    "context/1dd593e5b3ddd732e5530ac7b29f5ebf8708c7685aae0e7256a4e8a138b5b7e8.json": {
+      "sha256": "3ec533b945e08bafc311b44749224455b06ae04a764978bfaa044a072d096983",
+      "bytes": 522
+    },
+    "context/7e70598035d8def8aec950cda03b09356cd794b8c0ae7b21603b32e39961a421.json": {
+      "sha256": "39945135952b58aa5165e6fb1d422227fcea5c75934bf040273bbb085e3c4fda",
+      "bytes": 523
+    },
+    "context/44f214749e2a3f8cdcc42838d317a1907d709a319efb4b71d432d5a7cae2484c.json": {
+      "sha256": "e006b9213d461dc097c1fb136db46b9ab1aaad87064a99d80d7142380b93848f",
+      "bytes": 509
+    },
+    "context/a254752fa553bce54ef7aa83d6f5a65117e607310f3f3a76beab4e4a7c27b4ca.json": {
+      "sha256": "34d81e4ddaf01fc1c3c156a14330f48cf6a78f89723b2906fcbe6f86f261ea4b",
+      "bytes": 510
+    },
+    "context/d041e239598faab7519a0fa4e2b833e66a1cf544895be12682aea5be06c61dc8.json": {
+      "sha256": "dd8c3a19f7b72363b20cfd402248f22ed4265a04ce5a3c553af99cbb7ef7cac8",
+      "bytes": 500
+    },
+    "context/5ac9b39fcfe77e3083fbd1abe36b8a3551a7ecb73bfc267634e55cde6d9815c0.json": {
+      "sha256": "0bffb0a3c8be046fa94c01f2657f6906194404bf561b034d74ef2a8fe960b951",
+      "bytes": 500
+    },
+    "context/c821f63f88c969400c9594fc491ea14996c7e7d44336ab110f6b0d441bf48f26.json": {
+      "sha256": "1543516231196d1013e70fb113e0d0f0fff2fe7ff092b1ed6b717fe928d89af8",
+      "bytes": 498
+    },
+    "context/f6f47bc3b349a247bbdd30e7f5e8ff9880a787ace27d7b76e822547b87b56ccd.json": {
+      "sha256": "d7987d99e603024e808eb881cc5a7b97f72d937f17f3310a5514aea17713f8bc",
+      "bytes": 513
+    },
+    "context/abd2accc3094c18107285394f5759f2c23edd029444173ef911103a2e01c8923.json": {
+      "sha256": "c8a40f4283c7408c133d21c1843d61c17c0c4bc2b3d250ddabd030596ed7d9a0",
+      "bytes": 508
+    },
+    "context/722af5e8d9be01c837d21c1d24a2219919c18a05f85174e5b7e81f13a9911416.json": {
+      "sha256": "cbfa4bbce151699dd532074c096abe5ae0f921725f6996129bc365201b9772fa",
+      "bytes": 509
+    },
+    "context/8ab3c2b627524151e2c9d34078bec234db556204d3dc6a8612d42f1d51376af6.json": {
+      "sha256": "59616ecd67de495b8fc01d781256d629351a19bf08c0f17d341adc351ea4927a",
+      "bytes": 507
+    },
+    "context/a67ce3971b3ed0756ddae85621d4720fde870260d916b68d8f1f4b5c19431b5c.json": {
+      "sha256": "046a0558fafff3fa0ff49c25bc010212ed92312ea30ad6be314bd1134e9407f9",
+      "bytes": 508
+    },
+    "context/d76b53a32ff7eddea2cca5a75676ed93f3db57b62d9a32021364000e0914d100.json": {
+      "sha256": "bb6649c5f2ec7398d617f4508db20fde82fe662082138bc690c0bd70c2683e93",
+      "bytes": 506
+    },
+    "context/53db4d4e3c49ca7001c1b430279f8e2fb555f21255597528e30e4c9c78849999.json": {
+      "sha256": "c05be04864b6368ece5c0f7fdc29d4adc7b29cacb57e423782ae335dafaab4e4",
+      "bytes": 508
+    },
+    "context/fe94b40370674d5cbf626990a227f3eb936954fa868f14725c488b99b562aef6.json": {
+      "sha256": "a14e9c4eb4d461207af6a170ddcf13c93c3787ebfd93a9a19febf607f172d7f9",
+      "bytes": 505
+    },
+    "context/1cf7a801fbec2f0a7dfcda55acf91b108e3cafc5d10215a1084e2d29cb3cc27d.json": {
+      "sha256": "a3987f66cf9810e60f6c1f9d3f1d7d996becb2df9ffe4d6ba109a5e320649197",
+      "bytes": 507
+    },
+    "context/5bc0be730ad9d7adfc87ad629751dcc325dfec8710c2bcc4105ec7d37b52e5d6.json": {
+      "sha256": "cbdc45ff7fb3f7f16143c5be69c0d7564602cdddb94ec3d6f20efa266f1fd6d1",
+      "bytes": 508
+    },
+    "context/d7981431f4bc2cf2bf744807f67c769db1bb92968d98e2bbb9c02ca16513191c.json": {
+      "sha256": "af171b7f34b37af95933f714b28f5577fc282ef7ac194d2872778063959c489e",
+      "bytes": 509
+    },
+    "context/2d3a3d1e40d014c5efc1f41afc3a4d0fd28c9eb9899bc19f08af89515b917653.json": {
+      "sha256": "c52036de109f37ea2d6dde854b7efb953267f76ed099a92c9fad891758eb2f3b",
+      "bytes": 510
+    },
+    "context/d3568208d1be0e014c6cf0d483e03c4a74f050eb90dab672bee03dd6f8cae1d5.json": {
+      "sha256": "4835ae1317b6427084937f15ffcad795ebbe6890be62bd266d4faedfa3869870",
+      "bytes": 510
+    },
+    "context/20134dd2481e0aa57243e91734e0a997fad00417ab058d977f459c79588f43af.json": {
+      "sha256": "3c7488bd4153538c43a1bb75c8ce69b51e81939023a842feb61a9263ee54f67f",
+      "bytes": 509
+    },
+    "context/7877cf3f6829aaff59034130556f1b38bcad42148f10791f1912f1ea346a40cc.json": {
+      "sha256": "b09cb36b9c3e67d3b760cb2f50c2d816c57ea26ed93f2d0f66397081d42e19a0",
+      "bytes": 510
+    },
+    "context/86aaaec3802b12aaa6336a9340554a59082fa169ae02ccc8e925eaab49d1b02a.json": {
+      "sha256": "c4e6fd043aaf7a4441c7458fbfa572e0ac2aa3b3eb917369ce54e689ea5c9148",
+      "bytes": 509
+    },
+    "context/a5eb42a248d31c51e1aee054958d99ecc7506bf1dbb4cb8fa2866b71066419cf.json": {
+      "sha256": "8a5a6f655ff56ab6392b4e20adfa5fb4dff814b94da80e8166a408a631f69f96",
+      "bytes": 509
+    },
+    "context/00da5d4b48b2df4f7998efec8a9486a38324c12eedfd2d7284dbe0781d28fbd6.json": {
+      "sha256": "685a1d64025ca08d80251898ab42740e359118e833ea2f97c09fbd69f3a3c9a7",
+      "bytes": 498
+    },
+    "context/f998ef71c874e3ecb00814244f0bfae0d32b435f9fe3a7091f08d51dad538e43.json": {
+      "sha256": "08205410f803dc48d658fd8de64c85f101ee280e35a0932cdb40e7d99289a50f",
+      "bytes": 499
+    },
+    "context/9ce2e229a0e78a1b3f7b868d525a10cdd67fb8a91d64ed537128acca1325de7f.json": {
+      "sha256": "bc3a01881b036113d0a62d68a23b5cb8c4454ba8e98b1135bbfb4e006738bed5",
+      "bytes": 499
+    },
+    "context/9d12f9a8f1ea6b938c33e78ca229846da62e84d294f69d498fcd0885199091e5.json": {
+      "sha256": "bcf92b6cfe0016bee95f1be8b6c5872fb8f7189441686353ed2b9d0bf51d7c72",
+      "bytes": 500
+    },
+    "context/e9f4834d2665c5b2072d1d760a5dd0112089414688fca5c25ba62892dbd0a63f.json": {
+      "sha256": "c3729455b94acc02cb0dc89d2a231f2441345efa38f8f429bebbe995ffb0e095",
+      "bytes": 507
+    },
+    "context/14e6cb3d02f331d50869f08102871f3844a31e774db933d6be0042895ef678f4.json": {
+      "sha256": "3d2a5e22016224cd7f28ac594aee00d7f67ce8f5fdd03d63b0729e39aa1940b1",
+      "bytes": 508
+    },
+    "context/e527a86f06e07126625ac8c2f0d30bae540aa183db41c7701539949a62dcb340.json": {
+      "sha256": "a1fa3c72b463ee4df0236aad55be22eefa068b9117e070a7d5f1b868915ece5d",
+      "bytes": 508
+    },
+    "context/fea0c5f148acbc2eac08c90d6f84aa9c7a5e80832ab6f9c831ee61451a815f8b.json": {
+      "sha256": "4dd667b4fb8a85c8ee88ceddbd5948d663117099756ca907bf6b9ffe7b0202eb",
+      "bytes": 523
+    },
+    "context/8699685746240071e5783d1186aad8ec34063b6b1f5bbb976bbb425939a3840a.json": {
+      "sha256": "6f5fa43f2f253575726566aa170198cc521f4a61fa040659899ffe2b46bf01db",
+      "bytes": 505
+    },
+    "context/74f7da2a94bab65514153280cfde4f9387d646d6b3cf7e52d4da425f0e8ca84d.json": {
+      "sha256": "7bd32789a96b6e49fc551c428079558767204eeb7909cd68d4c2469b36a98a2a",
+      "bytes": 506
+    },
+    "context/c228f7aad6087bad5f016e8c62c5350d18cc96dd1627a09a64d301e018d00162.json": {
+      "sha256": "e79dd11afad7aaf9cdb1afc31aa665cec9581c70dd8503dec70a42eab8676c8c",
+      "bytes": 506
+    },
+    "context/af7d91d68f0c326b015772041abcde5a14b11ebd9c4e2aad9e2760acbc059844.json": {
+      "sha256": "7dc1f41cfd1eef50ec313f6fb64a15a83d9147ee9c86c3725248bdf116c2e2a0",
+      "bytes": 507
+    },
+    "context/568503ca909715b3169d91f79b2308d8b59215e43e7003c0ed63619383adfc26.json": {
+      "sha256": "1f42fb5943d3f9ac906901dd61158e90ce026cdffbb26f96a97f090d3029b1e0",
+      "bytes": 513
+    },
+    "context/12c26608889d7d8e08b06aadae3ac950c7b7d3f1261c733bf7a67358eb10a3a1.json": {
+      "sha256": "d70b41c8fb3e89dc0050e9119761dfff6ccab97a7f1cb39de5148c547f0e432e",
+      "bytes": 515
+    },
+    "context/3c9dcd6048500093936359c1039e0bc07b9a0e687de4da5df30b855ca8590f3c.json": {
+      "sha256": "c2ba50ddb2d74b17a615111a48a2002b11af4cdba93430d4d6835445734a4dda",
+      "bytes": 506
+    },
+    "context/920a947522e65ecf0f5ea837d27188b4d1c6daed84892878a0c1f4e13ca8df31.json": {
+      "sha256": "d52d8b7ab5cfb6ca008a01b88dad51d2bdb2ba98c1ae3cb846902a0159b38a89",
+      "bytes": 516
+    },
+    "context/aa04a028063925f4450d0e1fcef16caa0653ed066fd55cc2997d550f3bdfbf8e.json": {
+      "sha256": "85071de1047de6bee3244a1ea2c2e3f707685654b253e2a2a6909f7ca4b5539c",
+      "bytes": 514
+    },
+    "context/35beb081dd9be72cf6ada9001e51a46fe43adacce5e82612a5983076997f4560.json": {
+      "sha256": "f3fc4b28f3d33a249129cf2e8c6d07a952253917f6aa2178a1620082065ad11b",
+      "bytes": 516
+    },
+    "context/9294b145a3898215bce88e87664b0e633864563687ac251374f347797831c074.json": {
+      "sha256": "aa427f59fe35970f04f974d72a48ec8bf84e581e2c4a88037c6a2a1f5b9dc6ed",
+      "bytes": 507
+    },
+    "context/1dc86d731f77993c8cf261b2e1923fb878ae8e7640e03bb1c7d71701cf0d61b6.json": {
+      "sha256": "7caff9e37f0051ee923e6001f328e60fe4905d58973196d121f906f3a0bcdb29",
+      "bytes": 517
+    },
+    "context/dbc948d3bbe9d2aba066dc132b0777902392d1e649d1b61b1595fb2fce5f1a55.json": {
+      "sha256": "83bb9057ab82ee4d16e1e9624bbc873587c09c339130649bf521c74e65dc274d",
+      "bytes": 520
+    },
+    "source/baseline-tracked-vs-e165.patch": {
+      "sha256": "91c5be3024020f23c4d6440311e7871f97f28cd31fbd7d40e6c6ee4e3bbbd5c4",
+      "bytes": 51025
+    },
+    "source/candidate-tracked-vs-e165.patch": {
+      "sha256": "dfefbc113d3298810c34503401cf415112f5eefc5ec44d6a18f54ae53edc4994",
+      "bytes": 103682
+    },
+    "source/common/Cargo.lock": {
+      "sha256": "b05348248006ea8422da786d1bf6d85b8f5bc04706b91e5b8f1fafd55b507bf9",
+      "bytes": 151728
+    },
+    "source/common/crates/onnx-runtime-session/Cargo.toml": {
+      "sha256": "395614bb5bdef7d0de4cd8bf1c2241792dc2c2262c9090e1efff537f663f9c0e",
+      "bytes": 3020
+    },
+    "source/common/crates/onnx-runtime-session/benches/expert_cost_calibration.rs": {
+      "sha256": "6f170b1f322cc9c64125160f38019856a3f47c2c60e43e5e1161c6296deea8fc",
+      "bytes": 52111
+    },
+    "source/common/docs/benchmarks/expert-funded-window.md": {
+      "sha256": "ea8fbe74a10bf3d2bbb38d7df4db8ba2488e20575be913a8360c0cecff5818c8",
+      "bytes": 6027
+    }
+  },
+  "archive": {
+    "path": "raw-evidence.tar.gz",
+    "sha256": "5c0462dd582b96bf2cc02191c3c12ed863b6a13903f18620480f8fdcf68e99d0",
+    "bytes": 1622790,
+    "uncompressed_payload_bytes": 12061723
+  }
+}

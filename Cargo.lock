@@ -3442,6 +3442,7 @@ dependencies = [
  "prost",
  "rayon",
  "serde_json",
+ "sha2",
  "smallvec",
  "thiserror 2.0.21",
 ]

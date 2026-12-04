@@ -5,17 +5,26 @@ use onnx_runtime_ep_api::sources::ResourceMappingAdmission;
 use onnx_runtime_ep_api::{ExecutionProvider, ExpertCostEstimate, ExpertPlacementPolicy};
 use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use onnx_runtime_ir::{DataType, TensorData, WeightRef};
-use onnx_runtime_memory_api::DeviceKey;
-use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+use onnx_runtime_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
+use onnx_runtime_memory_governor::{
+    CapacityRange, HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor,
+    ManagedAllocationState, MemoryAuthorityId, MemoryGovernor, MemoryLease, ProcessMemoryManager,
+};
+use onnx_runtime_optimizer::{OptimizationPass, PassContext};
 use onnx_runtime_ort_testkit::routed_moe::{fixture_banks, unfused_reference};
 use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
 use onnx_runtime_tracer::{TraceContext, TraceVerbosity};
 use prost::Message;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{error::Error, path::PathBuf, sync::Arc, time::Instant};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+#[derive(Clone)]
 struct Config {
+    scenario: String,
+    prime_rows: usize,
+    qualification_only: bool,
     arm: String,
     route: String,
     owner: String,
@@ -42,6 +51,9 @@ fn product(values: &[usize]) -> Result<usize> {
 impl Config {
     fn parse() -> Result<Self> {
         let mut c = Self {
+            scenario: "standard".into(),
+            prime_rows: 0,
+            qualification_only: false,
             arm: "cpu".into(),
             route: "clustered".into(),
             owner: "same".into(),
@@ -57,6 +69,10 @@ impl Config {
         };
         let mut args = std::env::args().skip(1);
         while let Some(key) = args.next() {
+            if key == "--qualification-only" {
+                c.qualification_only = true;
+                continue;
+            }
             let value = args
                 .next()
                 .ok_or_else(|| reject(format!("{key} requires a value")))?;
@@ -66,6 +82,8 @@ impl Config {
                     .map_err(|e| reject(format!("{key}={value}: {e}")))
             };
             match key.as_str() {
+                "--scenario" => c.scenario = value,
+                "--prime-rows" => c.prime_rows = number()?,
                 "--arm" => c.arm = value,
                 "--route" => c.route = value,
                 "--owner" => c.owner = value,
@@ -80,17 +98,27 @@ impl Config {
                 "--plugin" => c.plugin = Some(value.into()),
                 _ => {
                     return Err(reject(format!(
-                        "unknown option {key}; expected --arm cpu|mlx --rows N --hidden N --intermediate N --iterations N --warmup N --arena-mib N --owner same|new --route clustered|sparse --output PATH [--trace PATH] [--plugin PATH]"
+                        "unknown option {key}; expected --arm cpu|mlx --rows N --hidden N --intermediate N --iterations N --warmup N --arena-mib N --owner same|new --route clustered|sparse|dense --scenario standard|funded-window --prime-rows N --output PATH [--trace PATH] [--qualification-only] [--plugin PATH]"
                     )));
                 }
             }
         }
         if !matches!(c.arm.as_str(), "cpu" | "mlx")
-            || !matches!(c.route.as_str(), "clustered" | "sparse")
+            || !matches!(c.route.as_str(), "clustered" | "sparse" | "dense")
             || !matches!(c.owner.as_str(), "same" | "new")
         {
             return Err(reject(
-                "invalid --arm/--route/--owner; expected cpu|mlx, clustered|sparse, same|new",
+                "invalid --arm/--route/--owner; expected cpu|mlx, clustered|sparse|dense, same|new",
+            ));
+        }
+        if !matches!(c.scenario.as_str(), "standard" | "funded-window")
+            || (c.prime_rows != 0
+                && (c.scenario != "funded-window" || !c.prime_rows.is_multiple_of(4)))
+            || (c.scenario == "funded-window" && c.warmup < 2)
+            || (c.scenario == "standard" && c.route == "dense")
+        {
+            return Err(reject(
+                "--scenario must be standard|funded-window; --prime-rows must be zero or a positive multiple of4 in funded-window; funded-window needs --warmup >=2 complete ABA rounds; dense route requires funded-window",
             ));
         }
         if c.rows == 0
@@ -114,7 +142,11 @@ impl Config {
         }
         // Coarse admission for the major fixture/oracle tensors, not RSS accounting.
         let estimate = product(&[c.hidden, c.intermediate, 3, 32])?
-            .checked_add(product(&[c.rows, c.hidden.max(c.intermediate), 64])?)
+            .checked_add(product(&[
+                c.rows.max(c.prime_rows),
+                c.hidden.max(c.intermediate),
+                64,
+            ])?)
             .ok_or_else(|| reject("fixture estimate overflow"))?;
         if estimate > c.arena_bytes {
             return Err(reject(format!(
@@ -132,16 +164,26 @@ impl Config {
                 "--output and optional --trace must be distinct fresh paths; existing results will not be overwritten",
             ));
         }
+        if c.qualification_only && c.trace.is_none() {
+            return Err(reject(
+                "--qualification-only requires --trace PATH for the independent Full qualification; no measurement owners will run",
+            ));
+        }
         if [
             "ONNXRUNTIME_EP_MLX_TRACE",
             "ONNX_GENAI_PROFILE_OPS",
             "ONNXRUNTIME_EP_MLX_EXPERIMENTAL_BLOCK16_GEMV",
+            "ONNXRUNTIME_EP_MLX_NO_COMPILE",
+            "ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE",
+            "ONNXRUNTIME_EP_MLX_NO_EXACT_QGEMV",
         ]
         .into_iter()
-        .any(|key| std::env::var_os(key).is_some())
-        {
+        .any(|key| {
+            std::env::var_os(key).is_some()
+                && !(key == "ONNXRUNTIME_EP_MLX_TRACE" && c.qualification_only)
+        }) {
             return Err(reject(
-                "clear MLX trace, ONNX_GENAI_PROFILE_OPS and experimental block16 flags for trace-off production timing; --trace creates a separate Root qualification trace",
+                "clear profiler/experimental flags; MLX native trace is permitted only with --qualification-only --trace PATH, never in the measurement process",
             ));
         }
         if c.plugin.is_none() {
@@ -181,7 +223,9 @@ fn data(c: &Config) -> Result<Data> {
                 .map(|n| {
                     if name == "router" {
                         let row = n / 3;
-                        let picked = if c.route == "clustered" {
+                        let picked = if c.route == "dense" {
+                            true
+                        } else if c.route == "clustered" {
                             row < c.rows / 4
                         } else {
                             row % 4 == 0
@@ -242,7 +286,11 @@ fn files(data: &Data, c: &Config, owner: usize) -> Result<Files> {
     ));
     std::fs::create_dir(&dir)?;
     let files = Files(dir);
-    let mut graph = data.graph.clone();
+    let mut graph = if c.scenario == "funded-window" {
+        dynamic_routed_graph(data)?
+    } else {
+        data.graph.clone()
+    };
     let ids = graph
         .inputs
         .iter()
@@ -334,20 +382,383 @@ fn files(data: &Data, c: &Config, owner: usize) -> Result<Files> {
     std::fs::write(files.0.join("model.onnx"), model.encode_to_vec())?;
     Ok(files)
 }
-fn session(c: &Config, files: &Files) -> Result<InferenceSession> {
+// Benchmark-local observation of the actual issuer; no credit is fabricated.
+struct WorkspaceIssuer {
+    inner: LedgerGovernor,
+    records: std::sync::Mutex<Vec<Value>>,
+}
+impl WorkspaceIssuer {
+    fn record(&self, minimum: u64, preferred: u64, granted: Option<u64>) {
+        self.records.lock().expect("benchmark issuer records poisoned").push(
+            json!({"minimum_bytes":minimum,"preferred_bytes":preferred,"granted_bytes":granted}),
+        );
+    }
+}
+impl MemoryGovernor for WorkspaceIssuer {
+    fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
+        self.inner.authority_id(tier)
+    }
+    fn reserve(
+        &self,
+        tier: Tier,
+        bytes: u64,
+        role: MemoryRole,
+        holder: HolderId,
+    ) -> std::result::Result<MemoryLease, MemoryError> {
+        let result = self.inner.reserve(tier, bytes, role, holder);
+        if matches!(role, MemoryRole::Workspace { .. }) {
+            self.record(bytes, bytes, result.as_ref().ok().map(MemoryLease::bytes));
+        }
+        result
+    }
+    fn try_reserve_range(
+        &self,
+        tier: Tier,
+        capacity: CapacityRange,
+        role: MemoryRole,
+        holder: HolderId,
+    ) -> std::result::Result<Option<MemoryLease>, MemoryError> {
+        let result = self.inner.try_reserve_range(tier, capacity, role, holder);
+        if matches!(role, MemoryRole::Workspace { .. }) {
+            self.record(
+                capacity.minimum(),
+                capacity.preferred(),
+                result
+                    .as_ref()
+                    .ok()
+                    .and_then(|x| x.as_ref())
+                    .map(MemoryLease::bytes),
+            );
+        }
+        result
+    }
+    fn pressure_registry(
+        &self,
+        tier: Tier,
+    ) -> Option<onnx_runtime_memory_governor::PressureRegistry> {
+        self.inner.pressure_registry(tier)
+    }
+    fn reserve_mapped_allowance(
+        &self,
+        tier: Tier,
+        bytes: u64,
+        role: MemoryRole,
+        holder: HolderId,
+    ) -> std::result::Result<onnx_runtime_memory_governor::MappedAllowance, MemoryError> {
+        self.inner
+            .reserve_mapped_allowance(tier, bytes, role, holder)
+    }
+    fn register_reclaimable_mapped_holder(
+        &self,
+        holder: &Arc<dyn onnx_runtime_memory_governor::ReclaimableMappedHolder>,
+    ) -> std::result::Result<onnx_runtime_memory_governor::MappedHolderRegistration, MemoryError>
+    {
+        self.inner.register_reclaimable_mapped_holder(holder)
+    }
+    fn prepare_mapped_growth(
+        &self,
+        requester: &onnx_runtime_memory_governor::MappedAllowance,
+        bytes: u64,
+    ) -> std::result::Result<onnx_runtime_memory_governor::MappedGrowthGrant, MemoryError> {
+        self.inner.prepare_mapped_growth(requester, bytes)
+    }
+    fn mapped_growth_metrics(&self) -> Option<onnx_runtime_memory_governor::MappedGrowthMetrics> {
+        self.inner.mapped_growth_metrics()
+    }
+    fn record_committed(
+        &self,
+        tier: Tier,
+        bytes: u64,
+        role: MemoryRole,
+        holder: HolderId,
+    ) -> std::result::Result<MemoryLease, MemoryError> {
+        // An accomplished commitment is not another reserve attempt. Preserve
+        // the real ledger behavior and do not count it as a workspace request.
+        self.inner.record_committed(tier, bytes, role, holder)
+    }
+    fn oversubscribed_bytes(&self, tier: Tier) -> u64 {
+        self.inner.oversubscribed_bytes(tier)
+    }
+    fn available(&self, tier: Tier) -> u64 {
+        self.inner.available(tier)
+    }
+    fn used(&self, tier: Tier) -> u64 {
+        self.inner.used(tier)
+    }
+}
+struct SessionCase {
+    session: InferenceSession,
+    manager: ProcessMemoryManager,
+    governor: Arc<WorkspaceIssuer>,
+}
+impl std::ops::Deref for SessionCase {
+    type Target = InferenceSession;
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
+impl std::ops::DerefMut for SessionCase {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.session
+    }
+}
+impl SessionCase {
+    // Called only outside Session.run timing. These are real manager identities,
+    // not addresses/requested capacities. Step returns its loan to this pool.
+    fn snapshot(&self) -> Result<Value> {
+        let snapshot = self.manager.snapshot()?;
+        let mut pools = Vec::new();
+        for allocation in snapshot
+            .allocations
+            .iter()
+            .filter(|a| matches!(a.role, MemoryRole::Workspace { .. }))
+        {
+            if allocation.state != ManagedAllocationState::Live
+                || allocation.physical_bytes.is_none()
+                || allocation.charged_bytes == 0
+            {
+                return Err(reject(
+                    "Host workspace manager record is not a live funded physical allocation; reject this benchmark qualification",
+                ));
+            }
+            pools.push(json!({"allocation_identity":format!("{:?}",allocation.identity),"binding_identity":format!("{:?}",allocation.binding),"state":"Live","physical_bytes":allocation.physical_bytes,"charged_bytes":allocation.charged_bytes,"authority":format!("{:?}",allocation.authority),"role":format!("{:?}",allocation.role)}));
+        }
+        let records = self
+            .governor
+            .records
+            .lock()
+            .map_err(|_| reject("benchmark issuer records poisoned"))?;
+        Ok(
+            json!({"workspace_allocations":pools,"issuer_calls":records.len(),"issuer_requests_and_grants":*records,"scope":"actual Host pool records; no hard RSS, GPU residency or per-Run Session-private slot claim"}),
+        )
+    }
+}
+fn dynamic_routed_graph(data: &Data) -> Result<onnx_runtime_ir::Graph> {
+    use onnx_runtime_ir::{Dim, Graph, Node, NodeId};
+    let mut source = data.graph.clone();
+    onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion
+        .run(&mut source, &PassContext::new())?;
+    onnx_runtime_optimizer::routed_moe::RoutedMoeFusion.run(&mut source, &PassContext::new())?;
+    let nodes = source
+        .nodes
+        .values()
+        .filter(|n| {
+            n.domain == onnx_runtime_ir::RUNTIME_DOMAIN
+                && n.op_type == onnx_runtime_ir::routed_moe::OP
+        })
+        .collect::<Vec<_>>();
+    if nodes.len() != 1 {
+        return Err(reject(
+            "cold production fusion must produce exactly one Routed node before dynamic export",
+        ));
+    }
+    let node = nodes[0];
+    let mut graph = Graph::new();
+    let axis = graph.intern_symbol("N");
+    graph.opset_imports = source.opset_imports.clone();
+    let mut inputs = Vec::new();
+    for input in &node.inputs {
+        let id = input
+            .ok_or_else(|| reject("dynamic fixture Routed boundary contains an absent input"))?;
+        let value = source.value(id);
+        let name = value
+            .name
+            .as_ref()
+            .ok_or_else(|| reject("dynamic fixture boundary unnamed"))?;
+        let mut shape = value.shape.clone();
+        if name == "x" {
+            shape[1] = Dim::Symbolic(axis);
+        }
+        if name == "router" {
+            shape[0] = Dim::Symbolic(axis);
+        }
+        let id = graph.create_named_value(name, value.dtype, shape);
+        graph.add_input(id);
+        inputs.push(Some(id));
+    }
+    let output_id = node.outputs.first().copied().flatten().ok_or_else(|| {
+        reject("cold fused Routed node has no output value; cannot export dynamic benchmark graph")
+    })?;
+    let value = source.value(output_id);
+    let mut shape = value.shape.clone();
+    shape[1] = Dim::Symbolic(axis);
+    let output = graph.create_named_value("y", value.dtype, shape);
+    let mut lowered = Node::new(NodeId(0), &node.op_type, inputs, vec![output]);
+    lowered.domain = node.domain.clone();
+    lowered.attributes = node.attributes.clone();
+    graph.insert_node(lowered);
+    graph.add_output(output);
+    Ok(graph)
+}
+struct Workload {
+    rows: usize,
+    route: String,
+    inputs: [Vec<(String, Tensor)>; 2],
+    expected: [Vec<f32>; 2],
+}
+fn workload(c: &Config, rows: usize, route: &str, banks: &Data) -> Result<Workload> {
+    let mut local = c.clone();
+    local.rows = rows;
+    local.route = route.into();
+    let data = data(&local)?;
+    for name in ["w1", "s1", "z1", "w2", "s2", "z2"] {
+        let a = &data
+            .inputs
+            .iter()
+            .find(|(n, _)| n == name)
+            .ok_or_else(|| reject("oracle bank missing"))?
+            .1;
+        let b = &banks
+            .inputs
+            .iter()
+            .find(|(n, _)| n == name)
+            .ok_or_else(|| reject("serialized bank missing"))?
+            .1;
+        if a.dtype != b.dtype || a.shape != b.shape || a.as_bytes() != b.as_bytes() {
+            return Err(reject(
+                "runtime-shape oracle changed external bank bytes or metadata",
+            ));
+        }
+    }
+    let mut graph = unfused_reference(&data.graph, data.banks);
+    let selected = graph.outputs.len();
+    graph.add_output(data.selected);
+    let mut oracle = InferenceSession::from_graph(graph)?;
+    let inputs = [
+        runtime_inputs(&data, &local, 0)?,
+        runtime_inputs(&data, &local, 1)?,
+    ];
+    let mut expected = Vec::new();
+    for runtime in &inputs {
+        let args = data
+            .inputs
+            .iter()
+            .map(|(name, t)| {
+                (
+                    name.as_str(),
+                    runtime
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map_or(t, |(_, t)| t),
+                )
+            })
+            .collect::<Vec<_>>();
+        let output = oracle.run(&args)?;
+        let expected_rows = if route == "dense" { rows } else { rows / 4 };
+        if output[selected]
+            .to_vec_i64()
+            .iter()
+            .filter(|&&e| e == 1)
+            .count()
+            != expected_rows
+        {
+            return Err(reject(
+                "independent standard TopK row population disagrees with requested route",
+            ));
+        }
+        let reference = output[0].to_vec_f32();
+        let peak = reference.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        if reference.is_empty()
+            || reference.iter().any(|v| !v.is_finite())
+            || peak <= 100. * ORACLE_ABS_TOLERANCE
+        {
+            return Err(reject(
+                "independent standard oracle must be finite and nontrivial; zero alternative must fail",
+            ));
+        }
+        let zero = Tensor::from_f32(&output[0].shape, &vec![0.; reference.len()])?;
+        if check(&[zero], &reference).is_ok() {
+            return Err(reject(
+                "all-zero negative control unexpectedly passed independent oracle",
+            ));
+        }
+        expected.push(reference);
+    }
+    if !expected[0]
+        .iter()
+        .zip(&expected[1])
+        .any(|(a, b)| (a - b).abs() > ORACLE_ABS_TOLERANCE + ORACLE_REL_TOLERANCE * b.abs())
+    {
+        return Err(reject(
+            "A/B input variants do not produce independently distinguishable outputs",
+        ));
+    }
+    Ok(Workload {
+        rows,
+        route: route.into(),
+        inputs,
+        expected: expected
+            .try_into()
+            .map_err(|_| reject("oracle must produce exactly A/B references"))?,
+    })
+}
+
+fn bank_manifest(files: &Files) -> Result<Value> {
+    let bytes = std::fs::read(files.0.join("model.onnx"))?;
+    let model = onnx_runtime_loader::proto::onnx::ModelProto::decode(bytes.as_slice())?;
+    let mut banks = Vec::new();
+    for tensor in model
+        .graph
+        .as_ref()
+        .ok_or_else(|| reject("serialized model has no graph"))?
+        .initializer
+        .iter()
+        .filter(|t| matches!(t.name.as_str(), "w1" | "s1" | "z1" | "w2" | "s2" | "z2"))
+    {
+        let properties = tensor
+            .external_data
+            .iter()
+            .map(|p| (p.key.as_str(), p.value.as_str()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let location = properties
+            .get("location")
+            .ok_or_else(|| reject("external bank location missing"))?;
+        let offset = properties
+            .get("offset")
+            .ok_or_else(|| reject("external bank offset missing"))?
+            .parse::<usize>()?;
+        let length = properties
+            .get("length")
+            .ok_or_else(|| reject("external bank length missing"))?
+            .parse::<usize>()?;
+        let payload = std::fs::read(files.0.join(location))?;
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| reject("bank extent overflow"))?;
+        let view = payload
+            .get(offset..end)
+            .ok_or_else(|| reject("external bank view exceeds actual file"))?;
+        if tensor.data_location != 1 || !tensor.raw_data.is_empty() {
+            return Err(reject("bank must remain a true external initializer"));
+        }
+        banks.push(json!({"name":tensor.name,"dtype":tensor.data_type,"shape":tensor.dims,"location":location,"view_offset":offset,"view_bytes":length,"file_bytes":payload.len(),"file_sha256":format!("{:x}",Sha256::digest(&payload)),"view_sha256":format!("{:x}",Sha256::digest(view))}));
+    }
+    if banks.len() != 6 {
+        return Err(reject(
+            "serialized model must preserve exactly six true external banks",
+        ));
+    }
+    Ok(json!(banks))
+}
+fn session(c: &Config, files: &Files) -> Result<SessionCase> {
     let manager = ProcessMemoryManager::new()?;
     let host_limit = u64::try_from(c.arena_bytes)?
         .checked_mul(8)
         .ok_or_else(|| reject("host capacity overflow"))?;
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
-        DeviceKey::HOST,
-        0,
-        host_limit,
-        0,
-    )));
+    let governor = Arc::new(WorkspaceIssuer {
+        records: std::sync::Mutex::new(Vec::new()),
+        inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            host_limit,
+            0,
+        )),
+    });
+    let pool = HostWorkspacePool::governed(&manager, governor.clone())?;
     let host = Arc::new(CpuExecutionProvider::initialized_with_resources(
         CpuMemoryResources::default()
-            .with_buffer_memory(CpuBufferMemory::governed(&manager, governor)?)?,
+            .with_buffer_memory(CpuBufferMemory::governed(&manager, governor.clone())?)?
+            .with_workspace_pool(pool)?,
     )?);
     let domain = host
         .resource_domain()
@@ -393,18 +804,22 @@ fn session(c: &Config, files: &Files) -> Result<InferenceSession> {
         .execution_provider(provider)
         .external_weight_mapping_admission(Arc::new(ResourceMappingAdmission::new(funding)?))
         .option("optimization", "none");
-    let session = builder.execution_resources(resources).build()?;
-    if !session
-        .graph()
-        .nodes
-        .values()
-        .any(|n| n.op_type == onnx_runtime_ir::routed_moe::OP)
-    {
+    let mut session = builder.execution_resources(resources).build()?;
+    // Explicit per-Session tracing-off contract for every timed owner.
+    // The separate qualification Session replaces this with local Full.
+    session.set_trace_context(TraceContext::noop());
+    if !session.graph().nodes.values().any(|n| {
+        n.domain == onnx_runtime_ir::RUNTIME_DOMAIN && n.op_type == onnx_runtime_ir::routed_moe::OP
+    }) {
         return Err(reject(
-            "production CPU claim did not fuse the standard source MoE graph; calibration would measure the wrong path",
+            "loaded Session has no routed expert node; requested calibration path was not retained",
         ));
     }
-    Ok(session)
+    Ok(SessionCase {
+        session,
+        manager,
+        governor,
+    })
 }
 #[cfg(unix)]
 fn process_cpu_ns() -> Result<u64> {
@@ -437,7 +852,7 @@ fn runtime_inputs(data: &Data, c: &Config, variant: usize) -> Result<Vec<(String
                     .map(|v| v + variant as f32 / 64.)
                     .collect::<Vec<_>>();
                 Ok((n.clone(), Tensor::from_f32(&t.shape, &values)?))
-            } else if variant == 1 {
+            } else if variant == 1 && c.scenario == "standard" {
                 let values = (0..c.rows * 3)
                     .map(|index| {
                         let row = index / 3;
@@ -513,9 +928,13 @@ fn measure(
     iteration: usize,
     variant: usize,
 ) -> Result<(Value, Vec<Tensor>)> {
+    let borrowed = inputs
+        .iter()
+        .map(|(name, tensor)| (name.as_str(), tensor))
+        .collect::<Vec<_>>();
     let cpu = process_cpu_ns()?;
     let start = Instant::now();
-    let outputs = run(session, inputs)?; // Host outputs: each call completes before timer stop.
+    let outputs = session.run(&borrowed)?; // Host outputs: each call completes before timer stop.
     let wall = start.elapsed().as_nanos();
     let cpu = process_cpu_ns()?
         .checked_sub(cpu)
@@ -526,209 +945,290 @@ fn measure(
     ))
 }
 fn execute(c: &Config) -> Result<Value> {
-    let data = data(c)?;
-    let mut original = unfused_reference(&data.graph, data.banks);
-    let selected = original.outputs.len();
-    original.add_output(data.selected);
-    let mut oracle = InferenceSession::from_graph(original)?;
-    let runtime = [runtime_inputs(&data, c, 0)?, runtime_inputs(&data, c, 1)?];
-    let mut expected = Vec::new();
-    for inputs in &runtime {
-        let all = data
-            .inputs
-            .iter()
-            .map(|(n, t)| {
-                if n == "x" || n == "router" {
-                    (
-                        &n[..],
-                        &inputs
-                            .iter()
-                            .find(|(candidate, _)| candidate == n)
-                            .expect("constructed runtime input")
-                            .1,
-                    )
-                } else {
-                    (&n[..], t)
-                }
-            })
-            .collect::<Vec<_>>();
-        let out = oracle.run(&all)?;
-        if out[selected]
-            .to_vec_i64()
-            .iter()
-            .filter(|&&e| e == 1)
-            .count()
-            != c.rows / 4
-        {
-            return Err(reject(
-                "independent standard TopK did not select the requested expert1 row count",
-            ));
+    let oracle_cpu = process_cpu_ns()?;
+    let oracle_start = Instant::now();
+    let fixture = data(c)?;
+    // Each runtime geometry gets a separate unfused standard graph and oracle;
+    // only bank bytes/metadata are shared. No dynamic standard-match claim.
+    let current = workload(c, c.rows, &c.route, &fixture)?;
+    let clustered = workload(c, c.rows, "clustered", &fixture)?;
+    let prime = if c.prime_rows > 0 {
+        Some(workload(c, c.prime_rows, &c.route, &fixture)?)
+    } else {
+        None
+    };
+    let oracle_setup = json!({"wall_ns":oracle_start.elapsed().as_nanos().to_string(),"process_cpu_ns":process_cpu_ns()?.checked_sub(oracle_cpu).ok_or_else(||reject("process CPU moved backwards"))?,"scope":"fixture inputs and independent standard oracles for each runtime geometry/route, outside all measured Session samples"});
+    let mut sequence = vec![(&current, "first_current_session_run", 0, 0)];
+    if c.scenario == "funded-window" {
+        for variant in [0, 1, 0] {
+            sequence.push((&clustered, "ordinary_body_warmup", 0, variant));
         }
-        let reference = out[0].to_vec_f32();
-        if reference.is_empty() || reference.iter().any(|value| !value.is_finite()) {
-            return Err(reject(
-                "independent unfused oracle returned empty/non-finite output; reduce shape or input amplitudes before calibration",
-            ));
+        for variant in [0, 1, 0] {
+            sequence.push((&current, "preprime_route_warmup", 0, variant));
         }
-        let peak = reference
-            .iter()
-            .map(|value| value.abs())
-            .fold(0f32, f32::max);
-        if peak <= 100. * ORACLE_ABS_TOLERANCE {
-            return Err(reject(format!(
-                "independent unfused oracle peak {peak} is too small relative to absolute tolerance {ORACLE_ABS_TOLERANCE}; increase fixture signal before calibration so an all-zero alternative cannot pass"
-            )));
+        if let Some(prime) = &prime {
+            sequence.push((prime, "prime_current_session", 0, 0));
         }
-        expected.push(reference);
+        sequence.push((&current, "first_postprime_run", 0, 0));
+        for iteration in 0..c.warmup {
+            for variant in [0, 1, 0] {
+                sequence.push((&current, "postprime_warmup_aba", iteration, variant));
+            }
+        }
+    } else {
+        for iteration in 0..c.warmup {
+            sequence.push((&current, "warmup", iteration, iteration % 2));
+        }
     }
-    drop(oracle);
-    let mut samples = Vec::new();
+    for iteration in 0..c.iterations {
+        for variant in [0, 1, 0] {
+            sequence.push((&current, "warm_aba", iteration, variant));
+        }
+    }
     let mut setup = Vec::new();
-    let mut qualification_samples = Vec::new();
-    let mut qualification_summary = Value::Null;
-    for owner in 0..if c.owner == "new" { 2 } else { 1 } {
+    let mut samples = Vec::new();
+    let mut transitions = Vec::new();
+    let mut resource_snapshots = Vec::new();
+    let mut qualification_runs = Vec::new();
+    for owner in 0..if c.qualification_only {
+        0
+    } else if c.owner == "new" {
+        2
+    } else {
+        1
+    } {
         let start = Instant::now();
-        let files = files(&data, c, owner)?;
+        let files = files(&fixture, c, owner)?;
         let file_wall = start.elapsed().as_nanos();
+        let bank_manifest = bank_manifest(&files)?;
+        let model_sha256 = format!(
+            "{:x}",
+            Sha256::digest(std::fs::read(files.0.join("model.onnx"))?)
+        );
         let cpu = process_cpu_ns()?;
         let start = Instant::now();
         let mut session = session(c, &files)?;
-        setup.push(json!({"owner":owner,"file_creation_wall_ns":file_wall.to_string(),"session_load_compile_wall_ns":start.elapsed().as_nanos().to_string(),"session_load_compile_process_cpu_ns":process_cpu_ns()?.checked_sub(cpu).ok_or_else(||reject("process CPU clock moved backwards"))?,"model_path":files.0.join("model.onnx")}));
-        let (sample, out) = measure(
-            &mut session,
-            &runtime[0],
-            "first_current_session_run",
-            owner,
-            0,
-            0,
-        )?;
-        samples.push(sample);
-        check(&out, &expected[0])?;
-        for n in 0..c.warmup {
-            let variant = n % 2;
-            check(&run(&mut session, &runtime[variant])?, &expected[variant])?;
-        }
-        for iteration in 0..c.iterations {
-            for variant in [0, 1, 0] {
-                let (sample, out) = measure(
-                    &mut session,
-                    &runtime[variant],
-                    "warm_aba",
-                    owner,
-                    iteration,
-                    variant,
-                )?;
-                samples.push(sample);
-                check(&out, &expected[variant])?;
-            }
-        }
-    }
-    if let Some(path) = &c.trace {
-        // Fresh Session: qualification never warms the measured Session or adds
-        // observer work to its timing samples. First-run lazy work remains visible;
-        // Session construction/compile is recorded separately in setup.
-        let files = files(&data, c, 2)?;
-        let mut qualification = session(c, &files)?;
-        let (trace, events) = TraceContext::in_memory();
-        let trace = trace.with_verbosity(TraceVerbosity::Full);
-        qualification.set_trace_context(trace.clone());
-        let phases = std::iter::once(("first_current_session_run", 0, 0))
-            .chain((0..c.warmup).map(|n| ("warmup", n, n % 2)))
-            .chain((0..c.iterations).flat_map(|iteration| {
-                [0, 1, 0]
-                    .into_iter()
-                    .map(move |variant| ("warm_aba", iteration, variant))
-            }));
-        for (run_index, (phase, iteration, variant)) in phases.enumerate() {
-            let marker = trace.span(
-                format!("calibration.run.{run_index}.{phase}.variant.{variant}"),
-                "calibration.control",
-            );
-            let (sample, out) = measure(
-                &mut qualification,
-                &runtime[variant],
+        setup.push(json!({"owner":owner,"file_creation_and_cold_model_export_wall_ns":file_wall.to_string(),"session_load_compile_wall_ns":start.elapsed().as_nanos().to_string(),"session_load_compile_process_cpu_ns":process_cpu_ns()?.checked_sub(cpu).ok_or_else(||reject("process CPU moved backwards"))?,"model_path":files.0.join("model.onnx"),"bank_manifest":bank_manifest,"serialized_model_sha256":model_sha256}));
+        resource_snapshots.push(
+            json!({"owner":owner,"phase":"after_cold_setup","resources":session.snapshot()?}),
+        );
+        let mut retained: Option<Value> = None;
+        for &(workload, phase, iteration, variant) in &sequence {
+            let (mut sample, outputs) = measure(
+                &mut session,
+                &workload.inputs[variant],
                 phase,
-                2,
+                owner,
                 iteration,
                 variant,
             )?;
+            sample["rows"] = json!(workload.rows);
+            sample["route"] = json!(workload.route);
+            check(&outputs, &workload.expected[variant])?;
+            if phase == "warm_aba" {
+                samples.push(sample);
+            } else {
+                transitions.push(sample);
+            }
+            if matches!(
+                phase,
+                "first_current_session_run" | "prime_current_session" | "first_postprime_run"
+            ) {
+                let snapshot = session.snapshot()?;
+                if snapshot["workspace_allocations"]
+                    .as_array()
+                    .is_none_or(|a| a.len() != 1)
+                {
+                    return Err(reject(
+                        "completed real Session Run must leave exactly one live funded Host pool workspace owner",
+                    ));
+                }
+                if phase == "first_postprime_run" {
+                    let anchor = retained
+                        .as_ref()
+                        .ok_or_else(|| reject("missing pre-shrink pool snapshot"))?;
+                    if snapshot["issuer_calls"] != anchor["issuer_calls"]
+                        || snapshot["workspace_allocations"] != anchor["workspace_allocations"]
+                    {
+                        return Err(reject(
+                            "first shrink did not reuse the actual primed Host pool owner without a new issuer request",
+                        ));
+                    }
+                } else {
+                    // First run anchors Fresh; a real prime replaces that
+                    // anchor with its actual larger pool allocation.
+                    retained = Some(snapshot.clone());
+                }
+                resource_snapshots.push(json!({"owner":owner,"phase":phase,"resources":snapshot}));
+            }
+        }
+        let after = session.snapshot()?;
+        let retained = retained.ok_or_else(|| reject("missing postprime resource snapshot"))?;
+        if after["issuer_calls"] != retained["issuer_calls"]
+            || after["workspace_allocations"] != retained["workspace_allocations"]
+        {
+            return Err(reject(
+                "warm shrink changed the actual Host pool owner or called its workspace issuer; reject retained-window qualification",
+            ));
+        }
+        resource_snapshots
+            .push(json!({"owner":owner,"phase":"after_warm_samples","resources":after}));
+    }
+    if let Some(path) = &c.trace {
+        // Independent fresh Session; Full trace never contaminates timed owners.
+        let start = Instant::now();
+        let files = files(&fixture, c, 2)?;
+        let file_wall = start.elapsed().as_nanos();
+        let bank_manifest = bank_manifest(&files)?;
+        let model_sha256 = format!(
+            "{:x}",
+            Sha256::digest(std::fs::read(files.0.join("model.onnx"))?)
+        );
+        let cpu = process_cpu_ns()?;
+        let start = Instant::now();
+        let mut session = session(c, &files)?;
+        setup.push(json!({"owner":2,"execution_role":"qualification","file_creation_and_cold_model_export_wall_ns":file_wall.to_string(),"session_load_compile_wall_ns":start.elapsed().as_nanos().to_string(),"session_load_compile_process_cpu_ns":process_cpu_ns()?.checked_sub(cpu).ok_or_else(||reject("process CPU moved backwards"))?,"model_path":files.0.join("model.onnx"),"bank_manifest":bank_manifest,"serialized_model_sha256":model_sha256,"scope":"qualification cold setup only; not performance samples"}));
+        let (trace, events) = TraceContext::in_memory();
+        let trace = trace.with_verbosity(TraceVerbosity::Full);
+        session.set_trace_context(trace.clone());
+        for (index, &(workload, phase, iteration, variant)) in sequence.iter().enumerate() {
+            let before = events.events().len();
+            let marker = trace.span(
+                format!("calibration.run.{index}.{phase}.variant.{variant}"),
+                "calibration.control",
+            );
+            // Qualification durations are deliberately discarded: path/owner
+            // evidence is distinct from trace-off latency samples.
+            let output = run(&mut session, &workload.inputs[variant])?;
             drop(marker);
-            qualification_samples.push(sample);
-            check(&out, &expected[variant])?;
+            check(&output, &workload.expected[variant])?;
+            let all = events.events();
+            let observed = &all[before..];
+            let decisions = observed
+                .iter()
+                .filter(|e| e.name == "cpu.expert.selection")
+                .collect::<Vec<_>>();
+            let fragments = observed
+                .iter()
+                .filter(|e| e.name == "cpu.expert.fragment")
+                .collect::<Vec<_>>();
+            let expected_groups = if workload.route == "dense" { 2 } else { 3 };
+            if decisions.len() != expected_groups || fragments.is_empty() {
+                return Err(reject(
+                    "Full qualification must contain one complete-group decision per active expert and real fragment spans; check expert-cost-calibration feature",
+                ));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let mut histogram = std::collections::BTreeMap::<String, usize>::new();
+            let mut selected_rows = 0usize;
+            for decision in &decisions {
+                let args = decision
+                    .args
+                    .as_ref()
+                    .ok_or_else(|| reject("group decision missing arguments"))?;
+                let expert = args["expert"]
+                    .as_u64()
+                    .ok_or_else(|| reject("group decision missing expert"))?;
+                if !seen.insert(expert) {
+                    return Err(reject("duplicate group decision in one successful Run"));
+                }
+                let actual = fragments
+                    .iter()
+                    .filter(|e| {
+                        e.args
+                            .as_ref()
+                            .is_some_and(|a| a["expert"] == args["expert"])
+                    })
+                    .collect::<Vec<_>>();
+                let rows = actual
+                    .iter()
+                    .try_fold(0u64, |sum, e| {
+                        sum.checked_add(e.args.as_ref()?.get("rows")?.as_u64()?)
+                    })
+                    .ok_or_else(|| reject("invalid fragment rows"))?;
+                if args["rows"] != json!(rows) || args["fragments"] != json!(actual.len()) {
+                    return Err(reject(
+                        "complete group decision rows/fragments disagree with actual synchronous fragment spans",
+                    ));
+                }
+                if args["target"] != json!(expert == 1 && c.arm == "mlx") {
+                    return Err(reject(
+                        "complete-group target differs from explicit forcing policy; only eligible expert1 may use the target in the MLX arm",
+                    ));
+                }
+                if expert == 1 {
+                    selected_rows = usize::try_from(rows)?;
+                }
+            }
+            if selected_rows
+                != if workload.route == "dense" {
+                    workload.rows
+                } else {
+                    workload.rows / 4
+                }
+            {
+                return Err(reject(
+                    "actual eligible group rows disagree with independent TopK population",
+                ));
+            }
+            for event in &fragments {
+                let args = event
+                    .args
+                    .as_ref()
+                    .ok_or_else(|| reject("fragment missing arguments"))?;
+                if args["outcome"] != "ok" {
+                    return Err(reject(
+                        "incomplete fragment in successful qualification Run",
+                    ));
+                }
+                let expert = args["expert"]
+                    .as_u64()
+                    .ok_or_else(|| reject("fragment missing expert identity"))?;
+                if args["target"] != json!(expert == 1 && c.arm == "mlx") {
+                    return Err(reject(
+                        "actual fragment target differs from explicit forcing policy; forced CPU and all ineligible experts must remain CPU",
+                    ));
+                }
+                *histogram
+                    .entry(format!(
+                        "expert={};rows={};target={}",
+                        args["expert"], args["rows"], args["target"]
+                    ))
+                    .or_default() += 1;
+            }
+            qualification_runs.push(json!({"run_index":index,"phase":phase,"iteration":iteration,"variant":variant,"rows":workload.rows,"route":workload.route,"group_decisions":decisions.iter().map(|e|e.args.as_ref()).collect::<Vec<_>>(),"fragment_histogram":histogram,"resources_after_run":session.snapshot()?}));
         }
         if events.dropped() != 0 {
             return Err(reject(
-                "qualification trace dropped events; reduce shape/iterations",
+                "Full qualification dropped events; reduce iterations before measuring",
             ));
         }
-        let observed = events.events();
-        let fragments = observed
-            .iter()
-            .filter(|event| event.name == "cpu.expert.fragment")
-            .collect::<Vec<_>>();
-        if fragments.is_empty() {
-            return Err(reject(
-                "Full qualification captured no complete expert fragments; build with --features expert-cost-calibration and verify routed dispatch tracing",
-            ));
-        }
-        if fragments.iter().any(|event| {
-            event
-                .args
-                .as_ref()
-                .is_none_or(|args| args["outcome"] != "ok")
-        }) {
-            return Err(reject(
-                "qualification contains incomplete fragments; do not fit failed runs",
-            ));
-        }
-        let mut histogram = std::collections::BTreeMap::<String, usize>::new();
-        let mut target_fragments = 0usize;
-        for event in &fragments {
-            let args = event
-                .args
-                .as_ref()
-                .ok_or_else(|| reject("fragment event has no arguments"))?;
-            if args["expert"] == 1 {
-                if args["target"] != json!(c.arm == "mlx") {
-                    return Err(reject(
-                        "actual eligible-expert fragment selected the wrong CPU/target arm",
-                    ));
-                }
-                target_fragments += 1;
-            }
-            let key = format!(
-                "expert={};rows={};target={}",
-                args["expert"], args["rows"], args["target"]
-            );
-            *histogram.entry(key).or_default() += 1;
-        }
-        if target_fragments == 0 {
-            return Err(reject(
-                "qualification contains no expert1 fragment; requested arm was not exercised",
-            ));
-        }
-        qualification_summary = json!({"fragment_count":fragments.len(),"eligible_expert_fragment_count":target_fragments,"actual_fragment_batch_histogram":histogram});
         use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(path)?;
-        file.write_all(events.to_chrome_json().as_bytes())?;
+            .open(path)?
+            .write_all(events.to_chrome_json().as_bytes())?;
+    }
+    if c.qualification_only && (!samples.is_empty() || !transitions.is_empty()) {
+        return Err(reject(
+            "qualification-only must never emit measurement or transition samples",
+        ));
     }
     let environment = [
         "RAYON_NUM_THREADS",
-        "OMP_NUM_THREADS",
+        "ONNX_GENAI_CPU_DECODE_THREADS",
         "VECLIB_MAXIMUM_THREADS",
-        "ONNXRUNTIME_EP_MLX_TRACE",
-        "ONNXRUNTIME_EP_MLX_EXPERIMENTAL_BLOCK16_GEMV",
+        "OMP_NUM_THREADS",
     ]
     .into_iter()
-    .map(|k| (k, std::env::var(k).ok()))
+    .map(|name| (name, std::env::var(name).ok()))
     .collect::<std::collections::BTreeMap<_, _>>();
     Ok(
-        json!({"status":"passed","arm":c.arm,"rows":c.rows,"hidden":c.hidden,"intermediate":c.intermediate,"eligible_expert":1,"eligible_rows":c.rows/4,"route":c.route,"owner_mode":c.owner,"arena_bytes_per_class":c.arena_bytes,"host_budget_bytes":c.arena_bytes*8,"iterations":c.iterations,"warmup":c.warmup,"setup":setup,"samples":samples,"qualification_samples":qualification_samples,"qualification_summary":qualification_summary,"policy":"estimated_costs both arms; coefficients are forcing controls, not measured cost estimates","variant_routes": [c.route.as_str(),if c.route=="clustered" {"sparse"}else{"clustered"}],"qualification_trace":c.trace,"pid":std::process::id(),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"plugin":c.plugin,"first_current_session_run_scope":"first run of this newly constructed Session after independent oracle/process setup; includes any lazy first-run work, not disk-cold/GPU-cold or isolated expert compile latency","absolute_tolerance":ORACLE_ABS_TOLERANCE,"relative_tolerance":ORACLE_REL_TOLERANCE,"scope":"whole Session wall/process CPU samples; complete-fragment costs require independent Full trace analysis. No GPU-time, RSS, disk-cold or speedup claim; new owner uses new actual files/mappings without purging OS cache. Cluster/sparse fragment discrimination must be verified from actual trace, not inferred from row counts.","control":"repeat identical configuration independently; interleave arms externally. Whole Session timing is an end-to-end control, not an absolute expert cost.","environment": environment }),
+        json!({"status":"passed","execution_role":if c.qualification_only {"qualification_only"} else {"measurement"},"scenario":c.scenario,"model_form":if c.scenario=="funded-window" {"serialized_dynamic_routed_node_from_production_fusion"} else {"serialized_standard_graph"},"arm":c.arm,"rows":c.rows,"prime_rows":c.prime_rows,"hidden":c.hidden,"intermediate":c.intermediate,"route":c.route,"owner_mode":c.owner,"eligible_expert":1,"eligible_rows":if c.route=="dense" {c.rows} else {c.rows/4},"variant_routes":[c.route.as_str(),if c.scenario=="funded-window" {c.route.as_str()} else if c.route=="clustered" {"sparse"} else {"clustered"}],"variant_changes":if c.scenario=="funded-window" {"X only; router fixed within each runtime route"} else {"X and clustered/sparse route topology"},"bank_count":6,"arena_bytes_per_class":c.arena_bytes,"host_budget_bytes":c.arena_bytes*8,"iterations":c.iterations,"warmup_rounds":c.warmup,"warmup_unit":if c.scenario=="funded-window" {"complete ABA round"} else {"single alternating run"},"oracle_setup":oracle_setup,"setup":setup,"transition_samples":transitions,"samples":samples,"resource_snapshots":resource_snapshots,"qualification_runs":qualification_runs,"qualification_trace":c.trace,"plugin":c.plugin,"pid":std::process::id(),"environment":environment,"absolute_tolerance":ORACLE_ABS_TOLERANCE,"relative_tolerance":ORACLE_REL_TOLERANCE,"policy":"explicit zero/nonzero forcing coefficients, eligible expert1 unchanged; not fitted costs","scope":"synchronous whole-Session wall and process CPU; Full qualification is separate, no GPU-time/speedup/RSS/weight-residency claim","workspace_lifecycle":"actual Step checkout returns each Run to original governed Host pool; after-run manager identities observe physical owner reuse, not a Session-private loan slot","fusion_scope":if c.scenario=="funded-window" {"production fusion is cold fixture export; loaded Session executes serialized Routed node, not a repeated standard-graph matching test"} else {"loaded standard source graph must be fused by CPU claim"},"first_run_scope":"after independent standard oracles and process setup, includes lazy work; not disk/GPU cold","control":"two pinned production implementations must use exactly common harness; independent interleaved cohorts and planned same-arm repeats are required"}),
     )
 }
+
 fn main() -> Result<()> {
     onnx_runtime_tracer::set_global_context(None);
     let c = Config::parse()?;
