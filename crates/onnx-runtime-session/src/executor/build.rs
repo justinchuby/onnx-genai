@@ -1735,6 +1735,13 @@ impl Executor {
             execution_resources,
         } = environment;
         validate_native_execution_resources(ep.as_ref(), execution_resources.as_deref())?;
+        // Bind the final loader-owned mappings once at this common cold leaf
+        // boundary, including direct and nested executors. Child runs borrow it.
+        let execution_resources = execution_resources
+            .as_ref()
+            .map(|resources| resources.with_initializer_sources(&weights).map(Arc::new))
+            .transpose()?;
+
         let execution_provider_fallback_report = Self::place_graph(
             &mut graph,
             &weights,
