@@ -224,11 +224,11 @@ Upstream comparison, inspected at fixed revisions:
 | Compute cold experts from compressed weights | CPU `BlockQuantizedMoE` decodes rows when a complete expert f32 projection set exceeds the existing dense-cache budget; fitting sets retain dense GEMM/cache | All 15 formats reuse canonical decoders; this bounds decoded-weight scratch per call. Quantized-domain dots and GPU overlap remain separate work |
 | Use CPU and GPU experts within one layer | The SelectedLogits pattern from standard ONNX-29 GroupedMatMul exports complete expert bodies with FLOAT activations and affine-UINT4 banks. Explicit global expert IDs can run on MLX while CPU retains routing, other experts and ordered reduction; real MLX tests cover this synchronous static placement | Extend other proved source contracts through the same factory/body boundary. Persistent device residency, selective paging and asynchronous CPU/GPU overlap remain separate work |
 | Overlap expert loading and compute | CPU QMoE has a guarded route-first Host prefetch path. Placed MLX expert bodies currently execute synchronously; CUDA has separate stream/fence and residency authorities | Reuse their ownership and budget guards for actual device transfers and completion; Host prefetch and GPU body execution alone do not establish GPU load/compute overlap |
-| Choose a memory tier | Governor owns capacity. Expert placement uses explicitly configured IDs, not dynamic tier selection | Add measured cost-model decisions within existing grants; preserve complete expert groups, consumed routes and ordered contribution slots |
+| Choose an execution target | Governor owns capacity. Configured IDs establish target eligibility; optional explicit per-row/per-fragment time estimates select CPU or target once per complete routed expert group | Calibrate costs for actual hardware, source geometry and cold/warm state. This synchronous choice does not add device residency, selective paging or asynchronous transfer; preserve complete groups, consumed routes and ordered contribution slots |
 
-The remaining PolyStrata integration boundary is dynamic tier placement and
-asynchronous expert loading/compute, beyond the existing synchronous static
-CPU/MLX partition. The current
+The remaining PolyStrata integration boundary is residency-aware tier placement
+and asynchronous expert loading/compute, beyond synchronous CPU/MLX selection
+using explicit caller-supplied costs. The current
 [provider residency contract](../../crates/onnx-runtime-ep-api/src/provider.rs)
 uses `HostKnownExperts` for native scoped CPU QMoE tensor-view execution,
 borrowing the same immutable snapshot consumed by expert bodies. Shipped fused

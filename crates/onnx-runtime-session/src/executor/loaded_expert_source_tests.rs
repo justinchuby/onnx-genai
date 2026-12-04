@@ -256,7 +256,11 @@ fn loaded_external_moe_runs_placed_mlx_experts_and_reuses_source_views() {
         .unwrap(),
     );
     let configured = host
-        .fork_with_expert_body_provider(plugin.clone(), vec![1])
+        .fork_with_expert_body_provider(
+            plugin.clone(),
+            vec![1],
+            onnx_runtime_ep_api::ExpertPlacementPolicy::StaticEligible,
+        )
         .unwrap();
     let admission = Arc::new(ResourceMappingAdmission::new(funding).unwrap());
     let owner = Arc::downgrade(&admission);
