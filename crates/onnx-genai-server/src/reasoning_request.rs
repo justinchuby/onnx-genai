@@ -151,7 +151,7 @@ impl ReasoningRequest {
             | GenerateConstraint::JsonSchema { prefix, .. }
             | GenerateConstraint::Regex { prefix, .. }
             | GenerateConstraint::Lark { prefix, .. }
-            | GenerateConstraint::XmlToolCall { prefix, .. },
+            | GenerateConstraint::LarkCatalog { prefix, .. },
         ) = options.constraint.as_mut()
         {
             if matches!(context, BudgetContext::Chat { .. }) && !prefix.is_empty() {

@@ -373,6 +373,7 @@ mod tests {
         let mut body = response.into_body().into_data_stream();
         driver
             .send(DriverEvent::Token(onnx_genai_engine::GenerateToken {
+                channels: None,
                 timings: None,
                 token_id: 1,
                 text: fixture_text("first"),

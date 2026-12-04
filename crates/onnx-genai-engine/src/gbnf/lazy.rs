@@ -787,6 +787,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .unwrap()
     }
@@ -834,6 +835,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )
         .unwrap()
@@ -1269,6 +1271,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .unwrap();
         assert!(allowed(&chain, &[22]).unwrap().contains(&23));
@@ -1332,6 +1335,7 @@ mod tests {
             Some(crate::pipeline::token_policy::SelectionVocabulary::fixed(
                 41,
             )?),
+            None,
         )?;
         let mask = |history: &[TokenId]| -> Result<Vec<f32>> {
             let mut row = vec![0.0; 41];
@@ -1384,6 +1388,7 @@ mod tests {
             Some(crate::pipeline::token_policy::SelectionVocabulary::fixed(
                 7,
             )?),
+            None,
         )
         .err()
         .context("input-only high trigger must be refused before cursor publication")?;
@@ -1521,6 +1526,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .err()
         .unwrap();
@@ -1532,6 +1538,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )
         .unwrap();
@@ -1557,7 +1564,8 @@ mod tests {
                     false,
                     None,
                     crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
-                    None
+                    None,
+                    None,
                 )
                 .is_err()
             );
@@ -1573,6 +1581,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )
         .unwrap();
@@ -1616,6 +1625,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(allowed(&chain, &[29]).unwrap().len(), 32);
@@ -1635,6 +1645,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(allowed(&chain, &[29, 25, 30]).unwrap().len(), 32);
@@ -1646,6 +1657,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )
         .unwrap();
@@ -1661,6 +1673,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )
         .unwrap();
@@ -1680,6 +1693,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )
         .unwrap();
@@ -1701,6 +1715,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )
         .unwrap();

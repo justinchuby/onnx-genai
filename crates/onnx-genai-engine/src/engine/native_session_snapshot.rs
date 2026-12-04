@@ -149,8 +149,7 @@ impl Engine {
         let mut state = native.snapshot_past().with_context(|| {
             format!("capture complete executable state of native session {session}")
         })?;
-        let funding_credit = state.prepare_snapshot_funding_credit()?;
-        state.retain_snapshot_lease(funding_credit, lease);
+        state.retain_snapshot_lease(lease);
         Ok(NativeSessionSnapshot {
             origin: self.session_fork_origin,
             source: session,
@@ -256,27 +255,6 @@ impl Engine {
         };
         #[cfg(test)]
         installation_phase("after-target-undo-capture");
-        // A new funding/lease wrapper is needed only when successful owner
-        // switching retains this private snapshot. Failed installation restores
-        // the original funding owner, never a newly reconciled public quota.
-        let undo_funding_credit = if retain_previous_owner {
-            undo.as_ref()
-                .map(|(snapshot, _)| snapshot.prepare_snapshot_funding_credit())
-                .transpose()?
-        } else {
-            None
-        };
-        let previous_boundary_credit = if retain_previous_owner {
-            undo.as_ref()
-                .map(|(snapshot, _)| {
-                    super::model::NativeRetainedExecution::prepare_boundary_credit(snapshot)
-                })
-                .transpose()?
-        } else {
-            None
-        };
-        #[cfg(test)]
-        installation_phase("after-target-undo-funding-admission");
         if let Err(error) = native
             .restore_owned_past_snapshot(state)
             .and_then(|()| proposer.restore(self.native_proposer.as_ref()))
@@ -331,17 +309,14 @@ impl Engine {
             && let Some(previous) = previous_owner
             && let Some((snapshot, lease)) = undo
         {
-            let boundary_credit = previous_boundary_credit.context("prepared previous-owner boundary credit is missing; retain the complete admitted undo boundary")?;
-            let funding_credit = undo_funding_credit.context("prepared previous-owner funding credit is missing; retain the complete admitted undo boundary")?;
             let previous = self
                 .native_sessions
                 .get_mut(&previous)
                 .expect("exclusive restore admission retains the previous logical owner");
             previous.retained_execution = Some(super::model::NativeRetainedExecution::new(
-                boundary_credit,
                 snapshot,
                 proposer_undo,
-                Some((funding_credit, lease)),
+                Some(lease),
                 native.physical_output_origin().clone(),
             ));
         }
@@ -403,7 +378,11 @@ impl Engine {
             materialized_tokens: decoded.state.len(),
             bytes: decoded.encoded_bytes,
         };
-        let history = self.admit_native_token_history(&decoded.tokens, &[])?;
+        let history = self.admit_native_token_history(
+            self.processor_allocation_scope()?,
+            &decoded.tokens,
+            &[],
+        )?;
         let pending_history = crate::generation_payload::PendingTokenIds::new(history.clone());
         self.restore_native_session(
             target,
@@ -495,6 +474,7 @@ mod tests {
 
     fn request(tokens: impl AsRef<[TokenId]>, count: usize) -> GenerateRequest {
         let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(tokens.as_ref().to_vec()));
+        request.options.session_prompt_mode = crate::SessionPromptMode::Full;
         request.options.max_new_tokens = count;
         request.options.temperature = 0.0;
         request.options.stop_on_eos = false;

@@ -113,7 +113,46 @@ impl<'de> Deserialize<'de> for ChatRole {
 pub enum TemplateContent {
     Text(String),
     Parts(Vec<TemplateContentPart>),
+    Blocks(TemplateContentBlocks),
 }
+/// An explicitly selected assistant-history representation. Its structure is
+/// data, not inferred from model identity or delimiters in caller text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateContentBlocks {
+    pub blocks: Vec<TemplateAssistantBlock>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TemplateAssistantBlock {
+    Thoughts { text: String },
+    Response { text: String },
+    ToolCalls { calls: Vec<TemplateFunctionCall> },
+    ToolOutputs { outputs: Vec<TemplateToolOutput> },
+}
+/// One model-declared result in a function-key assistant history block.
+/// Call/result association is the block's authored order; no tool executes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateToolOutput {
+    pub output: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateFunctionCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: TemplateFunction,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateFunction {
+    pub name: String,
+    pub arguments: Value,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TemplateContentPart {
@@ -126,6 +165,7 @@ impl TemplateContent {
     pub fn plain_text(&self) -> Result<Cow<'_, str>> {
         match self {
             Self::Text(text) => Ok(Cow::Borrowed(text)),
+            Self::Blocks(_) => Err(OrtError::InvalidArgument("assistant content.blocks requires its declared chat template; it cannot be flattened into an untyped plain prompt".into())),
             Self::Parts(parts) => {
                 let mut text = String::new();
                 for part in parts {
@@ -465,6 +505,44 @@ impl ChatTemplate {
             reasoning_effort,
             kwargs,
             None,
+        )
+    }
+
+    /// Render an exact metadata-selected tool dialect with its owned typed
+    /// history view. Unrelated protocols retain the original borrowing path.
+    pub fn render_with_protocol_kwargs(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&str>,
+        add_generation_prompt: bool,
+        reasoning_effort: Option<&str>,
+        kwargs: &std::collections::BTreeMap<String, Value>,
+        protocol: Option<onnx_genai_metadata::ToolProtocol>,
+    ) -> Result<String> {
+        if protocol != Some(onnx_genai_metadata::ToolProtocol::FunctionKeyJsonV1) {
+            return self.render_with_kwargs(
+                messages,
+                tools,
+                add_generation_prompt,
+                reasoning_effort,
+                kwargs,
+            );
+        }
+        let values = serde_json::to_value(messages).map_err(|error| {
+            OrtError::InvalidArgument(format!("serialize declared function-key history: {error}"))
+        })?;
+        let source = values.as_array().ok_or_else(|| {
+            OrtError::InvalidArgument("function-key message view must be an array".into())
+        })?;
+        let normalized = onnx_genai_metadata::tool_protocol::function_key_history_blocks(source)
+            .map_err(|error| OrtError::InvalidArgument(error.to_string()))?;
+        let typed: Vec<ChatMessage> = serde_json::from_value(Value::Array(normalized)).map_err(|error| OrtError::InvalidArgument(format!("admit typed function-key assistant history blocks: {error}; preserve declared blocks and function fields")))?;
+        self.render_with_kwargs(
+            &typed,
+            tools,
+            add_generation_prompt,
+            reasoning_effort,
+            kwargs,
         )
     }
 
@@ -1825,6 +1903,129 @@ mod tests {
             std::process::id(),
             name
         ))
+    }
+    #[test]
+    fn function_key_real_upstream_template_renders_typed_history_and_tool_result_roundtrip() {
+        let template = ChatTemplate::from_source(include_str!(
+            "../tests/fixtures/function-key-apertus-upstream.jinja"
+        ));
+        let messages: Vec<ChatMessage> = serde_json::from_value(serde_json::json!([
+            {"role":"system","content":"policy"},
+            {"role":"user","content":"weather"},
+            {"role":"assistant","content":"Calling tools","reasoning_content":"Need tool results","tool_calls":[
+                {"id":"api-0","type":"function","function":{"name":"special_function","arguments":"{\"arg1\": 1}"}},
+                {"id":"api-1","type":"function","function":{"name":"special_function_with_opt","arguments":"{\"arg1\": 2, \"arg2\": 3}"}}
+            ]},
+            {"role":"tool","content":"Sunny","name":"special_function","tool_call_id":"api-0"},
+            {"role":"tool","content":"Rainy","name":"special_function_with_opt","tool_call_id":"api-1"},
+            {"role":"assistant","content":"Weather checked."},
+            {"role":"user","content":"Follow up"}
+        ])).unwrap();
+        let before = serde_json::to_value(&messages).unwrap();
+        let tools = serde_json::json!([
+            {"type":"function","function":{"name":"special_function","description":"first","parameters":{"type":"object"}}},
+            {"type":"function","function":{"name":"special_function_with_opt","description":"second","parameters":{"type":"object"}}}
+        ]).to_string();
+        let output = template
+            .render_with_protocol_kwargs(
+                &messages,
+                Some(&tools),
+                true,
+                None,
+                &Default::default(),
+                Some(onnx_genai_metadata::ToolProtocol::FunctionKeyJsonV1),
+            )
+            .unwrap();
+        // Frozen upstream test-chat.cpp multi_tool_history_inputs oracle, not a
+        // serde-only assertion or a replacement simplified authored template.
+        let expected = concat!(
+            "<|assistant_start|><|inner_prefix|>Need tool results<|inner_suffix|>Calling tools",
+            "<|tools_prefix|>[{\"special_function\": {\"arg1\": 1}}, ",
+            "{\"special_function_with_opt\": {\"arg1\": 2, \"arg2\": 3}}]<|tools_suffix|>",
+            "<|tool_output_start|>Sunny, Rainy<|tool_output_end|>Weather checked.<|assistant_end|>",
+            "<|user_start|>Follow up<|user_end|><|assistant_start|>"
+        );
+        assert!(output.ends_with(expected), "{output}");
+        assert!(output.starts_with("<|system_start|>policy<|system_end|>"));
+        assert_eq!(
+            serde_json::to_value(&messages).unwrap(),
+            before,
+            "caller history and API call/result ids survive unchanged"
+        );
+    }
+    #[test]
+    fn function_key_real_template_keeps_reasoning_and_content_continuation_prefixes() {
+        let template = ChatTemplate::from_source(include_str!(
+            "../tests/fixtures/function-key-apertus-upstream.jinja"
+        ));
+        let mut kwargs = std::collections::BTreeMap::new();
+        kwargs.insert("continue_assistant_message".into(), serde_json::json!(true));
+        for (reasoning, content, expected) in [
+            ("I'm", "", "<|assistant_start|><|inner_prefix|>I'm"),
+            (
+                "I'm thinking",
+                "Hello, ",
+                "<|assistant_start|><|inner_prefix|>I'm thinking<|inner_suffix|>Hello, ",
+            ),
+        ] {
+            let mut assistant = ChatMessage::assistant(content);
+            assistant.reasoning_content = Some(reasoning.into());
+            let messages = vec![
+                ChatMessage::system("policy"),
+                ChatMessage::user("hello"),
+                assistant,
+            ];
+            let output = template
+                .render_with_protocol_kwargs(
+                    &messages,
+                    None,
+                    false,
+                    None,
+                    &kwargs,
+                    Some(onnx_genai_metadata::ToolProtocol::FunctionKeyJsonV1),
+                )
+                .unwrap();
+            assert!(output.ends_with(expected), "{output}");
+        }
+    }
+    #[test]
+    fn function_key_real_upstream_template_renders_tool_outputs_blocks_in_order() {
+        let template = ChatTemplate::from_source(include_str!(
+            "../tests/fixtures/function-key-apertus-upstream.jinja"
+        ));
+        let messages: Vec<ChatMessage> = serde_json::from_value(serde_json::json!([
+            {"role":"system","content":"policy"},
+            {"role":"user","content":"weather"},
+            {"role":"assistant","content":{"blocks":[
+                {"type":"tool_calls","calls":[{"id":"api-0","type":"function","function":{"name":"weather","arguments":"{}"}}]},
+                {"type":"tool_outputs","outputs":[{"output":"Sunny"},{"output":"Rainy"}]},
+                {"type":"response","text":"Weather checked."}
+            ]}}
+        ])).unwrap();
+        let before = serde_json::to_value(&messages).unwrap();
+        let output = template
+            .render_with_protocol_kwargs(
+                &messages,
+                None,
+                false,
+                None,
+                &Default::default(),
+                Some(onnx_genai_metadata::ToolProtocol::FunctionKeyJsonV1),
+            )
+            .unwrap();
+        let expected = concat!(
+            "<|assistant_start|><|tools_prefix|>[{\"weather\": {}}]<|tools_suffix|>",
+            "<|tool_output_start|>Sunny, Rainy<|tool_output_end|>Weather checked.<|assistant_end|>"
+        );
+        assert!(output.ends_with(expected), "{output}");
+        assert_eq!(serde_json::to_value(&messages).unwrap(), before);
+        let blocks = match &messages[2].content {
+            TemplateContent::Blocks(content) => &content.blocks,
+            other => panic!("typed assistant blocks were lost: {other:?}"),
+        };
+        assert!(
+            matches!(&blocks[1], TemplateAssistantBlock::ToolOutputs { outputs } if outputs[0].output=="Sunny" && outputs[1].output=="Rainy")
+        );
     }
 }
 

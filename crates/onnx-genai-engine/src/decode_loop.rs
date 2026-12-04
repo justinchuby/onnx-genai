@@ -173,6 +173,7 @@ pub(crate) struct DecodeLoopState {
     pub(crate) generated_tokens: Vec<TokenId>,
     pub(crate) generated_text: String,
     pub(crate) text_decoder: crate::tokenization::TokenTextDecoder,
+    pub(crate) publication: crate::text_publication::PublicationState,
     pub(crate) step: usize,
     pub(crate) prefix_cache_hit_len: usize,
     pub(crate) logprobs: Option<Vec<TokenLogprob>>,
@@ -212,6 +213,7 @@ impl DecodeLoopState {
             generated_tokens: Vec::new(),
             generated_text: String::new(),
             text_decoder: Default::default(),
+            publication: Default::default(),
             step: 0,
             prefix_cache_hit_len,
             logprobs: top_logprobs.map(|_| Vec::new()),
@@ -669,6 +671,18 @@ pub(crate) fn commit_selected_token(
         )?);
         state.text_decoder.commit_probability_budget(accepted);
     }
+    let terminal = finish_reason.is_some() || state.step + 1 >= options.max_new_tokens;
+    let channels = match chain.channel_delivery() {
+        crate::text_publication::ChannelDelivery::Live => state.publication.observe(
+            options,
+            &state.allocation_scope,
+            &token_text,
+            terminal.then_some(state.generated_text.as_str()),
+        )?,
+        // The actual Native turn stager delivers only after full semantic
+        // commit. Final-result preparation supplies its immutable row table.
+        crate::text_publication::ChannelDelivery::CommitOnly => None,
+    };
     if let Some(finalize) = before_publish {
         finalize(finish_reason.as_ref()).with_context(|| {
             format!("finalize selected token {token_id} physical state before publication")
@@ -679,6 +693,7 @@ pub(crate) fn commit_selected_token(
         .token_selected(state.generated_tokens.len(), observation);
     if let Some(callback) = callback {
         callback(GenerateToken {
+            channels,
             timings: state.clock.snapshot(),
             logprob: state
                 .logprobs
@@ -712,7 +727,7 @@ pub(crate) fn finish_result(
         generated_tokens,
         crate::ProcessorAllocationRole::Output,
     )?;
-    let text_fragments = if logprobs.is_some() {
+    let text_fragments = if logprobs.is_some() || options.response_projection.is_some() {
         crate::canonical_decode_bound::fragments(
             Some(tokenizer),
             token_ids.clone(),
@@ -731,16 +746,26 @@ pub(crate) fn finish_result(
             )
         })
         .transpose()?;
+    let text = crate::canonical_decode_bound::generation_text(
+        tokenizer,
+        generated_tokens,
+        options,
+        context,
+    )?;
+    let (channels, channel_fragments) = crate::text_publication::project_result(
+        options,
+        generated_tokens.len(),
+        &text_fragments,
+        text.as_str(),
+        scope,
+    )?;
     Ok(GenerateResult {
+        channels,
+        channel_fragments,
         timings: None,
         retained_cache_tokens: 0,
         text_fragments,
-        text: crate::canonical_decode_bound::generation_text(
-            tokenizer,
-            generated_tokens,
-            options,
-            context,
-        )?,
+        text,
         preserved_tokens: options.effective_preserved_tokens(),
         token_ids,
         finish_reason,
@@ -829,7 +854,7 @@ impl ProbabilityWorkspace {
             self.ids.as_mut_slice()[1] = token;
             self.scores.as_mut_slice()[0] = 0.;
             self.scores.as_mut_slice()[1] = 0.;
-            return TokenLogprob::from_arrays(self.ids.publish(), self.scores.publish(), 1);
+            return TokenLogprob::from_arrays(self.ids, self.scores, 1);
         };
         anyhow::ensure!(
             ranked.len().checked_sub(1) == Some(logits.len()),
@@ -877,7 +902,7 @@ impl ProbabilityWorkspace {
             self.ids.as_mut_slice()[index + 1] = id;
             self.scores.as_mut_slice()[index + 1] = score(id);
         }
-        TokenLogprob::from_arrays(self.ids.publish(), self.scores.publish(), count)
+        TokenLogprob::from_arrays(self.ids, self.scores, count)
     }
 }
 impl ProbabilitySnapshot {
@@ -1025,8 +1050,12 @@ mod tests {
                 scope.allocate::<u32>(2, crate::ProcessorAllocationRole::Probabilities)?;
             let invalid_scores =
                 scope.allocate::<f32>(1, crate::ProcessorAllocationRole::Probabilities)?;
-            let error = crate::TokenLogprob::from_arrays(invalid_ids, invalid_scores, 1)
-                .expect_err("mismatched numeric geometry must refuse");
+            let error = crate::TokenLogprob::from_arrays(
+                crate::processor_memory::PendingProcessorArray::new(invalid_ids),
+                crate::processor_memory::PendingProcessorArray::new(invalid_scores),
+                1,
+            )
+            .expect_err("mismatched numeric geometry must refuse");
             assert!(
                 error.to_string().contains("probability arrays"),
                 "{error:#}"
@@ -1752,8 +1781,15 @@ mod tests {
             ..Default::default()
         };
         let scope = crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024);
-        let chain =
-            build_processor_chain(&options, Some(&tokenizer), false, None, scope.clone(), None)?;
+        let chain = build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            None,
+            scope.clone(),
+            None,
+            None,
+        )?;
         let mut state = DecodeLoopState::new(0, None, Some(1), scope);
         let before = crate::canonical_decode_bound::bound_lookup_count();
         for _ in 0..128 {
@@ -1808,6 +1844,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )?;
         let mut state = DecodeLoopState::new(
@@ -1885,6 +1922,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )?;
         let tokenizer = tokenizer()?;
 
@@ -1956,6 +1994,7 @@ mod tests {
                 None,
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
                 None,
+                None,
             )?;
             let mut backend = MockBackend::with_logits(
                 false,
@@ -2023,6 +2062,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )?;
         let tokenizer = tokenizer()?;
@@ -2106,6 +2146,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )?;
         let tokenizer = tokenizer()?;
 
@@ -2153,6 +2194,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )?;
         assert!(chain.is_empty());
@@ -2266,6 +2308,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )?;
         let mut backend =
             MockBackend::with_logits(false, SampledOutcome::HardError, logits_for_tokens(&tokens));
@@ -2330,6 +2373,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )?;
         let mut backend =
             MockBackend::with_logits(false, SampledOutcome::HardError, logits_for_tokens(&tokens));
@@ -2387,6 +2431,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )?;
         let mut backend =

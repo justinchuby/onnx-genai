@@ -104,6 +104,17 @@ impl CommitOnlyTokenStager {
         Ok(())
     }
 
+    /// Finish all fallible validation before changing any staged event. The
+    /// complete table is built while the Native turn can still abort.
+    fn prepare_channels(&mut self, result: &GenerateResult) -> anyhow::Result<()> {
+        self.validate(result)?;
+        crate::text_publication::validate_channel_fragments(result)?;
+        for (index, token) in self.tokens.iter_mut().enumerate() {
+            token.channels = result.channel_fragments.get(index).cloned();
+        }
+        Ok(())
+    }
+
     /// Deliver a committed, immutable journal in original token order.
     ///
     /// A receiver failure here is a post-commit delivery failure, matching the
@@ -187,12 +198,62 @@ pub(crate) struct DecoderTurnParticipant {
     connector_stats: ConnectorStats,
     decode: crate::decode::DecodeTurnBaseline,
     draft: Option<DraftTurnParticipant>,
+    full_prompt_undo: Option<FullPromptUndo>,
 }
 
 struct DraftTurnParticipant {
     tokens: Vec<TokenId>,
     kv_token_count: usize,
     decode: crate::decode::DecodeTurnBaseline,
+}
+
+// Full replacement can destroy already committed KV. Keep the original
+// decoder owners and a COW page reference until the replacement turn commits.
+struct FullPromptUndo {
+    target_decode: DecodeState,
+    target_pages: SessionId,
+    draft: Option<(DecodeState, SessionId)>,
+}
+
+fn restore_full_prompt_pages(
+    cache: &mut PagedKvCache,
+    destination: SessionId,
+    backup: SessionId,
+) -> anyhow::Result<()> {
+    let length = cache
+        .len(backup)
+        .context("Full prompt rollback lost its retained KV sequence")?;
+    let start = cache
+        .page_table
+        .sequence_start(backup)
+        .context("Full prompt rollback lost its retained KV start")?;
+    let sink = cache.page_table.sequence_sink_len(backup).unwrap_or(0);
+    // Transfer retained references; removing sequence metadata does not free pages.
+    let pages = cache.page_table.remove_sequence(backup);
+    let discarded = cache.page_table.remove_sequence(destination);
+    for page in discarded {
+        cache.page_table.free(page);
+    }
+    // rewind_to adjusts a shared last page's filled metadata. The old bytes
+    // stayed protected by COW; restore every retained page extent as well.
+    let retained = sink + length.saturating_sub(start.max(sink));
+    let page_size = cache.page_table.page_size;
+    for (index, id) in pages.iter().enumerate() {
+        let filled = retained.saturating_sub(index * page_size).min(page_size);
+        if let Some(page) = cache.page_table.pages.get_mut(id) {
+            page.filled = page.filled.max(filled);
+        }
+    }
+    // Move the original page-list allocation back instead of growing a new
+    // list while handling an execution failure.
+    // Recreate all metadata entries removed with the candidate sequence.
+    // set_sequence_* update existing entries; they do not insert absent ones.
+    cache.page_table.create_sequence(destination);
+    cache.page_table.sequences.insert(destination, pages);
+    cache.page_table.set_sequence_len(destination, length);
+    cache.page_table.set_sequence_start(destination, start);
+    cache.page_table.set_sequence_sink_len(destination, sink);
+    Ok(())
 }
 
 impl DecoderTurnParticipant {
@@ -229,16 +290,111 @@ impl DecoderTurnParticipant {
             connector_stats,
             decode,
             draft,
+            full_prompt_undo: None,
         })
+    }
+
+    fn protect_full_prompt(
+        &mut self,
+        engine: &mut Engine,
+        id: SessionId,
+        state: &mut EngineSession,
+        prompt: &[TokenId],
+    ) -> anyhow::Result<()> {
+        let materialized = if state.decode_state.has_runner() {
+            state.decode_state.runner_len()
+        } else {
+            state.kv_token_count
+        };
+        let keep = crate::kv_bridge::common_prefix_len(&state.tokens, prompt)
+            .min(materialized)
+            .min(prompt.len().saturating_sub(1));
+        let draft_rewinds = state.draft.as_ref().is_some_and(|draft| {
+            crate::kv_bridge::common_prefix_len(&draft.tokens, prompt).min(keep)
+                < draft.kv_token_count
+        });
+        if keep == materialized && !draft_rewinds {
+            return Ok(());
+        }
+        if state.tokens.is_empty() {
+            return Ok(());
+        }
+        let candidate = state.decode_state.clone_for_session_fork(
+            engine.new_target_decode_state()?, state.kv_token_count, "Full prompt target", "ort"
+        ).context("Full prompt replacement requires an independently cloneable decoder; use Append or a decoder with owned KV export/import")?;
+        let draft_candidate = match (&engine.draft, &state.draft) {
+            (Some(model), Some(draft)) => Some(
+                draft
+                    .decode_state
+                    .clone_for_session_fork(
+                        DecodeState::new_for_path_with_io(
+                            &model.session,
+                            &model.decode_path,
+                            model.io.as_ref(),
+                        )?,
+                        draft.kv_token_count,
+                        "Full prompt draft",
+                        "ort",
+                    )
+                    .context(
+                        "Full prompt replacement requires an independently cloneable draft decoder",
+                    )?,
+            ),
+            (None, None) => None,
+            _ => anyhow::bail!(
+                "Full prompt replacement cannot change the admitted draft participant topology"
+            ),
+        };
+        let target_pages = engine
+            .kv_cache
+            .fork(id, engine.kv_cache.len(id)?)
+            .context("cannot retain target KV pages before Full prompt replacement")?;
+        let draft_pages = match (&mut engine.draft, &state.draft) {
+            (Some(model), Some(draft)) => match model
+                .kv_cache
+                .len(draft.seq)
+                .and_then(|length| model.kv_cache.fork(draft.seq, length))
+            {
+                Ok(seq) => Some(seq),
+                Err(error) => {
+                    engine.kv_cache.remove(target_pages)?;
+                    return Err(error)
+                        .context("cannot retain draft KV pages before Full prompt replacement");
+                }
+            },
+            _ => None,
+        };
+        let target_decode = std::mem::replace(&mut state.decode_state, candidate);
+        let draft = match (&mut state.draft, draft_candidate, draft_pages) {
+            (Some(state), Some(candidate), Some(seq)) => {
+                Some((std::mem::replace(&mut state.decode_state, candidate), seq))
+            }
+            _ => None,
+        };
+        self.full_prompt_undo = Some(FullPromptUndo {
+            target_decode,
+            target_pages,
+            draft,
+        });
+        Ok(())
     }
 
     pub(crate) fn commit(
         mut self,
-    ) -> Result<
-        crate::pipeline::TurnTransactionOutcome,
-        crate::pipeline::TurnTransactionResolutionError,
-    > {
-        self.turn.commit_runtime_participant()
+        engine: &mut Engine,
+    ) -> anyhow::Result<crate::pipeline::TurnTransactionOutcome> {
+        if let Some(undo) = self.full_prompt_undo.take() {
+            engine.kv_cache.remove(undo.target_pages)?;
+            if let Some((_, seq)) = undo.draft {
+                engine
+                    .draft
+                    .as_mut()
+                    .context("Full prompt commit lost its draft decoder")?
+                    .kv_cache
+                    .remove(seq)?;
+            }
+        }
+        Ok(self.turn.commit_runtime_participant()?)
     }
 
     /// Publish commit-only token output after all decoder participants have
@@ -265,6 +421,7 @@ impl DecoderTurnParticipant {
             .enumerate()
         {
             callback(crate::config::GenerateToken {
+                channels: result.channel_fragments.get(index).cloned(),
                 timings: token_timings.get(index).and_then(|(_, sample)| *sample),
                 logprob: result
                     .logprobs
@@ -287,46 +444,75 @@ impl DecoderTurnParticipant {
         state: &mut EngineSession,
         reason: crate::pipeline::TurnAbortReason,
     ) -> anyhow::Result<crate::pipeline::TurnTransactionOutcome> {
+        let full_undo = self.full_prompt_undo.take();
+        let restored_full = full_undo.is_some();
+        if let Some(undo) = full_undo {
+            restore_full_prompt_pages(&mut engine.kv_cache, session_id, undo.target_pages)?;
+            state.decode_state = undo.target_decode;
+            state.tokens = self.tokens.clone();
+            state.kv_token_count = self.kv_token_count;
+            match (
+                engine.draft.as_mut(),
+                state.draft.as_mut(),
+                undo.draft,
+                self.draft.as_ref(),
+            ) {
+                (Some(model), Some(state), Some((decode, pages)), Some(baseline)) => {
+                    restore_full_prompt_pages(&mut model.kv_cache, state.seq, pages)?;
+                    state.decode_state = decode;
+                    state.tokens = baseline.tokens.clone();
+                    state.kv_token_count = baseline.kv_token_count;
+                }
+                (None, None, None, None) => {}
+                _ => anyhow::bail!("Full prompt rollback lost its admitted draft participant"),
+            }
+        }
         let session = engine.session.as_deref().context(MISSING_ORT_SESSION)?;
-        crate::kv_bridge::restore_decode_turn_baseline(crate::kv_bridge::DecodeTurnRestore {
-            session,
-            kv_model: engine.kv_model.as_ref(),
-            kv_cache: &mut engine.kv_cache,
-            seq: session_id,
-            tokens: &mut state.tokens,
-            decode_state: &mut state.decode_state,
-            kv_token_count: &mut state.kv_token_count,
-            baseline_tokens: &self.tokens,
-            baseline_kv_token_count: self.kv_token_count,
-            baseline: &self.decode,
-        })
-        .context("failed to restore target decoder participant to atomic-turn baseline")?;
+        if !restored_full {
+            crate::kv_bridge::restore_decode_turn_baseline(crate::kv_bridge::DecodeTurnRestore {
+                session,
+                kv_model: engine.kv_model.as_ref(),
+                kv_cache: &mut engine.kv_cache,
+                seq: session_id,
+                tokens: &mut state.tokens,
+                decode_state: &mut state.decode_state,
+                kv_token_count: &mut state.kv_token_count,
+                baseline_tokens: &self.tokens,
+                baseline_kv_token_count: self.kv_token_count,
+                baseline: &self.decode,
+            })
+            .context("failed to restore target decoder participant to atomic-turn baseline")?;
+        }
         state.sampled_fastpath_failed = self.sampled_fastpath_failed;
         engine.last_speculative_stats = self.speculative_stats;
         engine.connector.restore_stats(self.connector_stats);
-        match (engine.draft.as_mut(), state.draft.as_mut(), self.draft) {
-            (Some(model), Some(state), Some(baseline)) => {
-                crate::kv_bridge::restore_decode_turn_baseline(
-                    crate::kv_bridge::DecodeTurnRestore {
-                        session: &model.session,
-                        kv_model: model.kv_model.as_ref(),
-                        kv_cache: &mut model.kv_cache,
-                        seq: state.seq,
-                        tokens: &mut state.tokens,
-                        decode_state: &mut state.decode_state,
-                        kv_token_count: &mut state.kv_token_count,
-                        baseline_tokens: &baseline.tokens,
-                        baseline_kv_token_count: baseline.kv_token_count,
-                        baseline: &baseline.decode,
-                    },
-                )
-                .context("failed to restore draft decoder participant to atomic-turn baseline")?;
-            }
-            (None, None, None) => {}
-            _ => anyhow::bail!(
-                "cannot abort atomic decoder turn: draft participant topology changed during \
+        if !restored_full {
+            match (engine.draft.as_mut(), state.draft.as_mut(), self.draft) {
+                (Some(model), Some(state), Some(baseline)) => {
+                    crate::kv_bridge::restore_decode_turn_baseline(
+                        crate::kv_bridge::DecodeTurnRestore {
+                            session: &model.session,
+                            kv_model: model.kv_model.as_ref(),
+                            kv_cache: &mut model.kv_cache,
+                            seq: state.seq,
+                            tokens: &mut state.tokens,
+                            decode_state: &mut state.decode_state,
+                            kv_token_count: &mut state.kv_token_count,
+                            baseline_tokens: &baseline.tokens,
+                            baseline_kv_token_count: baseline.kv_token_count,
+                            baseline: &baseline.decode,
+                        },
+                    )
+                    .context(
+                        "failed to restore draft decoder participant to atomic-turn baseline",
+                    )?;
+                }
+                (None, None, None) => {}
+                _ => anyhow::bail!(
+                    "cannot abort atomic decoder turn: draft participant topology changed during \
                  execution; retain the admitted draft session until the turn resolves"
-            ),
+                ),
+            }
         }
         Ok(self.turn.abort(reason)?)
     }
@@ -1358,15 +1544,14 @@ impl Engine {
             .context("this package declares no tokenizer, so it cannot tokenize or decode text")
     }
 
-    pub(crate) fn tool_call_observer(
+    pub(crate) fn resolve_tool_call_protocol(
         &self,
         policy: &ToolCallPolicy,
-        options: &GenerateOptions,
-    ) -> anyhow::Result<Option<crate::pipeline::ToolCallStagedOutputObserver>> {
+    ) -> anyhow::Result<Option<onnx_genai_metadata::ToolProtocol>> {
         if !policy.observes_output() {
             return Ok(None);
         }
-        if let ToolCallPolicy::Specific { function } = policy {
+        if let ToolCallPolicy::Specific { function } = policy.requirement() {
             anyhow::ensure!(
                 !function.is_empty(),
                 "specific tool-call policy requires a non-empty function name"
@@ -1383,11 +1568,24 @@ impl Engine {
             )?;
         let protocol = onnx_genai_metadata::ToolProtocol::from_declaration(declaration)
             .map_err(anyhow::Error::new)?;
+        Ok(Some(protocol))
+    }
+
+    pub(crate) fn tool_call_observer(
+        &self,
+        policy: &ToolCallPolicy,
+        options: &GenerateOptions,
+        execution: Option<&Arc<crate::text_execution::PreparedTextExecution>>,
+    ) -> anyhow::Result<Option<crate::pipeline::ToolCallStagedOutputObserver>> {
+        let Some(protocol) = self.resolve_tool_call_protocol(policy)? else {
+            return Ok(None);
+        };
         let observer = crate::pipeline::ToolCallStagedOutputObserver::new(
             protocol,
             policy.clone(),
             options.effective_preserved_tokens(),
-        );
+        )
+        .bind_parameter_catalog(execution)?;
         Ok(Some(match options.response_projection.as_ref() {
             Some(projection) => {
                 observer.with_projection(projection.clone(), self.tokenizer.as_deref()).map_err(|source| crate::logits::ConstraintPrefixError {
@@ -1411,13 +1609,39 @@ impl Engine {
     }
     fn build_governed_processor_chain(
         &self,
-        options: &GenerateOptions,
+        options: &mut GenerateOptions,
         custom_sampler: bool,
+        demand: crate::text_execution::TextExecutionDemand,
+        policy: &ToolCallPolicy,
     ) -> anyhow::Result<crate::ProcessorChain> {
         let tokenizer = self.require_tokenizer()?;
-        let scope = self.processor_allocation_scope()?;
+        let issued_scope = self.processor_allocation_scope()?;
+        let demand = if policy.observes_output()
+            || matches!(
+                options.constraint,
+                Some(crate::GenerateConstraint::LarkCatalog { .. })
+            ) {
+            crate::text_execution::TextExecutionDemand::Required
+        } else {
+            demand
+        };
+        let text_execution = options
+            .prepare_text_execution(Some(tokenizer), &issued_scope, demand)
+            .map_err(crate::ProcessorConfigurationError::classify)?;
+        if let Some(execution) = &text_execution {
+            execution
+                .prepare_tool_catalog(options, policy)
+                .map_err(crate::ProcessorConfigurationError::classify)?;
+        }
+        let scope = match &options.response_projection {
+            Some(projection) => projection.prepared().context("actual Engine request response matcher was not issued before decoder preparation")?.scope().clone(),
+            None => issued_scope,
+        };
         let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
-            tokenizer, options, &scope,
+            tokenizer,
+            options,
+            &scope,
+            text_execution.clone(),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
         let mut chain = build_processor_chain(
@@ -1439,9 +1663,11 @@ impl Engine {
                         .context("declared model output vocabulary is not addressable")?,
                 )?,
             ),
+            text_execution.clone(),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
-        chain.bind_publication_preparation(preparation);
+        chain.bind_publication_preparation(preparation)?;
+        chain.bind_text_execution(text_execution)?;
         Ok(chain)
     }
 
@@ -1475,7 +1701,7 @@ impl Engine {
             .ngram_checkpoint
             .as_ref()
             .and_then(|checkpoint| checkpoint.matching_checkpoint(identity, native));
-        let history = self.admit_native_token_history(prompt, &[])?;
+        let history = self.admit_native_token_history(scope.clone(), prompt, &[])?;
         match kind {
             NativeSpeculationKind::NgramMap(config) => {
                 let max_keys = self
@@ -1552,8 +1778,16 @@ impl Engine {
             anyhow::bail!("prompt must contain at least one token");
         }
         options.max_context = self.max_context_for_request(&options);
-        let chain = self.build_governed_processor_chain(&options, false)?;
-        let mut tool_observer = self.tool_call_observer(&tool_call_policy, &options)?;
+        let chain = self
+            .build_governed_processor_chain(
+                &mut options,
+                false,
+                crate::text_execution::TextExecutionDemand::IfProjected,
+                &tool_call_policy,
+            )?
+            .with_channel_delivery(crate::text_publication::ChannelDelivery::CommitOnly);
+        let mut tool_observer =
+            self.tool_call_observer(&tool_call_policy, &options, chain.text_execution())?;
         // Speculation is an optimization. Until its accepted-token callback can
         // carry a normal host stop, tool-aware requests use the ordinary
         // declared loop rather than losing transactional observation.
@@ -1609,6 +1843,7 @@ impl Engine {
                 return Err(error);
             }
         };
+
         // The prior cache remains active through read-only admission. Detach
         // only when this cold participant is about to replace physical state.
         self.native_active_session = None;
@@ -1781,11 +2016,15 @@ impl Engine {
         // Runtime quota/publication errors retain their actionable cause.
         let result = result.and_then(|mut result| {
             result.budget_cap = budget_cap;
-            staged_output.validate(&result)?;
+            staged_output.prepare_channels(&result)?;
             if let Some(control) = control {
                 control.require_commit()?;
             }
-            let history = self.admit_native_token_history(&prompt_tokens, &result.token_ids)?;
+            let history = self.admit_native_token_history(
+                chain.allocation_scope().clone(),
+                &prompt_tokens,
+                &result.token_ids,
+            )?;
             result.prepare_history(history)
         });
         let result = match result {
@@ -2187,7 +2426,7 @@ impl Engine {
                     })();
                     match result {
                         Ok(mut result) => {
-                            turn.commit()?;
+                            turn.commit(self)?;
                             if let Some(control) = &control {
                                 control.finish_commit();
                             }
@@ -2329,8 +2568,16 @@ impl Engine {
                     retained_cache_tokens: native.current_len(),
                 })
             })();
-            let result = result
-                .and_then(|result| Ok((result, self.admit_native_token_history(tokens, &[])?)));
+            let result = result.and_then(|result| {
+                Ok((
+                    result,
+                    self.admit_native_token_history(
+                        self.processor_allocation_scope()?,
+                        tokens,
+                        &[],
+                    )?,
+                ))
+            });
             match result {
                 Ok((result, history)) => {
                     turn.commit()?;
@@ -2902,7 +3149,7 @@ impl Engine {
         self.admit_stateful_ngram_request(&request.options)?;
         // Resolve the exact protocol and request policy before a cold path can
         // allocate its short-lived session or admit scheduler state.
-        let _ = self.tool_call_observer(&tool_call_policy, &request.options)?;
+        let _ = self.resolve_tool_call_protocol(&tool_call_policy)?;
         // One entry point, one interpreter, one declared loop. What varies is
         // whether this runtime holds the fused decode session that implements
         // the package's declared `autoregressive-decode` step. Without one, the
@@ -3188,7 +3435,7 @@ impl Engine {
                 callback,
             );
         }
-        let mut tool_observer = self.tool_call_observer(&tool_call_policy, &request.options)?;
+
         request.options.validate()?;
         let mut options = request.options.clone();
         self.apply_eos_defaults(&mut options)?;
@@ -3201,11 +3448,27 @@ impl Engine {
         }
 
         let max_context = self.max_context_for_request(&options);
-        let chain = self.build_governed_processor_chain(&options, custom_sampler.is_some())?;
+        let chain = self
+            .build_governed_processor_chain(
+                &mut options,
+                custom_sampler.is_some(),
+                crate::text_execution::TextExecutionDemand::IfProjected,
+                &tool_call_policy,
+            )?
+            .with_channel_delivery(crate::text_publication::ChannelDelivery::CommitOnly);
+        let mut tool_observer =
+            self.tool_call_observer(&tool_call_policy, &options, chain.text_execution())?;
 
         let scheduled = self.admit_generate_request_with_scheduler(
             session_id,
-            prompt_tokens.len(),
+            match options.session_prompt_mode {
+                crate::SessionPromptMode::Full => prompt_tokens.len(),
+                crate::SessionPromptMode::Append => self.sessions[&session_id]
+                    .tokens
+                    .len()
+                    .checked_add(prompt_tokens.len())
+                    .context("Append session prompt token count overflows")?,
+            },
             options.max_new_tokens,
             priority,
         )?;
@@ -3219,7 +3482,7 @@ impl Engine {
             self.scheduler.complete(session_id);
             anyhow::bail!("session {session_id} not found");
         };
-        let turn = match DecoderTurnParticipant::admit(
+        let mut turn = match DecoderTurnParticipant::admit(
             self.workflow.next_turn_transaction_id(),
             &mut state,
             self.last_speculative_stats,
@@ -3247,7 +3510,10 @@ impl Engine {
             if let Some(control) = &control {
                 control.check(crate::pipeline::GenerationBoundary::BeforeWorkflowNode)?;
             }
-            let prefix_cache_hit_len = if options.cold_start && state.tokens.is_empty() {
+            let prefix_cache_hit_len = if options.session_prompt_mode == crate::SessionPromptMode::Full {
+                turn.protect_full_prompt(self, session_id, &mut state, &prompt_tokens)?;
+                self.prepare_full_session_prompt(session_id, &mut state, &prompt_tokens)?
+            } else if options.cold_start && state.tokens.is_empty() {
                 if self.connector.is_active() {
                     self.connector.reset_stats();
                 }
@@ -3276,6 +3542,7 @@ impl Engine {
                     generated_tokens: &mut loop_state.generated_tokens,
                     generated_text: &mut loop_state.generated_text,
                     text_decoder: &mut loop_state.text_decoder,
+                    publication: &mut loop_state.publication,
                     generated_logprobs: &mut loop_state.logprobs,
                     rng: &mut loop_state.rng,
                     callback: None,
@@ -3345,6 +3612,9 @@ impl Engine {
             Ok(result)
         });
         let result = result.and_then(|result| {
+            // This public path delivers only after the outer decoder turn
+            // commits, including requests with a timing-only inner callback.
+            crate::text_publication::validate_channel_fragments(&result)?;
             let fragments = callback
                 .as_ref()
                 .map(|_| {
@@ -3362,7 +3632,7 @@ impl Engine {
         });
         let result = match result {
             Ok((result, fragments)) => {
-                let _outcome = turn.commit()?;
+                let _outcome = turn.commit(self)?;
                 if let Some(control) = &control {
                     control.finish_commit();
                 }
@@ -4137,6 +4407,72 @@ impl Engine {
         })
     }
 
+    // Called only after DecoderTurnParticipant captures both decoder participants.
+    fn prepare_full_session_prompt(
+        &mut self,
+        session_id: SessionId,
+        state: &mut EngineSession,
+        prompt: &[TokenId],
+    ) -> anyhow::Result<usize> {
+        let common = crate::kv_bridge::common_prefix_len(&state.tokens, prompt);
+        if !state.tokens.is_empty() && self.ort_session_has_recurrent_state() {
+            // Matching the live materialized prefix is continuation, not replay.
+            // Preserve non-addressable state and feed exactly the remaining
+            // pending token/new suffix, just as Append would.
+            let consumed = if state.decode_state.use_kv {
+                state.kv_token_count
+            } else {
+                state.tokens.len()
+            };
+            anyhow::ensure!(
+                common >= consumed && (!state.decode_state.use_kv || prompt.len() > consumed),
+                "Full session prompt diverges before this decoder's live recurrent position {consumed}; use Append or start a fresh session because recurrent state cannot be rewound"
+            );
+            state.tokens.truncate(consumed);
+            return self.prepare_session_prefix(session_id, state, &prompt[consumed..]);
+        }
+        let materialized = if state.decode_state.has_runner() {
+            state.decode_state.runner_len()
+        } else {
+            state.kv_token_count
+        };
+        // Keep one input token to obtain the next logits even on an exact hit.
+        let keep = common.min(materialized).min(prompt.len().saturating_sub(1));
+        let request = RewindRequest::new(keep, RewindRunnerPolicy::AllowRunnerRewind);
+        validate_target_state_rewind_to_len(self.kv_model.as_ref(), &self.kv_cache, session_id, state, request)
+            .context("Full session prompt cannot reuse this decoder state; select a decoder with declared rewind support")?;
+        let draft_keep = state.draft.as_ref().map(|draft| {
+            crate::kv_bridge::common_prefix_len(&draft.tokens, prompt)
+                .min(draft.kv_token_count)
+                .min(keep)
+        });
+        if let (Some(model), Some(draft), Some(len)) = (&self.draft, &state.draft, draft_keep) {
+            validate_draft_state_rewind_to_len(
+                model,
+                draft,
+                RewindRequest::new(len, RewindRunnerPolicy::AllowRunnerRewind),
+            )?;
+        }
+        rewind_target_state_to_len(
+            self.session.as_deref().context(MISSING_ORT_SESSION)?,
+            self.kv_model.as_ref(),
+            &mut self.kv_cache,
+            session_id,
+            state,
+            request,
+        )?;
+        if let (Some(model), Some(draft), Some(len)) =
+            (&mut self.draft, &mut state.draft, draft_keep)
+        {
+            rewind_draft_state_to_len(
+                model,
+                draft,
+                RewindRequest::new(len, RewindRunnerPolicy::AllowRunnerRewind),
+            )?;
+        }
+        self.prepare_session_prefix(session_id, state, &prompt[keep..])
+    }
+
     fn prepare_session_prefix(
         &mut self,
         session_id: SessionId,
@@ -4393,13 +4729,18 @@ impl Engine {
         }
 
         let max_context = self.max_context_for_request(&options);
-        let chain = self.build_governed_processor_chain(&options, false)?;
+        let chain = self.build_governed_processor_chain(
+            &mut options,
+            false,
+            crate::text_execution::TextExecutionDemand::IfProjected,
+            &ToolCallPolicy::Disabled,
+        )?;
         crate::pipeline::WorkflowGenerationCursor::validate_per_token_capability(&self.workflow)?;
         let mut state = self
             .sessions
             .remove(&request.session_id)
             .with_context(|| format!("session {} not found", request.session_id))?;
-        let turn = match DecoderTurnParticipant::admit(
+        let mut turn = match DecoderTurnParticipant::admit(
             self.workflow.next_turn_transaction_id(),
             &mut state,
             self.last_speculative_stats,
@@ -4412,7 +4753,12 @@ impl Engine {
             }
         };
         let prepared = (|| -> anyhow::Result<_> {
-            let prefix_cache_hit_len = if options.cold_start && state.tokens.is_empty() {
+            let prefix_cache_hit_len = if options.session_prompt_mode
+                == crate::SessionPromptMode::Full
+            {
+                turn.protect_full_prompt(self, request.session_id, &mut state, &prompt_tokens)?;
+                self.prepare_full_session_prompt(request.session_id, &mut state, &prompt_tokens)?
+            } else if options.cold_start && state.tokens.is_empty() {
                 if self.connector.is_active() {
                     self.connector.reset_stats();
                 }
@@ -4517,6 +4863,7 @@ impl Engine {
             generated_tokens: loop_state.generated_tokens,
             generated_text: loop_state.generated_text,
             text_decoder: loop_state.text_decoder,
+            publication: loop_state.publication,
             logprobs: loop_state.logprobs,
             budget_cap: None,
             step: loop_state.step,
@@ -4535,6 +4882,7 @@ impl Engine {
             generated_tokens: std::mem::take(&mut active.generated_tokens),
             generated_text: std::mem::take(&mut active.generated_text),
             text_decoder: std::mem::take(&mut active.text_decoder),
+            publication: std::mem::take(&mut active.publication),
             logprobs: active.logprobs.take(),
             step: active.step,
             prefix_cache_hit_len: active.prefix_cache_hit_len,
@@ -4627,6 +4975,7 @@ impl Engine {
         active.generated_tokens = loop_state.generated_tokens;
         active.generated_text = loop_state.generated_text;
         active.text_decoder = loop_state.text_decoder;
+        active.publication = loop_state.publication;
         active.logprobs = loop_state.logprobs;
         active.step = loop_state.step;
         active.rng = loop_state.rng;
@@ -4677,7 +5026,7 @@ impl Engine {
         })();
         let result = match result {
             Ok(()) => {
-                let _outcome = active.turn.commit()?;
+                let _outcome = active.turn.commit(self)?;
                 if !exceeded_context_limit(active.state.tokens.len(), active.max_context)
                     && let Err(error) = self.insert_cached_prefixes(
                         active.session_id,
@@ -5028,6 +5377,27 @@ impl DecodeLoopBackend for SessionDecodeLoopBackend<'_> {
     }
 }
 
+#[cfg(any(feature = "native-backend", test))]
+fn normalize_session_prompt(
+    previous: &[TokenId],
+    supplied: Vec<TokenId>,
+    mode: crate::SessionPromptMode,
+) -> anyhow::Result<Vec<TokenId>> {
+    if mode == crate::SessionPromptMode::Full {
+        return Ok(supplied);
+    }
+    let size = previous
+        .len()
+        .checked_add(supplied.len())
+        .context("Append session prompt token count overflows; shorten the session or prompt")?;
+    let mut full = Vec::new();
+    full.try_reserve(size)
+        .context("cannot allocate appended session prompt; shorten the session or prompt")?;
+    full.extend_from_slice(previous);
+    full.extend(supplied);
+    Ok(full)
+}
+
 // ─── Native session shims and implementation ────────────────────────────────
 
 #[cfg(feature = "native-backend")]
@@ -5101,14 +5471,10 @@ impl Engine {
             let proposer = super::native_proposer_state::NativeProposerState::capture(
                 self.native_proposer.as_ref(),
             )?;
-            let boundary_credit =
-                super::model::NativeRetainedExecution::prepare_boundary_credit(&snapshot)?;
-            let funding_credit = snapshot.prepare_snapshot_funding_credit()?;
             Some(super::model::NativeRetainedExecution::new(
-                boundary_credit,
                 snapshot,
                 proposer,
-                Some((funding_credit, lease)),
+                Some(lease),
                 native.physical_output_origin().clone(),
             ))
         } else {
@@ -5449,13 +5815,33 @@ impl Engine {
         self.resolve_native_speculation_options(&mut options);
         reject_native_request_speculation(&options)?;
         self.apply_eos_defaults(&mut options)?;
-        let prompt_tokens = self.tokenize_prompt(&request.prompt)?;
+        let supplied = self.tokenize_prompt(&request.prompt)?;
+        let prompt_tokens = match target {
+            NativeSessionTarget::Conversation(id) => normalize_session_prompt(
+                &self
+                    .native_sessions
+                    .get(&id)
+                    .with_context(|| format!("session {id} not found"))?
+                    .tokens,
+                supplied,
+                options.session_prompt_mode,
+            )?,
+            NativeSessionTarget::CachedRequest(_) => supplied,
+        };
         if prompt_tokens.is_empty() {
             anyhow::bail!("prompt must contain at least one token");
         }
         options.max_context = self.max_context_for_request(&options);
-        let chain = self.build_governed_processor_chain(&options, false)?;
-        let mut tool_observer = self.tool_call_observer(&tool_call_policy, &options)?;
+        let chain = self
+            .build_governed_processor_chain(
+                &mut options,
+                false,
+                crate::text_execution::TextExecutionDemand::IfProjected,
+                &tool_call_policy,
+            )?
+            .with_channel_delivery(crate::text_publication::ChannelDelivery::CommitOnly);
+        let mut tool_observer =
+            self.tool_call_observer(&tool_call_policy, &options, chain.text_execution())?;
         let speculation = tool_observer
             .is_none()
             .then(|| native_speculation_plan(&options, &chain))
@@ -5512,6 +5898,7 @@ impl Engine {
                 return Err(error);
             }
         };
+
         self.last_speculative_stats = SpeculativeStats::default();
         let workspace = {
             let native = self
@@ -5640,11 +6027,15 @@ impl Engine {
             Ok(result)
         })();
         let result = result.and_then(|result| {
-            staged_output.validate(&result)?;
+            staged_output.prepare_channels(&result)?;
             if let Some(control) = control {
                 control.require_commit()?;
             }
-            let history = self.admit_native_token_history(&prompt_tokens, &result.token_ids)?;
+            let history = self.admit_native_token_history(
+                chain.allocation_scope().clone(),
+                &prompt_tokens,
+                &result.token_ids,
+            )?;
             result.prepare_history(history)
         });
         let result = match result {
@@ -9633,6 +10024,7 @@ mod native_owner_pressure_tests {
     }
     fn request(tokens: impl AsRef<[TokenId]>, count: usize) -> GenerateRequest {
         let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(tokens.as_ref().to_vec()));
+        request.options.session_prompt_mode = crate::SessionPromptMode::Full;
         request.options.max_new_tokens = count;
         request.options.temperature = 0.0;
         request.options.stop_on_eos = false;
@@ -9978,6 +10370,332 @@ mod native_owner_pressure_tests {
                 actual.token_ids, expected.token_ids,
                 "owner admission retries with restored headroom and the source continues independently"
             );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "native-backend"))]
+mod channel_delivery_stager_tests {
+    use super::*;
+    fn text(
+        scope: &crate::ProcessorAllocationScope,
+        value: &str,
+    ) -> anyhow::Result<crate::Utf8Text> {
+        crate::Utf8Text::copy_from(scope.clone(), value, crate::ProcessorAllocationRole::Output)
+    }
+    fn result(scope: &crate::ProcessorAllocationScope) -> anyhow::Result<GenerateResult> {
+        Ok(GenerateResult {
+            channels: None,
+            channel_fragments: Default::default(),
+            timings: None,
+            text: text(scope, "raw")?,
+            preserved_tokens: Default::default(),
+            token_ids: crate::TokenIds::copy_from(
+                scope.clone(),
+                &[4, 5],
+                crate::ProcessorAllocationRole::Output,
+            )?,
+            text_fragments: Default::default(),
+            finish_reason: crate::FinishReason::Length,
+            tool_calls: Vec::new(),
+            prefix_cache_hit_len: 0,
+            retained_cache_tokens: 0,
+            logprobs: None,
+            budget_cap: None,
+        })
+    }
+    #[test]
+    fn channel_delivery_is_explicit_and_live_by_default() {
+        let chain = crate::ProcessorChain::new(crate::ProcessorAllocationScope::standalone(4096));
+        assert!(chain.channel_delivery() == crate::text_publication::ChannelDelivery::Live);
+        let staged =
+            chain.with_channel_delivery(crate::text_publication::ChannelDelivery::CommitOnly);
+        assert!(staged.channel_delivery() == crate::text_publication::ChannelDelivery::CommitOnly);
+    }
+    fn stager() -> anyhow::Result<CommitOnlyTokenStager> {
+        let mut staged = CommitOnlyTokenStager::new(2);
+        for token_id in [4, 5] {
+            staged.stage(crate::GenerateToken {
+                channels: None,
+                timings: None,
+                logprob: None,
+                token_id,
+                text: Default::default(),
+                finish_reason: None,
+            })?;
+        }
+        Ok(staged)
+    }
+    #[test]
+    fn commit_only_channel_rows_validate_atomically_and_flush_unicode_without_matching()
+    -> anyhow::Result<()> {
+        let scope = crate::ProcessorAllocationScope::standalone(4096);
+        let mut result = result(&scope)?;
+        let mut staged = stager()?;
+        staged.prepare_channels(&result)?;
+        assert!(staged.tokens.iter().all(|token| token.channels.is_none()));
+        result.channels = Some(crate::ResponseChannels {
+            content: text(&scope, "é新")?,
+            reasoning: Default::default(),
+        });
+        result.channel_fragments =
+            crate::ChannelTextFragments::produce(1, |_| Ok(crate::ResponseChannels::default()))?;
+        assert!(staged.prepare_channels(&result).is_err());
+        assert!(staged.tokens.iter().all(|token| token.channels.is_none()));
+        result.channel_fragments = crate::ChannelTextFragments::produce(2, |i| {
+            Ok(crate::ResponseChannels {
+                content: text(&scope, if i == 0 { "" } else { "é新" })?,
+                reasoning: Default::default(),
+            })
+        })?;
+        staged.prepare_channels(&result)?;
+        let mut seen = Vec::new();
+        staged.flush(Some(&mut |token| {
+            seen.push(token.channels.unwrap().content.as_str().to_owned());
+            Ok(())
+        }))?;
+        assert_eq!(seen, ["", "é新"]);
+        Ok(())
+    }
+    #[test]
+    fn commit_only_channel_summary_error_does_not_replace_any_staged_rows() -> anyhow::Result<()> {
+        let scope = crate::ProcessorAllocationScope::standalone(4096);
+        let mut result = result(&scope)?;
+        let mut staged = stager()?;
+        result.channels = Some(crate::ResponseChannels::default());
+        result.channel_fragments = crate::ChannelTextFragments::produce(2, |_| {
+            Ok(crate::ResponseChannels {
+                content: text(&scope, "unexpected")?,
+                reasoning: Default::default(),
+            })
+        })?;
+        assert!(staged.prepare_channels(&result).is_err());
+        assert!(staged.tokens.iter().all(|token| token.channels.is_none()));
+        result.channel_fragments =
+            crate::ChannelTextFragments::produce(2, |_| Ok(Default::default()))?;
+        staged.prepare_channels(&result)?;
+        assert!(staged.tokens.iter().all(|token| {
+            token
+                .channels
+                .as_ref()
+                .is_some_and(|row| row.content.is_empty())
+        }));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod session_prompt_boundary_tests {
+    use super::*;
+    use crate::SessionPromptMode;
+
+    #[test]
+    fn append_never_guesses_from_a_matching_prefix() -> anyhow::Result<()> {
+        assert_eq!(
+            normalize_session_prompt(&[1, 2], vec![1, 2, 3], SessionPromptMode::Append)?,
+            [1, 2, 1, 2, 3]
+        );
+        assert_eq!(
+            normalize_session_prompt(&[1, 2], vec![3], SessionPromptMode::Append)?,
+            [1, 2, 3]
+        );
+        assert_eq!(
+            normalize_session_prompt(&[1, 2], vec![], SessionPromptMode::Append)?,
+            [1, 2]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn full_is_authoritative_even_for_a_divergent_shorter_prompt() -> anyhow::Result<()> {
+        assert_eq!(
+            normalize_session_prompt(&[1, 2, 3], vec![4], SessionPromptMode::Full)?,
+            [4]
+        );
+        assert_eq!(
+            normalize_session_prompt(&[1, 2], vec![1, 2], SessionPromptMode::Full)?,
+            [1, 2]
+        );
+        assert_eq!(
+            crate::GenerateOptions::default().session_prompt_mode,
+            SessionPromptMode::Append
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn full_page_transfer_restores_sequence_metadata_before_retry() -> anyhow::Result<()> {
+        let mut cache = PagedKvCache::new(4, 8);
+        let original = cache.create_sequence();
+        cache.append(original, 5)?;
+        let backup = cache.fork(original, 5)?;
+        assert_ne!(backup, original);
+        let pages = cache.page_table.get_sequence(backup).unwrap().to_vec();
+        cache.rewind_to(original, 2)?;
+        restore_full_prompt_pages(&mut cache, original, backup)?;
+        assert_eq!(cache.len(original)?, 5);
+        assert_eq!(cache.page_table.sequence_start(original), Some(0));
+        assert_eq!(cache.page_table.sequence_sink_len(original), Some(0));
+        assert_eq!(cache.page_table.get_sequence(original).unwrap(), pages);
+        assert!(cache.page_table.get_sequence(backup).is_none());
+        cache.append(original, 1)?;
+        assert_eq!(cache.len(original)?, 6);
+        Ok(())
+    }
+
+    fn ort_kv_bytes(
+        state: &DecodeState,
+        cache: &PagedKvCache,
+        seq: SessionId,
+    ) -> anyhow::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        if state.has_runner() {
+            let mut tensors = state.export_runner_kv()?;
+            tensors.sort_by(|left, right| left.0.cmp(&right.0));
+            anyhow::ensure!(
+                !tensors.is_empty(),
+                "ORT rollback fixture must expose actual runner KV"
+            );
+            for (name, tensor) in tensors {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.extend_from_slice(&tensor.to_raw_bytes()?);
+            }
+        } else {
+            let materialized = cache.materialize_sequence(seq)?;
+            anyhow::ensure!(
+                !materialized.layers.is_empty(),
+                "ORT rollback fixture must expose actual paged KV"
+            );
+            for layer in materialized.layers {
+                for value in layer.key.into_iter().chain(layer.value) {
+                    bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+                }
+            }
+        }
+        anyhow::ensure!(!bytes.is_empty(), "ORT rollback fixture KV bytes are empty");
+        Ok(bytes)
+    }
+
+    #[test]
+    #[ignore = "explicit ORT reference test; requires ORT runtime"]
+    fn ort_reference_full_replacement_restores_target_and_draft_kv_bytes() -> anyhow::Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+        for with_draft in [false, true] {
+            let mut engine = Engine::from_dir(
+                &root,
+                EngineConfig {
+                    decode_backend: EngineDecodeBackend::Ort,
+                    draft_model: with_draft.then(|| root.clone()),
+                    num_speculative_tokens: 2,
+                    ..Default::default()
+                },
+            )?;
+            let session = engine.create_session()?;
+            let request = |tokens: &[TokenId], mode| {
+                let mut request =
+                    GenerateRequest::new(crate::GeneratePrompt::TokenIds(tokens.to_vec()));
+                request.options.session_prompt_mode = mode;
+                request.options.max_new_tokens = 4;
+                request.options.greedy = true;
+                request.options.temperature = 0.;
+                request.options.stop_on_eos = false;
+                request
+            };
+            engine
+                .generate_in_session(session, request(&[2, 4, 5, 6], SessionPromptMode::Append))?;
+            for (replacement, cancel_turn) in [(&[2, 4][..], false), (&[2, 7, 8][..], true)] {
+                let state = &engine.sessions[&session];
+                let old_tokens = state.tokens.clone();
+                let old_count = state.kv_token_count;
+                let old_bytes = ort_kv_bytes(&state.decode_state, &engine.kv_cache, session)?;
+                let old_draft = if with_draft {
+                    let draft = state
+                        .draft
+                        .as_ref()
+                        .context("actual draft session missing")?;
+                    anyhow::ensure!(
+                        draft.kv_token_count > 0,
+                        "actual draft did not forward before rollback test"
+                    );
+                    Some((
+                        draft.tokens.clone(),
+                        draft.kv_token_count,
+                        ort_kv_bytes(
+                            &draft.decode_state,
+                            &engine.draft.as_ref().unwrap().kv_cache,
+                            draft.seq,
+                        )?,
+                    ))
+                } else {
+                    None
+                };
+                let control = crate::pipeline::GenerationControl::new();
+                let cancel = control.clone();
+                let reached = Arc::new(AtomicBool::new(false));
+                let witness = reached.clone();
+                let control = control.with_checkpoint(move |boundary| {
+                    if boundary == crate::pipeline::GenerationBoundary::BeforeSemanticCommit {
+                        witness.store(true, Ordering::SeqCst);
+                        if cancel_turn {
+                            assert!(cancel.cancel());
+                        } else {
+                            anyhow::bail!("injected Full replacement refusal after actual forward");
+                        }
+                    }
+                    Ok(())
+                });
+                engine
+                    .generate_in_session_with_control_callbacks(
+                        session,
+                        request(replacement, SessionPromptMode::Full),
+                        control,
+                        None,
+                        None,
+                    )
+                    .expect_err("replacement must fail after actual forward");
+                assert!(
+                    reached.load(Ordering::SeqCst),
+                    "must reach real precommit after forward"
+                );
+                let state = &engine.sessions[&session];
+                assert_eq!(state.tokens, old_tokens);
+                assert_eq!(state.kv_token_count, old_count);
+                assert_eq!(
+                    ort_kv_bytes(&state.decode_state, &engine.kv_cache, session)?,
+                    old_bytes
+                );
+                if let Some((tokens, count, bytes)) = old_draft {
+                    let draft = state.draft.as_ref().unwrap();
+                    assert_eq!(draft.tokens, tokens);
+                    assert_eq!(draft.kv_token_count, count);
+                    assert_eq!(
+                        ort_kv_bytes(
+                            &draft.decode_state,
+                            &engine.draft.as_ref().unwrap().kv_cache,
+                            draft.seq
+                        )?,
+                        bytes
+                    );
+                }
+                let fresh = engine.create_session()?;
+                let mut full = old_tokens;
+                full.push(9);
+                let expected =
+                    engine.generate_in_session(fresh, request(&full, SessionPromptMode::Full))?;
+                let actual = engine
+                    .generate_in_session(session, request(&[9], SessionPromptMode::Append))?;
+                assert_eq!(
+                    actual.token_ids, expected.token_ids,
+                    "healthy continuation after restoring actual KV"
+                );
+                engine.close_session(fresh)?;
+            }
         }
         Ok(())
     }

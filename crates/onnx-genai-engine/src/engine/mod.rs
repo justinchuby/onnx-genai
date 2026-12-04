@@ -49,17 +49,17 @@ pub use crate::config::{
     DynamicTemperatureConfig, Eagle3Config, EngineConfig, EngineConfigError, EngineDecodeBackend,
     FinishReason, GenerateConstraint, GenerateOptions, GeneratePrompt, GenerateRequest,
     GenerateResult, GenerateToken, GenerateTokenCallback, GenerationBudgetCap, GenerationTimings,
-    GrammarActivation, GrammarCollation, GrammarTrigger, KvConnectorBackend, KvConnectorConfig,
-    LayerWeightBytes, LimitParseError, LogprobSource, MemoryPolicyApplication, MemoryStrategy,
-    MemoryStrategyDecision, MemoryStrategyPlan, MirostatConfig, MirostatVersion, MtpCacheScope,
-    MtpConfig, MtpHiddenLayout, MtpWeightSource, NgramDraftWidth, NgramKeyWidth, NgramMapConfig,
-    NgramMapKind, NgramMapMinHits, NgramModConfig, NgramModMatchWidth, NgramModMaximumDraft,
-    NgramModMinimumDraft, NgramSimpleConfig, PrefillRequest, PrefillResult,
+    GrammarActivation, GrammarCollation, GrammarSpelling, GrammarTrigger, KvConnectorBackend,
+    KvConnectorConfig, LayerWeightBytes, LimitParseError, LogprobSource, MemoryPolicyApplication,
+    MemoryStrategy, MemoryStrategyDecision, MemoryStrategyPlan, MirostatConfig, MirostatVersion,
+    MtpCacheScope, MtpConfig, MtpHiddenLayout, MtpWeightSource, NgramDraftWidth, NgramKeyWidth,
+    NgramMapConfig, NgramMapKind, NgramMapMinHits, NgramModConfig, NgramModMatchWidth,
+    NgramModMaximumDraft, NgramModMinimumDraft, NgramSimpleConfig, PrefillRequest, PrefillResult,
     PrioritizedGenerateRequest, PrioritizedGenerateResult, RecurrentPrefixCacheStats,
     RewindTokenCount, SamplerSequence, SamplerStage, SamplingOverrides, ScheduledGenerateArrival,
-    SessionCheckpoint, SessionId, SessionPosition, SpeculativeMode, TokenLogprob, ToolCallPolicy,
-    TopLogprobs, WeightAccessPattern, WeightPlacementReport, XtcConfig, parse_device_policy,
-    parse_resource_limit,
+    SessionCheckpoint, SessionId, SessionPosition, SessionPromptMode, SpeculativeMode,
+    TokenLogprob, ToolCallPolicy, TopLogprobs, WeightAccessPattern, WeightPlacementReport,
+    XtcConfig, parse_device_policy, parse_resource_limit,
 };
 pub use crate::connector_bridge::{ConnectorLookupOutcome, ConnectorStats};
 pub(crate) use crate::speculative::{
@@ -1702,6 +1702,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1752,6 +1753,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )?;
 
         assert_eq!(
@@ -1784,6 +1786,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .unwrap();
         let context = ProcessorContext::default();
@@ -1806,6 +1809,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )
         .unwrap();
@@ -1849,6 +1853,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .unwrap();
         let context = ProcessorContext::default();
@@ -1873,6 +1878,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .unwrap();
         assert!(chain.names().is_empty());
@@ -1891,6 +1897,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )
         .unwrap();
@@ -1916,6 +1923,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )
         .unwrap();
@@ -1947,6 +1955,7 @@ mod tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )
         .unwrap();

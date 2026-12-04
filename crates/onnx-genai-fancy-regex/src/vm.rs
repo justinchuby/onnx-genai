@@ -69,6 +69,8 @@
 //! 5. We continue with the previously saved thread at PC 4 and IX 0 (backtracking)
 //! 6. Both `Lit("a")` and `Lit("c")` match and we reach `End` -> successful match (index 0 to 2)
 
+pub(crate) mod prefix;
+
 use crate::delegate::Regex;
 use alloc::string::String;
 #[cfg(feature = "variable-lookbehinds")]
@@ -285,7 +287,19 @@ pub enum Insn {
 
 /// Sequence of instructions for the VM to execute.
 #[derive(Debug)]
+pub(crate) struct LookAroundScope {
+    pub(crate) entry: usize,
+    pub(crate) body: usize,
+    pub(crate) end: usize,
+    pub(crate) after: usize,
+    pub(crate) negative: bool,
+    pub(crate) writes_saves: bool,
+}
+
+/// Sequence of canonical instructions and compiler-proved assertion ranges.
+#[derive(Debug)]
 pub struct Prog {
+    pub(crate) lookarounds: Vec<LookAroundScope>,
     /// Instructions of the program
     pub body: Vec<Insn>,
     n_saves: usize,
@@ -293,7 +307,11 @@ pub struct Prog {
 
 impl Prog {
     pub(crate) fn new(body: Vec<Insn>, n_saves: usize) -> Prog {
-        Prog { body, n_saves }
+        Prog {
+            body,
+            n_saves,
+            lookarounds: Vec::new(),
+        }
     }
 
     #[doc(hidden)]

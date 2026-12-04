@@ -930,6 +930,7 @@ mod tests {
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
             None,
+            None,
         )
         .unwrap();
         assert!(chain.names().contains(&"reasoning_budget"));
@@ -1032,6 +1033,7 @@ mod tests {
                 false,
                 None,
                 crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                None,
                 None,
             )
             .unwrap();

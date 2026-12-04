@@ -183,6 +183,7 @@ fn loaded_program_profile_matches_every_retained_requested_allocation() {
         r"(?P<z>a)(?P<a>b)",
         r"(?<=(a+))b",
         r"(a+)\1",
+        r"(?=(a+))\1!(?!b+)",
         r"\Kx",
         r"(?i:(K)\1)",
     ] {

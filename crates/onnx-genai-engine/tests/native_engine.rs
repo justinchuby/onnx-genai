@@ -401,6 +401,7 @@ fn native_session_incremental_matches_stateless() -> anyhow::Result<()> {
         request.options.max_new_tokens = 2;
         request.options.temperature = 0.0;
         request.options.stop_on_eos = false;
+        request.options.session_prompt_mode = onnx_genai_engine::SessionPromptMode::Full;
         let result = engine.generate_in_session(session_id, request)?;
         context.extend_from_slice(&result.token_ids);
         session_results.push(result.token_ids.clone());
@@ -440,6 +441,7 @@ fn native_session_rewind_produces_correct_output() -> anyhow::Result<()> {
         request.options.max_new_tokens = 2;
         request.options.temperature = 0.0;
         request.options.stop_on_eos = false;
+        request.options.session_prompt_mode = onnx_genai_engine::SessionPromptMode::Full;
         let result = engine.generate_in_session(session_id, request)?;
         context.extend_from_slice(&result.token_ids);
     }
@@ -450,6 +452,7 @@ fn native_session_rewind_produces_correct_output() -> anyhow::Result<()> {
     request.options.max_new_tokens = 2;
     request.options.temperature = 0.0;
     request.options.stop_on_eos = false;
+    request.options.session_prompt_mode = onnx_genai_engine::SessionPromptMode::Full;
     let session_result = engine.generate_in_session(session_id, request)?;
 
     // Fresh stateless with same edited context must produce identical tokens.
@@ -492,6 +495,7 @@ fn native_session_switching_matches_cold_start() -> anyhow::Result<()> {
         request.options.max_new_tokens = 2;
         request.options.temperature = 0.0;
         request.options.stop_on_eos = false;
+        request.options.session_prompt_mode = onnx_genai_engine::SessionPromptMode::Full;
         let result = engine.generate_in_session(session, request)?;
         context.extend_from_slice(&result.token_ids);
     }
@@ -501,6 +505,7 @@ fn native_session_switching_matches_cold_start() -> anyhow::Result<()> {
     request.options.max_new_tokens = 2;
     request.options.temperature = 0.0;
     request.options.stop_on_eos = false;
+    request.options.session_prompt_mode = onnx_genai_engine::SessionPromptMode::Full;
     let switched_result = engine.generate_in_session(session_a, request)?;
 
     let mut fresh = Engine::from_dir(
@@ -712,6 +717,7 @@ fn native_session_lru_eviction_keeps_remaining_session_correct() -> anyhow::Resu
     request.options.max_new_tokens = 2;
     request.options.temperature = 0.0;
     request.options.stop_on_eos = false;
+    request.options.session_prompt_mode = onnx_genai_engine::SessionPromptMode::Full;
     let retained_result = engine.generate_in_session(retained, request)?;
 
     let mut fresh = Engine::from_dir(

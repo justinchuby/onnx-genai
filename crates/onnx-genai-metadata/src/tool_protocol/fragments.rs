@@ -272,6 +272,7 @@ pub(super) fn snapshot(
             Ok(fragments)
         }
         ToolProtocol::AtemXmlV1 => xml_snapshot(input),
+        ToolProtocol::FunctionKeyJsonV1 => super::function_key::fragments(input),
     }
 }
 

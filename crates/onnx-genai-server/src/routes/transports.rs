@@ -225,7 +225,6 @@ fn response_request(
     }
     neutral(&mut body, "store", &json!(false))?;
     neutral(&mut body, "background", &json!(false))?;
-    neutral(&mut body, "parallel_tool_calls", &json!(true))?;
     neutral(&mut body, "truncation", &json!("disabled"))?;
     neutral(&mut body, "include", &json!([]))?;
     neutral(&mut body, "previous_response_id", &Value::Null)?;
@@ -425,10 +424,21 @@ fn anthropic_request(
         body.insert("tools".into(), json!(lowered));
     }
     if let Some(choice) = body.remove("tool_choice") {
-        if choice["disable_parallel_tool_use"] == true {
-            return Err(ApiError::invalid_request(
-                "disable_parallel_tool_use=true requires a single-call package policy; omit it for this server",
-            ));
+        if let Some(value) = choice
+            .get("disable_parallel_tool_use")
+            .filter(|value| !value.is_null())
+        {
+            let disabled = value.as_bool().ok_or_else(||ApiError::invalid_request("tool_choice.disable_parallel_tool_use must be a boolean; use true for one call or false for the protocol batch bound"))?;
+            let canonical = json!(!disabled);
+            if body
+                .get("parallel_tool_calls")
+                .is_some_and(|previous| !previous.is_null() && previous != &canonical)
+            {
+                return Err(ApiError::invalid_request(
+                    "parallel_tool_calls conflicts with tool_choice.disable_parallel_tool_use; supply one consistent call-count policy",
+                ));
+            }
+            body.insert("parallel_tool_calls".into(), canonical);
         }
         let choice = match choice["type"].as_str() {
             Some("auto") => json!("auto"),
@@ -1022,6 +1032,49 @@ fn stream_response(
 #[cfg(test)]
 mod transport_tests {
     use super::*;
+
+    #[test]
+    fn anthropic_disable_parallel_maps_one_canonical_count_policy_and_rejects_conflict() {
+        for disabled in [true, false] {
+            let request=anthropic_request(json!({"messages":[{"role":"user","content":"x"}],"max_tokens":4,"tool_choice":{"type":"auto","disable_parallel_tool_use":disabled}}).as_object().unwrap().clone(),None).unwrap();
+            assert_eq!(request.parallel_tool_calls, Some(!disabled));
+        }
+        for body in [
+            json!({"messages":[{"role":"user","content":"x"}],"max_tokens":4,"tool_choice":{"type":"auto","disable_parallel_tool_use":"true"}}),
+            json!({"messages":[{"role":"user","content":"x"}],"max_tokens":4,"parallel_tool_calls":true,"tool_choice":{"type":"auto","disable_parallel_tool_use":true}}),
+        ] {
+            assert!(anthropic_request(body.as_object().unwrap().clone(), None).is_err());
+        }
+    }
+
+    #[test]
+    fn responses_parallel_call_flag_is_typed_and_preserved_for_canonical_policy() {
+        for value in [
+            serde_json::json!(false),
+            serde_json::json!(true),
+            serde_json::Value::Null,
+        ] {
+            let request = response_request(
+                serde_json::json!({"input":"hello","parallel_tool_calls":value})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(request.parallel_tool_calls, value.as_bool());
+        }
+        assert!(
+            response_request(
+                serde_json::json!({"input":"hello","parallel_tool_calls":"false"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                None
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn startup_schema_flows_through_protocol_translation_and_text_overrides_it() {

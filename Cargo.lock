@@ -2691,6 +2691,7 @@ dependencies = [
  "onnx-genai",
  "onnx-genai-cache-fs",
  "onnx-genai-engine",
+ "onnx-genai-fancy-regex",
  "onnx-genai-metadata",
  "onnx-genai-ort",
  "onnx-genai-preprocess",

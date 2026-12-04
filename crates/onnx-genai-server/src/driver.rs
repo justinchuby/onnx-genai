@@ -447,6 +447,8 @@ pub(crate) struct DriverFailure {
 
 /// Queue item and route-visible frame are distinct: one slot owns an entire
 /// committed block, while the receiver retains its funding during SSE framing.
+// Keep frames inline in the bounded queue to avoid an extra allocation per token.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum QueuedDriverEvent {
     Frame(DriverEvent),
@@ -1716,6 +1718,9 @@ impl EngineDriver {
         delivery_mode: GenerationDelivery,
         selected_worker: Option<WorkerId>,
     ) -> Result<DriverGeneration, GenerateSubmitError> {
+        // HTTP chat and completion requests carry their complete rendered prompt,
+        // including when a named session or slot supplies reusable decoder state.
+        request.options.session_prompt_mode = onnx_genai_engine::SessionPromptMode::Full;
         if let Some(lease) = session.as_ref() {
             self.validate_session_binding(lease.binding())
                 .map_err(|error| {
@@ -5344,6 +5349,7 @@ mod driver_delivery_tests {
 
     fn token(id: u32) -> GenerateToken {
         GenerateToken {
+            channels: None,
             timings: None,
             logprob: None,
             token_id: id,
@@ -5354,6 +5360,8 @@ mod driver_delivery_tests {
 
     fn result(tokens: usize) -> GenerateResult {
         GenerateResult {
+            channels: None,
+            channel_fragments: Default::default(),
             timings: None,
             retained_cache_tokens: 0,
             text_fragments: onnx_genai_engine::TokenTextFragments::empty(),

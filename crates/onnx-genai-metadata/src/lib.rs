@@ -61,8 +61,8 @@ pub use state_plan::{
 };
 pub use tool_protocol::{
     MAX_TOOL_CALL_ID_BYTES, MAX_TOOL_CALLS, MAX_TOOL_NAME_BYTES, MAX_TOOL_PAYLOAD_BYTES, ToolCall,
-    ToolCallFragment, ToolCallStream, ToolParseOutcome, ToolProtocol, ToolProtocolError,
-    resolve as resolve_tool_protocol,
+    ToolCallFragment, ToolCallStream, ToolContentParts, ToolParseOutcome, ToolProtocol,
+    ToolProtocolError, resolve as resolve_tool_protocol,
 };
 pub use validation::{
     PipelineValidationError, validate, validate_metadata, validate_pipeline_spec,

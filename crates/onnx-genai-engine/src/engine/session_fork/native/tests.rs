@@ -15,6 +15,7 @@ fn engine(fixture: &str) -> anyhow::Result<Engine> {
 
 fn request(tokens: impl AsRef<[TokenId]>, count: usize) -> GenerateRequest {
     let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(tokens.as_ref().to_vec()));
+    request.options.session_prompt_mode = crate::SessionPromptMode::Full;
     request.options.max_new_tokens = count;
     request.options.temperature = 0.0;
     request.options.stop_on_eos = false;

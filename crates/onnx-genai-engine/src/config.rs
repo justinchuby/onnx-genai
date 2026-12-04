@@ -1836,9 +1836,23 @@ impl From<SamplerSequence> for Vec<SamplerStage> {
     }
 }
 
+/// Interpretation of a named bare-decoder session's supplied prompt.
+/// Stateless requests already supply a complete prompt. Workflow graph inputs
+/// retain their declared metadata semantics and are not concatenated by this option.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SessionPromptMode {
+    /// Append supplied tokens to the complete committed logical session history.
+    #[default]
+    Append,
+    /// Use supplied tokens as the authoritative complete logical prompt.
+    Full,
+}
+
 /// User-controllable decoding options for Phase 1 generation.
 #[derive(Debug, Clone)]
 pub struct GenerateOptions {
+    /// Explicit prompt boundary for named bare-decoder sessions.
+    pub session_prompt_mode: SessionPromptMode,
     /// Runtime observation identity, never serialized as model/request metadata.
     pub execution_ticket: Option<crate::execution_metrics::ExecutionTicket>,
     /// Normal stop on a newly generated newline after this wall-clock prediction
@@ -1859,10 +1873,13 @@ pub struct GenerateOptions {
     /// None uses the existing eight-times-response workspace policy. Refusal
     /// is an unknown resource error, never a rejected grammar language branch.
     pub max_decoder_workspace_bytes: Option<usize>,
-    /// Maximum unique requested layouts borrowed from actual model-load Regex
-    /// programs, including cached profile storage. None uses 32 MiB independently
-    /// of final output length and mutable decoder working space.
+    /// Coarse compiled-size guard for each model regex program. None uses
+    /// 32 MiB; shared programs are not billed again for each request/view.
     pub max_decoder_program_bytes: Option<usize>,
+    /// Native regex fuel per dangerous decoder/matcher operation. None keeps
+    /// 256 Mi units. This is not a whole-request CPU/fuel allowance; ordinary
+    /// tokens and unrelated parser/template work are not converted into it.
+    pub max_decoder_work_units: Option<u64>,
     /// Declared response framing shared by grammar constraints and tool observation.
     pub response_projection: Option<crate::response_template::ResponseProjection>,
     /// Temperature at its sampling stage. Zero creates a point mass there.
@@ -1959,6 +1976,7 @@ pub struct GenerateOptions {
 impl Default for GenerateOptions {
     fn default() -> Self {
         Self {
+            session_prompt_mode: SessionPromptMode::Append,
             execution_ticket: None,
             max_prediction_time: None,
             minimum_indent: 0,
@@ -1967,6 +1985,7 @@ impl Default for GenerateOptions {
             max_constraint_bytes: 4 * 1024 * 1024,
             max_decoder_workspace_bytes: None,
             max_decoder_program_bytes: None,
+            max_decoder_work_units: None,
             response_projection: None,
             temperature: 1.0,
             dynamic_temperature: None,
@@ -2082,7 +2101,8 @@ impl GenerateOptions {
         tokenizer: &onnx_genai_ort::Tokenizer,
     ) -> anyhow::Result<ProcessorAdmissionRequirement> {
         Ok(
-            if self.constraint.is_some()
+            if self.response_projection.is_some()
+                || self.constraint.is_some()
                 || crate::byte_stream::ByteStreamContract::requests_literal_stream(tokenizer)?
             {
                 ProcessorAdmissionRequirement::DriverOwnedProcessors
@@ -2097,11 +2117,34 @@ impl GenerateOptions {
         // Standalone preflight owns its allocations under an explicit finite
         // request-derived bound. Engine execution supplies its actual domain.
         let bytes=self.max_constraint_bytes.checked_add(self.max_new_tokens.checked_mul(16).context("processor validation history bound overflow; shorten max_new_tokens")?).and_then(|bytes|bytes.checked_add(tokenizer.inner().get_vocab_size(true).checked_mul(64)?)).context("processor validation payload bound overflow; shorten generation or tokenizer vocabulary")?;
-        crate::processors::build_processor_chain(self, Some(tokenizer), false, None, crate::ProcessorAllocationScope::standalone(
-                u64::try_from(bytes)?.checked_add(
-                    crate::contextual_decoder::ContextualDecoderPlan::validation_bytes(tokenizer, self)?
-                ).context("processor validation including contextual decoder exceeds addressable host budget")?
-            ), None)
+        let scope = crate::ProcessorAllocationScope::standalone(
+            u64::try_from(bytes)?.checked_add(crate::contextual_decoder::ContextualDecoderPlan::validation_bytes(tokenizer, self)?)
+                .context("processor validation including contextual decoder exceeds addressable host budget")?);
+        let mut options = self.clone();
+        let execution = if matches!(
+            options.constraint,
+            Some(crate::GenerateConstraint::LarkCatalog { .. })
+        ) {
+            options.prepare_text_execution(
+                Some(tokenizer),
+                &scope,
+                crate::text_execution::TextExecutionDemand::Required,
+            )?
+        } else {
+            None
+        };
+        if let Some(execution) = &execution {
+            execution.prepare_tool_catalog(&options, &crate::ToolCallPolicy::Disabled)?;
+        }
+        crate::processors::build_processor_chain(
+            &options,
+            Some(tokenizer),
+            false,
+            None,
+            scope,
+            None,
+            execution,
+        )
         .map(drop)
     }
 
@@ -2393,13 +2436,28 @@ impl GrammarActivation {
     }
 }
 
+/// Logical spelling consumed by a prepared multi-root grammar view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrammarSpelling {
+    Literal,
+    CanonicalXml,
+}
+
 /// Built-in constrained decoding grammars. Prefix fields apply to raw text;
 /// leave them empty when response_projection owns the declared assistant prefill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenerateConstraint {
-    /// Generate one canonical JSON-valued Atem XML call. The grammar describes
-    /// its logical tagged-JSON projection, with standalone parameter schemas.
-    XmlToolCall { grammar: String, prefix: String },
+    /// A Lark envelope referencing independent `@parameter_N` JSON roots.
+    /// This carries source, not a precompiled graph or a request authority.
+    /// The Engine compiles and admits it once together with tool observation.
+    LarkCatalog {
+        grammar: String,
+        parameters: std::collections::BTreeMap<String, serde_json::Value>,
+        /// None is an unrestricted generic wire; Some requires one usable selected root.
+        selected: Option<BTreeSet<String>>,
+        prefix: String,
+        spelling: GrammarSpelling,
+    },
     /// llama.cpp GBNF over the raw newly generated stream, including channel
     /// markers and model-token references. Assistant prefill is not consumed.
     Gbnf {
@@ -2444,6 +2502,34 @@ pub enum GenerateConstraint {
 }
 
 impl GenerateOptions {
+    pub(crate) fn prepare_text_execution(
+        &mut self,
+        tokenizer: Option<&onnx_genai_ort::Tokenizer>,
+        scope: &crate::ProcessorAllocationScope,
+        demand: crate::text_execution::TextExecutionDemand,
+    ) -> anyhow::Result<Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>> {
+        if self.response_projection.is_none()
+            && matches!(
+                demand,
+                crate::text_execution::TextExecutionDemand::IfProjected
+            )
+        {
+            return Ok(None);
+        }
+        let resources = self.text_resources()?;
+        let template = self
+            .response_projection
+            .as_ref()
+            .map(|projection| projection.template().clone());
+        let execution = crate::text_execution::PreparedTextExecution::prepare(
+            template, tokenizer, resources, scope,
+        )?;
+        if let Some(projection) = &mut self.response_projection {
+            projection.prepare_request(tokenizer, resources, execution.clone())?;
+        }
+        Ok(Some(execution))
+    }
+
     /// The request's selections plus the resolved model framing symbols.
     pub fn effective_preserved_tokens(&self) -> BTreeSet<TokenId> {
         let mut selected = self.preserved_tokens.clone();
@@ -2461,7 +2547,9 @@ impl GenerateOptions {
         &self,
         tokenizer: &onnx_genai_ort::Tokenizer,
     ) -> anyhow::Result<()> {
-        if let Some(projection) = &self.response_projection {
+        if let Some(projection) = &self.response_projection
+            && projection.prepared().is_some()
+        {
             projection.validate_tokenizer(tokenizer)?;
         }
         for id in self.effective_preserved_tokens() {
@@ -2483,6 +2571,10 @@ impl GenerateOptions {
         anyhow::ensure!(
             self.max_decoder_program_bytes != Some(0),
             "max_decoder_program_bytes must be positive when supplied; provide an independent immutable-program policy or leave its 32 MiB default"
+        );
+        anyhow::ensure!(
+            self.max_decoder_work_units != Some(0),
+            "max_decoder_work_units must be positive when supplied; increase the local regex operation limit or leave the default"
         );
         anyhow::ensure!(
             self.max_decoder_workspace_bytes != Some(0),
@@ -2824,11 +2916,78 @@ pub enum ToolCallPolicy {
     Required,
     /// Every generated call must name this exact function.
     Specific { function: String },
+    /// An additional immutable transaction-wide count bound. The requirement
+    /// remains one existing mode; nesting intersects bounds rather than
+    /// creating a second policy meaning.
+    Bounded {
+        maximum: std::num::NonZeroUsize,
+        requirement: Box<ToolCallPolicy>,
+    },
+    /// Immutable independently-rooted parameter schemas, compiled at cold
+    /// request admission and checked before provisional/final publication.
+    ParameterSchemas {
+        schemas: std::sync::Arc<std::collections::BTreeMap<String, serde_json::Value>>,
+        requirement: Box<ToolCallPolicy>,
+    },
 }
 
 impl ToolCallPolicy {
     pub fn observes_output(&self) -> bool {
-        !matches!(self, Self::Disabled)
+        !matches!(self.requirement(), Self::Disabled)
+    }
+    pub fn bounded(self, maximum: std::num::NonZeroUsize) -> Self {
+        Self::Bounded {
+            maximum,
+            requirement: Box::new(self),
+        }
+    }
+    pub fn requirement(&self) -> &Self {
+        let mut policy = self;
+        while let Self::Bounded { requirement, .. } | Self::ParameterSchemas { requirement, .. } =
+            policy
+        {
+            policy = requirement;
+        }
+        policy
+    }
+    pub fn with_parameter_schemas(
+        self,
+        schemas: std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> Self {
+        Self::ParameterSchemas {
+            schemas: std::sync::Arc::new(schemas),
+            requirement: Box::new(self),
+        }
+    }
+    pub fn parameter_schemas(
+        &self,
+    ) -> Option<&std::collections::BTreeMap<String, serde_json::Value>> {
+        let mut policy = self;
+        loop {
+            match policy {
+                Self::ParameterSchemas { schemas, .. } => return Some(schemas),
+                Self::Bounded { requirement, .. } => policy = requirement,
+                _ => return None,
+            }
+        }
+    }
+    pub fn maximum_calls(&self) -> usize {
+        let mut maximum = onnx_genai_metadata::MAX_TOOL_CALLS;
+        let mut policy = self;
+        loop {
+            match policy {
+                Self::Bounded {
+                    maximum: bound,
+                    requirement,
+                } => {
+                    maximum = maximum.min(bound.get());
+                    policy = requirement;
+                }
+                Self::ParameterSchemas { requirement, .. } => policy = requirement,
+                _ => break,
+            }
+        }
+        maximum
     }
 }
 
@@ -2887,6 +3046,10 @@ pub struct GenerationBudgetCap {
 /// Final generation output.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerateResult {
+    /// Canonical declared channels, prepared inside the output transaction.
+    pub channels: Option<crate::ResponseChannels>,
+    /// Token-aligned declared channel deltas, read without matching again.
+    pub channel_fragments: crate::ChannelTextFragments,
     /// Measured decoder work, absent when the executor has no timing contract.
     pub timings: Option<GenerationTimings>,
     /// Detokenized generated text with retained Host/process allocation ownership.
@@ -2946,10 +3109,15 @@ impl PartialEq for TokenProbabilityValues {
 
 /// Log probabilities for one generated token. Cloning shares the already-funded
 /// primitive numeric payload; no mutable Vec or unaccounted deep copy escapes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct TokenLogprob {
     numeric: std::sync::Arc<TokenProbabilityValues>,
     pub(crate) prepared_top: Option<crate::canonical_decode_bound::PreparedAlternativeText>,
+}
+impl PartialEq for TokenLogprob {
+    fn eq(&self, other: &Self) -> bool {
+        self.numeric == other.numeric && self.prepared_top == other.prepared_top
+    }
 }
 
 /// Borrowed view over the separately owned primitive ID and score arrays.
@@ -3001,8 +3169,18 @@ impl TokenLogprob {
         let length = top_len.checked_add(1).ok_or_else(|| anyhow::anyhow!(
             "probability record has too many alternatives; reduce top_logprobs to fit this platform"
         ))?;
-        let mut ids = scope.allocate(length, crate::ProcessorAllocationRole::Probabilities)?;
-        let mut scores = scope.allocate(length, crate::ProcessorAllocationRole::Probabilities)?;
+        let mut ids = crate::processor_memory::PendingProcessorArray::new(
+            scope
+                .allocate(length, crate::ProcessorAllocationRole::Probabilities)
+                .map_err(|error| {
+                    error.context(
+                        "admit probability token-ID array before publishing a scored record",
+                    )
+                })?,
+        );
+        let mut scores = crate::processor_memory::PendingProcessorArray::new(
+            scope.allocate(length, crate::ProcessorAllocationRole::Probabilities).map_err(|error|error.context("admit probability score array while preserving its pending token-ID candidate"))?,
+        );
         ids.as_mut_slice()[0] = token_id;
         scores.as_mut_slice()[0] = logprob;
         for index in 0..top_len {
@@ -3013,12 +3191,10 @@ impl TokenLogprob {
         Self::from_arrays(ids, scores, top_len)
     }
     pub(crate) fn from_arrays(
-        ids: crate::ProcessorArray<TokenId>,
-        scores: crate::ProcessorArray<f32>,
+        ids: crate::processor_memory::PendingProcessorArray<TokenId>,
+        scores: crate::processor_memory::PendingProcessorArray<f32>,
         top_len: usize,
     ) -> anyhow::Result<Self> {
-        let ids = crate::processor_memory::PendingProcessorArray::new(ids);
-        let scores = crate::processor_memory::PendingProcessorArray::new(scores);
         anyhow::ensure!(
             ids.len() == scores.len() && top_len < ids.len(),
             "probability arrays contain {} IDs and {} scores for {top_len} alternatives; preserve one selected slot and matching primitive storage before publication",
@@ -3082,6 +3258,8 @@ pub struct GenerationTimings {
 /// Per-token streaming event shape for future callback/iterator APIs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerateToken {
+    /// Canonical incremental declared channels; None denotes plain raw text.
+    pub channels: Option<crate::ResponseChannels>,
     /// Cumulative measurements taken before external publication of this token.
     pub timings: Option<GenerationTimings>,
     /// Probability for this committed token, when requested.
@@ -3423,6 +3601,37 @@ mod processor_admission_tests {
             options.validate_processors(&tokenizer).is_err(),
             "standalone callers retain actual grammar validation; only serving defers to its owned pre-SSE driver handshake"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod probability_output_ownership_tests {
+    use super::*;
+    #[test]
+    fn probability_numeric_aliases_retain_values_after_original_drop() -> anyhow::Result<()> {
+        let scope = crate::ProcessorAllocationScope::standalone(4096);
+        let original = TokenLogprob::new(&scope, 7, -0.5, &[(9, -1.5)])?;
+        let alias = original.clone();
+        drop(original);
+        assert_eq!(alias.token_id(), 7);
+        assert_eq!(alias.logprob(), -0.5);
+        assert_eq!(alias.top().get(0), Some((9, -1.5)));
+        Ok(())
+    }
+    #[test]
+    fn probability_major_array_refusal_allows_healthy_retry_and_preserves_old_values()
+    -> anyhow::Result<()> {
+        let scope = crate::ProcessorAllocationScope::standalone(64);
+        let old = TokenLogprob::new(&scope, 7, -0.5, &[])?;
+        let pressure = scope.reserve_external(52, crate::ProcessorAllocationRole::Probabilities)?;
+        assert!(TokenLogprob::new(&scope, 9, -1.0, &[]).is_err());
+        assert_eq!(old.token_id(), 7);
+        assert_eq!(old.logprob(), -0.5);
+        drop(pressure);
+        let retry = TokenLogprob::new(&scope, 9, -1.0, &[])?;
+        assert_eq!(retry.token_id(), 9);
+        assert_eq!(old.token_id(), 7);
         Ok(())
     }
 }

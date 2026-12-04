@@ -79,31 +79,6 @@ impl PartialEq for NativeConditioningOutputs {
     }
 }
 impl NativeConditioningOutputs {
-    #[cfg(test)]
-    pub(super) fn imported_owner_metadata_bytes(&self) -> anyhow::Result<u64> {
-        if let (NativeHidden::Cpu(values), NativeConditioningOffsets::Cpu(offsets)) =
-            (&self.values, &self.offsets)
-        {
-            let bytes = values
-                .wrapper_admission_bytes()
-                .checked_add(offsets.wrapper_admission_bytes())
-                .and_then(|n| n.checked_add(values.publication_admission_bytes()))
-                .and_then(|n| {
-                    n.checked_add(if values.shares_publication(offsets) {
-                        0
-                    } else {
-                        offsets.publication_admission_bytes()
-                    })
-                })
-                .ok_or_else(|| {
-                    anyhow::anyhow!("imported conditioning owner metadata inventory overflows")
-                })?;
-            Ok(bytes)
-        } else {
-            Ok(0)
-        }
-    }
-
     pub(super) fn from_cpu_tensors(
         names: Arc<[String]>,
         tensors: &[onnx_runtime_session::Tensor],

@@ -843,7 +843,7 @@ graph {
         let layout = serde_json::from_slice(&json)?;
         let proof =
             destination.validate_portable_layout(layout, limits, scope.memory_governor())?;
-        let publication = crate::native_file_publication::NativeFilePublication::new(&scope)?;
+        let publication = crate::native_file_publication::NativeFilePublication::new(&scope);
         let imported = destination.read_portable_payload(
             proof,
             &mut bytes.as_slice(),
@@ -903,7 +903,7 @@ graph {
                 panic!("invalid proof consumed payload")
             }
         }
-        let publication = crate::native_file_publication::NativeFilePublication::new(&scope)?;
+        let publication = crate::native_file_publication::NativeFilePublication::new(&scope);
         let error = foreign
             .read_portable_payload(
                 proof,

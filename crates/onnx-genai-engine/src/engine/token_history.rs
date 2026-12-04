@@ -7,13 +7,14 @@ use onnx_runtime_memory_governor::MemoryGovernor;
 impl Engine {
     pub(super) fn admit_native_token_history(
         &self,
+        scope: crate::ProcessorAllocationScope,
         prompt: &[TokenId],
         generated: &[TokenId],
     ) -> anyhow::Result<TokenIds> {
         if prompt.is_empty() && generated.is_empty() {
             return Ok(TokenIds::empty());
         }
-        TokenIds::copy_from_slices(self.processor_allocation_scope()?,prompt,generated,crate::ProcessorAllocationRole::History).context("admit Native logical history before publication; release retained sessions/snapshots or increase Host headroom")
+        TokenIds::copy_from_slices(scope,prompt,generated,crate::ProcessorAllocationRole::History).context("admit Native logical history before publication; release retained sessions/snapshots or increase Host headroom")
     }
 }
 
@@ -43,6 +44,7 @@ mod tests {
     }
     fn request(tokens: Vec<TokenId>) -> GenerateRequest {
         let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(tokens));
+        request.options.session_prompt_mode = crate::SessionPromptMode::Full;
         request.options.max_new_tokens = 1;
         request.options.greedy = true;
         request.options.temperature = 0.;

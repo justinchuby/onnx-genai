@@ -17,8 +17,13 @@ fn token_request(tokens: Vec<u32>, max_new_tokens: usize) -> GenerateRequest {
     request
 }
 
-fn ort_config() -> EngineConfig {
+fn fixture_config() -> EngineConfig {
     EngineConfig {
+        #[cfg(feature = "native-backend")]
+        decode_backend: EngineDecodeBackend::Native,
+        #[cfg(feature = "native-backend")]
+        native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+        #[cfg(not(feature = "native-backend"))]
         decode_backend: EngineDecodeBackend::Ort,
         ..EngineConfig::default()
     }
@@ -26,7 +31,7 @@ fn ort_config() -> EngineConfig {
 
 #[test]
 fn interleaved_sessions_keep_independent_contexts() -> anyhow::Result<()> {
-    let mut engine = Engine::from_dir(&tiny_fixture()?, ort_config())?;
+    let mut engine = Engine::from_dir(&tiny_fixture()?, fixture_config())?;
     let session_a = engine.create_session()?;
     let session_b = engine.create_session()?;
     let session_c = engine.create_session()?;

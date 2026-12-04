@@ -7021,6 +7021,7 @@ fn native_core_fork_preserves_conditioning_and_rebuilds_changed_request_kv() -> 
     }
     fn request(tokens: &[u32]) -> GenerateRequest {
         let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(tokens.to_vec()));
+        request.options.session_prompt_mode = crate::SessionPromptMode::Full;
         request.options.max_new_tokens = 2;
         request.options.temperature = 0.0;
         request.options.stop_on_eos = false;

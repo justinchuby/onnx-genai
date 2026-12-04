@@ -460,10 +460,30 @@ impl<'a> ContinuousBatchManager<'a> {
             anyhow::bail!("prompt must contain at least one token");
         }
         let max_context = self.max_context_for_request(&options);
+        let text_execution = options
+            .prepare_text_execution(
+                Some(self.tokenizer),
+                &self.allocation_scope,
+                if matches!(
+                    options.constraint,
+                    Some(crate::GenerateConstraint::LarkCatalog { .. })
+                ) {
+                    crate::text_execution::TextExecutionDemand::Required
+                } else {
+                    crate::text_execution::TextExecutionDemand::IfProjected
+                },
+            )
+            .map_err(crate::ProcessorConfigurationError::classify)?;
+        if let Some(execution) = &text_execution {
+            execution
+                .prepare_tool_catalog(&options, &crate::ToolCallPolicy::Disabled)
+                .map_err(crate::ProcessorConfigurationError::classify)?;
+        }
         let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
             self.tokenizer,
             &options,
             &self.allocation_scope,
+            text_execution.clone(),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
         let mut chain = build_processor_chain(
@@ -473,9 +493,11 @@ impl<'a> ContinuousBatchManager<'a> {
             preparation.clone(),
             self.allocation_scope.clone(),
             Some(self.vocabulary),
+            text_execution.clone(),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
-        chain.bind_publication_preparation(preparation);
+        chain.bind_publication_preparation(preparation)?;
+        chain.bind_text_execution(text_execution)?;
         if reached_context_limit(prompt_tokens.len(), max_context) {
             self.admissions
                 .push_back(ContinuousBatchAdmission::Assigned { handle });

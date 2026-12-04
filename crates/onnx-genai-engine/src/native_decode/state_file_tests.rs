@@ -21,6 +21,7 @@ fn load(path: &Path) -> anyhow::Result<Engine> {
 }
 fn request(tokens: impl AsRef<[TokenId]>, count: usize) -> GenerateRequest {
     let mut r = GenerateRequest::new(GeneratePrompt::TokenIds(tokens.as_ref().to_vec()));
+    r.options.session_prompt_mode = crate::SessionPromptMode::Full;
     r.options.max_new_tokens = count;
     r.options.greedy = true;
     r.options.stop_on_eos = false;
@@ -903,7 +904,7 @@ fn read_target_payload(
     )?);
     let publication = crate::native_file_publication::NativeFilePublication::new(
         native.semantic_payload_scope()?,
-    )?;
+    );
     let state = native.read_portable_payload(
         proof,
         reader,
@@ -966,14 +967,12 @@ fn complete_file_capture_restore_replaces_legacy_quota_and_keeps_imported_metada
 }
 
 #[test]
-fn snapshot_funding_alias_keeps_original_credit_until_actual_backing_is_released()
--> anyhow::Result<()> {
+fn snapshot_funding_alias_retains_major_lease_without_wrapper_credits() -> anyhow::Result<()> {
     let mut engine = load(&path("tiny-native-engine"))?;
     let id = engine.create_session()?;
     engine.generate_in_session(id, request([0], 3))?;
     let capsule = engine.capture_native_session(id)?;
     engine.restore_native_session(id, capsule)?;
-    let books = engine.governor.memory().clone();
     let owner = engine
         .native_session
         .as_ref()
@@ -984,28 +983,18 @@ fn snapshot_funding_alias_keeps_original_credit_until_actual_backing_is_released
         .clone();
     let alias = owner.clone();
     assert!(Arc::ptr_eq(&owner.backing, &alias.backing));
-    let NativeSnapshotFundingOwnerCredit::Capture { _credit: credit } = &owner._credit else {
-        panic!("a fresh capture must carry its own original wrapper credit");
-    };
-    let credit_witness = credit.clone();
-    let credit_bytes = credit_witness.0.bytes();
-    let backing_observer = Arc::downgrade(&owner.backing);
-    let credit_observer = Arc::downgrade(&credit_witness);
+    let backing = Arc::downgrade(&owner.backing);
+    let lease = Arc::downgrade(owner._legacy_snapshot_quota.as_ref().unwrap());
     drop(engine);
-    let with_alias = MemoryGovernor::used(&books, Tier::Host);
+    assert!(lease.upgrade().is_some());
     drop(owner);
-    assert_eq!(MemoryGovernor::used(&books, Tier::Host), with_alias);
-    assert!(backing_observer.upgrade().is_some());
+    assert!(backing.upgrade().is_some());
+    assert!(lease.upgrade().is_some());
     drop(alias);
-    assert!(backing_observer.upgrade().is_none());
-    // This test's raw Weak intentionally retains the allocation after its value
-    // was destroyed. Keep the original credit witness until that allocation is
-    // also deallocated; production exposes only the complete inline handle.
-    assert_eq!(MemoryGovernor::used(&books, Tier::Host), credit_bytes);
-    drop(backing_observer);
-    assert_eq!(MemoryGovernor::used(&books, Tier::Host), credit_bytes);
-    drop(credit_witness);
-    assert!(credit_observer.upgrade().is_none());
-    assert_eq!(MemoryGovernor::used(&books, Tier::Host), 0);
+    assert!(backing.upgrade().is_none());
+    assert!(
+        lease.upgrade().is_none(),
+        "the last actual funding owner releases the major snapshot lease"
+    );
     Ok(())
 }

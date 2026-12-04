@@ -82,7 +82,6 @@ impl PayloadBacking<u8> for AdmittedString {
 
 struct SharedPayload<T: ProcessorElement> {
     data: Option<Arc<dyn PayloadBacking<T>>>,
-    read_metadata: Option<Arc<crate::ProcessorExternalAdmission>>,
     start: usize,
     length: usize,
 }
@@ -90,7 +89,6 @@ impl<T: ProcessorElement> Clone for SharedPayload<T> {
     fn clone(&self) -> Self {
         Self {
             data: self.data.clone(),
-            read_metadata: self.read_metadata.clone(),
             start: self.start,
             length: self.length,
         }
@@ -100,7 +98,6 @@ impl<T: ProcessorElement> SharedPayload<T> {
     fn empty() -> Self {
         Self {
             data: None,
-            read_metadata: None,
             start: 0,
             length: 0,
         }
@@ -120,7 +117,6 @@ impl<T: ProcessorElement> SharedPayload<T> {
         );
         Ok(Self {
             data: self.data.clone(),
-            read_metadata: self.read_metadata.clone(),
             start: self.start + range.start,
             length: range.end - range.start,
         })
@@ -129,7 +125,6 @@ impl<T: ProcessorElement> SharedPayload<T> {
 
 struct PayloadBuilder<T: ProcessorElement> {
     data: Option<Arc<dyn PayloadBacking<T>>>,
-    read_metadata: Option<Arc<crate::ProcessorExternalAdmission>>,
     start: usize,
     revision: u64,
     identity: Arc<()>,
@@ -139,7 +134,7 @@ struct PayloadBuilder<T: ProcessorElement> {
     scope: ProcessorAllocationScope,
 }
 struct PreparedAppend<T: ProcessorElement> {
-    replacement: Option<ProcessorArray<T>>,
+    replacement: Option<crate::processor_memory::PendingProcessorArray<T>>,
     identity: Arc<()>,
     baseline_revision: u64,
     baseline_length: usize,
@@ -150,7 +145,6 @@ impl<T: ProcessorElement> PayloadBuilder<T> {
     fn new(scope: ProcessorAllocationScope, limit: usize, role: ProcessorAllocationRole) -> Self {
         Self {
             data: None,
-            read_metadata: None,
             start: 0,
             revision: 0,
             identity: Arc::new(()),
@@ -192,7 +186,9 @@ impl<T: ProcessorElement> PayloadBuilder<T> {
             };
             let mut candidate=self.scope.allocate(next,self.role).with_context(||format!("admit generation payload growth from {capacity} to {next} elements while keeping its old owner; release retained results or increase Host headroom"))?;
             candidate.as_mut_slice()[..self.length].copy_from_slice(self.as_slice());
-            Some(candidate)
+            Some(crate::processor_memory::PendingProcessorArray::new(
+                candidate,
+            ))
         } else {
             None
         };
@@ -225,8 +221,7 @@ impl<T: ProcessorElement> PayloadBuilder<T> {
         let needed = self.length + values.len();
         if let Some(mut candidate) = prepared.replacement {
             candidate.as_mut_slice()[self.length..needed].copy_from_slice(values);
-            self.data = Some(Arc::new(candidate));
-            self.read_metadata = None;
+            self.data = Some(Arc::new(candidate.publish()));
             self.start = 0;
         } else if !values.is_empty() {
             Arc::get_mut(self.data.as_mut().context("prepared generation payload lost its backing; report this invariant failure")?).context("generation payload acquired a shared view after write preparation; prepare after capturing snapshots and before native execution")?.array_mut().context("prepared output no longer has writable admitted array backing; prepare this owner again before native execution")?.as_mut_slice()[self.start+self.length..self.start+needed].copy_from_slice(values);
@@ -238,7 +233,6 @@ impl<T: ProcessorElement> PayloadBuilder<T> {
     fn snapshot(&self) -> SharedPayload<T> {
         SharedPayload {
             data: self.data.clone(),
-            read_metadata: self.read_metadata.clone(),
             start: self.start,
             length: self.length,
         }
@@ -256,7 +250,6 @@ impl<T: ProcessorElement> PayloadBuilder<T> {
         );
         Ok(Self {
             data: snapshot.data,
-            read_metadata: snapshot.read_metadata,
             start: snapshot.start,
             revision: 0,
             identity: Arc::new(()),
@@ -282,7 +275,6 @@ impl<T: ProcessorElement> PayloadBuilder<T> {
     fn freeze(self) -> SharedPayload<T> {
         SharedPayload {
             data: self.data,
-            read_metadata: self.read_metadata,
             start: self.start,
             length: self.length,
         }
@@ -353,7 +345,6 @@ impl TokenIds {
         let length = data.len();
         Self(SharedPayload {
             data: Some(Arc::new(data)),
-            read_metadata: None,
             start: 0,
             length,
         })
@@ -371,13 +362,8 @@ impl TokenIds {
         if length == 0 {
             return Ok(Self::empty());
         }
-        let metadata = scope.reserve_external(
-            crate::native_file_publication::arc_allocation_bytes::<crate::native_file_publication::NativeFilePayload<ProcessorArray<TokenId>>>()?,
-            ProcessorAllocationRole::SemanticState,
-        ).context("admit actual Native file token-owner wrapper before its allocation; release Host/process metadata headroom")?;
         Ok(Self(SharedPayload {
             data: Some(Arc::new(payload)),
-            read_metadata: Some(Arc::new(metadata)),
             start: 0,
             length,
         }))
@@ -413,12 +399,12 @@ impl TokenIds {
         if length == 0 {
             return Ok(Self::empty());
         }
-        let mut data=scope.allocate::<TokenId>(length,role).context("admit the complete contiguous prompt/generated token owner before copying; release retained results or increase Host headroom")?;
+        let mut data=crate::processor_memory::PendingProcessorArray::new(scope.allocate::<TokenId>(length,role).context("admit the complete contiguous prompt/generated token owner before copying; release retained results or increase Host headroom")?);
         data.as_mut_slice()[..first.len()].copy_from_slice(first);
         data.as_mut_slice()[first.len()..].copy_from_slice(second);
+        let data: Arc<dyn PayloadBacking<TokenId>> = Arc::new(data.publish());
         Ok(Self(SharedPayload {
-            data: Some(Arc::new(data)),
-            read_metadata: None,
+            data: Some(data),
             start: 0,
             length,
         }))
@@ -448,7 +434,7 @@ impl TokenIds {
         if length == 0 {
             return Ok(Self::empty());
         }
-        let mut data=scope.allocate::<TokenId>(length,role).with_context(||format!("admit output '{output}' token IDs before materialization; release retained results or increase Host headroom"))?;
+        let mut data=crate::processor_memory::PendingProcessorArray::new(scope.allocate::<TokenId>(length,role).with_context(||format!("admit output '{output}' token IDs before materialization; release retained results or increase Host headroom"))?);
         for (index, (destination, source)) in data
             .as_mut_slice()
             .iter_mut()
@@ -458,9 +444,9 @@ impl TokenIds {
             let raw=i64::from_ne_bytes(source.try_into().context("Int64 token output chunk lost its validated width; report this storage invariant failure")?);
             *destination=TokenId::try_from(raw).with_context(||format!("generation output '{output}' token {index} has out-of-range ID {raw}; emit representable uint32 tokenizer IDs"))?;
         }
+        let data: Arc<dyn PayloadBacking<TokenId>> = Arc::new(data.publish());
         Ok(Self(SharedPayload {
-            data: Some(Arc::new(data)),
-            read_metadata: None,
+            data: Some(data),
             start: 0,
             length,
         }))
@@ -693,7 +679,6 @@ impl OwnedBytesBuilder {
         };
         Ok(Self(PayloadBuilder {
             data,
-            read_metadata: None,
             start: 0,
             revision: 0,
             identity: Arc::new(()),
@@ -847,7 +832,6 @@ impl Utf8Text {
         let length = owner.data.len();
         Ok(Self(SharedPayload {
             data: Some(Arc::new(owner)),
-            read_metadata: None,
             start: 0,
             length,
         }))

@@ -902,6 +902,7 @@ fn draft_request(tokens: &[TokenId], count: usize) -> crate::GenerateRequest {
     crate::GenerateRequest {
         prompt: crate::GeneratePrompt::TokenIds(tokens.to_vec()),
         options: crate::GenerateOptions {
+            session_prompt_mode: crate::SessionPromptMode::Full,
             greedy: true,
             max_new_tokens: count,
             stop_on_eos: false,
@@ -1284,7 +1285,7 @@ fn draft_portable_actual_payload_restart_and_imported_funding_survive_capsule_dr
     )?;
     let mut input = payload.as_slice();
     let publication =
-        crate::native_file_publication::NativeFilePublication::new(&destination.lock()?.scope)?;
+        crate::native_file_publication::NativeFilePublication::new(&destination.lock()?.scope);
     let imported = destination.read_portable_payload(
         proof,
         &mut input,
@@ -1351,7 +1352,7 @@ fn draft_portable_foreign_proof_and_invalid_inventory_refuse_before_any_payload_
     );
     let mut input = std::io::Cursor::new(vec![99; 64]);
     let publication =
-        crate::native_file_publication::NativeFilePublication::new(&foreign.lock()?.scope)?;
+        crate::native_file_publication::NativeFilePublication::new(&foreign.lock()?.scope);
     let error = foreign
         .read_portable_payload(
             proof,

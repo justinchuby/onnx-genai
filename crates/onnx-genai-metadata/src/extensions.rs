@@ -217,6 +217,7 @@ pub enum ExtensionAdmissionError {
 const V1: SchemaVersion = INITIAL_SCHEMA_VERSION;
 
 pub const TAGGED_JSON_V1: ExtensionId = ExtensionId::new("tagged-json", "v1");
+pub const FUNCTION_KEY_JSON_V1: ExtensionId = ExtensionId::new("function-key-json", "v1");
 pub const ATEM_XML_V1: ExtensionId = ExtensionId::new("atem-xml", "v1");
 pub const TOKEN_CONTEXT_V1: ExtensionId = ExtensionId::new("onnx-genai.token-context", "1");
 pub const AUXILIARY_COMPUTE_V1: ExtensionId =
@@ -298,6 +299,17 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
         normative_reference: "§4.3a, §15",
         admission_consumer: "onnx_genai_metadata::tool_protocol::resolve",
         fallback: FallbackClass::SemanticRequired,
+        status: SupportStatus::Implemented,
+    },
+    ExtensionDescriptor {
+        id: FUNCTION_KEY_JSON_V1,
+        surface: ExtensionSurface::ToolProtocol,
+        schema_floor: TOOL_PROTOCOL_SCHEMA_VERSION,
+        declaration: "package.tool_protocol",
+        normative_reference: "docs/genai/INFERENCE_METADATA_DECISIONS.md#function-name-as-key-json-function-key-jsonv1",
+        admission_consumer: "onnx_genai_metadata::tool_protocol::resolve",
+        fallback: FallbackClass::SemanticRequired,
+        // Template/history, request bounds and staged parser share this contract.
         status: SupportStatus::Implemented,
     },
     ExtensionDescriptor {

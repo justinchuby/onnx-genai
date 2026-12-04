@@ -9,9 +9,13 @@ use std::{collections::BTreeSet, fmt, path::Path};
 use crate::{
     ToolProtocolDeclaration,
     extensions::{
-        ATEM_XML_V1, ExtensionConsumerSupport, ExtensionSurface, TAGGED_JSON_V1, admit_exact,
+        ATEM_XML_V1, ExtensionConsumerSupport, ExtensionSurface, FUNCTION_KEY_JSON_V1,
+        TAGGED_JSON_V1, admit_exact,
     },
 };
+
+mod function_key;
+pub use function_key::{encode_function_key_calls, function_key_history_blocks};
 
 mod canonical_xml;
 pub use canonical_xml::{CanonicalXmlPrefix, canonical_xml_prefix};
@@ -37,6 +41,14 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// Committed text surrounding a single tool envelope. Keeping the two parts
+/// separate preserves reasoning→prefix→calls→suffix event order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolContentParts {
+    pub prefix: String,
+    pub suffix: String,
+}
+
 /// A result while consuming model output one arbitrary chunk at a time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolParseOutcome {
@@ -44,8 +56,8 @@ pub enum ToolParseOutcome {
     NoCall,
     /// An opening envelope appeared but cannot yet be decided.
     Incomplete,
-    /// One or more complete envelopes have been parsed, but this v1 protocol
-    /// has no sequence terminator, so more adjacent calls may still follow.
+    /// Complete calls have been parsed, but no independent generation boundary
+    /// has committed them. More calls or surrounding content may still follow.
     CompleteSoFar(Vec<ToolCall>),
     /// The independent generation boundary ended a valid envelope sequence.
     TerminalComplete(Vec<ToolCall>),
@@ -61,6 +73,8 @@ pub enum ToolParseOutcome {
 pub enum ToolProtocol {
     TaggedJsonV1,
     AtemXmlV1,
+    /// Parser/constraint source is under construction; registry admission stays closed.
+    FunctionKeyJsonV1,
 }
 
 const TAGGED_JSON_MARKERS: &[&str] = &["<tool_call>", "</tool_call>"];
@@ -77,13 +91,31 @@ impl ToolProtocol {
         match self {
             Self::TaggedJsonV1 => TAGGED_JSON_MARKERS,
             Self::AtemXmlV1 => ATEM_XML_MARKERS,
+            Self::FunctionKeyJsonV1 => function_key::MARKERS,
         }
+    }
+
+    /// Return surrounding assistant content for protocols whose envelope can
+    /// coexist with ordinary answer text. Older tool-only encodings keep null.
+    pub fn surrounding_content_parts(
+        self,
+        input: &str,
+    ) -> Result<Option<ToolContentParts>, ToolProtocolError> {
+        match self {
+            Self::FunctionKeyJsonV1 => function_key::content_parts(input).map(Some),
+            Self::TaggedJsonV1 | Self::AtemXmlV1 => Ok(None),
+        }
+    }
+    pub fn surrounding_content(self, input: &str) -> Result<Option<String>, ToolProtocolError> {
+        self.surrounding_content_parts(input)
+            .map(|parts| parts.map(|parts| parts.prefix + &parts.suffix))
     }
 
     pub fn declaration(self) -> (&'static str, &'static str) {
         match self {
             Self::TaggedJsonV1 => ("tagged-json", "v1"),
             Self::AtemXmlV1 => ("atem-xml", "v1"),
+            Self::FunctionKeyJsonV1 => ("function-key-json", "v1"),
         }
     }
 
@@ -96,6 +128,24 @@ impl ToolProtocol {
         match self {
             Self::TaggedJsonV1 => parse_tagged_json(input),
             Self::AtemXmlV1 => parse_atem_xml(input),
+            Self::FunctionKeyJsonV1 => function_key::parse(input),
+        }
+    }
+
+    fn parse_terminal(self, input: &str) -> ToolParseOutcome {
+        if self == Self::FunctionKeyJsonV1 {
+            function_key::parse_terminal(input)
+        } else {
+            self.parse(input)
+        }
+    }
+    /// Borrow safe text before a fully recognized explicit envelope trigger.
+    /// A provisional transport calls this only after argument-prefix admission.
+    pub fn content_prefix_before_envelope(self, input: &str) -> Option<&str> {
+        if self == Self::FunctionKeyJsonV1 {
+            function_key::prefix(input)
+        } else {
+            None
         }
     }
 
@@ -184,7 +234,7 @@ impl ToolCallStream {
         if let Some(error) = self.terminal_error {
             return ToolParseOutcome::Malformed(error);
         }
-        match protocol.parse(&self.input) {
+        match protocol.parse_terminal(&self.input) {
             ToolParseOutcome::CompleteSoFar(calls) => ToolParseOutcome::TerminalComplete(calls),
             outcome => outcome,
         }
@@ -223,6 +273,7 @@ pub fn resolve(
     match admitted.descriptor.id {
         TAGGED_JSON_V1 => Ok(ToolProtocol::TaggedJsonV1),
         ATEM_XML_V1 => Ok(ToolProtocol::AtemXmlV1),
+        FUNCTION_KEY_JSON_V1 => Ok(ToolProtocol::FunctionKeyJsonV1),
         _ => unreachable!("registry admitted an unsupported tool protocol consumer"),
     }
 }

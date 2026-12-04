@@ -52,8 +52,6 @@ pub(crate) struct NativeEaglePortableLayout {
     fused: Option<usize>,
     recycled: Option<usize>,
     logits: Option<usize>,
-    #[serde(skip)]
-    descriptor_lease: Option<MemoryLease>,
 }
 pub(crate) struct ValidatedNativeEaglePortableLayout {
     origin: Arc<()>,
@@ -69,9 +67,6 @@ fn scalar_bytes(count: usize) -> anyhow::Result<u64> {
     u64::try_from(count)?
         .checked_mul(4)
         .context("Native EAGLE portable scalar count overflows; reduce its retained prefix")
-}
-fn reserve(memory: &dyn MemoryGovernor, bytes: u64) -> anyhow::Result<MemoryLease> {
-    memory.reserve(onnx_runtime_memory_api::Tier::Host,bytes,crate::engine::Holder::NativeSessionSnapshot.role(),crate::engine::Holder::NativeSessionSnapshot.id()).context("admit Native EAGLE portable metadata before allocation; release Host headroom or reduce explicit frame limits")
 }
 impl NativeEaglePortableLayout {
     pub(crate) fn materialized_tokens(&self) -> usize {
@@ -125,7 +120,6 @@ impl NativeEagleState {
             "Native EAGLE metadata exceeds max_manifest_bytes {}; raise the explicit bound or reduce its cache",
             limits.max_manifest_bytes
         );
-        let metadata = reserve(memory, u64::try_from(descriptor)?)?;
         let mut cache = Vec::new();
         cache
             .try_reserve_exact(count)
@@ -159,7 +153,6 @@ impl NativeEagleState {
             fused: self.0.fused.as_ref().map(|x| x.len()),
             recycled: self.0.recycled.as_ref().map(|x| x.len()),
             logits: self.0.logits.as_ref().map(|x| x.len()),
-            descriptor_lease: Some(metadata),
         };
         validate_header(&physical, &layout, limits)?;
         Ok(layout)
@@ -337,7 +330,6 @@ impl NativeEagleExecutor {
             fused,
             recycled,
             logits,
-            descriptor_lease,
         } = layout;
         let graph = physical
             .head
@@ -355,7 +347,6 @@ impl NativeEagleExecutor {
                 fused,
                 recycled,
                 logits,
-                descriptor_lease,
             },
             limits,
         })
@@ -386,12 +377,10 @@ impl NativeEagleExecutor {
             fused,
             recycled,
             logits,
-            descriptor_lease,
         } = validated.layout;
         let mut inventory = EagleReadInventory {
             cache,
             metadata: Rc::new(EaglePortableMetadata {
-                _generated: descriptor_lease,
                 _raw: raw_metadata.clone(),
             }),
         };
@@ -400,14 +389,6 @@ impl NativeEagleExecutor {
             .validate_portable_layout(graph, validated.limits, memory)?;
         // All buffers are actual owning-scope allocations, never estimated or
         // paid from a standalone substitute governor. Nothing live is written.
-        let descriptors = physical.scope.reserve_external(
-            physical.boundary_descriptors,
-            ProcessorAllocationRole::SemanticState,
-        )?;
-        let map_grant = physical.scope.reserve_external(
-            physical.cache_descriptors,
-            ProcessorAllocationRole::SemanticState,
-        )?;
         let mut history_values = crate::processor_memory::PendingProcessorArray::new(
             physical
                 .scope
@@ -482,14 +463,11 @@ impl NativeEagleExecutor {
             tensors.push((std::mem::take(&mut entry.name), value));
         }
         let snapshot = physical.session.import_past_snapshot(cache_len, tensors)?;
-        // The cache envelope immediately owns its original metadata grant.
-        let owner = EagleRc::new(
-            map_grant,
-            EagleCacheMapOwner {
-                backing: snapshot.clone(),
-                _portable_metadata: Some(inventory.metadata.clone()),
-            },
-        )?;
+        // Retain the actual imported frame owner with the exact cache backing.
+        let owner = Rc::new(EagleCacheMapOwner {
+            backing: snapshot.clone(),
+            _portable_metadata: Some(inventory.metadata.clone()),
+        });
         let cache = OwnedEagleCache { snapshot, owner };
         let mut scalar = [0u8; 4];
         for values in [&mut history_values, &mut anchor_values] {
@@ -513,59 +491,55 @@ impl NativeEagleExecutor {
                 .starts_with(anchor_values.as_slice()),
             "Native EAGLE imported anchor is not a prefix of its actual materialized history; restore the matching complete target/proposer frame"
         );
-        let state = NativeEagleState(EagleRc::new(
-            descriptors,
-            EagleBoundary {
-                origin: physical.origin.clone(),
-                artifact: Some(artifact),
-                graph,
-                cache,
-                history: TokenIds::from_read_array(
-                    history_values.publish(),
-                    publication.clone(),
-                    &physical.scope,
-                )?,
-                anchor: TokenIds::from_read_array(
-                    anchor_values.publish(),
-                    publication.clone(),
-                    &physical.scope,
-                )?,
-                fused: fused_values
-                    .map(|x| {
-                        crate::native_file_publication::NativeFileShared::imported(
-                            x.publish(),
-                            publication.clone(),
-                            &physical.scope,
-                        )
-                    })
-                    .transpose()?,
-                recycled: recycled_values
-                    .map(|x| {
-                        crate::native_file_publication::NativeFileShared::imported(
-                            x.publish(),
-                            publication.clone(),
-                            &physical.scope,
-                        )
-                    })
-                    .transpose()?,
-                logits: logits_values
-                    .map(|x| {
-                        crate::native_file_publication::NativeFileShared::imported(
-                            x.publish(),
-                            publication.clone(),
-                            &physical.scope,
-                        )
-                    })
-                    .transpose()?,
-                _portable_metadata: Some(inventory.metadata.clone()),
-            },
-        )?);
+        let state = NativeEagleState(Rc::new(EagleBoundary {
+            origin: physical.origin.clone(),
+            artifact: Some(artifact),
+            graph,
+            cache,
+            history: TokenIds::from_read_array(
+                history_values.publish(),
+                publication.clone(),
+                &physical.scope,
+            )?,
+            anchor: TokenIds::from_read_array(
+                anchor_values.publish(),
+                publication.clone(),
+                &physical.scope,
+            )?,
+            fused: fused_values
+                .map(|x| {
+                    crate::native_file_publication::NativeFileShared::imported(
+                        x.publish(),
+                        publication.clone(),
+                        &physical.scope,
+                    )
+                })
+                .transpose()?,
+            recycled: recycled_values
+                .map(|x| {
+                    crate::native_file_publication::NativeFileShared::imported(
+                        x.publish(),
+                        publication.clone(),
+                        &physical.scope,
+                    )
+                })
+                .transpose()?,
+            logits: logits_values
+                .map(|x| {
+                    crate::native_file_publication::NativeFileShared::imported(
+                        x.publish(),
+                        publication.clone(),
+                        &physical.scope,
+                    )
+                })
+                .transpose()?,
+            _portable_metadata: Some(inventory.metadata.clone()),
+        }));
         physical.validate(&state)?;
         Ok(state)
     }
 }
 pub(super) struct EaglePortableMetadata {
-    _generated: Option<MemoryLease>,
     _raw: Arc<MemoryLease>,
 }
 

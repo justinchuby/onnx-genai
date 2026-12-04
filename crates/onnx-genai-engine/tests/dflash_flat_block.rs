@@ -20,7 +20,6 @@ use onnx_genai_engine::{
     PipelineGenerateRequest, SessionForkError, SessionPosition, ToolCallPolicy,
     package_execution_error,
 };
-use onnx_genai_ort::{DataType, Environment, Session, SessionOptions, Value};
 use rand::rngs::StdRng;
 use rand::{Rng as _, SeedableRng as _};
 
@@ -832,43 +831,6 @@ fn install_tool_protocol_tokenizer(root: &Path, token: u64, text: &str) -> anyho
     Ok(())
 }
 
-fn run_proposer(
-    session: &Session,
-    target_features: &[f32],
-    noise: &[f32],
-    masked: &[u8],
-    positions: &[i64],
-    attention: &[i64],
-    projection: &[f32],
-) -> anyhow::Result<(Vec<i64>, f32)> {
-    let target_features = Value::from_slice_f32(target_features, &[1, 2, 10])?;
-    let noise = Value::from_slice_f32(noise, &[1, 8, 2])?;
-    let masked = Value::from_raw_bytes(masked.to_vec(), &[1, 8], DataType::Bool)?;
-    let positions = Value::from_slice_i64(positions, &[1, 10])?;
-    let attention = Value::from_slice_i64(attention, &[1, 10])?;
-    let projection = Value::from_slice_f32(projection, &[2, 4])?;
-    let history = Value::from_slice_i64(&[0], &[1, 1])?;
-    let outputs = session.run(&[
-        ("target_features", &target_features),
-        ("noise_embeddings", &noise),
-        ("masked_positions", &masked),
-        ("position_ids", &positions),
-        ("attention_mask", &attention),
-        ("output_projection", &projection),
-        ("draft_history", &history),
-    ])?;
-    Ok((
-        outputs
-            .first()
-            .expect("candidate_tokens is the first declared proposer output")
-            .to_vec_i64()?,
-        outputs
-            .get(3)
-            .expect("binding_signature is the fourth declared proposer output")
-            .to_vec_f32()?[0],
-    ))
-}
-
 fn alternate_geometry_package() -> anyhow::Result<PathBuf> {
     let root = fixture_root()?;
     fs::write(
@@ -895,8 +857,15 @@ fn pipeline_request() -> PipelineGenerateRequest {
     })
 }
 
-fn ort_config() -> EngineConfig {
+// Ordinary feature-enabled tests exercise the production Native CPU path.
+// A reference-only build explicitly exercises ORT; it is not Native evidence.
+fn fixture_config() -> EngineConfig {
     EngineConfig {
+        #[cfg(feature = "native-backend")]
+        decode_backend: EngineDecodeBackend::Native,
+        #[cfg(feature = "native-backend")]
+        native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+        #[cfg(not(feature = "native-backend"))]
         decode_backend: EngineDecodeBackend::Ort,
         ..EngineConfig::default()
     }
@@ -912,7 +881,7 @@ fn expect_error<T>(result: anyhow::Result<T>) -> anyhow::Error {
 #[test]
 fn every_raw_workflow_api_typed_refuses_before_dflash_component_execution() -> anyhow::Result<()> {
     let root = package("1", false, &[0, 0, 0, 0, 0, 0, 0, 0])?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     for (operation, error) in [
         (
             "Engine::run_pipeline",
@@ -969,7 +938,7 @@ fn every_raw_workflow_api_typed_refuses_before_dflash_component_execution() -> a
 #[test]
 fn consecutive_blocks_commit_anchor_and_never_condition_on_rejected_suffix() -> anyhow::Result<()> {
     let root = package_with_target("1", false, &[1, 1, 1, 1, 1, 1, 1, 1], CONTEXTUAL_TARGET)?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let result = engine.generate(pipeline_request().request)?;
     assert_eq!(
         result.token_ids,
@@ -992,7 +961,7 @@ fn consecutive_blocks_commit_anchor_and_never_condition_on_rejected_suffix() -> 
 fn dflash_batching_uses_isolated_generation_and_fork_declines_before_child_allocation()
 -> anyhow::Result<()> {
     let root = package_with_target("1", false, &[1, 1, 1, 1, 1, 1, 1, 1], CONTEXTUAL_TARGET)?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let expected = engine.generate(pipeline_request().request)?;
     let batched = engine
         .generate_batched_static(vec![pipeline_request().request, pipeline_request().request])?;
@@ -1021,7 +990,7 @@ fn dflash_batching_uses_isolated_generation_and_fork_declines_before_child_alloc
 #[test]
 fn output_callback_failure_is_post_commit_and_retry_is_deterministic() -> anyhow::Result<()> {
     let root = package_with_target("1", false, &[1, 1, 1, 1, 1, 1, 1, 1], CONTEXTUAL_TARGET)?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let mut delivered = Vec::new();
     let mut callback = |token: onnx_genai_engine::GenerateToken| -> anyhow::Result<()> {
         delivered.push(token.token_id);
@@ -1051,7 +1020,7 @@ fn output_callback_failure_is_post_commit_and_retry_is_deterministic() -> anyhow
 #[test]
 fn alternate_block_geometry_uses_the_same_structural_dispatch() -> anyhow::Result<()> {
     let root = alternate_geometry_package()?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let diagnostic = engine.dflash_diagnostic().expect("DFlash diagnostic");
     assert_eq!(diagnostic.max_proposal_width, 4);
     assert_eq!(diagnostic.target_hidden_sources.len(), 3);
@@ -1084,7 +1053,7 @@ fn proposer_failure_publishes_nothing_and_a_valid_retry_is_deterministic() -> an
         1,
     );
     fs::write(proposer_path, proposer)?;
-    let mut failed = Engine::from_dir(&invalid, ort_config())?;
+    let mut failed = Engine::from_dir(&invalid, fixture_config())?;
     let error = failed
         .generate(pipeline_request().request)
         .expect_err("out-of-vocabulary proposer output must fail before commit");
@@ -1102,7 +1071,7 @@ fn proposer_failure_publishes_nothing_and_a_valid_retry_is_deterministic() -> an
     );
 
     let valid = package_with_target("1", false, &[1, 1, 1, 1, 1, 1, 1, 1], CONTEXTUAL_TARGET)?;
-    let mut retry = Engine::from_dir(&valid, ort_config())?;
+    let mut retry = Engine::from_dir(&valid, fixture_config())?;
     assert_eq!(
         retry.generate(pipeline_request().request)?.token_ids,
         vec![2, 2, 2, 2]
@@ -1113,7 +1082,7 @@ fn proposer_failure_publishes_nothing_and_a_valid_retry_is_deterministic() -> an
 #[test]
 fn eos_anchor_commits_once_and_stops_before_any_suffix_is_exposed() -> anyhow::Result<()> {
     let root = package_with_target("1", false, &[1, 1, 1, 1, 1, 1, 1, 1], CONTEXTUAL_TARGET)?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let mut request = pipeline_request().request;
     request.options.stop_on_eos = true;
     request.options.eos_token_ids = vec![2];
@@ -1134,7 +1103,7 @@ fn engine_dispatches_dflash_v1_to_real_target_and_proposer_sessions() -> anyhow:
         &[1, 1, 1, 1, 1, 1, 1, 1][..],
     ] {
         let root = package("1", false, candidates)?;
-        let mut engine = Engine::from_dir(&root, ort_config())?;
+        let mut engine = Engine::from_dir(&root, fixture_config())?;
         let result = engine.generate(GenerateRequest {
             prompt: GeneratePrompt::TokenIds(vec![1, 2]),
             options: GenerateOptions {
@@ -1172,7 +1141,7 @@ fn dflash_waits_for_budget_boundary_across_complete_call_blocks() -> anyhow::Res
         0,
         r#"<tool_call>{"name":"weather","arguments":{"city":"Paris"}}</tool_call>"#,
     )?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let result = engine.generate_with_pipeline_request(
         PipelineGenerateRequest::new(GenerateRequest {
             prompt: GeneratePrompt::TokenIds(vec![1, 2]),
@@ -1196,7 +1165,7 @@ fn dflash_waits_for_budget_boundary_across_complete_call_blocks() -> anyhow::Res
 fn sampling_without_declared_proposal_probabilities_refuses_before_a_block_runs()
 -> anyhow::Result<()> {
     let root = package("1", false, &[0, 0, 0, 0, 0, 0, 0, 0])?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let error = engine
         .generate(GenerateRequest {
             prompt: GeneratePrompt::TokenIds(vec![1]),
@@ -1228,7 +1197,7 @@ fn sampling_reference(seed: u64) -> u32 {
 #[test]
 fn dispatched_dflash_sampling_matches_the_declared_rejection_reference() -> anyhow::Result<()> {
     let root = package("1", true, &[0, 0, 0, 0, 0, 0, 0, 0])?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let mut observed = [0_usize; 4];
     for seed in 0..128_u64 {
         let result = engine.generate(GenerateRequest {
@@ -1260,7 +1229,7 @@ fn dispatched_dflash_sampling_matches_the_declared_rejection_reference() -> anyh
 #[test]
 fn context_exhaustion_finishes_before_the_first_dflash_component_run() -> anyhow::Result<()> {
     let root = package("1", false, &[0, 0, 0, 0, 0, 0, 0, 0])?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let result = engine.generate(GenerateRequest {
         prompt: GeneratePrompt::TokenIds(vec![1, 2]),
         options: GenerateOptions {
@@ -1291,7 +1260,7 @@ fn dflash_context_exhaustion_enforces_required_tool_policy_before_component_run(
         0,
         r#"<tool_call>{"name":"weather","arguments":{}}</tool_call>"#,
     )?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let error = engine
         .generate_with_pipeline_request(
             PipelineGenerateRequest::new(GenerateRequest {
@@ -1355,7 +1324,7 @@ fn clean_second_turn(
     root: &Path,
     request: GenerateRequest,
 ) -> anyhow::Result<onnx_genai_engine::TokenIds> {
-    let mut engine = Engine::from_dir(root, ort_config())?;
+    let mut engine = Engine::from_dir(root, fixture_config())?;
     let session = engine.create_session()?;
     engine.generate_in_session(session, request.clone())?;
     Ok(engine.generate_in_session(session, request)?.token_ids)
@@ -1365,7 +1334,7 @@ fn assert_cancelled_retry(boundary: GenerationBoundary) -> anyhow::Result<()> {
     let root = package("1", true, &[0, 0, 0, 0, 0, 0, 0, 0])?;
     let request = controlled_request();
     let expected = clean_second_turn(&root, request.clone())?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let session = engine.create_session()?;
     engine.generate_in_session(session, request.clone())?;
     let baseline_tokens = engine.session_token_count(session)?;
@@ -1435,7 +1404,7 @@ fn cancellation_at_semantic_precommit_restores_same_session_and_retries_determin
 #[test]
 fn cancellation_after_commit_is_delivery_only_and_cannot_roll_back() -> anyhow::Result<()> {
     let root = package_with_target("1", false, &[1, 1, 1, 1, 1, 1, 1, 1], CONTEXTUAL_TARGET)?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let control = GenerationControl::new();
     let cancellation = control.clone();
     let won = Arc::new(AtomicBool::new(true));
@@ -1470,7 +1439,7 @@ fn assert_fault_retry(boundary: GenerationBoundary) -> anyhow::Result<()> {
     let root = package("1", true, &[0, 0, 0, 0, 0, 0, 0, 0])?;
     let request = controlled_request();
     let expected = clean_second_turn(&root, request.clone())?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let session = engine.create_session()?;
     engine.generate_in_session(session, request.clone())?;
     let baseline_tokens = engine.session_token_count(session)?;
@@ -1530,7 +1499,7 @@ fn qwen_geometry_binds_five_real_taps_and_each_changes_proposer_output() -> anyh
     let base_scales = [1.0, 2.0, 3.0, 4.0, 4.0];
     let root =
         package_with_target_scales("1", false, &candidates, CONTEXTUAL_TARGET, &base_scales)?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     assert_eq!(
         engine
             .dflash_diagnostic()
@@ -1558,7 +1527,7 @@ fn qwen_geometry_binds_five_real_taps_and_each_changes_proposer_output() -> anyh
         let mut scales = base_scales;
         scales[tap] += 1.0;
         let root = package_with_target_scales("1", false, &candidates, CONTEXTUAL_TARGET, &scales)?;
-        let mut changed = Engine::from_dir(&root, ort_config())?;
+        let mut changed = Engine::from_dir(&root, fixture_config())?;
         changed.generate(pipeline_request().request)?;
         let changed_trace = changed.take_dflash_block_traces();
         assert_ne!(
@@ -1571,7 +1540,47 @@ fn qwen_geometry_binds_five_real_taps_and_each_changes_proposer_output() -> anyh
 }
 
 #[test]
-fn every_required_block_input_independently_changes_the_proposer_output() -> anyhow::Result<()> {
+#[ignore = "explicit ORT reference test; requires ORT runtime"]
+fn ort_reference_every_required_block_input_independently_changes_the_proposer_output()
+-> anyhow::Result<()> {
+    use onnx_genai_ort::{DataType, Environment, Session, SessionOptions, Value};
+    fn run_proposer(
+        session: &Session,
+        target_features: &[f32],
+        noise: &[f32],
+        masked: &[u8],
+        positions: &[i64],
+        attention: &[i64],
+        projection: &[f32],
+    ) -> anyhow::Result<(Vec<i64>, f32)> {
+        let target_features = Value::from_slice_f32(target_features, &[1, 2, 10])?;
+        let noise = Value::from_slice_f32(noise, &[1, 8, 2])?;
+        let masked = Value::from_raw_bytes(masked.to_vec(), &[1, 8], DataType::Bool)?;
+        let positions = Value::from_slice_i64(positions, &[1, 10])?;
+        let attention = Value::from_slice_i64(attention, &[1, 10])?;
+        let projection = Value::from_slice_f32(projection, &[2, 4])?;
+        let history = Value::from_slice_i64(&[0], &[1, 1])?;
+        let outputs = session.run(&[
+            ("target_features", &target_features),
+            ("noise_embeddings", &noise),
+            ("masked_positions", &masked),
+            ("position_ids", &positions),
+            ("attention_mask", &attention),
+            ("output_projection", &projection),
+            ("draft_history", &history),
+        ])?;
+        Ok((
+            outputs
+                .first()
+                .expect("candidate_tokens is the first declared proposer output")
+                .to_vec_i64()?,
+            outputs
+                .get(3)
+                .expect("binding_signature is the fourth declared proposer output")
+                .to_vec_f32()?[0],
+        ))
+    }
+
     let root = package("1", false, &[0, 0, 0, 0, 0, 0, 0, 0])?;
     let environment = Environment::new("dflash-input-sensitivity")?;
     let session = Session::new(
@@ -1697,7 +1706,7 @@ fn every_required_block_input_independently_changes_the_proposer_output() -> any
 }
 
 fn first_proposer_candidates(root: &Path) -> anyhow::Result<Vec<i64>> {
-    let mut engine = Engine::from_dir(root, ort_config())?;
+    let mut engine = Engine::from_dir(root, fixture_config())?;
     engine.generate(pipeline_request().request)?;
     Ok(engine
         .take_dflash_block_traces()
@@ -1768,7 +1777,7 @@ fn runtime_consumes_exact_shared_embedding_and_lm_head_identity() -> anyhow::Res
         let metadata_path = root.join("inference_metadata.yaml");
         let metadata = fs::read_to_string(&metadata_path)?.replace(declared, decoy);
         fs::write(metadata_path, metadata)?;
-        let error = match Engine::from_dir(&root, ort_config()) {
+        let error = match Engine::from_dir(&root, fixture_config()) {
             Ok(_) => panic!("compatible-shape shared-weight misbinding must fail admission"),
             Err(error) => error,
         };
@@ -1789,7 +1798,7 @@ fn disconnected_required_dflash_input_fails_package_admission() -> anyhow::Resul
         r#"node { input: "positions_f32" input: "history_axis" output: "attention_sum" op_type: "ReduceSum" attribute { name: "keepdims" i: 0 type: INT } }"#,
     );
     fs::write(proposer_path, proposer)?;
-    let error = match Engine::from_dir(&root, ort_config()) {
+    let error = match Engine::from_dir(&root, fixture_config()) {
         Ok(_) => panic!("disconnected attention_mask must fail before execution"),
         Err(error) => error,
     };
@@ -1818,7 +1827,7 @@ fn disconnected_required_dflash_input_fails_package_admission() -> anyhow::Resul
         let target_path = root.join("target.onnx.textproto");
         let target = fs::read_to_string(&target_path)?.replace(initializer, replacement);
         fs::write(target_path, target)?;
-        let error = match Engine::from_dir(&root, ort_config()) {
+        let error = match Engine::from_dir(&root, fixture_config()) {
             Ok(_) => panic!("disconnected shared initializer must fail admission"),
             Err(error) => error,
         };
@@ -1849,7 +1858,7 @@ fn prediction_time_limit_commits_only_the_real_dflash_accepted_prefix() -> anyho
     for streaming in [false, true] {
         let root = package("1", false, &[0; 8])?;
         install_tool_protocol_tokenizer(&root, 0, "\n")?;
-        let mut engine = Engine::from_dir(&root, ort_config())?;
+        let mut engine = Engine::from_dir(&root, fixture_config())?;
         let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1, 2]));
         request.options.max_new_tokens = 20;
         request.options.greedy = true;
@@ -1942,14 +1951,14 @@ fn output_stops_commit_dflash_prefix_state_and_retry_like_a_budgeted_reference()
             base.options.max_new_tokens = count;
             base.options.greedy = true;
             base.options.stop_on_eos = false;
-            let mut probe = Engine::from_dir(&root, ort_config())?;
+            let mut probe = Engine::from_dir(&root, fixture_config())?;
             let prefix = probe.generate(base.clone())?.token_ids;
             drop(probe);
             assert_eq!(prefix.len(), count);
             if text_stop {
                 install_tool_protocol_tokenizer(&root, u64::from(prefix[0]), "preENDtail")?;
             }
-            let mut reference = Engine::from_dir(&root, ort_config())?;
+            let mut reference = Engine::from_dir(&root, fixture_config())?;
             let reference_session = reference.create_session()?;
             assert_eq!(
                 reference
@@ -1962,7 +1971,7 @@ fn output_stops_commit_dflash_prefix_state_and_retry_like_a_budgeted_reference()
             let expected = reference
                 .generate_in_session(reference_session, continuation.clone())?
                 .token_ids;
-            let mut engine = Engine::from_dir(&root, ort_config())?;
+            let mut engine = Engine::from_dir(&root, fixture_config())?;
             let session = engine.create_session()?;
             let mut request = base;
             request.options.max_new_tokens = 20;
@@ -2056,7 +2065,7 @@ fn output_stops_finalize_pending_utf8_and_roll_back_specialized_state() -> anyho
     base.options.max_new_tokens = 1;
     base.options.greedy = true;
     base.options.stop_on_eos = false;
-    let mut probe = Engine::from_dir(&root, ort_config())?;
+    let mut probe = Engine::from_dir(&root, fixture_config())?;
     let prefix = probe.generate(base.clone())?.token_ids;
     drop(probe);
     assert_eq!(prefix.len(), 1);
@@ -2065,7 +2074,7 @@ fn output_stops_finalize_pending_utf8_and_roll_back_specialized_state() -> anyho
     let mut tokenizer: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
     tokenizer["decoder"] = serde_json::json!({"type":"ByteFallback"});
     fs::write(path, serde_json::to_vec(&tokenizer)?)?;
-    let mut reference = Engine::from_dir(&root, ort_config())?;
+    let mut reference = Engine::from_dir(&root, fixture_config())?;
     let reference_session = reference.create_session()?;
     reference.generate_in_session(reference_session, base.clone())?;
     let mut continuation = base.clone();
@@ -2073,7 +2082,7 @@ fn output_stops_finalize_pending_utf8_and_roll_back_specialized_state() -> anyho
     let expected = reference
         .generate_in_session(reference_session, continuation.clone())?
         .token_ids;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let session = engine.create_session()?;
     let mut request = base.clone();
     request.options.stop_sequences = vec![StopSequence::Text("�".into())];
@@ -2138,12 +2147,12 @@ fn indentation_stops_preserve_real_specialized_prefix_state() -> anyhow::Result<
     base.options.max_new_tokens = 3;
     base.options.greedy = true;
     base.options.stop_on_eos = false;
-    let mut probe = Engine::from_dir(&root, ort_config())?;
+    let mut probe = Engine::from_dir(&root, fixture_config())?;
     let prefix = probe.generate(base.clone())?.token_ids;
     drop(probe);
     assert_eq!(prefix.len(), 3);
     install_tool_protocol_tokenizer(&root, u64::from(prefix[0]), "head\n bad")?;
-    let mut reference = Engine::from_dir(&root, ort_config())?;
+    let mut reference = Engine::from_dir(&root, fixture_config())?;
     let reference_session = reference.create_session()?;
     assert_eq!(
         reference
@@ -2154,7 +2163,7 @@ fn indentation_stops_preserve_real_specialized_prefix_state() -> anyhow::Result<
     let expected = reference
         .generate_in_session(reference_session, base.clone())?
         .token_ids;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let session = engine.create_session()?;
     let mut request = base.clone();
     request.options.max_new_tokens = 20;
@@ -2220,7 +2229,7 @@ fn hosted_policy_dflash_masks_actual_anchor_and_verify_against_truthful_proposer
     let root = hosted_policy_dflash_package()?;
     install_tool_protocol_tokenizer(&root, 1, "world")?;
     for greedy in [true, false] {
-        let mut engine = Engine::from_dir(&root, ort_config())?;
+        let mut engine = Engine::from_dir(&root, fixture_config())?;
         let request = GenerateRequest {
             prompt: GeneratePrompt::TokenIds(vec![1]),
             options: GenerateOptions {
@@ -2306,7 +2315,7 @@ fn hosted_policy_dflash_reasoning_budget_zero_one_and_manual_end_commit_exact_pr
             if manual {
                 budget.control().request_end()?;
             }
-            let mut engine = Engine::from_dir(&root, ort_config())?;
+            let mut engine = Engine::from_dir(&root, fixture_config())?;
             let request = GenerateRequest {
                 prompt: GeneratePrompt::TokenIds(vec![1]),
                 options: GenerateOptions {
@@ -2387,7 +2396,7 @@ fn hosted_policy_dflash_utf8_budget_closes_only_after_complete_character_and_mat
         let (_oracle_root, mut oracle) =
             canonical_token_policy_oracle::plain_engine(&[0.; 4], &root.join("tokenizer.json"))?;
         let expected = oracle.generate(request.clone())?;
-        let mut engine = Engine::from_dir(&root, ort_config())?;
+        let mut engine = Engine::from_dir(&root, fixture_config())?;
         let result = engine.generate(request)?;
         assert_eq!(result.token_ids, expected.token_ids);
         assert_eq!(result.token_ids.as_slice(), [0, 1, 2, 3]);
@@ -2434,7 +2443,7 @@ fn hosted_policy_dflash_live_end_after_real_target_and_cancel_before_selection_r
         let cancellation = generation.clone();
         let seen = Arc::new(AtomicBool::new(false));
         let observed = seen.clone();
-        let mut config = ort_config();
+        let mut config = fixture_config();
         config.workflow_selection_test_gate =
             Some(WorkflowSelectionTestGate::new(move |step, actual| {
                 if step == 0 && !observed.swap(true, Ordering::AcqRel) {

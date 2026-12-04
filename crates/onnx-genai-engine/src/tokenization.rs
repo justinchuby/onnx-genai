@@ -125,10 +125,12 @@ impl TokenTextDecoder {
     }
     fn ensure_contextual_state(&mut self) -> anyhow::Result<()> {
         if self.contextual.is_none()
-            && let Some(prepared) = self
-                ._preparation
-                .as_ref()
-                .filter(|prepared| prepared.contextual().is_some() && prepared.contract().is_none())
+            && let Some(prepared) = self._preparation.as_ref().filter(|prepared| {
+                prepared
+                    .contextual()
+                    .is_some_and(|plan| plan.requires_terminal_publication())
+                    && prepared.contract().is_none()
+            })
         {
             self.contextual = Some(prepared.contextual_state()?);
         }
@@ -201,7 +203,7 @@ impl TokenTextDecoder {
         let mut decoder = Self::with_preserved_tokens(&options.effective_preserved_tokens(), scope);
         decoder.set_byte_limit(options.max_constraint_bytes)?;
         if let Some(prepared) = crate::publication_decoder::PreparedPublicationDecoder::prepare(
-            tokenizer, options, scope,
+            tokenizer, options, scope, None,
         )? {
             decoder.bind_preparation(prepared);
         }
@@ -1083,6 +1085,7 @@ mod tests {
         assert!(selected.contains(&31));
         let text = decode_output(&tokenizer, &[31, 22, 23], &selected).unwrap();
         let mut parser = crate::response_template::ResponseParser::new(
+            None,
             template,
             "A",
             crate::response_template::PrefixOutput::Include,

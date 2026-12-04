@@ -1812,7 +1812,7 @@ fn assert_conditioning_portable_roundtrip(
             &mut NoRead,
             f.books.as_ref(),
             raw.clone(),
-            crate::native_file_publication::NativeFilePublication::new(&f.scope)?.read_lease(),
+            crate::native_file_publication::NativeFilePublication::new(&f.scope).read_lease(),
         )
         .is_err(),
         "an initial graph-only capsule also binds its exact physical receiver before payload reads"
@@ -1832,7 +1832,7 @@ fn assert_conditioning_portable_roundtrip(
             &mut NoRead,
             f.books.as_ref(),
             raw.clone(),
-            crate::native_file_publication::NativeFilePublication::new(&f.scope)?.read_lease(),
+            crate::native_file_publication::NativeFilePublication::new(&f.scope).read_lease(),
         )
         .is_err(),
         "another head runner must reject a foreign proof before payload"
@@ -1852,7 +1852,7 @@ fn assert_conditioning_portable_roundtrip(
             &mut NoRead,
             f.books.as_ref(),
             raw.clone(),
-            crate::native_file_publication::NativeFilePublication::new(&f.scope)?.read_lease(),
+            crate::native_file_publication::NativeFilePublication::new(&f.scope).read_lease(),
         )
         .is_err(),
         "another actual target must reject a foreign anchor proof before payload"
@@ -1962,7 +1962,7 @@ fn assert_conditioning_portable_roundtrip(
             &mut truncated,
             f.books.as_ref(),
             raw.clone(),
-            crate::native_file_publication::NativeFilePublication::new(&f.scope)?.read_lease(),
+            crate::native_file_publication::NativeFilePublication::new(&f.scope).read_lease(),
         )
         .is_err()
     );
@@ -1999,7 +1999,7 @@ fn assert_conditioning_portable_roundtrip(
         f.books.as_ref(),
     )?;
     let mut bytes = payload.as_slice();
-    let publication = crate::native_file_publication::NativeFilePublication::new(&f.scope)?;
+    let publication = crate::native_file_publication::NativeFilePublication::new(&f.scope);
     let imported = portable::read(
         &receiving_model,
         &receiving_target,

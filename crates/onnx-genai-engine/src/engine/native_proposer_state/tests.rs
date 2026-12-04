@@ -120,6 +120,7 @@ fn request(tokens: impl AsRef<[crate::TokenId]>, count: usize) -> GenerateReques
     GenerateRequest {
         prompt: GeneratePrompt::TokenIds(tokens.as_ref().to_vec()),
         options: GenerateOptions {
+            session_prompt_mode: crate::SessionPromptMode::Full,
             max_new_tokens: count,
             stop_on_eos: false,
             temperature: 0.0,

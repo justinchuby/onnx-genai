@@ -902,7 +902,10 @@ async fn run_chat_completion(
     let mut generation_request = prepared.request;
     generation_request.options.max_new_tokens = output_budget;
     generation_request.options.max_context = handle.model_max_context;
-    let tool_call_policy = tool_protocol::request_policy(&request);
+    let tool_call_policy = tool_protocol::request_policy(&request, handle.tool_protocol.as_ref())
+        .map_err(|error| {
+        ApiError::invalid_request(format!("admit declared tool call policy: {error}"))
+    })?;
     let session_lookup = open_session_after_admission(
         &state,
         &handle,
@@ -968,7 +971,16 @@ async fn run_chat_completion(
         .map_err(|error| ApiError::internal(format!("response parsing failed: {error:#}")))?;
     let tool_calls = committed_chat_tool_calls(&result);
     let content = if tool_calls.is_some() {
-        None
+        handle
+            .tool_protocol
+            .as_ref()
+            .map(|p| p.parsed().surrounding_content(&output.content))
+            .transpose()
+            .map_err(|error| {
+                ApiError::internal(format!("project committed tool envelope content: {error}"))
+            })?
+            .flatten()
+            .filter(|text| !text.is_empty())
     } else {
         Some(output.content)
     };
@@ -1066,7 +1078,10 @@ async fn stream_chat_completion(
     let mut generation_request = prepared.request;
     generation_request.options.max_new_tokens = output_budget;
     generation_request.options.max_context = handle.model_max_context;
-    let tool_call_policy = tool_protocol::request_policy(&request);
+    let tool_call_policy = tool_protocol::request_policy(&request, handle.tool_protocol.as_ref())
+        .map_err(|error| {
+        ApiError::invalid_request(format!("admit declared tool call policy: {error}"))
+    })?;
     let (tx, rx) = mpsc::channel(16);
     let session_lookup = open_session_after_admission(
         &state,
@@ -1103,6 +1118,10 @@ async fn stream_chat_completion(
                 &tx,
                 (&id, created, &model),
                 &projection,
+                handle
+                    .tool_protocol
+                    .as_ref()
+                    .map(|protocol| protocol.parsed()),
                 initial_gate,
                 requested_top_logprobs,
                 &user_stop_sequences,
@@ -1301,6 +1320,7 @@ async fn stream_declared_tool_chat_completion(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     response: (&str, u64, &str),
     projection: &ChatProjection,
+    protocol: Option<onnx_genai_metadata::ToolProtocol>,
     mut channel_gate: ChannelGate,
     requested_top_logprobs: Option<usize>,
     user_stop_sequences: &[String],
@@ -1374,13 +1394,17 @@ async fn stream_declared_tool_chat_completion(
             .then(|| reasoning_chunk(id, created, model, remaining.reasoning));
             buffered_text.push_str(&remaining.content);
             if let Some(tool_calls) = tool_calls {
+                let content = protocol
+                    .map(|protocol| protocol.surrounding_content_parts(&buffered_text))
+                    .transpose()?
+                    .flatten();
                 send_tool_call_deltas(
                     tx,
                     response,
                     tool_calls,
                     result.timings,
                     timings_per_token,
-                    reasoning,
+                    ToolCallDeltaContext { reasoning, content },
                 )
                 .await?;
             } else if let Some(requested_top_logprobs) = requested_top_logprobs {
@@ -2253,6 +2277,7 @@ pub fn build_generate_request_with_protocol(
             request,
             &rendered.fallback_prefix,
             None,
+            Some(protocol.parsed()),
         )?),
         options,
     })
@@ -2501,7 +2526,7 @@ fn prepare_generate_request(
             | GenerateConstraint::JsonSchema { prefix, .. }
             | GenerateConstraint::Regex { prefix, .. }
             | GenerateConstraint::Lark { prefix, .. }
-            | GenerateConstraint::XmlToolCall { prefix, .. },
+            | GenerateConstraint::LarkCatalog { prefix, .. },
         ) = options.constraint.as_mut()
         {
             prefix.clear();
@@ -2903,6 +2928,7 @@ fn build_session_prompt(
 fn template_message(
     message: &ChatMessage,
     image_placeholder: Option<&str>,
+    protocol: Option<onnx_genai_metadata::ToolProtocol>,
 ) -> anyhow::Result<TemplateChatMessage> {
     let mut template_message = TemplateChatMessage::new(message.role.as_str(), "")
         .with_tool_result(message.name.clone(), message.tool_call_id.clone());
@@ -2911,7 +2937,14 @@ fn template_message(
     }
     template_message.reasoning_content = message.reasoning_content.clone();
     if let Some(tool_calls) = &message.tool_calls {
-        template_message = template_message.with_tool_calls(template_tool_calls(tool_calls)?);
+        let calls = if protocol == Some(onnx_genai_metadata::ToolProtocol::FunctionKeyJsonV1) {
+            // This authored dialect accepts JSON text and preserves its lexical
+            // spelling; generic HF templates retain their existing object view.
+            serde_json::to_value(tool_calls)?
+        } else {
+            template_tool_calls(tool_calls)?
+        };
+        template_message = template_message.with_tool_calls(calls);
     }
     Ok(template_message)
 }
@@ -2982,7 +3015,13 @@ fn render_prompt(
         let messages = request
             .messages
             .iter()
-            .map(|message| template_message(message, context.image_placeholder))
+            .map(|message| {
+                template_message(
+                    message,
+                    context.image_placeholder,
+                    context.tool_protocol.map(|protocol| protocol.parsed()),
+                )
+            })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let rendered_tools = context
             .tool_protocol
@@ -2991,7 +3030,7 @@ fn render_prompt(
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         let render = |messages: &[TemplateChatMessage]| {
             chat_template
-                .render_with_kwargs(
+                .render_with_protocol_kwargs(
                     messages,
                     rendered_tools
                         .as_ref()
@@ -3002,6 +3041,7 @@ fn render_prompt(
                         .or(context.default_reasoning_effort)
                         .map(ReasoningEffort::as_str),
                     &request.chat_template_kwargs,
+                    context.tool_protocol.map(|protocol| protocol.parsed()),
                 )
                 .map_err(|err| anyhow::anyhow!("chat template render failed: {err}"))
         };
@@ -3052,6 +3092,7 @@ fn render_prompt(
             continue_rendered_prompt(request, rendered, context.image_placeholder, boundary)?;
         if let Some(spec) = context.response_template {
             response_template::ResponseParser::new(
+                None,
                 spec.clone(),
                 &prompt,
                 response_template::PrefixOutput::Exclude,
@@ -3068,7 +3109,12 @@ fn render_prompt(
         .transpose()
         .map_err(|error| anyhow::anyhow!("{error}"))?
         .map_or_else(String::new, |rendered| rendered.fallback_prefix);
-    build_prompt_with_tool_prefix(request, &prefix, context.image_placeholder)
+    build_prompt_with_tool_prefix(
+        request,
+        &prefix,
+        context.image_placeholder,
+        context.tool_protocol.map(|p| p.parsed()),
+    )
 }
 
 /// Remove the template's closing framing after the last assistant content.
@@ -3115,13 +3161,14 @@ fn continue_rendered_prompt(
 /// `<|role|>\n{content}\n` for every message, followed by `<|assistant|>\n`.
 /// Model-specific templates will replace this once tokenizer chat templates are wired.
 pub fn build_prompt(request: &ChatCompletionRequest) -> anyhow::Result<String> {
-    build_prompt_with_tool_prefix(request, "", None)
+    build_prompt_with_tool_prefix(request, "", None, None)
 }
 
 fn build_prompt_with_tool_prefix(
     request: &ChatCompletionRequest,
     tool_prefix: &str,
     image_placeholder: Option<&str>,
+    protocol: Option<onnx_genai_metadata::ToolProtocol>,
 ) -> anyhow::Result<String> {
     let mut prompt = String::new();
     prompt.push_str(tool_prefix);
@@ -3141,8 +3188,23 @@ fn build_prompt_with_tool_prefix(
             if message.content.is_some() {
                 prompt.push('\n');
             }
-            prompt
-                .push_str(&serde_json::to_string(tool_calls).unwrap_or_else(|_| "[]".to_string()));
+            if protocol == Some(onnx_genai_metadata::ToolProtocol::FunctionKeyJsonV1) {
+                let calls = tool_calls
+                    .iter()
+                    .map(|call| onnx_genai_metadata::ToolCall {
+                        id: call.id.clone(),
+                        name: call.function.name.clone(),
+                        arguments: call.function.arguments.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                prompt.push_str(
+                    &onnx_genai_metadata::tool_protocol::encode_function_key_calls(&calls)?,
+                );
+            } else {
+                prompt.push_str(
+                    &serde_json::to_string(tool_calls).unwrap_or_else(|_| "[]".to_string()),
+                );
+            }
         }
         if !request.continue_final_message.is_enabled() || index + 1 != request.messages.len() {
             prompt.push('\n');
@@ -3222,6 +3284,7 @@ impl ChatProjection {
                 .as_ref()
                 .map(|template| {
                     response_template::ResponseParser::new(
+                        None,
                         template.clone(),
                         &self.prefix,
                         self.prefix_output,
@@ -3241,6 +3304,7 @@ impl ChatProjection {
             });
         };
         let mut parser = response_template::ResponseParser::new(
+            None,
             template.clone(),
             &self.prefix,
             self.prefix_output,
@@ -3580,20 +3644,39 @@ mod finish_reason_tests {
     }
 }
 
+struct ToolCallDeltaContext {
+    reasoning: Option<crate::sse::ChatCompletionChunk>,
+    content: Option<onnx_genai_metadata::ToolContentParts>,
+}
+
 async fn send_tool_call_deltas(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     response: (&str, u64, &str),
     tool_calls: Vec<ChatMessageToolCall>,
     sample: Option<onnx_genai_engine::GenerationTimings>,
     per_token: bool,
-    reasoning: Option<crate::sse::ChatCompletionChunk>,
+    context: ToolCallDeltaContext,
 ) -> anyhow::Result<()> {
     let (id, created, model) = response;
+    let (prefix, suffix) = context
+        .content
+        .map(|parts| {
+            (
+                (!parts.prefix.is_empty())
+                    .then(|| content_chunk(id, created, model, parts.prefix, None)),
+                (!parts.suffix.is_empty())
+                    .then(|| content_chunk(id, created, model, parts.suffix, None)),
+            )
+        })
+        .unwrap_or_default();
     crate::sse::send_measured_chat_deltas(
         tx,
-        reasoning
+        context
+            .reasoning
             .into_iter()
-            .chain(tool_call_delta_chunks(id, created, model, tool_calls)),
+            .chain(prefix)
+            .chain(tool_call_delta_chunks(id, created, model, tool_calls))
+            .chain(suffix),
         per_token.then_some(sample).flatten(),
     )
     .await?;
@@ -3841,7 +3924,7 @@ mod prompt_rendering_tests {
     fn typed_tool_references_reach_template_and_reject_plain_or_partial_prompt_paths() {
         let request: ChatCompletionRequest = serde_json::from_value(json!({"messages":[{"role":"tool","tool_call_id":"original_call","content":[{"type":"text","text":"before"},{"type":"tool_reference","name":"lookup"},{"type":"text","text":"after"}]}]})).unwrap();
         assert!(request.has_tool_context() && request.has_tool_references());
-        let message = template_message(&request.messages[0], None).unwrap();
+        let message = template_message(&request.messages[0], None, None).unwrap();
         assert_eq!(message.tool_call_id.as_deref(), Some("original_call"));
         assert_eq!(
             serde_json::to_value(&message.content).unwrap(),
@@ -3879,7 +3962,7 @@ mod prompt_rendering_tests {
         }))
         .unwrap();
 
-        let rendered = template_message(&message, None).unwrap();
+        let rendered = template_message(&message, None, None).unwrap();
 
         assert_eq!(rendered.name.as_deref(), Some("get_weather"));
         assert_eq!(rendered.tool_call_id.as_deref(), Some("call_0"));
@@ -3903,7 +3986,7 @@ mod prompt_rendering_tests {
         }))
         .unwrap();
 
-        let rendered = template_message(&message, None).unwrap();
+        let rendered = template_message(&message, None, None).unwrap();
         let calls = rendered.tool_calls.expect("tool calls");
 
         assert_eq!(calls[0]["function"]["arguments"]["command"], "ls");
@@ -3972,10 +4055,10 @@ mod prompt_rendering_tests {
 
         assert!(matches!(
             prepared.request.options.constraint,
-            Some(GenerateConstraint::XmlToolCall { .. })
+            Some(GenerateConstraint::LarkCatalog { .. })
         ));
         assert_eq!(
-            tool_protocol::request_policy(&request),
+            tool_protocol::request_policy(&request, Some(&protocol)).unwrap(),
             onnx_genai_engine::ToolCallPolicy::Required
         );
     }
@@ -4581,6 +4664,7 @@ mod channel_gate_tests {
         }))
         .unwrap();
         let mut parser = response_template::ResponseParser::new(
+            None,
             template,
             "history<assistant><think>prior",
             response_template::PrefixOutput::Exclude,
@@ -4615,6 +4699,8 @@ mod channel_gate_tests {
             stop_sequences: Vec::new(),
         };
         let result = GenerateResult {
+            channels: None,
+            channel_fragments: Default::default(),
             timings: None,
             retained_cache_tokens: 0,
             text_fragments: onnx_genai_engine::TokenTextFragments::empty(),
@@ -4820,7 +4906,10 @@ mod measured_tool_delivery_tests {
                     vec![call],
                     sample,
                     per_token,
-                    Some(reasoning_chunk("x", 1, "m", "think".into())),
+                    ToolCallDeltaContext {
+                        reasoning: Some(reasoning_chunk("x", 1, "m", "think".into())),
+                        content: None,
+                    },
                 )
                 .await
                 .unwrap();

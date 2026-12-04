@@ -1162,8 +1162,13 @@ fn install_tool_protocol_tokenizer(root: &Path, token_texts: &[(u64, &str)]) -> 
     Ok(())
 }
 
-fn ort_config() -> EngineConfig {
+fn fixture_config() -> EngineConfig {
     EngineConfig {
+        #[cfg(feature = "native-backend")]
+        decode_backend: EngineDecodeBackend::Native,
+        #[cfg(feature = "native-backend")]
+        native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+        #[cfg(not(feature = "native-backend"))]
         decode_backend: EngineDecodeBackend::Ort,
         ..EngineConfig::default()
     }
@@ -1183,7 +1188,7 @@ fn assert_preload_candidate_refusal(
         }
     }
     let error = expect_error(
-        Engine::from_dir(root, ort_config()),
+        Engine::from_dir(root, fixture_config()),
         "candidate-tree composition must fail before component loading",
     );
     let reason = match package_execution_error(&error) {
@@ -1221,7 +1226,7 @@ fn with_control_flow_support(metadata: String) -> String {
 #[test]
 fn composed_candidate_tree_runs_setup_branches_effects_and_all_outputs() -> anyhow::Result<()> {
     let root = composed_parent_package(true, false)?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let session = engine.create_session()?;
     let result = engine.generate_in_session(session, greedy_request(3))?;
     assert_eq!(result.token_ids, vec![2, 4, 0]);
@@ -1503,7 +1508,7 @@ fn canonical_candidate_output_requires_one_dominated_proven_emit() -> anyhow::Re
             1,
         )
     })?;
-    let mut engine = Engine::from_dir(&phi, ort_config())?;
+    let mut engine = Engine::from_dir(&phi, fixture_config())?;
     let result = engine.generate(greedy_request(3))?;
     assert_eq!(result.token_ids, vec![2, 4, 0]);
     Ok(())
@@ -1514,7 +1519,7 @@ fn candidate_output_authority_matches_s4_result_callback_and_tool_observer() -> 
     let root = composed_parent_package(true, false)?;
     let tool = r#"<tool_call>{"name":"weather","arguments":{}}</tool_call>"#;
     install_tool_protocol_tokenizer(&root, &[(2, tool)])?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let mut callback = Vec::new();
     let mut observe_callback = |token: onnx_genai_engine::GenerateToken| {
         callback.push((token.token_id, token.text));
@@ -1637,7 +1642,7 @@ fn intervening_work_at_the_exact_verification_seam_refuses_before_loading() -> a
 #[test]
 fn zero_trip_setup_and_component_map_reorder_preserve_semantics() -> anyhow::Result<()> {
     let zero_trip = composed_parent_package(false, false)?;
-    let mut engine = Engine::from_dir(&zero_trip, ort_config())?;
+    let mut engine = Engine::from_dir(&zero_trip, fixture_config())?;
     let result = engine.generate(greedy_request(3))?;
     assert!(result.token_ids.is_empty());
     let invocations = engine.component_invocations();
@@ -1656,9 +1661,10 @@ fn zero_trip_setup_and_component_map_reorder_preserve_semantics() -> anyhow::Res
 
     let ordered = composed_parent_package(true, false)?;
     let reordered = composed_parent_package(true, true)?;
-    let ordered_result = Engine::from_dir(&ordered, ort_config())?.generate(greedy_request(3))?;
+    let ordered_result =
+        Engine::from_dir(&ordered, fixture_config())?.generate(greedy_request(3))?;
     let reordered_result =
-        Engine::from_dir(&reordered, ort_config())?.generate(greedy_request(3))?;
+        Engine::from_dir(&reordered, fixture_config())?.generate(greedy_request(3))?;
     assert_eq!(ordered_result.token_ids, reordered_result.token_ids);
     Ok(())
 }
@@ -1668,7 +1674,7 @@ fn zero_trip_candidate_workflow_finishes_required_policy_and_aborts_authored_mut
 -> anyhow::Result<()> {
     let root = composed_parent_package(false, false)?;
     install_tool_protocol_tokenizer(&root, &[])?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let session = engine.create_session()?;
     let mut delivered = Vec::new();
     let mut callback = |token: onnx_genai_engine::GenerateToken| {
@@ -1704,7 +1710,7 @@ fn zero_trip_candidate_workflow_finishes_required_policy_and_aborts_authored_mut
 #[test]
 fn sampling_candidate_path_executes_inside_the_composed_workflow() -> anyhow::Result<()> {
     let root = composed_parent_package(true, false)?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let result = engine.generate(sampling_request(23, 2))?;
     assert!(!result.token_ids.is_empty());
     let invocations = engine.component_invocations();
@@ -1733,7 +1739,7 @@ fn token_output_identity_is_selected_by_role_not_by_name() -> anyhow::Result<()>
             .replacen("      tokens:\n", "      generated_ids:\n", 1)
             .replacen("output: tokens", "output: generated_ids", 1)
     })?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let result = engine.generate(greedy_request(3))?;
     assert_eq!(result.token_ids, vec![2, 4, 0]);
     assert!(engine.take_committed_workflow_publications().iter().all(
@@ -1753,7 +1759,7 @@ fn token_output_identity_is_selected_by_role_not_by_name() -> anyhow::Result<()>
 #[test]
 fn authored_loop_repeats_only_its_body_and_never_duplicates_setup() -> anyhow::Result<()> {
     let root = repeated_composed_parent_package(2)?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let result = engine.generate(greedy_request(6))?;
     assert!(!result.token_ids.is_empty());
     let invocations = engine.component_invocations();
@@ -1790,7 +1796,7 @@ fn composed_loop_does_not_reenter_after_candidate_budget_or_eos_stop() -> anyhow
         ),
     ] {
         let root = repeated_composed_parent_package(3)?;
-        let mut engine = Engine::from_dir(&root, ort_config())?;
+        let mut engine = Engine::from_dir(&root, fixture_config())?;
         let result = engine.generate(request)?;
         assert_eq!(
             result.token_ids, expected,
@@ -1912,7 +1918,7 @@ fn parent_tree_engine_dispatches_nonzero_root_and_deep_paths() -> anyhow::Result
         ([1, 3, 0, 5, 0, 0, 2], vec![1, 3, 5, 0, 2]),
     ] {
         let root = parent_package(&parents, &decisions)?;
-        let mut engine = Engine::from_dir(&root, ort_config())?;
+        let mut engine = Engine::from_dir(&root, fixture_config())?;
         let result = engine.generate(greedy_request(expected.len()))?;
         assert_eq!(result.token_ids, expected);
         assert_eq!(
@@ -1949,7 +1955,7 @@ fn candidate_tree_waits_for_budget_boundary_across_complete_call_blocks() -> any
             ),
         ],
     )?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let result = engine.generate_with_pipeline_request(
         PipelineGenerateRequest::new(greedy_request(5)).with_tool_call_policy(ToolCallPolicy::Auto),
     )?;
@@ -1971,7 +1977,7 @@ fn initial_context_exhaustion_enforces_tool_policy_without_session_mutation() ->
 {
     let root = parent_package(&[-1, -1, 0, 1, 2, 4], &[2, 0, 4, 0, 0, 0, 0])?;
     install_tool_protocol_tokenizer(&root, &[])?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let session = engine.create_session()?;
     let session_id = session.to_string();
     let mut delivered = Vec::new();
@@ -2038,7 +2044,7 @@ fn incomplete_candidate_tool_output_aborts_and_same_session_disabled_retry_is_cl
     let root = parent_package(&[-1, -1, 0, 1, 2, 4], &[2, 0, 4, 0, 0, 0, 0])?;
     let incomplete = r#"<tool_call>{"name":"weather","arguments":{"city":"#;
     install_tool_protocol_tokenizer(&root, &[(2, incomplete)])?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let session = engine.create_session()?;
     let mut delivered = Vec::new();
     let mut callback = |token: onnx_genai_engine::GenerateToken| {
@@ -2087,7 +2093,7 @@ fn incomplete_candidate_tool_output_aborts_and_same_session_disabled_retry_is_cl
 #[test]
 fn ancestor_mask_tree_sampling_executes_second_real_fixture() -> anyhow::Result<()> {
     let root = ancestor_package()?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let session = engine.create_session()?;
     let result = engine.generate_in_session(
         session,
@@ -2215,7 +2221,7 @@ fn sampling_reference(seed: u64) -> Vec<u32> {
 fn dispatched_sampling_matches_independent_reference_and_distribution_support() -> anyhow::Result<()>
 {
     let root = ancestor_package()?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let mut observed = [0_usize; 5];
     for seed in 0..128 {
         let result = engine.generate(sampling_request(seed, 1))?;
@@ -2241,7 +2247,7 @@ fn sampling_without_both_declared_distributions_refuses_before_mutation() -> any
             "",
         )
     })?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let error = engine
         .generate(GenerateRequest {
             prompt: GeneratePrompt::TokenIds(vec![1]),
@@ -2266,7 +2272,7 @@ fn sampling_without_both_declared_distributions_refuses_before_mutation() -> any
 #[test]
 fn malformed_parent_mask_and_probability_outputs_abort_before_commit() -> anyhow::Result<()> {
     let invalid_parent = parent_package(&[-1, 4, 0, 1, 2, 4], &[1, 4, 0, 0, 0, 0, 0])?;
-    let mut engine = Engine::from_dir(&invalid_parent, ort_config())?;
+    let mut engine = Engine::from_dir(&invalid_parent, fixture_config())?;
     let error = engine
         .generate(greedy_request(1))
         .expect_err("forward parent must fail dynamically");
@@ -2282,7 +2288,7 @@ fn malformed_parent_mask_and_probability_outputs_abort_before_commit() -> anyhow
         1,
     );
     let root = ancestor_package_with_sources(&invalid_mask, ANCESTOR_TARGET)?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let error = engine
         .generate(sampling_request(1, 1))
         .expect_err("missing self edge must fail dynamically");
@@ -2291,7 +2297,7 @@ fn malformed_parent_mask_and_probability_outputs_abort_before_commit() -> anyhow
 
     let invalid_probability = ANCESTOR_PROPOSER.replacen("float_data: 0.25", "float_data: 0.35", 1);
     let root = ancestor_package_with_sources(&invalid_probability, ANCESTOR_TARGET)?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let error = engine
         .generate(sampling_request(1, 1))
         .expect_err("unnormalized proposal row must fail dynamically");
@@ -2303,7 +2309,7 @@ fn malformed_parent_mask_and_probability_outputs_abort_before_commit() -> anyhow
 #[test]
 fn raw_pipeline_apis_typed_refuse_before_candidate_components_run() -> anyhow::Result<()> {
     let root = parent_package(&[-1, -1, 0, 1, 2, 4], &[1, 4, 0, 0, 0, 0, 0])?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let request = || PipelineGenerateRequest::new(greedy_request(1));
     for (operation, error) in [
         (
@@ -2386,7 +2392,7 @@ struct ComposedSecondTurn {
 }
 
 fn clean_composed_second_turn(root: &Path) -> anyhow::Result<ComposedSecondTurn> {
-    let mut engine = Engine::from_dir(root, ort_config())?;
+    let mut engine = Engine::from_dir(root, fixture_config())?;
     let session = engine.create_session()?;
     engine.generate_in_session(session, greedy_request(1))?;
     engine.take_candidate_tree_block_traces();
@@ -2423,7 +2429,7 @@ fn assert_composed_controlled_retry(
 ) -> anyhow::Result<()> {
     let root = retryable_composed_parent_package()?;
     let expected = clean_composed_second_turn(&root)?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let session = engine.create_session()?;
     engine.generate_in_session(session, greedy_request(1))?;
     engine.take_candidate_tree_block_traces();
@@ -2509,7 +2515,7 @@ fn assert_composed_controlled_retry(
 }
 
 fn clean_second_turn(root: &Path) -> anyhow::Result<(onnx_genai_engine::TokenIds, Vec<u32>)> {
-    let mut engine = Engine::from_dir(root, ort_config())?;
+    let mut engine = Engine::from_dir(root, fixture_config())?;
     let session = engine.create_session()?;
     engine.generate_in_session(session, greedy_request(1))?;
     engine.take_candidate_tree_block_traces();
@@ -2523,7 +2529,7 @@ fn clean_second_turn(root: &Path) -> anyhow::Result<(onnx_genai_engine::TokenIds
 fn assert_controlled_retry(boundary: GenerationBoundary, cancellation: bool) -> anyhow::Result<()> {
     let root = parent_package(&[-1, -1, 0, 1, 2, 4], &[1, 4, 0, 0, 0, 0, 0])?;
     let expected = clean_second_turn(&root)?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let session = engine.create_session()?;
     engine.generate_in_session(session, greedy_request(1))?;
     engine.take_candidate_tree_block_traces();
@@ -2598,7 +2604,7 @@ fn composed_faults_and_cancellation_restore_setup_branch_state_effects_and_outpu
 fn committed_outputs_are_ordered_exactly_once_and_callback_failure_is_delivery_only()
 -> anyhow::Result<()> {
     let root = parent_package(&[-1, -1, 0, 1, 2, 4], &[2, 0, 4, 0, 0, 0, 0])?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let result = engine.generate(greedy_request(3))?;
     assert_eq!(result.token_ids, vec![2, 4, 0]);
     let publications = engine.take_committed_workflow_publications();
@@ -2617,7 +2623,7 @@ fn committed_outputs_are_ordered_exactly_once_and_callback_failure_is_delivery_o
     assert_eq!(payload.to_vec_i64()?, vec![2, 4, 0]);
     assert_eq!(*finality, OutputFinality::Final);
 
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let session = engine.create_session()?;
     let mut delivered = Vec::new();
     let mut callback = |token: onnx_genai_engine::GenerateToken| -> anyhow::Result<()> {
@@ -2643,7 +2649,7 @@ fn committed_outputs_are_ordered_exactly_once_and_callback_failure_is_delivery_o
 #[test]
 fn revision_fixture_finalizes_after_committed_token_appends() -> anyhow::Result<()> {
     let root = ancestor_package()?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let result = engine.generate(sampling_request(17, 3))?;
     let publications = engine.take_committed_workflow_publications();
     assert_eq!(publications.len(), 2);
@@ -2688,7 +2694,7 @@ proptest! {
                 1,
             )
         }).expect("write provisional candidate-tree metadata");
-        let mut engine = Engine::from_dir(&root, ort_config())
+        let mut engine = Engine::from_dir(&root, fixture_config())
             .expect("revision-only candidate-tree workflow loads");
         let error = match engine.generate(greedy_request(max_new_tokens)) {
             Ok(_) => panic!("candidate-tree host cannot publish provisional revisions"),
@@ -2704,7 +2710,7 @@ proptest! {
 #[test]
 fn eos_context_fork_and_batching_preserve_candidate_tree_boundaries() -> anyhow::Result<()> {
     let root = parent_package(&[-1, -1, 0, 1, 2, 4], &[2, 0, 4, 0, 0, 0, 0])?;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let mut eos = greedy_request(5);
     eos.options.stop_on_eos = true;
     eos.options.eos_token_ids = vec![2];
@@ -2748,7 +2754,7 @@ fn prediction_time_limit_preserves_candidate_tree_committed_path_and_retry() -> 
             &root,
             &[(0, "zero\n"), (2, "two\n"), (3, "three\n"), (5, "five\n")],
         )?;
-        let mut engine = Engine::from_dir(&root, ort_config())?;
+        let mut engine = Engine::from_dir(&root, fixture_config())?;
         let mut request = greedy_request(20);
         request.options.max_prediction_time = Some(std::time::Duration::from_millis(50));
         let control = GenerationControl::new().with_checkpoint(|boundary| {
@@ -2811,14 +2817,14 @@ fn output_stops_commit_candidate_tree_prefix_state_and_retry_like_a_budgeted_ref
             assert!(!root.join("tokenizer.json").exists());
             let count = if text_stop { 1 } else { 2 };
             let base = greedy_request(count);
-            let mut probe = Engine::from_dir(&root, ort_config())?;
+            let mut probe = Engine::from_dir(&root, fixture_config())?;
             let prefix = probe.generate(base.clone())?.token_ids;
             drop(probe);
             assert_eq!(prefix.len(), count);
             if text_stop {
                 install_tool_protocol_tokenizer(&root, &[(u64::from(prefix[0]), "preENDtail")])?;
             }
-            let mut reference = Engine::from_dir(&root, ort_config())?;
+            let mut reference = Engine::from_dir(&root, fixture_config())?;
             let reference_session = reference.create_session()?;
             assert_eq!(
                 reference
@@ -2830,7 +2836,7 @@ fn output_stops_commit_candidate_tree_prefix_state_and_retry_like_a_budgeted_ref
             let expected = reference
                 .generate_in_session(reference_session, continuation.clone())?
                 .token_ids;
-            let mut engine = Engine::from_dir(&root, ort_config())?;
+            let mut engine = Engine::from_dir(&root, fixture_config())?;
             let session = engine.create_session()?;
             let mut request = greedy_request(20);
             request.options.stop_sequences = if text_stop {
@@ -2922,7 +2928,7 @@ fn output_stops_finalize_pending_utf8_and_roll_back_specialized_state() -> anyho
     use onnx_genai_engine::logits::StopSequence;
     let root = parent_package(&[-1, -1, 0, 1, 2, 4], &[1, 3, 0, 5, 0, 0, 2])?;
     let base = greedy_request(1);
-    let mut probe = Engine::from_dir(&root, ort_config())?;
+    let mut probe = Engine::from_dir(&root, fixture_config())?;
     let prefix = probe.generate(base.clone())?.token_ids;
     drop(probe);
     assert_eq!(prefix.len(), 1);
@@ -2931,7 +2937,7 @@ fn output_stops_finalize_pending_utf8_and_roll_back_specialized_state() -> anyho
     let mut tokenizer: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
     tokenizer["decoder"] = serde_json::json!({"type":"ByteFallback"});
     fs::write(path, serde_json::to_vec(&tokenizer)?)?;
-    let mut reference = Engine::from_dir(&root, ort_config())?;
+    let mut reference = Engine::from_dir(&root, fixture_config())?;
     let reference_session = reference.create_session()?;
     reference.generate_in_session(reference_session, base.clone())?;
     let mut continuation = base.clone();
@@ -2939,7 +2945,7 @@ fn output_stops_finalize_pending_utf8_and_roll_back_specialized_state() -> anyho
     let expected = reference
         .generate_in_session(reference_session, continuation.clone())?
         .token_ids;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let session = engine.create_session()?;
     let mut request = base.clone();
     request.options.stop_sequences = vec![StopSequence::Text("�".into())];
@@ -3007,12 +3013,12 @@ fn output_stops_finalize_pending_utf8_and_roll_back_specialized_state() -> anyho
 fn indentation_stops_preserve_real_specialized_prefix_state() -> anyhow::Result<()> {
     let root = parent_package(&[-1, -1, 0, 1, 2, 4], &[1, 3, 0, 5, 0, 0, 2])?;
     let base = greedy_request(3);
-    let mut probe = Engine::from_dir(&root, ort_config())?;
+    let mut probe = Engine::from_dir(&root, fixture_config())?;
     let prefix = probe.generate(base.clone())?.token_ids;
     drop(probe);
     assert_eq!(prefix.len(), 3);
     install_tool_protocol_tokenizer(&root, &[(u64::from(prefix[0]), "head\n bad")])?;
-    let mut reference = Engine::from_dir(&root, ort_config())?;
+    let mut reference = Engine::from_dir(&root, fixture_config())?;
     let reference_session = reference.create_session()?;
     assert_eq!(
         reference
@@ -3023,7 +3029,7 @@ fn indentation_stops_preserve_real_specialized_prefix_state() -> anyhow::Result<
     let expected = reference
         .generate_in_session(reference_session, base.clone())?
         .token_ids;
-    let mut engine = Engine::from_dir(&root, ort_config())?;
+    let mut engine = Engine::from_dir(&root, fixture_config())?;
     let session = engine.create_session()?;
     let mut request = base.clone();
     request.options.max_new_tokens = 20;
@@ -3084,7 +3090,7 @@ fn hosted_policy_masks_real_candidate_target_and_leave_rejected_proposals_out_of
     let root = hosted_policy_parent_package()?;
     install_tool_protocol_tokenizer(&root, &[(5, "world")])?;
     for greedy in [true, false] {
-        let mut engine = Engine::from_dir(&root, ort_config())?;
+        let mut engine = Engine::from_dir(&root, fixture_config())?;
         let mut request = if greedy {
             greedy_request(3)
         } else {
@@ -3170,7 +3176,7 @@ fn hosted_policy_candidate_budget_zero_one_and_manual_end_advance_only_accepted_
             if manual {
                 budget.control().request_end()?;
             }
-            let mut engine = Engine::from_dir(&root, ort_config())?;
+            let mut engine = Engine::from_dir(&root, fixture_config())?;
             let mut request = if greedy {
                 greedy_request(3)
             } else {
@@ -3242,7 +3248,7 @@ fn hosted_policy_candidate_utf8_budget_closes_only_after_complete_character_and_
             &root.join("tokenizer.json"),
         )?;
         let expected = oracle.generate(request.clone())?;
-        let mut engine = Engine::from_dir(&root, ort_config())?;
+        let mut engine = Engine::from_dir(&root, fixture_config())?;
         let result = engine.generate(request)?;
         assert_eq!(result.token_ids, expected.token_ids);
         assert_eq!(result.token_ids.as_slice(), [0, 1, 2, 3]);
@@ -3292,7 +3298,7 @@ fn hosted_policy_candidate_live_end_after_real_target_and_cancel_before_selectio
         let cancellation = generation.clone();
         let seen = Arc::new(AtomicBool::new(false));
         let observed = seen.clone();
-        let mut config = ort_config();
+        let mut config = fixture_config();
         config.workflow_selection_test_gate =
             Some(WorkflowSelectionTestGate::new(move |step, actual| {
                 if step == 0 && !observed.swap(true, Ordering::AcqRel) {

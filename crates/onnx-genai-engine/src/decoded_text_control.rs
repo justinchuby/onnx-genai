@@ -36,8 +36,8 @@ pub(crate) fn probe() -> Arc<dyn Fn() -> bool + Send + Sync> {
 pub fn decoded_text_resource_limit(error: &anyhow::Error) -> bool {
     error.chain().any(|source| {
         source.is::<crate::contextual_decoder::DecoderResourceExceeded>()
+            || source.is::<crate::response_template::ResponseBufferExceeded>()
             || source.is::<crate::contextual_decoder::DecoderHistoryResourceExceeded>()
-            || source.is::<crate::regex_program::ImportAllocationError>()
             || source.is::<crate::regex_program::ProgramPolicyExceeded>()
             || source.is::<crate::contextual_search::SearchResourceExceeded>()
             || source.is::<crate::response_constraint::FrontierResourceExceeded>()
@@ -55,6 +55,7 @@ pub fn decoded_text_resource_limit(error: &anyhow::Error) -> bool {
                 Some(
                     fancy_regex::budget::BudgetError::WorkExceeded { .. }
                         | fancy_regex::budget::BudgetError::AllocationExceeded { .. }
+                        | fancy_regex::budget::BudgetError::LiveCapacityExceeded { .. }
                         | fancy_regex::budget::BudgetError::ProgramSizeExceeded { .. }
                         | fancy_regex::budget::BudgetError::SizeOverflow
                         | fancy_regex::budget::BudgetError::AdmissionRejected(_)
@@ -81,6 +82,34 @@ pub(crate) fn classify(error: anyhow::Error) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_workspace_causes_remain_retryable_through_direct_and_boxed_boundaries() {
+        for boxed in [false, true] {
+            let source = fancy_regex::Error::Budget(
+                fancy_regex::budget::BudgetError::LiveCapacityExceeded {
+                    requested: 257,
+                    remaining: 16,
+                },
+            );
+            let error = if boxed {
+                anyhow::Error::from_boxed(Box::new(source))
+            } else {
+                anyhow::Error::new(source)
+            }
+            .context("response_template shared matcher workspace");
+            assert!(decoded_text_resource_limit(&error));
+            assert!(!classify(error).is::<GenerationCancelled>());
+            let cancelled = fancy_regex::Error::Budget(fancy_regex::budget::BudgetError::Cancelled);
+            let error = if boxed {
+                anyhow::Error::from_boxed(Box::new(cancelled))
+            } else {
+                anyhow::Error::new(cancelled)
+            }
+            .context("response_template shared matcher cancellation");
+            assert!(!decoded_text_resource_limit(&error));
+            assert!(classify(error).is::<GenerationCancelled>());
+        }
+    }
     #[test]
     fn direct_and_boxed_matcher_causes_keep_resource_and_cancel_classification() {
         for boxed in [false, true] {
@@ -167,5 +196,152 @@ mod tests {
             assert!(!probe()());
         }
         assert!(probe()());
+    }
+}
+
+/// Text size and local decoder safeguards used by generation and realtime.
+/// Bytes, tokens and native regex fuel are separate. These are coarse guards,
+/// not aggregate request CPU or process RSS guarantees, and add no llama.cpp wire fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextResources {
+    pub output_bytes: std::num::NonZeroUsize,
+    /// Capacity guard for major decoder stages and local regex scratch,
+    /// not the sum of every allocation made during a request.
+    pub decoder_workspace_bytes: Option<std::num::NonZeroUsize>,
+    /// Approximate compiled size of one regex, not borrowed-memory credits.
+    pub decoder_program_bytes: Option<std::num::NonZeroUsize>,
+    /// Native regex-operation fuel, independent of output language and other VM units.
+    pub decoder_work_units: Option<std::num::NonZeroU64>,
+}
+pub(crate) const DEFAULT_DECODER_PROGRAM_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const DEFAULT_DECODER_WORK: u64 = 256 * 1024 * 1024;
+impl Default for TextResources {
+    fn default() -> Self {
+        Self {
+            output_bytes: std::num::NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
+            decoder_workspace_bytes: None,
+            decoder_program_bytes: None,
+            decoder_work_units: None,
+        }
+    }
+}
+impl TextResources {
+    pub(crate) fn workspace_bytes(self) -> anyhow::Result<usize> {
+        use anyhow::Context;
+        self.decoder_workspace_bytes.map_or_else(
+            || self.output_bytes.get().checked_mul(8).context(
+                "default decoder workspace policy overflows; reduce max_constraint_bytes or supply max_decoder_workspace_bytes"),
+            |bytes| Ok(bytes.get()),
+        )
+    }
+    pub(crate) fn program_bytes(self) -> usize {
+        self.decoder_program_bytes
+            .map_or(DEFAULT_DECODER_PROGRAM_BYTES, std::num::NonZeroUsize::get)
+    }
+    pub(crate) fn work_units(self) -> u64 {
+        self.decoder_work_units
+            .map_or(DEFAULT_DECODER_WORK, std::num::NonZeroU64::get)
+    }
+    pub(crate) fn options(self) -> crate::GenerateOptions {
+        crate::GenerateOptions {
+            max_constraint_bytes: self.output_bytes.get(),
+            max_decoder_workspace_bytes: self
+                .decoder_workspace_bytes
+                .map(std::num::NonZeroUsize::get),
+            max_decoder_program_bytes: self.decoder_program_bytes.map(std::num::NonZeroUsize::get),
+            max_decoder_work_units: self.decoder_work_units.map(std::num::NonZeroU64::get),
+            ..Default::default()
+        }
+    }
+}
+impl crate::GenerateOptions {
+    pub fn text_resources(&self) -> anyhow::Result<TextResources> {
+        use anyhow::Context;
+        let capacity = |value, field| {
+            std::num::NonZeroUsize::new(value).with_context(|| format!(
+            "{field} must be positive; supply a funded text-resource capacity before response/constraint preparation"))
+        };
+        Ok(TextResources {
+            output_bytes: capacity(self.max_constraint_bytes, "max_constraint_bytes")?,
+            decoder_workspace_bytes: self.max_decoder_workspace_bytes.map(|value| capacity(value, "max_decoder_workspace_bytes")).transpose()?,
+            decoder_program_bytes: self.max_decoder_program_bytes.map(|value| capacity(value, "max_decoder_program_bytes")).transpose()?,
+            decoder_work_units: self.max_decoder_work_units.map(|value| std::num::NonZeroU64::new(value).context("max_decoder_work_units must be positive; configure a positive native regex-operation fuel limit")).transpose()?,
+        })
+    }
+}
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+    #[test]
+    fn text_limits_preserve_defaults_and_keep_native_regex_fuel_local() -> anyhow::Result<()> {
+        let defaults = crate::GenerateOptions::default().text_resources()?;
+        assert_eq!(defaults, TextResources::default());
+        assert_eq!(defaults.workspace_bytes()?, 32 * 1024 * 1024);
+        assert_eq!(defaults.program_bytes(), 32 * 1024 * 1024);
+        assert_eq!(defaults.work_units(), 256 * 1024 * 1024);
+        let options = crate::GenerateOptions {
+            max_constraint_bytes: 37,
+            max_decoder_workspace_bytes: Some(113),
+            max_decoder_program_bytes: Some(257),
+            max_decoder_work_units: Some(509),
+            ..Default::default()
+        };
+        let resources = options.text_resources()?;
+        assert_eq!(resources.output_bytes.get(), 37);
+        assert_eq!(resources.workspace_bytes()?, 113);
+        assert_eq!(resources.program_bytes(), 257);
+        assert_eq!(resources.work_units(), 509);
+        let restored = resources.options();
+        assert_eq!(restored.max_constraint_bytes, options.max_constraint_bytes);
+        assert_eq!(
+            restored.max_decoder_workspace_bytes,
+            options.max_decoder_workspace_bytes
+        );
+        assert_eq!(
+            restored.max_decoder_program_bytes,
+            options.max_decoder_program_bytes
+        );
+        assert_eq!(
+            restored.max_decoder_work_units,
+            options.max_decoder_work_units
+        );
+        Ok(())
+    }
+    #[test]
+    fn invalid_zero_resource_fields_name_the_actual_capacity_before_preparation() {
+        for (field, options) in [
+            (
+                "max_constraint_bytes",
+                crate::GenerateOptions {
+                    max_constraint_bytes: 0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "max_decoder_workspace_bytes",
+                crate::GenerateOptions {
+                    max_decoder_workspace_bytes: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "max_decoder_program_bytes",
+                crate::GenerateOptions {
+                    max_decoder_program_bytes: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "max_decoder_work_units",
+                crate::GenerateOptions {
+                    max_decoder_work_units: Some(0),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let error = options.text_resources().unwrap_err();
+            assert!(format!("{error:#}").contains(field));
+            assert!(format!("{error:#}").contains("positive"));
+        }
     }
 }

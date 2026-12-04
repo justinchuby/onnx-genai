@@ -7,7 +7,10 @@ use std::{num::NonZeroUsize, sync::Arc};
 
 pub(crate) enum ProjectionKind {
     Plain,
-    Declared(Arc<ResponseTemplate>),
+    Declared(
+        Arc<ResponseTemplate>,
+        Option<Arc<crate::text_execution::PreparedTextExecution>>,
+    ),
 }
 
 impl ProjectionKind {
@@ -25,9 +28,12 @@ impl ProjectionKind {
                     limit,
                 }))
             }
-            Self::Declared(template) => {
-                template.require_constraint_boundaries()?;
+            Self::Declared(template, matcher) => {
+                if matcher.is_none() {
+                    template.require_constraint_boundaries()?;
+                }
                 Ok(TextProjection::Declared(Box::new(ResponseParser::new(
+                    matcher.clone(),
                     template.clone(),
                     prefix,
                     PrefixOutput::Include,

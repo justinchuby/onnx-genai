@@ -290,7 +290,8 @@ fn native_token_history_matching_managed_domain_funds_exactly_one_owner_and_alia
     );
     let before = memory.used(Tier::Host);
     let physical = manager.process_used(Tier::Host);
-    let history = engine.admit_native_token_history(&[1, 2], &[3])?;
+    let history =
+        engine.admit_native_token_history(engine.processor_allocation_scope()?, &[1, 2], &[3])?;
     assert_eq!(history.as_slice(), [1, 2, 3]);
     assert_eq!(memory.used(Tier::Host) - before, 12);
     assert_eq!(manager.process_used(Tier::Host) - physical, 12);
@@ -350,7 +351,8 @@ fn native_token_history_foreign_allocator_uses_own_shared_process_capacity() -> 
     let local = manager.process_used(Tier::Host);
     let other = foreign.process_used(Tier::Host);
     manager.set_process_limit(Tier::Host, local + 11)?;
-    let denied = engine.admit_native_token_history(&[1, 2], &[3]);
+    let denied =
+        engine.admit_native_token_history(engine.processor_allocation_scope()?, &[1, 2], &[3]);
     assert!(
         denied.is_err(),
         "the owning process quota must deny before allocation"
@@ -359,7 +361,8 @@ fn native_token_history_foreign_allocator_uses_own_shared_process_capacity() -> 
     assert_eq!(manager.process_used(Tier::Host), local);
     assert_eq!(foreign.process_used(Tier::Host), other);
     manager.set_process_limit(Tier::Host, local + 12)?;
-    let history = engine.admit_native_token_history(&[1, 2], &[3])?;
+    let history =
+        engine.admit_native_token_history(engine.processor_allocation_scope()?, &[1, 2], &[3])?;
     assert_eq!(history.as_slice(), [1, 2, 3]);
     assert_eq!(memory.used(Tier::Host) - before, 12);
     assert_eq!(manager.process_used(Tier::Host), local + 12);

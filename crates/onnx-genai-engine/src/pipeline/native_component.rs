@@ -220,10 +220,7 @@ fn native_tensor_to_value_inner(
     component: &str,
     port: &str,
     tensor: Tensor,
-    publication: Option<(
-        crate::native_file_publication::NativeFileReadLease,
-        &crate::ProcessorAllocationScope,
-    )>,
+    publication: Option<crate::native_file_publication::NativeFileReadLease>,
 ) -> anyhow::Result<Value> {
     let tensor = onnx_runtime_session::PendingHostTensor::new(tensor);
     anyhow::ensure!(
@@ -269,22 +266,10 @@ fn native_tensor_to_value_inner(
     match publication {
         None => unsafe { Value::from_external_memory_with_owner(pointer, bytes, &shape, dtype, &memory, Box::new(tensor.publish())) }
             .with_context(|| format!("retain Native component '{component}' output '{port}' with its original Host allocation owner")),
-        Some((publication, scope)) => {
-            type Imported = crate::native_file_publication::NativeFilePayload<Tensor>;
-            let final_bytes = crate::native_file_publication::arc_allocation_bytes::<Imported>()?;
-            // Box-to-Arc conversion temporarily owns both real allocations.
-            let peak = final_bytes.checked_add(u64::try_from(std::mem::size_of::<Imported>())?)
-                .context("Native imported cache owner conversion peak overflows")?;
-            let payload = Imported::new(tensor.publish(), Some(publication));
-            let mut admission = scope.reserve_external(peak, crate::ProcessorAllocationRole::SemanticState)
-                .context("admit imported Native cache backing-owner metadata before Box/Arc conversion; release Host/process headroom")?;
-            let value = unsafe { Value::from_external_memory_with_owner(pointer, bytes, &shape, dtype, &memory, Box::new(payload)) }
-                .with_context(|| format!("retain imported Native component '{component}' output '{port}' with its original pending file owner"))?;
-            admission.shrink_to(final_bytes);
-            // with_owner preserves this metadata owner after the actual external
-            // backing's Arc is destroyed, including across no-copy Value aliases.
-            // ORT view/alias bookkeeping remains the explicit opaque boundary.
-            Ok(value.with_owner(Arc::new(admission))?)
+        Some(publication) => {
+            let payload = crate::native_file_publication::NativeFilePayload::new(tensor.publish(), Some(publication));
+            unsafe { Value::from_external_memory_with_owner(pointer, bytes, &shape, dtype, &memory, Box::new(payload)) }
+                .with_context(|| format!("retain imported Native component '{component}' output '{port}' with its original pending file owner"))
         }
     }
 }
@@ -1617,12 +1602,7 @@ impl NativeProposerGraph {
         let tensor = allocator.fill(ir_dtype_from_ort(dtype), shape, |bytes| {
             reader.read_exact(bytes).map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
         }).context("read the exact Native Eagle cache tensor through its original governed Host allocator; restore an intact frame or release Host headroom")?;
-        native_tensor_to_value_inner(
-            "eagle_head",
-            "portable_cache",
-            tensor,
-            Some((publication, &scope)),
-        )
+        native_tensor_to_value_inner("eagle_head", "portable_cache", tensor, Some(publication))
     }
 }
 

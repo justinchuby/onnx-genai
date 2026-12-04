@@ -2397,6 +2397,11 @@ pub(crate) enum GenerationExecutionCoverage {
 /// host that owned the loop instead would be a second runtime, which is exactly
 /// what this replaces.
 pub(crate) trait WorkflowNodeHost {
+    /// Read the actual selection records while its semantic turn is still open.
+    fn logprobs(&self) -> Option<Vec<crate::TokenLogprob>> {
+        None
+    }
+
     /// Contracts this host implements.
     ///
     /// Declared rather than discovered so the interpreter can hand a node to
@@ -2513,6 +2518,10 @@ struct ControlledWorkflowHost<'a, 'b> {
 }
 
 impl WorkflowNodeHost for ControlledWorkflowHost<'_, '_> {
+    fn logprobs(&self) -> Option<Vec<crate::TokenLogprob>> {
+        self.inner.as_deref().and_then(WorkflowNodeHost::logprobs)
+    }
+
     fn generation_execution_coverage(&self) -> GenerationExecutionCoverage {
         self.inner.as_deref().map_or(
             GenerationExecutionCoverage::Unknown,

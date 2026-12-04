@@ -368,6 +368,8 @@ mod tests {
     #[test]
     fn generation_result_reports_indentation_limit() {
         let result = GenerateResult::from(RustGenerateResult {
+            channels: None,
+            channel_fragments: Default::default(),
             timings: None,
             text: onnx_genai_engine::Utf8Text::empty(),
             preserved_tokens: Default::default(),

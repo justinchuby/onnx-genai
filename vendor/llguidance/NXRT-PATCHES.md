@@ -89,3 +89,34 @@ sparse holes and input-only IDs cannot witness generated continuations, while
 actual empty tokens and valid members of mixed numeric ranges retain identity.
 This is a narrow compile-boundary operation; it does not solve unrestricted
 global grammar satisfiability or change upstream TokEnv's membership-free trait.
+
+### Opt-in independent JSON roots in one catalog
+
+`TopLevelGrammar::compile_with_empty_json_roots` and the corresponding factory
+entry point compile independent named parameter documents on one builder. Each
+document retains its own references and options. Backend-proven empty JSON
+roots remain genuinely empty nonterminals; they never receive epsilon or dummy
+argument values. Linked finite-production analysis distinguishes optional false
+references from required false references, including recursive definitions.
+
+The default compiler retains its existing errors. The opt-in path reports
+`GrammarRootStatus::NoInstances` only for proven empty roots; invalid schemas,
+unsupported features, key-policy failures, resource errors and panics still fail
+the catalog. `Compiled` is not a general satisfiability proof. Symbols and lexer
+fuel are cumulative across roots, but these limits do not account for every
+compiler allocation, graph edge or CPU operation and do not establish whole-Host
+or RSS accounting. Consumers must retain their own actual request authority.
+
+The public registry regressions cover document-local references, duplicate IDs
+across documents, empty roots, optional/required false references, recursion,
+malformed later roots, cumulative symbol fuel and unchanged default rejection.
+
+The factory convenience entry preserves the caller's `TopLevelGrammar.max_tokens`
+using the existing parser token limit. The low-level Internal grammar contains
+compiled language only; callers using that lower-level API must carry outer
+generation policy separately. A registry test compares masks, token consumption
+and stop reasons against ordinary serialized creation at limits zero, one and two.
+
+The opt-in catalog API is proposed upstream in
+[llguidance #469](https://github.com/guidance-ai/llguidance/pull/469), a draft
+stacked on the existing typed-error and root-key-policy contributions #460/#461.

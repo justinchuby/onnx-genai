@@ -47,10 +47,11 @@ impl PreparedPublicationDecoder {
         tokenizer: &Tokenizer,
         options: &crate::GenerateOptions,
         scope: &ProcessorAllocationScope,
+        execution: Option<Arc<crate::text_execution::PreparedTextExecution>>,
     ) -> anyhow::Result<Option<Arc<Self>>> {
-        if let Some(contextual) =
-            crate::contextual_decoder::ContextualDecoderPlan::prepare(tokenizer, options, scope)?
-        {
+        if let Some(contextual) = crate::contextual_decoder::ContextualDecoderPlan::prepare(
+            tokenizer, options, scope, execution,
+        )? {
             // Structural fusion is proved by the canonical stage plan. Each
             // Regex stage shares that plan's immutable compiler authority;
             // non-fused chains retain their full string-list terminal codec.
@@ -60,7 +61,6 @@ impl PreparedPublicationDecoder {
                     tokenizer,
                     crate::tokenization::SpecialTokenHandling::Preserve,
                     &contextual,
-                    scope,
                 )?
                 .context("proved contextual streaming shape did not resolve a byte contract")?;
                 let contract = Arc::new(contract);
@@ -102,6 +102,14 @@ impl PreparedPublicationDecoder {
             scope: scope.clone(),
         })))
     }
+    pub(crate) fn text_execution(
+        &self,
+    ) -> Option<&Arc<crate::text_execution::PreparedTextExecution>> {
+        self.catalogue
+            .contextual
+            .as_ref()
+            .and_then(|plan| plan.text_execution())
+    }
     pub(crate) fn allocation_scope(&self) -> &ProcessorAllocationScope {
         &self.scope
     }
@@ -109,7 +117,7 @@ impl PreparedPublicationDecoder {
         if let Some(plan) = self.contextual() {
             crate::byte_stream::StreamWork::with_matcher_budget(
                 usize::try_from(plan.limits().work).unwrap_or(usize::MAX),
-                plan.operation_budget(crate::decoded_text_control::probe(), &self.scope),
+                plan.operation_budget(crate::decoded_text_control::probe()),
             )
         } else {
             crate::byte_stream::StreamWork::new(self.limit.get().saturating_mul(64).max(4096))
@@ -225,6 +233,7 @@ impl PreparedPublicationDecoder {
                 ..Default::default()
             },
             scope,
+            None,
         )
     }
 }
@@ -288,7 +297,7 @@ mod tests {
             max_constraint_bytes: 32,
             ..Default::default()
         };
-        let prepared = PreparedPublicationDecoder::prepare(&tokenizer, &options, &scope)?
+        let prepared = PreparedPublicationDecoder::prepare(&tokenizer, &options, &scope, None)?
             .context("literal fixture needs owned preparation")?;
         let baseline = manager.process_used(Tier::Host);
         let pressure = scope.allocate::<u8>(
@@ -334,7 +343,8 @@ mod tests {
             max_constraint_bytes: 32,
             ..Default::default()
         };
-        let prepared = PreparedPublicationDecoder::prepare(&tokenizer, &options, &scope)?.unwrap();
+        let prepared =
+            PreparedPublicationDecoder::prepare(&tokenizer, &options, &scope, None)?.unwrap();
         let before = scope.memory_governor().used(Tier::Host);
         let other = self::tokenizer()?;
         assert!(
@@ -388,7 +398,7 @@ mod tests {
             max_constraint_bytes: 0,
             ..Default::default()
         };
-        let error = PreparedPublicationDecoder::prepare(&tokenizer, &options, &scope)
+        let error = PreparedPublicationDecoder::prepare(&tokenizer, &options, &scope, None)
             .err()
             .context("zero literal decoder budget must be rejected deterministically")?;
         assert!(
@@ -467,6 +477,7 @@ mod selected_clock_tests {
                     ..Default::default()
                 },
                 &scope,
+                None,
             )?
             .unwrap();
             let before = scope.memory_governor().used(Tier::Host);

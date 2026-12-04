@@ -394,7 +394,6 @@ pub(crate) trait GenerationCore: WorkflowNodeHost {
     /// Prompt tokens served from an already-populated cache.
     fn prefix_cache_hit_len(&self) -> usize;
     /// Per-token logprobs, when the request asked for them.
-    fn logprobs(&self) -> Option<Vec<crate::config::TokenLogprob>>;
     fn has_probability_reporting(&self) -> bool;
     fn publication_preparation(
         &self,
@@ -624,6 +623,10 @@ fn bool_row(value: bool) -> anyhow::Result<Value> {
 }
 
 impl<B: DecodeLoopBackend + ?Sized> WorkflowNodeHost for GenerationNodeHost<'_, '_, B> {
+    fn logprobs(&self) -> Option<Vec<crate::config::TokenLogprob>> {
+        self.state.logprobs.clone()
+    }
+
     fn generation_execution_coverage(&self) -> super::workflow::GenerationExecutionCoverage {
         super::workflow::GenerationExecutionCoverage::ExecutionSide
     }
@@ -733,9 +736,6 @@ impl<B: DecodeLoopBackend + ?Sized> GenerationCore for GenerationNodeHost<'_, '_
         self.state.prefix_cache_hit_len
     }
 
-    fn logprobs(&self) -> Option<Vec<crate::config::TokenLogprob>> {
-        self.state.logprobs.clone()
-    }
     fn has_probability_reporting(&self) -> bool {
         self.state.logprobs.is_some()
     }
@@ -826,6 +826,7 @@ impl GenerationOutputObserver {
         tokenizer: Option<&Tokenizer>,
         mode: OutputObservationMode,
         scope: crate::ProcessorAllocationScope,
+        text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
     ) -> anyhow::Result<Option<Self>> {
         use crate::logits::{ProcessorChain, StopSequence};
         let text_budget = GenerationOutputTextBudget::for_controls(options);
@@ -845,18 +846,15 @@ impl GenerationOutputObserver {
             "text stops, indentation and prediction time limits require the package tokenizer; declare one before requesting these controls"
         );
         let mut chain = ProcessorChain::new(scope.clone());
+        chain.bind_text_execution(text_execution.clone())?;
         crate::processors::append_output_observers(&mut chain, options);
         let decoder = if needs_text {
             let tokenizer = tokenizer.context("text publication requires the package tokenizer")?;
             let prepared = crate::publication_decoder::PreparedPublicationDecoder::prepare(
                 tokenizer,
-                &crate::GenerateOptions {
-                    // Retain the actual request clock and declared decoder
-                    // policy. Only this observer's historical raw byte guard differs.
-                    max_constraint_bytes: crate::tokenization::DEFAULT_STREAM_BYTE_LIMIT,
-                    ..options.clone()
-                },
+                options,
                 &scope,
+                text_execution.clone(),
             )
             .map_err(crate::ProcessorConfigurationError::classify)?;
             let mut decoder = crate::tokenization::TokenTextDecoder::with_preserved_tokens(
@@ -1102,6 +1100,8 @@ pub struct CommittedOutputDeliveryError {
 /// runtime contracts; a package that declares none — one whose sampler and
 /// termination predicate are ONNX components — passes `None` and the same
 /// interpreter runs every step from its artifact.
+// Keep callback borrows independent of the request and prepared execution state.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_declared_generation(
     runtime: &WorkflowRuntime,
     tokenizer: Option<&Tokenizer>,
@@ -1110,6 +1110,7 @@ pub(crate) fn run_declared_generation(
     staged_output_observer: Option<&mut ToolCallStagedOutputObserver>,
     mut callback: Option<&mut GenerateTokenCallback<'_>>,
     scope: crate::ProcessorAllocationScope,
+    text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
 ) -> anyhow::Result<GenerateResult> {
     if core.is_none() {
         let hostable = !super::token_policy::declared_policies(runtime.workflow_spec())?.is_empty();
@@ -1119,8 +1120,21 @@ pub(crate) fn run_declared_generation(
             crate::RuntimeSamplingUnavailableReason::GraphOwnedSampler,
         )?;
         if hostable {
+            let text_execution = text_execution.or_else(|| {
+                request
+                    .request
+                    .options
+                    .response_projection
+                    .as_ref()
+                    .and_then(|projection| projection.prepared())
+                    .cloned()
+            });
             let prepared = super::token_policy::prepare_interpreted_generation(
-                runtime, tokenizer, request, scope,
+                runtime,
+                tokenizer,
+                request,
+                scope,
+                text_execution,
             )?;
             return super::token_policy::run_prepared_interpreted_generation(
                 runtime,
@@ -1161,8 +1175,9 @@ pub(crate) fn run_declared_generation(
         .map(crate::contextual_decoder::ContextualDecoderPlan::required)
         .transpose()?
         .unwrap_or(false);
-    let output_options = (request.request.options.minimum_indent > 0 || contextual)
-        .then(|| request.request.options.clone());
+    let output_options =
+        (request.request.options.minimum_indent > 0 || contextual || text_execution.is_some())
+            .then(|| request.request.options.clone());
     let preserved_tokens = request.request.options.effective_preserved_tokens();
     let output = if core.is_none() {
         GenerationOutputObserver::new(
@@ -1170,6 +1185,7 @@ pub(crate) fn run_declared_generation(
             tokenizer,
             OutputObservationMode::GenericLoop,
             scope.clone(),
+            text_execution.clone(),
         )?
         .map(|output| (output, request.request.options.clone()))
     } else {
@@ -1193,11 +1209,14 @@ pub(crate) fn run_declared_generation(
             tokenizer,
             &request.request.options,
             &scope,
+            text_execution.clone(),
         )?;
     }
     let prepare_probability_text = core
         .as_deref()
         .is_some_and(GenerationCore::has_probability_reporting);
+    let publication_options = request.request.options.clone();
+    let project_channels = publication_options.response_projection.is_some();
     let mut plan = WorkflowExecutionPlan::new_hosted(runtime, request, hosted)?;
     plan.ensure_single_stream_generation()?;
     let output_name = runtime
@@ -1210,6 +1229,9 @@ pub(crate) fn run_declared_generation(
     let mut prepared_token_ids = None;
     let mut prepared_text = None;
     let mut prepared_fragments = None;
+    let mut prepared_channels = None;
+    let mut prepared_channel_fragments = crate::ChannelTextFragments::default();
+    let mut prepared_logprobs = None;
     let replay_callbacks =
         callback.is_some() && !core.as_deref().is_some_and(GenerationCore::streams_tokens);
     let (outputs, host_stop_reason) = {
@@ -1267,7 +1289,7 @@ pub(crate) fn run_declared_generation(
                     },
                     None => crate::Utf8Text::empty(),
                 });
-                if replay_callbacks || prepare_probability_text {
+                if replay_callbacks || prepare_probability_text || project_channels {
                     prepared_fragments = Some(crate::canonical_decode_bound::fragments(
                         tokenizer,
                         tokens.clone(),
@@ -1277,6 +1299,15 @@ pub(crate) fn run_declared_generation(
                             prepared: prepared_publication.as_ref(),
                         },
                     )?);
+                }
+                let records=host.and_then(WorkflowNodeHost::logprobs);
+                anyhow::ensure!(!prepare_probability_text || records.is_some(),"probability reporting lost its request's numeric records before semantic commit; retain the actual selection host");
+                prepared_logprobs=records.map(|entries|crate::GenerationLogprobs::prepare(entries,prepared_fragments.clone().unwrap_or_default(),&tokens)).transpose()?;
+                if project_channels {
+                    (prepared_channels,prepared_channel_fragments)=crate::text_publication::project_result(
+                        &publication_options,tokens.len(),
+                        prepared_fragments.as_ref().context("declared response requires admitted token-aligned raw fragments before commit")?,
+                        prepared_text.as_ref().context("declared response requires admitted canonical raw text before commit")?.as_str(),&scope)?;
                 }
                 prepared_token_ids = Some(tokens);
                 Ok(())
@@ -1329,17 +1360,7 @@ pub(crate) fn run_declared_generation(
 
     // A core that scored each token already delivered it. Replaying the stream
     // here would double every token a server streamed.
-    let logprobs = core
-        .as_deref()
-        .and_then(GenerationCore::logprobs)
-        .map(|entries| {
-            crate::GenerationLogprobs::prepare(
-                entries,
-                prepared_fragments.clone().unwrap_or_default(),
-                &token_ids,
-            )
-        })
-        .transpose()?;
+    let logprobs = prepared_logprobs;
     let already_streamed = core.as_deref().is_some_and(GenerationCore::streams_tokens);
     if let (Some(callback), false) = (callback.as_mut(), already_streamed) {
         let pieces=prepared_fragments.as_ref().context("generation callback replay was not prepared before semantic commit; stage fragment owners in the retained-turn precommit boundary")?;
@@ -1347,6 +1368,7 @@ pub(crate) fn run_declared_generation(
             token_ids.iter().copied().zip(pieces.iter()).enumerate()
         {
             callback(crate::config::GenerateToken {
+                channels: prepared_channel_fragments.get(index).cloned(),
                 timings: None,
                 logprob: logprobs
                     .as_ref()
@@ -1366,6 +1388,8 @@ pub(crate) fn run_declared_generation(
     }
 
     Ok(GenerateResult {
+        channels: prepared_channels,
+        channel_fragments: prepared_channel_fragments,
         timings: core.as_deref().and_then(GenerationCore::timings),
         retained_cache_tokens: 0,
         text_fragments: prepared_fragments.unwrap_or_default(),
@@ -1531,6 +1555,7 @@ pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend
                 None,
                 callback,
                 allocation_scope,
+                request.chain.text_execution().cloned(),
             )
         }
         None => {
@@ -1543,6 +1568,7 @@ pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend
                 None,
                 None,
                 allocation_scope,
+                request.chain.text_execution().cloned(),
             )
         }
     }
@@ -2034,6 +2060,7 @@ mod publication_clock_tests {
             Some(&tokenizer),
             OutputObservationMode::GenericLoop,
             scope,
+            None,
         )?
         .unwrap();
         let ids: Vec<_> = (0..options.max_new_tokens)

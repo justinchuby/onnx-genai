@@ -20,7 +20,7 @@ pub mod decision;
 pub(crate) mod decode;
 pub(crate) mod decode_loop;
 mod decoded_text_control;
-pub use decoded_text_control::decoded_text_resource_limit;
+pub use decoded_text_control::{TextResources, decoded_text_resource_limit};
 pub mod embedding;
 pub mod engine;
 pub use engine::{GgufImportPolicy, ImportedKvStorage, PreparedModel};
@@ -44,14 +44,20 @@ pub mod processor_workspace;
 mod state_identity;
 pub use logits::PreparedProcessorChain;
 mod canonical_decode_bound;
+#[cfg(test)]
+mod channel_delivery_tests;
 pub use canonical_decode_bound::TokenTextFragments;
 mod generation_probabilities;
 pub use generation_probabilities::GenerationLogprobs;
 mod generation_payload;
+mod response_channels;
+pub use response_channels::{ChannelTextFragments, ResponseChannels};
 #[cfg(feature = "native-backend")]
 mod native_file_publication;
+
 mod processor_history;
 mod publication_decoder;
+mod text_publication;
 pub use generation_payload::{
     OwnedBytes, OwnedBytesBuilder, PreparedBytesAppend, PreparedTextAppend, PreparedTokenAppend,
     TokenIds, TokenIdsBuilder, TokenIdsIntoIter, Utf8Text, Utf8TextBuilder,
@@ -87,8 +93,10 @@ pub mod sampling;
 pub(crate) mod session;
 pub mod speculative;
 mod task_inputs;
+pub mod text_execution;
 mod text_projection;
 pub mod tokenization;
+mod tool_catalog;
 pub mod transcription;
 
 #[cfg(feature = "native-backend")]
@@ -117,20 +125,20 @@ pub use engine::{
     EngineDecodeBackend, EngineGovernorError, EngineResourceGovernor, FinishReason,
     GenerateConstraint, GenerateOptions, GeneratePrompt, GenerateRequest, GenerateResult,
     GenerateToken, GenerateTokenCallback, GenerationBudgetCap, GenerationTimings,
-    GrammarActivation, GrammarCollation, GrammarTrigger, KvConnectorBackend, KvConnectorConfig,
-    LayerWeightBytes, LimitParseError, LogprobSource, MemoryPolicyApplication, MemoryStrategy,
-    MemoryStrategyDecision, MemoryStrategyPlan, MirostatConfig, MirostatVersion, MtpCacheScope,
-    MtpConfig, MtpHiddenLayout, MtpWeightSource, NativeCpuEngineWorkerFactory, NgramDraftWidth,
-    NgramKeyWidth, NgramMapConfig, NgramMapKind, NgramMapMinHits, NgramModConfig,
+    GrammarActivation, GrammarCollation, GrammarSpelling, GrammarTrigger, KvConnectorBackend,
+    KvConnectorConfig, LayerWeightBytes, LimitParseError, LogprobSource, MemoryPolicyApplication,
+    MemoryStrategy, MemoryStrategyDecision, MemoryStrategyPlan, MirostatConfig, MirostatVersion,
+    MtpCacheScope, MtpConfig, MtpHiddenLayout, MtpWeightSource, NativeCpuEngineWorkerFactory,
+    NgramDraftWidth, NgramKeyWidth, NgramMapConfig, NgramMapKind, NgramMapMinHits, NgramModConfig,
     NgramModMatchWidth, NgramModMaximumDraft, NgramModMinimumDraft, NgramSimpleConfig,
     OrtEngineWorkerFactory, OrtSessionWorkerLoadError, PackageExecutionError, PrefillRequest,
     PrefillResult, PrioritizedGenerateRequest, PrioritizedGenerateResult, RewindTokenCount,
     RuntimeSamplingUnavailableReason, SamplerSequence, SamplerStage, SamplingOverrides,
     ScheduledGenerateArrival, SessionCheckpoint, SessionForkError, SessionForkParticipant,
     SessionForkParticipantKind, SessionForkPlan, SessionId, SessionPosition, SessionPrefillCarry,
-    SpeculativeMode, TokenLogprob, ToolCallPolicy, TopLogprobs, WeightAccessPattern,
-    WeightPlacementReport, XtcConfig, package_execution_error, parse_device_policy,
-    parse_resource_limit, resolve_device_vram_limit_bytes,
+    SessionPromptMode, SpeculativeMode, TokenLogprob, ToolCallPolicy, TopLogprobs,
+    WeightAccessPattern, WeightPlacementReport, XtcConfig, package_execution_error,
+    parse_device_policy, parse_resource_limit, resolve_device_vram_limit_bytes,
 };
 pub use fim::{FimConfig, InfillOrder};
 pub use logits::{
@@ -274,6 +282,8 @@ pub(crate) fn fixture_engine_config() -> EngineConfig {
     EngineConfig {
         #[cfg(feature = "native-backend")]
         decode_backend: EngineDecodeBackend::Native,
+        #[cfg(feature = "native-backend")]
+        native_device: Some(NativeDecodeDevice::Cpu),
         #[cfg(not(feature = "native-backend"))]
         decode_backend: EngineDecodeBackend::Ort,
         ..EngineConfig::default()
@@ -308,6 +318,5 @@ mod contextual_search;
 mod regex_stream;
 mod strip_domain;
 
-mod regex_memory;
 mod regex_program;
 mod regex_replace;

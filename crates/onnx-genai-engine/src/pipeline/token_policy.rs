@@ -577,11 +577,23 @@ pub(crate) struct PreparedTokenPolicy {
     control: Option<super::GenerationControl>,
 }
 impl PreparedTokenPolicy {
+    pub(super) fn text_execution(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::text_execution::PreparedTextExecution>> {
+        self.chain.text_execution()
+    }
+    pub(super) fn publication_preparation(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>> {
+        self.chain.publication_preparation()
+    }
+
     fn prepare(
         runtime: &super::WorkflowRuntime,
         request: &PipelineGenerateRequest,
         abi: AdmittedPolicy<'_>,
         scope: ProcessorAllocationScope,
+        text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
     ) -> anyhow::Result<Self> {
         let AdmittedPolicy {
             tokenizer,
@@ -591,8 +603,14 @@ impl PreparedTokenPolicy {
         let options = request.request.options.clone();
         let prompt = processor_prompt(runtime, request, tokenizer)
             .map_err(crate::ProcessorConfigurationError::classify)?;
-        let mut prepared =
-            Self::prepare_selection(&options, &prompt, tokenizer, scope, vocabulary)?;
+        let mut prepared = Self::prepare_selection(
+            &options,
+            &prompt,
+            tokenizer,
+            scope,
+            text_execution,
+            vocabulary,
+        )?;
         prepared.policies = policies;
         prepared.control = request.generation_control.clone();
         Ok(prepared)
@@ -605,6 +623,7 @@ impl PreparedTokenPolicy {
         prompt: &[TokenId],
         tokenizer: &Tokenizer,
         scope: ProcessorAllocationScope,
+        text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
         vocabulary: SelectionVocabulary,
     ) -> anyhow::Result<Self> {
         let options = options.clone();
@@ -613,21 +632,30 @@ impl PreparedTokenPolicy {
         let mut funded_prompt = scope
             .allocate::<TokenId>(prompt.len(), crate::ProcessorAllocationRole::History)
             .map_err(crate::ProcessorConfigurationError::classify)?;
+        funded_prompt.require_backing_release();
         funded_prompt.as_mut_slice().copy_from_slice(prompt);
         let prompt = funded_prompt;
         let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
-            tokenizer, &options, &scope,
+            tokenizer,
+            &options,
+            &scope,
+            text_execution.clone(),
         )
         .map_err(crate::ProcessorConfigurationError::classify)?;
-        let chain = crate::processors::build_processor_chain(
+        let mut chain = crate::processors::build_processor_chain(
             &options,
             Some(tokenizer),
             false,
             preparation,
             scope.clone(),
             Some(vocabulary),
+            text_execution.clone(),
         )
-        .map_err(crate::ProcessorConfigurationError::classify)?;
+        .map_err(crate::ProcessorConfigurationError::classify)?
+        // Admitted runtime token policies require commit_only workflows; their
+        // callback contract replays the complete table after semantic commit.
+        .with_channel_delivery(crate::text_publication::ChannelDelivery::CommitOnly);
+        chain.bind_text_execution(text_execution)?;
         let context = if chain.is_empty() {
             crate::ProcessorContext::default()
         } else {
@@ -964,6 +992,7 @@ pub(super) fn prepare_speculative_policy(
     request: &PipelineGenerateRequest,
     tokenizer: Option<&Tokenizer>,
     scope: ProcessorAllocationScope,
+    text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
 ) -> anyhow::Result<Option<PreparedTokenPolicy>> {
     let Some(tokenizer) = tokenizer else {
         require_hostable_controls(
@@ -1004,6 +1033,7 @@ pub(super) fn prepare_speculative_policy(
         &prompt,
         tokenizer,
         scope,
+        text_execution,
         vocabulary,
     )?;
     policy.control = request.generation_control.clone();
@@ -1016,11 +1046,13 @@ enum PreparedWorkflowSelection {
         request: PipelineGenerateRequest,
         policy: Option<PreparedTokenPolicy>,
         scope: ProcessorAllocationScope,
+        text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
     },
     DFlash {
         request: PipelineGenerateRequest,
         policy: Option<PreparedTokenPolicy>,
         scope: ProcessorAllocationScope,
+        text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
     },
 }
 /// Entire request/selection/observer preparation is owned before admission is
@@ -1050,6 +1082,7 @@ pub(crate) fn prepare_workflow_generation(
     request: PipelineGenerateRequest,
     observer: Option<ToolCallStagedOutputObserver>,
     scope: ProcessorAllocationScope,
+    text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
 ) -> anyhow::Result<PreparedWorkflowGeneration> {
     if (runtime.candidate_tree_diagnostic().is_some() || runtime.dflash_diagnostic().is_some())
         && !supports_runtime_sampling(runtime)
@@ -1083,11 +1116,18 @@ pub(crate) fn prepare_workflow_generation(
                     },
                 )?;
         }
-        let policy = prepare_speculative_policy(runtime, &request, tokenizer, scope.clone())?;
+        let policy = prepare_speculative_policy(
+            runtime,
+            &request,
+            tokenizer,
+            scope.clone(),
+            text_execution.clone(),
+        )?;
         PreparedWorkflowSelection::CandidateTree {
             request,
             policy,
             scope,
+            text_execution,
         }
     } else if let Some(diagnostic) = runtime.dflash_diagnostic() {
         if !request.request.options.selects_greedily() && !diagnostic.proposal_probabilities {
@@ -1095,15 +1135,26 @@ pub(crate) fn prepare_workflow_generation(
                 reason:crate::RuntimeSamplingUnavailableReason::SpeculativeDistribution {reason:"DFlash sampling requires a declared actual proposal probability distribution; export truthful q or select greedy verification".into()},
             }.into());
         }
-        let policy = prepare_speculative_policy(runtime, &request, tokenizer, scope.clone())?;
+        let policy = prepare_speculative_policy(
+            runtime,
+            &request,
+            tokenizer,
+            scope.clone(),
+            text_execution.clone(),
+        )?;
         PreparedWorkflowSelection::DFlash {
             request,
             policy,
             scope,
+            text_execution,
         }
     } else {
         PreparedWorkflowSelection::Interpreted(prepare_interpreted_generation(
-            runtime, tokenizer, request, scope,
+            runtime,
+            tokenizer,
+            request,
+            scope,
+            text_execution,
         )?)
     };
     Ok(PreparedWorkflowGeneration {
@@ -1129,6 +1180,7 @@ pub(crate) fn run_prepared_workflow_generation(
             request,
             policy,
             scope,
+            text_execution,
         } => runtime.run_candidate_tree_generation(
             request,
             tokenizer,
@@ -1136,11 +1188,13 @@ pub(crate) fn run_prepared_workflow_generation(
             callback,
             scope,
             policy,
+            text_execution,
         ),
         PreparedWorkflowSelection::DFlash {
             request,
             policy,
             scope,
+            text_execution,
         } => runtime.run_dflash_generation(
             request,
             tokenizer,
@@ -1148,6 +1202,7 @@ pub(crate) fn run_prepared_workflow_generation(
             callback,
             scope,
             policy,
+            text_execution,
         ),
     }
 }
@@ -1158,12 +1213,14 @@ pub(crate) struct PreparedInterpretedGeneration {
     request: PipelineGenerateRequest,
     policy: Option<PreparedTokenPolicy>,
     scope: ProcessorAllocationScope,
+    text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
 }
 pub(crate) fn prepare_interpreted_generation(
     runtime: &super::WorkflowRuntime,
     tokenizer: Option<&Tokenizer>,
     request: PipelineGenerateRequest,
     scope: ProcessorAllocationScope,
+    text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
 ) -> anyhow::Result<PreparedInterpretedGeneration> {
     let abi = admit_policy_abi(runtime.workflow_spec(), tokenizer, || {
         runtime.component_execution_residency()
@@ -1175,12 +1232,21 @@ pub(crate) fn prepare_interpreted_generation(
         crate::RuntimeSamplingUnavailableReason::GraphOwnedSampler,
     )?;
     let policy = abi
-        .map(|abi| PreparedTokenPolicy::prepare(runtime, &request, abi, scope.clone()))
+        .map(|abi| {
+            PreparedTokenPolicy::prepare(
+                runtime,
+                &request,
+                abi,
+                scope.clone(),
+                text_execution.clone(),
+            )
+        })
         .transpose()?;
     Ok(PreparedInterpretedGeneration {
         request,
         policy,
         scope,
+        text_execution,
     })
 }
 pub(crate) fn run_prepared_interpreted_generation(
@@ -1194,6 +1260,7 @@ pub(crate) fn run_prepared_interpreted_generation(
         request,
         policy,
         scope,
+        text_execution,
     } = prepared;
     match policy {
         Some(policy) => {
@@ -1209,10 +1276,18 @@ pub(crate) fn run_prepared_interpreted_generation(
                 None,
                 callback,
                 scope,
+                text_execution,
             )
         }
         None => super::generation::run_declared_generation(
-            runtime, tokenizer, request, None, observer, callback, scope,
+            runtime,
+            tokenizer,
+            request,
+            None,
+            observer,
+            callback,
+            scope,
+            text_execution,
         ),
     }
 }
@@ -1240,6 +1315,10 @@ impl DecodeLoopBackend for SuppliedLogits<'_> {
     }
 }
 impl WorkflowNodeHost for HostedTokenPolicy<'_> {
+    fn logprobs(&self) -> Option<Vec<crate::TokenLogprob>> {
+        self.prepared.state.logprobs.clone()
+    }
+
     fn generation_execution_coverage(&self) -> super::workflow::GenerationExecutionCoverage {
         super::workflow::GenerationExecutionCoverage::InterpretedReceipts
     }
@@ -1451,9 +1530,6 @@ impl GenerationCore for HostedTokenPolicy<'_> {
     fn prefix_cache_hit_len(&self) -> usize {
         0
     }
-    fn logprobs(&self) -> Option<Vec<crate::TokenLogprob>> {
-        self.prepared.state.logprobs.clone()
-    }
     fn has_probability_reporting(&self) -> bool {
         self.prepared.state.logprobs.is_some()
     }
@@ -1483,6 +1559,18 @@ pub(crate) fn run_structured_generation(
     request: PipelineGenerateRequest,
     scope: ProcessorAllocationScope,
 ) -> anyhow::Result<super::PipelineOutputs> {
+    let mut request = request;
+    let _decoded_text_control =
+        crate::decoded_text_control::bind(request.generation_control.as_ref());
+    let text_execution = request
+        .request
+        .options
+        .prepare_text_execution(
+            runtime.package_tokenizer(),
+            &scope,
+            crate::text_execution::TextExecutionDemand::IfProjected,
+        )
+        .map_err(crate::ProcessorConfigurationError::classify)?;
     let options = &request.request.options;
     options
         .validate()
@@ -1571,7 +1659,8 @@ pub(crate) fn run_structured_generation(
         request,
         policy,
         scope,
-    } = prepare_interpreted_generation(runtime, tokenizer, request, scope)?;
+        text_execution: _text_execution,
+    } = prepare_interpreted_generation(runtime, tokenizer, request, scope, text_execution)?;
     let mut host = policy
         .context("declared token-policy preparation returned no host")?
         .bind(
@@ -1593,7 +1682,8 @@ pub(crate) fn run_structured_generation(
             let tokens =
                 super::generation::prepare_generation_token_output(runtime, values, rows, &scope)?;
             host.context("structured token-policy lost its execution host")?
-                .validate_generation_tokens(output_name, &tokens)
+                .validate_generation_tokens(output_name, &tokens)?;
+            Ok(())
         },
     )?;
     let publications = std::mem::take(&mut *runtime.worker.last_output_publications.borrow_mut());
@@ -1744,7 +1834,8 @@ graph {name: "authored_graph_owned_sampler"
         let tokenizer = Tokenizer::from_file(fixture().join("tokenizer.json")).unwrap();
         let scope = crate::ProcessorAllocationScope::standalone(4);
         let error = PreparedTokenPolicy::prepare_selection(
-            &GenerateOptions::default(), &[4, 5], &tokenizer, scope.clone(), SelectionVocabulary::fixed(32).unwrap(),
+            &GenerateOptions::default(), &[4, 5], &tokenizer, scope.clone(),
+                None, SelectionVocabulary::fixed(32).unwrap(),
         ).err().expect("owned two-token prompt must obtain its actual eight Host bytes before processor admission");
         assert!(
             error
@@ -2927,6 +3018,7 @@ graph {name:"actual_post_decoder_target_adapter"
                 &[input_id],
                 &tokenizer,
                 crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+                None,
                 authority,
             )?;
             let selected = policy.process_target(&raw)?;
@@ -2943,6 +3035,7 @@ graph {name:"actual_post_decoder_target_adapter"
                 &[input_id],
                 &tokenizer,
                 crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+                None,
                 authority,
             )
             .err()
@@ -2959,6 +3052,7 @@ graph {name:"actual_post_decoder_target_adapter"
                 None,
                 crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
                 Some(dynamic),
+                None,
             )?;
             for width in [41, 64] {
                 let mut row = raw[..width].to_vec();
@@ -3022,6 +3116,7 @@ graph {name:"actual_post_decoder_target_adapter"
                 &[input_only_id],
                 &tokenizer,
                 crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+                None,
                 SelectionVocabulary::fixed(7)?,
             )?;
             assert_eq!(fixed.prompt.as_slice(), [input_only_id]);
@@ -3043,6 +3138,7 @@ graph {name:"actual_post_decoder_target_adapter"
                     &[7],
                     &tokenizer,
                     crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+                    None,
                     SelectionVocabulary::dynamic(8)?,
                 )?;
                 assert_eq!(
@@ -3117,6 +3213,7 @@ graph {name:"actual_post_decoder_target_adapter"
                     &[input_only_id],
                     &tokenizer,
                     crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024),
+                    None,
                     SelectionVocabulary::fixed(7)?,
                 );
                 let error = result.err().expect(

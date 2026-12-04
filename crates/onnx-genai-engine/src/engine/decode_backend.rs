@@ -268,12 +268,11 @@ pub(crate) enum NativeSpeculationKind {
 
 /// Decide whether a native request should run through the speculative driver.
 ///
-/// Returns `Some` only for an implemented greedy proposal policy with no
-/// logits-changing processors and no logprobs — the regime in which host-argmax
-/// acceptance reproduces plain greedy selection. Output-only stop observers run
-/// at each accepted token boundary. Every other request (including non-greedy,
-/// logits processors, logprobs, or the default `None` mode) returns
-/// `None` and stays on the untouched plain fast path.
+/// Prompt lookup can verify the real greedy target distribution one position at
+/// a time, including processor feedback and probability reporting. Other
+/// proposers retain their explicit raw-greedy/no-feedback/no-logprobs admission;
+/// their guaranteed seeds and batched acceptance depend on that proof.
+/// Non-greedy requests remain outside this deterministic verification policy.
 #[cfg(feature = "native-backend")]
 pub(crate) fn native_speculation_plan(
     options: &GenerateOptions,
@@ -314,7 +313,11 @@ pub(crate) fn native_speculation_plan(
         _ => return None,
     };
     let greedy = options.selects_greedily();
-    if !greedy || !chain.supports_raw_greedy_speculation() || options.top_logprobs.is_some() {
+    let canonical_prompt_lookup = matches!(kind, NativeSpeculationKind::PromptLookup { .. });
+    if !greedy
+        || (!canonical_prompt_lookup
+            && (!chain.supports_raw_greedy_speculation() || options.top_logprobs.is_some()))
+    {
         return None;
     }
     let width = options
@@ -338,10 +341,9 @@ mod prediction_limit_tests {
     -> anyhow::Result<()> {
         let options = GenerateOptions {
             max_prediction_time: Some(std::time::Duration::from_millis(1)),
-            speculative_mode: Some(SpeculativeMode::PromptLookup {
-                ngram: 1,
-                max_tokens: 2,
-            }),
+            speculative_mode: Some(SpeculativeMode::NgramSimple(crate::NgramSimpleConfig::new(
+                1, 2, 1,
+            )?)),
             ..Default::default()
         };
         let mut chain = crate::processors::build_processor_chain(
@@ -350,6 +352,7 @@ mod prediction_limit_tests {
             false,
             None,
             crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+            None,
             None,
         )?;
         assert!(native_speculation_plan(&options, &chain).is_some());
@@ -365,6 +368,58 @@ mod prediction_limit_tests {
         );
         Ok(())
     }
+    #[test]
+    fn native_prompt_lookup_admits_canonical_feedback_and_probability_reporting()
+    -> anyhow::Result<()> {
+        let options = GenerateOptions {
+            greedy: false,
+            temperature: 0.0,
+            speculative_mode: Some(SpeculativeMode::PromptLookup {
+                ngram: 1,
+                max_tokens: 4,
+            }),
+            top_logprobs: Some(3),
+            adaptive_p: crate::AdaptivePConfig {
+                target: 0.6,
+                decay: 0.5,
+            },
+            sampler_order: Some(
+                crate::SamplerSequence::new(vec![
+                    crate::SamplerStage::AdaptiveP,
+                    crate::SamplerStage::Temperature,
+                ])
+                .map_err(anyhow::Error::msg)?,
+            ),
+            ..Default::default()
+        };
+        let chain = crate::processors::build_processor_chain(
+            &options,
+            None,
+            false,
+            None,
+            crate::ProcessorAllocationScope::standalone(1024 * 1024),
+            None,
+            None,
+        )?;
+        assert!(!chain.supports_raw_greedy_speculation());
+        assert!(native_speculation_plan(&options, &chain).is_some());
+        let mut other = options.clone();
+        other.speculative_mode = Some(SpeculativeMode::NgramSimple(crate::NgramSimpleConfig::new(
+            1, 2, 1,
+        )?));
+        assert!(
+            native_speculation_plan(&other, &chain).is_none(),
+            "other proposers still require their actual raw-selection proof"
+        );
+        let mut stochastic = options;
+        stochastic.temperature = 1.0;
+        assert!(
+            native_speculation_plan(&stochastic, &chain).is_none(),
+            "greedy verification cannot substitute for a stochastic accept/reject algorithm"
+        );
+        Ok(())
+    }
+
     #[test]
     fn native_speculation_accepts_only_explicit_static_greedy_processor_proofs()
     -> anyhow::Result<()> {
@@ -384,6 +439,7 @@ mod prediction_limit_tests {
             false,
             None,
             scope.clone(),
+            None,
             None,
         )?;
         assert!(
@@ -527,6 +583,7 @@ mod prediction_limit_tests {
                 false,
                 None,
                 scope.clone(),
+                None,
                 None,
             )?;
             assert!(native_speculation_plan(&changed, &chain).is_none());

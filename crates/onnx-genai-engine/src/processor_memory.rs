@@ -495,6 +495,7 @@ impl<T: ProcessorElement> PendingProcessorArray<T> {
             .expect("pending processor array publishes once")
     }
 }
+
 impl<T: ProcessorElement> Drop for PendingProcessorArray<T> {
     fn drop(&mut self) {
         if let Some(array) = &self.array {
@@ -782,7 +783,7 @@ pipeline:
             let (mut session, _) = engine.open_realtime_session(
                 onnx_genai_metadata::RealtimeMode::Realtime,
                 &[],
-                crate::realtime::RealtimeTextResources::default(),
+                crate::TextResources::default(),
                 crate::GenerationControl::new(),
             )?;
             let output = session.step(
