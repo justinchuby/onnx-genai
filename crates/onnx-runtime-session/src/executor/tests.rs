@@ -5824,6 +5824,10 @@ impl ExecutionProvider for WeightDeliveryEp {
         let Some(boundary) = LazyWeightBoundary::for_op(&node.domain, &node.op_type) else {
             return onnx_runtime_ep_api::LazyWeightDelivery::Resident;
         };
+        // The mock must declare the real bank slots, not activation/router inputs.
+        if boundary == LazyWeightBoundary::QMoe && !matches!(input_idx, 2..=13) {
+            return onnx_runtime_ep_api::LazyWeightDelivery::Resident;
+        }
         if self.host_mapping_slots.contains(&(node.id, input_idx)) {
             onnx_runtime_ep_api::LazyWeightDelivery::BorrowHostMapping { boundary }
         } else {
@@ -6682,12 +6686,11 @@ fn two_node_weight_delivery_fixture() -> (Graph, Arc<WeightStore>, std::path::Pa
     (graph, Arc::new(store), path)
 }
 
-/// A `com.microsoft::QMoE` node with one expert-major fc1 packed/scales pair
-/// (2 experts, 3 rows/expert, 4 storage elements/row) as external
-/// initializers, plus an activation input and output so it type-checks as a
-/// minimal QMoE graph. Used to exercise issue #82's per-expert region
-/// candidate bookkeeping without touching kernel execution.
-fn qmoe_expert_region_fixture() -> (Graph, Arc<WeightStore>, std::path::PathBuf) {
+/// Metadata-only diagnostic graph with two expert partitions. It deliberately
+/// is not a complete numerical QMoE model: packed rows do not fill block_size
+/// and scales use Uint8. Keep malformed geometry/extent tests independent of the
+/// valid external-bank fixture used by delivery and policy positive controls.
+fn qmoe_expert_region_diagnostic_fixture() -> (Graph, Arc<WeightStore>, std::path::PathBuf) {
     static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
     let root = std::env::var_os("CARGO_TARGET_DIR")
         .map(std::path::PathBuf::from)
@@ -6700,8 +6703,8 @@ fn qmoe_expert_region_fixture() -> (Graph, Arc<WeightStore>, std::path::PathBuf)
         std::process::id()
     ));
     // fc1 packed: 2 experts * 3 rows * 4 storage elements (Uint8) = 24 bytes.
-    // fc1 scales: 2 experts * 3 rows * 1 block = 6 bytes (Float32 dtype but we
-    // only need declared length/dims to match for this fixture).
+    // Uint8 diagnostic scales: 2 experts * 3 rows * 1 block = 6 bytes.
+    // This declaration supports partition diagnostics, not numerical execution.
     std::fs::write(&path, [0u8; 24 + 6]).unwrap();
 
     let mut graph = Graph::new();
@@ -6757,6 +6760,26 @@ fn qmoe_expert_region_fixture() -> (Graph, Arc<WeightStore>, std::path::PathBuf)
     let mut store = WeightStore::new();
     store.map_external(&path).unwrap();
     (graph, Arc::new(store), path)
+}
+
+/// Positive delivery/policy fixtures use the complete CPU-validated QMoE
+/// signature and actual external Float32 scales/packed banks. The small
+/// diagnostic fixture above intentionally remains independent for malformed
+/// extent/unknown-geometry tests; it is not a numerical or lazy-delivery model.
+fn complete_qmoe_weight_delivery_fixture() -> (Graph, Arc<WeightStore>) {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/model.onnx.textproto");
+    let (graph, weights) = onnx_runtime_loader::load_model_with_weights(
+        &fixture,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(graph.initializers.len(), 4);
+    assert!(graph.initializers.values().all(|weight| {
+        matches!(weight, WeightRef::External { .. })
+            && weights.external_mmap_provenance(weight).is_some()
+    }));
+    (graph, weights)
 }
 
 #[test]
@@ -7279,7 +7302,7 @@ fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_comp
 
 #[test]
 fn expert_metadata_discovery_without_paging_keeps_lazy_delivery_disabled() {
-    let (mut graph, weights, _path) = qmoe_expert_region_fixture();
+    let (mut graph, weights, _path) = qmoe_expert_region_diagnostic_fixture();
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let allocations = Arc::new(AtomicUsize::new(0));
     let uploads = Arc::new(AtomicUsize::new(0));
@@ -7312,7 +7335,8 @@ fn expert_metadata_discovery_without_paging_keeps_lazy_delivery_disabled() {
 
 #[test]
 fn qmoe_expert_region_candidates_partition_expert_major_bank_without_changing_handle_output() {
-    let (graph, weights, _path) = qmoe_expert_region_fixture();
+    let (graph, weights) = complete_qmoe_weight_delivery_fixture();
+    let bank_count = graph.initializers.len();
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
     let executor = Executor::build(
@@ -7326,8 +7350,8 @@ fn qmoe_expert_region_candidates_partition_expert_major_bank_without_changing_ha
     .unwrap();
 
     // Existing behavior unchanged: still exactly one lazy weight handle per
-    // initializer (fc1 packed + fc1 scales), each with exactly one region.
-    assert_eq!(executor.weight_handles.len(), 2);
+    // initializer (both packed/scales pairs), each with exactly one region.
+    assert_eq!(executor.weight_handles.len(), bank_count);
     for handle in executor.weight_handles.values() {
         let WeightHandle::Lazy(lazy) = handle else {
             panic!("expected a lazy weight handle");
@@ -7335,27 +7359,28 @@ fn qmoe_expert_region_candidates_partition_expert_major_bank_without_changing_ha
         assert_eq!(lazy.regions.len(), 1);
     }
 
-    // Additive: both QMoE initializers got a per-expert region candidate.
+    // Additive: every QMoE bank initializer got a per-expert region candidate.
     let candidates = executor.expert_region_candidates();
-    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates.len(), bank_count);
     for catalog in candidates.values() {
         assert!(catalog.is_pageable(), "{:?}", catalog.pageability());
         // Regions exactly partition the tensor: contiguous, non-overlapping.
         let mut expected_start = 0usize;
-        for expert in 0..2 {
+        for expert in 0..catalog.layout().experts {
             let range = catalog
                 .relative_range(expert)
                 .unwrap_or_else(|| panic!("expert {expert} must have a region"));
             assert_eq!(range.start, expected_start);
             expected_start = range.end;
         }
-        assert!(catalog.region(2).is_none());
+        assert_eq!(expected_start, catalog.tensor_len());
+        assert!(catalog.region(catalog.layout().experts).is_none());
     }
 }
 
 #[test]
 fn qmoe_expert_region_candidates_omit_unknown_geometry_and_keep_atomic_bank_resident() {
-    let (mut graph, weights, path) = qmoe_expert_region_fixture();
+    let (mut graph, weights, path) = qmoe_expert_region_diagnostic_fixture();
     // Corrupt the fc1 packed initializer to rank-2 so it can no longer derive
     // an expert-major layout; discovery must omit unknown geometry rather
     // than invent an interleaved storage contract.
@@ -7409,7 +7434,8 @@ fn qmoe_expert_region_candidates_omit_unknown_geometry_and_keep_atomic_bank_resi
 /// matching catalog), and never for a non-QMoE-family node.
 #[test]
 fn qmoe_dispatch_acquires_exactly_one_routed_residency_guard_per_node() {
-    let (graph, weights, _path) = qmoe_expert_region_fixture();
+    let (graph, weights) = complete_qmoe_weight_delivery_fixture();
+    assert_eq!(graph.initializers.len(), 4);
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
     let calls = Arc::clone(&ep.routed_residency_calls);
@@ -7430,8 +7456,11 @@ fn qmoe_dispatch_acquires_exactly_one_routed_residency_guard_per_node() {
             .any(|plan| plan.has_lazy_bindings && plan.routed_residency)
     );
     assert_eq!(calls.load(Ordering::Relaxed), 0);
-    let input = Tensor::from_f32(&[1, 4], &[1.0, 2.0, 3.0, 4.0]).unwrap();
-    let _ = executor.run(&[("activation", &input)]).unwrap();
+    let values: Vec<f32> = (0..64).map(|i| i as f32 * 0.03125 - 1.).collect();
+    let input = Tensor::from_f32(&[4, 16], &values).unwrap();
+    let router = Tensor::from_f32(&[4, 4], &[0.25; 16]).unwrap();
+    let output = executor.run(&[("X", &input), ("router", &router)]).unwrap();
+    assert_eq!(output[0].to_vec_f32(), values);
     assert_eq!(
         calls.load(Ordering::Relaxed),
         1,
@@ -7441,7 +7470,8 @@ fn qmoe_dispatch_acquires_exactly_one_routed_residency_guard_per_node() {
     // A second dispatch of the same (only) node acquires exactly one more,
     // proving the guard is re-acquired per dispatch rather than leaked or
     // acquired once and reused stale.
-    let _ = executor.run(&[("activation", &input)]).unwrap();
+    let output = executor.run(&[("X", &input), ("router", &router)]).unwrap();
+    assert_eq!(output[0].to_vec_f32(), values);
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
 
@@ -17271,7 +17301,8 @@ fn weight_derived_cache_owners_are_released_before_their_buffers_are_freed() {
 
 #[test]
 fn qmoe_residency_plan_default_policy_matches_whole_bank_resident_for_pageable_candidates() {
-    let (graph, weights, _path) = qmoe_expert_region_fixture();
+    let (graph, weights) = complete_qmoe_weight_delivery_fixture();
+    let bank_count = graph.initializers.len();
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
     let executor = Executor::build(
@@ -17301,12 +17332,12 @@ fn qmoe_residency_plan_default_policy_matches_whole_bank_resident_for_pageable_c
 
     // Existing behavior fully unchanged: still one lazy handle per
     // initializer, each with exactly one region.
-    assert_eq!(executor.weight_handles.len(), 2);
+    assert_eq!(executor.weight_handles.len(), bank_count);
 }
 
 #[test]
 fn qmoe_non_pageable_diagnostic_keeps_complete_bank_resident_without_lazy_handles() {
-    let (mut graph, weights, path) = qmoe_expert_region_fixture();
+    let (mut graph, weights, path) = qmoe_expert_region_diagnostic_fixture();
     let packed_value = graph
         .initializers
         .keys()
@@ -17373,7 +17404,8 @@ fn qmoe_residency_plan_seam_is_substitutable_with_an_alternate_policy() {
         }
     }
 
-    let (graph, weights, _path) = qmoe_expert_region_fixture();
+    let (graph, weights) = complete_qmoe_weight_delivery_fixture();
+    let bank_count = graph.initializers.len();
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
     let executor = Executor::build(
@@ -17407,7 +17439,7 @@ fn qmoe_residency_plan_seam_is_substitutable_with_an_alternate_policy() {
         executor.residency_plan().policy_name(),
         "whole_bank_resident"
     );
-    assert_eq!(executor.weight_handles.len(), 2);
+    assert_eq!(executor.weight_handles.len(), bank_count);
 }
 
 #[test]
