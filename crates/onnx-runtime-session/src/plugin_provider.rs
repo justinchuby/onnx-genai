@@ -220,16 +220,11 @@ impl onnx_runtime_ep_api::Kernel for TensorBodyKernel {
 }
 
 impl ExecutionProvider for PluginExecutionProvider {
-    fn lazy_weight_delivery(
-        &self,
-        node: &Node,
-        opset: u64,
-        input_idx: usize,
-    ) -> onnx_runtime_ep_api::LazyWeightDelivery {
+    fn weight_delivery(&self, node: &Node, opset: u64) -> onnx_runtime_ep_api::NodeWeightDelivery {
         if is_plugin_fused(node) {
-            onnx_runtime_ep_api::LazyWeightDelivery::Resident
+            onnx_runtime_ep_api::NodeWeightDelivery::Resident
         } else {
-            self.cpu.lazy_weight_delivery(node, opset, input_idx)
+            self.cpu.weight_delivery(node, opset)
         }
     }
 

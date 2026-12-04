@@ -1656,16 +1656,12 @@ pub trait ExecutionProvider: Send + Sync {
         None
     }
 
-    /// Delivery contract of the kernel selected for this consumer input.
-    /// Resolve through the same versioned factory as `get_kernel`. Wrappers
-    /// delegate only to the provider whose kernel they actually execute.
-    fn lazy_weight_delivery(
-        &self,
-        _node: &Node,
-        _opset: u64,
-        _input_idx: usize,
-    ) -> crate::LazyWeightDelivery {
-        crate::LazyWeightDelivery::Resident
+    /// Complete cold weight-bank declaration of the selected kernel. Resolve
+    /// once per node through the same versioned factory as `get_kernel`, then
+    /// validate before building handles or groups. Wrappers delegate only to
+    /// the provider whose kernel they actually execute.
+    fn weight_delivery(&self, _node: &Node, _opset: u64) -> crate::NodeWeightDelivery {
+        crate::NodeWeightDelivery::Resident
     }
 
     /// Whether this provider replaces one graph-constant input with immutable

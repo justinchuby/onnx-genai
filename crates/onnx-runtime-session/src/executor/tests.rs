@@ -5691,6 +5691,22 @@ impl Kernel for WorkspaceOnlyKernel {
     }
 }
 
+fn test_weight_deliveries(
+    graph: &Graph,
+    provider: &dyn ExecutionProvider,
+) -> HashMap<NodeId, onnx_runtime_ep_api::NodeWeightDelivery> {
+    graph
+        .nodes
+        .iter()
+        .map(|(id, node)| {
+            let declaration =
+                provider.weight_delivery(node, graph.effective_opset(node).unwrap_or(0));
+            declaration.validate_for(node).unwrap();
+            (id, declaration)
+        })
+        .collect()
+}
+
 type NativeDeliveryQuery = (String, String, u64, usize);
 
 struct WeightDeliveryEp {
@@ -5808,33 +5824,55 @@ impl ExecutionProvider for WeightDeliveryEp {
         }
     }
 
-    fn lazy_weight_delivery(
-        &self,
-        node: &Node,
-        _opset: u64,
-        input_idx: usize,
-    ) -> onnx_runtime_ep_api::LazyWeightDelivery {
+    fn weight_delivery(&self, node: &Node, opset: u64) -> onnx_runtime_ep_api::NodeWeightDelivery {
         if self.native_metadata_observer.is_some() {
-            self.native_delivery_queries.lock().unwrap().push((
-                node.name.clone(),
-                node.op_type.clone(),
-                _opset,
-                input_idx,
-            ));
-            return self.cpu.lazy_weight_delivery(node, _opset, input_idx);
+            let declaration = self.cpu.weight_delivery(node, opset);
+            // Observation remains per-slot for existing assertions; only one
+            // actual selected-factory query is performed for this node.
+            for slot in 0..node.inputs.len() {
+                self.native_delivery_queries.lock().unwrap().push((
+                    node.name.clone(),
+                    node.op_type.clone(),
+                    opset,
+                    slot,
+                ));
+            }
+            return declaration;
         }
         let Some(boundary) = LazyWeightBoundary::for_op(&node.domain, &node.op_type) else {
-            return onnx_runtime_ep_api::LazyWeightDelivery::Resident;
+            return onnx_runtime_ep_api::NodeWeightDelivery::Resident;
         };
-        // The mock must declare the real bank slots, not activation/router inputs.
-        if boundary == LazyWeightBoundary::QMoe && !matches!(input_idx, 2..=13) {
-            return onnx_runtime_ep_api::LazyWeightDelivery::Resident;
+        if matches!(
+            boundary,
+            LazyWeightBoundary::QMoe | LazyWeightBoundary::BlockQuantizedMoe
+        ) {
+            return onnx_runtime_ep_api::NodeWeightDelivery::Atomic(
+                onnx_runtime_ep_api::AtomicWeightBank::new(
+                    (2..node.inputs.len()).collect(),
+                    onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
+                        boundary,
+                        prefetch: boundary == LazyWeightBoundary::BlockQuantizedMoe,
+                    },
+                ),
+            );
         }
-        if self.host_mapping_slots.contains(&(node.id, input_idx)) {
-            onnx_runtime_ep_api::LazyWeightDelivery::BorrowHostMapping { boundary }
-        } else {
-            onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution { boundary }
-        }
+        onnx_runtime_ep_api::NodeWeightDelivery::Independent(
+            (0..node.inputs.len())
+                .map(|slot| {
+                    (
+                        slot,
+                        if self.host_mapping_slots.contains(&(node.id, slot)) {
+                            onnx_runtime_ep_api::LazyWeightDelivery::BorrowHostMapping { boundary }
+                        } else {
+                            onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
+                                boundary,
+                                prefetch: true,
+                            }
+                        },
+                    )
+                })
+                .collect(),
+        )
     }
 
     fn name(&self) -> &str {
@@ -6871,7 +6909,7 @@ fn atomic_qmoe_shared_source_conflict_keeps_complete_bank_resident_and_executes_
     );
     let banks = super::build::finalized_expert_banks(
         &graph,
-        observer.as_ref(),
+        &test_weight_deliveries(&graph, observer.as_ref()),
         &exec.weight_handles,
         &exec.expert_region_candidates,
     )
@@ -7104,7 +7142,7 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
             );
             let banks = super::build::finalized_expert_banks(
                 &child_exec.graph,
-                observer.as_ref(),
+                &test_weight_deliveries(&child_exec.graph, observer.as_ref()),
                 &child_exec.weight_handles,
                 &child_exec.expert_region_candidates,
             )
@@ -7153,6 +7191,134 @@ fn nested_if_captured_external_qmoe_conflict_is_resident_and_preserves_scope() {
             .iter()
             .any(|(_, op, version, _)| op == "QMoE" && *version == 1)
     );
+}
+
+#[test]
+fn grouped_external_bank_keeps_bias_and_shared_consumer_resident_across_route_changes() {
+    let mut graph = Graph::new();
+    graph.opset_imports.insert("".into(), 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
+    let routes = graph.create_named_value("routes", DataType::Int64, static_shape([2, 1]));
+    let w = graph.create_named_value("w", DataType::Float32, static_shape([2, 2, 2]));
+    let bias = graph.create_named_value("bias", DataType::Float32, static_shape([2, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 1, 2]));
+    let echo = graph.create_named_value("echo", DataType::Float32, static_shape([2, 2, 2]));
+    graph.add_input(x);
+    graph.add_input(routes);
+    graph.add_output(y);
+    graph.add_output(echo);
+    let bank = [1f32, 2., 3., 4., 5., 6., 7., 8.];
+    let biases = [1f32, -1., 2., -2.];
+    let path = std::env::temp_dir().join(format!(
+        "grouped-delivery-{}-{}.bin",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut payload = vec![0u8; 16];
+    for f in bank.iter().chain(&biases) {
+        payload.extend_from_slice(&f.to_ne_bytes());
+    }
+    std::fs::write(&path, payload).unwrap();
+    for (value, offset, length, dims) in [(w, 16, 32, vec![2, 2, 2]), (bias, 48, 16, vec![2, 2])] {
+        graph.set_initializer(
+            value,
+            WeightRef::External {
+                path: path.clone(),
+                offset,
+                length,
+                dtype: DataType::Float32,
+                dims,
+            },
+        );
+    }
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "GroupedMatMul",
+        vec![Some(x), Some(w), Some(routes), Some(bias)],
+        vec![y],
+    ));
+    graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(w)], vec![echo]));
+    let mut store = WeightStore::new();
+    store.map_external(&path).unwrap();
+    let store = Arc::new(store);
+    let original = store
+        .external_mmap_provenance(&graph.initializers[&w])
+        .unwrap();
+    let mut observer = WeightDeliveryEp::new(true, Arc::new(std::sync::Mutex::new(Vec::new())));
+    observer.native_metadata_observer = Some(true);
+    let observer = Arc::new(observer);
+    let mut exec = Executor::build(
+        graph.clone(),
+        store.clone(),
+        observer.clone(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    let declarations = test_weight_deliveries(&graph, observer.as_ref());
+    let groups = super::build::finalized_expert_banks(
+        &graph,
+        &declarations,
+        &exec.weight_handles,
+        &exec.expert_region_candidates,
+    )
+    .unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].group().members, vec![w, bias]);
+    assert!(matches!(
+        groups[0].delivery(),
+        onnx_runtime_ep_api::ExpertBankDelivery::Resident
+    ));
+    assert!(exec.weight_handles.is_empty());
+    assert!(
+        exec.plan
+            .iter()
+            .all(|p| !p.has_lazy_bindings && !p.routed_residency)
+    );
+    for (input, selected) in [
+        ([1f32, 2., 3., 4.], [0i64, 1]),
+        ([2., -1., 1., 3.], [1, 0]),
+        ([1., 2., 3., 4.], [0, 1]),
+    ] {
+        let xv = Tensor::from_f32(&[2, 2], &input).unwrap();
+        let rv = Tensor::from_i64(&[2, 1], &selected).unwrap();
+        let expected: Vec<_> = (0..2)
+            .flat_map(|row| {
+                (0..2).map(move |col| {
+                    let e = selected[row] as usize;
+                    input[row * 2] * bank[e * 4 + col]
+                        + input[row * 2 + 1] * bank[e * 4 + 2 + col]
+                        + biases[e * 2 + col]
+                })
+            })
+            .collect();
+        assert!(expected.iter().all(|v| v.is_finite()) && expected.iter().any(|v| v.abs() > 1.));
+        let outputs = exec.run(&[("x", &xv), ("routes", &rv)]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), expected);
+        assert_eq!(outputs[1].to_vec_f32(), bank);
+    }
+    let bad = Tensor::from_i64(&[2, 1], &[0, 2]).unwrap();
+    let xv = Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.]).unwrap();
+    assert!(exec.run(&[("x", &xv), ("routes", &bad)]).is_err());
+    let good = Tensor::from_i64(&[2, 1], &[0, 1]).unwrap();
+    assert_eq!(
+        exec.run(&[("x", &xv), ("routes", &good)]).unwrap()[0].to_vec_f32(),
+        [8., 9., 45., 48.]
+    );
+    assert_eq!(observer.routed_residency_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        store
+            .external_mmap_provenance(&graph.initializers[&w])
+            .unwrap(),
+        original
+    );
+    drop(exec);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -7217,8 +7383,13 @@ fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_comp
         weights.map_external(&path).unwrap();
         let weights = Arc::new(weights);
         let cpu = CpuExecutionProvider::new().unwrap();
-        let (handles, catalogs) =
-            super::build::build_lazy_weight_handles_and_candidates(&graph, &weights, &cpu).unwrap();
+        let (handles, catalogs) = super::build::build_lazy_weight_handles_and_candidates(
+            &graph,
+            &weights,
+            &cpu,
+            &test_weight_deliveries(&graph, &cpu),
+        )
+        .unwrap();
         assert!(handles.is_empty());
         assert_eq!(catalogs.len(), banks.len());
         for &value in &banks {
@@ -7265,6 +7436,19 @@ fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_comp
                     if enabled { banks.len() } else { 0 }
                 );
                 assert!(exec.weight_handles.is_empty());
+                let bank_delivery = super::build::finalized_expert_banks(
+                    &exec.graph,
+                    &test_weight_deliveries(&exec.graph, observer.as_ref()),
+                    &exec.weight_handles,
+                    &exec.expert_region_candidates,
+                )
+                .unwrap();
+                assert_eq!(bank_delivery.len(), 1);
+                assert_eq!(bank_delivery[0].group().members, banks);
+                assert!(matches!(
+                    bank_delivery[0].delivery(),
+                    onnx_runtime_ep_api::ExpertBankDelivery::Resident
+                ));
                 assert_eq!(
                     exec.residency_plan().len(),
                     0,
@@ -7294,8 +7478,13 @@ fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_comp
         }
         // Ordinary unknown/mutable banks remain legal graph operands, not source proofs.
         graph.add_input(banks[0]);
-        let (_, filtered) =
-            super::build::build_lazy_weight_handles_and_candidates(&graph, &weights, &cpu).unwrap();
+        let (_, filtered) = super::build::build_lazy_weight_handles_and_candidates(
+            &graph,
+            &weights,
+            &cpu,
+            &test_weight_deliveries(&graph, &cpu),
+        )
+        .unwrap();
         assert_eq!(filtered.len(), banks.len() - 1);
         drop(weights);
         std::fs::remove_file(path).unwrap();
@@ -7314,15 +7503,25 @@ fn expert_metadata_discovery_without_paging_keeps_lazy_delivery_disabled() {
         allocations.clone(),
         uploads.clone(),
     );
-    let (handles, candidates) =
-        super::build::build_lazy_weight_handles_and_candidates(&graph, &weights, &ep).unwrap();
+    let (handles, candidates) = super::build::build_lazy_weight_handles_and_candidates(
+        &graph,
+        &weights,
+        &ep,
+        &test_weight_deliveries(&graph, &ep),
+    )
+    .unwrap();
     assert!(handles.is_empty());
     assert_eq!(candidates.len(), 2);
     assert!(candidates.values().all(|catalog| catalog.is_pageable()));
     let value = *graph.initializers.keys().next().unwrap();
     graph.add_input(value);
-    let (_, filtered) =
-        super::build::build_lazy_weight_handles_and_candidates(&graph, &weights, &ep).unwrap();
+    let (_, filtered) = super::build::build_lazy_weight_handles_and_candidates(
+        &graph,
+        &weights,
+        &ep,
+        &test_weight_deliveries(&graph, &ep),
+    )
+    .unwrap();
     assert_eq!(
         filtered.len(),
         1,

@@ -77,8 +77,8 @@ pub trait KernelFactory: Send + Sync {
     /// Immutable input delivery contract. The selected versioned factory must
     /// advertise host mapping only for slots its kernel can read on the CPU.
     /// This query performs no preparation, grants, or payload allocation.
-    fn lazy_weight_delivery(&self, _node: &Node, _input_idx: usize) -> crate::LazyWeightDelivery {
-        crate::LazyWeightDelivery::Resident
+    fn weight_delivery(&self, _node: &Node) -> crate::NodeWeightDelivery {
+        crate::NodeWeightDelivery::Resident
     }
 
     /// A structural capability rejection from immutable node metadata.

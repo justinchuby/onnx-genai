@@ -1529,18 +1529,14 @@ pub struct QMoEFactory {
 }
 
 impl KernelFactory for QMoEFactory {
-    fn lazy_weight_delivery(
-        &self,
-        _node: &Node,
-        input_idx: usize,
-    ) -> onnx_runtime_ep_api::LazyWeightDelivery {
-        if matches!(input_idx, 2..=13) {
+    fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
+        onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
+            (2..node.inputs.len().min(14)).collect(),
             onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
                 boundary: onnx_runtime_ep_api::LazyWeightBoundary::QMoe,
-            }
-        } else {
-            onnx_runtime_ep_api::LazyWeightDelivery::Resident
-        }
+                prefetch: false,
+            },
+        ))
     }
 
     fn expert_bank_metadata(

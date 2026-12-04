@@ -550,7 +550,7 @@ fn boundary_applies_group_hot_set_and_advances_window() {
     };
     let groups = vec![ExpertWeightGroup {
         node: NodeId(0),
-        boundary: LazyWeightBoundary::QMoe,
+        boundary: Some(LazyWeightBoundary::QMoe),
         members: vec![value_fc1, value_fc2],
     }];
 
@@ -1222,8 +1222,8 @@ fn builder_assembles_firing_binding_from_graph_banks() {
 
     // Property-based discovery is the sole source of bank identity/membership.
     let (graph, node, fc1, fc2) = two_bank_qmoe_graph();
-    let discovered = expert_weight_groups(&graph, |node, slot| {
-        provider.lazy_weight_delivery(node, graph.effective_opset(node).unwrap(), slot)
+    let discovered = expert_weight_groups(&graph, |node| {
+        provider.weight_delivery(node, graph.effective_opset(node).unwrap())
     });
     assert_eq!(discovered.len(), 1, "one QMoE node -> one bindable group");
     assert_eq!(
@@ -1250,8 +1250,8 @@ fn builder_assembles_firing_binding_from_graph_banks() {
     // The production builder: no op/name allowlist — it consumes the discovered
     // group and the EP's existing catalog/allocator/pool authorities.
     let mut bindings = build_route_residency_boundaries(
-        &expert_weight_groups(&graph, |node, slot| {
-            provider.lazy_weight_delivery(node, graph.effective_opset(node).unwrap(), slot)
+        &expert_weight_groups(&graph, |node| {
+            provider.weight_delivery(node, graph.effective_opset(node).unwrap())
         }),
         Arc::clone(&residency),
         &sources,
@@ -1588,8 +1588,8 @@ fn boundary_host_overhead_on_vs_off() {
         None => return,
     };
     let mut bindings = build_route_residency_boundaries(
-        &expert_weight_groups(&graph, |node, slot| {
-            provider.lazy_weight_delivery(node, graph.effective_opset(node).unwrap(), slot)
+        &expert_weight_groups(&graph, |node| {
+            provider.weight_delivery(node, graph.effective_opset(node).unwrap())
         }),
         residency,
         &sources,

@@ -743,6 +743,7 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
     graph: &Graph,
     weights: &Arc<WeightStore>,
     ep: &dyn ExecutionProvider,
+    deliveries: &HashMap<NodeId, onnx_runtime_ep_api::NodeWeightDelivery>,
 ) -> Result<(
     HashMap<ValueId, WeightHandle>,
     HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
@@ -786,9 +787,7 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
     {
         return Ok((handles, candidates));
     }
-    for candidate in lazy_weight_candidates(graph, |node, slot| {
-        ep.lazy_weight_delivery(node, effective_opset(graph, node), slot)
-    }) {
+    for candidate in lazy_weight_candidates(graph, |node| deliveries[&node.id].clone()) {
         let value = candidate.value;
         let boundary = candidate.boundary;
         let weight = &graph.initializers[&value];
@@ -820,9 +819,7 @@ pub(super) fn build_lazy_weight_handles_and_candidates(
         })?;
         handles.insert(value, WeightHandle::Lazy(lazy));
     }
-    let groups = expert_weight_groups(graph, |node, slot| {
-        ep.lazy_weight_delivery(node, effective_opset(graph, node), slot)
-    });
+    let groups = expert_weight_groups(graph, |node| deliveries[&node.id].clone());
     let mut eligible: HashSet<_> = handles.keys().copied().collect();
     // The group can only be admitted when every source has independently
     // validated geometry and actual backing; geometry does not define membership.
@@ -863,42 +860,40 @@ pub(super) fn plan_default_residency(
 
 pub(super) fn finalized_expert_banks(
     graph: &Graph,
-    ep: &dyn ExecutionProvider,
+    deliveries: &HashMap<NodeId, onnx_runtime_ep_api::NodeWeightDelivery>,
     handles: &HashMap<ValueId, WeightHandle>,
     catalogs: &HashMap<ValueId, onnx_runtime_loader::WeightRegionCatalog>,
 ) -> std::result::Result<Vec<FinalizedExpertBank>, onnx_runtime_ep_api::WeightHandleError> {
-    expert_weight_groups(graph, |node, slot| {
-        ep.lazy_weight_delivery(node, effective_opset(graph, node), slot)
-    })
-    .into_iter()
-    .map(|group| {
-        let members: Option<Vec<_>> = group
-            .members
-            .iter()
-            .map(|value| {
-                let WeightHandle::Lazy(weight) = handles.get(value)? else {
-                    return None;
-                };
-                let catalog = catalogs.get(value)?;
-                let onnx_runtime_ir::WeightRef::External { path, .. } =
-                    graph.initializers.get(value)?
-                else {
-                    return None;
-                };
-                Some(FinalizedExpertWeight {
-                    value: *value,
-                    external_path: path.clone(),
-                    weight: weight.clone(),
-                    catalog: catalog.clone(),
+    expert_weight_groups(graph, |node| deliveries[&node.id].clone())
+        .into_iter()
+        .map(|group| {
+            let members: Option<Vec<_>> = group
+                .members
+                .iter()
+                .map(|value| {
+                    let WeightHandle::Lazy(weight) = handles.get(value)? else {
+                        return None;
+                    };
+                    let catalog = catalogs.get(value)?;
+                    let onnx_runtime_ir::WeightRef::External { path, .. } =
+                        graph.initializers.get(value)?
+                    else {
+                        return None;
+                    };
+                    Some(FinalizedExpertWeight {
+                        value: *value,
+                        external_path: path.clone(),
+                        weight: weight.clone(),
+                        catalog: catalog.clone(),
+                    })
                 })
-            })
-            .collect();
-        match members {
-            Some(members) => FinalizedExpertBank::complete_lazy(group, members),
-            None => Ok(FinalizedExpertBank::resident(group)),
-        }
-    })
-    .collect::<std::result::Result<Vec<_>, _>>()
+                .collect();
+            match members {
+                Some(members) => FinalizedExpertBank::complete_lazy(group, members),
+                None => Ok(FinalizedExpertBank::resident(group)),
+            }
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()
 }
 
 /// Test/measurement seam: build a plan with an arbitrary
@@ -1703,10 +1698,25 @@ impl Executor {
         // Topological order up front: also validates the selected graph is a DAG.
         let order = graph.topological_order()?;
         let graph_claims = onnx_runtime_ep_api::GraphKernelClaims::query(ep.as_ref(), &graph)?;
+        // Resolve the selected factory exactly once per final node, after whole
+        // graph claim/fusion. All consumer/group and runtime plans derive from it.
+        let weight_deliveries: HashMap<_, _> = graph
+            .nodes
+            .iter()
+            .map(|(id, node)| {
+                let declaration = ep.weight_delivery(node, effective_opset(&graph, node));
+                declaration.validate_for(node)?;
+                Ok((id, declaration))
+            })
+            .collect::<onnx_runtime_ep_api::Result<_>>()?;
         let (weight_handles, expert_region_candidates) = {
             let mut span = trace_span("session.lazy_weight_handles", "session");
-            let (handles, candidates) =
-                build_lazy_weight_handles_and_candidates(&graph, &weights, ep.as_ref())?;
+            let (handles, candidates) = build_lazy_weight_handles_and_candidates(
+                &graph,
+                &weights,
+                ep.as_ref(),
+                &weight_deliveries,
+            )?;
             if let Some(span) = span.as_mut() {
                 span.set_args(
                     Args::new()
@@ -1737,7 +1747,7 @@ impl Executor {
         {
             finalized_expert_banks(
                 &graph,
-                ep.as_ref(),
+                &weight_deliveries,
                 &weight_handles,
                 &expert_region_candidates,
             )
@@ -1781,6 +1791,7 @@ impl Executor {
             has_symbols,
             &weight_handles,
             &graph_claims,
+            &weight_deliveries,
             ep.as_ref(),
         )?;
 
@@ -2507,6 +2518,7 @@ impl Executor {
         has_symbols: bool,
         weight_handles: &HashMap<ValueId, WeightHandle>,
         graph_claims: &onnx_runtime_ep_api::GraphKernelClaims,
+        weight_deliveries: &HashMap<NodeId, onnx_runtime_ep_api::NodeWeightDelivery>,
         ep: &dyn ExecutionProvider,
     ) -> Result<Vec<NodePlan>> {
         let capabilities = ep.capabilities();
@@ -2560,13 +2572,14 @@ impl Executor {
                 .iter()
                 .enumerate()
                 .map(|(i, _)| {
-                    let delivery = ep.lazy_weight_delivery(node, effective_opset(graph, node), i);
+                    let delivery = weight_deliveries[&node.id].input(i);
                     if graph_kernel {
                         delivery.boundary().map_or(
                             onnx_runtime_ep_api::LazyWeightDelivery::Resident,
                             |boundary| {
                                 onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
                                     boundary,
+                                    prefetch: delivery.permits_prefetch(),
                                 }
                             },
                         )
@@ -2585,10 +2598,9 @@ impl Executor {
                     weight_handles
                         .get(&value)
                         .is_some_and(|handle| handle.is_lazy_for(&capabilities))
-                }) && matches!(
-                    lazy_weight_delivery[slot].boundary(),
-                    Some(LazyWeightBoundary::QMoe | LazyWeightBoundary::BlockQuantizedMoe)
-                )
+                }) && weight_deliveries[&node.id]
+                    .atomic_bank()
+                    .is_some_and(|bank| bank.slots().contains(&slot))
             });
             let mut lazy_weight_inputs = Vec::new();
             // Look-ahead is a cold selected-factory permission, not an op-name guess.

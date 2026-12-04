@@ -735,18 +735,13 @@ impl ExecutionProvider for CpuExecutionProvider {
         factory.create_node_run_state(node)
     }
 
-    fn lazy_weight_delivery(
-        &self,
-        node: &Node,
-        opset: u64,
-        input_idx: usize,
-    ) -> onnx_runtime_ep_api::LazyWeightDelivery {
+    fn weight_delivery(&self, node: &Node, opset: u64) -> onnx_runtime_ep_api::NodeWeightDelivery {
         self.context
             .registry
             .lookup(&node.op_type, &node.domain, opset)
             .map_or(
-                onnx_runtime_ep_api::LazyWeightDelivery::Resident,
-                |factory| factory.lazy_weight_delivery(node, input_idx),
+                onnx_runtime_ep_api::NodeWeightDelivery::Resident,
+                |factory| factory.weight_delivery(node),
             )
     }
 
@@ -1667,21 +1662,18 @@ mod tests {
             creates: Arc<AtomicUsize>,
         }
         impl KernelFactory for Factory {
-            fn lazy_weight_delivery(
-                &self,
-                _: &Node,
-                slot: usize,
-            ) -> onnx_runtime_ep_api::LazyWeightDelivery {
-                if slot != 0 {
-                    return onnx_runtime_ep_api::LazyWeightDelivery::Resident;
-                }
-                onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
-                    boundary: if self.block == 1 {
-                        onnx_runtime_ep_api::LazyWeightBoundary::MatMul
-                    } else {
-                        onnx_runtime_ep_api::LazyWeightBoundary::MatMulNBits
+            fn weight_delivery(&self, _node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
+                onnx_runtime_ep_api::NodeWeightDelivery::Independent(vec![(
+                    0,
+                    onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
+                        boundary: if self.block == 1 {
+                            onnx_runtime_ep_api::LazyWeightBoundary::MatMul
+                        } else {
+                            onnx_runtime_ep_api::LazyWeightBoundary::MatMulNBits
+                        },
+                        prefetch: true,
                     },
-                }
+                )])
             }
             fn expert_bank_metadata(
                 &self,
@@ -1751,7 +1743,8 @@ mod tests {
             graph.opset_imports.insert(node.domain.clone(), opset);
             assert_eq!(
                 provider
-                    .lazy_weight_delivery(&node, graph.effective_opset(&node).unwrap(), 0)
+                    .weight_delivery(&node, graph.effective_opset(&node).unwrap())
+                    .input(0)
                     .boundary(),
                 expected.map(|v| if v == 1 {
                     onnx_runtime_ep_api::LazyWeightBoundary::MatMul
@@ -1760,7 +1753,7 @@ mod tests {
                 })
             );
             assert_eq!(
-                provider.lazy_weight_delivery(&node, opset, 1),
+                provider.weight_delivery(&node, opset).input(1),
                 onnx_runtime_ep_api::LazyWeightDelivery::Resident
             );
             let facts = provider.expert_bank_metadata(&graph, &node).unwrap();

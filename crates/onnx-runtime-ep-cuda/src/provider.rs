@@ -3108,14 +3108,16 @@ impl CudaExecutionProvider {
                 RouteResidencyBindingReject::NoExpertGroups,
             ));
         }
-        if let Some(group) = discovered
-            .iter()
-            .find(|group| group.boundary != onnx_runtime_ep_api::LazyWeightBoundary::QMoe)
-        {
+        if let Some((group, boundary)) = discovered.iter().find_map(|group| {
+            group
+                .boundary
+                .filter(|boundary| *boundary != onnx_runtime_ep_api::LazyWeightBoundary::QMoe)
+                .map(|boundary| (group, boundary))
+        }) {
             return PreparedRouteFinalization::Complete(RouteResidencyInstallOutcome::Rejected(
                 RouteResidencyBindingReject::UnsupportedBoundary {
                     node: group.node,
-                    boundary: group.boundary,
+                    boundary,
                 },
             ));
         }
@@ -3478,8 +3480,8 @@ impl CudaExecutionProvider {
         };
         let device_ordinal = self.device.index as i32;
         let expected_device = self.device.index;
-        let groups = onnx_runtime_ep_api::expert_weight_groups(graph, |node, slot| {
-            self.lazy_weight_delivery(node, graph.effective_opset(node).unwrap_or(0), slot)
+        let groups = onnx_runtime_ep_api::expert_weight_groups(graph, |node| {
+            self.weight_delivery(node, graph.effective_opset(node).unwrap_or(0))
         });
         match build_route_residency_boundaries(
             &groups,
@@ -4740,17 +4742,12 @@ impl ExecutionProvider for CudaExecutionProvider {
         }
     }
 
-    fn lazy_weight_delivery(
-        &self,
-        node: &Node,
-        opset: u64,
-        input_idx: usize,
-    ) -> onnx_runtime_ep_api::LazyWeightDelivery {
+    fn weight_delivery(&self, node: &Node, opset: u64) -> onnx_runtime_ep_api::NodeWeightDelivery {
         self.registry
             .lookup(&node.op_type, &node.domain, opset)
             .map_or(
-                onnx_runtime_ep_api::LazyWeightDelivery::Resident,
-                |factory| factory.lazy_weight_delivery(node, input_idx),
+                onnx_runtime_ep_api::NodeWeightDelivery::Resident,
+                |factory| factory.weight_delivery(node),
             )
     }
 

@@ -7044,18 +7044,20 @@ pub struct MatMulNBitsFactory {
 }
 
 impl KernelFactory for MatMulNBitsFactory {
-    fn lazy_weight_delivery(
-        &self,
-        _node: &Node,
-        input_idx: usize,
-    ) -> onnx_runtime_ep_api::LazyWeightDelivery {
-        if matches!(input_idx, 1..=5) {
-            onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
-                boundary: onnx_runtime_ep_api::LazyWeightBoundary::MatMulNBits,
-            }
-        } else {
-            onnx_runtime_ep_api::LazyWeightDelivery::Resident
-        }
+    fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
+        onnx_runtime_ep_api::NodeWeightDelivery::Independent(
+            (1..node.inputs.len().min(6))
+                .map(|slot| {
+                    (
+                        slot,
+                        onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
+                            boundary: onnx_runtime_ep_api::LazyWeightBoundary::MatMulNBits,
+                            prefetch: true,
+                        },
+                    )
+                })
+                .collect(),
+        )
     }
 
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {

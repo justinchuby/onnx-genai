@@ -12,6 +12,16 @@ use std::{alloc::Layout, mem::MaybeUninit, num::NonZeroUsize};
 
 pub(crate) struct Factory;
 impl KernelFactory for Factory {
+    fn weight_delivery(&self, node: &Node) -> onnx_runtime_ep_api::NodeWeightDelivery {
+        if RoutedMoe::<SoftmaxFirst>::parse(node).is_err() {
+            return onnx_runtime_ep_api::NodeWeightDelivery::Resident;
+        }
+        onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
+            (2..node.inputs.len().min(8)).collect(),
+            onnx_runtime_ep_api::LazyWeightDelivery::Resident,
+        ))
+    }
+
     fn expert_bank_metadata(
         &self,
         graph: &onnx_runtime_ir::Graph,

@@ -133,16 +133,15 @@ fn external_initializer(graph: &mut Graph, name: &str, dtype: DataType, offset: 
 }
 
 fn provider_delivery_for_fixture(
-    _node: &Node,
-    slot: usize,
-) -> onnx_runtime_ep_api::LazyWeightDelivery {
-    if matches!(slot, 2..=13) {
+    node: &onnx_runtime_ir::Node,
+) -> onnx_runtime_ep_api::NodeWeightDelivery {
+    onnx_runtime_ep_api::NodeWeightDelivery::Atomic(onnx_runtime_ep_api::AtomicWeightBank::new(
+        (2..node.inputs.len()).collect(),
         onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
-            boundary: onnx_runtime_ep_api::LazyWeightBoundary::QMoe,
-        }
-    } else {
-        onnx_runtime_ep_api::LazyWeightDelivery::Resident
-    }
+            boundary: LazyWeightBoundary::QMoe,
+            prefetch: false,
+        },
+    ))
 }
 
 fn qmoe_graph_and_bank(mapping_id: usize) -> (Graph, NodeId, FinalizedExpertBank) {
@@ -188,12 +187,10 @@ fn qmoe_graph_and_bank(mapping_id: usize) -> (Graph, NodeId, FinalizedExpertBank
         node.attributes.insert(name.into(), value);
     }
     let node_id = graph.insert_node(node);
-    let group = expert_weight_groups(&graph, |node, slot| {
-        provider_delivery_for_fixture(node, slot)
-    })
-    .into_iter()
-    .next()
-    .expect("QMoE group");
+    let group = expert_weight_groups(&graph, provider_delivery_for_fixture)
+        .into_iter()
+        .next()
+        .expect("QMoE group");
     let members = group
         .members
         .iter()

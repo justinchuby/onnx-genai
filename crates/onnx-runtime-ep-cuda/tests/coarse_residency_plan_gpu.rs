@@ -1434,7 +1434,7 @@ fn expert_group_member_failure_forces_whole_group_fallback() {
     // QMoE bank (as `expert_weight_groups` would derive from the graph).
     let groups = vec![ExpertWeightGroup {
         node: NodeId(0),
-        boundary: LazyWeightBoundary::QMoe,
+        boundary: Some(LazyWeightBoundary::QMoe),
         members: vec![value_fc1, value_fc2],
     }];
 
@@ -1600,7 +1600,7 @@ fn expert_group_equal_hot_sets_normalize_and_transition_together() {
 
     let groups = vec![ExpertWeightGroup {
         node: NodeId(0),
-        boundary: LazyWeightBoundary::QMoe,
+        boundary: Some(LazyWeightBoundary::QMoe),
         members: vec![value_fc1, value_fc2],
     }];
 
@@ -1767,7 +1767,7 @@ fn expert_group_disagreeing_hot_sets_rejects_whole_group_with_zero_side_effects(
 
     let groups = vec![ExpertWeightGroup {
         node: NodeId(0),
-        boundary: LazyWeightBoundary::QMoe,
+        boundary: Some(LazyWeightBoundary::QMoe),
         members: vec![value_fc1, value_fc2],
     }];
 
@@ -1943,7 +1943,7 @@ fn expert_group_expert_count_domain_mismatch_rejects_whole_group_with_zero_side_
 
     let groups = vec![ExpertWeightGroup {
         node: NodeId(0),
-        boundary: LazyWeightBoundary::QMoe,
+        boundary: Some(LazyWeightBoundary::QMoe),
         members: vec![value_fc1, value_fc2],
     }];
 
@@ -2122,7 +2122,7 @@ fn expert_group_unsupported_member_metadata_rejects_whole_group_before_mutation(
 
     let groups = vec![ExpertWeightGroup {
         node: NodeId(0),
-        boundary: LazyWeightBoundary::QMoe,
+        boundary: Some(LazyWeightBoundary::QMoe),
         members: vec![value_fc1, value_fc2],
     }];
 
@@ -2295,7 +2295,7 @@ fn expert_group_successful_transition_then_later_member_rollback_reverts_whole_g
 
     let groups = vec![ExpertWeightGroup {
         node: NodeId(0),
-        boundary: LazyWeightBoundary::QMoe,
+        boundary: Some(LazyWeightBoundary::QMoe),
         members: vec![value_fc1, value_fc2],
     }];
 
@@ -2498,7 +2498,7 @@ fn expert_group_mixed_decision_shape_rejects_whole_group_with_zero_side_effects(
 
     let groups = vec![ExpertWeightGroup {
         node: NodeId(0),
-        boundary: LazyWeightBoundary::QMoe,
+        boundary: Some(LazyWeightBoundary::QMoe),
         members: vec![value_fc1, value_fc2],
     }];
 

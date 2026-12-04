@@ -840,17 +840,17 @@ pub(crate) fn validate_route_residency_bindings(
         return Err(RouteResidencyBindingReject::NoExpertGroups);
     }
     for group in groups {
+        let Some(boundary) = group.boundary else {
+            continue;
+        };
         if !has_source(group.node) {
             return Err(
-                if group
-                    .boundary
-                    .route_telemetry_producer_may_appear_after_compilation()
-                {
+                if boundary.route_telemetry_producer_may_appear_after_compilation() {
                     RouteResidencyBindingReject::NoTelemetrySource { node: group.node }
                 } else {
                     RouteResidencyBindingReject::TelemetryProducerUnsupported {
                         node: group.node,
-                        boundary: group.boundary,
+                        boundary,
                     }
                 },
             );
@@ -864,7 +864,11 @@ pub(crate) fn validate_route_residency_bindings(
             }
         }
     }
-    Ok(groups.to_vec())
+    Ok(groups
+        .iter()
+        .filter(|group| group.boundary.is_some())
+        .cloned()
+        .collect())
 }
 
 /// Construct one production boundary per property-discovered expert group.
@@ -911,7 +915,9 @@ pub fn build_route_residency_boundaries(
                 Arc::clone(&sources[&group.node]),
                 Arc::clone(&residency),
                 group.members.clone(),
-                group.boundary,
+                group
+                    .boundary
+                    .expect("validated protocol-bearing route group"),
                 group_catalogs,
                 group_allocators,
                 Arc::clone(&device_pool),
@@ -1478,21 +1484,44 @@ mod binding_tests {
         (graph.insert_node(node), weight)
     }
 
+    #[test]
+    fn resident_atomic_bank_never_needs_telemetry_catalog_or_allocator() {
+        let group = ExpertWeightGroup {
+            node: NodeId(41),
+            boundary: None,
+            members: vec![ValueId(7)],
+        };
+        let resolved = validate_route_residency_bindings(
+            &[group],
+            |_| panic!("Resident bank must not ask for telemetry"),
+            |_| panic!("Resident bank must not ask for a catalog"),
+            |_| panic!("Resident bank must not ask for an allocator"),
+        )
+        .unwrap();
+        assert!(
+            resolved.is_empty(),
+            "no armed authority may be constructed for a Resident declaration"
+        );
+    }
+
     fn selected_groups(graph: &Graph) -> Vec<ExpertWeightGroup> {
         // The pure fixtures declare their test factory's exact input contract.
-        onnx_runtime_ep_api::expert_weight_groups(graph, |node, slot| {
-            let boundary = match (node.domain.as_str(), node.op_type.as_str(), slot) {
-                ("com.microsoft", "QMoE", 2..) => Some(LazyWeightBoundary::QMoe),
-                ("pkg.nxrt._private", "BlockQuantizedMoE", 1..) => {
-                    Some(LazyWeightBoundary::BlockQuantizedMoe)
+        onnx_runtime_ep_api::expert_weight_groups(graph, |node| {
+            let (start, boundary) = match (node.domain.as_str(), node.op_type.as_str()) {
+                ("com.microsoft", "QMoE") => (2, LazyWeightBoundary::QMoe),
+                ("pkg.nxrt._private", "BlockQuantizedMoE") => {
+                    (1, LazyWeightBoundary::BlockQuantizedMoe)
                 }
-                _ => None,
+                _ => return onnx_runtime_ep_api::NodeWeightDelivery::Resident,
             };
-            boundary.map_or(
-                onnx_runtime_ep_api::LazyWeightDelivery::Resident,
-                |boundary| onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
-                    boundary,
-                },
+            onnx_runtime_ep_api::NodeWeightDelivery::Atomic(
+                onnx_runtime_ep_api::AtomicWeightBank::new(
+                    (start..node.inputs.len()).collect(),
+                    onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
+                        boundary,
+                        prefetch: false,
+                    },
+                ),
             )
         })
     }
@@ -1514,7 +1543,7 @@ mod binding_tests {
         assert_eq!(groups.len(), 1);
         let group = &groups[0];
         assert_eq!(group.node, node);
-        assert_eq!(group.boundary, LazyWeightBoundary::QMoe);
+        assert_eq!(group.boundary, Some(LazyWeightBoundary::QMoe));
         assert_eq!(group.members, members, "exact fc1/fc2/fc3 membership bound");
     }
 

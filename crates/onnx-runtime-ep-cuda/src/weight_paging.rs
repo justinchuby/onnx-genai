@@ -3953,12 +3953,12 @@ impl CudaWeightResidency {
         let mut seen = HashSet::new();
         let mut external_ranges = Vec::<(PathBuf, usize, usize, ValueId)>::new();
         for bank in banks.iter().filter(|bank| bank.lazy_members().is_some()) {
-            if bank.group().boundary == LazyWeightBoundary::BlockQuantizedMoe {
+            if bank.group().boundary == Some(LazyWeightBoundary::BlockQuantizedMoe) {
                 return Err(RouteBankReservationReject::BlockQuantizedMoeUnavailable {
                     node: bank.group().node,
                 });
             }
-            if bank.group().boundary != LazyWeightBoundary::QMoe {
+            if bank.group().boundary != Some(LazyWeightBoundary::QMoe) {
                 return Err(RouteBankReservationReject::IdentityMismatch {
                     value: bank
                         .group()
@@ -4054,7 +4054,7 @@ impl CudaWeightResidency {
                 }
                 if endpoint > isize::MAX as usize
                     || region.mapping_id == 0
-                    || member.weight.boundary != bank.group().boundary
+                    || Some(member.weight.boundary) != bank.group().boundary
                     || member.weight.dtype != member.catalog.dtype()
                     || member.weight.shape != *expected_shape
                     || region.offset != member.catalog.tensor_offset()
