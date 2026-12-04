@@ -3,7 +3,7 @@
 //! These declarations prove neither ownership nor residency. The caller must
 //! separately establish immutable initializer provenance and backing extent.
 use onnx_runtime_ir::{Graph, Node, ValueId};
-use onnx_runtime_loader::{ExpertStorageOrder, ExpertTensorLayout};
+use onnx_runtime_loader::ExpertTensorLayout;
 
 /// A contiguous expert partition of one source operand. This is metadata, not
 /// an admission, an allocation, or permission to page a bank independently.
@@ -15,7 +15,7 @@ pub struct ExpertBankMetadata {
 
 /// QMoE's positional bank contract, shared by selected CPU/CUDA factories.
 /// No payloads or rewritten Cast producers are inspected. Invalid/unresolved
-/// declarations remain explicit non-pageable layouts instead of guessed ranges.
+/// declarations with unknown geometry produce no facts instead of guessed ranges.
 pub fn qmoe_metadata(graph: &Graph, node: &Node) -> Vec<ExpertBankMetadata> {
     let attr = |key, default| match node.attr(key) {
         Some(a) => a.as_int().and_then(|n| usize::try_from(n).ok()),
@@ -47,24 +47,11 @@ pub fn qmoe_metadata(graph: &Graph, node: &Node) -> Vec<ExpertBankMetadata> {
             let Some(weight) = graph.initializers.get(&value) else {
                 continue;
             };
-            let layout = blocks
-                .and_then(|blocks| {
-                    onnx_runtime_loader::qmoe_expert_tensor_layout(
-                        bits,
-                        block,
-                        blocks,
-                        weight.dims(),
-                    )
-                })
-                .unwrap_or_else(|| ExpertTensorLayout {
-                    version: 1,
-                    source_shape: weight.dims().to_vec(),
-                    experts: 0,
-                    rows_per_expert: 0,
-                    storage_elements_per_row: 0,
-                    order: ExpertStorageOrder::Interleaved,
-                    quantization: None,
-                });
+            let Some(layout) = blocks.and_then(|blocks| {
+                onnx_runtime_loader::qmoe_expert_tensor_layout(bits, block, blocks, weight.dims())
+            }) else {
+                continue;
+            };
             result.push(ExpertBankMetadata { value, layout });
         }
     }
@@ -75,6 +62,7 @@ pub fn qmoe_metadata(graph: &Graph, node: &Node) -> Vec<ExpertBankMetadata> {
 mod tests {
     use super::*;
     use onnx_runtime_ir::{Attribute, DataType, NodeId, WeightRef, static_shape};
+    use onnx_runtime_loader::ExpertStorageOrder;
 
     #[test]
     fn qmoe_factories_share_slots_but_never_follow_cast_payload_origins() {
@@ -116,6 +104,17 @@ mod tests {
             facts
                 .iter()
                 .all(|fact| fact.layout.order == ExpertStorageOrder::ExpertMajor)
+        );
+        // A dynamic scale block axis cannot establish FC1 geometry. Keep the
+        // independent concrete FC2 facts; never fabricate an interleaved bank.
+        graph.value_mut(cast).shape[2] =
+            onnx_runtime_ir::Dim::Symbolic(onnx_runtime_ir::SymbolId(0));
+        let facts = qmoe_metadata(&graph, &node);
+        assert_eq!(facts.len(), 2);
+        assert!(
+            facts.iter().all(
+                |fact| Some(fact.value) == node.inputs[5] || Some(fact.value) == node.inputs[6]
+            )
         );
     }
 }

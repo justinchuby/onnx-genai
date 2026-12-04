@@ -6094,6 +6094,10 @@ impl ExecutionProvider for WeightDeliveryEp {
         alignment: usize,
         role: onnx_runtime_memory_api::MemoryRole,
     ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::WorkspaceAllocation> {
+        if self.native_metadata_observer.is_some() {
+            self.deliveries.lock().unwrap().push("allocate_workspace");
+            return self.cpu.allocate_workspace(capacity, alignment, role);
+        }
         let size = usize::try_from(capacity.minimum()).map_err(|_| {
             onnx_runtime_ep_api::EpError::KernelFailed(format!(
                 "workspace minimum {} exceeds usize; reduce workspace dimensions",
@@ -6124,6 +6128,16 @@ impl ExecutionProvider for WeightDeliveryEp {
         }
         self.allocate(size, alignment)
             .map(onnx_runtime_ep_api::WorkspaceAllocation::new)
+    }
+    fn deallocate_workspace(
+        &self,
+        workspace: onnx_runtime_ep_api::WorkspaceAllocation,
+    ) -> onnx_runtime_ep_api::Result<()> {
+        if self.native_metadata_observer.is_some() {
+            self.cpu.deallocate_workspace(workspace)
+        } else {
+            self.deallocate(workspace.into_buffer())
+        }
     }
 }
 
@@ -6950,11 +6964,11 @@ fn qmoe_expert_region_candidates_partition_expert_major_bank_without_changing_ha
 }
 
 #[test]
-fn qmoe_expert_region_candidates_record_reason_for_non_rank3_layout() {
+fn qmoe_expert_region_candidates_omit_unknown_geometry_without_changing_handles() {
     let (mut graph, weights, path) = qmoe_expert_region_fixture();
     // Corrupt the fc1 packed initializer to rank-2 so it can no longer derive
-    // an expert-major layout; the candidate map must still record a reason
-    // via `NonPageableReason`, not silently omit or panic.
+    // an expert-major layout; discovery must omit unknown geometry rather
+    // than invent an interleaved storage contract.
     let packed_value = graph
         .initializers
         .keys()
@@ -6984,21 +6998,12 @@ fn qmoe_expert_region_candidates_record_reason_for_non_rank3_layout() {
     )
     .unwrap();
 
-    // Rank-2 dims cannot derive an expert-major layout, but the value must
-    // still be recorded (not silently dropped) with an explicit
-    // `NonPageableReason`; the untouched rank-3 scales tensor is still
-    // pageable.
     let candidates = executor.expert_region_candidates();
-    assert_eq!(candidates.len(), 2);
-    let packed_catalog = candidates
-        .get(&packed_value)
-        .expect("rank-2 fc1_packed must still be recorded, not silently omitted");
-    assert!(!packed_catalog.is_pageable());
-    assert_eq!(
-        packed_catalog.pageability(),
-        &onnx_runtime_loader::Pageability::NonPageable(
-            onnx_runtime_loader::NonPageableReason::NotExpertMajor
-        )
+    assert_eq!(candidates.len(), 1);
+    assert!(!candidates.contains_key(&packed_value));
+    assert!(
+        candidates.values().all(|catalog| catalog.is_pageable()),
+        "known scales remain visible"
     );
 
     // The weight handle map is unaffected either way: still exactly one lazy
@@ -16916,9 +16921,9 @@ fn qmoe_residency_plan_surfaces_non_pageable_reason_without_changing_handles() {
         WeightRef::External {
             path: path.clone(),
             offset: 0,
-            length: 24,
+            length: 23,
             dtype: DataType::Uint8,
-            dims: vec![6, 4],
+            dims: vec![2, 3, 4],
         },
     );
 
@@ -16942,7 +16947,10 @@ fn qmoe_residency_plan_surfaces_non_pageable_reason_without_changing_handles() {
         }) => {
             assert_eq!(
                 reason,
-                &onnx_runtime_loader::NonPageableReason::NotExpertMajor
+                &onnx_runtime_loader::NonPageableReason::ExternalLengthMismatch {
+                    expected: 24,
+                    actual: 23
+                }
             );
         }
         other => panic!("expected non-pageable whole-bank reason, got {other:?}"),

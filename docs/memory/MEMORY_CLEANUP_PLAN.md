@@ -4763,7 +4763,9 @@ extent at discovery separately from layout declarations. The metadata does not
 retain that mapping owner; actual WeightStore/WeightHandle lifetime and admission
 contracts remain mandatory. Only a pageable result offers checked ranges.
 Conflicting consumer layouts produce
-one deterministic explicit non-pageable diagnostic. A catalog stores uniform
+one deterministic explicit non-pageable diagnostic. Unknown QMoE source geometry
+is omitted rather than labeled interleaved; a real invalid declared byte extent
+still produces a non-pageable diagnostic. A catalog stores uniform
 expert stride/extent, deriving individual ranges without an O(experts) allocation.
 Inline/unresolved/unbacked declarations do not become pageable; dynamic operands,
 overridable defaults and value-changing producers do not mint source proofs.

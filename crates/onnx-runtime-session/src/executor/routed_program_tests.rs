@@ -31,6 +31,14 @@ impl Drop for Guard {
     }
 }
 impl ExecutionProvider for ProbeEp {
+    fn expert_bank_metadata(
+        &self,
+        graph: &Graph,
+        node: &Node,
+    ) -> onnx_runtime_ep_api::Result<Vec<onnx_runtime_ep_api::ExpertBankMetadata>> {
+        self.cpu.expert_bank_metadata(graph, node)
+    }
+
     fn name(&self) -> &str {
         "routed_program_probe"
     }

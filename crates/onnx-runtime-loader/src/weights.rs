@@ -544,6 +544,16 @@ impl WeightRegionCatalog {
                 );
             }
         };
+        // Independently addressable experts must start at real byte boundaries.
+        // Whole-byte length equality alone misses six-bit formats (two one-
+        // element experts occupy two bytes but expert 1 starts at bit six).
+        if layout.experts > 1
+            && dtype.is_sub_byte()
+            && !((elements_per_expert % 8) * dtype.bit_size()).is_multiple_of(8)
+        {
+            return Self::non_pageable(path, tensor_offset, tensor_len, dtype, layout,
+                NonPageableReason::Range("expert partitions do not align with the source tensor's physical byte boundaries".into()));
+        }
         let source_elements = match checked_product(dims, "source shape element count") {
             Ok(value) => value,
             Err(error) => {
@@ -2318,6 +2328,28 @@ mod tests {
             matches!(WeightRegionCatalog::classify(&overflow_weight, overflow).pageability(),
             Pageability::NonPageable(NonPageableReason::Range(message)) if message.contains("overflow"))
         );
+        // Both logical products overflow while physical UINT2 bytes still fit.
+        // This specifically rejects treating None == None as equal geometry;
+        // later byte-count/endpoint checks alone would accept this declaration.
+        let experts = 1usize << (usize::BITS - 2);
+        let narrow_overflow = ExpertTensorLayout {
+            source_shape: vec![experts, 4],
+            experts,
+            rows_per_expert: 1,
+            storage_elements_per_row: 4,
+            ..layout.clone()
+        };
+        let narrow_weight = WeightRef::External {
+            path: "uint2-overflow.bin".into(),
+            offset: 0,
+            length: experts,
+            dtype: DataType::Uint2,
+            dims: narrow_overflow.source_shape.clone(),
+        };
+        assert!(
+            matches!(WeightRegionCatalog::classify(&narrow_weight, narrow_overflow).pageability(),
+            Pageability::NonPageable(NonPageableReason::Range(message)) if message.contains("overflow"))
+        );
         let mut inconsistent = layout;
         inconsistent.rows_per_expert = 2;
         assert!(matches!(
@@ -2370,6 +2402,46 @@ mod tests {
             WeightRegionCatalog::for_mapped_tensor_view(DataType::Uint4, &[3], 2, single)
                 .is_pageable()
         );
+        for dtype in [DataType::Float6E2M3, DataType::Float6E3M2] {
+            for experts in [2, 3] {
+                let shape = vec![experts];
+                let layout = ExpertTensorLayout {
+                    version: 1,
+                    source_shape: shape.clone(),
+                    experts,
+                    rows_per_expert: 1,
+                    storage_elements_per_row: 1,
+                    order: ExpertStorageOrder::ExpertMajor,
+                    quantization: None,
+                };
+                let bytes = dtype.checked_storage_bytes(experts).unwrap();
+                assert!(
+                    matches!(WeightRegionCatalog::for_mapped_tensor_view(dtype, &shape, bytes, layout).pageability(),
+                    Pageability::NonPageable(NonPageableReason::Range(message)) if message.contains("byte boundaries"))
+                );
+            }
+            for (experts, elements) in [(1, 1), (2, 4)] {
+                let shape = vec![experts, elements];
+                let layout = ExpertTensorLayout {
+                    version: 1,
+                    source_shape: shape.clone(),
+                    experts,
+                    rows_per_expert: 1,
+                    storage_elements_per_row: elements,
+                    order: ExpertStorageOrder::ExpertMajor,
+                    quantization: None,
+                };
+                assert!(
+                    WeightRegionCatalog::for_mapped_tensor_view(
+                        dtype,
+                        &shape,
+                        dtype.checked_storage_bytes(experts * elements).unwrap(),
+                        layout
+                    )
+                    .is_pageable()
+                );
+            }
+        }
     }
 
     #[test]
