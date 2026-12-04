@@ -7213,3 +7213,7 @@ mod native_plugin_arena_tests;
 
 #[path = "engine_controlflow_snapshot_tests.rs"]
 mod engine_controlflow_snapshot_tests;
+
+#[cfg(target_os = "macos")]
+#[path = "native_plugin_constant_fusion_tests.rs"]
+mod native_plugin_constant_fusion_tests;
