@@ -379,6 +379,15 @@ jobs:
       # resolver forces LF separators for the same reason: pwsh strips CRLF
       # when it splits native output, bash does not, and a trailing "\r" on
       # each token reaches cargo as part of the package name.
+      # NETWORK SETUP: bounded public upstream fixtures, pinned independently
+      # of Cargo. The following offline tests never fetch tokenizer data.
+      - name: Cache pinned tokenizer test fixtures
+        uses: actions/cache@v6
+        with:
+          path: .cache/tokenizer-test-fixtures
+          key: tokenizer-test-fixtures-${{ hashFiles('.github/scripts/tokenizer_test_fixtures.json') }}
+      - name: Prepare and verify pinned tokenizer test fixtures
+        run: python .github/scripts/prepare_tokenizer_test_fixtures.py
       - name: Test Linux offline crates
         shell: bash
         run: |
@@ -621,6 +630,8 @@ jobs:
       # all non-maintained primaries. No global cap/allow is introduced.
       - name: Test maintained-source lint rejection boundaries
         run: python -m unittest discover -s .github/scripts -p test_maintained_lint.py
+      - name: Test offline tokenizer fixture setup controls
+        run: python -m unittest discover -s .github/scripts -p test_prepare_tokenizer_test_fixtures.py
       - name: Check maintained template source and distribution policies
         run: python -m unittest discover -s scripts -p test_minijinja_distribution.py
       - name: Check maintained matcher, tokenizer and template source provenance
@@ -944,6 +955,15 @@ jobs:
         if: runner.os != 'Linux'
         run: cargo build --locked -p onnx-runtime-ep-cpu-plugin --all-features
 
+      # NETWORK SETUP: bounded public upstream fixtures, pinned independently
+      # of Cargo. The following offline tests never fetch tokenizer data.
+      - name: Cache pinned tokenizer test fixtures
+        uses: actions/cache@v6
+        with:
+          path: .cache/tokenizer-test-fixtures
+          key: tokenizer-test-fixtures-${{ hashFiles('.github/scripts/tokenizer_test_fixtures.json') }}
+      - name: Prepare and verify pinned tokenizer test fixtures
+        run: python .github/scripts/prepare_tokenizer_test_fixtures.py
       - name: Test cross-platform offline crates with coverage
         shell: bash
         run: |
@@ -1025,6 +1045,15 @@ jobs:
       # Platform execution is the signal here; coverage for most of these
       # offline crates is already reported by x64/macOS lanes, and ARM64
       # instrumentation owned the critical path.
+      # NETWORK SETUP: bounded public upstream fixtures, pinned independently
+      # of Cargo. The following offline tests never fetch tokenizer data.
+      - name: Cache pinned tokenizer test fixtures
+        uses: actions/cache@v6
+        with:
+          path: .cache/tokenizer-test-fixtures
+          key: tokenizer-test-fixtures-${{ hashFiles('.github/scripts/tokenizer_test_fixtures.json') }}
+      - name: Prepare and verify pinned tokenizer test fixtures
+        run: python .github/scripts/prepare_tokenizer_test_fixtures.py
       - name: Test cross-platform offline crates
         shell: bash
         run: |
