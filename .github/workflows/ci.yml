@@ -638,6 +638,12 @@ jobs:
           test -n "$packages" || { echo "::error::lane 'lint' resolved to an empty package set"; exit 1; }
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked --all-targets $packages -- -D warnings
 
+      # The offline CPU/plugin feature audit resolves the locked workspace
+      # graph, including packages this lane does not otherwise compile.
+      - name: Fetch the locked dependency graph
+        if: ${{ !cancelled() }}
+        run: cargo fetch --locked
+
       - name: Check final native export release can return to plugin code
         run: |
           cc -shared -fPIC -Wall -Wextra -Werror \
@@ -1007,6 +1013,12 @@ jobs:
       - name: Install Python test dependencies
         run: python -m pip install --upgrade numpy onnxscript
 
+      # The offline CPU/plugin feature audit resolves the locked workspace
+      # graph, including packages this lane does not otherwise compile.
+      - name: Fetch the locked dependency graph
+        if: ${{ !cancelled() }}
+        run: cargo fetch --locked
+
       # Validate the native plugin cdylib on this platform.
       - name: Build the native CPU plugin cdylib
         run: cargo build --locked --target aarch64-pc-windows-msvc -p onnx-runtime-ep-cpu-plugin --all-features
@@ -1190,6 +1202,12 @@ jobs:
           else
             cargo install cargo-llvm-cov --version "$CARGO_LLVM_COV_VERSION" --locked --force
           fi
+
+      # The offline CPU/plugin feature audit resolves the locked workspace
+      # graph, including packages this lane does not otherwise compile.
+      - name: Fetch the locked dependency graph
+        if: ${{ !cancelled() }}
+        run: cargo fetch --locked
 
       # Build the Native-default CLI without downloading an ORT runtime. This
       # reference test lane provisions its pinned comparison library explicitly.

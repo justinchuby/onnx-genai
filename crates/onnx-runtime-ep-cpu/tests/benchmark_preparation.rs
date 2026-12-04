@@ -187,7 +187,12 @@ fn benchmark_adapter_refuses_growth_alignment_and_unresolved_binding_without_lau
     let error = prepared
         .execute(&[a.view()], &mut [y.view_mut()])
         .unwrap_err();
-    assert!(error.to_string().contains("real prefix binding"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("bound workspace preparation without implementing its binding hook"),
+        "{error}"
+    );
     assert_eq!(counts.launches.load(Ordering::Relaxed), 0);
     counts.bind.store(false, Ordering::Relaxed);
     prepared.execute(&[a.view()], &mut [y.view_mut()]).unwrap();
