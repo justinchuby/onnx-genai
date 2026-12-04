@@ -1183,6 +1183,7 @@ pub(super) fn ort_api() -> *const ort::OrtApi {
         GetTensorTypeAndShape: Some(host_get_tensor_type_and_shape),
         ReleaseTensorTypeAndShapeInfo: Some(host_release_tensor_type_and_shape_info),
         GetTensorData: Some(host_get_tensor_data),
+        GetTensorSizeInBytes: Some(host_get_tensor_size_in_bytes),
         GetTensorMemoryInfo: Some(host_get_tensor_memory_info),
         CompareMemoryInfo: Some(host_compare_memory_info),
         MemoryInfoGetDeviceType: Some(host_memory_info_device_type),
@@ -1936,6 +1937,44 @@ unsafe extern "C" fn host_string_tensor_content(
         offset += string.len();
     }
     ptr::null_mut()
+}
+
+/// Standard ORT 1.23+ storage query: return this value's actual byte view,
+/// including packed storage, never inferred shape bytes or owner capacity.
+unsafe extern "C" fn host_get_tensor_size_in_bytes(
+    value: *const ort::OrtValue,
+    out: *mut usize,
+) -> ort::OrtStatusPtr {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if out.is_null() {
+            return status_error(
+                "GetTensorSizeInBytes failed: output pointer is null; pass writable size storage",
+            );
+        }
+        // SAFETY: the standard C API requires a valid writable output pointer.
+        unsafe { *out = 0 };
+        if value.is_null() {
+            return status_error(
+                "GetTensorSizeInBytes failed: tensor value is null; pass a live Host OrtValue",
+            );
+        }
+        // SAFETY: the caller supplies a live value created by this host API.
+        let value = ort_value_from_ptr(value);
+        if matches!(&value.storage, HostOrtValueStorage::Strings(_)) {
+            return status_error(
+                "GetTensorSizeInBytes does not support string tensors; use GetStringTensorDataLength and GetStringTensorContent",
+            );
+        }
+        let bytes = value.byte_len();
+        // SAFETY: out was checked and references caller-owned size storage.
+        unsafe { *out = bytes };
+        ptr::null_mut()
+    })) {
+        Ok(status) => status,
+        Err(_) => status_error(
+            "GetTensorSizeInBytes failed: tensor storage query panicked; recreate the provider plan and inspect its retained storage owner",
+        ),
+    }
 }
 
 unsafe extern "C" fn host_get_tensor_data(
@@ -2863,6 +2902,164 @@ unsafe extern "C" fn host_ep_graph_support_info_add_nodes_to_fuse(
 mod tests {
     use super::*;
     use onnx_runtime_ir::{Node, static_shape};
+
+    fn tensor_size_value(storage: HostOrtValueStorage) -> HostOrtValue {
+        HostOrtValue {
+            // Deliberately different geometry: the size callback must expose
+            // actual storage so its caller can detect a short/malformed tensor.
+            tensor: HostTensorTypeAndShapeInfo::concrete(DataType::Uint8, &[100]).unwrap(),
+            storage,
+        }
+    }
+    fn tensor_size(value: &HostOrtValue) -> usize {
+        let mut size = usize::MAX;
+        let api = unsafe { &*ort_api() };
+        let status = unsafe {
+            api.GetTensorSizeInBytes.unwrap()((value as *const HostOrtValue).cast(), &mut size)
+        };
+        assert!(status.is_null());
+        size
+    }
+
+    #[test]
+    fn tensor_size_uses_owned_borrowed_and_retained_view_extents() {
+        let mut owned = Vec::with_capacity(64);
+        owned.extend([1, 2, 3, 4, 5]);
+        assert_eq!(
+            tensor_size(&tensor_size_value(HostOrtValueStorage::Owned(owned))),
+            5
+        );
+        // A size query must not read the payload, even for a borrowed view.
+        assert_eq!(
+            tensor_size(&tensor_size_value(HostOrtValueStorage::Borrowed {
+                ptr: std::ptr::dangling_mut::<u8>().cast(),
+                len: 9,
+            })),
+            9
+        );
+        #[derive(Debug)]
+        struct Span {
+            owner: Arc<Vec<u8>>,
+            range: std::ops::Range<usize>,
+        }
+        impl onnx_runtime_ir::TensorByteStorage for Span {
+            fn as_bytes(&self) -> &[u8] {
+                &self.owner[self.range.clone()]
+            }
+        }
+        let original = Arc::new(vec![0; 64]);
+        let bytes = onnx_runtime_ir::TensorBytes::from_storage(Span {
+            owner: original.clone(),
+            range: 13..19,
+        });
+        assert_eq!(
+            tensor_size(&tensor_size_value(HostOrtValueStorage::Retained(bytes))),
+            6
+        );
+        assert_eq!(original.len(), 64);
+        let packed = HostOrtValue {
+            tensor: HostTensorTypeAndShapeInfo::concrete(DataType::Int4, &[7]).unwrap(),
+            storage: HostOrtValueStorage::Owned(vec![0; 4]),
+        };
+        assert_eq!(tensor_size(&packed), 4);
+        for storage in [
+            HostOrtValueStorage::Owned(Vec::new()),
+            HostOrtValueStorage::Borrowed {
+                ptr: ptr::null_mut(),
+                len: 0,
+            },
+            HostOrtValueStorage::Retained(Vec::<u8>::new().into()),
+        ] {
+            assert_eq!(tensor_size(&tensor_size_value(storage)), 0);
+        }
+    }
+
+    #[test]
+    fn tensor_size_is_available_on_actual_compute_input_subviews_before_data() {
+        let source = [11u8, 22, 33, 44, 55, 66];
+        let shape = [2usize];
+        let stride = [1i64];
+        let inputs = [TensorView::new(
+            crate::DevicePtr(source.as_ptr().cast()),
+            DataType::Uint8,
+            &shape,
+            &stride,
+            onnx_runtime_ir::DeviceId::cpu(),
+        )
+        .with_byte_offset(3)];
+        let mut outputs: [TensorMut<'_>; 0] = [];
+        let context = HostKernelContext::new(&inputs, &mut outputs).unwrap();
+        let api = unsafe { &*ort_api() };
+        let raw = (&context as *const HostKernelContext).cast();
+        let mut input = ptr::null();
+        let mut size = usize::MAX;
+        unsafe {
+            assert!(api.KernelContext_GetInput.unwrap()(raw, 0, &mut input).is_null());
+            // Size first: neither GetTensorData nor a payload read is needed.
+            assert!(api.GetTensorSizeInBytes.unwrap()(input, &mut size).is_null());
+            assert_eq!(size, 2);
+            let mut data = ptr::null();
+            assert!(api.GetTensorData.unwrap()(input, &mut data).is_null());
+            assert_eq!(data, source.as_ptr().add(3).cast());
+        }
+    }
+
+    #[test]
+    fn tensor_size_rejects_null_arguments_and_strings_with_actionable_status() {
+        let api = unsafe { &*ort_api() };
+        let numeric = tensor_size_value(HostOrtValueStorage::Owned(vec![1]));
+        let strings = tensor_size_value(HostOrtValueStorage::Strings(vec![b"abc".to_vec()]));
+        let mut size = usize::MAX;
+        for (value, out, message) in [
+            (ptr::null(), &mut size as *mut usize, "tensor value is null"),
+            (
+                (&numeric as *const HostOrtValue).cast(),
+                ptr::null_mut(),
+                "output pointer is null",
+            ),
+            (
+                (&strings as *const HostOrtValue).cast(),
+                &mut size as *mut usize,
+                "does not support string tensors",
+            ),
+        ] {
+            let status = unsafe { api.GetTensorSizeInBytes.unwrap()(value, out) };
+            assert!(!status.is_null());
+            let detail =
+                unsafe { CStr::from_ptr(api.GetErrorMessage.unwrap()(status)) }.to_string_lossy();
+            assert!(detail.contains(message), "{detail}");
+            unsafe { api.ReleaseStatus.unwrap()(status) };
+        }
+        assert_eq!(size, 0);
+    }
+
+    #[test]
+    fn tensor_size_fences_storage_owner_panics() {
+        #[derive(Debug)]
+        struct PanickingStorage;
+        impl onnx_runtime_ir::TensorByteStorage for PanickingStorage {
+            fn as_bytes(&self) -> &[u8] {
+                panic!("injected retained byte owner query");
+            }
+        }
+        let value = tensor_size_value(HostOrtValueStorage::Retained(
+            onnx_runtime_ir::TensorBytes::from_storage(PanickingStorage),
+        ));
+        let mut size = usize::MAX;
+        let api = unsafe { &*ort_api() };
+        let status = unsafe {
+            api.GetTensorSizeInBytes.unwrap()((&value as *const HostOrtValue).cast(), &mut size)
+        };
+        assert!(!status.is_null());
+        let detail =
+            unsafe { CStr::from_ptr(api.GetErrorMessage.unwrap()(status)) }.to_string_lossy();
+        assert!(
+            detail.contains("GetTensorSizeInBytes") && detail.contains("panicked"),
+            "{detail}"
+        );
+        assert_eq!(size, 0);
+        unsafe { api.ReleaseStatus.unwrap()(status) };
+    }
 
     struct ColdResolver(Arc<onnx_runtime_loader::WeightStore>);
     impl onnx_runtime_optimizer::InitializerResolver for ColdResolver {
