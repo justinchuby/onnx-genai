@@ -9,8 +9,14 @@ const LOOP: &str = include_str!("fixtures/squeeze-symbolic/loop.textproto");
 const ZERO: &str = include_str!("fixtures/squeeze-symbolic/zero.textproto");
 const RANDOM_IF: &str = include_str!("fixtures/squeeze-symbolic/random-if.textproto");
 fn session(source: &str) -> Result<InferenceSession> {
-    let bytes = onnx_runtime_loader::proto::textproto_to_binary(source)?;
-    let graph = onnx_runtime_loader::load_model_bytes(&bytes)?;
+    let bytes = onnx_runtime_loader::proto::textproto_to_binary(
+        source,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )?;
+    let graph = onnx_runtime_loader::load_model_bytes(
+        &bytes,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )?;
     Ok(InferenceSession::from_graph(graph)?)
 }
 fn boolean(values: &[u8]) -> Result<Tensor> {

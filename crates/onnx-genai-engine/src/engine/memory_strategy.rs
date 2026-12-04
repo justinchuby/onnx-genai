@@ -127,14 +127,18 @@ pub(crate) fn force_managed_weight_streaming_from_env_value(value: Option<&str>)
     }
 }
 
-pub(crate) fn analyze_model_memory(model_path: &Path) -> GraphMemoryEvidence {
-    match onnx_runtime_loader::load_model(model_path) {
-        Ok(graph) => analyze_graph_memory(&graph),
-        Err(error) => GraphMemoryEvidence {
+pub(crate) fn analyze_model_memory(
+    model_path: &Path,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
+) -> anyhow::Result<GraphMemoryEvidence> {
+    match onnx_runtime_loader::load_model(model_path, limits) {
+        Ok(graph) => Ok(analyze_graph_memory(&graph)),
+        Err(error @ onnx_runtime_loader::LoaderError::LoadLimit { .. }) => Err(error.into()),
+        Err(error) => Ok(GraphMemoryEvidence {
             access_pattern: WeightAccessPattern::Unknown,
             per_layer_weight_bytes: Vec::new(),
             reason: format!("ONNX graph analysis was unavailable: {error}"),
-        },
+        }),
     }
 }
 
@@ -142,17 +146,19 @@ pub(crate) fn analyze_model_memory(model_path: &Path) -> GraphMemoryEvidence {
 pub(crate) fn analyze_model_memory_with_keyed_weights(
     model_path: &Path,
     files: &[onnx_runtime_loader::KeyedWeightFile],
-) -> GraphMemoryEvidence {
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
+) -> anyhow::Result<GraphMemoryEvidence> {
     if files.is_empty() {
-        return analyze_model_memory(model_path);
+        return analyze_model_memory(model_path, limits);
     }
-    match onnx_runtime_loader::load_model_with_keyed_weights(model_path, files) {
-        Ok((graph, _weights)) => analyze_graph_memory(&graph),
-        Err(error) => GraphMemoryEvidence {
+    match onnx_runtime_loader::load_model_with_keyed_weights(model_path, files, limits) {
+        Ok((graph, _weights)) => Ok(analyze_graph_memory(&graph)),
+        Err(error @ onnx_runtime_loader::LoaderError::LoadLimit { .. }) => Err(error.into()),
+        Err(error) => Ok(GraphMemoryEvidence {
             access_pattern: WeightAccessPattern::Unknown,
             per_layer_weight_bytes: Vec::new(),
             reason: format!("ONNX graph/keyed-weight analysis was unavailable: {error}"),
-        },
+        }),
     }
 }
 
@@ -1846,7 +1852,9 @@ mod tests {
     fn model_path_inference_reads_live_graph_fixture() {
         let model_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm/model.onnx.textproto");
-        let evidence = analyze_model_memory(&model_path);
+        let evidence =
+            analyze_model_memory(&model_path, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap();
 
         assert_eq!(
             evidence.access_pattern,

@@ -12,6 +12,7 @@ use std::sync::Arc;
 /// Actual auxiliary resources supplied by the owning Engine. This does not
 /// claim ownership of inline/IR weights outside the existing loader profile.
 pub(crate) struct NativeDraftLoadResources {
+    pub(crate) onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
     pub(crate) cpu: onnx_runtime_ep_cpu::CpuMemoryResources,
     pub(crate) mapping: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
     pub(crate) scope: ProcessorAllocationScope,
@@ -35,12 +36,13 @@ impl NativeDraftExecutor {
             "independent Native Draft currently requires an explicitly selected CPU target/proposer profile; select Native CPU rather than implicitly transferring target state across devices"
         );
         NativeDraftVocabulary::graph_size(target, Some(target_vocabulary), "target")?;
-        let mut metadata = load_inference_metadata(directory).with_context(|| {
-            format!(
-                "resolve independent Native Draft metadata at {}",
-                directory.root.display()
-            )
-        })?;
+        let mut metadata = load_inference_metadata(directory, &config.onnx_load_limits)
+            .with_context(|| {
+                format!(
+                    "resolve independent Native Draft metadata at {}",
+                    directory.root.display()
+                )
+            })?;
         admit_inference_metadata(&metadata)
             .context("admit independent Native Draft package semantics")?;
         let workflow = &metadata.pipeline.as_ref().context(
@@ -51,7 +53,11 @@ impl NativeDraftExecutor {
             "independent Native Draft package '{}' requires composite execution beyond its declared decoder; export a complete independent decoder artifact rather than skipping workflow effects",
             directory.root.display()
         );
-        maybe_fill_hybrid_io_from_graph(&mut metadata, &directory.model_path)?;
+        maybe_fill_hybrid_io_from_graph(
+            &mut metadata,
+            &directory.model_path,
+            &config.onnx_load_limits,
+        )?;
         let tokenizer = directory.tokenizer_asset.load().with_context(|| {
             format!(
                 "load independent Native Draft tokenizer {}",
@@ -65,6 +71,7 @@ impl NativeDraftExecutor {
             &directory.model_path,
             NativeDecodeDevice::Cpu,
             NativeDecodeLoadOptions {
+                onnx_load_limits: &resources.onnx_load_limits,
                 state_scope: resources.scope.clone(),
                 parameter_overlay_sources: &[],
                 external_mapping_admission: resources.mapping,
@@ -120,6 +127,7 @@ impl NativeDraftExecutor {
                     config.decode_precision,
                     decoder.inference_session().graph(),
                     &graph_weights,
+                    &config.onnx_load_limits,
                 )
                 .context("resolve independent Native Draft portable artifact identity")?,
             );

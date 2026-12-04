@@ -97,7 +97,7 @@ impl Fixture {
             &mut scratch,
         )
         .unwrap();
-        let binary = textproto_to_binary(std::str::from_utf8(&scratch[..len]).unwrap()).unwrap();
+        let binary = textproto_to_binary(std::str::from_utf8(&scratch[..len]).unwrap(), &onnx_runtime_loader::OnnxLoadLimits::default()).unwrap();
         (container, binary)
     }
 }

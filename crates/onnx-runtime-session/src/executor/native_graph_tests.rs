@@ -8,7 +8,10 @@ use onnx_runtime_ir::{TensorData, static_shape};
 fn provider(weights: Arc<WeightStore>) -> Arc<CpuExecutionProvider> {
     let mut provider = CpuExecutionProvider::new()
         .unwrap()
-        .with_graph_compiler(Arc::new(NativeGraphCompiler::new(weights)));
+        .with_graph_compiler(Arc::new(NativeGraphCompiler::new(
+            weights,
+            Default::default(),
+        )));
     provider.initialize(&EpConfig::default()).unwrap();
     Arc::new(provider)
 }
@@ -487,6 +490,7 @@ fn scoped_capture_bank_needs_no_cold_or_warm_staging_and_forgets_addresses() {
         Arc::new(ep),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let bank = Tensor::from_f32(&[ELEMENTS], &vec![1.; ELEMENTS]).unwrap();
@@ -1006,7 +1010,7 @@ fn extracted_complete_expert_region_executes_with_original_weights_and_math() {
     }
     graph.set_inputs(vec![x, first_weight, down_weight]);
     let leaf = ep.fork_for_native_execution().unwrap();
-    let mut full = Executor::build(graph, weights, leaf, None, None).unwrap();
+    let mut full = Executor::build(graph, weights, leaf, None, None, &Default::default()).unwrap();
     for (values, first_values, down_values) in [
         (
             [1., 2., -3., 4.],
@@ -1224,8 +1228,15 @@ fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
         })
         .unwrap();
     let leaf = host.fork_for_native_execution().unwrap();
-    let mut reference =
-        Executor::build(graph, Arc::new(WeightStore::new()), leaf, None, None).unwrap();
+    let mut reference = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        leaf,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     for (expert, count) in [1usize, 3, 2].into_iter().enumerate() {
         let values: Vec<f32> = (0..count * 2).map(|i| (i as f32 - 2.) * 0.2).collect();
         let x = Tensor::from_f32(&[count, 2], &values).unwrap();

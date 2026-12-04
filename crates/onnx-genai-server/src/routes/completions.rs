@@ -3704,16 +3704,19 @@ mod prompt_rendering_tests {
     fn audio_reasoning_fixture_declares_single_decoder_and_causal_wav_features() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
-        let directory = onnx_genai_ort::PipelineModelDirectory::load_if_declared(&root)
-            .unwrap()
-            .expect("fixture must declare its typed workflow");
+        let directory = onnx_genai_ort::PipelineModelDirectory::load_if_declared(
+            &root,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .unwrap()
+        .expect("fixture must declare its typed workflow");
         let classification = onnx_genai_metadata::classify_workflow(&directory.spec.workflow);
         let decoder = classification
             .contracted_single_decoder()
             .expect("audio features must not disguise the decoder as an uncontracted composite");
         let abi = onnx_genai_metadata::decoder_abi(&directory.spec.workflow, decoder).unwrap();
         assert_eq!(abi.audio_features_input.as_deref(), Some("audio_features"));
-        let setup = crate::multimodal::load(&root)
+        let setup = crate::multimodal::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
             .unwrap()
             .expect("single-decoder topology must retain declared audio input setup");
         let spec = setup.multimodal.audio.unwrap();

@@ -12,6 +12,7 @@ pub(crate) mod batched;
 pub mod byte_grammar;
 mod byte_stream;
 pub mod config;
+pub use onnx_runtime_loader::OnnxLoadLimits;
 mod startup_lora;
 pub use startup_lora::StartupLoraAdapter;
 pub(crate) mod connector_bridge;

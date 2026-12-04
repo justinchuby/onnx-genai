@@ -61,11 +61,12 @@ use std::collections::{HashMap, HashSet};
 
 use onnx_runtime_ir::{Attribute, DataType, Node, NodeId, is_default_domain, normalize_domain};
 
-use crate::LoaderError;
 use crate::proto::onnx::{
     AttributeProto, FunctionProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto,
     ValueInfoProto, attribute_proto, type_proto,
 };
+use crate::{LoaderError, OnnxLoadLimits};
+use prost::Message;
 
 /// Predicate deciding whether a matched function-call node should be **kept as
 /// an op** (a fused kernel claims it) instead of being inlined into its body.
@@ -78,6 +79,461 @@ use crate::proto::onnx::{
 /// `false` (or an unresolved dtype the caller declines on) inlines it, so the
 /// default behavior is preserved for every op no kernel claims.
 pub type KeepAsOp<'a> = dyn Fn(&Node, u64, &[DataType]) -> bool + 'a;
+
+/// Cold expansion guard. Visits include function-call nodes and transient cloned
+/// body nodes, so even an acyclic function DAG with no final outputs is bounded.
+/// Byte/tensor bounds apply before cloning; they are conservative representation
+/// bounds, not allocator accounting. Kept function declarations are never cloned.
+struct ExpansionBudget<'a> {
+    limits: &'a OnnxLoadLimits,
+    nodes: usize,
+    items: usize,
+    bytes: usize,
+    tensors: crate::limits::InlineTensorBudget<'a>,
+}
+impl<'a> ExpansionBudget<'a> {
+    fn new(limits: &'a OnnxLoadLimits) -> Self {
+        Self {
+            limits,
+            nodes: 0,
+            items: 0,
+            bytes: 0,
+            tensors: crate::limits::InlineTensorBudget::new(limits),
+        }
+    }
+    fn add(
+        total: &mut usize,
+        amount: usize,
+        name: &'static str,
+        maximum: usize,
+    ) -> Result<(), LoaderError> {
+        *total = total.checked_add(amount).ok_or(LoaderError::LoadLimit {
+            limit: name,
+            requested: usize::MAX,
+            maximum,
+        })?;
+        crate::limits::check(name, *total, maximum)
+    }
+    fn depth(&self, depth: usize) -> Result<(), LoaderError> {
+        crate::limits::check("nesting_depth", depth, self.limits.nesting_depth.get())
+    }
+    fn visit(&mut self, depth: usize) -> Result<(), LoaderError> {
+        self.depth(depth)?;
+        Self::add(
+            &mut self.nodes,
+            1,
+            "expanded_nodes",
+            self.limits.expanded_nodes.get(),
+        )
+    }
+    fn items(&mut self, amount: usize) -> Result<(), LoaderError> {
+        Self::add(
+            &mut self.items,
+            amount,
+            "proto_items",
+            self.limits.proto_items.get(),
+        )
+    }
+    fn bytes(&mut self, amount: usize) -> Result<(), LoaderError> {
+        Self::add(
+            &mut self.bytes,
+            amount,
+            "binary_bytes",
+            self.limits.binary_bytes.get(),
+        )
+    }
+    fn node_structure(&mut self, node: &NodeProto, depth: usize) -> Result<(), LoaderError> {
+        self.visit(depth)?;
+        for amount in [
+            node.input.len(),
+            node.output.len(),
+            node.attribute.len(),
+            node.metadata_props.len(),
+            node.device_configurations.len(),
+        ] {
+            self.items(amount)?;
+        }
+        for attr in &node.attribute {
+            self.attribute_structure(attr, depth)?;
+        }
+        Ok(())
+    }
+    fn attribute_structure(
+        &mut self,
+        attr: &AttributeProto,
+        depth: usize,
+    ) -> Result<(), LoaderError> {
+        self.depth(depth)?;
+        for amount in [
+            attr.floats.len(),
+            attr.ints.len(),
+            attr.strings.len(),
+            attr.tensors.len(),
+            attr.graphs.len(),
+            attr.sparse_tensors.len(),
+            attr.type_protos.len(),
+        ] {
+            self.items(amount)?;
+        }
+        for tensor in attr.t.iter().chain(&attr.tensors) {
+            self.tensor_structure(tensor, depth + 1)?;
+        }
+        for tensor in attr.sparse_tensor.iter().chain(&attr.sparse_tensors) {
+            self.sparse_structure(tensor, depth + 1)?;
+        }
+        if let Some(tp) = &attr.tp {
+            self.type_structure(tp, depth + 1)?;
+        }
+        for tp in &attr.type_protos {
+            self.type_structure(tp, depth + 1)?;
+        }
+        if let Some(graph) = &attr.g {
+            self.graph_structure(graph, depth + 1)?;
+        }
+        for graph in &attr.graphs {
+            self.graph_structure(graph, depth + 1)?;
+        }
+        Ok(())
+    }
+    // Charge decoded repeated structure before any clone. Payload-byte limits
+    // cannot substitute for these counts: a tensor may have many unit dims.
+    fn tensor_structure(
+        &mut self,
+        tensor: &crate::proto::onnx::TensorProto,
+        depth: usize,
+    ) -> Result<(), LoaderError> {
+        self.depth(depth)?;
+        self.items(16)?; // Covers each singular/packed-field header conservatively.
+        for count in [
+            tensor.dims.len(),
+            tensor.float_data.len(),
+            tensor.int32_data.len(),
+            tensor.string_data.len(),
+            tensor.int64_data.len(),
+            tensor.double_data.len(),
+            tensor.uint64_data.len(),
+        ] {
+            self.items(count)?;
+        }
+        for _ in tensor.external_data.iter().chain(&tensor.metadata_props) {
+            self.items(3)?;
+        }
+        if tensor.segment.is_some() {
+            self.items(3)?;
+        }
+        Ok(())
+    }
+    fn sparse_structure(
+        &mut self,
+        tensor: &crate::proto::onnx::SparseTensorProto,
+        depth: usize,
+    ) -> Result<(), LoaderError> {
+        self.depth(depth)?;
+        self.items(3)?;
+        self.items(tensor.dims.len())?;
+        for value in tensor.values.iter().chain(&tensor.indices) {
+            self.tensor_structure(value, depth + 1)?;
+        }
+        Ok(())
+    }
+    fn type_structure(
+        &mut self,
+        value: &crate::proto::onnx::TypeProto,
+        depth: usize,
+    ) -> Result<(), LoaderError> {
+        self.depth(depth)?;
+        self.items(1)?;
+        match &value.value {
+            Some(type_proto::Value::SequenceType(t)) => {
+                if let Some(v) = &t.elem_type {
+                    self.type_structure(v, depth + 1)?;
+                }
+            }
+            Some(type_proto::Value::OptionalType(t)) => {
+                if let Some(v) = &t.elem_type {
+                    self.type_structure(v, depth + 1)?;
+                }
+            }
+            Some(type_proto::Value::MapType(t)) => {
+                if let Some(v) = &t.value_type {
+                    self.type_structure(v, depth + 1)?;
+                }
+            }
+            Some(type_proto::Value::TensorType(t)) => {
+                if let Some(shape) = &t.shape {
+                    self.items(1)?;
+                    for _ in &shape.dim {
+                        self.items(3)?;
+                    }
+                }
+            }
+            Some(type_proto::Value::SparseTensorType(t)) => {
+                if let Some(shape) = &t.shape {
+                    self.items(1)?;
+                    for _ in &shape.dim {
+                        self.items(3)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn graph_structure(&mut self, graph: &GraphProto, depth: usize) -> Result<(), LoaderError> {
+        self.depth(depth)?;
+        for amount in [
+            graph.initializer.len(),
+            graph.sparse_initializer.len(),
+            graph.input.len(),
+            graph.output.len(),
+            graph.value_info.len(),
+            graph.quantization_annotation.len(),
+            graph.metadata_props.len(),
+        ] {
+            self.items(amount)?;
+        }
+        for tensor in &graph.initializer {
+            self.tensor_structure(tensor, depth + 1)?;
+        }
+        for tensor in &graph.sparse_initializer {
+            self.sparse_structure(tensor, depth + 1)?;
+        }
+        for value in graph
+            .input
+            .iter()
+            .chain(&graph.output)
+            .chain(&graph.value_info)
+        {
+            if let Some(tp) = &value.r#type {
+                self.type_structure(tp, depth + 1)?;
+            }
+        }
+        for node in &graph.node {
+            self.node_structure(node, depth)?;
+        }
+        Ok(())
+    }
+    fn node_clone(&mut self, node: &NodeProto, depth: usize) -> Result<(), LoaderError> {
+        self.node_structure(node, depth)?;
+        for attr in &node.attribute {
+            self.tensors.attribute(attr)?;
+        }
+        self.bytes(node.encoded_len())
+    }
+    fn attribute_clone(&mut self, attr: &AttributeProto, depth: usize) -> Result<(), LoaderError> {
+        self.attribute_structure(attr, depth)?;
+        self.tensors.attribute(attr)?;
+        self.bytes(attr.encoded_len())
+    }
+    fn graph_header(&mut self, graph: &GraphProto, depth: usize) -> Result<(), LoaderError> {
+        self.depth(depth)?;
+        for amount in [
+            graph.initializer.len(),
+            graph.sparse_initializer.len(),
+            graph.input.len(),
+            graph.output.len(),
+            graph.value_info.len(),
+            graph.quantization_annotation.len(),
+            graph.metadata_props.len(),
+        ] {
+            self.items(amount)?;
+        }
+        for tensor in &graph.initializer {
+            self.tensor_structure(tensor, depth + 1)?;
+            self.tensors.charge(tensor)?;
+            self.bytes(tensor.encoded_len())?;
+        }
+        for tensor in &graph.sparse_initializer {
+            self.sparse_structure(tensor, depth + 1)?;
+            if let Some(t) = &tensor.values {
+                self.tensors.charge(t)?;
+            }
+            if let Some(t) = &tensor.indices {
+                self.tensors.charge(t)?;
+            }
+            self.bytes(tensor.encoded_len())?;
+        }
+        for value in graph
+            .input
+            .iter()
+            .chain(&graph.output)
+            .chain(&graph.value_info)
+        {
+            if let Some(tp) = &value.r#type {
+                self.type_structure(tp, depth + 1)?;
+            }
+            self.bytes(value.encoded_len())?;
+        }
+        for value in &graph.quantization_annotation {
+            self.bytes(value.encoded_len())?;
+        }
+        for value in &graph.metadata_props {
+            self.bytes(value.encoded_len())?;
+        }
+        self.bytes(graph.name.len())?;
+        self.bytes(graph.doc_string.len())
+    }
+}
+
+/// Cumulative admission for cold IR function legalization. Shared immutable
+/// payload owners are retained; owned graph structure is checked before cloning.
+pub struct IrFunctionExpansionBudget<'a> {
+    budget: ExpansionBudget<'a>,
+}
+impl<'a> IrFunctionExpansionBudget<'a> {
+    pub fn new(limits: &'a OnnxLoadLimits) -> Self {
+        Self {
+            budget: ExpansionBudget::new(limits),
+        }
+    }
+    pub fn graph(
+        &mut self,
+        graph: &onnx_runtime_ir::Graph,
+        depth: usize,
+    ) -> Result<(), LoaderError> {
+        self.budget.depth(depth)?;
+        self.budget.items(graph.values.capacity())?;
+        self.budget.items(graph.nodes.capacity())?;
+        for (_, value) in graph.values.iter() {
+            if let Some(name) = &value.name {
+                self.budget.bytes(name.len())?;
+            }
+            for meta in value
+                .metadata_props
+                .iter()
+                .chain(&value.initializer_metadata_props)
+            {
+                self.budget.items(1)?;
+                self.budget.bytes(meta.encoded_len())?;
+            }
+            if let Some(tp) = &value.declared_type {
+                self.budget.type_structure(tp, depth + 1)?;
+                self.budget.bytes(tp.encoded_len())?;
+            }
+        }
+        for domain in graph.opset_imports.keys() {
+            self.budget.items(1)?;
+            self.budget.bytes(domain.len())?;
+        }
+        for (_, node) in graph.nodes.iter() {
+            self.node(node, depth)?;
+        }
+        for nested in graph.subgraphs.values() {
+            self.graph(nested, depth + 1)?;
+        }
+        for function in graph.model_functions.values() {
+            self.function(function, depth + 1)?;
+        }
+        for tensor in graph.sparse_initializers.values() {
+            self.budget.sparse_structure(tensor, depth + 1)?;
+            if let Some(t) = &tensor.values {
+                self.budget.tensors.charge(t)?;
+            }
+            if let Some(t) = &tensor.indices {
+                self.budget.tensors.charge(t)?;
+            }
+            self.budget.bytes(tensor.encoded_len())?;
+        }
+        Ok(())
+    }
+    pub fn function(
+        &mut self,
+        function: &onnx_runtime_ir::ModelFunction,
+        depth: usize,
+    ) -> Result<(), LoaderError> {
+        self.budget.depth(depth)?;
+        for node in &function.declaration.node {
+            self.budget.node_clone(node, depth)?;
+        }
+        for attr in &function.declaration.attribute_proto {
+            self.budget.attribute_clone(attr, depth)?;
+        }
+        for value in &function.declaration.value_info {
+            if let Some(tp) = &value.r#type {
+                self.budget.type_structure(tp, depth + 1)?;
+            }
+        }
+        self.budget.bytes(function.declaration.encoded_len())?;
+        self.graph(&function.body, depth)
+    }
+    pub fn node(&mut self, node: &Node, depth: usize) -> Result<(), LoaderError> {
+        self.budget.visit(depth)?;
+        self.budget.items(node.inputs.len())?;
+        self.budget.items(node.outputs.len())?;
+        for text in [&node.name, &node.op_type, &node.domain, &node.overload] {
+            self.budget.bytes(text.len())?;
+        }
+        for (name, attr) in &node.attributes {
+            self.budget.items(1)?;
+            self.budget.bytes(name.len())?;
+            self.attribute(attr, depth)?;
+        }
+        Ok(())
+    }
+    pub fn attribute(&mut self, attr: &Attribute, depth: usize) -> Result<(), LoaderError> {
+        self.budget.depth(depth)?;
+        match attr {
+            Attribute::Graph(g) => self.graph(g, depth + 1)?,
+            Attribute::Graphs(gs) => {
+                self.budget.items(gs.len())?;
+                for g in gs {
+                    self.graph(g, depth + 1)?;
+                }
+            }
+            Attribute::String(s) => self.budget.bytes(s.len())?,
+            Attribute::Strings(ss) => {
+                self.budget.items(ss.len())?;
+                for s in ss {
+                    self.budget.bytes(s.len())?;
+                }
+            }
+            Attribute::Ints(v) => {
+                self.budget.items(v.len())?;
+                self.budget.bytes(v.len().saturating_mul(8))?;
+            }
+            Attribute::Floats(v) => {
+                self.budget.items(v.len())?;
+                self.budget.bytes(v.len().saturating_mul(4))?;
+            }
+            // Tensor payloads are immutable shared owners in IR. Their cloning
+            // does not materialize payload bytes; only dimensions are copied.
+            Attribute::Tensor(t) => self.budget.items(t.dims.len())?,
+            Attribute::Tensors(ts) => {
+                self.budget.items(ts.len())?;
+                for t in ts {
+                    self.budget.items(t.dims.len())?;
+                }
+            }
+            Attribute::SparseTensor(t) => {
+                self.budget.items(t.dims.len())?;
+                self.budget.items(t.values.dims.len())?;
+                self.budget.items(t.indices.dims.len())?;
+            }
+            Attribute::SparseTensors(ts) => {
+                self.budget.items(ts.len())?;
+                for t in ts {
+                    self.budget.items(t.dims.len())?;
+                    self.budget.items(t.values.dims.len())?;
+                    self.budget.items(t.indices.dims.len())?;
+                }
+            }
+            Attribute::TypeProto(t) => {
+                self.budget.type_structure(t, depth + 1)?;
+                self.budget.bytes(t.encoded_len())?;
+            }
+            Attribute::TypeProtos(ts) => {
+                self.budget.items(ts.len())?;
+                for t in ts {
+                    self.budget.type_structure(t, depth + 1)?;
+                    self.budget.bytes(t.encoded_len())?;
+                }
+            }
+            Attribute::Ref { name, .. } => self.budget.bytes(name.len())?,
+            Attribute::Int(_) | Attribute::Float(_) => {}
+        }
+        Ok(())
+    }
+}
 
 enum AttributeBinding<'a, T> {
     Supplied(&'a T),
@@ -140,46 +596,70 @@ pub fn bind_ir_function_attributes(
     call: &Node,
     function: &onnx_runtime_ir::ModelFunction,
     body: &mut onnx_runtime_ir::Graph,
+    limits: &OnnxLoadLimits,
+) -> Result<(), LoaderError> {
+    let mut budget = IrFunctionExpansionBudget::new(limits);
+    bind_ir_function_attributes_with_budget(call, function, body, &mut budget, 0)
+}
+
+/// Bind with the caller's cumulative cold legalization budget.
+pub fn bind_ir_function_attributes_with_budget(
+    call: &Node,
+    function: &onnx_runtime_ir::ModelFunction,
+    body: &mut onnx_runtime_ir::Graph,
+    budget: &mut IrFunctionExpansionBudget<'_>,
+    depth: usize,
 ) -> Result<(), LoaderError> {
     fn bind_graph(
         graph: &mut onnx_runtime_ir::Graph,
         call: &Node,
         function: &onnx_runtime_ir::ModelFunction,
+        budget: &mut IrFunctionExpansionBudget<'_>,
+        depth: usize,
     ) -> Result<(), LoaderError> {
+        budget.budget.depth(depth)?;
         let node_ids: Vec<_> = graph.nodes.keys().collect();
         for node_id in node_ids {
             let keys: Vec<String> = graph.node(node_id).attributes.keys().cloned().collect();
             for key in keys {
+                budget.attribute(&graph.node(node_id).attributes[&key], depth)?;
                 let current = graph.node(node_id).attributes[&key].clone();
-                let replacement = match current {
-                    Attribute::Ref { name, kind } => match resolve_attribute_binding(
-                        &name,
-                        call.attributes.get(&name),
-                        &function.declaration,
-                        fmt_key(&fn_key_of_function(&function.declaration)),
-                        if call.name.is_empty() {
-                            format!("{}::{}", call.domain, call.op_type)
-                        } else {
-                            call.name.clone()
-                        },
-                        kind,
-                        |value| value.kind() as i32,
-                    )? {
-                        Some(AttributeBinding::Supplied(value)) => Some(value.clone()),
-                        Some(AttributeBinding::Default(default)) => Some(
-                            crate::graph_builder::convert_attribute(graph, default)?
+                let replacement =
+                    match current {
+                        Attribute::Ref { name, kind } => {
+                            match resolve_attribute_binding(
+                                &name,
+                                call.attributes.get(&name),
+                                &function.declaration,
+                                fmt_key(&fn_key_of_function(&function.declaration)),
+                                if call.name.is_empty() {
+                                    format!("{}::{}", call.domain, call.op_type)
+                                } else {
+                                    call.name.clone()
+                                },
+                                kind,
+                                |value| value.kind() as i32,
+                            )? {
+                                Some(AttributeBinding::Supplied(value)) => {
+                                    budget.attribute(value, depth)?;
+                                    Some(value.clone())
+                                }
+                                Some(AttributeBinding::Default(default)) => {
+                                    budget.budget.attribute_clone(default, depth)?;
+                                    Some(crate::graph_builder::convert_attribute(graph, default)?
                                 .map(|(_, value)| value)
                                 .ok_or_else(|| LoaderError::MalformedFunctionAttribute {
                                     function: fmt_key(&fn_key_of_function(&function.declaration)),
                                     detail: format!(
                                         "default attribute {name:?} has no encoded value"
                                     ),
-                                })?,
-                        ),
-                        None => None,
-                    },
-                    value => Some(value),
-                };
+                                })?)
+                                }
+                                None => None,
+                            }
+                        }
+                        value => Some(value),
+                    };
                 if let Some(replacement) = replacement {
                     graph.node_mut(node_id).attributes.insert(key, replacement);
                 } else {
@@ -191,22 +671,27 @@ pub fn bind_ir_function_attributes(
             for key in keys {
                 if let Some(attribute) = graph.node_mut(node_id).attributes.get_mut(&key) {
                     match attribute {
-                        Attribute::Graph(nested) => bind_graph(nested, call, function)?,
+                        Attribute::Graph(nested) => {
+                            bind_graph(nested, call, function, budget, depth + 1)?
+                        }
                         Attribute::Graphs(nested) => {
                             for graph in nested {
-                                bind_graph(graph, call, function)?;
+                                bind_graph(graph, call, function, budget, depth + 1)?;
                             }
                         }
                         _ => {}
                     }
                 }
             }
+            for attr in graph.node(node_id).attributes.values() {
+                budget.attribute(attr, depth)?;
+            }
             crate::graph_builder::register_subgraphs(graph, node_id);
         }
         Ok(())
     }
 
-    bind_graph(body, call, function)?;
+    bind_graph(body, call, function, budget, depth)?;
     crate::validate_constant_value_opsets(body)
 }
 
@@ -325,8 +810,11 @@ fn fn_key_of_call(n: &NodeProto) -> FnKey {
 /// When `model.functions` is empty this is a no-op and the input is borrowed
 /// back unchanged (`Cow::Borrowed`). Otherwise a rewritten owned `ModelProto`
 /// is returned with `functions` cleared and function opset imports merged in.
-pub fn inline_functions(model: &ModelProto) -> Result<Cow<'_, ModelProto>, LoaderError> {
-    inline_functions_impl(model, None)
+pub fn inline_functions<'a>(
+    model: &'a ModelProto,
+    limits: &OnnxLoadLimits,
+) -> Result<Cow<'a, ModelProto>, LoaderError> {
+    inline_functions_impl(model, None, limits)
 }
 
 /// Like [`inline_functions`], but a matched function-call node is **kept as an
@@ -338,13 +826,15 @@ pub fn inline_functions(model: &ModelProto) -> Result<Cow<'_, ModelProto>, Loade
 pub fn inline_functions_filtered<'a>(
     model: &'a ModelProto,
     keep_as_op: &KeepAsOp<'_>,
+    limits: &OnnxLoadLimits,
 ) -> Result<Cow<'a, ModelProto>, LoaderError> {
-    inline_functions_impl(model, Some(keep_as_op))
+    inline_functions_impl(model, Some(keep_as_op), limits)
 }
 
 fn inline_functions_impl<'a>(
     model: &'a ModelProto,
     keep_as_op: Option<&KeepAsOp<'_>>,
+    limits: &OnnxLoadLimits,
 ) -> Result<Cow<'a, ModelProto>, LoaderError> {
     if model.functions.is_empty() {
         return Ok(Cow::Borrowed(model));
@@ -359,11 +849,9 @@ fn inline_functions_impl<'a>(
         .graph
         .as_ref()
         .ok_or_else(|| LoaderError::GraphBuild("ModelProto has no graph".into()))?;
+    let mut budget = ExpansionBudget::new(limits);
     // Merging function imports must not reinterpret a source Constant.
-    validate_proto_constant_opsets(&graph.node, &model.opset_import)?;
-    for function in &model.functions {
-        validate_proto_constant_opsets(&function.node, &function.opset_import)?;
-    }
+    validate_proto_constant_opsets(&graph.node, &model.opset_import, limits, 0)?;
 
     // Claim context (value dtypes + per-domain opset) for the keep-as-op
     // predicate, built once from the (merged) top-level metadata. `None` when no
@@ -401,11 +889,53 @@ fn inline_functions_impl<'a>(
         &mut used,
         &mut synthesized_default,
         filter.as_ref(),
+        &mut budget,
+        0,
     )?;
 
-    let mut out = model.clone();
-    out.graph = Some(new_graph);
-    out.opset_import = merged_opset_imports(model);
+    // Clone only retained header fields. Cloning the source graph/functions
+    // first would allocate the very expansion we are trying to admit.
+    for training in &model.training_info {
+        if let Some(g) = &training.initialization {
+            budget.graph_structure(g, 0)?;
+            budget.tensors.graph(g)?;
+        }
+        if let Some(g) = &training.algorithm {
+            budget.graph_structure(g, 0)?;
+            budget.tensors.graph(g)?;
+        }
+        budget.bytes(training.encoded_len())?;
+    }
+    for value in &model.metadata_props {
+        budget.items(1)?;
+        budget.bytes(value.encoded_len())?;
+    }
+    for value in &model.configuration {
+        budget.items(1)?;
+        budget.bytes(value.encoded_len())?;
+    }
+    for text in [
+        &model.producer_name,
+        &model.producer_version,
+        &model.domain,
+        &model.doc_string,
+    ] {
+        budget.bytes(text.len())?;
+    }
+    let mut out = ModelProto {
+        ir_version: model.ir_version,
+        producer_name: model.producer_name.clone(),
+        producer_version: model.producer_version.clone(),
+        domain: model.domain.clone(),
+        model_version: model.model_version,
+        doc_string: model.doc_string.clone(),
+        graph: Some(new_graph),
+        opset_import: merged_opset_imports(model),
+        metadata_props: model.metadata_props.clone(),
+        training_info: model.training_info.clone(),
+        functions: Vec::new(),
+        configuration: model.configuration.clone(),
+    };
     if synthesized_default {
         ensure_default_opset_import(&mut out.opset_import);
     }
@@ -416,8 +946,16 @@ fn inline_functions_impl<'a>(
 fn validate_proto_constant_opsets(
     nodes: &[NodeProto],
     imports: &[OperatorSetIdProto],
+    limits: &OnnxLoadLimits,
+    depth: usize,
 ) -> Result<(), LoaderError> {
-    fn walk(nodes: &[NodeProto], opset: u64) -> Result<(), LoaderError> {
+    fn walk(
+        nodes: &[NodeProto],
+        opset: u64,
+        limits: &OnnxLoadLimits,
+        depth: usize,
+    ) -> Result<(), LoaderError> {
+        crate::limits::check("nesting_depth", depth, limits.nesting_depth.get())?;
         for node in nodes {
             if node.op_type == "Constant" && normalize_domain(&node.domain).is_empty() {
                 for attr in &node.attribute {
@@ -431,10 +969,10 @@ fn validate_proto_constant_opsets(
             }
             for attr in &node.attribute {
                 if let Some(graph) = &attr.g {
-                    walk(&graph.node, opset)?;
+                    walk(&graph.node, opset, limits, depth + 1)?;
                 }
                 for graph in &attr.graphs {
-                    walk(&graph.node, opset)?;
+                    walk(&graph.node, opset, limits, depth + 1)?;
                 }
             }
         }
@@ -446,7 +984,7 @@ fn validate_proto_constant_opsets(
         .find(|import| normalize_domain(&import.domain).is_empty())
         .and_then(|import| u64::try_from(import.version).ok())
         .unwrap_or(0);
-    walk(nodes, opset)
+    walk(nodes, opset, limits, depth)
 }
 
 /// Conservative default `ai.onnx` opset version used only when inlining
@@ -539,6 +1077,7 @@ fn merged_opset_imports(model: &ModelProto) -> Vec<OperatorSetIdProto> {
 /// Rewrite `gp` so its node list contains no calls to any declared function.
 /// Regular nodes are kept (with their control-flow subgraphs recursively
 /// inlined); function-call nodes are replaced by their expanded bodies.
+#[allow(clippy::too_many_arguments)]
 fn inline_graph(
     gp: &GraphProto,
     funcs: &HashMap<FnKey, &FunctionProto>,
@@ -547,9 +1086,22 @@ fn inline_graph(
     used: &mut HashSet<String>,
     synthesized_default: &mut bool,
     filter: Option<&InlineFilter<'_>>,
+    budget: &mut ExpansionBudget<'_>,
+    depth: usize,
 ) -> Result<GraphProto, LoaderError> {
-    let mut out = gp.clone();
-    out.node = Vec::with_capacity(gp.node.len());
+    budget.graph_header(gp, depth)?;
+    let mut out = GraphProto {
+        node: Vec::new(),
+        name: gp.name.clone(),
+        initializer: gp.initializer.clone(),
+        sparse_initializer: gp.sparse_initializer.clone(),
+        doc_string: gp.doc_string.clone(),
+        input: gp.input.clone(),
+        output: gp.output.clone(),
+        value_info: gp.value_info.clone(),
+        quantization_annotation: gp.quantization_annotation.clone(),
+        metadata_props: gp.metadata_props.clone(),
+    };
     for node in &gp.node {
         expand_node(
             node,
@@ -560,6 +1112,8 @@ fn inline_graph(
             synthesized_default,
             filter,
             &mut out.node,
+            budget,
+            depth,
         )?;
     }
     Ok(out)
@@ -580,7 +1134,10 @@ fn expand_node(
     synthesized_default: &mut bool,
     filter: Option<&InlineFilter<'_>>,
     sink: &mut Vec<NodeProto>,
+    budget: &mut ExpansionBudget<'_>,
+    depth: usize,
 ) -> Result<(), LoaderError> {
+    budget.visit(depth)?;
     if let Some(func) = funcs.get(&fn_key_of_call(node)) {
         // Keep-as-op: a fused kernel claims this call, so leave it as an op node
         // for the executor to dispatch (still inline any control-flow subgraph
@@ -594,6 +1151,8 @@ fn expand_node(
                 used,
                 synthesized_default,
                 filter,
+                budget,
+                depth,
             )?);
         } else {
             instantiate(
@@ -606,6 +1165,8 @@ fn expand_node(
                 synthesized_default,
                 filter,
                 sink,
+                budget,
+                depth + 1,
             )?;
         }
     } else {
@@ -617,6 +1178,8 @@ fn expand_node(
             used,
             synthesized_default,
             filter,
+            budget,
+            depth,
         )?);
     }
     Ok(())
@@ -624,6 +1187,7 @@ fn expand_node(
 
 /// Return a copy of `node` whose `Graph`/`Graphs` attribute bodies have had any
 /// function calls inside them inlined.
+#[allow(clippy::too_many_arguments)]
 fn inline_subgraph_attrs(
     node: &NodeProto,
     funcs: &HashMap<FnKey, &FunctionProto>,
@@ -632,14 +1196,37 @@ fn inline_subgraph_attrs(
     used: &mut HashSet<String>,
     synthesized_default: &mut bool,
     filter: Option<&InlineFilter<'_>>,
+    budget: &mut ExpansionBudget<'_>,
+    depth: usize,
 ) -> Result<NodeProto, LoaderError> {
+    budget.node_clone(node, depth)?;
     let mut out = node.clone();
     for attr in &mut out.attribute {
         if let Some(g) = attr.g.as_mut() {
-            *g = inline_graph(g, funcs, counter, stack, used, synthesized_default, filter)?;
+            *g = inline_graph(
+                g,
+                funcs,
+                counter,
+                stack,
+                used,
+                synthesized_default,
+                filter,
+                budget,
+                depth + 1,
+            )?;
         }
         for g in &mut attr.graphs {
-            *g = inline_graph(g, funcs, counter, stack, used, synthesized_default, filter)?;
+            *g = inline_graph(
+                g,
+                funcs,
+                counter,
+                stack,
+                used,
+                synthesized_default,
+                filter,
+                budget,
+                depth + 1,
+            )?;
         }
     }
     Ok(out)
@@ -659,7 +1246,10 @@ fn instantiate(
     synthesized_default: &mut bool,
     filter: Option<&InlineFilter<'_>>,
     sink: &mut Vec<NodeProto>,
+    budget: &mut ExpansionBudget<'_>,
+    depth: usize,
 ) -> Result<(), LoaderError> {
+    budget.depth(depth)?;
     let key = fn_key_of_function(func);
 
     if stack.contains(&key) {
@@ -692,8 +1282,24 @@ fn instantiate(
         });
     }
 
+    // Only an actually expanded declaration is inspected; a claimed function
+    // remains opaque and does not spend budget on its unused body.
+    for node in &func.node {
+        budget.node_structure(node, depth)?;
+    }
+    for names in [&func.input, &func.output] {
+        budget.items(names.len())?;
+        for name in names {
+            budget.bytes(name.len())?;
+        }
+    }
+    validate_proto_constant_opsets(&func.node, &func.opset_import, budget.limits, depth)?;
     let inst_id = *counter;
-    *counter += 1;
+    *counter = counter.checked_add(1).ok_or(LoaderError::LoadLimit {
+        limit: "expanded_nodes",
+        requested: usize::MAX,
+        maximum: budget.limits.expanded_nodes.get(),
+    })?;
 
     // The set of formal names actually produced by a body node. A formal output
     // that is *not* produced is a pass-through of an input (or otherwise-defined
@@ -753,8 +1359,9 @@ fn instantiate(
     // 2. Attribute binding + value renaming for each body node.
     stack.push(key.clone());
     let result = (|| {
-        let mut instantiated: Vec<NodeProto> = Vec::with_capacity(func.node.len());
+        let mut instantiated: Vec<NodeProto> = Vec::new();
         for (idx, bn) in func.node.iter().enumerate() {
+            budget.node_clone(bn, depth)?;
             let mut nn = bn.clone();
 
             // Rename node name to a fresh unique one to avoid duplicate-name
@@ -767,7 +1374,7 @@ fn instantiate(
 
             // Bind attributes (resolve ref_attr_name against the call site) at
             // every depth, including nodes inside control-flow subgraphs (BUG 1).
-            bind_node_attributes(&mut nn, call, func, &key)?;
+            bind_node_attributes(&mut nn, call, func, &key, budget, depth)?;
 
             // Rename value references (inputs/outputs + captured names inside
             // any control-flow subgraph attributes, scope-aware).
@@ -777,13 +1384,24 @@ fn instantiate(
         }
 
         // A tensor-valued attribute may have arrived through a formal binding.
-        validate_proto_constant_opsets(&instantiated, &func.opset_import)?;
+        validate_proto_constant_opsets(&instantiated, &func.opset_import, budget.limits, depth)?;
 
         // Boundary `Identity` aliases for pass-through outputs (BUG 3). Appended
         // last so their source values are already produced. `Identity` is a
         // default-domain op, so record that we synthesized one to guarantee the
         // model declares a default-domain opset import (BUG 3 regression).
         for (k, (src, dst)) in aliases.iter().enumerate() {
+            budget.visit(depth)?;
+            budget.items(3)?;
+            budget.bytes(
+                src.len()
+                    .checked_add(dst.len())
+                    .ok_or(LoaderError::LoadLimit {
+                        limit: "binary_bytes",
+                        requested: usize::MAX,
+                        maximum: budget.limits.binary_bytes.get(),
+                    })?,
+            )?;
             *synthesized_default = true;
             instantiated.push(NodeProto {
                 op_type: "Identity".to_string(),
@@ -806,6 +1424,8 @@ fn instantiate(
                 synthesized_default,
                 filter,
                 &mut expanded,
+                budget,
+                depth,
             )?;
         }
         Ok::<Vec<NodeProto>, LoaderError>(expanded)
@@ -824,18 +1444,21 @@ fn bind_node_attributes(
     call: &NodeProto,
     func: &FunctionProto,
     key: &FnKey,
+    budget: &mut ExpansionBudget<'_>,
+    depth: usize,
 ) -> Result<(), LoaderError> {
+    budget.depth(depth)?;
     let mut bound: Vec<AttributeProto> = Vec::with_capacity(node.attribute.len());
     for attr in &node.attribute {
-        if let Some(mut resolved) = bind_attribute(attr, call, func, key)? {
+        if let Some(mut resolved) = bind_attribute(attr, call, func, key, budget, depth)? {
             if let Some(g) = resolved.g.as_mut() {
                 for sub in &mut g.node {
-                    bind_node_attributes(sub, call, func, key)?;
+                    bind_node_attributes(sub, call, func, key, budget, depth + 1)?;
                 }
             }
             for g in &mut resolved.graphs {
                 for sub in &mut g.node {
-                    bind_node_attributes(sub, call, func, key)?;
+                    bind_node_attributes(sub, call, func, key, budget, depth + 1)?;
                 }
             }
             bound.push(resolved);
@@ -859,8 +1482,11 @@ fn bind_attribute(
     call: &NodeProto,
     func: &FunctionProto,
     key: &FnKey,
+    budget: &mut ExpansionBudget<'_>,
+    depth: usize,
 ) -> Result<Option<AttributeProto>, LoaderError> {
     if attr.ref_attr_name.is_empty() {
+        budget.attribute_clone(attr, depth)?;
         return Ok(Some(attr.clone()));
     }
     let a = &attr.ref_attr_name;
@@ -879,8 +1505,10 @@ fn bind_attribute(
         |value| value.r#type,
     )?;
     let mut bound = match source {
-        Some(AttributeBinding::Supplied(value)) => value.clone(),
-        Some(AttributeBinding::Default(value)) => value.clone(),
+        Some(AttributeBinding::Supplied(value)) | Some(AttributeBinding::Default(value)) => {
+            budget.attribute_clone(value, depth)?;
+            value.clone()
+        }
         None => return Ok(None),
     };
     bound.name = attr.name.clone();
@@ -1060,5 +1688,222 @@ fn node_label(n: &NodeProto) -> String {
         format!("<{}::{} (unnamed)>", n.domain, n.op_type)
     } else {
         n.name.clone()
+    }
+}
+
+#[cfg(test)]
+mod expansion_limit_tests {
+    use super::*;
+    use std::num::NonZeroUsize;
+
+    fn call(name: &str) -> NodeProto {
+        NodeProto {
+            domain: "local".into(),
+            op_type: name.into(),
+            ..Default::default()
+        }
+    }
+    fn model() -> ModelProto {
+        ModelProto {
+            graph: Some(GraphProto {
+                node: vec![call("Top")],
+                ..Default::default()
+            }),
+            functions: vec![
+                FunctionProto {
+                    domain: "local".into(),
+                    name: "Top".into(),
+                    node: vec![call("Leaf"), call("Leaf")],
+                    ..Default::default()
+                },
+                FunctionProto {
+                    domain: "local".into(),
+                    name: "Leaf".into(),
+                    node: vec![NodeProto {
+                        op_type: "Identity".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn acyclic_expansion_is_bounded_and_retry_does_not_mutate_source() {
+        let source = model();
+        let limits = OnnxLoadLimits {
+            expanded_nodes: NonZeroUsize::new(4).unwrap(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            inline_functions(&source, &limits),
+            Err(LoaderError::LoadLimit {
+                limit: "expanded_nodes",
+                ..
+            })
+        ));
+        let expanded = inline_functions(&source, &OnnxLoadLimits::default()).unwrap();
+        assert_eq!(expanded.graph.as_ref().unwrap().node.len(), 2);
+        assert_eq!(source.graph.as_ref().unwrap().node.len(), 1);
+        assert_eq!(source.functions.len(), 2);
+    }
+    #[test]
+    fn expansion_depth_is_checked_before_cloning_next_body() {
+        let source = model();
+        let limits = OnnxLoadLimits {
+            nesting_depth: NonZeroUsize::new(1).unwrap(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            inline_functions(&source, &limits),
+            Err(LoaderError::LoadLimit {
+                limit: "nesting_depth",
+                ..
+            })
+        ));
+    }
+    #[test]
+    fn kept_function_does_not_expand_or_inspect_its_recursive_body() {
+        let mut source = model();
+        source.functions[0].node = vec![call("Top")];
+        let limits = OnnxLoadLimits {
+            nesting_depth: NonZeroUsize::new(1).unwrap(),
+            expanded_nodes: NonZeroUsize::new(3).unwrap(),
+            ..Default::default()
+        };
+        let result = inline_functions_filtered(&source, &|_, _, _| true, &limits).unwrap();
+        assert_eq!(result.graph.as_ref().unwrap().node[0].op_type, "Top");
+    }
+    #[test]
+    fn repeated_default_tensor_attributes_are_charged_before_materialization() {
+        let tensor_attr = AttributeProto {
+            name: "weight".into(),
+            r#type: attribute_proto::AttributeType::Tensor as i32,
+            t: Some(crate::proto::onnx::TensorProto {
+                data_type: 1,
+                raw_data: vec![0; 32],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut source = model();
+        source.functions[1].attribute_proto = vec![tensor_attr];
+        source.functions[1].node[0].attribute = vec![AttributeProto {
+            name: "value".into(),
+            ref_attr_name: "weight".into(),
+            r#type: attribute_proto::AttributeType::Tensor as i32,
+            ..Default::default()
+        }];
+        let limits = OnnxLoadLimits {
+            inline_tensor_bytes: NonZeroUsize::new(40).unwrap(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            inline_functions(&source, &limits),
+            Err(LoaderError::LoadLimit {
+                limit: "inline_tensor_bytes",
+                ..
+            })
+        ));
+    }
+    fn repeated_attribute_model(attribute: AttributeProto, op_type: &str) -> ModelProto {
+        ModelProto {
+            graph: Some(GraphProto {
+                node: (0..12)
+                    .map(|i| NodeProto {
+                        output: vec![format!("y{i}")],
+                        ..call("Leaf")
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            opset_import: vec![OperatorSetIdProto {
+                domain: String::new(),
+                version: 13,
+            }],
+            functions: vec![FunctionProto {
+                domain: "local".into(),
+                name: "Leaf".into(),
+                output: vec!["w".into()],
+                opset_import: vec![OperatorSetIdProto {
+                    domain: String::new(),
+                    version: 13,
+                }],
+                node: vec![NodeProto {
+                    op_type: op_type.into(),
+                    output: vec!["w".into()],
+                    attribute: vec![attribute],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+    fn assert_source_admitted_expansion_rejected(source: ModelProto, maximum: usize) {
+        let limits = OnnxLoadLimits {
+            proto_items: NonZeroUsize::new(maximum).unwrap(),
+            ..Default::default()
+        };
+        let bytes = source.encode_to_vec();
+        crate::proto::admit_model(&bytes, &limits)
+            .expect("compact source must fit the same item cap");
+        assert!(matches!(
+            inline_functions(&source, &limits),
+            Err(LoaderError::LoadLimit {
+                limit: "proto_items",
+                ..
+            })
+        ));
+        let healthy = inline_functions(&source, &OnnxLoadLimits::default()).unwrap();
+        assert_eq!(healthy.graph.as_ref().unwrap().node.len(), 12);
+        // This independently proves that the final representation, rather than
+        // merely conservative transient clone work, exceeds the selected cap.
+        assert!(matches!(
+            crate::proto::admit_model(&healthy.encode_to_vec(), &limits),
+            Err(LoaderError::LoadLimit {
+                limit: "proto_items",
+                ..
+            })
+        ));
+        assert_eq!(source.functions.len(), 1);
+    }
+    #[test]
+    fn admitted_function_tensor_dims_cannot_bypass_expanded_item_limit() {
+        let attribute = AttributeProto {
+            name: "value".into(),
+            r#type: attribute_proto::AttributeType::Tensor as i32,
+            t: Some(crate::proto::onnx::TensorProto {
+                dims: vec![1; 40],
+                data_type: 1,
+                float_data: vec![1.0],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_source_admitted_expansion_rejected(
+            repeated_attribute_model(attribute, "Constant"),
+            256,
+        );
+    }
+    #[test]
+    fn admitted_function_type_shape_cannot_bypass_expanded_item_limit() {
+        let attribute = AttributeProto {
+            name: "annotation".into(), r#type: attribute_proto::AttributeType::TypeProto as i32,
+            tp: Some(crate::proto::onnx::TypeProto {
+                value: Some(type_proto::Value::TensorType(crate::proto::onnx::type_proto::Tensor {
+                    elem_type: 1, shape: Some(crate::proto::onnx::TensorShapeProto {
+                        dim: (0..40).map(|_| crate::proto::onnx::tensor_shape_proto::Dimension {
+                            value: Some(crate::proto::onnx::tensor_shape_proto::dimension::Value::DimValue(1)), ..Default::default()
+                        }).collect()
+                    })
+                })), ..Default::default()
+            }), ..Default::default()
+        };
+        assert_source_admitted_expansion_rejected(
+            repeated_attribute_model(attribute, "Identity"),
+            256,
+        );
     }
 }

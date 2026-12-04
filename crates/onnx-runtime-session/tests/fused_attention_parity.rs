@@ -131,7 +131,7 @@ fn run_variant(masked: bool) {
 
     // (a) Unfused reference: standalone MatMul/Div/[Add]/Softmax/MatMul.
     let mut unfused = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .option("optimization", "none")
         .build()
         .expect("build unfused session");
@@ -139,7 +139,7 @@ fn run_variant(masked: bool) {
 
     // (b) Fused: the full pipeline emits a single FusedAttention.
     let mut fused = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .option("optimization", "all")
         .build()
         .expect("build fused session");

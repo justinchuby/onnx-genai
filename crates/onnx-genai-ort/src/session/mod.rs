@@ -32,7 +32,7 @@ pub use options::{
 use env_config::requested_strict_provider;
 use env_config::{
     cuda_device_id_from_env, device_kv_enabled_from_env, effective_intra_op_threads,
-    fixed_capacity_present_binding_supported, is_textproto_path, requested_non_cpu_provider,
+    fixed_capacity_present_binding_supported, requested_non_cpu_provider,
     shared_kv_present_binding_opt_in_from_env,
 };
 use providers::{
@@ -505,6 +505,35 @@ pub struct Session {
     run_affinity: OwnerThread,
 }
 
+/// The exact encoded representation admitted before entering ORT.
+struct AdmittedModelSnapshot {
+    source_path: std::path::PathBuf,
+    bytes: Vec<u8>,
+    options: SessionOptions,
+}
+impl AdmittedModelSnapshot {
+    fn read(path: &Path, options: SessionOptions) -> Result<Self> {
+        let options = options.for_model_snapshot(path)?;
+        let bytes = onnx_runtime_loader::read_model_binary(path, &options.onnx_load_limits)
+            .map_err(|error| {
+                OrtError::InvalidArgument(format!("admit ONNX model '{}': {error}", path.display()))
+            })?;
+        onnx_runtime_loader::proto::admit_model(&bytes, &options.onnx_load_limits).map_err(
+            |error| {
+                OrtError::InvalidArgument(format!(
+                    "inspect ONNX model '{}': {error}",
+                    path.display()
+                ))
+            },
+        )?;
+        Ok(Self {
+            source_path: path.to_path_buf(),
+            bytes,
+            options,
+        })
+    }
+}
+
 impl Session {
     /// Load an ONNX model from serialized protobuf bytes.
     ///
@@ -532,6 +561,9 @@ impl Session {
         external_files: &[(String, Vec<u8>)],
         options: SessionOptions,
     ) -> Result<Self> {
+        onnx_runtime_loader::proto::admit_model(bytes, &options.onnx_load_limits).map_err(
+            |error| OrtError::InvalidArgument(format!("admit in-memory ONNX model: {error}")),
+        )?;
         let api = crate::error::api()?;
         let create_session = |opts: &SessionOptions| -> std::result::Result<
             *mut onnx_genai_ort_sys::OrtSession,
@@ -625,88 +657,40 @@ impl Session {
 
     /// Load a model from an ONNX file.
     pub fn new(env: &Environment, path: &Path, options: SessionOptions) -> Result<Self> {
-        if !path.exists() {
-            return Err(OrtError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("Model file not found: {}", path.display()),
-            )));
-        }
+        Self::from_admitted_snapshot(env, AdmittedModelSnapshot::read(path, options)?)
+    }
 
-        // Textproto fixtures (`*.textproto`) are git-friendly ONNX protobuf
-        // TextFormat. ORT cannot read them from disk, so convert to binary bytes
-        // (via onnx-std) and create the session from memory. Binary `.onnx` files
-        // continue to load directly from the path. Textproto has no
-        // model-directory context, so such fixtures must inline all weights.
-        let model_bytes: Option<Vec<u8>> = if is_textproto_path(path) {
-            let text = std::fs::read_to_string(path)?;
-            Some(onnx_std::textproto::to_binary(&text).map_err(|err| {
-                OrtError::InvalidArgument(format!(
-                    "failed to convert textproto model {}: {err}",
-                    path.display()
-                ))
-            })?)
-        } else {
-            None
-        };
-        #[cfg(windows)]
-        let path_c: Vec<u16> = {
-            use std::os::windows::ffi::OsStrExt;
-            path.as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect()
-        };
-        #[cfg(not(windows))]
-        let path_c = CString::new(path.to_string_lossy().as_bytes())
-            .map_err(|_| OrtError::InvalidArgument("model path contains NUL".into()))?;
+    fn from_admitted_snapshot(env: &Environment, snapshot: AdmittedModelSnapshot) -> Result<Self> {
+        let AdmittedModelSnapshot {
+            source_path,
+            bytes,
+            options,
+        } = snapshot;
+        let path = source_path.as_path();
         let api = crate::error::api()?;
 
-        // Build session options (which registers/appends execution providers)
-        // and create the session, dispatching to the from-bytes API for
-        // converted textproto models and the from-path API for binary `.onnx`
-        // files. Both steps can fail for a requested non-CPU provider, so keep
-        // them together behind one closure that can be retried with CPU-only
-        // options.
+        // Every attempt consumes this same admitted snapshot. Resource config
+        // retains the original model directory without reopening the model file.
         let create_session = |opts: &SessionOptions| -> std::result::Result<
             *mut onnx_genai_ort_sys::OrtSession,
             SessionAttemptError,
         > {
             let session_options = RawSessionOptions::new(env, opts)?;
             let mut ptr = std::ptr::null_mut();
-            match &model_bytes {
-                Some(bytes) => {
-                    let create = api
-                        .CreateSessionFromArray
-                        .ok_or(OrtError::ApiUnavailable("CreateSessionFromArray"))?;
-                    // SAFETY: `env` and `session_options` are valid ORT handles,
-                    // `bytes` outlives the call, and `ptr` is an out-param.
-                    crate::error::check_status(unsafe {
-                        create(
-                            env.as_ptr(),
-                            bytes.as_ptr() as *const std::ffi::c_void,
-                            bytes.len(),
-                            session_options.as_ptr(),
-                            &mut ptr,
-                        )
-                    })?;
-                }
-                None => {
-                    let create = api
-                        .CreateSession
-                        .ok_or(OrtError::ApiUnavailable("CreateSession"))?;
-                    // SAFETY: `env` and `session_options` are valid ORT handles,
-                    // `path_c` is NUL-terminated for the call, and `ptr` is an
-                    // out-param.
-                    crate::error::check_status(unsafe {
-                        create(
-                            env.as_ptr(),
-                            path_c.as_ptr(),
-                            session_options.as_ptr(),
-                            &mut ptr,
-                        )
-                    })?;
-                }
-            }
+            let create = api
+                .CreateSessionFromArray
+                .ok_or(OrtError::ApiUnavailable("CreateSessionFromArray"))?;
+            // SAFETY: handles are valid, bytes retain the admitted owned snapshot
+            // through every synchronous attempt, and ptr is a valid out-param.
+            crate::error::check_status(unsafe {
+                create(
+                    env.as_ptr(),
+                    bytes.as_ptr().cast(),
+                    bytes.len(),
+                    session_options.as_ptr(),
+                    &mut ptr,
+                )
+            })?;
             Ok(ptr)
         };
 

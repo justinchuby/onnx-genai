@@ -269,19 +269,28 @@ fn open_package_for_selection(
 /// export was exactly 50% dead space, so reporting file size told the runtime it
 /// had 2.00x more weights than it did, and every budget, fits/doesn't-fit and
 /// residency decision derived from that number was skewed (#853). So this parses
-/// the graph and sums what the initializers actually reference, falling back to
-/// file size only when the graph cannot be read.
+/// the graph and sums what the initializers actually reference. Admission and
+/// decoding errors propagate; they never become a rough file-size estimate.
 ///
 /// Reads the graph protobuf (a few MB even for tens of GB of weights) plus
 /// directory metadata; it never opens the weight blobs themselves.
-pub fn model_weight_bytes(model_path: &Path) -> u64 {
+pub fn model_weight_bytes(
+    model_path: &Path,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
+) -> Result<u64> {
     let file_total = model_weight_file_bytes(model_path);
-    let Ok(bytes) = onnx_runtime_loader::read_model_binary(model_path) else {
-        return file_total;
-    };
-    let Ok(model) = onnx_runtime_loader::proto::decode_model(&bytes) else {
-        return file_total;
-    };
+    let bytes = onnx_runtime_loader::read_model_binary(model_path, limits).map_err(|error| {
+        OrtError::InvalidArgument(format!(
+            "inspect model weight bytes '{}': {error}",
+            model_path.display()
+        ))
+    })?;
+    let model = onnx_runtime_loader::proto::decode_model(&bytes, limits).map_err(|error| {
+        OrtError::InvalidArgument(format!(
+            "decode model weight bytes '{}': {error}",
+            model_path.display()
+        ))
+    })?;
     let referenced = onnx_runtime_loader::weights::referenced_weight_bytes(&model);
     let graph_bytes = std::fs::metadata(model_path)
         .map(|meta| meta.len())
@@ -305,13 +314,13 @@ pub fn model_weight_bytes(model_path: &Path) -> u64 {
             );
         }
     }
-    total
+    Ok(total)
 }
 
 /// On-disk size of the graph file plus its external-data siblings.
 ///
-/// The upper bound [`model_weight_bytes`] narrows; used as its fallback when the
-/// graph cannot be parsed.
+/// Physical comparison used only to report unreferenced export bytes after a
+/// successful admitted parse; it cannot replace a failed model inspection.
 fn model_weight_file_bytes(model_path: &Path) -> u64 {
     let Some(file_name) = model_path.file_name().and_then(|name| name.to_str()) else {
         return 0;
@@ -390,14 +399,18 @@ impl PipelineModelDirectory {
     /// recognized multi-component shape: a vision-language model (both vision and
     /// embedding components) or an encoder-decoder model (an `model.encoder`
     /// section feeding a cross-attention decoder, e.g. Whisper).
-    pub fn load_if_declared(root: impl AsRef<Path>) -> Result<Option<Self>> {
-        Self::load_if_declared_with_selection(root, &SelectionRequest::default())
+    pub fn load_if_declared(
+        root: impl AsRef<Path>,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
+    ) -> Result<Option<Self>> {
+        Self::load_if_declared_with_selection(root, &SelectionRequest::default(), limits)
     }
 
     /// Discover the workflow belonging to the selected package variant.
     pub fn load_if_declared_with_selection(
         root: impl AsRef<Path>,
         selection: &SelectionRequest,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Option<Self>> {
         let original_root = root.as_ref();
         let package = open_package_for_selection(original_root, selection)?;
@@ -421,9 +434,12 @@ impl PipelineModelDirectory {
             let metadata = load_metadata(&metadata_path)
                 .map_err(|error| OrtError::InvalidArgument(error.to_string()))?;
             return if metadata.pipeline.is_some() {
-                Self::load_with_metadata_preflight_and_selection(original_root, selection, |_| {
-                    Ok(())
-                })
+                Self::load_with_metadata_preflight_and_selection(
+                    original_root,
+                    selection,
+                    |_| Ok(()),
+                    limits,
+                )
                 .map(Some)
             } else {
                 Ok(None)
@@ -447,13 +463,21 @@ impl PipelineModelDirectory {
         if !is_vision_language && !is_encoder_decoder {
             return Ok(None);
         }
-        Self::load_with_metadata_preflight_and_selection(original_root, selection, |_| Ok(()))
-            .map(Some)
+        Self::load_with_metadata_preflight_and_selection(
+            original_root,
+            selection,
+            |_| Ok(()),
+            limits,
+        )
+        .map(Some)
     }
 
     /// Resolve the validated pipeline spec and all referenced model/tokenizer files.
-    pub fn load(root: impl AsRef<Path>) -> Result<Self> {
-        Self::load_with_metadata_preflight(root, |_| Ok(()))
+    pub fn load(
+        root: impl AsRef<Path>,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
+    ) -> Result<Self> {
+        Self::load_with_metadata_preflight(root, |_| Ok(()), limits)
     }
 
     /// Resolve a pipeline after a caller-owned runtime admission check.
@@ -465,11 +489,13 @@ impl PipelineModelDirectory {
     pub fn load_with_metadata_preflight(
         root: impl AsRef<Path>,
         preflight: impl FnOnce(&InferenceMetadata) -> Result<()>,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         Self::load_with_metadata_preflight_and_selection(
             root,
             &SelectionRequest::default(),
             preflight,
+            limits,
         )
     }
 
@@ -478,6 +504,7 @@ impl PipelineModelDirectory {
         root: impl AsRef<Path>,
         selection: &SelectionRequest,
         preflight: impl FnOnce(&InferenceMetadata) -> Result<()>,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         let original_root = root.as_ref();
         let package = open_package_for_selection(original_root, selection)?;
@@ -596,6 +623,7 @@ impl PipelineModelDirectory {
             &spec,
             &model_paths,
             metadata.speculative.as_ref(),
+            limits,
         )?;
 
         Ok(Self {
@@ -719,7 +747,7 @@ impl PipelineModels {
         generated_options: SessionOptions,
         build_ort_session: impl Fn(&str) -> bool,
     ) -> Result<Self> {
-        let directory = PipelineModelDirectory::load(root)?;
+        let directory = PipelineModelDirectory::load(root, &component_options.onnx_load_limits)?;
         Self::load_resolved_with_options_and_filter(
             directory,
             component_options,
@@ -748,7 +776,10 @@ impl PipelineModels {
                     )?),
                 );
             } else {
-                graph_io_metadata.insert(name.clone(), graph_io_from_model_path(path)?);
+                graph_io_metadata.insert(
+                    name.clone(),
+                    graph_io_from_model_path(path, &component_options.onnx_load_limits)?,
+                );
             }
         }
 
@@ -866,15 +897,21 @@ impl PipelineModels {
 /// dtypes, and shapes — from an ONNX model file, without building an ORT session
 /// or materializing external weights. Dynamic axes are represented as `-1`, the
 /// same convention [`TensorInfo`] uses for an ORT session's declared I/O.
-pub fn graph_io_from_model_path(path: &Path) -> Result<GraphIoMetadata> {
-    graph_io_from_model_path_filtered(path, None, None)
+pub fn graph_io_from_model_path(
+    path: &Path,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
+) -> Result<GraphIoMetadata> {
+    graph_io_from_model_path_filtered(path, None, None, limits)
 }
 
 /// Inspect an already admitted ONNX graph buffer without creating a temporary
 /// model file, loading an execution provider, or materializing its weights.
 /// The caller retains responsibility for the buffer's allocation lifetime.
-pub fn graph_io_from_model_bytes(bytes: &[u8]) -> Result<GraphIoMetadata> {
-    graph_io_from_model_bytes_filtered(bytes, "<in-memory graph>", None, None)
+pub fn graph_io_from_model_bytes(
+    bytes: &[u8],
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
+) -> Result<GraphIoMetadata> {
+    graph_io_from_model_bytes_filtered(bytes, "<in-memory graph>", None, None, limits)
 }
 
 /// Read only the named graph ports needed by a caller.
@@ -886,6 +923,7 @@ pub fn graph_io_from_model_path_for_names(
     path: &Path,
     input_names: &[String],
     output_names: &[String],
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> Result<GraphIoMetadata> {
     let inputs = input_names
         .iter()
@@ -895,7 +933,7 @@ pub fn graph_io_from_model_path_for_names(
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    graph_io_from_model_path_filtered(path, Some((&inputs, &outputs)), None)
+    graph_io_from_model_path_filtered(path, Some((&inputs, &outputs)), None, limits)
 }
 
 /// Read declared KV pairs without inspecting unrelated graph ports.
@@ -908,6 +946,7 @@ pub fn graph_io_from_model_path_for_kv_pairs(
     path: &Path,
     input_names: &[String],
     output_names: &[String],
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> Result<GraphIoMetadata> {
     if input_names.len() != output_names.len() {
         return Err(OrtError::InvalidArgument(format!(
@@ -929,20 +968,27 @@ pub fn graph_io_from_model_path_for_kv_pairs(
         .zip(input_names)
         .map(|(output, input)| (output.as_str(), input.as_str()))
         .collect::<HashMap<_, _>>();
-    graph_io_from_model_path_filtered(path, Some((&inputs, &outputs)), Some(&output_fallbacks))
+    graph_io_from_model_path_filtered(
+        path,
+        Some((&inputs, &outputs)),
+        Some(&output_fallbacks),
+        limits,
+    )
 }
 
 fn graph_io_from_model_path_filtered(
     path: &Path,
     selected_names: Option<(&HashSet<&str>, &HashSet<&str>)>,
     untyped_output_fallbacks: Option<&HashMap<&str, &str>>,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> Result<GraphIoMetadata> {
-    let bytes = model_proto_bytes(path)?;
+    let bytes = model_proto_bytes(path, limits)?;
     graph_io_from_model_bytes_filtered(
         &bytes,
         &path.display().to_string(),
         selected_names,
         untyped_output_fallbacks,
+        limits,
     )
 }
 
@@ -951,8 +997,9 @@ fn graph_io_from_model_bytes_filtered(
     source: &str,
     selected_names: Option<(&HashSet<&str>, &HashSet<&str>)>,
     untyped_output_fallbacks: Option<&HashMap<&str, &str>>,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> Result<GraphIoMetadata> {
-    let model = onnx_runtime_loader::proto::decode_model(bytes).map_err(|error| {
+    let model = onnx_runtime_loader::proto::decode_model(bytes, limits).map_err(|error| {
         OrtError::InvalidArgument(format!(
             "failed to parse ONNX model {source} for graph I/O: {error}"
         ))
@@ -1020,22 +1067,10 @@ fn graph_io_from_model_bytes_filtered(
 
 /// Serialized `ModelProto` bytes for `path`, converting a git-friendly
 /// `*.textproto` fixture to binary first (mirroring [`Session::new`]).
-fn model_proto_bytes(path: &Path) -> Result<Vec<u8>> {
-    let is_textproto = path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("textproto"));
-    if is_textproto {
-        let text = std::fs::read_to_string(path)?;
-        onnx_std::textproto::to_binary(&text).map_err(|error| {
-            OrtError::InvalidArgument(format!(
-                "failed to convert textproto model {}: {error}",
-                path.display()
-            ))
-        })
-    } else {
-        onnx_runtime_loader::read_model_binary(path)
-            .map_err(|error| OrtError::InvalidArgument(error.to_string()))
-    }
+fn model_proto_bytes(path: &Path, limits: &onnx_runtime_loader::OnnxLoadLimits) -> Result<Vec<u8>> {
+    onnx_runtime_loader::read_model_binary(path, limits).map_err(|error| {
+        OrtError::InvalidArgument(format!("read ONNX model '{}': {error}", path.display()))
+    })
 }
 
 fn value_info_to_tensor_info(
@@ -1272,6 +1307,7 @@ mod model_package_tests {
                     "intentional preflight refusal".into(),
                 ))
             },
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
         )
         .unwrap_err();
         assert!(called);
@@ -1283,6 +1319,7 @@ mod model_package_tests {
             root.path(),
             &selection,
             |_| Ok(()),
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
         )
         .unwrap_err();
         assert!(error.to_string().contains("missing-model.onnx"), "{error}");
@@ -1321,6 +1358,7 @@ mod model_package_tests {
             root.path(),
             &SelectionRequest::named("selected"),
             |_| Ok(()),
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
         )
         .unwrap_err();
         assert!(
@@ -1377,6 +1415,7 @@ mod model_package_tests {
             root.path(),
             &SelectionRequest::named("selected"),
             |_| Ok(()),
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
         )
         .unwrap_err();
         assert!(
@@ -1450,6 +1489,7 @@ mod model_package_tests {
                 root.path(),
                 &selection,
                 |_| Ok(()),
+                &onnx_runtime_loader::OnnxLoadLimits::default(),
             )
             .unwrap_err();
             assert!(
@@ -1525,6 +1565,39 @@ mod tests {
     use std::fs;
 
     const TOKENIZER_BYTES: &[u8] = b"{}";
+
+    #[test]
+    fn graph_inspection_and_weight_estimation_enforce_load_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("model.onnx");
+        // Valid protobuf with a nontrivial model-level string, independent of
+        // ORT initialization or tensor payload interpretation.
+        let bytes = [0x08, 0x09, 0x12, 0x04, b't', b'e', b's', b't'];
+        fs::write(&path, bytes).unwrap();
+        let limits = onnx_runtime_loader::OnnxLoadLimits {
+            binary_bytes: std::num::NonZeroUsize::new(4).unwrap(),
+            ..Default::default()
+        };
+        for error in [
+            graph_io_from_model_bytes(&bytes, &limits).unwrap_err(),
+            graph_io_from_model_path(&path, &limits).unwrap_err(),
+            model_weight_bytes(&path, &limits).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("binary_bytes"), "{error}");
+        }
+        let text = root.path().join("model.onnx.textproto");
+        fs::write(&text, "ir_version: 9 producer_name: \"test\"").unwrap();
+        let limits = onnx_runtime_loader::OnnxLoadLimits {
+            text_bytes: std::num::NonZeroUsize::new(4).unwrap(),
+            ..Default::default()
+        };
+        assert!(
+            graph_io_from_model_path(&text, &limits)
+                .unwrap_err()
+                .to_string()
+                .contains("text_bytes")
+        );
+    }
 
     fn copy_directory(source: &Path, destination: &Path) {
         fs::create_dir_all(destination).unwrap();
@@ -1621,7 +1694,9 @@ mod tests {
         bytes.extend(string(&json));
         write_tokenizer(&root, "assets/vocabulary.data", &bytes);
         assert!(!root.join("tokenizer.json").exists());
-        let directory = PipelineModelDirectory::load(&root).unwrap();
+        let directory =
+            PipelineModelDirectory::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap();
         assert_eq!(
             directory.tokenizer_assets.shared.as_ref().unwrap().format,
             onnx_genai_metadata::TokenizerArtifactFormat::GgufHuggingFaceJson
@@ -1648,7 +1723,9 @@ mod tests {
         let root = staged_pipeline("nested", "assets/tokenizers/tokenizer.json");
         write_tokenizer(&root, "assets/tokenizers/tokenizer.json", TOKENIZER_BYTES);
 
-        let directory = PipelineModelDirectory::load(&root).unwrap();
+        let directory =
+            PipelineModelDirectory::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap();
         let expected = root
             .join("assets/tokenizers/tokenizer.json")
             .canonicalize()
@@ -1666,7 +1743,9 @@ mod tests {
     #[test]
     fn pipeline_metadata_preflight_precedes_component_artifact_resolution() {
         let root = staged_legacy_pipeline("metadata-preflight-before-components");
-        let resolved = PipelineModelDirectory::load(&root).unwrap();
+        let resolved =
+            PipelineModelDirectory::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap();
         assert!(
             !resolved.model_paths.is_empty(),
             "fixture must declare ONNX components"
@@ -1675,11 +1754,15 @@ mod tests {
             fs::remove_file(path).unwrap();
         }
 
-        let error = PipelineModelDirectory::load_with_metadata_preflight(&root, |_| {
-            Err(OrtError::InvalidArgument(
-                "runtime admission sentinel".to_string(),
-            ))
-        })
+        let error = PipelineModelDirectory::load_with_metadata_preflight(
+            &root,
+            |_| {
+                Err(OrtError::InvalidArgument(
+                    "runtime admission sentinel".to_string(),
+                ))
+            },
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
         .unwrap_err()
         .to_string();
         assert_eq!(error, "Invalid argument: runtime admission sentinel");
@@ -1688,7 +1771,9 @@ mod tests {
     #[test]
     fn resolved_pipeline_models_do_not_reread_metadata_after_admission() {
         let root = staged_legacy_pipeline("resolved-directory-is-authoritative");
-        let directory = PipelineModelDirectory::load(&root).unwrap();
+        let directory =
+            PipelineModelDirectory::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap();
         fs::remove_file(
             directory
                 .metadata_path
@@ -1710,10 +1795,13 @@ mod tests {
     fn pipeline_allows_declared_tokenizer_bytes_to_be_replaced() {
         let root = staged_pipeline("replaceable", "tokenizer.json");
         write_tokenizer(&root, "tokenizer.json", TOKENIZER_BYTES);
-        PipelineModelDirectory::load(&root).unwrap();
+        PipelineModelDirectory::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
+            .unwrap();
 
         fs::write(root.join("tokenizer.json"), b"{\"replacement\":true}").unwrap();
-        let directory = PipelineModelDirectory::load(&root).unwrap();
+        let directory =
+            PipelineModelDirectory::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap();
         assert_eq!(
             directory.tokenizer_assets.shared.map(|asset| asset.path),
             Some(root.join("tokenizer.json").canonicalize().unwrap())
@@ -1731,7 +1819,10 @@ mod tests {
         );
         fs::write(metadata_path, metadata).unwrap();
 
-        let error = PipelineModelDirectory::load(&root).unwrap_err().to_string();
+        let error =
+            PipelineModelDirectory::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap_err()
+                .to_string();
         assert!(error.contains("unknown field `sha256`"), "{error}");
     }
 
@@ -1739,10 +1830,11 @@ mod tests {
     fn pipeline_rejects_missing_declared_tokenizer_file() {
         let root = staged_pipeline("missing-file", "nested/tokenizer.json");
 
-        let error = PipelineModelDirectory::load(&root)
-            .unwrap_err()
-            .to_string()
-            .replace('\\', "/");
+        let error =
+            PipelineModelDirectory::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap_err()
+                .to_string()
+                .replace('\\', "/");
         assert!(error.contains("cannot be opened"), "{error}");
         assert!(
             error.contains("nested") && error.contains("tokenizer.json"),
@@ -1755,7 +1847,10 @@ mod tests {
         let root = staged_pipeline("not-a-file", "nested/tokenizer.json");
         fs::create_dir_all(root.join("nested/tokenizer.json")).unwrap();
 
-        let error = PipelineModelDirectory::load(&root).unwrap_err().to_string();
+        let error =
+            PipelineModelDirectory::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap_err()
+                .to_string();
         assert!(error.contains("is not a file"), "{error}");
     }
 
@@ -1768,7 +1863,10 @@ mod tests {
         )
         .unwrap();
 
-        let error = PipelineModelDirectory::load(&root).unwrap_err().to_string();
+        let error =
+            PipelineModelDirectory::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap_err()
+                .to_string();
         assert!(error.contains("escapes package root"), "{error}");
     }
 
@@ -1778,7 +1876,9 @@ mod tests {
         write_tokenizer(&root, "nested/tokenizer.json", TOKENIZER_BYTES);
         fs::write(root.join("tokenizer.json"), b"unrelated").unwrap();
 
-        let directory = PipelineModelDirectory::load(&root).unwrap();
+        let directory =
+            PipelineModelDirectory::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap();
         assert_eq!(
             directory.tokenizer_assets.shared.map(|asset| asset.path),
             Some(root.join("nested/tokenizer.json").canonicalize().unwrap())
@@ -1790,7 +1890,9 @@ mod tests {
         let root = staged_legacy_pipeline("legacy-root");
         write_tokenizer(&root, "tokenizer.json", TOKENIZER_BYTES);
 
-        let directory = PipelineModelDirectory::load(&root).unwrap();
+        let directory =
+            PipelineModelDirectory::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap();
         assert_eq!(
             directory.tokenizer_assets.shared.map(|asset| asset.path),
             Some(root.join("tokenizer.json"))
@@ -1827,6 +1929,7 @@ mod tests {
             &non_dense_logits_fixture(),
             &[],
             &["logits".to_string()],
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
         )
         .expect_err("the fixture's `logits` must not be a dense tensor")
         .to_string();
@@ -1850,9 +1953,13 @@ mod tests {
         ];
         let outputs = vec!["present.0.key".to_string(), "present.0.value".to_string()];
 
-        let graph =
-            graph_io_from_model_path_for_kv_pairs(&non_dense_logits_fixture(), &inputs, &outputs)
-                .expect("unrelated non-dense logits must not block selected KV geometry");
+        let graph = graph_io_from_model_path_for_kv_pairs(
+            &non_dense_logits_fixture(),
+            &inputs,
+            &outputs,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .expect("unrelated non-dense logits must not block selected KV geometry");
 
         assert_eq!(graph.inputs().len(), 2);
         assert_eq!(graph.outputs().len(), 2);
@@ -1864,6 +1971,7 @@ mod tests {
             &non_dense_logits_fixture(),
             &[],
             &["logits".to_string()],
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
         )
         .expect_err("a selected non-dense candidate must fail")
         .to_string();
@@ -1904,16 +2012,55 @@ mod weight_bytes_tests {
         dir
     }
 
+    fn model_with_external(path: &Path, external_bytes: usize) -> u64 {
+        use onnx_runtime_loader::proto::onnx;
+        use prost::Message;
+        let location = format!("{}.data", path.file_name().unwrap().to_string_lossy());
+        let initializer = onnx::TensorProto {
+            name: "weights".into(),
+            data_type: 2,
+            dims: vec![external_bytes as i64],
+            data_location: 1,
+            external_data: [
+                ("location".to_string(), location),
+                ("length".into(), external_bytes.to_string()),
+            ]
+            .into_iter()
+            .map(|(key, value)| onnx::StringStringEntryProto { key, value })
+            .collect(),
+            ..Default::default()
+        };
+        let model = onnx::ModelProto {
+            ir_version: 11,
+            graph: Some(onnx::GraphProto {
+                initializer: vec![initializer],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bytes = model.encode_to_vec();
+        let length = bytes.len() as u64;
+        fs::write(path, bytes).unwrap();
+        length
+    }
+
     #[test]
     fn external_data_counts_toward_the_weight_total() {
         let dir = scratch("external");
-        fs::write(dir.join("model.onnx"), vec![0_u8; 100]).unwrap();
+        let graph_bytes = model_with_external(&dir.join("model.onnx"), 4_000);
         // The ONNX external-data convention: initializers live beside the graph.
         fs::write(dir.join("model.onnx.data"), vec![0_u8; 4_000]).unwrap();
         // Unrelated package files must not be counted as weights.
         fs::write(dir.join("tokenizer.json"), vec![0_u8; 900]).unwrap();
 
-        assert_eq!(model_weight_bytes(&dir.join("model.onnx")), 4_100);
+        assert_eq!(
+            model_weight_bytes(
+                &dir.join("model.onnx"),
+                &onnx_runtime_loader::OnnxLoadLimits::default()
+            )
+            .unwrap(),
+            graph_bytes + 4_000
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1921,13 +2068,27 @@ mod weight_bytes_tests {
     #[test]
     fn a_second_model_in_the_directory_keeps_its_own_weights() {
         let dir = scratch("two-models");
-        fs::write(dir.join("decoder.onnx"), vec![0_u8; 10]).unwrap();
+        let decoder_bytes = model_with_external(&dir.join("decoder.onnx"), 1_000);
         fs::write(dir.join("decoder.onnx.data"), vec![0_u8; 1_000]).unwrap();
-        fs::write(dir.join("encoder.onnx"), vec![0_u8; 20]).unwrap();
+        let encoder_bytes = model_with_external(&dir.join("encoder.onnx"), 2_000);
         fs::write(dir.join("encoder.onnx.data"), vec![0_u8; 2_000]).unwrap();
 
-        assert_eq!(model_weight_bytes(&dir.join("decoder.onnx")), 1_010);
-        assert_eq!(model_weight_bytes(&dir.join("encoder.onnx")), 2_020);
+        assert_eq!(
+            model_weight_bytes(
+                &dir.join("decoder.onnx"),
+                &onnx_runtime_loader::OnnxLoadLimits::default()
+            )
+            .unwrap(),
+            decoder_bytes + 1_000
+        );
+        assert_eq!(
+            model_weight_bytes(
+                &dir.join("encoder.onnx"),
+                &onnx_runtime_loader::OnnxLoadLimits::default()
+            )
+            .unwrap(),
+            encoder_bytes + 2_000
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1984,7 +2145,11 @@ mod weight_bytes_tests {
         fs::write(dir.join("model.onnx.data"), vec![0_u8; 5_120]).unwrap();
 
         assert_eq!(
-            model_weight_bytes(&dir.join("model.onnx")),
+            model_weight_bytes(
+                &dir.join("model.onnx"),
+                &onnx_runtime_loader::OnnxLoadLimits::default()
+            )
+            .unwrap(),
             graph_len + 1_024,
             "the 4 KiB orphaned prefix must not be charged as weights"
         );
@@ -2000,13 +2165,31 @@ mod weight_bytes_tests {
     #[test]
     fn a_self_contained_model_reports_its_own_size() {
         let dir = scratch("self-contained");
-        fs::write(dir.join("model.onnx"), vec![0_u8; 512]).unwrap();
+        use prost::Message;
+        let bytes = onnx_runtime_loader::proto::onnx::ModelProto {
+            doc_string: "metadata".repeat(64),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let expected = bytes.len() as u64;
+        fs::write(dir.join("model.onnx"), bytes).unwrap();
 
-        assert_eq!(model_weight_bytes(&dir.join("model.onnx")), 512);
-        // A missing file is zero rather than an error: the reservation is an
-        // input to budgeting, not a correctness gate.
-        assert_eq!(model_weight_bytes(&dir.join("absent.onnx")), 0);
-
+        assert_eq!(
+            model_weight_bytes(
+                &dir.join("model.onnx"),
+                &onnx_runtime_loader::OnnxLoadLimits::default()
+            )
+            .unwrap(),
+            expected
+        );
+        assert!(
+            model_weight_bytes(
+                &dir.join("absent.onnx"),
+                &onnx_runtime_loader::OnnxLoadLimits::default()
+            )
+            .is_err(),
+            "a missing model is a cold error, not an invented zero-byte reservation"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -2039,9 +2222,11 @@ mod memory_graph_io_tests {
             }
             opset_import { version: 24 }
             "#,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
         )
         .unwrap();
-        let io = graph_io_from_model_bytes(&bytes).unwrap();
+        let io = graph_io_from_model_bytes(&bytes, &onnx_runtime_loader::OnnxLoadLimits::default())
+            .unwrap();
         assert_eq!(
             io.inputs(),
             &[TensorInfo {
@@ -2064,24 +2249,36 @@ mod memory_graph_io_tests {
     fn memory_and_file_graph_io_follow_the_same_port_contract() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm-scatter/model.onnx.textproto");
-        let bytes = model_proto_bytes(&path).unwrap();
+        let bytes =
+            model_proto_bytes(&path, &onnx_runtime_loader::OnnxLoadLimits::default()).unwrap();
         assert_eq!(
-            graph_io_from_model_bytes(&bytes).unwrap(),
-            graph_io_from_model_path(&path).unwrap(),
+            graph_io_from_model_bytes(&bytes, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap(),
+            graph_io_from_model_path(&path, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap(),
         );
     }
 
     #[test]
     fn memory_graph_errors_identify_the_buffer_and_rejected_port() {
-        let malformed = graph_io_from_model_bytes(&[0xff]).unwrap_err().to_string();
+        let malformed =
+            graph_io_from_model_bytes(&[0xff], &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap_err()
+                .to_string();
         assert!(malformed.contains("<in-memory graph>"), "{malformed}");
-        let empty = graph_io_from_model_bytes(&[]).unwrap_err().to_string();
+        let empty = graph_io_from_model_bytes(&[], &onnx_runtime_loader::OnnxLoadLimits::default())
+            .unwrap_err()
+            .to_string();
         assert!(empty.contains("<in-memory graph> has no graph"), "{empty}");
         let bytes = onnx_runtime_loader::proto::textproto_to_binary(
             r#"ir_version: 11 graph { name: "untyped" input { name: "missing_type" } }"#,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
         )
         .unwrap();
-        let untyped = graph_io_from_model_bytes(&bytes).unwrap_err().to_string();
+        let untyped =
+            graph_io_from_model_bytes(&bytes, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .unwrap_err()
+                .to_string();
         assert!(untyped.contains("missing_type"), "{untyped}");
         assert!(untyped.contains("dense tensor type"), "{untyped}");
     }

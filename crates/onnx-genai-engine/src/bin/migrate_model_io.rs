@@ -185,6 +185,7 @@ fn migrate(
         // assuming.
         port_contracts: onnx_genai_engine::graph_port_contracts(
             &package_directory(package).join(&artifact),
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
         )?,
     };
     let workflow = decoder_workflow(&abi, &artifact, &facts)?;

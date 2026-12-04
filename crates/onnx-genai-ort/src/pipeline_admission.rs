@@ -44,8 +44,9 @@ pub(crate) fn validate_pipeline_admission(
     spec: &PipelineSpec,
     model_paths: &BTreeMap<String, PathBuf>,
     speculative: Option<&onnx_genai_metadata::SpeculativeContract>,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> Result<()> {
-    let signatures = inspect_component_signatures(model_paths)?;
+    let signatures = inspect_component_signatures(model_paths, limits)?;
     validate_workflow_signatures(&spec.workflow, &signatures)?;
     if let Some(speculative) = speculative {
         validate_speculative_shared_initializers(speculative, &signatures)?;
@@ -620,51 +621,37 @@ fn validate_invocation_ports(
 
 fn inspect_component_signatures(
     model_paths: &BTreeMap<String, PathBuf>,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> Result<BTreeMap<String, ComponentSignature>> {
     model_paths
         .iter()
         .map(|(component, path)| {
-            inspect_component_signature(component, path)
+            inspect_component_signature(component, path, limits)
                 .map(|signature| (component.clone(), signature))
         })
         .collect()
 }
 
-fn inspect_component_signature(component: &str, path: &Path) -> Result<ComponentSignature> {
-    let bytes = if path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("textproto"))
-    {
-        let text = std::fs::read_to_string(path).map_err(|error| {
-            component_inspection_error(
-                component,
-                path,
-                format!("the ONNX textproto could not be read: {error}"),
-            )
-        })?;
-        onnx_runtime_loader::proto::textproto_to_binary(&text).map_err(|error| {
-            component_inspection_error(
-                component,
-                path,
-                format!("the ONNX textproto could not be parsed: {error}"),
-            )
-        })
-    } else {
-        std::fs::read(path).map_err(|error| {
-            component_inspection_error(
-                component,
-                path,
-                format!("the ONNX model could not be read: {error}"),
-            )
-        })
-    }?;
-    let source_proto = onnx_runtime_loader::proto::decode_model(&bytes).map_err(|error| {
+fn inspect_component_signature(
+    component: &str,
+    path: &Path,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
+) -> Result<ComponentSignature> {
+    let bytes = onnx_runtime_loader::read_model_binary(path, limits).map_err(|error| {
         component_inspection_error(
             component,
             path,
-            format!("the ONNX protobuf could not be decoded: {error}"),
+            format!("the ONNX model could not be admitted: {error}"),
         )
     })?;
+    let source_proto =
+        onnx_runtime_loader::proto::decode_model(&bytes, limits).map_err(|error| {
+            component_inspection_error(
+                component,
+                path,
+                format!("the ONNX protobuf could not be decoded: {error}"),
+            )
+        })?;
     let source_graph = source_proto.graph.as_ref().ok_or_else(|| {
         component_inspection_error(
             component,
@@ -928,7 +915,11 @@ mod tests {
     fn verifier_signatures() -> BTreeMap<String, ComponentSignature> {
         let mut model_paths = BTreeMap::new();
         model_paths.insert("verifier".to_string(), verifier_model_path());
-        inspect_component_signatures(&model_paths).expect("verifier fixture should inspect")
+        inspect_component_signatures(
+            &model_paths,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .expect("verifier fixture should inspect")
     }
 
     /// Build a chained-proposer speculative contract whose folded-carry

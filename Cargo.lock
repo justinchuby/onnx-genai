@@ -2560,6 +2560,7 @@ dependencies = [
  "onnx-runtime-memory-governor",
  "onnx-runtime-tracer",
  "onnx-std",
+ "prost",
  "serde",
  "serde_json",
  "serde_yaml",

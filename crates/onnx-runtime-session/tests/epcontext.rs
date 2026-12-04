@@ -538,7 +538,8 @@ fn dump_embed_round_trip_is_byte_exact() {
     assert!(out.exists(), "context model written");
 
     // Reload the produced ctx model through the production loader.
-    let g2 = load_model(&out).expect("reload ctx model");
+    let g2 = load_model(&out, &onnx_runtime_loader::OnnxLoadLimits::default())
+        .expect("reload ctx model");
 
     // Exactly one EPContext node replaced the two Relus.
     let ids: Vec<NodeId> = loader_ep_context_nodes(&g2).map(|n| n.node).collect();
@@ -615,7 +616,8 @@ fn dump_external_round_trip_via_sidecar_bin() {
     );
 
     // Reload + consume: the external path resolves relative to the model dir.
-    let g2 = load_model(&out).expect("reload ctx model");
+    let g2 = load_model(&out, &onnx_runtime_loader::OnnxLoadLimits::default())
+        .expect("reload ctx model");
     let mock = MockCompiledEp::new();
     let placement = load_ep_context_nodes(&g2, &dir, &eps(&mock)).expect("consume");
     assert_eq!(placement.handled.len(), 1);
@@ -754,7 +756,8 @@ fn builder_options_drive_export_byte_exact() {
     assert!(out.exists(), "context model written");
 
     // Reload + consume: the embedded blob round-trips byte-exact.
-    let g2 = load_model(&out).expect("reload ctx model");
+    let g2 = load_model(&out, &onnx_runtime_loader::OnnxLoadLimits::default())
+        .expect("reload ctx model");
     let ids: Vec<NodeId> = loader_ep_context_nodes(&g2).map(|n| n.node).collect();
     assert_eq!(
         ids.len(),

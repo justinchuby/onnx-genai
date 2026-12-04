@@ -140,11 +140,13 @@ fn value_names(gp: &onnx::GraphProto) -> std::collections::HashSet<String> {
 /// Inline, returning an owned `ModelProto` (the returned `Cow` borrows `m`, so
 /// tests take ownership to keep the result alive independently).
 fn inline(m: onnx::ModelProto) -> onnx::ModelProto {
-    inline_functions(&m).unwrap().into_owned()
+    inline_functions(&m, &Default::default())
+        .unwrap()
+        .into_owned()
 }
 
 fn inline_err(m: onnx::ModelProto) -> LoaderError {
-    inline_functions(&m).unwrap_err()
+    inline_functions(&m, &Default::default()).unwrap_err()
 }
 
 // --- tests -----------------------------------------------------------------
@@ -156,7 +158,7 @@ fn no_functions_is_a_noop() {
         ..Default::default()
     };
     let m = model(graph, vec![]);
-    let out = inline_functions(&m).unwrap();
+    let out = inline_functions(&m, &Default::default()).unwrap();
     // Borrowed, unchanged.
     assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
     assert_eq!(out.functions.len(), 0);
@@ -181,7 +183,7 @@ fn simple_function_is_expanded_to_primitives() {
         ..Default::default()
     };
     let m = model(graph, vec![f]);
-    let out = inline_functions(&m).unwrap();
+    let out = inline_functions(&m, &Default::default()).unwrap();
     let g = out.graph.as_ref().unwrap();
 
     // No call to the function survives; only primitive ops remain.
@@ -1152,7 +1154,9 @@ fn filtered_keeps_function_as_op_when_predicate_claims_it() {
         assert_eq!(opset, 1);
         node.op_type == "Fused" && dtypes.first() == Some(&DataType::Float16)
     };
-    let out = inline_functions_filtered(&m, &keep).unwrap().into_owned();
+    let out = inline_functions_filtered(&m, &keep, &Default::default())
+        .unwrap()
+        .into_owned();
     let g = out.graph.as_ref().unwrap();
     // The call survives as an op; the body `Scan` was NOT inlined.
     assert_eq!(
@@ -1172,7 +1176,9 @@ fn filtered_inlines_when_predicate_declines_dtype() {
     let keep = |node: &Node, _opset: u64, dtypes: &[DataType]| {
         node.op_type == "Fused" && dtypes.first() == Some(&DataType::Float16)
     };
-    let out = inline_functions_filtered(&m, &keep).unwrap().into_owned();
+    let out = inline_functions_filtered(&m, &keep, &Default::default())
+        .unwrap()
+        .into_owned();
     let g = out.graph.as_ref().unwrap();
     // Declined → body inlined; no `Fused` op survives, the `Scan` is exposed.
     assert_eq!(op_types(g), vec![(String::new(), "Scan".to_string())]);
@@ -1199,7 +1205,9 @@ fn filtered_still_inlines_functions_no_kernel_claims() {
     let m = model(graph, vec![f]);
     // Predicate only claims `Fused`; declines everything else.
     let keep = |node: &Node, _opset: u64, _dtypes: &[DataType]| node.op_type == "Fused";
-    let out = inline_functions_filtered(&m, &keep).unwrap().into_owned();
+    let out = inline_functions_filtered(&m, &keep, &Default::default())
+        .unwrap()
+        .into_owned();
     let g = out.graph.as_ref().unwrap();
     assert_eq!(
         op_types(g),

@@ -73,7 +73,11 @@ fn package(format: &str) -> Result<Package> {
         .unwrap()
         .to_owned();
     let mut model = onnx::ModelProto::decode(
-        onnx_runtime_loader::read_model_binary(&original.model_path)?.as_slice(),
+        onnx_runtime_loader::read_model_binary(
+            &original.model_path,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )?
+        .as_slice(),
     )?;
     let graph = model.graph.as_mut().context("fixture graph")?;
     ensure!(graph.initializer.iter().all(|tensor| tensor.data_location != onnx::tensor_proto::DataLocation::External as i32), "fixture weights must be inline");
@@ -153,7 +157,11 @@ fn package(format: &str) -> Result<Package> {
     let source = root.path().join(&file);
     std::fs::write(&source, bytes)?;
     assert_eq!(
-        onnx_genai_ort::model_weight_bytes(&root.path().join("model.onnx")),
+        onnx_genai_ort::model_weight_bytes(
+            &root.path().join("model.onnx"),
+            &onnx_runtime_loader::OnnxLoadLimits::default()
+        )
+        .unwrap(),
         std::fs::metadata(root.path().join("model.onnx"))?.len() + payload.len() as u64
     );
     Ok(Package {

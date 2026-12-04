@@ -70,7 +70,10 @@ fn native_external_weights_refuse_in_early_planning_and_retry_on_same_process_po
         "fixture metadata must bind the decoder artifact"
     );
     std::fs::write(root.path().join("inference_metadata.yaml"), binary_metadata)?;
-    let bytes = onnx_runtime_loader::read_model_binary(fixture.join("model.onnx.textproto"))?;
+    let bytes = onnx_runtime_loader::read_model_binary(
+        fixture.join("model.onnx.textproto"),
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )?;
     let mut model = onnx::ModelProto::decode(bytes.as_slice())?;
     let tensor = model
         .graph

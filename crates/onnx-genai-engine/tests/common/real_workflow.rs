@@ -511,7 +511,11 @@ fn resolve_graph_symbols(
             Some(graph) => graph,
             None => {
                 let path: PathBuf = root.join(artifact);
-                let graph = onnx_runtime_loader::load_model(&path).with_context(|| {
+                let graph = onnx_runtime_loader::load_model(
+                    &path,
+                    &onnx_runtime_loader::OnnxLoadLimits::default(),
+                )
+                .with_context(|| {
                     format!(
                         "failed to read component '{component}' at {} to resolve its declared \
                          extents",

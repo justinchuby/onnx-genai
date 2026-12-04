@@ -64,7 +64,7 @@ fn anonymous_edges_boundaries_and_weights_survive_without_changing_optional_hole
     assert_eq!(bytes, encode_model(&Model::new(&graph)).unwrap());
     assert!(graph.value(x).name.is_none());
     assert_eq!(graph.value(mid).name.as_deref(), Some(""));
-    let (loaded, _) = load_model_ir_bytes_with_weights(&bytes, ".").unwrap();
+    let (loaded, _) = load_model_ir_bytes_with_weights(&bytes, ".", &Default::default()).unwrap();
     let nodes = loaded.nodes.values().collect::<Vec<_>>();
     assert_eq!(nodes[0].outputs[0], nodes[1].inputs[0]);
     assert!(nodes[1].inputs[2].is_none() && nodes[1].outputs[1].is_none());
@@ -140,7 +140,7 @@ fn nested_scope_names_reserve_explicit_names_and_preserve_indexed_captures() {
             }
         );
     }
-    let loaded = load_model_ir_bytes(&proto.encode_to_vec()).unwrap();
+    let loaded = load_model_ir_bytes(&proto.encode_to_vec(), &Default::default()).unwrap();
     let choose = loaded
         .nodes
         .values()
@@ -232,7 +232,7 @@ fn function_anonymous_formals_use_declared_names_and_defaults_remain_intact() {
         encoded.attribute_proto,
         function.declaration.attribute_proto
     );
-    let loaded = load_model_ir_bytes(&proto.encode_to_vec()).unwrap();
+    let loaded = load_model_ir_bytes(&proto.encode_to_vec(), &Default::default()).unwrap();
     assert_eq!(loaded.model_functions.len(), 1);
     assert!(function.body.value(function.body.inputs[0]).name.is_none());
 }

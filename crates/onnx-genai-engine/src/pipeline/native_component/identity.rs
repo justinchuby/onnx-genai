@@ -58,6 +58,7 @@ impl NativeComponentSet {
                 &models.directory.root,
                 component.session.graph(),
                 keyed,
+                &models.session_options().onnx_load_limits,
             )?;
         }
         crate::state_identity::part(&mut hash, b"shared-tokenizer");

@@ -54,15 +54,16 @@ pub(crate) enum FunctionLoading<'a> {
 pub(crate) fn build_graph(
     model: &ModelProto,
     function_loading: FunctionLoading<'_>,
+    limits: &crate::OnnxLoadLimits,
 ) -> Result<BuiltGraph, LoaderError> {
     let model_metadata: Arc<[onnx::StringStringEntryProto]> = model.metadata_props.clone().into();
     let model_functions = build_model_function_catalog(model, &model_metadata)?;
     // Runtime loading explicitly lowers function calls. Fidelity loading keeps
     // the source call graph intact and carries the declarations in the IR.
     let inlined = match function_loading {
-        FunctionLoading::InlineAll => crate::function_inline::inline_functions(model)?,
+        FunctionLoading::InlineAll => crate::function_inline::inline_functions(model, limits)?,
         FunctionLoading::InlineFiltered(keep) => {
-            crate::function_inline::inline_functions_filtered(model, keep)?
+            crate::function_inline::inline_functions_filtered(model, keep, limits)?
         }
         FunctionLoading::Preserve => std::borrow::Cow::Borrowed(model),
     };

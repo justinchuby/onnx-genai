@@ -748,7 +748,7 @@ fn assert_shape_input_rejected_without_materialization(
     let ep = Arc::new(HostDownloadCountingEp::new(Arc::clone(&downloads)));
     let model = unresolved_unsqueeze_model(axes_dtype, axes_shape);
     let mut session = InferenceSession::builder()
-        .model_bytes(&model)
+        .model_bytes(model.to_vec())
         .execution_provider(ep)
         .build()
         .expect("build unresolved Unsqueeze session");
@@ -1149,7 +1149,7 @@ fn elementwise_output_uses_live_shapes_after_data_dependent_chain() {
 
     let model = encode_model(&Model::new(&graph)).expect("encode stale-shape model");
     let mut session = InferenceSession::builder()
-        .model_bytes(&model)
+        .model_bytes(model.to_vec())
         .build()
         .expect("load stale-shape model");
     let source_data = (1..=16).map(|value| value as f32).collect::<Vec<_>>();
@@ -1238,7 +1238,7 @@ fn rank_two_shape_input_is_rejected_before_host_materialization() {
     let ep = Arc::new(HostDownloadCountingEp::new(Arc::clone(&downloads)));
     let model = unresolved_unsqueeze_model(DataType::Int64, &[1, 1]);
     let error = match InferenceSession::builder()
-        .model_bytes(&model)
+        .model_bytes(model.to_vec())
         .execution_provider(ep)
         .build()
     {
@@ -1263,7 +1263,7 @@ fn small_shape_view_with_oversized_source_is_rejected_before_host_materializatio
     let ep = Arc::new(HostDownloadCountingEp::new(Arc::clone(&downloads)));
     let model = unresolved_unsqueeze_from_large_slice_model();
     let mut session = InferenceSession::builder()
-        .model_bytes(&model)
+        .model_bytes(model.to_vec())
         .execution_provider(ep)
         .build()
         .expect("build large-source Slice to Unsqueeze session");
@@ -2464,7 +2464,7 @@ fn static_build_finalizes_provider_artifacts_once_and_drains_owner_once() {
 
     let model = static_gelu_model();
     let mut session = InferenceSession::builder()
-        .model_bytes(&model)
+        .model_bytes(model.to_vec())
         .execution_provider(ep)
         .build()
         .expect("build static Gelu session");
@@ -2511,7 +2511,7 @@ fn public_session_entry_owns_required_artifact_lifecycle() {
     let ep = Arc::new(ep);
 
     let mut session = InferenceSession::builder()
-        .model_bytes(&static_gelu_model())
+        .model_bytes(static_gelu_model())
         .execution_provider(ep)
         .build()
         .expect("public session builder finalizes a Required lifecycle");
@@ -2538,7 +2538,7 @@ fn static_build_pending_fails_closed_and_drains_unpublished_executor() {
     let ep = Arc::new(ep);
 
     let error = match InferenceSession::builder()
-        .model_bytes(&static_gelu_model())
+        .model_bytes(static_gelu_model())
         .execution_provider(ep)
         .build()
     {
@@ -2576,7 +2576,7 @@ fn symbolic_first_resolved_compile_finalizes_before_use_and_specialization_does_
 
     let model = symbolic_gelu_model();
     let mut session = InferenceSession::builder()
-        .model_bytes(&model)
+        .model_bytes(model.to_vec())
         .execution_provider(ep)
         .build()
         .expect("build symbolic Gelu session");
@@ -2644,7 +2644,7 @@ fn pending_blocks_execution_and_capture_until_a_new_compilation_epoch_finalizes_
     let ep = Arc::new(ep);
 
     let mut session = InferenceSession::builder()
-        .model_bytes(&symbolic_gelu_model())
+        .model_bytes(symbolic_gelu_model())
         .execution_provider(ep)
         .build()
         .expect("build pending lifecycle session");
@@ -2726,7 +2726,7 @@ fn permanent_structural_decline_is_terminal_before_execution() {
     let executions = ep.kernel_executions();
     let ep = Arc::new(ep);
     let mut session = InferenceSession::builder()
-        .model_bytes(&symbolic_gelu_model())
+        .model_bytes(symbolic_gelu_model())
         .execution_provider(ep)
         .build()
         .expect("build structural-decline lifecycle session");
@@ -2757,7 +2757,7 @@ fn failed_finalization_is_cached_until_readiness_advances() {
     let executions = ep.kernel_executions();
     let ep = Arc::new(ep);
     let mut session = InferenceSession::builder()
-        .model_bytes(&symbolic_gelu_model())
+        .model_bytes(symbolic_gelu_model())
         .execution_provider(ep)
         .build()
         .expect("build failed-finalization lifecycle session");
@@ -2805,7 +2805,7 @@ fn single_graph_fast_replay_obeys_pending_failed_and_ready_specializations() {
     let fast_replays = ep.graph_fast_replays();
     let ep = Arc::new(ep);
     let mut session = InferenceSession::builder()
-        .model_bytes(&symbolic_gelu_model())
+        .model_bytes(symbolic_gelu_model())
         .execution_provider(ep)
         .build()
         .expect("build fast-replay lifecycle session");
@@ -2917,7 +2917,7 @@ fn binding_preparation_cache_misses_revoke_fast_replay_until_terminal() {
     let fast_replays = ep.graph_fast_replays();
     let ep = Arc::new(ep);
     let mut session = InferenceSession::builder()
-        .model_bytes(&symbolic_matmul_model())
+        .model_bytes(symbolic_matmul_model())
         .execution_provider(ep)
         .build()
         .expect("build binding-preparation lifecycle session");
@@ -3016,7 +3016,7 @@ fn runtime_dispatch_cache_miss_finalizes_before_kernel_use() {
     let executions = ep.kernel_executions();
     let ep = Arc::new(ep);
     let mut session = InferenceSession::builder()
-        .model_bytes(&runtime_dispatch_specialization_model())
+        .model_bytes(runtime_dispatch_specialization_model())
         .execution_provider(ep)
         .build()
         .expect("build runtime-dispatch lifecycle session");
@@ -3106,7 +3106,7 @@ fn cancellation_while_pending_drains_without_execution() {
     let drains = ep.route_drains();
     let ep = Arc::new(ep);
     let mut session = InferenceSession::builder()
-        .model_bytes(&symbolic_gelu_model())
+        .model_bytes(symbolic_gelu_model())
         .execution_provider(ep)
         .build()
         .expect("build cancellable pending session");
@@ -3137,12 +3137,12 @@ fn shared_provider_concurrent_pending_executors_finalize_and_drain_independently
     let model = symbolic_gelu_model();
 
     let mut first = InferenceSession::builder()
-        .model_bytes(&model)
+        .model_bytes(model.to_vec())
         .execution_provider(ep.clone())
         .build()
         .expect("build first symbolic executor");
     let mut second = InferenceSession::builder()
-        .model_bytes(&model)
+        .model_bytes(model.to_vec())
         .execution_provider(ep)
         .build()
         .expect("build second symbolic executor");

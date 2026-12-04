@@ -173,7 +173,7 @@ fn missing_opset_import_is_rejected_before_inference() {
     }
     .encode_to_vec();
 
-    let error = onnx_runtime_loader::load_model_bytes(&bytes).unwrap_err();
+    let error = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default()).unwrap_err();
     assert!(matches!(
         &error,
         LoaderError::MissingOpsetImport {
@@ -216,9 +216,9 @@ fn default_domain_spellings_share_one_opset_import() {
         }
         .encode_to_vec();
 
-        onnx_runtime_loader::load_model_bytes(&bytes).unwrap_or_else(|error| {
-            panic!("node domain {node_domain:?}, import {import_domain:?}: {error}")
-        });
+        onnx_runtime_loader::load_model_bytes(&bytes, &Default::default()).unwrap_or_else(
+            |error| panic!("node domain {node_domain:?}, import {import_domain:?}: {error}"),
+        );
     }
 }
 
@@ -252,7 +252,7 @@ fn matmul_add_layernorm_chain() {
     };
 
     let bytes = model(g, 17);
-    let graph = onnx_runtime_loader::load_model_bytes(&bytes).expect("load");
+    let graph = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default()).expect("load");
 
     // Opset imports populated.
     assert_eq!(graph.opset_imports.get(""), Some(&17));
@@ -323,7 +323,7 @@ fn symbolic_dims_interned_by_name() {
         ..Default::default()
     };
     let bytes = model(g, 17);
-    let graph = onnx_runtime_loader::load_model_bytes(&bytes).expect("load");
+    let graph = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default()).expect("load");
 
     let a = find(&graph, "A");
     let b = find(&graph, "B");
@@ -357,7 +357,7 @@ fn reshape_uses_constant_shape_initializer() {
         ..Default::default()
     };
     let bytes = model(g, 17);
-    let graph = onnx_runtime_loader::load_model_bytes(&bytes).expect("load");
+    let graph = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default()).expect("load");
 
     let y = find(&graph, "Y");
     assert_eq!(
@@ -394,7 +394,7 @@ fn unknown_initializer_dtype_is_load_error() {
             ..Default::default()
         };
         let bytes = model(g, 17);
-        let err = onnx_runtime_loader::load_model_bytes(&bytes)
+        let err = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default())
             .expect_err("unknown initializer data_type must be a load error");
         let msg = err.to_string();
         assert!(
@@ -420,7 +420,7 @@ fn unknown_value_info_dtype_is_load_error() {
             ..Default::default()
         };
         let bytes = model(g, 17);
-        let err = onnx_runtime_loader::load_model_bytes(&bytes)
+        let err = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default())
             .expect_err("unknown value-info elem_type must be a load error");
         let msg = err.to_string();
         assert!(
@@ -458,7 +458,7 @@ fn unknown_attribute_tensor_dtype_is_load_error() {
             ..Default::default()
         };
         let bytes = model(g, 17);
-        let err = onnx_runtime_loader::load_model_bytes(&bytes)
+        let err = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default())
             .expect_err("unknown attribute-tensor data_type must be a load error");
         let msg = err.to_string();
         assert!(
@@ -493,7 +493,8 @@ fn tensor_list_attribute_is_preserved() {
         ..Default::default()
     };
     let bytes = model(g, 17);
-    let graph = onnx_runtime_loader::load_model_bytes(&bytes).expect("load tensor-list attribute");
+    let graph = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default())
+        .expect("load tensor-list attribute");
     let node = graph.nodes.values().next().expect("node");
     assert!(matches!(
         node.attr("vals"),
@@ -524,7 +525,7 @@ fn smoke_load_real_fixture_if_present() {
         if !path.exists() {
             continue;
         }
-        let graph = onnx_runtime_loader::load_model(&path)
+        let graph = onnx_runtime_loader::load_model(&path, &Default::default())
             .unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
         graph
             .validate()
@@ -559,7 +560,7 @@ fn load_textproto_fixture_matches_binary_io() {
         "expected textproto detection by suffix"
     );
 
-    let (graph, store) = onnx_runtime_loader::load_model_with_weights(&path)
+    let (graph, store) = onnx_runtime_loader::load_model_with_weights(&path, &Default::default())
         .unwrap_or_else(|e| panic!("failed to load textproto fixture: {e}"));
     graph
         .validate()
@@ -601,7 +602,7 @@ fn load_textproto_fixture_resolves_external_weights() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload");
     let path = root.join("model.onnx.textproto");
-    let (graph, store) = onnx_runtime_loader::load_model_with_weights(&path)
+    let (graph, store) = onnx_runtime_loader::load_model_with_weights(&path, &Default::default())
         .unwrap_or_else(|e| panic!("failed to load external-data textproto fixture: {e}"));
 
     let external = graph
@@ -644,8 +645,9 @@ fn load_bytes_with_weights_inline_survives() {
     };
     let bytes = model(g, 17);
 
-    let (graph, store) = onnx_runtime_loader::load_model_bytes_with_weights(&bytes, ".")
-        .expect("load_model_bytes_with_weights");
+    let (graph, store) =
+        onnx_runtime_loader::load_model_bytes_with_weights(&bytes, ".", &Default::default())
+            .expect("load_model_bytes_with_weights");
 
     // The store must be usable to get bytes for every initializer in the graph.
     let mut found_inline = false;
@@ -704,8 +706,9 @@ fn load_with_weights_inlined_fixtures_survive_graph_drop() {
             continue;
         }
 
-        let (graph, store) = onnx_runtime_loader::load_model_with_weights(&path)
-            .unwrap_or_else(|e| panic!("load_model_with_weights({rel}): {e}"));
+        let (graph, store) =
+            onnx_runtime_loader::load_model_with_weights(&path, &Default::default())
+                .unwrap_or_else(|e| panic!("load_model_with_weights({rel}): {e}"));
 
         graph
             .validate()
@@ -761,7 +764,8 @@ fn constant_infers_shape_dtype_and_value() {
         ],
         ..Default::default()
     };
-    let graph = onnx_runtime_loader::load_model_bytes(&model(g, 12)).expect("load");
+    let graph =
+        onnx_runtime_loader::load_model_bytes(&model(g, 12), &Default::default()).expect("load");
 
     // Constant output: shape [2], dtype Int64.
     let s = find(&graph, "shape");
@@ -812,7 +816,8 @@ fn shape_slice_concat_reshape_int64_chain_folds_to_concrete_dims() {
         ],
         ..Default::default()
     };
-    let graph = onnx_runtime_loader::load_model_bytes(&model(g, 12)).expect("load");
+    let graph =
+        onnx_runtime_loader::load_model_bytes(&model(g, 12), &Default::default()).expect("load");
 
     // The intermediate shape-vector folded to a concrete int64 [2,3].
     let s01 = find(&graph, "s01");
@@ -848,7 +853,8 @@ fn expand_broadcasts_to_const_target() {
         ],
         ..Default::default()
     };
-    let graph = onnx_runtime_loader::load_model_bytes(&model(g, 12)).expect("load");
+    let graph =
+        onnx_runtime_loader::load_model_bytes(&model(g, 12), &Default::default()).expect("load");
     let y = find(&graph, "Y");
     assert_eq!(graph.value(y).shape, vec![Dim::Static(2), Dim::Static(3)]);
 }
@@ -871,7 +877,8 @@ fn data_dependent_slice_stays_symbolic() {
         ],
         ..Default::default()
     };
-    let graph = onnx_runtime_loader::load_model_bytes(&model(g, 12)).expect("load");
+    let graph =
+        onnx_runtime_loader::load_model_bytes(&model(g, 12), &Default::default()).expect("load");
 
     let out = find(&graph, "out");
     let shape = &graph.value(out).shape;
@@ -897,7 +904,8 @@ fn bert_toy_optimized_every_value_resolves() {
         eprintln!("bert_toy_optimized_every_value_resolves: model not present, skipping");
         return;
     }
-    let graph = onnx_runtime_loader::load_model(&path).expect("load bert_toy_optimized");
+    let graph = onnx_runtime_loader::load_model(&path, &Default::default())
+        .expect("load bert_toy_optimized");
 
     // Ops that always produce a rank ≥ 1 tensor in this model: none of their
     // outputs may be left shape-less.
@@ -1030,7 +1038,7 @@ fn loop_body_records_formal_io_and_inline_initializer_when_attr_type_is_omitted(
         ..Default::default()
     };
 
-    let loaded = onnx_runtime_loader::load_model_bytes(&model(graph, 17))
+    let loaded = onnx_runtime_loader::load_model_bytes(&model(graph, 17), &Default::default())
         .expect("load Loop with structural body metadata");
     let (loop_id, _) = loaded
         .nodes
@@ -1112,7 +1120,7 @@ fn implemented_control_flow_ops_load() {
         // Validation must not reject the implemented control-flow op. (Shape
         // inference of the body is deferred to execution, so we only assert the
         // load-time legality gate does not error with UnsupportedControlFlow.)
-        let result = onnx_runtime_loader::load_model_bytes(&bytes);
+        let result = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default());
         if let Err(LoaderError::UnsupportedControlFlow { op_type, .. }) = &result {
             panic!("{op_type} must be accepted at load, but was rejected");
         }
@@ -1145,7 +1153,7 @@ fn unimplemented_control_flow_subgraph_op_is_rejected_at_load() {
     };
     let bytes = model(graph, 17);
 
-    let error = onnx_runtime_loader::load_model_bytes(&bytes).unwrap_err();
+    let error = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default()).unwrap_err();
     assert!(
         matches!(
             &error,
@@ -1180,7 +1188,7 @@ fn dangling_tensor_reference_is_rejected_at_load() {
     };
     let bytes = model(graph, 17);
 
-    let error = onnx_runtime_loader::load_model_bytes(&bytes).unwrap_err();
+    let error = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default()).unwrap_err();
     assert!(
         matches!(
             &error,
@@ -1217,7 +1225,7 @@ fn initializer_reused_as_node_output_is_rejected_at_load() {
     };
     let bytes = model(graph, 17);
 
-    let error = onnx_runtime_loader::load_model_bytes(&bytes).unwrap_err();
+    let error = onnx_runtime_loader::load_model_bytes(&bytes, &Default::default()).unwrap_err();
     assert!(
         matches!(
             &error,
@@ -1246,7 +1254,7 @@ fn initializer_backed_input_is_not_dangling() {
         ..Default::default()
     };
     let bytes = model(graph, 17);
-    onnx_runtime_loader::load_model_bytes(&bytes)
+    onnx_runtime_loader::load_model_bytes(&bytes, &Default::default())
         .expect("initializer-backed input must load without a dangling-ref error");
 }
 
@@ -1264,7 +1272,7 @@ fn out_of_order_dag_input_is_not_dangling() {
         ..Default::default()
     };
     let bytes = model(graph, 17);
-    onnx_runtime_loader::load_model_bytes(&bytes)
+    onnx_runtime_loader::load_model_bytes(&bytes, &Default::default())
         .expect("out-of-order DAG must load without a dangling-ref error");
 }
 
@@ -1281,6 +1289,6 @@ fn omitted_optional_input_is_not_dangling() {
         ..Default::default()
     };
     let bytes = model(graph, 17);
-    onnx_runtime_loader::load_model_bytes(&bytes)
+    onnx_runtime_loader::load_model_bytes(&bytes, &Default::default())
         .expect("omitted optional input must load without a dangling-ref error");
 }

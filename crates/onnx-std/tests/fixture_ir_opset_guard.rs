@@ -252,7 +252,7 @@ fn decode_fixture(path: &Path) -> ModelProto {
     } else {
         std::fs::read(path).expect("binary .onnx fixture is readable")
     };
-    decode_model(&bytes)
+    decode_model(&bytes, &onnx_runtime_loader::OnnxLoadLimits::default())
         .unwrap_or_else(|error| panic!("{}: ModelProto decode failed: {error}", path.display()))
 }
 

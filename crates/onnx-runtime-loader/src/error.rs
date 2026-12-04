@@ -4,6 +4,14 @@ use std::path::PathBuf;
 #[derive(Debug, thiserror::Error)]
 pub enum LoaderError {
     #[error(
+        "ONNX load limit {limit} exceeded: requested {requested}, maximum {maximum}; reduce model input/expansion or explicitly raise OnnxLoadLimits::{limit}"
+    )]
+    LoadLimit {
+        limit: &'static str,
+        requested: usize,
+        maximum: usize,
+    },
+    #[error(
         "opened weight source {label:?} validation failed: {source}; restore stable immutable source backing and retry whole preparation"
     )]
     OpenedSourceValidation {

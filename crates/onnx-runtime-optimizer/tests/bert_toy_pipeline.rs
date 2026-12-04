@@ -31,7 +31,9 @@ fn pipeline_folds_constants_without_provider_fusion_on_bert_toy() {
         return;
     }
 
-    let mut g = onnx_runtime_loader::load_model(&path).expect("load bert_toy");
+    let mut g =
+        onnx_runtime_loader::load_model(&path, &onnx_runtime_loader::OnnxLoadLimits::default())
+            .expect("load bert_toy");
     let nodes_before = g.num_nodes();
     let const_before = count(&g, "Constant");
     let matmul_before = count(&g, "MatMul");

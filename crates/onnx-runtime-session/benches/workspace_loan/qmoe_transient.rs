@@ -95,7 +95,8 @@ pub(super) fn run(selected: usize, samples: usize, smoke: bool, source: Source) 
     const EXPERTS: usize = 4;
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../onnx-runtime-ep-cpu/tests/fixtures/qmoe_weight_offload/model.onnx.textproto");
-    let (graph, store) = load_model_with_weights(&path).unwrap();
+    let (graph, store) =
+        load_model_with_weights(&path, &onnx_runtime_loader::OnnxLoadLimits::default()).unwrap();
     assert!(
         graph
             .initializers

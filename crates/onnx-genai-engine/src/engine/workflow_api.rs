@@ -1039,11 +1039,14 @@ mod native_request_mapping_tests {
     fn workflow() -> WorkflowSpec {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
-        onnx_genai_ort::PipelineModelDirectory::load_if_declared(path)
-            .unwrap()
-            .unwrap()
-            .spec
-            .workflow
+        onnx_genai_ort::PipelineModelDirectory::load_if_declared(
+            path,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .unwrap()
+        .unwrap()
+        .spec
+        .workflow
     }
     fn invoke(workflow: &mut WorkflowSpec) -> &mut std::collections::BTreeMap<String, String> {
         let WorkflowStep::Loop { steps, .. } = &mut workflow.steps[0] else {

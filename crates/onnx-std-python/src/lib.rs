@@ -206,9 +206,10 @@ fn path_arg(
 }
 
 fn load_model_bytes(bytes: &[u8]) -> Result<OnnxModel, LoaderError> {
-    let proto = onnx_runtime_loader::proto::decode_model(bytes)?;
+    let limits = onnx_runtime_loader::OnnxLoadLimits::default();
+    let proto = onnx_runtime_loader::proto::decode_model(bytes, &limits)?;
     let metadata = metadata_from_proto(&proto);
-    let (graph, weights) = load_model_bytes_with_weights(bytes, Path::new("."))?;
+    let (graph, weights) = load_model_bytes_with_weights(bytes, Path::new("."), &limits)?;
     let mut model = OnnxModel::with_metadata(graph, metadata);
     model.set_weights(weights);
     Ok(model)
@@ -237,10 +238,6 @@ fn metadata_from_proto(proto: &onnx_runtime_loader::proto::ModelProto) -> ModelM
 
 fn map_onnx_error(operation: &str, source: &str, error: OnnxError, fix: &str) -> PyErr {
     match error {
-        OnnxError::Read {
-            path,
-            source: io_error,
-        } => map_io_error(operation, &format!("{path:?}"), io_error, fix),
         OnnxError::Loader(loader_error) => map_loader_error(operation, source, loader_error, fix),
         parse_error => PyValueError::new_err(format!(
             "failed to {operation} from {source}: {parse_error}. {fix}"

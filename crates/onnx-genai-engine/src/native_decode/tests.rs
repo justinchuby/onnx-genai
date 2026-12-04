@@ -1677,7 +1677,7 @@ fn session_from_graph(graph: Graph) -> InferenceSession {
         .expect("serialize ONNX model")
         .encode_to_vec();
     InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes)
         .build()
         .expect("load ONNX model")
 }
@@ -1844,7 +1844,7 @@ fn build_cuda_decoder_with_fixed_state(
 
     let model = onnx_std::Model::new(graph).to_proto()?.encode_to_vec();
     let session = InferenceSession::builder()
-        .model_bytes(&model)
+        .model_bytes(model)
         .device(DevicePreference::Gpu { index: Some(0) })
         .build()
         .context("build capture-safe CUDA decoder")?;
@@ -2159,7 +2159,7 @@ fn build_cuda_recurrent_logits_decoder(max_len: usize) -> anyhow::Result<NativeD
 
     let model = onnx_std::Model::new(graph).to_proto()?.encode_to_vec();
     let session = InferenceSession::builder()
-        .model_bytes(&model)
+        .model_bytes(model)
         .device(DevicePreference::Gpu { index: Some(0) })
         .build()
         .context("build recurrent-logits CUDA decoder")?;
@@ -7146,6 +7146,7 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
         &path,
         NativeDecodeDevice::Cpu,
         NativeDecodeLoadOptions {
+            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
             state_scope: crate::ProcessorAllocationScope::external_host(
                 Arc::new(governor.memory().clone()),
                 &governor.process_memory_manager(),

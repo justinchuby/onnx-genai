@@ -816,7 +816,7 @@ mod node_version_tests {
             encoded, original,
             "native owners are never model attributes or serialized handles"
         );
-        let loaded = crate::load_model_ir_bytes(&encoded).unwrap();
+        let loaded = crate::load_model_ir_bytes(&encoded, &Default::default()).unwrap();
         assert!(
             loaded
                 .nodes

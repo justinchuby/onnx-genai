@@ -124,6 +124,7 @@ fn binds_empty_packed_gguf_sharing_an_offset_with_dense_data() {
         ]),
         &dir,
         &[KeyedWeightFile::gguf(path)],
+        &Default::default(),
     )
     .unwrap();
     let mut lengths = graph
@@ -147,6 +148,7 @@ fn binds_packed_and_dense_gguf_with_exact_geometry() {
         ]),
         &dir,
         &files,
+        &Default::default(),
     )
     .unwrap();
     let mut weights = graph
@@ -171,6 +173,7 @@ fn binds_packed_and_dense_gguf_with_exact_geometry() {
             &model(vec![initializer("packed", dtype, dims, &[])]),
             &dir,
             &files,
+            &Default::default(),
         )
         .unwrap_err()
         .to_string();
@@ -197,10 +200,14 @@ fn rejects_malformed_gguf_geometry_and_endianness() {
         (truncated, "extends beyond"),
         (big_endian, "big-endian"),
     ] {
-        let error =
-            load_model_bytes_with_keyed_weights(&bytes, &dir, &[KeyedWeightFile::gguf(path)])
-                .unwrap_err()
-                .to_string();
+        let error = load_model_bytes_with_keyed_weights(
+            &bytes,
+            &dir,
+            &[KeyedWeightFile::gguf(path)],
+            &Default::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains(detail), "{error}");
     }
 }
@@ -234,6 +241,7 @@ fn binds_safetensors_and_ordinary_data_with_explicit_precedence() {
         ]),
         &dir,
         &[same, renamed],
+        &Default::default(),
     )
     .unwrap();
     let mut payloads = graph
@@ -258,6 +266,7 @@ fn binds_safetensors_float4_in_onnx_nibble_order() {
         &model(vec![initializer("packed", 23, &[4], &[])]),
         &dir,
         &[file],
+        &Default::default(),
     )
     .unwrap();
     assert_eq!(
@@ -275,6 +284,7 @@ fn binds_safetensors_float4_in_onnx_nibble_order() {
         &model(vec![initializer("packed", 23, &[3], &[])]),
         &dir,
         &[odd],
+        &Default::default(),
     )
     .unwrap_err()
     .to_string();
@@ -295,6 +305,7 @@ fn maps_both_float6_formats_and_rejects_partial_or_wrong_sized_tensors() {
             &model(vec![initializer("packed", dtype, &[4], &[])]),
             &dir,
             &[file],
+            &Default::default(),
         )
         .unwrap();
         assert_eq!(
@@ -316,6 +327,7 @@ fn maps_both_float6_formats_and_rejects_partial_or_wrong_sized_tensors() {
                 &model(vec![initializer("packed", dtype, &[numel], &[])]),
                 &dir,
                 &[file],
+                &Default::default(),
             )
             .unwrap_err()
             .to_string();
@@ -405,6 +417,7 @@ fn diagnoses_mapping_and_metadata_errors() {
             &model(vec![initializer(name, 2, &[1], &fields)]),
             &dir,
             &files,
+            &Default::default(),
         )
         .unwrap_err()
         .to_string();

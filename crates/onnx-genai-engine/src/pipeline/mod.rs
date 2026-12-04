@@ -525,8 +525,9 @@ mod dflash_constructor_admission_tests {
     #[test]
     fn supported_dflash_v1_reaches_component_model_admission() {
         let root = fixture();
-        let directory_error = PipelineModelDirectory::load(&root)
-            .expect_err("the deliberate missing_lm_head reference must fail model admission");
+        let directory_error =
+            PipelineModelDirectory::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .expect_err("the deliberate missing_lm_head reference must fail model admission");
         let message = directory_error.to_string();
         assert!(
             message.contains("missing_lm_head") && message.contains("not an initializer"),
@@ -1052,9 +1053,10 @@ impl WorkflowRuntime {
     fn build(
         pipeline_dir: &Path,
         config: EngineConfig,
-        session_options: SessionOptions,
+        mut session_options: SessionOptions,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
+        session_options.onnx_load_limits = config.onnx_load_limits;
         anyhow::ensure!(
             config.startup_lora.is_empty(),
             "--lora/--lora-scaled startup files require an ordinary Native CPU contracted decoder and its proved low-rank targets; this composite workflow has no startup file-registration capability"
@@ -1087,6 +1089,7 @@ impl WorkflowRuntime {
                 admitted_execution = Some(admission);
                 Ok(())
             },
+            &config.onnx_load_limits,
         ) {
             Ok(directory) => directory,
             Err(_) if capability_error.is_some() => {
@@ -1136,7 +1139,10 @@ impl WorkflowRuntime {
                 .values()
                 .try_fold(0_u64, |total, path| {
                     total
-                        .checked_add(onnx_genai_ort::model_weight_bytes(path))
+                        .checked_add(onnx_genai_ort::model_weight_bytes(
+                            path,
+                            &config.onnx_load_limits,
+                        )?)
                         .context("workflow component weight size overflow")
                 })?;
         let graph_memory = combine_graph_memory(
@@ -1147,14 +1153,15 @@ impl WorkflowRuntime {
                     #[cfg(feature = "native-backend")]
                     {
                         let files = graph_weights.for_graph(path)?;
-                        Ok(crate::engine::analyze_model_memory_with_keyed_weights(
+                        crate::engine::analyze_model_memory_with_keyed_weights(
                             path,
                             files.map_or(&[][..], |files| files.containers.as_slice()),
-                        ))
+                            &config.onnx_load_limits,
+                        )
                     }
                     #[cfg(not(feature = "native-backend"))]
                     {
-                        Ok(analyze_model_memory(path))
+                        analyze_model_memory(path, &config.onnx_load_limits)
                     }
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?,
@@ -1452,6 +1459,7 @@ impl WorkflowRuntime {
                 // Composite pipeline planning ownership is a separate profile;
                 // preserve its existing behavior until pre-admission is wired.
                 None,
+                &config.onnx_load_limits,
             )?;
             components.bind_semantic_payload_scope(session_allocation_scope.clone())?;
             if config.native_state_files != crate::NativeStateFilePolicy::Disabled {

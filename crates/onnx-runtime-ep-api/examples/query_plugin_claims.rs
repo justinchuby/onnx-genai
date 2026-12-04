@@ -19,7 +19,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| CString::new(s.to_string_lossy().as_bytes()))
         .transpose()?;
 
-    let (model_graph, weights) = onnx_runtime_loader::load_model_with_weights(&model)?;
+    let (model_graph, weights) = onnx_runtime_loader::load_model_with_weights(
+        &model,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )?;
     struct Resolver(std::sync::Arc<onnx_runtime_loader::WeightStore>);
     impl onnx_runtime_optimizer::InitializerResolver for Resolver {
         fn bytes<'a>(&'a self, weight: &'a onnx_runtime_ir::WeightRef) -> Option<&'a [u8]> {

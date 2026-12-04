@@ -281,7 +281,15 @@ fn run_qmoe_snapshot(mapped: bool) {
         live: live.clone(),
         refuse: refuse.clone(),
     });
-    let mut executor = Executor::build(graph.clone(), weights.clone(), ep, None, None).unwrap();
+    let mut executor = Executor::build(
+        graph.clone(),
+        weights.clone(),
+        ep,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     if mapped {
         for handle in executor.weight_handles.values_mut() {
             if let onnx_runtime_ep_api::WeightHandle::Lazy(weight) = handle {
@@ -296,7 +304,15 @@ fn run_qmoe_snapshot(mapped: bool) {
     }
     let mut cpu = CpuExecutionProvider::new().unwrap();
     cpu.initialize(&EpConfig::default()).unwrap();
-    let mut reference = Executor::build(graph, weights, Arc::new(cpu), None, None).unwrap();
+    let mut reference = Executor::build(
+        graph,
+        weights,
+        Arc::new(cpu),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!(
         executor.expert_region_candidates.len(),
         4,

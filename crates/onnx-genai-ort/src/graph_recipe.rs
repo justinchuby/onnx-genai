@@ -162,13 +162,23 @@ mod tests {
         )
         .unwrap();
         let model = decode_model(
-            &textproto_to_binary(std::str::from_utf8(&output[..len]).unwrap()).unwrap(),
+            &textproto_to_binary(
+                std::str::from_utf8(&output[..len]).unwrap(),
+                &onnx_runtime_loader::OnnxLoadLimits::default(),
+            )
+            .unwrap(),
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
         )
         .unwrap();
         let graph = model.graph.unwrap();
         assert_eq!(graph.name, facts["graph_name"].as_str().unwrap());
         let io = crate::graph_io_from_model_bytes(
-            &textproto_to_binary(std::str::from_utf8(&output[..len]).unwrap()).unwrap(),
+            &textproto_to_binary(
+                std::str::from_utf8(&output[..len]).unwrap(),
+                &onnx_runtime_loader::OnnxLoadLimits::default(),
+            )
+            .unwrap(),
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
         )
         .unwrap();
         use crate::GraphIo;

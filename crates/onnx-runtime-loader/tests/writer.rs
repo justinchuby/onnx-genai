@@ -65,7 +65,7 @@ fn embed_dump_replaces_subgraph_and_round_trips() {
     let out = onnx_runtime_loader::dump_ep_context(&model, &orig, &[part], &config).expect("dump");
     assert_eq!(out, dir.join("m_ctx.onnx"));
 
-    let g2 = load_model(&out).expect("reload");
+    let g2 = load_model(&out, &Default::default()).expect("reload");
     let nodes: Vec<_> = ep_context_nodes(&g2).collect();
     assert_eq!(nodes.len(), 1);
     let n = &nodes[0];
@@ -125,7 +125,7 @@ fn external_dump_writes_sidecar_and_round_trips() {
     );
     assert_eq!(std::fs::read(&sidecar).unwrap(), payload);
 
-    let g2 = load_model(&out).expect("reload");
+    let g2 = load_model(&out, &Default::default()).expect("reload");
     let nodes: Vec<_> = ep_context_nodes(&g2).collect();
     assert_eq!(nodes.len(), 1);
     let n = &nodes[0];
@@ -185,7 +185,7 @@ fn multiple_partitions_each_become_one_node() {
     ];
 
     let out = onnx_runtime_loader::dump_ep_context(&model, &orig, &parts, &config).expect("dump");
-    let g2 = load_model(&out).expect("reload");
+    let g2 = load_model(&out, &Default::default()).expect("reload");
     let mut nodes: Vec<_> = ep_context_nodes(&g2).collect();
     assert_eq!(nodes.len(), 2);
     nodes.sort_by_key(|n| n.source.map(str::to_owned));
@@ -272,7 +272,7 @@ fn multiple_partition_boundaries_keep_documented_order_and_attributes() {
     let out =
         onnx_runtime_loader::dump_ep_context(&model, &dir.join("multi.onnx"), &parts, &config)
             .expect("dump");
-    let dumped = load_model(&out).expect("reload");
+    let dumped = load_model(&out, &Default::default()).expect("reload");
     let nodes: Vec<_> = ep_context_nodes(&dumped).collect();
     assert_eq!(nodes.len(), 3);
 
@@ -416,7 +416,7 @@ fn external_dump_colliding_sanitised_sources_do_not_alias() {
     assert_eq!(std::fs::read(&s1).unwrap(), b1, "sidecar 1 holds blob 1");
 
     // Reload: each EPContext node must resolve to ITS OWN blob byte-exact.
-    let g2 = load_model(&out).expect("reload");
+    let g2 = load_model(&out, &Default::default()).expect("reload");
     let mut nodes: Vec<_> = ep_context_nodes(&g2).collect();
     assert_eq!(nodes.len(), 2);
     // `Vendor/EP` ('/'=0x2F) sorts before `Vendor_EP` ('_'=0x5F).
@@ -537,7 +537,7 @@ fn duplicate_primary_identity_round_trips_external() {
     assert_eq!(std::fs::read(&s1).unwrap(), b1, "sidecar 1 holds blob 1");
 
     // Reload through the consume path: each primary node resolves to its OWN blob.
-    let g2 = load_model(&out).expect("reload");
+    let g2 = load_model(&out, &Default::default()).expect("reload");
     let mut nodes: Vec<_> = ep_context_nodes(&g2).collect();
     assert_eq!(nodes.len(), 2, "both primary nodes present");
     for n in &nodes {
@@ -628,7 +628,7 @@ fn hostile_source_strings_sanitise_to_safe_bare_filename() {
     );
 
     // Still round-trips through the traversal-guarded consume path byte-exact.
-    let g2 = load_model(&out).expect("reload");
+    let g2 = load_model(&out, &Default::default()).expect("reload");
     let nodes: Vec<_> = ep_context_nodes(&g2).collect();
     assert_eq!(nodes.len(), 1);
     let resolved = resolve_ep_context(&dir, &nodes[0]).expect("resolve blob");
@@ -648,7 +648,7 @@ fn custom_model_metadata_survives_graph_loading_extraction_and_default_encoding(
         )
         .collect();
     let bytes = onnx_runtime_loader::encode_model(&Model::new(&graph)).unwrap();
-    let loaded = onnx_runtime_loader::load_model_ir_bytes(&bytes).unwrap();
+    let loaded = onnx_runtime_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
     assert_eq!(loaded.model_metadata_props, graph.model_metadata_props);
     let isolated = loaded
         .isolate_region(&nodes, &loaded.inputs, &loaded.outputs)
@@ -656,7 +656,7 @@ fn custom_model_metadata_survives_graph_loading_extraction_and_default_encoding(
     assert_eq!(isolated.model_metadata_props, graph.model_metadata_props);
     let bytes = onnx_runtime_loader::encode_model(&Model::new(&isolated)).unwrap();
     assert_eq!(
-        onnx_runtime_loader::load_model_ir_bytes(&bytes)
+        onnx_runtime_loader::load_model_ir_bytes(&bytes, &Default::default())
             .unwrap()
             .model_metadata_props,
         graph.model_metadata_props
@@ -700,7 +700,7 @@ fn nested_graphs_share_model_custom_metadata_when_loaded_as_independent_scopes()
         graph.subgraphs.insert((owner, attribute.into()), body);
     }
     let bytes = onnx_runtime_loader::encode_model(&Model::new(&graph)).unwrap();
-    let loaded = onnx_runtime_loader::load_model_ir_bytes(&bytes).unwrap();
+    let loaded = onnx_runtime_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
     let nested = loaded.subgraphs.values().next().unwrap();
     assert!(std::sync::Arc::ptr_eq(
         &loaded.model_metadata_props,

@@ -159,7 +159,11 @@ fn model_dir() -> Option<PathBuf> {
 
 /// Walk one graph file and assert the only declines are within the #525 set.
 fn tally_file(dir: &std::path::Path, file: &str, ep: &CudaExecutionProvider) -> Tally {
-    let graph = load_model(dir.join(file)).unwrap_or_else(|e| panic!("load {file}: {e}"));
+    let graph = load_model(
+        dir.join(file),
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap_or_else(|e| panic!("load {file}: {e}"));
     let mut tally = Tally::default();
     walk(&graph, ep, &mut tally);
     eprintln!(

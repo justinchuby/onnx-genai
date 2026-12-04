@@ -98,7 +98,7 @@ fn split_to_sequence_revalidates_dtype_inferred_from_producer() {
         model.ir_version = 12;
         model.opset_import[0].version = opset;
 
-        let err = load_model_bytes(&model.encode_to_vec()).unwrap_err();
+        let err = load_model_bytes(&model.encode_to_vec(), &Default::default()).unwrap_err();
         assert!(
             matches!(&err, LoaderError::InvalidSplitToSequence { detail, .. }
                 if detail.contains(&format!("{dtype:?}"))
@@ -141,7 +141,7 @@ fn constant_fp8_tensor_requires_its_schema_opset() {
         });
         model.ir_version = 12;
         model.opset_import[0].version = minimum - 1;
-        let err = load_model_bytes(&model.encode_to_vec()).unwrap_err();
+        let err = load_model_bytes(&model.encode_to_vec(), &Default::default()).unwrap_err();
         assert!(
             matches!(&err, LoaderError::ConstantValueOpset {
                 node, dtype: rejected, opset, minimum: required
@@ -153,7 +153,7 @@ fn constant_fp8_tensor_requires_its_schema_opset() {
         );
 
         model.opset_import[0].version = minimum;
-        let graph = load_model_bytes(&model.encode_to_vec()).unwrap();
+        let graph = load_model_bytes(&model.encode_to_vec(), &Default::default()).unwrap();
         let (_, node) = graph.nodes.iter().next().unwrap();
         let Some(onnx_runtime_ir::Attribute::Tensor(value)) = node.attr("value") else {
             panic!("loader must preserve the Constant node's tensor-valued attribute");
@@ -261,7 +261,7 @@ fn constant_fp8_tensor_checks_original_opsets_before_inlining() {
             version: 1,
         });
         source.functions.push(function);
-        let err = load_model_bytes(&source.encode_to_vec()).unwrap_err();
+        let err = load_model_bytes(&source.encode_to_vec(), &Default::default()).unwrap_err();
         assert!(
             matches!(&err, LoaderError::ConstantValueOpset {
                 node, opset: 18, minimum: 19, ..
@@ -305,7 +305,7 @@ fn load_topk_checks_bfloat16_opset_after_inference() {
             ..Default::default()
         });
         m.opset_import[0].version = opset;
-        let loaded = onnx_runtime_loader::load_model_bytes(&m.encode_to_vec());
+        let loaded = onnx_runtime_loader::load_model_bytes(&m.encode_to_vec(), &Default::default());
         if accepted {
             assert!(
                 loaded.is_ok(),
@@ -330,7 +330,7 @@ fn duplicate_value_producer_is_rejected_and_unique_values_load() {
         ..Default::default()
     };
     assert!(matches!(
-        onnx_runtime_loader::load_model_bytes(&model(duplicate).encode_to_vec()),
+        onnx_runtime_loader::load_model_bytes(&model(duplicate).encode_to_vec(), &Default::default()),
         Err(LoaderError::DuplicateValueProducer { tensor, .. }) if tensor == "X"
     ));
 
@@ -343,7 +343,8 @@ fn duplicate_value_producer_is_rejected_and_unique_values_load() {
         ],
         ..Default::default()
     };
-    onnx_runtime_loader::load_model_bytes(&model(legal).encode_to_vec()).expect("unique values");
+    onnx_runtime_loader::load_model_bytes(&model(legal).encode_to_vec(), &Default::default())
+        .expect("unique values");
 
     let nested_duplicate = model(onnx::GraphProto {
         node: vec![node_with_attrs(
@@ -378,7 +379,7 @@ fn ref_attribute_outside_function_is_rejected_but_function_references_are_allowe
         ..Default::default()
     });
     assert!(matches!(
-        onnx_runtime_loader::load_model_bytes(&invalid.encode_to_vec()),
+        onnx_runtime_loader::load_model_bytes(&invalid.encode_to_vec(), &Default::default()),
         Err(LoaderError::RefAttributeOutsideFunction { ref_attr_name, .. })
             if ref_attr_name == "axis_parameter"
     ));
@@ -417,7 +418,7 @@ fn invalid_ir_version_is_rejected_and_new_ir_versions_load_without_a_ceiling() {
         let mut invalid = model(onnx::GraphProto::default());
         invalid.ir_version = bad;
         assert!(matches!(
-            onnx_runtime_loader::load_model_bytes(&invalid.encode_to_vec()),
+            onnx_runtime_loader::load_model_bytes(&invalid.encode_to_vec(), &Default::default()),
             Err(LoaderError::InvalidIrVersion { .. })
         ));
     }
@@ -426,18 +427,21 @@ fn invalid_ir_version_is_rejected_and_new_ir_versions_load_without_a_ceiling() {
     // backward-compatible; we never gate on the version number).
     let mut future = model(onnx::GraphProto::default());
     future.ir_version = 999;
-    onnx_runtime_loader::load_model_bytes(&future.encode_to_vec())
+    onnx_runtime_loader::load_model_bytes(&future.encode_to_vec(), &Default::default())
         .expect("future IR versions are not rejected by a ceiling");
 
-    onnx_runtime_loader::load_model_bytes(&model(onnx::GraphProto::default()).encode_to_vec())
-        .expect("baseline IR version");
+    onnx_runtime_loader::load_model_bytes(
+        &model(onnx::GraphProto::default()).encode_to_vec(),
+        &Default::default(),
+    )
+    .expect("baseline IR version");
 }
 
 #[test]
 fn ir13_with_default_opset_loads() {
     let mut legal = model(onnx::GraphProto::default());
     legal.ir_version = 13;
-    onnx_runtime_loader::load_model_bytes(&legal.encode_to_vec())
+    onnx_runtime_loader::load_model_bytes(&legal.encode_to_vec(), &Default::default())
         .expect("IR 13 model with default opset");
 }
 
@@ -446,7 +450,7 @@ fn ir3_requires_a_nonempty_opset_import_but_not_a_default_domain_import() {
     let mut invalid = model(onnx::GraphProto::default());
     invalid.opset_import.clear();
     assert!(matches!(
-        onnx_runtime_loader::load_model_bytes(&invalid.encode_to_vec()),
+        onnx_runtime_loader::load_model_bytes(&invalid.encode_to_vec(), &Default::default()),
         Err(LoaderError::MissingModelOpsetImport { ir_version: 8 })
     ));
 
@@ -454,7 +458,7 @@ fn ir3_requires_a_nonempty_opset_import_but_not_a_default_domain_import() {
         domain: "com.example".to_string(),
         version: 1,
     });
-    onnx_runtime_loader::load_model_bytes(&invalid.encode_to_vec())
+    onnx_runtime_loader::load_model_bytes(&invalid.encode_to_vec(), &Default::default())
         .expect("custom-domain-only opset import is legal");
 }
 
@@ -469,7 +473,7 @@ fn repeated_empty_optional_outputs_are_allowed() {
         ],
         ..Default::default()
     };
-    onnx_runtime_loader::load_model_bytes(&model(legal).encode_to_vec())
+    onnx_runtime_loader::load_model_bytes(&model(legal).encode_to_vec(), &Default::default())
         .expect("empty optional outputs are not SSA values");
 }
 
@@ -482,7 +486,7 @@ fn graph_input_that_is_an_initializer_loads_for_pre_ir4_model() {
         ..Default::default()
     });
     legal.ir_version = 3;
-    onnx_runtime_loader::load_model_bytes(&legal.encode_to_vec())
+    onnx_runtime_loader::load_model_bytes(&legal.encode_to_vec(), &Default::default())
         .expect("graph input and initializer are both legal before IR 4");
 }
 
@@ -503,7 +507,7 @@ fn identical_value_names_in_separate_subgraph_scopes_load() {
         )],
         ..Default::default()
     });
-    onnx_runtime_loader::load_model_bytes(&legal.encode_to_vec())
+    onnx_runtime_loader::load_model_bytes(&legal.encode_to_vec(), &Default::default())
         .expect("subgraph scopes may shadow one another");
 }
 
@@ -531,7 +535,7 @@ fn ref_attribute_in_nested_function_subgraph_loads() {
         )],
         ..Default::default()
     });
-    onnx_runtime_loader::load_model_bytes(&legal.encode_to_vec())
+    onnx_runtime_loader::load_model_bytes(&legal.encode_to_vec(), &Default::default())
         .expect("function subgraphs may reference function attributes");
 }
 
@@ -542,7 +546,7 @@ fn initializer_that_is_a_graph_output_loads() {
         output: vec![value_info("W")],
         ..Default::default()
     };
-    onnx_runtime_loader::load_model_bytes(&model(legal).encode_to_vec())
+    onnx_runtime_loader::load_model_bytes(&model(legal).encode_to_vec(), &Default::default())
         .expect("initializer graph output is a valid passthrough");
 }
 
@@ -564,7 +568,7 @@ fn subgraph_input_cannot_shadow_outer_initializer() {
         ..Default::default()
     });
     assert!(matches!(
-        onnx_runtime_loader::load_model_bytes(&invalid.encode_to_vec()),
+        onnx_runtime_loader::load_model_bytes(&invalid.encode_to_vec(), &Default::default()),
         Err(LoaderError::SubgraphInputShadowsInitializer { tensor }) if tensor == "W"
     ));
 
@@ -593,7 +597,7 @@ fn graph_output_must_be_locally_sourced_and_input_passthrough_is_allowed() {
         ..Default::default()
     });
     assert!(matches!(
-        onnx_runtime_loader::load_model_bytes(&invalid.encode_to_vec()),
+        onnx_runtime_loader::load_model_bytes(&invalid.encode_to_vec(), &Default::default()),
         Err(LoaderError::GraphOutputMissingProducer { tensor }) if tensor == "missing"
     ));
 
@@ -602,7 +606,7 @@ fn graph_output_must_be_locally_sourced_and_input_passthrough_is_allowed() {
         output: vec![value_info("X")],
         ..Default::default()
     };
-    onnx_runtime_loader::load_model_bytes(&model(legal).encode_to_vec())
+    onnx_runtime_loader::load_model_bytes(&model(legal).encode_to_vec(), &Default::default())
         .expect("input passthrough");
 
     let nested_missing = model(onnx::GraphProto {
@@ -634,7 +638,7 @@ fn public_load_model_bytes_rejects_producerless_graph_output() {
     });
 
     assert!(matches!(
-        onnx_runtime_loader::load_model_bytes(&malformed.encode_to_vec()),
+        onnx_runtime_loader::load_model_bytes(&malformed.encode_to_vec(), &Default::default()),
         Err(LoaderError::GraphOutputMissingProducer { tensor }) if tensor == "missing"
     ));
 }
@@ -651,7 +655,7 @@ fn public_load_model_bytes_rejects_dependency_cycle() {
     });
 
     assert!(matches!(
-        onnx_runtime_loader::load_model_bytes(&cyclic.encode_to_vec()),
+        onnx_runtime_loader::load_model_bytes(&cyclic.encode_to_vec(), &Default::default()),
         Err(LoaderError::GraphBuild(error)) if error.contains("CycleDetected")
     ));
 }

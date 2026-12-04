@@ -102,9 +102,19 @@ impl Model {
     /// uses the source-preserving loader without execution lowering or lossy
     /// fallback. Malformed IR/function metadata returns an error.
     pub fn from_proto(proto: ModelProto) -> Result<Self> {
-        let metadata = metadata_from_proto(&proto);
+        let limits = onnx_runtime_loader::OnnxLoadLimits::default();
+        let requested = proto.encoded_len();
+        if requested > limits.binary_bytes.get() {
+            return Err(onnx_runtime_loader::LoaderError::LoadLimit {
+                limit: "binary_bytes",
+                requested,
+                maximum: limits.binary_bytes.get(),
+            }
+            .into());
+        }
         let bytes = proto.encode_to_vec();
-        let loaded = load_model_ir_bytes_with_weights(&bytes, ".")?;
+        let loaded = load_model_ir_bytes_with_weights(&bytes, ".", &limits)?;
+        let metadata = metadata_from_proto(&proto);
         Ok(Self {
             graph: loaded.0,
             metadata,
@@ -174,14 +184,12 @@ impl Model {
 /// backing memory maps are kept alive on the returned [`Model`].
 pub fn load_model(path: impl AsRef<Path>) -> Result<Model> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|source| Error::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let proto = decode_model(&bytes)?;
+    let limits = onnx_runtime_loader::OnnxLoadLimits::default();
+    let bytes = onnx_runtime_loader::read_model_binary(path, &limits)?;
+    let proto = decode_model(&bytes, &limits)?;
     let metadata = metadata_from_proto(&proto);
     let model_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let (graph, store) = load_model_ir_bytes_with_weights(&bytes, model_dir)?;
+    let (graph, store) = load_model_ir_bytes_with_weights(&bytes, model_dir, &limits)?;
     Ok(Model {
         graph,
         metadata,
@@ -291,8 +299,18 @@ mod tests {
     }
 
     #[test]
-    fn load_missing_file_is_read_error() {
-        let result = load_model("definitely-not-a-real-file.onnx");
-        assert!(matches!(result, Err(Error::Read { .. })));
+    fn load_missing_file_names_the_source_path() {
+        let error = load_model("definitely-not-a-real-file.onnx")
+            .err()
+            .expect("missing model must fail");
+        assert!(matches!(
+            error,
+            Error::Loader(onnx_runtime_loader::LoaderError::Io { .. })
+        ));
+        assert!(
+            error
+                .to_string()
+                .contains("definitely-not-a-real-file.onnx")
+        );
     }
 }

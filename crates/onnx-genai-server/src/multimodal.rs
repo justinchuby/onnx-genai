@@ -336,8 +336,11 @@ pub struct PipelineSetup {
 /// This reads the pipeline components' declared graph I/O without creating ORT
 /// sessions or materializing weights; callers load the execution engine
 /// separately with their selected backend.
-pub fn load(model_dir: &Path) -> anyhow::Result<Option<PipelineSetup>> {
-    let Some(directory) = PipelineModelDirectory::load_if_declared(model_dir)? else {
+pub fn load(
+    model_dir: &Path,
+    limits: &onnx_genai_engine::OnnxLoadLimits,
+) -> anyhow::Result<Option<PipelineSetup>> {
+    let Some(directory) = PipelineModelDirectory::load_if_declared(model_dir, limits)? else {
         return Ok(None);
     };
     // A single decoder only skips convenience input setup when it actually

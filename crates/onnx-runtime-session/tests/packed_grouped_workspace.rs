@@ -123,7 +123,7 @@ fn setup_with_transpose(
     let cpu =
         onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
     let session = InferenceSession::builder()
-        .model_bytes(&model(int32, echo, transposed))
+        .model_bytes(model(int32, echo, transposed))
         .execution_provider(Arc::new(cpu))
         .build()
         .unwrap();

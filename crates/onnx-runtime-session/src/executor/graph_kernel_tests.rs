@@ -431,6 +431,7 @@ fn whole_graph_claim_executes_if_pattern_with_captures_and_changing_output_shape
         ep.clone(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let mut cpu = CpuExecutionProvider::new().unwrap();
@@ -441,6 +442,7 @@ fn whole_graph_claim_executes_if_pattern_with_captures_and_changing_output_shape
         Arc::new(cpu),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     for (condition, values) in [
@@ -475,8 +477,15 @@ fn whole_graph_claim_executes_if_pattern_with_captures_and_changing_output_shape
 #[test]
 fn whole_graph_dynamic_output_payload_is_validated_before_publication() {
     let ep = Arc::new(PatternGraphEp::new(true));
-    let mut executor =
-        Executor::build(if_graph(), Arc::new(WeightStore::new()), ep, None, None).unwrap();
+    let mut executor = Executor::build(
+        if_graph(),
+        Arc::new(WeightStore::new()),
+        ep,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     let x = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
     let cond = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
     let error = executor
@@ -709,6 +718,7 @@ fn whole_graph_claim_executes_loop_and_scan_without_host_control_flow() {
                 ep.clone(),
                 None,
                 None,
+                &Default::default(),
             )
             .unwrap();
             let mut cpu = CpuExecutionProvider::new().unwrap();
@@ -719,6 +729,7 @@ fn whole_graph_claim_executes_loop_and_scan_without_host_control_flow() {
                 Arc::new(cpu),
                 None,
                 None,
+                &Default::default(),
             )
             .unwrap();
             for delta in [[0.5, 2.], [-1., 3.]] {
@@ -775,6 +786,7 @@ fn whole_graph_invalid_claims_and_compile_errors_fail_without_fallback() {
             Arc::new(ep),
             None,
             None,
+            &Default::default(),
         )
         .err()
         .expect("invalid claim must fail")
@@ -793,6 +805,7 @@ fn whole_graph_invalid_claims_and_compile_errors_fail_without_fallback() {
         ep.clone(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let x = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
@@ -824,8 +837,15 @@ fn whole_graph_dynamic_outputs_reject_incompatible_external_storage_before_writi
             .unwrap()
             .0;
         let ep = Arc::new(PatternGraphEp::new(false));
-        let mut executor =
-            Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
+        let mut executor = Executor::build(
+            graph,
+            Arc::new(WeightStore::new()),
+            ep,
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         let mut backing = [42f32; 4];
         let mut external = ExternalBindings::default();
         external.outputs.insert(
@@ -881,6 +901,7 @@ fn whole_graph_unknown_rank_inputs_follow_runtime_rank_changes() {
         ep.clone(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let mut cpu = CpuExecutionProvider::new().unwrap();
@@ -891,6 +912,7 @@ fn whole_graph_unknown_rank_inputs_follow_runtime_rank_changes() {
         Arc::new(cpu),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     for (shape, condition) in [(vec![2], true), (vec![1, 2], false), (vec![2, 1], true)] {
@@ -917,6 +939,7 @@ fn claimed_dynamic_outputs_use_prepared_scratch_without_lending_it_to_outputs() 
         ep.clone(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     assert_eq!(
@@ -994,6 +1017,7 @@ fn claimed_dynamic_outputs_reject_short_frozen_or_misaligned_backing_before_exec
         ep.clone(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let x = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
@@ -1049,6 +1073,7 @@ fn exact_collection_keeps_workspace_free_children_known() {
         Arc::new(cpu),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     assert!(executor.workspace_child_boundaries.is_empty());

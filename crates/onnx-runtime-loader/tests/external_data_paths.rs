@@ -45,6 +45,7 @@ fn assert_path_rejected(location: &str) {
     let error = load_model_bytes_with_weights(
         &external_model(location, 1),
         Path::new(env!("CARGO_TARGET_TMPDIR")),
+        &Default::default(),
     )
     .expect_err("unsafe external-data path must be rejected");
 
@@ -82,9 +83,12 @@ fn external_data_mmaps_safe_relative_paths() {
         ("subdir/weights.bin", b"nested".as_slice()),
     ] {
         std::fs::write(model_dir.join(location), payload).expect("write external-data test file");
-        let (graph, store) =
-            load_model_bytes_with_weights(&external_model(location, payload.len()), &model_dir)
-                .expect("safe relative external-data path must resolve");
+        let (graph, store) = load_model_bytes_with_weights(
+            &external_model(location, payload.len()),
+            &model_dir,
+            &Default::default(),
+        )
+        .expect("safe relative external-data path must resolve");
         let weight = graph
             .initializers
             .values()

@@ -99,6 +99,7 @@ impl Fixture {
     )> {
         let path = self.root.path().join("head.onnx.textproto");
         let head = NativeProposerGraph::load(NativeProposerGraphLoad {
+            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
             component_name: "mtp_head",
             path: &path,
             package_root: self.root.path(),
@@ -802,6 +803,7 @@ node {op_type:"Add" input:"logits.pre_rng" input:"target.noise" output:"logits"}
             &path,
             NativeDecodeDevice::Cpu,
             NativeDecodeLoadOptions {
+                onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
                 state_scope: self.scope.clone(),
                 parameter_overlay_sources: &[],
                 external_mapping_admission: None,

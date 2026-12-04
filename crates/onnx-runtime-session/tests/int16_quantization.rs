@@ -140,7 +140,7 @@ impl Case<'_> {
 
     fn check(&self, device: DevicePreference, expected_device: DeviceType) {
         let mut session = InferenceSession::builder()
-            .model_bytes(&self.model(self.opset))
+            .model_bytes(self.model(self.opset))
             .device(device)
             .build()
             .unwrap();
@@ -330,7 +330,7 @@ fn int16_quantization_rejects_newer_revision_features() {
         (precision.model(21), "precision requires opset 23"),
     ] {
         let error = InferenceSession::builder()
-            .model_bytes(&model)
+            .model_bytes(model.to_vec())
             .device(DevicePreference::Cpu)
             .build()
             .err()

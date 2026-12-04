@@ -90,7 +90,7 @@ fn both_opsets_share_one_peak_refuse_unfunded_staging_and_readmit_after_trim() {
                 onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)
                     .unwrap();
             let mut session = InferenceSession::builder()
-                .model_bytes(&model(opset, dtype))
+                .model_bytes(model(opset, dtype))
                 .execution_provider(Arc::new(cpu))
                 .build()
                 .unwrap();

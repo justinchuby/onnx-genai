@@ -107,7 +107,7 @@ fn check_projection<const K: usize, const N: usize>(device: DevicePreference, cu
             ..Default::default()
         };
         let mut session = InferenceSession::builder()
-            .model_bytes(&model.encode_to_vec())
+            .model_bytes(model.encode_to_vec())
             .device(device.clone())
             .keyed_weight_file(KeyedWeightFile::safetensors(&path))
             .build()

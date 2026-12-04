@@ -3495,8 +3495,11 @@ pub(crate) fn external_weight_mtp_worker_fixture() -> tempfile::TempDir {
         metadata.replace("artifact: model.onnx.textproto", "artifact: model.onnx"),
     )
     .unwrap();
-    let bytes =
-        onnx_runtime_loader::read_model_binary(source.join("model.onnx.textproto")).unwrap();
+    let bytes = onnx_runtime_loader::read_model_binary(
+        source.join("model.onnx.textproto"),
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
     let mut model = onnx::ModelProto::decode(bytes.as_slice()).unwrap();
     let tensor = model
         .graph

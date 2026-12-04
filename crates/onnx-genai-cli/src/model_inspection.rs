@@ -13,17 +13,19 @@ pub(super) fn show(model: &Path) -> anyhow::Result<()> {
     // command *prints* consistent with what the engine actually loads — a report
     // that called every decoder a one-component pipeline would be accurate about
     // the metadata and misleading about the model.
-    if let Some(directory) =
-        PipelineModelDirectory::load_if_declared(&model_dir)?.filter(|directory| {
-            !directory
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.pipeline.as_ref())
-                .is_some_and(|pipeline| {
-                    onnx_genai_engine::is_single_decoder_workflow(&pipeline.workflow)
-                })
-        })
-    {
+    if let Some(directory) = PipelineModelDirectory::load_if_declared(
+        &model_dir,
+        &onnx_genai_engine::OnnxLoadLimits::default(),
+    )?
+    .filter(|directory| {
+        !directory
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.pipeline.as_ref())
+            .is_some_and(|pipeline| {
+                onnx_genai_engine::is_single_decoder_workflow(&pipeline.workflow)
+            })
+    }) {
         println!("model directory: {}", directory.root.display());
         println!(
             "pipeline:        {} component(s)",

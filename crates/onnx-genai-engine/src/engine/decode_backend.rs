@@ -62,6 +62,7 @@ pub(crate) fn resolve_decode_backend(
     model_path: &Path,
     requested: EngineDecodeBackend,
     keyed_weights: bool,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<EngineDecodeBackend> {
     let requested =
         admit_keyed_weight_backend(requested_decode_backend(requested)?, keyed_weights)?;
@@ -74,7 +75,7 @@ pub(crate) fn resolve_decode_backend(
             }
             #[cfg(not(feature = "native-backend"))]
             {
-                let _ = model_path;
+                let _ = (model_path, limits);
                 anyhow::bail!(
                     "native decoder backend was requested, but this binary was not built with \
                      native decoder support. Rebuild the CLI with \
@@ -86,7 +87,7 @@ pub(crate) fn resolve_decode_backend(
             }
         }
         EngineDecodeBackend::Auto => {
-            if model_requires_native_backend(model_path)? {
+            if model_requires_native_backend(model_path, limits)? {
                 #[cfg(feature = "native-backend")]
                 {
                     return Ok(EngineDecodeBackend::Native);
@@ -166,24 +167,26 @@ pub(crate) fn augment_backend_error<T>(
     result.with_context(|| hint)
 }
 
-pub(crate) fn model_requires_native_backend(model_path: &Path) -> anyhow::Result<bool> {
+pub(crate) fn model_requires_native_backend(
+    model_path: &Path,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
+) -> anyhow::Result<bool> {
     #[cfg(feature = "native-backend")]
     {
-        use prost::Message;
-
-        let bytes = onnx_runtime_loader::read_model_binary(model_path).with_context(|| {
-            format!(
-                "Failed to inspect model '{}' for native operators",
-                model_path.display()
-            )
-        })?;
-        let model = onnx_runtime_loader::proto::ModelProto::decode(bytes.as_slice())
+        let bytes =
+            onnx_runtime_loader::read_model_binary(model_path, limits).with_context(|| {
+                format!(
+                    "Failed to inspect model '{}' for native operators",
+                    model_path.display()
+                )
+            })?;
+        let model = onnx_runtime_loader::proto::decode_model(bytes.as_slice(), limits)
             .context("Failed to parse ONNX model while selecting decoder backend")?;
         Ok(model_proto_requires_native_backend(&model))
     }
     #[cfg(not(feature = "native-backend"))]
     {
-        let _ = model_path;
+        let _ = (model_path, limits);
         Ok(false)
     }
 }

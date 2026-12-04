@@ -12,7 +12,7 @@ fn public_identity_binding_can_share_input_output_backing_without_workspace() {
     let model =
         onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
     let mut session = InferenceSession::builder()
-        .model_bytes(&model)
+        .model_bytes(model.to_vec())
         .build()
         .unwrap();
     let mut binding = session
