@@ -136,12 +136,15 @@ fn native_execution_relaxes_only_the_einsum_dtype_extension() {
 
 #[test]
 fn loader_rejects_einsum_invalid_input_and_output_arity_before_metadata() {
-    let zero_inputs = load_model_bytes(&model(
-        12,
-        value_info("X", None, None),
-        value_info("Y", None, None),
-        vec![einsum_node_with_io(&[], &["Y"], "i->i")],
-    ))
+    let zero_inputs = load_model_bytes(
+        &model(
+            12,
+            value_info("X", None, None),
+            value_info("Y", None, None),
+            vec![einsum_node_with_io(&[], &["Y"], "i->i")],
+        ),
+        &Default::default(),
+    )
     .unwrap_err();
     assert!(matches!(zero_inputs, LoaderError::InvalidEinsum { .. }));
     let zero_inputs = zero_inputs.to_string();
@@ -155,16 +158,19 @@ fn loader_rejects_einsum_invalid_input_and_output_arity_before_metadata() {
 
     for output_count in [0, 2, 3] {
         let outputs = ["Y", "extra_1", "extra_2"];
-        let invalid = load_model_bytes(&model(
-            12,
-            value_info("X", None, None),
-            value_info("X", None, None),
-            vec![einsum_node_with_io(
-                &["X"],
-                &outputs[..output_count],
-                "i->i",
-            )],
-        ))
+        let invalid = load_model_bytes(
+            &model(
+                12,
+                value_info("X", None, None),
+                value_info("X", None, None),
+                vec![einsum_node_with_io(
+                    &["X"],
+                    &outputs[..output_count],
+                    "i->i",
+                )],
+            ),
+            &Default::default(),
+        )
         .unwrap_err();
         assert!(matches!(invalid, LoaderError::InvalidEinsum { .. }));
         let invalid = invalid.to_string();
@@ -180,12 +186,15 @@ fn loader_rejects_einsum_invalid_input_and_output_arity_before_metadata() {
 
 #[test]
 fn loader_rejects_einsum_empty_required_output_name() {
-    let invalid = load_model_bytes(&model(
-        12,
-        value_info("X", None, None),
-        value_info("X", None, None),
-        vec![einsum_node_with_io(&["X"], &[""], "i->i")],
-    ))
+    let invalid = load_model_bytes(
+        &model(
+            12,
+            value_info("X", None, None),
+            value_info("X", None, None),
+            vec![einsum_node_with_io(&["X"], &[""], "i->i")],
+        ),
+        &Default::default(),
+    )
     .unwrap_err();
     assert!(matches!(invalid, LoaderError::InvalidEinsum { .. }));
     let invalid = invalid.to_string();
@@ -206,8 +215,8 @@ fn loader_accepts_single_named_einsum_output_with_unknown_metadata() {
         value_info("Y", None, None),
         vec![einsum_node("X", "Y", "i->i")],
     );
-    let source = load_model_ir_bytes(&bytes).unwrap();
-    let graph = load_model_bytes(&bytes).unwrap();
+    let source = load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+    let graph = load_model_bytes(&bytes, &Default::default()).unwrap();
 
     let output = find(&graph, "Y");
     assert!(!source.value_type_is_known(find(&source, "Y")));
@@ -233,8 +242,8 @@ fn omitted_interior_value_info_is_inferred_after_fail_fast_validation() {
             einsum_node("interior", "Y", "i->i"),
         ],
     );
-    let source = load_model_ir_bytes(&bytes).unwrap();
-    let graph = load_model_bytes(&bytes).unwrap();
+    let source = load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+    let graph = load_model_bytes(&bytes, &Default::default()).unwrap();
 
     let interior = find(&graph, "interior");
     assert!(!source.value_type_is_known(find(&source, "interior")));
@@ -261,8 +270,8 @@ fn unannotated_f16_and_opset28_bf16_values_do_not_claim_placeholder_f32() {
                 einsum_node("interior", "Y", "i->i"),
             ],
         );
-        let source = load_model_ir_bytes(&bytes).unwrap();
-        let graph = load_model_bytes(&bytes)
+        let source = load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+        let graph = load_model_bytes(&bytes, &Default::default())
             .unwrap_or_else(|error| panic!("opset {opset}, dtype {dtype:?}: {error}"));
 
         for name in ["interior", "Y"] {
@@ -293,12 +302,15 @@ fn unannotated_f16_and_opset28_bf16_values_do_not_claim_placeholder_f32() {
 
 #[test]
 fn tensor_type_without_shape_is_known_type_not_a_declared_scalar() {
-    let graph = load_model_bytes(&model(
-        12,
-        value_info("X", Some(10), None),
-        value_info("Y", Some(10), None),
-        vec![einsum_node("X", "Y", "i->i")],
-    ))
+    let graph = load_model_bytes(
+        &model(
+            12,
+            value_info("X", Some(10), None),
+            value_info("Y", Some(10), None),
+            vec![einsum_node("X", "Y", "i->i")],
+        ),
+        &Default::default(),
+    )
     .unwrap();
 
     for name in ["X", "Y"] {
@@ -312,12 +324,15 @@ fn tensor_type_without_shape_is_known_type_not_a_declared_scalar() {
 
 #[test]
 fn partial_metadata_still_rejects_every_known_invalid_fact() {
-    let native_dtype_extension = load_model_bytes(&model(
-        27,
-        value_info("X", Some(16), None),
-        value_info("Y", None, None),
-        vec![einsum_node("X", "Y", "i->i")],
-    ))
+    let native_dtype_extension = load_model_bytes(
+        &model(
+            27,
+            value_info("X", Some(16), None),
+            value_info("Y", None, None),
+            vec![einsum_node("X", "Y", "i->i")],
+        ),
+        &Default::default(),
+    )
     .unwrap();
     let invalid_dtype = validate_model(&native_dtype_extension).unwrap_err();
     assert!(
@@ -326,12 +341,15 @@ fn partial_metadata_still_rejects_every_known_invalid_fact() {
             .contains("not admitted by Einsum-12")
     );
 
-    let output_mismatch = load_model_bytes(&model(
-        12,
-        value_info("X", Some(10), None),
-        value_info("Y", Some(1), None),
-        vec![einsum_node("X", "Y", "i->i")],
-    ))
+    let output_mismatch = load_model_bytes(
+        &model(
+            12,
+            value_info("X", Some(10), None),
+            value_info("Y", Some(1), None),
+            vec![einsum_node("X", "Y", "i->i")],
+        ),
+        &Default::default(),
+    )
     .unwrap_err();
     assert!(
         output_mismatch
@@ -339,12 +357,15 @@ fn partial_metadata_still_rejects_every_known_invalid_fact() {
             .contains("does not match known homogeneous input dtype")
     );
 
-    let malformed_equation = load_model_bytes(&model(
-        12,
-        value_info("X", None, None),
-        value_info("Y", None, None),
-        vec![einsum_node("X", "Y", "i$->i")],
-    ))
+    let malformed_equation = load_model_bytes(
+        &model(
+            12,
+            value_info("X", None, None),
+            value_info("Y", None, None),
+            vec![einsum_node("X", "Y", "i$->i")],
+        ),
+        &Default::default(),
+    )
     .unwrap_err();
     assert!(malformed_equation.to_string().contains("invalid character"));
 

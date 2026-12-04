@@ -28,6 +28,6 @@ fn session_exposes_source_model_metadata() {
     };
     let bytes = encode_model(&Model::new(&graph).with_metadata(metadata.clone())).unwrap();
 
-    let session = InferenceSession::load_bytes(&bytes).unwrap();
+    let session = InferenceSession::load_bytes(bytes.to_vec()).unwrap();
     assert_eq!(session.model_metadata(), &metadata);
 }

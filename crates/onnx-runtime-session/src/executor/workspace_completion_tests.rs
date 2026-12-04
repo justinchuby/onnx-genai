@@ -257,6 +257,7 @@ fn completion_from_another_executor_cannot_idle_or_reuse_the_pending_owner() {
         ep.clone(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let mut first_bindings = bindings(&mut first);

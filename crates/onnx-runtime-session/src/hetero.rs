@@ -39,6 +39,7 @@
 //! dynamic shapes, partition-level CUDA-graph capture, and multi-GPU peer
 //! copies fail closed before execution (see the design doc §5 and §9).
 
+use onnx_runtime_loader::{OnnxLoadLimits, function_inline::IrFunctionExpansionBudget};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -483,17 +484,33 @@ fn register_node_subgraphs(graph: &mut Graph, node_id: NodeId) {
     }
 }
 
-fn inline_model_function_node(graph: &mut Graph, node_id: NodeId) -> Result<()> {
+fn inline_model_function_node(
+    graph: &mut Graph,
+    node_id: NodeId,
+    budget: &mut IrFunctionExpansionBudget<'_>,
+    depth: usize,
+    expansion_depths: &mut HashMap<NodeId, usize>,
+) -> Result<()> {
+    budget.node(graph.node(node_id), depth)?;
     let call = graph.node(node_id).clone();
     let key = model_function_key(&call);
-    let function: ModelFunction = graph.model_functions.get(&key).cloned().ok_or_else(|| {
+    let function: &ModelFunction = graph.model_functions.get(&key).ok_or_else(|| {
         SessionError::Internal(format!(
             "node {}::{} overload {:?} (node #{}) is not a model-local function",
             call.domain, call.op_type, call.overload, node_id.0
         ))
     })?;
+    budget.function(function, depth + 1)?;
+    let function = function.clone();
+    budget.graph(&function.body, depth + 1)?;
     let mut body = function.body.clone();
-    onnx_runtime_loader::function_inline::bind_ir_function_attributes(&call, &function, &mut body)?;
+    onnx_runtime_loader::function_inline::bind_ir_function_attributes_with_budget(
+        &call,
+        &function,
+        &mut body,
+        budget,
+        depth + 1,
+    )?;
 
     let mut remap: HashMap<ValueId, Option<ValueId>> = HashMap::new();
     for (index, formal) in function.declaration.input.iter().enumerate() {
@@ -550,6 +567,7 @@ fn inline_model_function_node(graph: &mut Graph, node_id: NodeId) -> Result<()> 
     let mut new_nodes = Vec::new();
     for body_node_id in order {
         let body_node = body.node(body_node_id);
+        budget.node(body_node, depth + 1)?;
         let inputs = body_node
             .inputs
             .iter()
@@ -600,12 +618,17 @@ fn inline_model_function_node(graph: &mut Graph, node_id: NodeId) -> Result<()> 
     for (index, (src, dst)) in aliases.into_iter().enumerate() {
         let mut alias = Node::new(NodeId(0), "Identity", vec![Some(src)], vec![dst]);
         alias.name = format!("__fn{}_alias{}", node_id.0, index);
+        budget.node(&alias, depth)?;
         new_nodes.push(alias);
     }
 
     graph.remove_node(node_id);
     for node in new_nodes {
         let inserted = graph.insert_node(node);
+        expansion_depths.insert(inserted, depth + 1);
+        for attr in graph.node(inserted).attributes.values() {
+            budget.attribute(attr, depth)?;
+        }
         register_node_subgraphs(graph, inserted);
     }
     Ok(())
@@ -626,8 +649,11 @@ fn legalize_function_fallbacks(
     graph: &mut Graph,
     providers: &[ProviderPlacement],
     max_iterations: usize,
+    budget: &mut IrFunctionExpansionBudget<'_>,
+    depth: usize,
 ) -> Result<bool> {
     let mut changed = false;
+    let mut expansion_depths = HashMap::new();
     for iteration in 0..=max_iterations {
         let placement = match assign_nodes(graph, providers) {
             Ok(placement) => placement,
@@ -637,7 +663,14 @@ fn legalize_function_fallbacks(
                     return assign_nodes(graph, providers).map(|_| false);
                 }
                 for node in unsupported {
-                    inline_model_function_node(graph, node)?;
+                    let node_depth = expansion_depths.remove(&node).unwrap_or(depth);
+                    inline_model_function_node(
+                        graph,
+                        node,
+                        budget,
+                        node_depth,
+                        &mut expansion_depths,
+                    )?;
                 }
                 refresh_shapes(graph)?;
                 changed = true;
@@ -646,12 +679,24 @@ fn legalize_function_fallbacks(
         };
         let mismatches = assigned_function_mismatches(graph, providers, &placement)?;
         if mismatches.is_empty() {
+            for function in graph.model_functions.values() {
+                budget.function(function, depth + 1)?;
+            }
             let model_functions = graph.model_functions.clone();
             for subgraph in graph.subgraphs.values_mut() {
                 if subgraph.model_functions.is_empty() {
+                    for function in model_functions.values() {
+                        budget.function(function, depth + 1)?;
+                    }
                     subgraph.model_functions = model_functions.clone();
                 }
-                changed |= legalize_function_fallbacks(subgraph, providers, max_iterations)?;
+                changed |= legalize_function_fallbacks(
+                    subgraph,
+                    providers,
+                    max_iterations,
+                    budget,
+                    depth + 1,
+                )?;
             }
             return Ok(changed);
         }
@@ -661,7 +706,8 @@ fn legalize_function_fallbacks(
             )));
         }
         for node in mismatches {
-            inline_model_function_node(graph, node)?;
+            let node_depth = expansion_depths.remove(&node).unwrap_or(depth);
+            inline_model_function_node(graph, node, budget, node_depth, &mut expansion_depths)?;
         }
         refresh_shapes(graph)?;
         changed = true;
@@ -893,23 +939,33 @@ pub(crate) fn validate_top_level_tensor_graph(graph: &Graph) -> Result<()> {
 }
 
 /// Plan a heterogeneous execution of `graph` over `providers` (priority order).
-pub fn plan(graph: &Graph, providers: &[ProviderPlacement]) -> Result<HeterogeneousPlan> {
-    let (graph, legalized) = legalize_for_placement(graph, providers)?;
+pub fn plan(
+    graph: &Graph,
+    providers: &[ProviderPlacement],
+    limits: &OnnxLoadLimits,
+) -> Result<HeterogeneousPlan> {
+    let (graph, legalized) = legalize_for_placement(graph, providers, limits)?;
     validate_execution_subset(&graph)?;
     let placement = assign_nodes(&graph, providers)?;
     plan_assigned(graph, legalized, providers, placement)
 }
 
-fn legalize_for_placement(graph: &Graph, providers: &[ProviderPlacement]) -> Result<(Graph, bool)> {
+fn legalize_for_placement(
+    graph: &Graph,
+    providers: &[ProviderPlacement],
+    limits: &OnnxLoadLimits,
+) -> Result<(Graph, bool)> {
     if providers.is_empty() {
         return Err(SessionError::Internal(
             "heterogeneous placement requires at least one provider".into(),
         ));
     }
+    let mut budget = IrFunctionExpansionBudget::new(limits);
+    budget.graph(graph, 0)?;
     let mut planned_graph = graph.clone();
     let bound = function_like_node_bound(&planned_graph) + planned_graph.model_functions.len();
     let legalized = if bound > 0 {
-        legalize_function_fallbacks(&mut planned_graph, providers, bound)?
+        legalize_function_fallbacks(&mut planned_graph, providers, bound, &mut budget, 0)?
     } else {
         false
     };
@@ -1005,8 +1061,9 @@ pub enum PlacementDecision {
 pub fn classify_placement(
     graph: &Graph,
     providers: &[ProviderPlacement],
+    limits: &OnnxLoadLimits,
 ) -> Result<PlacementDecision> {
-    let (graph, legalized) = legalize_for_placement(graph, providers)?;
+    let (graph, legalized) = legalize_for_placement(graph, providers, limits)?;
     let placement = assign_nodes(&graph, providers)?;
     let distinct: HashSet<EpId> = placement.values().copied().collect();
     let keeps_host_outputs =
@@ -1036,6 +1093,7 @@ pub fn classify_placement(
 pub(crate) fn classify_ordered_mixed_placement(
     graph: &Graph,
     providers: &[ProviderPlacement],
+    limits: &OnnxLoadLimits,
 ) -> Result<PlacementDecision> {
     validate_execution_subset(graph)?;
     for slot in providers {
@@ -1049,7 +1107,7 @@ pub(crate) fn classify_ordered_mixed_placement(
             });
         }
     }
-    classify_placement(graph, providers)
+    classify_placement(graph, providers, limits)
 }
 
 /// Human-readable, per-op placement summary for diagnostics and fail-closed
@@ -1143,11 +1201,12 @@ pub fn guard_heterogeneous_fallback(
     graph: &Graph,
     providers: &[ProviderPlacement],
     enabled: bool,
+    limits: &OnnxLoadLimits,
 ) -> Result<()> {
     if !enabled {
         return Ok(());
     }
-    match classify_placement(graph, providers)? {
+    match classify_placement(graph, providers, limits)? {
         PlacementDecision::SingleProvider(_) => Ok(()),
         PlacementDecision::Heterogeneous(plan) => {
             Err(SessionError::HeterogeneousExecutionUnsupported {
@@ -1336,6 +1395,7 @@ impl HeterogeneousExecutor {
         weights: &Arc<WeightStore>,
         providers: &[ProviderPlacement],
         execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
+        limits: &OnnxLoadLimits,
     ) -> Result<Self> {
         let graph = plan
             .legalized_graph
@@ -1467,6 +1527,7 @@ impl HeterogeneousExecutor {
                     .find(|entry| entry.provider.device_type() == DeviceType::Cpu)
                     .map(|entry| Arc::clone(&entry.provider)),
                 execution_resources.clone(),
+                limits,
             )?;
             partition_executors.push(PartitionExecutor {
                 partition: partition.clone(),
@@ -1929,8 +1990,9 @@ pub fn execute(
     weights: &Arc<WeightStore>,
     providers: &[ProviderPlacement],
     inputs: &[(&str, &Tensor)],
+    limits: &OnnxLoadLimits,
 ) -> Result<Vec<Tensor>> {
-    HeterogeneousExecutor::build(plan.clone(), graph, weights, providers, None)?.run(inputs)
+    HeterogeneousExecutor::build(plan.clone(), graph, weights, providers, None, limits)?.run(inputs)
 }
 
 #[cfg(test)]

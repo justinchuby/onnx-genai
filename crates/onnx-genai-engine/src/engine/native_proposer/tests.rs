@@ -57,6 +57,7 @@ impl Fixture {
             path,
             NativeDecodeDevice::Cpu,
             NativeDecodeLoadOptions {
+                onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
                 state_scope: self.scope.clone(),
                 parameter_overlay_sources: &[],
                 external_mapping_admission: None,
@@ -630,6 +631,7 @@ fn draft_directory_with_limit(
 }
 fn draft_load_resources(fixture: &Fixture) -> NativeDraftLoadResources {
     NativeDraftLoadResources {
+        onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
         cpu: fixture.resources.clone(),
         mapping: None,
         scope: fixture.scope.clone(),

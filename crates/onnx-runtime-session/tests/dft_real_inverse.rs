@@ -35,7 +35,7 @@ fn real_fft_roundtrip_loads_and_executes_with_real_inverse_output() {
         )
         .unwrap();
         let mut session = InferenceSession::builder()
-            .model_bytes(&bytes)
+            .model_bytes(bytes.to_vec())
             .execution_provider(Arc::new(cpu))
             .build()
             .unwrap();
@@ -87,7 +87,7 @@ fn governed_fourier_graph_reuses_one_peak_and_refuses_unfunded_scratch() {
         ))
         .unwrap();
         let mut session = InferenceSession::builder()
-            .model_bytes(&bytes)
+            .model_bytes(bytes.to_vec())
             .execution_provider(Arc::new(cpu))
             .build()
             .unwrap();

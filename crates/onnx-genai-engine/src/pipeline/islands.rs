@@ -1884,8 +1884,14 @@ fn link_models(
             .model_paths
             .get(&invocation.component)
             .with_context(|| format!("component '{}' has no model path", invocation.component))?;
-        let bytes = onnx_runtime_loader::read_model_binary(path)?;
-        let mut source = ModelProto::decode(bytes.as_slice())?;
+        let bytes = onnx_runtime_loader::read_model_binary(
+            path,
+            &models.session_options().onnx_load_limits,
+        )?;
+        let mut source = onnx_runtime_loader::proto::decode_model(
+            bytes.as_slice(),
+            &models.session_options().onnx_load_limits,
+        )?;
         merge_local_functions(&mut model.functions, &mut source, id, index);
         model.ir_version = model.ir_version.max(source.ir_version);
         for import in source.opset_import.drain(..) {
@@ -2098,8 +2104,21 @@ fn link_models(
     }
     let node_count = graph.node.len();
     let initializer_bytes = linked_initializer_bytes(&model)?;
+    let limits = &models.session_options().onnx_load_limits;
+    let requested = model.encoded_len();
+    if requested > limits.binary_bytes.get() {
+        return Err(onnx_runtime_loader::LoaderError::LoadLimit {
+            limit: "binary_bytes",
+            requested,
+            maximum: limits.binary_bytes.get(),
+        }
+        .into());
+    }
+    let bytes = model.encode_to_vec();
+    onnx_runtime_loader::proto::admit_model(&bytes, limits)
+        .context("admit linked execution-island ONNX before materialization")?;
     Ok(LinkedModel {
-        bytes: model.encode_to_vec(),
+        bytes,
         inputs: fused_inputs,
         outputs: fused_outputs,
         capture_declines,

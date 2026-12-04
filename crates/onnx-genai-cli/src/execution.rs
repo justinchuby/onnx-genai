@@ -134,7 +134,7 @@ impl Backend {
         session_options: SessionOptions,
     ) -> anyhow::Result<Self> {
         let audio_decode_limits = config.audio_decode_limits;
-        match multimodal::load(model_dir)? {
+        match multimodal::load(model_dir, &config.onnx_load_limits)? {
             Some(setup) => {
                 let tokenizer = setup.tokenizer_asset.load().map_err(|error| {
                     anyhow::anyhow!(

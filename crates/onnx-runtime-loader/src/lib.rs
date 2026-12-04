@@ -26,7 +26,7 @@
 //! [`WeightStore::bytes`] to get the raw little-endian byte slice:
 //!
 //! ```ignore
-//! let (graph, store) = load_model_with_weights("model.onnx")?;
+//! let (graph, store) = load_model_with_weights("model.onnx", &OnnxLoadLimits::default())?;
 //! for (vid, weight_ref) in &graph.initializers {
 //!     let bytes: &[u8] = store.bytes(weight_ref).expect("weight bytes live");
 //!     // ... hand bytes to a kernel
@@ -55,6 +55,8 @@ mod opened_source;
 pub use opened_source::{
     AdmittedGgufIndex, AdmittedWeightSource, OpenedWeightSource, SourceCheckError,
 };
+pub(crate) mod limits;
+pub use limits::OnnxLoadLimits;
 pub mod proto;
 pub mod weights;
 pub mod writer;
@@ -105,8 +107,11 @@ mod error;
 /// function returns. Callers that need to read external weight bytes must
 /// either re-map the files themselves or use [`load_model_with_weights`] which
 /// keeps the maps alive via the returned [`Arc<WeightStore>`].
-pub fn load_model(path: impl AsRef<Path>) -> Result<Graph, LoaderError> {
-    Ok(load_model_with_weights(path)?.0)
+pub fn load_model(
+    path: impl AsRef<Path>,
+    limits: &crate::OnnxLoadLimits,
+) -> Result<Graph, LoaderError> {
+    Ok(load_model_with_weights(path, limits)?.0)
 }
 
 /// Load a model into source-preserving IR without execution lowering.
@@ -115,8 +120,11 @@ pub fn load_model(path: impl AsRef<Path>) -> Result<Graph, LoaderError> {
 /// declarations intact and does not run shape inference or execution-only
 /// validation. Use this API for inspection, transformation, and round-tripping;
 /// use [`load_model`] when preparing a graph for runtime execution.
-pub fn load_model_ir(path: impl AsRef<Path>) -> Result<Graph, LoaderError> {
-    Ok(load_model_ir_with_weights(path)?.0)
+pub fn load_model_ir(
+    path: impl AsRef<Path>,
+    limits: &crate::OnnxLoadLimits,
+) -> Result<Graph, LoaderError> {
+    Ok(load_model_ir_with_weights(path, limits)?.0)
 }
 
 /// Load a model from an in-memory protobuf buffer, producing a [`Graph`].
@@ -129,15 +137,21 @@ pub fn load_model_ir(path: impl AsRef<Path>) -> Result<Graph, LoaderError> {
 /// Same caveat as [`load_model`]: external weight bytes are not accessible
 /// from the returned `Graph` alone. Use [`load_model_bytes_with_weights`] to
 /// keep them live.
-pub fn load_model_bytes(bytes: &[u8]) -> Result<Graph, LoaderError> {
-    Ok(load_model_bytes_with_weights(bytes, Path::new("."))?.0)
+pub fn load_model_bytes(
+    bytes: &[u8],
+    limits: &crate::OnnxLoadLimits,
+) -> Result<Graph, LoaderError> {
+    Ok(load_model_bytes_with_weights(bytes, Path::new("."), limits)?.0)
 }
 
 /// Load in-memory ONNX bytes into source-preserving IR.
 ///
 /// This is the byte-buffer counterpart of [`load_model_ir`].
-pub fn load_model_ir_bytes(bytes: &[u8]) -> Result<Graph, LoaderError> {
-    Ok(load_model_ir_bytes_with_weights(bytes, Path::new("."))?.0)
+pub fn load_model_ir_bytes(
+    bytes: &[u8],
+    limits: &crate::OnnxLoadLimits,
+) -> Result<Graph, LoaderError> {
+    Ok(load_model_ir_bytes_with_weights(bytes, Path::new("."), limits)?.0)
 }
 
 /// Load a model from a filesystem path, returning both the [`Graph`] and the
@@ -153,22 +167,31 @@ pub fn load_model_ir_bytes(bytes: &[u8]) -> Result<Graph, LoaderError> {
 /// directory.
 pub fn load_model_with_weights(
     path: impl AsRef<Path>,
+    limits: &crate::OnnxLoadLimits,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
     let path = path.as_ref();
-    let bytes = read_model_binary(path)?;
+    let bytes = read_model_binary(path, limits)?;
     let model_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    build_from_bytes_with_weights(&bytes, model_dir, FunctionLoading::InlineAll, &[], None)
+    build_from_bytes_with_weights(
+        &bytes,
+        model_dir,
+        FunctionLoading::InlineAll,
+        &[],
+        None,
+        limits,
+    )
 }
 
 /// Load a model and weights into source-preserving IR without lowering
 /// model-local functions or applying runtime execution policy.
 pub fn load_model_ir_with_weights(
     path: impl AsRef<Path>,
+    limits: &crate::OnnxLoadLimits,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
     let path = path.as_ref();
-    let bytes = read_model_binary(path)?;
+    let bytes = read_model_binary(path, limits)?;
     let model_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    build_source_ir_from_bytes_with_weights(&bytes, model_dir)
+    build_source_ir_from_bytes_with_weights(&bytes, model_dir, limits)
 }
 
 /// Read a model file into the binary protobuf bytes of its `ModelProto`.
@@ -183,18 +206,38 @@ pub fn load_model_ir_with_weights(
 /// Path-based callers still pass this file's parent directory to the weight
 /// loader, so TextFormat graphs may reference external initializer data just
 /// like binary ONNX graphs.
-pub fn read_model_binary(path: impl AsRef<Path>) -> Result<Vec<u8>, LoaderError> {
+pub fn read_model_binary(
+    path: impl AsRef<Path>,
+    limits: &crate::OnnxLoadLimits,
+) -> Result<Vec<u8>, LoaderError> {
     let path = path.as_ref();
     let mut span = trace_span("load.read_model_binary", "load");
-    let raw = std::fs::read(path).map_err(|source| LoaderError::Io {
+    use std::io::Read;
+    let textproto = is_textproto_path(path);
+    let (limit_name, cap) = if textproto {
+        ("text_bytes", limits.text_bytes.get())
+    } else {
+        ("binary_bytes", limits.binary_bytes.get())
+    };
+    let file = std::fs::File::open(path).map_err(|source| LoaderError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    // A growing file must not bypass admission after a metadata size check.
+    let mut raw = Vec::new();
+    let read_cap = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+    file.take(read_cap)
+        .read_to_end(&mut raw)
+        .map_err(|source| LoaderError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    limits::check(limit_name, raw.len(), cap)?;
     let raw_len = raw.len();
     if is_textproto_path(path) {
         let text = String::from_utf8(raw)
             .map_err(|e| LoaderError::TextProtoParse(format!("model is not valid UTF-8: {e}")))?;
-        let binary = proto::textproto_to_binary(&text)?;
+        let binary = proto::textproto_to_binary(&text, limits)?;
         if let Some(span) = span.as_mut() {
             span.set_args(
                 Args::new()
@@ -234,19 +277,21 @@ pub fn is_textproto_path(path: impl AsRef<Path>) -> bool {
 pub fn load_model_bytes_with_weights(
     bytes: &[u8],
     base_dir: impl AsRef<Path>,
+    limits: &crate::OnnxLoadLimits,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
-    load_model_bytes_with_keyed_weights(bytes, base_dir, &[])
+    load_model_bytes_with_keyed_weights(bytes, base_dir, &[], limits)
 }
 
 /// Load a model with caller-supplied GGUF or SafeTensors weight files.
 pub fn load_model_with_keyed_weights(
     path: impl AsRef<Path>,
     files: &[KeyedWeightFile],
+    limits: &crate::OnnxLoadLimits,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
     let path = path.as_ref();
-    let bytes = read_model_binary(path)?;
+    let bytes = read_model_binary(path, limits)?;
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    load_model_bytes_with_keyed_weights(&bytes, base_dir, files)
+    load_model_bytes_with_keyed_weights(&bytes, base_dir, files, limits)
 }
 
 /// Bind named weights to top-level external initializers with no ONNX location.
@@ -256,6 +301,7 @@ pub fn load_model_bytes_with_keyed_weights(
     bytes: &[u8],
     base_dir: impl AsRef<Path>,
     files: &[KeyedWeightFile],
+    limits: &crate::OnnxLoadLimits,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
     build_from_bytes_with_weights(
         bytes,
@@ -263,6 +309,7 @@ pub fn load_model_bytes_with_keyed_weights(
         FunctionLoading::InlineAll,
         files,
         None,
+        limits,
     )
 }
 
@@ -274,8 +321,9 @@ pub fn load_model_bytes_with_keyed_weights(
 pub fn load_model_ir_bytes_with_weights(
     bytes: &[u8],
     base_dir: impl AsRef<Path>,
+    limits: &crate::OnnxLoadLimits,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
-    build_source_ir_from_bytes_with_weights(bytes, base_dir.as_ref())
+    build_source_ir_from_bytes_with_weights(bytes, base_dir.as_ref(), limits)
 }
 
 /// Like [`load_model_bytes_with_weights`], but a matched function-call node is
@@ -288,8 +336,9 @@ pub fn load_model_bytes_with_weights_filtered(
     bytes: &[u8],
     base_dir: impl AsRef<Path>,
     keep_as_op: &function_inline::KeepAsOp<'_>,
+    limits: &crate::OnnxLoadLimits,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
-    load_model_bytes_with_keyed_weights_filtered(bytes, base_dir, &[], keep_as_op, None)
+    load_model_bytes_with_keyed_weights_filtered(bytes, base_dir, &[], keep_as_op, None, limits)
 }
 
 /// Combine keyed weight resolution with the execution provider's function
@@ -300,6 +349,7 @@ pub fn load_model_bytes_with_keyed_weights_filtered(
     files: &[KeyedWeightFile],
     keep_as_op: &function_inline::KeepAsOp<'_>,
     admission: Option<Arc<dyn ExternalMappingAdmission>>,
+    limits: &crate::OnnxLoadLimits,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
     build_from_bytes_with_weights(
         bytes,
@@ -307,6 +357,7 @@ pub fn load_model_bytes_with_keyed_weights_filtered(
         FunctionLoading::InlineFiltered(keep_as_op),
         files,
         admission,
+        limits,
     )
 }
 
@@ -316,20 +367,22 @@ fn build_from_bytes_with_weights(
     function_loading: FunctionLoading<'_>,
     files: &[KeyedWeightFile],
     admission: Option<Arc<dyn ExternalMappingAdmission>>,
+    limits: &crate::OnnxLoadLimits,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
-    let model = parse_model(bytes)?;
+    let model = parse_model(bytes, limits)?;
     validate_proto(&model)?;
     let BuiltGraph {
         mut graph,
         name_map,
-    } = build_graph(&model, function_loading)?;
+    } = build_graph(&model, function_loading, limits)?;
 
     // Fail-fast legality check that needs no weights: reject illegal opset
     // imports before we touch the (potentially large) weight files.
     validate_opset_imports(&graph)?;
 
-    let mut store =
-        weights::load_weights_with_keyed_files(&model, model_dir, &name_map, files, admission)?;
+    let mut store = weights::load_weights_with_keyed_files(
+        &model, model_dir, &name_map, files, admission, limits,
+    )?;
     attach_weights(&mut graph, &store);
     weights::resolve_nested_weights(&mut graph, model_dir, &mut store)?;
 
@@ -416,14 +469,15 @@ pub fn prepare_graph_for_execution(graph: &mut Graph) -> Result<(), LoaderError>
 fn build_source_ir_from_bytes_with_weights(
     bytes: &[u8],
     model_dir: &Path,
+    limits: &crate::OnnxLoadLimits,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
-    let model = parse_model(bytes)?;
+    let model = parse_model(bytes, limits)?;
     validate_source_model_proto(&model)?;
     let BuiltGraph {
         mut graph,
         name_map,
-    } = build_graph(&model, FunctionLoading::Preserve)?;
-    let mut store = load_weights(&model, model_dir, &name_map)?;
+    } = build_graph(&model, FunctionLoading::Preserve, limits)?;
+    let mut store = load_weights(&model, model_dir, &name_map, limits)?;
     attach_weights(&mut graph, &store);
     weights::resolve_nested_weights(&mut graph, model_dir, &mut store)?;
     onnx_runtime_ir::pattern::MatchSession::new(&graph)
@@ -475,9 +529,12 @@ fn validate_source_model_proto(model: &proto::onnx::ModelProto) -> Result<(), Lo
     Ok(())
 }
 
-fn parse_model(bytes: &[u8]) -> Result<proto::onnx::ModelProto, LoaderError> {
+fn parse_model(
+    bytes: &[u8],
+    limits: &crate::OnnxLoadLimits,
+) -> Result<proto::onnx::ModelProto, LoaderError> {
     let mut span = trace_span("load.parse_model", "load");
-    let model = proto::decode_model(bytes)?;
+    let model = proto::decode_model(bytes, limits)?;
     if let Some(span) = span.as_mut() {
         span.set_args(Args::new().bytes(bytes.len() as u64));
     }
@@ -500,9 +557,10 @@ fn validate_proto(model: &proto::onnx::ModelProto) -> Result<(), LoaderError> {
 fn build_graph(
     model: &proto::onnx::ModelProto,
     function_loading: FunctionLoading<'_>,
+    limits: &crate::OnnxLoadLimits,
 ) -> Result<BuiltGraph, LoaderError> {
     let mut span = trace_span("load.build_graph", "load");
-    let built = graph_builder::build_graph(model, function_loading)?;
+    let built = graph_builder::build_graph(model, function_loading, limits)?;
     if let Some(span) = span.as_mut() {
         span.set_args(
             Args::new()
@@ -520,9 +578,10 @@ fn load_weights(
     model: &proto::onnx::ModelProto,
     model_dir: &Path,
     name_map: &std::collections::HashMap<String, onnx_runtime_ir::ValueId>,
+    limits: &crate::OnnxLoadLimits,
 ) -> Result<WeightStore, LoaderError> {
     let mut span = trace_span("load.external_weights", "load");
-    let store = weights::load_weights(model, model_dir, name_map)?;
+    let store = weights::load_weights(model, model_dir, name_map, limits)?;
     if let Some(span) = span.as_mut() {
         let mut unresolved_count = 0_u64;
         let mut inline_count = 0_u64;

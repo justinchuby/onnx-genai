@@ -155,6 +155,7 @@ fn decoder_on(
         path,
         device,
         NativeDecodeLoadOptions {
+            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
             state_scope: crate::ProcessorAllocationScope::external_host(
                 Arc::new(governor.memory().clone()),
                 &governor.process_memory_manager(),

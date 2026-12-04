@@ -161,10 +161,15 @@ fn opened_gguf_keyed_binding_uses_original_mapping_after_path_replacement_and_la
             .contains("another mapping admission")
     );
     assert_eq!(foreign.calls.load(Ordering::SeqCst), 0);
-    let graph=crate::proto::textproto_to_binary("ir_version:10 opset_import{version:23} graph{name:\"opened\" initializer{name:\"w\" data_type:1 dims:2 data_location:EXTERNAL external_data{key:\"length\" value:\"8\"}} output{name:\"w\" type{tensor_type{elem_type:1 shape{dim{dim_value:2}}}}}} ").unwrap();
+    let graph=crate::proto::textproto_to_binary("ir_version:10 opset_import{version:23} graph{name:\"opened\" initializer{name:\"w\" data_type:1 dims:2 data_location:EXTERNAL external_data{key:\"length\" value:\"8\"}} output{name:\"w\" type{tensor_type{elem_type:1 shape{dim{dim_value:2}}}}}} ", &Default::default()).unwrap();
     let files = vec![KeyedWeightFile::gguf_source(admitted.clone())];
-    let (graph, store) =
-        crate::load_model_bytes_with_keyed_weights(&graph, &directory.0, &files).unwrap();
+    let (graph, store) = crate::load_model_bytes_with_keyed_weights(
+        &graph,
+        &directory.0,
+        &files,
+        &Default::default(),
+    )
+    .unwrap();
     let named = store.named_initializer("w").unwrap();
     assert_eq!(
         named.bytes().unwrap(),

@@ -211,7 +211,7 @@ fn sibling_qkv_merge_numeric_parity() {
 
     // Unfused reference.
     let mut unfused = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .option("optimization", "none")
         .build()
         .expect("build unfused");
@@ -221,7 +221,7 @@ fn sibling_qkv_merge_numeric_parity() {
 
     // Fused (with sibling merge).
     let mut fused = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .option("optimization", "all")
         .build()
         .expect("build fused");
@@ -257,7 +257,7 @@ fn sibling_gate_up_merge_numeric_parity() {
     let (bytes, act_data) = build_gate_up_sibling_graph();
 
     let mut unfused = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .option("optimization", "none")
         .build()
         .expect("build unfused");
@@ -266,7 +266,7 @@ fn sibling_gate_up_merge_numeric_parity() {
     let unfused_out = unfused.run(&feeds).expect("run unfused");
 
     let mut fused = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .option("optimization", "all")
         .build()
         .expect("build fused");
@@ -303,7 +303,7 @@ fn sibling_qkv_merge_dispatch_reachability() {
     let (bytes, _) = build_qkv_sibling_graph();
 
     let fused = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .option("optimization", "all")
         .build()
         .expect("build fused");
@@ -345,7 +345,7 @@ fn sibling_gate_up_merge_dispatch_reachability() {
     let (bytes, _) = build_gate_up_sibling_graph();
 
     let fused = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .option("optimization", "all")
         .build()
         .expect("build fused");

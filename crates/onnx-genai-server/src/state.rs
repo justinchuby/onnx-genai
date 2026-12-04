@@ -1129,14 +1129,18 @@ fn build_selected_handle(
     let declared_pipeline = if prepared.is_some() {
         None
     } else {
-        PipelineModelDirectory::load_if_declared_with_selection(model_dir, &selection)
-            .with_context(|| {
-                format!(
-                    "discover workflow and media contracts for model '{}' at {}",
-                    spec.id,
-                    model_dir.display()
-                )
-            })?
+        PipelineModelDirectory::load_if_declared_with_selection(
+            model_dir,
+            &selection,
+            &config.engine_config.onnx_load_limits,
+        )
+        .with_context(|| {
+            format!(
+                "discover workflow and media contracts for model '{}' at {}",
+                spec.id,
+                model_dir.display()
+            )
+        })?
     };
     let (multimodal, composite) = match declared_pipeline {
         Some(directory)

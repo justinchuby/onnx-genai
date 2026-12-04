@@ -18,6 +18,7 @@ pub(crate) fn decoder_identity(
     precision: onnx_runtime_session::DecodePrecision,
     graph: &onnx_runtime_ir::Graph,
     keyed: &crate::keyed_weights::GraphWeightFiles,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<[u8; 32]> {
     let mut hash = Sha256::new();
     hash_model_artifacts(
@@ -26,6 +27,7 @@ pub(crate) fn decoder_identity(
         &directory.root,
         graph,
         keyed,
+        limits,
     )?;
     // Canonical object ordering prevents HashMap-backed tokenizer vocabulary
     // iteration from creating different identities on a server restart.
@@ -69,6 +71,7 @@ pub(crate) fn hash_model_artifacts(
     package_root: &Path,
     graph: &onnx_runtime_ir::Graph,
     keyed: &crate::keyed_weights::GraphWeightFiles,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<()> {
     let file = std::fs::File::open(model_path).with_context(|| {
         format!(
@@ -79,9 +82,18 @@ pub(crate) fn hash_model_artifacts(
     let converted;
     let mapped;
     let bytes = if onnx_runtime_loader::is_textproto_path(model_path) {
-        converted = onnx_runtime_loader::read_model_binary(model_path)?;
+        converted = onnx_runtime_loader::read_model_binary(model_path, limits)?;
         converted.as_slice()
     } else {
+        let requested = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+        if requested > limits.binary_bytes.get() {
+            return Err(onnx_runtime_loader::LoaderError::LoadLimit {
+                limit: "binary_bytes",
+                requested,
+                maximum: limits.binary_bytes.get(),
+            }
+            .into());
+        }
         // SAFETY: As for runtime weight mappings, package artifacts are immutable
         // during loading. This read-only mapping is retained throughout hashing
         // and selective scanning; no pointer or borrowed payload escapes.
@@ -90,6 +102,8 @@ pub(crate) fn hash_model_artifacts(
         })?;
         &mapped[..]
     };
+    onnx_runtime_loader::proto::admit_model(bytes, limits)
+        .context("admit ONNX before Native state identity projection")?;
     let model = ScanModel::decode(bytes)
         .context("scan Native state identity external-weight declarations")?;
     part(hash, b"nxrt.native-state.model.v1");
@@ -655,6 +669,7 @@ mod tests {
                 onnx_runtime_session::DecodePrecision::Model,
                 &graph,
                 &crate::keyed_weights::GraphWeightFiles::default(),
+                &onnx_runtime_loader::OnnxLoadLimits::default(),
             )
         };
         let original = hash()?;

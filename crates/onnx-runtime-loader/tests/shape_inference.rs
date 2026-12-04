@@ -8,7 +8,8 @@ fn bert_toy_fully_resolves() {
         env!("CARGO_MANIFEST_DIR"),
         "/../onnx-runtime-session/tests/fixtures/bert_toy/model.onnx.textproto"
     );
-    let mut graph = onnx_runtime_loader::load_model(path).expect("load bert_toy");
+    let mut graph =
+        onnx_runtime_loader::load_model(path, &Default::default()).expect("load bert_toy");
 
     let total = graph.num_values();
     assert!(total > 0, "model has values");

@@ -1164,6 +1164,7 @@ impl Drop for PendingExecutorBuild<'_, '_> {
 }
 
 struct BuildEnvironment {
+    load_limits: onnx_runtime_loader::OnnxLoadLimits,
     node_state_scope: Option<Arc<NodeStateScope>>,
     placement_mode: BuildPlacement,
     fallback_ep: Option<Arc<dyn ExecutionProvider>>,
@@ -1189,6 +1190,10 @@ fn validate_native_execution_resources(
 }
 
 impl Executor {
+    pub(crate) fn load_limits(&self) -> onnx_runtime_loader::OnnxLoadLimits {
+        self.load_limits
+    }
+
     pub(crate) fn execution_resources(
         &self,
     ) -> Option<&Arc<onnx_runtime_ep_api::resources::ExecutionResources>> {
@@ -1231,6 +1236,7 @@ impl Executor {
         execution_resources: Option<
             std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
         >,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         Self::build_with_mode(
             graph,
@@ -1240,6 +1246,7 @@ impl Executor {
             hetero_placement_env_enabled(),
             fallback_ep,
             execution_resources.clone(),
+            limits,
         )
     }
 
@@ -1251,6 +1258,7 @@ impl Executor {
         execution_resources: Option<
             std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
         >,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         Self::build_ordered_with_mode(
             graph,
@@ -1260,9 +1268,14 @@ impl Executor {
             hetero_placement_env_enabled(),
             fallback_ep,
             execution_resources.clone(),
+            limits,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Cold construction carries immutable load limits independently of execution resources."
+    )]
     pub(crate) fn build_ordered_with_mode(
         mut graph: Graph,
         weights: Arc<WeightStore>,
@@ -1273,6 +1286,7 @@ impl Executor {
         execution_resources: Option<
             std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
         >,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         use crate::hetero::{PlacementDecision, ProviderPlacement};
         use onnx_runtime_ep_api::EpId;
@@ -1297,6 +1311,7 @@ impl Executor {
                 hetero_enabled,
                 fallback_ep,
                 execution_resources.clone(),
+                limits,
             );
         }
         // Compiled EPContext artifacts are restored specifically on the primary
@@ -1313,6 +1328,7 @@ impl Executor {
                 false,
                 fallback_ep,
                 execution_resources.clone(),
+                limits,
             );
         }
         if let Some(fallback) = &fallback_ep {
@@ -1333,6 +1349,7 @@ impl Executor {
                 fallback_ep.clone(),
                 None,
                 execution_resources.clone(),
+                limits,
             ) {
                 Ok(exec) => return Ok(exec),
                 Err(error @ SessionError::OrderedProviderDeclined { .. }) => {
@@ -1360,6 +1377,7 @@ impl Executor {
                 hetero_enabled,
                 fallback_ep,
                 execution_resources.clone(),
+                limits,
             );
         }
         if split_eligible && hetero_enabled {
@@ -1373,27 +1391,29 @@ impl Executor {
                     provider,
                 })
                 .collect::<Vec<_>>();
-            let mixed = match crate::hetero::classify_ordered_mixed_placement(&graph, &slots) {
-                Ok(PlacementDecision::Heterogeneous(plan))
-                    if plan.transfers.iter().all(|transfer| {
-                        (transfer.from.is_host_accessible() && transfer.to.is_host_accessible())
-                            || transfer.from.device_type == DeviceType::Cpu
-                            || transfer.to.device_type == DeviceType::Cpu
-                    }) =>
-                {
-                    Self::build_mixed(
-                        *plan,
-                        &graph,
-                        &weights,
-                        &slots,
-                        &cpu,
-                        execution_resources.clone(),
-                    )
-                    .map(Some)
-                }
-                Ok(_) => Ok(None),
-                Err(error) => Err(error),
-            };
+            let mixed =
+                match crate::hetero::classify_ordered_mixed_placement(&graph, &slots, limits) {
+                    Ok(PlacementDecision::Heterogeneous(plan))
+                        if plan.transfers.iter().all(|transfer| {
+                            (transfer.from.is_host_accessible() && transfer.to.is_host_accessible())
+                                || transfer.from.device_type == DeviceType::Cpu
+                                || transfer.to.device_type == DeviceType::Cpu
+                        }) =>
+                    {
+                        Self::build_mixed(
+                            *plan,
+                            &graph,
+                            &weights,
+                            &slots,
+                            &cpu,
+                            execution_resources.clone(),
+                            limits,
+                        )
+                        .map(Some)
+                    }
+                    Ok(_) => Ok(None),
+                    Err(error) => Err(error),
+                };
             match mixed {
                 Ok(Some(exec)) => return Ok(exec),
                 Ok(None) | Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => {}
@@ -1417,6 +1437,7 @@ impl Executor {
                 fallback_ep,
                 None,
                 execution_resources.clone(),
+                limits,
             )
         } else if let Some(cpu) = fallback_ep {
             Self::build_with_mode(
@@ -1427,6 +1448,7 @@ impl Executor {
                 false,
                 None,
                 execution_resources.clone(),
+                limits,
             )
         } else {
             Err(primary_decline.ok_or_else(|| {
@@ -1446,6 +1468,7 @@ impl Executor {
         execution_resources: Option<
             std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
         >,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         Self::build_with_mode(
             graph,
@@ -1455,6 +1478,7 @@ impl Executor {
             hetero_placement_env_enabled(),
             None,
             execution_resources.clone(),
+            limits,
         )
     }
 
@@ -1466,6 +1490,7 @@ impl Executor {
         execution_resources: Option<
             std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
         >,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         Self::build_with_mode(
             graph,
@@ -1475,6 +1500,7 @@ impl Executor {
             true,
             None,
             execution_resources.clone(),
+            limits,
         )
     }
 
@@ -1483,6 +1509,7 @@ impl Executor {
         graph: Graph,
         weights: Arc<WeightStore>,
         ep: Arc<dyn ExecutionProvider>,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<(Self, Result<()>)> {
         let mut parent = Graph::new();
         parent.opset_imports = graph.opset_imports.clone();
@@ -1495,6 +1522,7 @@ impl Executor {
             weights,
             ep,
             BuildEnvironment {
+                load_limits: *limits,
                 placement_mode: BuildPlacement {
                     require_cuda: false,
                     hetero_enabled: true,
@@ -1508,6 +1536,10 @@ impl Executor {
         Ok((exec, parent_scope.ensure_inventory()))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Cold construction carries immutable load limits independently of execution resources."
+    )]
     pub(crate) fn build_with_mode(
         graph: Graph,
         weights: Arc<WeightStore>,
@@ -1516,12 +1548,14 @@ impl Executor {
         hetero_enabled: bool,
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
         execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         Self::build_with_mode_and_state(
             graph,
             weights,
             ep,
             BuildEnvironment {
+                load_limits: *limits,
                 placement_mode: BuildPlacement {
                     require_cuda,
                     hetero_enabled,
@@ -1541,12 +1575,14 @@ impl Executor {
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
         state: Arc<NodeStateScope>,
         execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         Self::build_with_mode_and_state(
             graph,
             weights,
             ep,
             BuildEnvironment {
+                load_limits: *limits,
                 placement_mode: BuildPlacement {
                     require_cuda: onnx_genai_runtime_config::runtime_config().require_cuda,
                     hetero_enabled: hetero_placement_env_enabled(),
@@ -1566,6 +1602,7 @@ impl Executor {
         environment: BuildEnvironment,
     ) -> Result<Self> {
         let BuildEnvironment {
+            load_limits,
             placement_mode,
             fallback_ep,
             node_state_scope,
@@ -1597,7 +1634,7 @@ impl Executor {
                 },
             ];
             if let crate::hetero::PlacementDecision::Heterogeneous(plan) =
-                crate::hetero::classify_placement(&graph, &providers)?
+                crate::hetero::classify_placement(&graph, &providers, &load_limits)?
             {
                 // Preserve ordinary mixed child execution. The logical parent
                 // must not later serialize this untransferred template state.
@@ -1608,6 +1645,7 @@ impl Executor {
                     &providers,
                     &cpu,
                     execution_resources.clone(),
+                    &load_limits,
                 )?;
                 if let Some(scope) = &node_state_scope {
                     scope.mark_mixed_placement()?;
@@ -1628,9 +1666,14 @@ impl Executor {
             fallback_ep,
             node_state_scope,
             execution_resources.clone(),
+            &load_limits,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Cold construction carries immutable load limits independently of execution resources."
+    )]
     fn build_single(
         graph: Graph,
         weights: Arc<WeightStore>,
@@ -1641,6 +1684,7 @@ impl Executor {
         execution_resources: Option<
             std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
         >,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
         let instance_id = issue_executor_instance_id()?;
@@ -1654,6 +1698,7 @@ impl Executor {
             instance_id,
             &mut artifact_transaction,
             BuildEnvironment {
+                load_limits: *limits,
                 placement_mode: placement,
                 fallback_ep,
                 execution_resources,
@@ -1685,6 +1730,7 @@ impl Executor {
         execution_resources: Option<
             std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
         >,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         if graph.overridable_initializer_inputs().next().is_some() {
             return Err(SessionError::UnsupportedModel { reason: "heterogeneous execution does not support overridable initializer inputs; select a single provider declaring mutable parameter-default support or export immutable initializers".into() });
@@ -1696,6 +1742,7 @@ impl Executor {
             weights,
             providers,
             execution_resources.clone(),
+            limits,
         )?;
         // No whole-model CPU kernels, weights or activations in the coordinator.
         let mut coordinator = Self::build_with_mode(
@@ -1706,6 +1753,7 @@ impl Executor {
             false,
             None,
             execution_resources.clone(),
+            limits,
         )?;
         eprintln!(
             "[onnx-genai-info] heterogeneous placement: {}",
@@ -1729,6 +1777,7 @@ impl Executor {
         environment: BuildEnvironment,
     ) -> Result<Self> {
         let BuildEnvironment {
+            load_limits,
             node_state_scope,
             placement_mode,
             fallback_ep,
@@ -1750,6 +1799,7 @@ impl Executor {
             artifact_transaction,
             placement_mode,
             fallback_ep.as_ref(),
+            &load_limits,
         )?;
         validate_native_execution_resources(ep.as_ref(), execution_resources.as_deref())?;
         // Placement and provider passes may change the graph or selected provider.
@@ -1856,6 +1906,7 @@ impl Executor {
         let node_run_states = Arc::clone(&node_state_scope.registry);
         let (buffers, artifact_transaction) = pending_buffers.into_parts();
         let mut exec = Self {
+            load_limits,
             temporary_host_arena: None,
             execution_resources,
             instance_id,
@@ -2113,6 +2164,7 @@ impl Executor {
             Arc::clone(&self.ep),
             self.fallback_ep.clone(),
             self.execution_resources.clone(),
+            &self.load_limits,
         )?;
         Ok(Some(crate::sibling_storage::OwnedSibling::new(
             sibling, header,
@@ -2160,6 +2212,7 @@ impl Executor {
             Arc::clone(&self.ep),
             self.fallback_ep.clone(),
             self.execution_resources.clone(),
+            &self.load_limits,
         )?;
         sibling.graph_slot = DeviceGraphSlot::Verify;
         // Pin the sibling's StepScoped workspace. The sibling ONLY ever runs the
@@ -2207,6 +2260,10 @@ impl Executor {
         ExecutorArtifactConfig::issue(artifact_policy, instance_id)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Cold construction carries immutable load limits independently of execution resources."
+    )]
     fn place_graph(
         graph: &mut Graph,
         weights: &Arc<WeightStore>,
@@ -2219,6 +2276,7 @@ impl Executor {
             ordered_probe,
         }: BuildPlacement,
         fallback_ep: Option<&Arc<dyn ExecutionProvider>>,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Option<ExecutionProviderFallbackReport>> {
         let mut placement_span = trace_span("session.node_placement", "session");
         let requested_provider = placement_span.as_ref().map(|_| ep.name().to_string());
@@ -2287,6 +2345,7 @@ impl Executor {
                 &graph_before_ep_passes,
                 &hetero_providers,
                 hetero_enabled,
+                limits,
             )?;
             let cpu_artifact_config = Self::resolve_artifact_config(cpu.as_ref(), instance_id)?;
             artifact_transaction.rebind(Arc::clone(&cpu), cpu_artifact_config)?;

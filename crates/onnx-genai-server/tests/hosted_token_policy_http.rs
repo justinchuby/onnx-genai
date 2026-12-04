@@ -76,8 +76,11 @@ fn computed_audio_package(normal_template: bool) -> tempfile::TempDir {
     // declarations and the metadata's sequence axis, never an architecture guess.
     use onnx_runtime_loader::proto::onnx;
     use prost::Message as _;
-    let binary =
-        onnx_runtime_loader::read_model_binary(root.path().join("model.onnx.textproto")).unwrap();
+    let binary = onnx_runtime_loader::read_model_binary(
+        root.path().join("model.onnx.textproto"),
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
     let model = onnx::ModelProto::decode(binary.as_slice()).unwrap();
     let graph = model.graph.as_ref().unwrap();
     let group = workflow["serving"]["state_service"]["groups"]["decoder_kv"].clone();

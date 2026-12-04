@@ -25,19 +25,22 @@ impl CpuPlanningGraph {
         path: &Path,
         files: &[onnx_runtime_loader::KeyedWeightFile],
         admission: Arc<dyn ExternalMappingAdmission>,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self, onnx_runtime_loader::LoaderError> {
-        let loaded = onnx_runtime_loader::read_model_binary(path).and_then(|bytes| {
+        let loaded = onnx_runtime_loader::read_model_binary(path, limits).and_then(|bytes| {
             onnx_runtime_loader::load_model_bytes_with_keyed_weights_filtered(
                 &bytes,
                 path.parent().unwrap_or_else(|| Path::new(".")),
                 files,
                 &|_, _, _| false,
                 Some(admission),
+                limits,
             )
         });
         match loaded {
             Err(
-                error @ (onnx_runtime_loader::LoaderError::ExternalMappingAdmission { .. }
+                error @ (onnx_runtime_loader::LoaderError::LoadLimit { .. }
+                | onnx_runtime_loader::LoaderError::ExternalMappingAdmission { .. }
                 | onnx_runtime_loader::LoaderError::OpenedSourceValidation { .. }
                 | onnx_runtime_loader::LoaderError::OpenedSourceControl { .. }),
             ) => Err(error),
@@ -144,8 +147,9 @@ mod tests {
         };
         let path = root.path().join("model.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
-        let baseline = onnx_runtime_loader::load_model(&path)
-            .expect_err("canonical loader must reject missing node domain import");
+        let baseline =
+            onnx_runtime_loader::load_model(&path, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .expect_err("canonical loader must reject missing node domain import");
         assert!(
             matches!(
                 &baseline,
@@ -164,6 +168,7 @@ mod tests {
             &path,
             &[],
             NativeHostSources::new(&manager, books.clone())?.mapping_admission(),
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
         )?;
         assert!(
             matches!(

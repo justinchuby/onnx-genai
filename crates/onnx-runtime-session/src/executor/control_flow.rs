@@ -147,6 +147,10 @@ impl ChildExecutor {
     /// `body.inputs` and `body.outputs` are the loader-preserved ordered formal
     /// signature. Producer-less named values that are neither formals nor local
     /// initializers are lexical captures and are bound from `outer_scope`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Cold child compilation inherits immutable load limits and explicit logical ownership."
+    )]
     pub(super) fn new(
         name: impl Into<String>,
         mut body: Graph,
@@ -155,6 +159,7 @@ impl ChildExecutor {
         ep: Arc<dyn ExecutionProvider>,
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
         node_state_scope: Option<Arc<NodeStateScope>>,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         body.opset_imports = inherited_opsets.clone();
         let node_state_scope =
@@ -181,6 +186,7 @@ impl ChildExecutor {
             .collect();
 
         Ok(Self {
+            load_limits: *limits,
             execution_resources: None,
             name,
             template: body,
@@ -288,6 +294,7 @@ impl ChildExecutor {
                     self.fallback_ep.clone(),
                     Arc::clone(&self.node_state_scope),
                     self.execution_resources.clone(),
+                    &self.load_limits,
                 )?;
                 exec.set_trace_context(self.trace.clone());
                 exec.set_release_dead_values(self.release_dead_values);
@@ -971,6 +978,7 @@ impl Executor {
                 self.ep.clone(),
                 self.fallback_ep.clone(),
                 Some(self.node_state_scope.child(key)?),
+                &self.load_limits,
             )?;
             child.execution_resources = self.execution_resources.clone();
             child.set_trace_context(self.trace.clone());

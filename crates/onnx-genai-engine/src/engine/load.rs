@@ -458,6 +458,7 @@ impl Engine {
         model_dir: &Path,
         backend: EngineDecodeBackend,
         selection: &onnx_genai_ort::ModelPackageSelection,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> anyhow::Result<bool> {
         // File framing/recipe admission belongs to the shared preparation
         // front door, before ordinary package/workflow discovery.
@@ -490,7 +491,7 @@ impl Engine {
                             onnx_genai_ort::OrtError::InvalidArgument(error.to_string())
                         })
                     },
-                ) {
+                limits) {
                     Ok(directory) => directory,
                     Err(_) if capability_error.is_some() => {
                         return Err(capability_error.expect("guarded by is_some").into());
@@ -510,13 +511,14 @@ impl Engine {
             let selected = ModelDirectory::load_with_package_selection(model_dir, selection)
                 .context("resolve selected compatibility package")?;
             Some(
-                load_inference_metadata(&selected)
+                load_inference_metadata(&selected, limits)
                     .context("read selected package inference contract")?,
             )
         } else {
             onnx_genai_ort::ModelDirectory::load(model_dir)
                 .ok()
-                .and_then(|directory| load_inference_metadata(&directory).ok())
+                .map(|directory| load_inference_metadata(&directory, limits))
+                .transpose()?
         };
 
         let workflow = metadata
@@ -557,6 +559,7 @@ impl Engine {
         decode_backend: EngineDecodeBackend,
         memory_strategy_plan: &MemoryStrategyPlan,
         governor: &EngineResourceGovernor,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> anyhow::Result<Box<crate::pipeline::WorkflowRuntime>> {
         let workflow = metadata
             .pipeline
@@ -587,8 +590,14 @@ impl Engine {
         };
         // The decode core owns the package's tokenizer; handing this runtime a
         // second copy would decode the same ids through a different object.
-        let models =
-            onnx_genai_ort::PipelineModels::hosted(directory, SessionOptions::default(), None);
+        let models = onnx_genai_ort::PipelineModels::hosted(
+            directory,
+            SessionOptions {
+                onnx_load_limits: *limits,
+                ..SessionOptions::default()
+            },
+            None,
+        );
         Ok(Box::new(crate::pipeline::WorkflowRuntime::hosted(
             model_directory.root.clone(),
             workflow,
@@ -619,6 +628,7 @@ impl Engine {
                 &SessionOptions::default(),
                 config.package_variant.as_deref(),
             ),
+            &config.onnx_load_limits,
         )? {
             return Self::from_interpreted_dir(model_dir, config, SessionOptions::default(), None);
         }
@@ -639,6 +649,7 @@ impl Engine {
                 &SessionOptions::default(),
                 config.package_variant.as_deref(),
             ),
+            &config.onnx_load_limits,
         )? {
             return Self::from_interpreted_dir(
                 model_dir,
@@ -670,6 +681,7 @@ impl Engine {
                 &session_options,
                 config.package_variant.as_deref(),
             ),
+            &config.onnx_load_limits,
         )? {
             return Self::from_interpreted_dir(model_dir, config, session_options, None);
         }
@@ -684,6 +696,8 @@ impl Engine {
         session_options: SessionOptions,
         provider: Option<Arc<dyn MemoryAuthorityProvider>>,
     ) -> anyhow::Result<Self> {
+        let mut session_options = session_options;
+        session_options.onnx_load_limits = config.onnx_load_limits;
         admit_stateful_ngram_backend(&config.speculative_mode, false)?;
         anyhow::ensure!(
             config.native_state_files != crate::NativeStateFilePolicy::Required
@@ -726,7 +740,10 @@ impl Engine {
         provider: Option<SharedMemoryAuthorityProvider>,
         control: crate::ModelLoadControl,
     ) -> anyhow::Result<Arc<PreparedModel>> {
-        let session_options = SessionOptions::default();
+        let session_options = SessionOptions {
+            onnx_load_limits: config.onnx_load_limits,
+            ..SessionOptions::default()
+        };
         let selection = package_selection_from_session_options(
             &session_options,
             config.package_variant.as_deref(),
@@ -822,6 +839,7 @@ impl Engine {
                 prepared.original_source(),
                 config.decode_backend,
                 &selection,
+                &config.onnx_load_limits,
             ) {
                 Ok(covered) => !covered,
                 Err(cause) => return Err(prepared.failed_load(cause)),
@@ -868,9 +886,11 @@ impl Engine {
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
     ) -> anyhow::Result<Self> {
+        session_options.onnx_load_limits = config.onnx_load_limits;
         let model_directory = prepared.model_directory().clone();
         let operator_vram_limit = config.limits.vram_limit;
-        let metadata_hints = load_model_metadata_hints(&model_directory.model_path)?;
+        let metadata_hints =
+            load_model_metadata_hints(&model_directory.model_path, &config.onnx_load_limits)?;
         report_metadata_hint_warnings(&metadata_hints);
         if metadata_hints.has_errors() {
             anyhow::bail!(
@@ -895,11 +915,11 @@ impl Engine {
             if let Some(imported) = prepared.import() {
                 imported.metadata.clone()
             } else {
-                load_inference_metadata(&model_directory)?
+                load_inference_metadata(&model_directory, &config.onnx_load_limits)?
             }
             #[cfg(not(feature = "native-backend"))]
             {
-                load_inference_metadata(&model_directory)?
+                load_inference_metadata(&model_directory, &config.onnx_load_limits)?
             }
         };
         let decode_backend = {
@@ -908,6 +928,7 @@ impl Engine {
                 &model_directory.model_path,
                 config.decode_backend,
                 !metadata.graph_weights.is_empty(),
+                &config.onnx_load_limits,
             )?
         };
         anyhow::ensure!(
@@ -1004,6 +1025,7 @@ impl Engine {
             &model_directory.model_path,
             &kv_inputs,
             &kv_outputs,
+            &config.onnx_load_limits,
         )
         .map_err(|e| anyhow::anyhow!("Failed to read decoder graph I/O for KV geometry: {e}"))?;
         let kv_model = infer_kv_model_info(
@@ -1019,7 +1041,8 @@ impl Engine {
             }
             None => governor_kv_config(None, &config)?,
         };
-        let model_weight_bytes = device_weight_package_bytes(&model_directory.model_path);
+        let model_weight_bytes =
+            device_weight_package_bytes(&model_directory.model_path, &config.onnx_load_limits)?;
         // ORT backend manages its own device memory (advisory-only governor),
         // so it has no native CUDA ordinal to resolve the VRAM fraction against.
         // The device (VRAM) capacity stays honestly `None` when it cannot be
@@ -1031,7 +1054,8 @@ impl Engine {
         // instead of `Unknown` without fabricating a device number.
         let resolved_vram_bytes = resolve_vram_limit_bytes(&config.limits, None)?;
         let residency_ceiling_bytes = resolve_memory_strategy_hot_tier_bytes(&config.limits, None)?;
-        let graph_memory = analyze_model_memory(&model_directory.model_path);
+        let graph_memory =
+            analyze_model_memory(&model_directory.model_path, &config.onnx_load_limits)?;
         let minimum_useful_weight_budget_bytes = graph_memory
             .per_layer_weight_bytes
             .iter()
@@ -1077,7 +1101,11 @@ impl Engine {
         // requesting it is not sufficient — the decode session only captures on
         // `DecodeKvMode::SharedBuffer`, so a model on the zero-copy-rebind path
         // runs uncaptured regardless. Native whole-step capture is separate.
-        configure_ort_cuda_graph(&mut session_options, &model_directory.model_path);
+        configure_ort_cuda_graph(
+            &mut session_options,
+            &model_directory.model_path,
+            &config.onnx_load_limits,
+        )?;
 
         let environment = Arc::new({
             let _span = onnx_genai_ort::prof_span!("engine.ort_environment");
@@ -1098,7 +1126,12 @@ impl Engine {
         });
 
         // Stage: metadata and decode-path resolution.
-        let shared_kv = shared_kv_offer(&session, &metadata, &model_directory.model_path);
+        let shared_kv = shared_kv_offer(
+            &session,
+            &metadata,
+            &model_directory.model_path,
+            &config.onnx_load_limits,
+        )?;
         let MetadataResolution {
             metadata,
             decode_path,
@@ -1202,6 +1235,7 @@ impl Engine {
             decode_backend,
             &memory_strategy_plan,
             &governor,
+            &config.onnx_load_limits,
         )?;
         Ok(Self {
             session_fork_origin: SessionForkOrigin::new(),
@@ -1305,7 +1339,11 @@ impl Engine {
         // `derive_fallback_io`: a declared `io` block always wins, and pure-dense
         // decoders (no recurrent state pairs) yield no derived spec and keep their
         // existing load path unchanged. See #384 and the qwen3.5-27B enablement.
-        maybe_fill_hybrid_io_from_graph(&mut metadata, &model_directory.model_path)?;
+        maybe_fill_hybrid_io_from_graph(
+            &mut metadata,
+            &model_directory.model_path,
+            &config.onnx_load_limits,
+        )?;
         anyhow::ensure!(
             config.startup_lora.is_empty()
                 || native_device == crate::native_decode::NativeDecodeDevice::Cpu,
@@ -1351,6 +1389,7 @@ impl Engine {
                 &model_directory.model_path,
                 &kv_inputs,
                 &kv_outputs,
+                &config.onnx_load_limits,
             )
             .map_err(|e| {
                 anyhow::anyhow!("Failed to read native decoder graph I/O for KV geometry: {e}")
@@ -1410,7 +1449,9 @@ impl Engine {
                 .len()
                 .checked_add(imported.source.source().length())
                 .context("prepared graph plus physical GGUF storage size overflow")?,
-            None => device_weight_package_bytes(&model_directory.model_path),
+            None => {
+                device_weight_package_bytes(&model_directory.model_path, &config.onnx_load_limits)?
+            }
         };
         let cpu_planning = fixed_mapping_admission
             .as_ref()
@@ -1419,6 +1460,7 @@ impl Engine {
                     &model_directory.model_path,
                     keyed_weight_files,
                     Arc::clone(admission),
+                    &config.onnx_load_limits,
                 )
                 .context("load Native CPU planning graph with pre-admitted external Host backing")
             })
@@ -1435,7 +1477,8 @@ impl Engine {
             None => analyze_model_memory_with_keyed_weights(
                 &model_directory.model_path,
                 keyed_weight_files,
-            ),
+                &config.onnx_load_limits,
+            )?,
         };
         let minimum_useful_weight_budget_bytes = graph_memory
             .per_layer_weight_bytes
@@ -1476,8 +1519,11 @@ impl Engine {
                 .map_or(0, |(bytes, max_context)| {
                     bytes.saturating_mul(max_context as u64)
                 });
-            let graph = onnx_runtime_loader::load_model(&model_directory.model_path)
-                .context("loading native graph for recurrent-state memory planning")?;
+            let graph = onnx_runtime_loader::load_model(
+                &model_directory.model_path,
+                &config.onnx_load_limits,
+            )
+            .context("loading native graph for recurrent-state memory planning")?;
             let recurrent_bytes =
                 crate::native_decode::recurrent_state_bytes_from_graph(&graph, decoder_abi)?;
             kv_bytes.saturating_add(recurrent_bytes)
@@ -1525,8 +1571,16 @@ impl Engine {
             planning.graph().map_or(0, retained_bytes)
         } else {
             // Preserve the existing plugin/non-CPU best-effort boundary.
-            onnx_runtime_loader::load_model(&model_directory.model_path)
-                .map_or(0, |graph| retained_bytes(&graph))
+            match onnx_runtime_loader::load_model(
+                &model_directory.model_path,
+                &config.onnx_load_limits,
+            ) {
+                Ok(graph) => retained_bytes(&graph),
+                Err(error @ onnx_runtime_loader::LoaderError::LoadLimit { .. }) => {
+                    return Err(error.into());
+                }
+                Err(_) => 0,
+            }
         };
         // These borrowed descriptors are planning-only. Release their actual
         // backing before final SessionBuilder opens its own admitted store.
@@ -1690,6 +1744,7 @@ impl Engine {
                 &model_directory.model_path,
                 native_device.clone(),
                 crate::native_decode::NativeDecodeLoadOptions {
+                    onnx_load_limits: &config.onnx_load_limits,
                     state_scope: crate::ProcessorAllocationScope::external_host(
                         Arc::new(governor.memory().clone()),
                         &governor.process_memory_manager(),
@@ -1751,6 +1806,7 @@ impl Engine {
                         config.decode_precision,
                         native_session.inference_session().graph(),
                         &graph_weights,
+                        &config.onnx_load_limits,
                     )
                     .context("resolve Native state file identity at model load")?,
                 );
@@ -2001,6 +2057,7 @@ impl Engine {
         // component backend as ordinary workflow graphs.
         let mtp = load_native_mtp_proposer(
             NativeMtpPackage {
+                onnx_load_limits: &config.onnx_load_limits,
                 directory: &model_directory,
                 graph_weights: &graph_weights,
                 portable_files: native_session.state_identity.is_some(),
@@ -2057,6 +2114,7 @@ impl Engine {
                     vocabulary,
                     &config,
                     super::native_proposer::NativeDraftLoadResources {
+                        onnx_load_limits: config.onnx_load_limits,
                         cpu: governor.managed_cpu_memory_resources(cache_retention.clone())?,
                         mapping: Some(governor.mapping_admission()),
                         scope,
@@ -2082,6 +2140,7 @@ impl Engine {
                     &mut native_session,
                     &graph_weights,
                     super::native_eagle::NativeEagleLoadResources {
+                        onnx_load_limits: config.onnx_load_limits,
                         portable_files: config.native_state_files
                             != crate::NativeStateFilePolicy::Disabled,
                         target_output_vocabulary,
@@ -2142,6 +2201,7 @@ impl Engine {
             EngineDecodeBackend::Native,
             &memory_strategy_plan,
             &governor,
+            &config.onnx_load_limits,
         )?;
         Ok(Self {
             session_fork_origin: SessionForkOrigin::new(),
@@ -2229,12 +2289,14 @@ impl Engine {
 pub(super) fn maybe_fill_hybrid_io_from_graph(
     metadata: &mut InferenceMetadata,
     model_path: &Path,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<()> {
     // A workflow-recognized or legacy-declared ABI is always authoritative.
     if metadata.decoder_io().is_some() {
         return Ok(());
     }
-    let Some(graph_info) = crate::engine::decoder_graph_info_from_model_path(model_path)? else {
+    let Some(graph_info) = crate::engine::decoder_graph_info_from_model_path(model_path, limits)?
+    else {
         return Ok(());
     };
     let Some(io) = onnx_genai_genai_config::GenAiConfig::derive_decoder_abi_from_graph(&graph_info)
@@ -2315,6 +2377,7 @@ struct MetadataResolution {
 
 pub(super) fn load_inference_metadata(
     model_directory: &ModelDirectory,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<InferenceMetadata> {
     let _span = onnx_genai_ort::prof_span!("engine.metadata_load");
     if let Some(metadata_path) = &model_directory.metadata_path {
@@ -2338,6 +2401,7 @@ pub(super) fn load_inference_metadata(
     if let Some(compat) = genai_config_compat_metadata_from_model_path(
         model_directory.genai_config_path.as_deref(),
         &model_directory.model_path,
+        limits,
     )? {
         tracing::info!(
             "No inference_metadata.yaml found; derived inference metadata from genai_config.json (onnxruntime-genai compatibility)"
@@ -2490,7 +2554,8 @@ fn shared_kv_offer(
     session: &Session,
     metadata: &InferenceMetadata,
     model_path: &Path,
-) -> crate::decode::SharedKvOffer {
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
+) -> anyhow::Result<crate::decode::SharedKvOffer> {
     let max_len = metadata
         .model
         .as_ref()
@@ -2509,7 +2574,7 @@ fn shared_kv_offer(
     let ep_supports = session.supports_fixed_capacity_present_binding();
     let present_binding_supported = ep_supports
         && (max_len.is_none()
-            || match onnx_runtime_loader::load_model(model_path) {
+            || match onnx_runtime_loader::load_model(model_path, limits) {
                 Ok(graph) => {
                     let accepts = crate::decode::graph_accepts_padded_past(&graph);
                     let explicit_kv_length =
@@ -2528,12 +2593,15 @@ fn shared_kv_offer(
                     }
                     accepts
                 }
+                Err(error @ onnx_runtime_loader::LoaderError::LoadLimit { .. }) => {
+                    return Err(error.into());
+                }
                 Err(_) => true,
             });
-    crate::decode::SharedKvOffer {
+    Ok(crate::decode::SharedKvOffer {
         present_binding_supported,
         max_len,
-    }
+    })
 }
 
 fn build_governor_and_scheduler(
@@ -2556,7 +2624,7 @@ fn build_governor_and_scheduler(
             config.limits.clone(),
             config.allow_runtime_override,
             governor_kv_config,
-            device_weight_package_bytes(&model_directory.model_path),
+            device_weight_package_bytes(&model_directory.model_path, &config.onnx_load_limits)?,
             None,
             authority_provider,
             Some(authority_domain),
@@ -2863,8 +2931,11 @@ pub(crate) fn kv_pages_for_budget(
 ///
 /// For native CUDA, an explicit VRAM limit can derive the offload budget before
 /// the provider exists; other paths still reserve the whole package.
-fn device_weight_package_bytes(model_path: &std::path::Path) -> u64 {
-    onnx_genai_ort::model_weight_bytes(model_path)
+fn device_weight_package_bytes(
+    model_path: &std::path::Path,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
+) -> anyhow::Result<u64> {
+    Ok(onnx_genai_ort::model_weight_bytes(model_path, limits)?)
 }
 
 #[cfg(feature = "native-backend")]
@@ -3443,14 +3514,17 @@ fn load_mtp_model(
             // preserving the existing ORT-backend behaviour exactly.
             None,
             || {
-                onnx_runtime_loader::load_model_with_weights(&model_directory.model_path)
-                    .map(|(_, store)| store)
-                    .with_context(|| {
-                        format!(
-                            "load original ORT-reference MTP target initializer source '{}'",
-                            model_directory.model_path.display()
-                        )
-                    })
+                onnx_runtime_loader::load_model_with_weights(
+                    &model_directory.model_path,
+                    &session_options.onnx_load_limits,
+                )
+                .map(|(_, store)| store)
+                .with_context(|| {
+                    format!(
+                        "load original ORT-reference MTP target initializer source '{}'",
+                        model_directory.model_path.display()
+                    )
+                })
             },
             F32WeightAllocator::standalone(),
             #[cfg(feature = "native-backend")]
@@ -3592,6 +3666,7 @@ fn build_mtp_model_from_resolved(
 /// creating an ORT environment or reference session.
 #[cfg(feature = "native-backend")]
 struct NativeMtpPackage<'a> {
+    onnx_load_limits: &'a onnx_runtime_loader::OnnxLoadLimits,
     target_initializers: Arc<onnx_runtime_loader::WeightStore>,
     mapping_admission: Option<Arc<dyn onnx_runtime_loader::ExternalMappingAdmission>>,
     directory: &'a ModelDirectory,
@@ -3651,6 +3726,7 @@ fn load_native_mtp_proposer(
     resolved: Option<ResolvedMtpConfig>,
 ) -> anyhow::Result<Option<MtpModel>> {
     let NativeMtpPackage {
+        onnx_load_limits,
         target_initializers,
         mapping_admission,
         directory: model_directory,
@@ -3666,7 +3742,7 @@ fn load_native_mtp_proposer(
         "admit the actual Native target undo/replay authority before loading its MTP participant",
     )?;
     let state_scope = target.semantic_payload_scope()?;
-    validate_native_mtp_hidden_output(&model_directory.model_path, &resolved)?;
+    validate_native_mtp_hidden_output(&model_directory.model_path, &resolved, onnx_load_limits)?;
     let portable_files = if portable_files {
         match file_policy {
             crate::NativeStateFilePolicy::Required => {
@@ -3694,6 +3770,7 @@ fn load_native_mtp_proposer(
     let weight_allocator = F32WeightAllocator::from_cpu_resources(&draft_projection.cpu_resources);
     let head = MtpHeadModel::Native(
         crate::pipeline::NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+            onnx_load_limits,
             component_name: "mtp_head",
             path: &resolved.public_config.head_model,
             package_root: &model_directory.root,
@@ -3728,6 +3805,7 @@ fn load_native_mtp_proposer(
 fn validate_native_mtp_hidden_output(
     model_path: &Path,
     mtp_config: &ResolvedMtpConfig,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
 ) -> anyhow::Result<()> {
     let hidden_name = mtp_config.public_config.target_hidden_output.clone();
     use onnx_genai_ort::GraphIo as _;
@@ -3735,6 +3813,7 @@ fn validate_native_mtp_hidden_output(
         model_path,
         &[],
         std::slice::from_ref(&hidden_name),
+        limits,
     )
     .map_err(|error| {
         anyhow::anyhow!("read native MTP target hidden output '{hidden_name}': {error}")
@@ -4386,10 +4465,11 @@ mod pool_sizing_tests {
             infer_kv_model_info(&session, Some(&io), config.page_size, config.kv_cache_dtype)?
                 .context("ORT fixture session should expose KV geometry")?;
 
-        let native_graph_io =
-            onnx_genai_ort::graph_io_from_model_path(&model_path).map_err(|e| {
-                anyhow::anyhow!("Failed to read native fixture graph I/O metadata: {e}")
-            })?;
+        let native_graph_io = onnx_genai_ort::graph_io_from_model_path(
+            &model_path,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to read native fixture graph I/O metadata: {e}"))?;
         let native_kv_model = infer_kv_model_info(
             &native_graph_io,
             Some(&io),

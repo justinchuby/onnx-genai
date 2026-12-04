@@ -42,10 +42,13 @@ pub use executor::{HostArenaTicket, NativeGraphCompiler};
 pub use onnx_runtime_ep_api::DeviceBuffer;
 pub use onnx_runtime_ep_api::DeviceGraphSlot;
 pub use onnx_runtime_ep_api::WorkspaceRequirement;
+pub use onnx_runtime_loader::OnnxLoadLimits;
 pub use workspace::{WorkspaceBounds, WorkspacePreparationReport};
 mod sibling_storage;
 pub use sibling_storage::{HostExecutorFunding, SiblingStoragePolicy};
 mod cpu_workers;
+#[cfg(test)]
+mod load_limit_tests;
 mod node_execution_state;
 pub use node_execution_state::{NodeExecutionStateGraphStep, NodeExecutionStatePath};
 mod workspace;
@@ -641,6 +644,7 @@ impl ExecutionProviderOrder {
 }
 
 struct SessionExecutionConfig {
+    load_limits: onnx_runtime_loader::OnnxLoadLimits,
     sibling_storage: Option<SiblingStoragePolicy>,
     providers: ExecutionProviderOrder,
     fallback_provider: Option<Provider>,
@@ -650,6 +654,7 @@ struct SessionExecutionConfig {
 /// Builder for advanced session configuration (§20.6).
 #[derive(Default)]
 pub struct SessionBuilder {
+    load_limits: onnx_runtime_loader::OnnxLoadLimits,
     sibling_storage: Option<SiblingStoragePolicy>,
     model_path: Option<PathBuf>,
     model_bytes: Option<Vec<u8>>,
@@ -672,6 +677,13 @@ pub struct SessionBuilder {
 }
 
 impl SessionBuilder {
+    /// Coarse limits applied before ONNX decoding and model expansion.
+    /// These do not govern caller-created IR graphs or total process RSS.
+    pub fn load_limits(mut self, limits: onnx_runtime_loader::OnnxLoadLimits) -> Self {
+        self.load_limits = limits;
+        self
+    }
+
     /// Select actual Host funding for optional executor header backing. Managed
     /// Engine callers must supply their existing Host/process capability.
     pub fn sibling_executor_storage(mut self, policy: SiblingStoragePolicy) -> Self {
@@ -699,9 +711,11 @@ impl SessionBuilder {
         self
     }
 
-    pub fn model_bytes(mut self, bytes: &[u8]) -> Self {
+    /// Transfer encoded model ownership without an unchecked intermediate copy.
+    /// Admission is applied at build time using the final configured limits.
+    pub fn model_bytes(mut self, bytes: Vec<u8>) -> Self {
         self.model_graph = None;
-        self.model_bytes = Some(bytes.to_vec());
+        self.model_bytes = Some(bytes);
         self
     }
 
@@ -968,10 +982,10 @@ impl SessionBuilder {
                         .parent()
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| PathBuf::from("."));
-                    let bytes = onnx_runtime_loader::read_model_binary(&path)?;
+                    let bytes = onnx_runtime_loader::read_model_binary(&path, &self.load_limits)?;
                     let metadata = {
                         let mut span = trace_span("load.model_metadata", "load");
-                        let metadata = model_metadata_from_bytes(&bytes)?;
+                        let metadata = model_metadata_from_bytes(&bytes, &self.load_limits)?;
                         if let Some(span) = span.as_mut() {
                             span.set_args(
                                 Args::new()
@@ -987,13 +1001,14 @@ impl SessionBuilder {
                         &self.keyed_weight_files,
                         &keep_as_op,
                         self.external_mapping_admission.clone(),
+                        &self.load_limits,
                     )?;
                     (g, w, model_dir, metadata)
                 }
                 (None, Some(bytes), None) => {
                     let metadata = {
                         let mut span = trace_span("load.model_metadata", "load");
-                        let metadata = model_metadata_from_bytes(&bytes)?;
+                        let metadata = model_metadata_from_bytes(&bytes, &self.load_limits)?;
                         if let Some(span) = span.as_mut() {
                             span.set_args(
                                 Args::new()
@@ -1009,6 +1024,7 @@ impl SessionBuilder {
                         &self.keyed_weight_files,
                         &keep_as_op,
                         self.external_mapping_admission.clone(),
+                        &self.load_limits,
                     )?;
                     (g, w, PathBuf::from("."), metadata)
                 }
@@ -1066,6 +1082,7 @@ impl SessionBuilder {
             ep_context_config,
             model_metadata,
             SessionExecutionConfig {
+                load_limits: self.load_limits,
                 sibling_storage: self.sibling_storage,
                 providers,
                 fallback_provider: self.fallback_execution_provider,
@@ -1135,8 +1152,11 @@ fn cuda_execution_provider(
     )))
 }
 
-fn model_metadata_from_bytes(bytes: &[u8]) -> Result<ModelMetadata> {
-    let model = onnx_runtime_loader::proto::decode_model(bytes)?;
+fn model_metadata_from_bytes(
+    bytes: &[u8],
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
+) -> Result<ModelMetadata> {
+    let model = onnx_runtime_loader::proto::decode_model(bytes, limits)?;
     Ok(ModelMetadata {
         ir_version: model.ir_version,
         producer_name: model.producer_name,
@@ -1494,7 +1514,7 @@ impl InferenceSession {
     }
 
     /// Load a model from an in-memory buffer.
-    pub fn load_bytes(bytes: &[u8]) -> Result<Self> {
+    pub fn load_bytes(bytes: Vec<u8>) -> Result<Self> {
         Self::builder().model_bytes(bytes).build()
     }
 
@@ -1514,6 +1534,7 @@ impl InferenceSession {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(executor::auto_detect_cpu_ep()?),
                 fallback_provider: None,
@@ -1567,6 +1588,7 @@ impl InferenceSession {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
                 sibling_storage: None,
                 providers,
                 fallback_provider: fallback,
@@ -1584,6 +1606,7 @@ impl InferenceSession {
         execution: SessionExecutionConfig,
     ) -> Result<Self> {
         let SessionExecutionConfig {
+            load_limits,
             sibling_storage,
             providers,
             fallback_provider,
@@ -1653,6 +1676,7 @@ impl InferenceSession {
                 providers,
                 fallback_provider,
                 execution_resources,
+                &load_limits,
             )?;
             if let Some(span) = span.as_mut() {
                 span.set_args(Args::new().with("cache_entries", exec.cache_stats().entries as u64));
@@ -2663,6 +2687,7 @@ mod device_binding_tests {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
                 fallback_provider: None,
@@ -2747,6 +2772,7 @@ mod device_binding_tests {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
                 fallback_provider: None,
@@ -2861,6 +2887,7 @@ mod device_binding_tests {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
                 fallback_provider: None,
@@ -3024,6 +3051,7 @@ mod device_binding_tests {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
+                load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
                 sibling_storage: None,
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
                 fallback_provider: None,

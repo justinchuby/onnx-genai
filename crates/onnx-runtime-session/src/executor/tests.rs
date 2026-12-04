@@ -902,6 +902,7 @@ fn executor_build_rejects_foreign_provider_device_before_compilation() {
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
         None,
         None,
+        &Default::default(),
     ) {
         Ok(_) => panic!("a foreign-device artifact template must fail before compilation"),
         Err(error) => error,
@@ -1092,6 +1093,7 @@ fn deferred_validation_bound_fixture_for_provider(
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let mut bindings = vec![
@@ -1146,6 +1148,7 @@ fn deferred_device_validation_is_request_local_and_checked_after_sync() {
         ep as Arc<dyn ExecutionProvider>,
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let input = Tensor::from_f32(&[2], &[3.0, 7.0]).unwrap();
@@ -1483,6 +1486,7 @@ fn device_bound_validation_is_deferred_until_a_partial_host_read() {
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let mut bindings = vec![
@@ -1617,6 +1621,7 @@ fn route_residency_boundary_fires_once_per_top_level_run_after_sync() {
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let input = Tensor::from_f32(&[2], &[3.0, 7.0]).unwrap();
@@ -1706,6 +1711,7 @@ fn route_residency_boundary_skips_nested_control_flow_runs() {
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let cond_t = Tensor::from_raw(DataType::Bool, vec![1], &[1u8]).unwrap();
@@ -1753,6 +1759,7 @@ fn device_validation_reset_failure_is_not_ignored_after_a_run() {
         Arc::clone(&ep) as Arc<dyn ExecutionProvider>,
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let input = Tensor::from_f32(&[1], &[5.0]).unwrap();
@@ -1966,6 +1973,7 @@ fn zero_copy_output_move_reallocates_and_preserves_producer_less_output() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
 
@@ -2039,6 +2047,7 @@ fn compute_in_place_chain_is_byte_identical_and_fires() {
         Arc::clone(&ep),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let enabled_output = enabled.run(&[("input", &values)]).unwrap()[0]
@@ -2053,8 +2062,15 @@ fn compute_in_place_chain_is_byte_identical_and_fires() {
     // `prepare_run_buffers`.
     assert_eq!(enabled.compute_in_place_alias_count, 1);
 
-    let mut disabled =
-        Executor::build(inplace_chain_graph(false, false), weights, ep, None, None).unwrap();
+    let mut disabled = Executor::build(
+        inplace_chain_graph(false, false),
+        weights,
+        ep,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     disabled.compute_in_place_enabled = false;
     let disabled_output = disabled.run(&[("input", &values)]).unwrap()[0]
         .as_bytes()
@@ -2073,6 +2089,7 @@ fn compute_in_place_refuses_live_and_graph_output_inputs() {
             auto_detect_cpu_ep().unwrap(),
             None,
             None,
+            &Default::default(),
         )
         .unwrap();
         let outputs = executor.run(&[("input", &values)]).unwrap();
@@ -2146,14 +2163,22 @@ fn compute_in_place_preserves_control_flow_captures() {
         Arc::clone(&ep),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let enabled_output = enabled.run(&[("x", &values), ("cond", &cond)]).unwrap()[0]
         .as_bytes()
         .to_vec();
 
-    let mut disabled =
-        Executor::build(inplace_capture_if_graph(), weights, ep, None, None).unwrap();
+    let mut disabled = Executor::build(
+        inplace_capture_if_graph(),
+        weights,
+        ep,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     disabled.compute_in_place_enabled = false;
     let disabled_output = disabled.run(&[("x", &values), ("cond", &cond)]).unwrap()[0]
         .as_bytes()
@@ -2317,6 +2342,7 @@ fn compute_in_place_multilayer_decode_residual_is_byte_identical_and_fires() {
         Arc::clone(&ep),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let enabled_output = enabled.run(&[("x", &values)]).unwrap()[0]
@@ -2329,8 +2355,15 @@ fn compute_in_place_multilayer_decode_residual_is_byte_identical_and_fires() {
         enabled.compute_in_place_alias_count,
     );
 
-    let mut disabled =
-        Executor::build(decode_shaped_residual_graph(), weights, ep, None, None).unwrap();
+    let mut disabled = Executor::build(
+        decode_shaped_residual_graph(),
+        weights,
+        ep,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     disabled.compute_in_place_enabled = false;
     let disabled_output = disabled.run(&[("x", &values)]).unwrap()[0]
         .as_bytes()
@@ -2355,8 +2388,15 @@ fn activation_memory_planner_reports_static_decode_graph_savings() {
     let values = Tensor::from_f32(&[4], &[-2.0, -0.5, 0.5, 2.0]).unwrap();
     let weights = Arc::new(WeightStore::new());
     let ep = auto_detect_cpu_ep().unwrap();
-    let mut exec =
-        Executor::build(decode_shaped_residual_graph(), weights, ep, None, None).unwrap();
+    let mut exec = Executor::build(
+        decode_shaped_residual_graph(),
+        weights,
+        ep,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
 
     assert_eq!(
         exec.activation_memory_plan_stats(),
@@ -2385,8 +2425,15 @@ fn activation_memory_planner_uses_runtime_view_edges() {
     let values = Tensor::from_f32(&[4], &[-2.0, -0.5, 0.5, 2.0]).unwrap();
     let weights = Arc::new(WeightStore::new());
     let ep = auto_detect_cpu_ep().unwrap();
-    let mut exec =
-        Executor::build(view_shaped_activation_graph(), weights, ep, None, None).unwrap();
+    let mut exec = Executor::build(
+        view_shaped_activation_graph(),
+        weights,
+        ep,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
 
     assert_eq!(
         exec.activation_memory_plan_stats(),
@@ -2479,6 +2526,7 @@ fn build_identity_capture_fixture() -> (Executor, Vec<KernelKey>, HashMap<ValueI
         auto_detect_cpu_ep().expect("CPU EP"),
         None,
         None,
+        &Default::default(),
     )
     .expect("representative static graph");
     let resolved = executor
@@ -2795,6 +2843,7 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
         auto_detect_cpu_ep().expect("CPU EP"),
         None,
         None,
+        &Default::default(),
     )
     .expect("representative static graph");
     let mut resolved = executor
@@ -6151,6 +6200,7 @@ fn prepare_reserves_static_nested_qmoe_workspace_and_child_reuses_it() {
         Arc::new(ep),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let cond = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
@@ -6211,6 +6261,7 @@ fn prepare_reserves_static_index_share_workspace() {
         Arc::new(ep),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let q_tensor = Tensor::zeros(DataType::Float32, vec![1, 2, 3, 4]).unwrap();
@@ -6286,6 +6337,7 @@ fn inference_session_fallback_workspace_grows_retries_and_reuses() {
         Arc::new(ep),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let mut session = crate::InferenceSession {
@@ -6419,6 +6471,7 @@ fn prepared_session_reprepares_workspace_when_execution_rebuckets() {
         Arc::new(ep),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let mut session = crate::InferenceSession {
@@ -6646,7 +6699,15 @@ fn qmoe_expert_region_candidates_partition_expert_major_bank_without_changing_ha
     let (graph, weights, _path) = qmoe_expert_region_fixture();
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
-    let executor = Executor::build(graph, weights, Arc::new(ep), None, None).unwrap();
+    let executor = Executor::build(
+        graph,
+        weights,
+        Arc::new(ep),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
 
     // Existing behavior unchanged: still exactly one lazy weight handle per
     // initializer (fc1 packed + fc1 scales), each with exactly one region.
@@ -6701,7 +6762,15 @@ fn qmoe_expert_region_candidates_record_reason_for_non_rank3_layout() {
 
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
-    let executor = Executor::build(graph, weights, Arc::new(ep), None, None).unwrap();
+    let executor = Executor::build(
+        graph,
+        weights,
+        Arc::new(ep),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
 
     // Rank-2 dims cannot derive an expert-major layout, but the value must
     // still be recorded (not silently dropped) with an explicit
@@ -6736,7 +6805,15 @@ fn qmoe_dispatch_acquires_exactly_one_routed_residency_guard_per_node() {
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
     let calls = Arc::clone(&ep.routed_residency_calls);
-    let mut executor = Executor::build(graph, weights, Arc::new(ep), None, None).unwrap();
+    let mut executor = Executor::build(
+        graph,
+        weights,
+        Arc::new(ep),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
 
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     let input = Tensor::from_f32(&[1, 4], &[1.0, 2.0, 3.0, 4.0]).unwrap();
@@ -6777,6 +6854,7 @@ fn non_qmoe_dispatch_never_acquires_a_routed_residency_guard() {
         Arc::new(ep),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
 
@@ -6815,6 +6893,7 @@ fn claim_time_optional_input_dtype_is_undefined_not_silently_float32() {
         Arc::new(ep),
         None,
         None,
+        &Default::default(),
     );
     assert!(
         executor.is_ok(),
@@ -6892,7 +6971,7 @@ fn optional_input_slots_agree_through_claim_compile_and_public_execution() {
                         onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph))
                             .unwrap();
                     crate::InferenceSession::builder()
-                        .model_bytes(&bytes)
+                        .model_bytes(bytes.to_vec())
                         .option("optimization", "none")
                         .execution_provider(provider)
                         .build()
@@ -7001,7 +7080,7 @@ fn public_block_moe_accepts_preserved_trailing_optional_inputs() {
             let bytes = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph))
                 .unwrap();
             let built = crate::InferenceSession::builder()
-                .model_bytes(&bytes)
+                .model_bytes(bytes.to_vec())
                 .option("optimization", "none")
                 .execution_provider(Arc::new(CpuExecutionProvider::new().unwrap()))
                 .build();
@@ -7050,7 +7129,8 @@ fn executor_opens_per_op_span_only_when_tracing_enabled() {
         let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
         let ep: Arc<dyn ExecutionProvider> =
             Arc::new(WeightDeliveryEp::new(false, Arc::clone(&deliveries)));
-        let mut executor = Executor::build(graph, weights, ep, None, None).unwrap();
+        let mut executor =
+            Executor::build(graph, weights, ep, None, None, &Default::default()).unwrap();
         let (trace, events) = TraceContext::in_memory();
         trace.set_enabled(false);
         executor.set_trace_context(trace);
@@ -7069,7 +7149,8 @@ fn executor_opens_per_op_span_only_when_tracing_enabled() {
         let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
         let ep: Arc<dyn ExecutionProvider> =
             Arc::new(WeightDeliveryEp::new(false, Arc::clone(&deliveries)));
-        let mut executor = Executor::build(graph, weights, ep, None, None).unwrap();
+        let mut executor =
+            Executor::build(graph, weights, ep, None, None, &Default::default()).unwrap();
         let (trace, events) = TraceContext::in_memory();
         executor.set_trace_context(trace);
         let _ = executor.run(&[]).unwrap();
@@ -7333,6 +7414,7 @@ fn unique_28_bfloat16_executes_in_strict_cuda_session() {
         Arc::new(cuda),
         true,
         None,
+        &Default::default(),
     )
     .expect("strict CUDA must place Unique-28 without CPU fallback");
     let bytes =
@@ -7382,6 +7464,7 @@ fn sealed_bqmoe_executes_through_production_session_path() {
         Arc::new(CpuExecutionProvider::new().unwrap()),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let expected = cpu.run(&[("x", &input), ("router", &router)]).unwrap()[0].to_vec_f32();
@@ -7395,6 +7478,7 @@ fn sealed_bqmoe_executes_through_production_session_path() {
         Arc::clone(&cuda) as Arc<dyn ExecutionProvider>,
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let first = executor.run(&[("x", &input), ("router", &router)]).unwrap()[0].to_vec_f32();
@@ -7547,6 +7631,7 @@ fn sealed_bqmoe_executes_through_production_session_path() {
         Arc::new(CudaExecutionProvider::new_default().unwrap()),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     preparation_control
@@ -9068,7 +9153,8 @@ fn executor_selects_lazy_or_resident_weight_delivery_from_ep_capability() {
         let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
         let ep: Arc<dyn ExecutionProvider> =
             Arc::new(WeightDeliveryEp::new(lazy, Arc::clone(&deliveries)));
-        let mut executor = Executor::build(graph, weights, ep, None, None).unwrap();
+        let mut executor =
+            Executor::build(graph, weights, ep, None, None, &Default::default()).unwrap();
         let outputs = executor.run(&[]).unwrap();
 
         assert_eq!(outputs[0].as_bytes(), &[1, 2, 3, 4]);
@@ -9087,7 +9173,15 @@ fn lazy_weight_execution_borrows_prepared_workspace_with_logical_geometry() {
         // Four logical weight rows require 64 bytes. The absent device view
         // would incorrectly produce the one-row 16-byte bound.
         ep.workspace_bytes_per_row = 16;
-        let mut executor = Executor::build(graph, weights, Arc::new(ep), None, None).unwrap();
+        let mut executor = Executor::build(
+            graph,
+            weights,
+            Arc::new(ep),
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         if prepare {
             executor
                 .prepare_with_device_bindings(&[], &mut [])
@@ -9134,7 +9228,15 @@ fn lazy_weight_workspace_metadata_follows_execution_slots() {
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut ep = WeightDeliveryEp::new(true, Arc::clone(&deliveries));
     ep.workspace_bytes_per_row = 16;
-    let mut executor = Executor::build(graph, weights, Arc::new(ep), None, None).unwrap();
+    let mut executor = Executor::build(
+        graph,
+        weights,
+        Arc::new(ep),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     // Pin the dispatch boundary directly: captured values can extend the
     // execution slots beyond the descriptor's explicit inputs. This fixture
     // retains the built input plan while removing the explicit descriptor slot;
@@ -9170,7 +9272,15 @@ fn lazy_weight_workspace_refusal_precedes_materialization_and_can_retry() {
     ep.workspace_bytes = 64;
     // Only refuse the workspace; output allocation has a different extent.
     ep.fail_allocation_size.store(64, Ordering::Relaxed);
-    let mut executor = Executor::build(graph, weights, Arc::new(ep), None, None).unwrap();
+    let mut executor = Executor::build(
+        graph,
+        weights,
+        Arc::new(ep),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     let error = executor.run(&[]).unwrap_err().to_string();
     assert!(error.contains("64"), "{error}");
     assert!(!deliveries.lock().unwrap().contains(&"lazy"));
@@ -9204,7 +9314,8 @@ fn executor_prefetches_next_lazy_weight_before_current_node_runs() {
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep: Arc<dyn ExecutionProvider> =
         Arc::new(WeightDeliveryEp::new(true, Arc::clone(&deliveries)));
-    let mut executor = Executor::build(graph, weights, ep, None, None).unwrap();
+    let mut executor =
+        Executor::build(graph, weights, ep, None, None, &Default::default()).unwrap();
     let outputs = executor.run(&[]).unwrap();
 
     assert_eq!(outputs[0].as_bytes(), &[5, 6, 7, 8]);
@@ -9230,7 +9341,15 @@ fn host_mapping_delivery_is_per_consumer_and_skips_only_its_lookahead() {
             let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
             let mut ep = WeightDeliveryEp::new(true, deliveries.clone());
             ep.host_mapping_slots.push((host_node, 0));
-            let mut executor = Executor::build(graph, weights, Arc::new(ep), None, None).unwrap();
+            let mut executor = Executor::build(
+                graph,
+                weights,
+                Arc::new(ep),
+                None,
+                None,
+                &Default::default(),
+            )
+            .unwrap();
             let outputs = executor.run(&[]).unwrap();
             assert_eq!(
                 outputs[0].as_bytes(),
@@ -9267,7 +9386,8 @@ fn non_host_lazy_only_initializer_skips_eager_device_residency() {
             Arc::clone(&allocations),
             Arc::clone(&host_uploads),
         ));
-        let mut executor = Executor::build(graph, weights, ep, None, None).unwrap();
+        let mut executor =
+            Executor::build(graph, weights, ep, None, None, &Default::default()).unwrap();
 
         assert_eq!(
             allocations.load(Ordering::Relaxed),
@@ -9321,7 +9441,8 @@ fn initializer_shared_with_resident_consumer_uses_one_device_copy() {
         Arc::clone(&allocations),
         Arc::clone(&host_uploads),
     ));
-    let mut executor = Executor::build(graph, weights, ep, None, None).unwrap();
+    let mut executor =
+        Executor::build(graph, weights, ep, None, None, &Default::default()).unwrap();
 
     assert!(
         !executor.weight_handles.contains_key(&weight),
@@ -9736,8 +9857,15 @@ fn static_preparation_reaches_first_kernels_and_keeps_unrecognized_owners_alive(
                 probe: probe.clone(),
                 recognized: matches!(mode, 0 | 2),
             });
-            let mut executor =
-                Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
+            let mut executor = Executor::build(
+                graph,
+                Arc::new(WeightStore::new()),
+                ep,
+                None,
+                None,
+                &Default::default(),
+            )
+            .unwrap();
             assert_eq!(probe.owners.lock().unwrap().len(), 2);
             assert_eq!(executor.cache.constant_states.len(), 2);
             if mode == 2 {
@@ -9895,8 +10023,15 @@ fn producer_backed_initializer_defaults_never_freeze_runtime_operands() {
     ));
     let cpu: Arc<dyn ExecutionProvider> =
         Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
-    let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), cpu, None, None).unwrap();
+    let mut executor = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        cpu,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     for (value, want) in [(1.0f64, 10.0f64), (2.0, 20.0)] {
         let input = Tensor::from_raw(
             DataType::Float64,
@@ -9961,6 +10096,7 @@ fn symbolic_cpu_session_prepares_constants_at_load_with_own_retention_policy() {
             Arc::new(cpu),
             None,
             None,
+            &Default::default(),
         )
         .unwrap();
         assert!(executor.has_symbols);
@@ -10025,6 +10161,7 @@ fn static_constant_preparation_never_caches_producer_backed_initializer_defaults
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     assert!(executor.cache.constant_states.is_empty());
@@ -10071,6 +10208,7 @@ fn configured_cpu_fallback_is_used_and_non_cpu_fallback_is_rejected() {
         false,
         Some(Arc::clone(&cpu)),
         None,
+        &Default::default(),
     )
     .unwrap();
     assert!(
@@ -10089,6 +10227,7 @@ fn configured_cpu_fallback_is_used_and_non_cpu_fallback_is_rejected() {
         Arc::clone(&cuda),
         Some(Arc::clone(&cpu)),
         None,
+        &Default::default(),
     )
     .unwrap();
     let child_output = child.run(&[&input], &HashMap::new()).unwrap();
@@ -10106,6 +10245,7 @@ fn configured_cpu_fallback_is_used_and_non_cpu_fallback_is_rejected() {
         false,
         Some(cuda),
         None,
+        &Default::default(),
     )
     .err()
     .unwrap();
@@ -10153,6 +10293,7 @@ fn cuda_decline_warns_and_falls_back_to_cpu_unless_strict() {
         cuda_ep(),
         false,
         None,
+        &Default::default(),
     )
     .expect("default CUDA decline must use the CPU fallback");
     assert_eq!(exec.device_id().device_type, DeviceType::Cpu);
@@ -10171,6 +10312,7 @@ fn cuda_decline_warns_and_falls_back_to_cpu_unless_strict() {
         cuda_ep(),
         true,
         None,
+        &Default::default(),
     )
     .err()
     .expect("strict CUDA must reject CPU fallback");
@@ -10467,6 +10609,7 @@ fn strict_cuda_failed_build_rolls_back_real_qmoe_producer_and_preserves_sibling(
         provider.clone(),
         true,
         None,
+        &Default::default(),
     )
     .expect("build sibling QMoE executor");
     let sibling_id = sibling.instance_id;
@@ -10482,6 +10625,7 @@ fn strict_cuda_failed_build_rolls_back_real_qmoe_producer_and_preserves_sibling(
         ep.clone(),
         true,
         None,
+        &Default::default(),
     ) {
         Ok(_) => panic!("strict CUDA must reject the injected post-producer decline"),
         Err(error) => error,
@@ -10586,6 +10730,7 @@ fn strict_cuda_failed_build_rolls_back_real_qmoe_producer_and_preserves_sibling(
         ep,
         true,
         None,
+        &Default::default(),
     )
     .expect("a fresh executor generation must build after rollback");
     let retry_status = provider.route_residency_executor_status(retry.instance_id);
@@ -10958,6 +11103,7 @@ fn strict_cuda_partial_multinode_admission_rolls_back_once() {
         ep.clone(),
         true,
         None,
+        &Default::default(),
     ) {
         Ok(_) => panic!("strict CUDA must reject partial multi-node admission"),
         Err(error) => error,
@@ -10980,6 +11126,7 @@ fn non_strict_cpu_fallback_rebinds_after_rolling_back_cuda_scope_once() {
         ep.clone(),
         false,
         None,
+        &Default::default(),
     )
     .expect("non-strict placement may fall back only after rollback");
     assert_eq!(executor.device_id().device_type, DeviceType::Cpu);
@@ -10998,6 +11145,7 @@ fn build_finalization_failure_rolls_back_before_executor_owns_teardown() {
         ep.clone(),
         true,
         None,
+        &Default::default(),
     ) {
         Ok(_) => panic!("provider finalization failure must reject the build"),
         Err(error) => error,
@@ -11021,6 +11169,7 @@ fn foreign_generation_finalization_report_rolls_back_exact_build_scope() {
         ep.clone(),
         true,
         None,
+        &Default::default(),
     ) {
         Ok(_) => panic!("foreign generation report must reject the build"),
         Err(error) => error,
@@ -11043,6 +11192,7 @@ fn post_preflight_executor_allocation_failure_rolls_back_exact_scope() {
         ep.clone(),
         true,
         None,
+        &Default::default(),
     ) {
         Ok(_) => panic!("injected executor allocation failure must reject the build"),
         Err(error) => error,
@@ -11064,6 +11214,7 @@ fn rollback_failure_preserves_initiating_build_error_and_is_not_retried() {
         ep.clone(),
         true,
         None,
+        &Default::default(),
     ) {
         Ok(_) => panic!("strict CUDA must reject the injected decline"),
         Err(error) => error,
@@ -11097,6 +11248,7 @@ fn rollback_panic_is_converted_without_masking_the_build_error() {
                 ep,
                 true,
                 None,
+                &Default::default(),
             )
         }
     }));
@@ -11122,6 +11274,7 @@ fn panic_after_partial_publication_runs_transaction_drop_once() {
                 ep,
                 true,
                 None,
+                &Default::default(),
             );
         }
     }));
@@ -11202,6 +11355,7 @@ fn sequence_executor_preserves_element_arc_identity() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let output = executor.run(&[]).unwrap();
@@ -11481,6 +11635,7 @@ fn compress_runs_with_image_sized_condition_including_empty_and_full() {
             auto_detect_cpu_ep().unwrap(),
             None,
             None,
+            &Default::default(),
         )
         .unwrap();
 
@@ -11865,6 +12020,7 @@ fn child_executor_binds_formals_captures_and_inline_initializers_in_output_order
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let mut outer_scope = HashMap::new();
@@ -11914,6 +12070,7 @@ fn unary_child(name: &str) -> ChildExecutor {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap()
 }
@@ -11995,6 +12152,7 @@ fn captured_add_child(name: &str) -> ChildExecutor {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap()
 }
@@ -12087,7 +12245,7 @@ fn aligned_external_initializer_is_borrowed_zero_copy() {
     g.add_output(y);
 
     let ep = auto_detect_cpu_ep().unwrap();
-    let exec = Executor::build(g, Arc::new(store), ep, None, None).unwrap();
+    let exec = Executor::build(g, Arc::new(store), ep, None, None, &Default::default()).unwrap();
 
     let weight = &exec.graph.initializers[&w];
     let src = exec.weights().bytes(weight).unwrap();
@@ -12146,7 +12304,8 @@ fn device_unaligned_external_initializer_is_borrowed_at_dtype_alignment() {
     g.add_output(y);
 
     let ep = auto_detect_cpu_ep().unwrap();
-    let mut exec = Executor::build(g, Arc::new(store), ep, None, None).unwrap();
+    let mut exec =
+        Executor::build(g, Arc::new(store), ep, None, None, &Default::default()).unwrap();
 
     let weight = &exec.graph.initializers[&w];
     let src = exec.weights().bytes(weight).unwrap();
@@ -12216,14 +12375,18 @@ fn unaligned_external_qmoe_keeps_route_first_enabled_and_matches_legacy() {
 
     // SAFETY: guarded above; both executors compile synchronously here.
     unsafe { std::env::set_var(onnx_runtime_ep_cpu::WEIGHT_OFFLOAD_ENV, "0") };
-    let (legacy_graph, legacy_weights) =
-        onnx_runtime_loader::load_model_with_weights(&fixture).unwrap();
+    let (legacy_graph, legacy_weights) = onnx_runtime_loader::load_model_with_weights(
+        &fixture,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
     let mut legacy = Executor::build(
         legacy_graph,
         legacy_weights,
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let legacy_output = legacy.run(&[("X", &input), ("router", &router)]).unwrap();
@@ -12231,14 +12394,18 @@ fn unaligned_external_qmoe_keeps_route_first_enabled_and_matches_legacy() {
     // SAFETY: guarded above; the offload kernel captures the flag at build.
     unsafe { std::env::set_var(onnx_runtime_ep_cpu::WEIGHT_OFFLOAD_ENV, "1") };
     let before = onnx_runtime_ep_cpu::weight_offload_stats();
-    let (offload_graph, offload_weights) =
-        onnx_runtime_loader::load_model_with_weights(&fixture).unwrap();
+    let (offload_graph, offload_weights) = onnx_runtime_loader::load_model_with_weights(
+        &fixture,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
     let mut offload = Executor::build(
         offload_graph,
         offload_weights,
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     for (&value, weight) in &offload.graph.initializers {
@@ -12313,7 +12480,7 @@ fn producer_backed_initializer_is_not_borrowed() {
     );
 
     let ep = auto_detect_cpu_ep().unwrap();
-    let exec = Executor::build(g, Arc::new(store), ep, None, None).unwrap();
+    let exec = Executor::build(g, Arc::new(store), ep, None, None, &Default::default()).unwrap();
 
     let weight = &exec.graph.initializers[&w];
     let src = exec.weights().bytes(weight).unwrap();
@@ -12380,6 +12547,7 @@ fn warm_decode_seeding_admits_previously_unresolved_capture_safe_node() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     // Warm-decode capture-shape seeding is a device-graph-capture concern
@@ -12524,6 +12692,7 @@ fn quarantined_op_type_is_forced_to_a_capture_recording_failed_seam() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
 
@@ -12596,6 +12765,7 @@ fn set_graph_slot_is_non_resetting_and_per_slot_isolated() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
 
@@ -12785,6 +12955,7 @@ fn decode_plan_memo_rebuilds_and_replays() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     exec.set_decode_memo_enabled(true);
@@ -12847,6 +13018,7 @@ fn decode_plan_memo_is_token_exact_over_128_steps() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     // Memo is default-ON now; explicitly disable it for the reference run.
@@ -12860,6 +13032,7 @@ fn decode_plan_memo_is_token_exact_over_128_steps() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     on.set_decode_memo_enabled(true);
@@ -12941,6 +13114,7 @@ fn decode_plan_memo_fires_on_persistent_kv_bindings() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     exec.set_decode_memo_enabled(true);
@@ -13119,6 +13293,7 @@ fn decode_view_plan_fires_and_is_token_exact_over_128_steps() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     // Memo is default-ON now; explicitly disable it for the reference run.
@@ -13133,6 +13308,7 @@ fn decode_view_plan_fires_and_is_token_exact_over_128_steps() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     on.set_decode_memo_enabled(true);
@@ -13184,6 +13360,7 @@ fn decode_view_plan_rebuilds_on_source_buffer_move() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let mut off_kv = stage2_kv_binding(&off);
@@ -13195,6 +13372,7 @@ fn decode_view_plan_rebuilds_on_source_buffer_move() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     on.set_decode_memo_enabled(true);
@@ -13294,6 +13472,7 @@ fn kernel_prebinding_fast_path_fires_on_static_graph() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
 
@@ -13367,6 +13546,7 @@ fn kernel_prebinding_fallback_fires_on_shape_change() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
 
@@ -13499,6 +13679,7 @@ fn run_scan_inline_graph(steps: usize, inline: bool) -> (Vec<Vec<u8>>, u64) {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     exec.scan_inline_single_trip_enabled = inline;
@@ -13636,6 +13817,7 @@ fn build_main_exec(graph: Graph) -> Executor {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap()
 }
@@ -13856,6 +14038,7 @@ fn an_external_buffer_is_used_in_place_rather_than_copied() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
 
@@ -13918,6 +14101,7 @@ fn an_undersized_external_buffer_is_refused_with_the_size_it_needed() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
 
@@ -13965,6 +14149,7 @@ fn a_null_external_buffer_is_refused() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
 
@@ -14007,6 +14192,7 @@ fn an_external_buffer_can_be_bound_as_an_output_only() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
 
@@ -14083,6 +14269,7 @@ fn an_external_output_binding_for_a_producer_less_value_is_seeded_every_run() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
 
@@ -14138,6 +14325,7 @@ fn an_external_buffer_bound_to_nothing_is_refused() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
 
@@ -14176,6 +14364,7 @@ fn a_misaligned_external_buffer_is_refused() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
 
@@ -14487,6 +14676,7 @@ fn executor_pin_fixed_capacity_kv_admits_gqa() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
 
@@ -14632,6 +14822,7 @@ fn einsum_lowered_weight_owner_is_shared_by_shapes_and_isolated_by_sessions() {
         provider.clone(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     assert!(
@@ -14697,8 +14888,15 @@ fn einsum_lowered_weight_owner_is_shared_by_shapes_and_isolated_by_sessions() {
         first.cache.stats().entries >= 4,
         "test must compile decode and multiple prefill variants"
     );
-    let mut second =
-        Executor::build(graph, Arc::new(WeightStore::new()), provider, None, None).unwrap();
+    let mut second = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        provider,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     for rows in [2, 1] {
         run(&mut second, rows);
     }
@@ -14790,6 +14988,7 @@ mod einsum_workspace_tests {
             fixture.provider.clone(),
             None,
             None,
+            &Default::default(),
         )
         .unwrap();
         let input = Tensor::from_raw(
@@ -14860,6 +15059,7 @@ mod einsum_workspace_tests {
             fixture.provider.clone(),
             None,
             None,
+            &Default::default(),
         )
         .unwrap();
         for cond in [true, false, true] {
@@ -15024,8 +15224,15 @@ fn check_qlinear_prepared_graph_peak(plugin_fallback: bool) {
             vec![result],
         ));
     }
-    let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), cpu, None, None).unwrap();
+    let mut executor = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        cpu,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     // No plugin compiler is needed for an unclaimed graph. Exercise the actual
     // bridge for all metadata planning, workspace ownership and CPU dispatch.
     executor.ep = provider;
@@ -15142,6 +15349,7 @@ fn nested_gemm_borrows_and_grows_the_real_parent_peak() {
             ep.clone(),
             None,
             None,
+            &Default::default(),
         )
         .unwrap();
         let role = MemoryRole::Workspace { step_scoped: true };
@@ -15211,8 +15419,15 @@ fn nested_gemm_uses_step_peak_without_clobbering_persistent_workspace() {
         .unwrap();
         let ep = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
         let graph = nested_gemm_workspace_graph();
-        let mut executor =
-            Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
+        let mut executor = Executor::build(
+            graph,
+            Arc::new(WeightStore::new()),
+            ep.clone(),
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         let mut persistent = ep
             .allocate_workspace(
                 onnx_runtime_ep_api::CapacityRange::exact((persistent_bytes as usize) as u64),
@@ -15318,8 +15533,15 @@ fn sequential_gemm_layouts_share_managed_peak_and_reuse_on_next_run() {
             .insert("transA".into(), onnx_runtime_ir::Attribute::Int(1));
         graph.insert_node(node);
     }
-    let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
+    let mut executor = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        ep,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     let tensor = |shape: Vec<usize>, count| {
         Tensor::from_raw(
             DataType::Float32,
@@ -15536,6 +15758,7 @@ fn check_sequential_nbits_funded_peak() {
         provider.clone(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let mut identity = None;
@@ -15616,6 +15839,7 @@ fn minimal_workspace_executor() -> Executor {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap()
 }
@@ -15882,6 +16106,7 @@ fn prepare_workspace_resolves_reshape_flatten_chain_exactly() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     exec.value_shapes
@@ -15951,6 +16176,7 @@ fn sequence_promotion_never_retains_a_borrowed_input_alias() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
 
@@ -16057,6 +16283,7 @@ fn dropping_an_executor_with_a_parked_input_buffer_leaks_nothing() {
         Arc::new(ep),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let vid = executor.input_index["input"];
@@ -16347,6 +16574,7 @@ fn prepare_workspace_resolves_deepseek_additive_mask_query_axis_exactly() {
         auto_detect_cpu_ep().unwrap(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     for value in [
@@ -16432,7 +16660,15 @@ fn qmoe_residency_plan_default_policy_matches_whole_bank_resident_for_pageable_c
     let (graph, weights, _path) = qmoe_expert_region_fixture();
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
-    let executor = Executor::build(graph, weights, Arc::new(ep), None, None).unwrap();
+    let executor = Executor::build(
+        graph,
+        weights,
+        Arc::new(ep),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
 
     let plan = executor.residency_plan();
     let candidates = executor.expert_region_candidates();
@@ -16476,7 +16712,15 @@ fn qmoe_residency_plan_surfaces_non_pageable_reason_without_changing_handles() {
 
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
-    let executor = Executor::build(graph, weights, Arc::new(ep), None, None).unwrap();
+    let executor = Executor::build(
+        graph,
+        weights,
+        Arc::new(ep),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
 
     let plan = executor.residency_plan();
     match plan.decision(packed_value) {
@@ -16526,7 +16770,15 @@ fn qmoe_residency_plan_seam_is_substitutable_with_an_alternate_policy() {
     let (graph, weights, _path) = qmoe_expert_region_fixture();
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ep = WeightDeliveryEp::new(true, deliveries);
-    let executor = Executor::build(graph, weights, Arc::new(ep), None, None).unwrap();
+    let executor = Executor::build(
+        graph,
+        weights,
+        Arc::new(ep),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
 
     let candidates = executor.expert_region_candidates();
     let plan =
@@ -16643,6 +16895,7 @@ fn qlinear_native_shape_variants_use_only_governed_operation_workspace() {
         cpu.clone(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     assert_eq!(governor.used(Tier::Host), 0);
@@ -16665,7 +16918,15 @@ fn qlinear_native_shape_variants_use_only_governed_operation_workspace() {
         executor.cache.stats().entries >= 2,
         "the test must create distinct shape-specialized kernels"
     );
-    let mut peer = Executor::build(graph, Arc::new(WeightStore::new()), cpu, None, None).unwrap();
+    let mut peer = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        cpu,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     let input = Tensor::from_raw(DataType::Uint8, vec![1, 64], &[129; 64]).unwrap();
     assert_eq!(
         peer.run(&[("a", &input)]).unwrap()[0].as_bytes(),
@@ -16759,6 +17020,7 @@ fn nbits_shape_variants_share_one_native_pack_within_the_session_node() {
         cpu.clone(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     assert_eq!(governor.used(Tier::Host), 0);
@@ -16785,7 +17047,15 @@ fn nbits_shape_variants_share_one_native_pack_within_the_session_node() {
         executor.cache.stats().entries >= 3,
         "the test must construct distinct shape-specialized kernels"
     );
-    let mut peer = Executor::build(graph, Arc::new(WeightStore::new()), cpu, None, None).unwrap();
+    let mut peer = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        cpu,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     let input = Tensor::from_raw(
         DataType::Float32,
         vec![1, 33],
@@ -16973,6 +17243,7 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
                 cpu.clone(),
                 None,
                 None,
+                &Default::default(),
             )
             .unwrap();
             assert_eq!(books.used(Tier::Host), 0);
@@ -17029,8 +17300,15 @@ fn matmul_shape_variants_share_node_weights_without_crossing_nodes_or_sessions()
                 executor.cache.stats().entries >= 2 * nodes,
                 "the fixture must compile multiple shape variants per node"
             );
-            let mut peer =
-                Executor::build(graph, Arc::new(WeightStore::new()), cpu, None, None).unwrap();
+            let mut peer = Executor::build(
+                graph,
+                Arc::new(WeightStore::new()),
+                cpu,
+                None,
+                None,
+                &Default::default(),
+            )
+            .unwrap();
             let input = Tensor::from_raw(
                 activation_dtype,
                 vec![1, 3],
@@ -17131,6 +17409,7 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
         cpu.clone(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     assert_eq!(books.used(Tier::Host), 0);
@@ -17157,7 +17436,15 @@ fn nbits_shape_variants_share_one_dense_weight_within_the_session_node() {
         executor.cache.stats().entries >= 3,
         "distinct resolved activation ranks must build separate kernels"
     );
-    let mut peer = Executor::build(graph, Arc::new(WeightStore::new()), cpu, None, None).unwrap();
+    let mut peer = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        cpu,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     let input = Tensor::from_raw(
         DataType::Float32,
         vec![33],
@@ -17252,6 +17539,7 @@ fn nbits_native_shape_variants_borrow_wire_weights_without_retained_packs() {
         cpu.clone(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     assert_eq!(books.used(Tier::Host), 0);
@@ -17283,7 +17571,15 @@ fn nbits_native_shape_variants_borrow_wire_weights_without_retained_packs() {
         executor.cache.stats().entries >= 3,
         "distinct resolved activation shapes must build separate kernels"
     );
-    let mut peer = Executor::build(graph, Arc::new(WeightStore::new()), cpu, None, None).unwrap();
+    let mut peer = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        cpu,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     let input = Tensor::from_raw(
         DataType::Float32,
         vec![3, 128],
@@ -17397,6 +17693,7 @@ fn apple_nbits_prefill_and_decode_share_one_dense_expansion() {
         cpu.clone(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     assert_eq!(books.used(Tier::Host), 0);
@@ -17427,7 +17724,15 @@ fn apple_nbits_prefill_and_decode_share_one_dense_expansion() {
         executor.cache.stats().entries >= 3,
         "distinct prefill/decode rows must build separate kernels"
     );
-    let mut peer = Executor::build(graph, Arc::new(WeightStore::new()), cpu, None, None).unwrap();
+    let mut peer = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        cpu,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     let input = Tensor::from_raw(
         DataType::Float32,
         vec![1, 33],
@@ -17553,6 +17858,7 @@ fn streamed_projection_deferred_prepare_and_run_use_the_declared_step_workspace(
         cpu,
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     assert_eq!(
@@ -17688,8 +17994,15 @@ fn streamed_moe_deferred_prepare_and_live_admission_reuse_workspace_across_shape
     .with_workspace_pool(pool.clone())
     .unwrap();
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(resources).unwrap());
-    let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), cpu, None, None).unwrap();
+    let mut executor = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        cpu,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!(
         executor.plan[0].workspace_planning,
         onnx_runtime_ep_api::WorkspacePlanning::Metadata
@@ -17851,6 +18164,7 @@ fn symbolic_capability_decline_cannot_become_a_no_workspace_promise() {
         ep.clone(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     assert_eq!(
@@ -17915,6 +18229,7 @@ fn a_false_no_workspace_declaration_is_rejected_before_late_allocation() {
         ep,
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     let input = Tensor::from_raw(
@@ -18161,8 +18476,15 @@ fn completed_workspace_fixture_with_demand(
         vec![Some(input)],
         vec![output],
     ));
-    let executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
+    let executor = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        ep.clone(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     (executor, ep, books, manager)
 }
 
@@ -18841,8 +19163,15 @@ fn bound_workspace_session_retries_failures_and_reuses_final_root_capacity() {
     node.attributes
         .insert("bound_workspace".into(), Attribute::Int(1));
     graph.insert_node(node);
-    let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
+    let mut executor = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        ep.clone(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     for (failure, expected) in [
         (7, "bound workspace planning failure"),
         (8, "workspace admission failure"),
@@ -19033,8 +19362,15 @@ fn deferred_workspace_strict_prepare_keeps_partial_collection_without_poisoning_
         vec![],
         vec![output],
     ));
-    let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
+    let mut executor = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        ep.clone(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     let error = executor
         .prepare_with_device_bindings(&[], &mut [])
         .unwrap()
@@ -19077,8 +19413,15 @@ fn output_workspace_metadata_tracks_physical_bindings_and_memo() {
         vec![Some(input)],
         vec![y, cache],
     ));
-    let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
+    let mut executor = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        ep.clone(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!(
         executor.graph.node(NodeId(0)).outputs,
         vec![Some(y), Some(cache)]
@@ -19154,8 +19497,15 @@ fn output_workspace_metadata_matches_lowered_trailing_outputs() {
     let mut node = Node::new(NodeId(0), "OutputWorkspaceProbe", vec![], vec![y]);
     node.outputs = vec![Some(y), None, None];
     graph.insert_node(node);
-    let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
+    let mut executor = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        ep.clone(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!(
         executor
             .prepare_with_device_bindings(&[], &mut [])
@@ -19206,8 +19556,15 @@ fn output_workspace_metadata_reaches_nested_control_flow_preparation() {
     graph
         .subgraphs
         .insert((NodeId(0), "else_branch".into()), child);
-    let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
+    let mut executor = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        ep.clone(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     for condition in [0, 1] {
         let condition = Tensor::from_raw(DataType::Bool, vec![], &[condition]).unwrap();
         assert_eq!(
@@ -19415,8 +19772,15 @@ fn output_backings_survive_workspace_planning_admission_execution_errors_and_unw
             vec![],
             outputs.to_vec(),
         ));
-        let mut executor =
-            Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
+        let mut executor = Executor::build(
+            graph,
+            Arc::new(WeightStore::new()),
+            ep.clone(),
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         executor
             .size_buffers(&executor.resolve_all(&HashMap::new()).unwrap())
             .unwrap();
@@ -19483,8 +19847,15 @@ fn run_storage_fixture(stage: u8) -> (Executor, Arc<OutputWorkspaceProbeEp>, Val
     // Graph outputs cannot borrow read-only caller storage, so this input must
     // take the upload path after `first` qualified for zero-copy borrowing.
     graph.add_output(second);
-    let executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep.clone(), None, None).unwrap();
+    let executor = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        ep.clone(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     (executor, ep, first, second)
 }
 
@@ -19867,8 +20238,15 @@ fn stft_frames_share_one_prepared_peak_and_scalar_lengths_refine_before_dispatch
                 graph.insert_node(node);
             }
         }
-        let mut executor =
-            Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
+        let mut executor = Executor::build(
+            graph,
+            Arc::new(WeightStore::new()),
+            ep,
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         let floats = |shape, count| {
             Tensor::from_raw(
                 DataType::Float32,
@@ -19985,7 +20363,15 @@ fn captured_external_initializer_skips_materialization_from_the_first_branch_run
         graph.subgraphs.insert((node, name.into()), body);
     }
     let ep = auto_detect_cpu_ep().unwrap();
-    let mut executor = Executor::build(graph, weights.clone(), ep.clone(), None, None).unwrap();
+    let mut executor = Executor::build(
+        graph,
+        weights.clone(),
+        ep.clone(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     let resolved = HashMap::from([(bank, vec![values.len()])]);
     let external = ExternalBindings::default();
     // Positive control: the former capture-materialization path really copies
@@ -20118,7 +20504,15 @@ fn captured_external_initializer_is_shared_in_loop_and_scan() {
         let node = graph.insert_node(node);
         graph.subgraphs.insert((node, "body".into()), body);
         let ep = auto_detect_cpu_ep().unwrap();
-        let mut executor = Executor::build(graph, weights.clone(), ep.clone(), None, None).unwrap();
+        let mut executor = Executor::build(
+            graph,
+            weights.clone(),
+            ep.clone(),
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         let source = weights
             .bytes(&executor.graph.initializers[&bank])
             .unwrap()
@@ -20255,8 +20649,15 @@ fn nested_kernel_unwind_restores_parent_and_child_input_loans() {
         body.add_output(out);
         graph.subgraphs.insert((node, name.into()), body);
     }
-    let mut executor =
-        Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
+    let mut executor = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        ep,
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     let tensor = Tensor::from_f32(&[64], &[1.; 64]).unwrap();
     assert!(
         (tensor.as_bytes().as_ptr() as usize).is_multiple_of(TensorLayout::contiguous().alignment)
@@ -20371,8 +20772,15 @@ fn temporary_external_inputs_forget_addresses_after_planning_execution_errors_an
             vec![Some(input)],
             vec![output],
         ));
-        let mut executor =
-            Executor::build(graph, Arc::new(WeightStore::new()), ep, None, None).unwrap();
+        let mut executor = Executor::build(
+            graph,
+            Arc::new(WeightStore::new()),
+            ep,
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap();
         let tensor = Tensor::from_f32(&[3], &[1., 2., 3.]).unwrap();
         let inputs = [(
             "borrowed",

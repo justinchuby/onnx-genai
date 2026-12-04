@@ -45,6 +45,7 @@ fn mixed_fixture(
         base.ep.clone(),
         None,
         None,
+        &Default::default(),
     )
     .unwrap();
     drop(base);
@@ -299,8 +300,15 @@ fn nested_control_flow_borrows_both_lifetimes_without_child_idle_registration() 
     graph
         .subgraphs
         .insert((NodeId(0), "else_branch".into()), body);
-    let mut executor =
-        Executor::build(graph, base.weights.clone(), base.ep.clone(), None, None).unwrap();
+    let mut executor = Executor::build(
+        graph,
+        base.weights.clone(),
+        base.ep.clone(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
     drop(base);
     let input = completed_workspace_input(2);
     let cond = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();

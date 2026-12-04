@@ -156,9 +156,13 @@ fn run(model: &Path, case_dir: &Path, cuda: bool) -> Result<usize, RunnerError> 
 fn check_fixture_io(path: &Path) -> Result<(), RunnerError> {
     use proto::onnx::type_proto::Value;
 
-    let bytes = read_model_binary(path).map_err(SessionError::from);
+    let bytes = read_model_binary(path, &onnx_runtime_loader::OnnxLoadLimits::default())
+        .map_err(SessionError::from);
     let model = bytes
-        .and_then(|bytes| proto::decode_model(&bytes).map_err(SessionError::from))
+        .and_then(|bytes| {
+            proto::decode_model(&bytes, &onnx_runtime_loader::OnnxLoadLimits::default())
+                .map_err(SessionError::from)
+        })
         .map_err(RunnerError::Session)?;
     let graph = model.graph.ok_or_else(|| {
         RunnerError::Session(SessionError::Internal(format!(

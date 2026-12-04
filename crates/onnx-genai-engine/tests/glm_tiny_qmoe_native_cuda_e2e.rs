@@ -99,7 +99,8 @@ fn generate(engine: &mut Engine) -> anyhow::Result<onnx_genai_engine::TokenIds> 
 fn assert_current_emission(dir: &Path) -> anyhow::Result<()> {
     let model = resolve_model_path(dir)
         .ok_or_else(|| anyhow::anyhow!("{} has no model.onnx(.textproto)", dir.display()))?;
-    let graph = onnx_runtime_loader::load_model(&model)?;
+    let graph =
+        onnx_runtime_loader::load_model(&model, &onnx_runtime_loader::OnnxLoadLimits::default())?;
     assert_eq!(
         graph
             .nodes

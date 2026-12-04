@@ -60,8 +60,11 @@ fn prefill_fusion_audit() {
     }
 
     // Load the model graph (with weight store for initializer resolution)
-    let (mut graph, weights) =
-        onnx_runtime_loader::load_model_with_weights(&path).expect("load qwen2.5-0.5b-f16");
+    let (mut graph, weights) = onnx_runtime_loader::load_model_with_weights(
+        &path,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .expect("load qwen2.5-0.5b-f16");
     let nodes_raw = graph.num_nodes();
     println!("\n{}", "=".repeat(70));
     println!("PREFILL FUSION AUDIT — Qwen2.5-0.5b-f16");

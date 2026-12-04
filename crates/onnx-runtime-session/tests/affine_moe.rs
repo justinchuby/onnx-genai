@@ -25,7 +25,11 @@ fn affine_moe_cpu_executes_selected_fusion_against_standard_graph() {
         }
         let source_bytes =
             onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
-        let decoded = onnx_runtime_loader::load_model_bytes(&source_bytes).unwrap();
+        let decoded = onnx_runtime_loader::load_model_bytes(
+            &source_bytes,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .unwrap();
         let mut fused = InferenceSession::from_graph(decoded).unwrap();
         assert_eq!(
             fused
@@ -49,7 +53,11 @@ fn affine_moe_cpu_executes_selected_fusion_against_standard_graph() {
             onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(fused.graph()))
                 .unwrap();
         let mut reloaded = InferenceSession::from_graph(
-            onnx_runtime_loader::load_model_bytes(&fused_bytes).unwrap(),
+            onnx_runtime_loader::load_model_bytes(
+                &fused_bytes,
+                &onnx_runtime_loader::OnnxLoadLimits::default(),
+            )
+            .unwrap(),
         )
         .unwrap();
         let target = fused.graph().node(
@@ -309,7 +317,11 @@ fn whole_routed_moe_fuses_all_canonical_formats_and_mixed_banks_through_serializ
             let bytes = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph))
                 .unwrap();
             let mut fused = InferenceSession::from_graph(
-                onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+                onnx_runtime_loader::load_model_bytes(
+                    &bytes,
+                    &onnx_runtime_loader::OnnxLoadLimits::default(),
+                )
+                .unwrap(),
             )
             .unwrap();
             let target = fused.graph().node(
@@ -331,7 +343,11 @@ fn whole_routed_moe_fuses_all_canonical_formats_and_mixed_banks_through_serializ
                 onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(fused.graph()))
                     .unwrap();
             let mut reloaded = InferenceSession::from_graph(
-                onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+                onnx_runtime_loader::load_model_bytes(
+                    &bytes,
+                    &onnx_runtime_loader::OnnxLoadLimits::default(),
+                )
+                .unwrap(),
             )
             .unwrap();
             let tensors = encoded_inputs(4, h, i, formats);
@@ -450,7 +466,7 @@ fn packed_and_mixed_fusions_use_one_exact_governed_lane_and_trim_it() {
             let bytes = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph))
                 .unwrap();
             let mut session = InferenceSession::builder()
-                .model_bytes(&bytes)
+                .model_bytes(bytes.to_vec())
                 .execution_provider(Arc::new(cpu))
                 .build()
                 .unwrap();
@@ -719,7 +735,11 @@ mod softmax_first {
                         onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph))
                             .unwrap();
                     let mut fused = InferenceSession::from_graph(
-                        onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+                        onnx_runtime_loader::load_model_bytes(
+                            &bytes,
+                            &onnx_runtime_loader::OnnxLoadLimits::default(),
+                        )
+                        .unwrap(),
                     )
                     .unwrap();
                     assert!(
@@ -731,7 +751,11 @@ mod softmax_first {
                     )
                     .unwrap();
                     let mut reloaded = InferenceSession::from_graph(
-                        onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+                        onnx_runtime_loader::load_model_bytes(
+                            &bytes,
+                            &onnx_runtime_loader::OnnxLoadLimits::default(),
+                        )
+                        .unwrap(),
                     )
                     .unwrap();
                     for t in [0, 1, 4, 7, 2, 0] {
@@ -939,7 +963,11 @@ mod softmax_first {
                     )
                     .unwrap();
                     let parent = if reload {
-                        onnx_runtime_loader::load_model_bytes(&bytes).unwrap()
+                        onnx_runtime_loader::load_model_bytes(
+                            &bytes,
+                            &onnx_runtime_loader::OnnxLoadLimits::default(),
+                        )
+                        .unwrap()
                     } else {
                         parent
                     };
@@ -1234,7 +1262,11 @@ mod softmax_first {
             let bytes = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph))
                 .unwrap();
             let mut fused = InferenceSession::from_graph(
-                onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+                onnx_runtime_loader::load_model_bytes(
+                    &bytes,
+                    &onnx_runtime_loader::OnnxLoadLimits::default(),
+                )
+                .unwrap(),
             )
             .unwrap();
             assert!(
@@ -1247,7 +1279,11 @@ mod softmax_first {
                 onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(fused.graph()))
                     .unwrap();
             let mut reloaded = InferenceSession::from_graph(
-                onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+                onnx_runtime_loader::load_model_bytes(
+                    &bytes,
+                    &onnx_runtime_loader::OnnxLoadLimits::default(),
+                )
+                .unwrap(),
             )
             .unwrap();
             let mut x = (0..t * h)
@@ -1406,7 +1442,11 @@ mod softmax_first {
             let bytes = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph))
                 .unwrap();
             let mut fused = InferenceSession::from_graph(
-                onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+                onnx_runtime_loader::load_model_bytes(
+                    &bytes,
+                    &onnx_runtime_loader::OnnxLoadLimits::default(),
+                )
+                .unwrap(),
             )
             .unwrap();
             let target = fused
@@ -1425,7 +1465,11 @@ mod softmax_first {
                 onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(fused.graph()))
                     .unwrap();
             let mut reloaded = InferenceSession::from_graph(
-                onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+                onnx_runtime_loader::load_model_bytes(
+                    &bytes,
+                    &onnx_runtime_loader::OnnxLoadLimits::default(),
+                )
+                .unwrap(),
             )
             .unwrap();
             let mut tensors = encoded_inputs(t, h, i, formats);
@@ -1590,7 +1634,11 @@ mod softmax_first {
                 ))
                 .unwrap();
                 let mut reloaded = InferenceSession::from_graph(
-                    onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+                    onnx_runtime_loader::load_model_bytes(
+                        &bytes,
+                        &onnx_runtime_loader::OnnxLoadLimits::default(),
+                    )
+                    .unwrap(),
                 )
                 .unwrap();
                 let mut tensors = encoded_inputs(t, 32, 32, formats);
@@ -1633,9 +1681,14 @@ mod softmax_first {
         let bytes =
             onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(fused.graph()))
                 .unwrap();
-        let mut reloaded =
-            InferenceSession::from_graph(onnx_runtime_loader::load_model_bytes(&bytes).unwrap())
-                .unwrap();
+        let mut reloaded = InferenceSession::from_graph(
+            onnx_runtime_loader::load_model_bytes(
+                &bytes,
+                &onnx_runtime_loader::OnnxLoadLimits::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
         let tensors = [
             (
                 "x",
@@ -2037,9 +2090,14 @@ fn standard_routed_moe_empty_tokens_preserve_empty_output() {
     graph.value_mut(y).shape = static_shape([1, 0, 16]);
     let bytes =
         onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
-    let mut reloaded =
-        InferenceSession::from_graph(onnx_runtime_loader::load_model_bytes(&bytes).unwrap())
-            .unwrap();
+    let mut reloaded = InferenceSession::from_graph(
+        onnx_runtime_loader::load_model_bytes(
+            &bytes,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     assert!(reloaded.run(&inputs).unwrap()[0].to_vec_f32().is_empty());
 }
 
@@ -2103,7 +2161,11 @@ fn dynamic_routed_moe_reuses_serialized_sessions_across_token_counts_and_unit_ax
             let bytes = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph))
                 .unwrap();
             let mut fused = InferenceSession::from_graph(
-                onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+                onnx_runtime_loader::load_model_bytes(
+                    &bytes,
+                    &onnx_runtime_loader::OnnxLoadLimits::default(),
+                )
+                .unwrap(),
             )
             .unwrap();
             assert!(
@@ -2114,7 +2176,11 @@ fn dynamic_routed_moe_reuses_serialized_sessions_across_token_counts_and_unit_ax
                 onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(fused.graph()))
                     .unwrap();
             let mut reloaded = InferenceSession::from_graph(
-                onnx_runtime_loader::load_model_bytes(&bytes).unwrap(),
+                onnx_runtime_loader::load_model_bytes(
+                    &bytes,
+                    &onnx_runtime_loader::OnnxLoadLimits::default(),
+                )
+                .unwrap(),
             )
             .unwrap();
             for t in [0, 1, 3, 8, 1, 0] {

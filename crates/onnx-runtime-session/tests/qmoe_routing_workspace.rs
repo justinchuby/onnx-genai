@@ -96,7 +96,7 @@ fn exact_routing_composite_refuses_short_budget_and_reuses_one_owner() {
                         )
                         .unwrap();
                     let mut session = InferenceSession::builder()
-                        .model_bytes(&model(aggregation))
+                        .model_bytes(model(aggregation))
                         .execution_provider(Arc::new(cpu))
                         .build()
                         .unwrap();

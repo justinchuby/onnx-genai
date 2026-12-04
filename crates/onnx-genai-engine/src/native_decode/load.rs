@@ -77,6 +77,7 @@ pub fn native_cuda_provider_construction_attempts() -> u64 {
 }
 
 pub(crate) struct NativeDecodeLoadOptions<'a> {
+    pub(crate) onnx_load_limits: &'a onnx_runtime_loader::OnnxLoadLimits,
     pub(crate) state_scope: crate::ProcessorAllocationScope,
     pub(crate) parameter_overlay_sources:
         &'a [onnx_runtime_ir::parameter_overlay::ParameterSource],
@@ -141,6 +142,7 @@ fn resolve_io_metadata_from_model_path(
         let metadata = crate::engine::genai_config_compat_metadata_from_model_path(
             Some(genai_config.as_path()),
             path,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
         )
         .map_err(|error| {
             anyhow::Error::new(NativeDecodeMetadataRefusal::InvalidCompatibilityMetadata {
@@ -282,6 +284,7 @@ impl NativeDecodeSession {
         };
         let mut builder = InferenceSession::builder()
             .model(path)
+            .load_limits(*options.onnx_load_limits)
             .device(preference)
             .decode_precision(options.decode_precision)
             // Constant-fold before weight-placement analysis runs: quantized

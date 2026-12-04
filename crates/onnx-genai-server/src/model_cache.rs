@@ -926,7 +926,9 @@ impl Stage {
             if self.plan.is_executable() {
                 let selection = self.plan.model().package_selection();
                 if onnx_genai_ort::PipelineModelDirectory::load_if_declared_with_selection(
-                    &self.path, &selection,
+                    &self.path,
+                    &selection,
+                    &onnx_genai_engine::OnnxLoadLimits::default(),
                 )?
                 .is_none()
                 {

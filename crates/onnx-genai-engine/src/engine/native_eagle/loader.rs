@@ -5,6 +5,7 @@ use crate::model_f32_weights::F32WeightAllocator;
 use std::io::Read;
 
 pub(crate) struct NativeEagleLoadResources {
+    pub(crate) onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
     pub(crate) portable_files: bool,
     pub(crate) target_output_vocabulary: usize,
     pub(crate) cpu: onnx_runtime_ep_cpu::CpuMemoryResources,
@@ -34,6 +35,7 @@ impl NativeEagleExecutor {
             config.vocab_size
         );
         let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
+            onnx_load_limits: &resources.onnx_load_limits,
             component_name: "eagle_head",
             path: &config.head_model,
             package_root: config

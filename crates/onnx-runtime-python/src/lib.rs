@@ -442,8 +442,11 @@ impl InferenceSession {
         // path (covering str and os.PathLike via Python's str()).
         let session = if let Ok(pybytes) = path_or_bytes.cast::<PyBytes>() {
             let bytes = pybytes.as_bytes();
+            onnx_runtime_session::OnnxLoadLimits::default()
+                .check_binary(bytes)
+                .map_err(|e| load_error(&format!("<{} bytes>", bytes.len()), e.into()))?;
             builder
-                .model_bytes(bytes)
+                .model_bytes(bytes.to_vec())
                 .build()
                 .map_err(|e| load_error(&format!("<{} bytes>", bytes.len()), e))?
         } else {

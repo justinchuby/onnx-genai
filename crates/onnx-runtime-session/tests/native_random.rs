@@ -49,7 +49,7 @@ fn random_model_with_input(
 
 fn cpu_session(bytes: &[u8]) -> Result<InferenceSession, Box<onnx_runtime_session::SessionError>> {
     InferenceSession::builder()
-        .model_bytes(bytes)
+        .model_bytes(bytes.to_vec())
         .device(DevicePreference::Cpu)
         .option("optimization", "all")
         .build()
@@ -115,7 +115,7 @@ fn native_random_cuda_session_advances_one_stream_across_shapes() {
         Arc::new(CudaExecutionProvider::initialized(0).expect("initialize physical CUDA device 0"));
     assert_like_stream(|bytes| {
         let session = InferenceSession::builder()
-            .model_bytes(bytes)
+            .model_bytes(bytes.to_vec())
             .execution_provider(ep.clone())
             .option("optimization", "all")
             .build()?;

@@ -1145,8 +1145,9 @@ pub fn load_weights(
     model: &ModelProto,
     model_dir: &Path,
     name_map: &HashMap<String, ValueId>,
+    limits: &crate::OnnxLoadLimits,
 ) -> Result<WeightStore, LoaderError> {
-    load_weights_with_keyed_files(model, model_dir, name_map, &[], None)
+    load_weights_with_keyed_files(model, model_dir, name_map, &[], None, limits)
 }
 
 pub(crate) fn load_weights_with_keyed_files(
@@ -1155,7 +1156,11 @@ pub(crate) fn load_weights_with_keyed_files(
     name_map: &HashMap<String, ValueId>,
     files: &[crate::KeyedWeightFile],
     admission: Option<Arc<dyn ExternalMappingAdmission>>,
+    limits: &crate::OnnxLoadLimits,
 ) -> Result<WeightStore, LoaderError> {
+    // Public in-memory weight callers also receive aggregate typed-payload
+    // admission before any inline initializer is materialized.
+    crate::limits::InlineTensorBudget::for_model(model, limits)?;
     let mut store = admission.map_or_else(WeightStore::new, WeightStore::with_mapping_admission);
     let mut keyed = crate::keyed_weights::KeyedWeights::load(files, &mut store)?;
     let Some(graph) = model.graph.as_ref() else {
@@ -1722,6 +1727,7 @@ mod tests {
                 &model,
                 Path::new("."),
                 &HashMap::from([("original".into(), ValueId(0))]),
+                &Default::default(),
             )
             .unwrap(),
         );

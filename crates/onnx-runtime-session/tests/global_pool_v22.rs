@@ -69,7 +69,7 @@ fn check_cases(device: DevicePreference, expected_device: DeviceId) {
     for case in &CASES {
         let label = format!("{} v22 BF16 p={:?} on {expected_device:?}", case.op, case.p);
         let mut session = InferenceSession::builder()
-            .model_bytes(&model(case))
+            .model_bytes(model(case))
             .device(device.clone())
             .option("optimization", "none")
             .build()

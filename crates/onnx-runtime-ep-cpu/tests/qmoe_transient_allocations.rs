@@ -81,7 +81,8 @@ fn serial_qmoe_reuses_fc_backing_after_the_first_expert() {
     );
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/qmoe_weight_offload/model.onnx.textproto");
-    let (graph, store) = load_model_with_weights(path).unwrap();
+    let (graph, store) =
+        load_model_with_weights(path, &onnx_runtime_loader::OnnxLoadLimits::default()).unwrap();
     let node = graph
         .nodes
         .iter()

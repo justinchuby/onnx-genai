@@ -1328,6 +1328,8 @@ impl std::fmt::Debug for WorkflowProviderTestObserver {
 /// Engine configuration.
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
+    /// Explicit cold ONNX ingestion limits, shared by preflight and execution.
+    pub onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
     /// Explicit cache/scratch policy for regular-file GGUF import. Disk authority remains in limits.
     pub gguf_import: crate::GgufImportPolicy,
     /// Ordered explicit startup LoRA files; source admission precedes publication.
@@ -1435,6 +1437,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
             gguf_import: crate::GgufImportPolicy::default(),
             startup_lora: Vec::new(),
             startup_lora_init_without_apply: false,

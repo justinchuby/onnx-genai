@@ -117,7 +117,7 @@ fn shape_only_serialized_admission_and_transport() {
     ] {
         assert!(
             matches!(
-                load_model_bytes(&encode(graph)),
+                load_model_bytes(&encode(graph), &onnx_runtime_loader::OnnxLoadLimits::default()),
                 Err(LoaderError::InvalidShapeOnlyDtype {
                     op: rejected_op,
                     dtype: rejected_dtype,
@@ -132,7 +132,7 @@ fn shape_only_serialized_admission_and_transport() {
 
     let build = |graph| {
         InferenceSession::builder()
-            .model_bytes(&encode(graph))
+            .model_bytes(encode(graph))
             .build()
             .unwrap()
     };
@@ -162,7 +162,7 @@ fn shape_only_serialized_admission_checks_inferred_input_type() {
     let bytes =
         encode_model(&Model::new(&graph)).expect("encode fixture with untyped intermediate");
     assert!(matches!(
-        load_model_bytes(&bytes),
+        load_model_bytes(&bytes, &onnx_runtime_loader::OnnxLoadLimits::default()),
         Err(LoaderError::InvalidShapeOnlyDtype {
             slot: "input",
             dtype: DataType::Float8E4M3FN,

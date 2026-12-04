@@ -24,7 +24,7 @@ pub fn complete_tokenizer(root: &Path, metadata: &mut Value) {
                 .as_str()
                 .and_then(|artifact| {
                     use onnx_runtime_loader::proto::onnx;
-                    let bytes = onnx_runtime_loader::read_model_binary(root.join(artifact))
+                    let bytes = onnx_runtime_loader::read_model_binary(root.join(artifact), &onnx_runtime_loader::OnnxLoadLimits::default())
                         .expect("read the declared fixture logits producer");
                     let model = onnx::ModelProto::decode(bytes.as_slice())
                         .expect("decode the real fixture logits graph");

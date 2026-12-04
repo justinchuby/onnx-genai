@@ -98,7 +98,7 @@ fn assert_fixture(fixture: Fixture, factors: bool, cache_dtype: DataType) {
     let path = root.path().join("weights.gguf");
     std::fs::write(&path, gguf).unwrap();
     let mut session = InferenceSession::builder()
-        .model_bytes(&model)
+        .model_bytes(model)
         .device(DevicePreference::Cpu)
         .keyed_weight_file(KeyedWeightFile::gguf(path))
         .option("optimization", "none")

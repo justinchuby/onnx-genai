@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use onnx_genai_runtime_config::{
     CudaDevice, ExecutionProviderEntry, IntraOpThreads, RuntimeConfig, runtime_config,
 };
@@ -61,15 +59,6 @@ pub(super) fn requested_non_cpu_provider(options: &SessionOptions) -> bool {
         .execution_providers
         .iter()
         .any(|ep| !ep.caps.is_host())
-}
-
-/// Whether `path` names an ONNX protobuf TextFormat fixture (`*.textproto`).
-///
-/// Textproto models are git-friendly text; ORT cannot read them from disk, so
-/// [`Session::new`] converts them to binary bytes and loads them from memory.
-pub(super) fn is_textproto_path(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("textproto"))
 }
 
 #[cfg(test)]

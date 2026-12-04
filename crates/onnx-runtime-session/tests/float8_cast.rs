@@ -89,7 +89,7 @@ fn check(
     };
     let context = format!("{op}-{opset} {:?} -> {dst:?}", input.dtype);
     let mut session = InferenceSession::builder()
-        .model_bytes(&model.encode_to_vec())
+        .model_bytes(model.encode_to_vec())
         .device(device.clone())
         .build()
         .unwrap_or_else(|e| panic!("{context}: {e:#}"));

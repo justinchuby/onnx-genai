@@ -12070,7 +12070,11 @@ fn native_control_flow_if_runs_in_real_cpu_plugin() {
         };
         let mut path = write_generated_model(name, native_control_flow_if_model());
         if anonymous {
-            let mut graph = onnx_runtime_loader::load_model_ir(&path).unwrap();
+            let mut graph = onnx_runtime_loader::load_model_ir(
+                &path,
+                &onnx_runtime_loader::OnnxLoadLimits::default(),
+            )
+            .unwrap();
             for body in graph.subgraphs.values_mut() {
                 for value in body
                     .values

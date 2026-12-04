@@ -2459,7 +2459,7 @@ impl InferenceSession {
     }
 
     /// Load from bytes.
-    pub fn load_bytes(bytes: &[u8]) -> Result<Self> {
+    pub fn load_bytes(bytes: Vec<u8>) -> Result<Self> {
         Self::builder().model_bytes(bytes).build()
     }
 
@@ -2740,7 +2740,8 @@ pub struct SessionBuilder {
 impl SessionBuilder {
     pub fn new() -> Self;
     pub fn model(self, path: impl AsRef<Path>) -> Self;
-    pub fn model_bytes(self, bytes: &[u8]) -> Self;
+    pub fn model_bytes(self, bytes: Vec<u8>) -> Self;
+    pub fn load_limits(self, limits: OnnxLoadLimits) -> Self;
     pub fn device(self, pref: DevicePreference) -> Self;
     pub fn memory_limit(self, bytes: usize) -> Self;
     pub fn profiling(self, enable: bool) -> Self;

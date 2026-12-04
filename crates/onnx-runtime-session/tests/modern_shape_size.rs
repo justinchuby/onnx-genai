@@ -75,7 +75,7 @@ fn check_cases(
     for &(ir, opset, dtype) in cases {
         let case = format!("{op:?}-{opset} {dtype:?} on {device:?}");
         let mut session = InferenceSession::builder()
-            .model_bytes(&op.model(ir, opset, dtype))
+            .model_bytes(op.model(ir, opset, dtype))
             .device(preference.clone())
             .option("optimization", "basic")
             .build()

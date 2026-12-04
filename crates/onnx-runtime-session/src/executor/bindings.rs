@@ -2788,6 +2788,7 @@ mod workspace_symbol_dependency_tests {
             auto_detect_cpu_ep().unwrap(),
             None,
             None,
+            &Default::default(),
         )
         .unwrap()
     }

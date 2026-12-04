@@ -41,7 +41,7 @@ fn encode(graph: &Graph) -> Vec<u8> {
 
 fn run_cpu(bytes: &[u8], feeds: &[(&str, &Tensor)]) -> Vec<Tensor> {
     let mut session = InferenceSession::builder()
-        .model_bytes(bytes)
+        .model_bytes(bytes.to_vec())
         .device(DevicePreference::Cpu)
         .build()
         .expect("build CPU session");
@@ -50,7 +50,7 @@ fn run_cpu(bytes: &[u8], feeds: &[(&str, &Tensor)]) -> Vec<Tensor> {
 
 fn run_cuda(bytes: &[u8], feeds: &[(&str, &Tensor)]) -> Vec<Tensor> {
     let mut session = InferenceSession::builder()
-        .model_bytes(bytes)
+        .model_bytes(bytes.to_vec())
         .device(DevicePreference::Gpu { index: Some(0) })
         .build()
         .expect("build CUDA session");

@@ -70,7 +70,7 @@ fn overload_identity_and_calls_round_trip() {
     let mut fast = identity_function("fast");
     fast.opset_import[0].version = 17;
     let source = model(vec![fast, identity_function("precise")], "precise");
-    let graph = load_model_ir_bytes(&source.encode_to_vec()).unwrap();
+    let graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
 
     assert!(
         graph
@@ -129,7 +129,7 @@ fn malformed_function_and_model_imports_are_not_silently_discarded() {
             } else {
                 imports[0].version = 0;
             }
-            let error = load_model_ir_bytes(&source.encode_to_vec())
+            let error = load_model_ir_bytes(&source.encode_to_vec(), &Default::default())
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -193,7 +193,11 @@ fn formal_defaults_and_nested_refs_round_trip() {
         }],
         ..Default::default()
     };
-    let graph = load_model_ir_bytes(&model(vec![function], "").encode_to_vec()).unwrap();
+    let graph = load_model_ir_bytes(
+        &model(vec![function], "").encode_to_vec(),
+        &Default::default(),
+    )
+    .unwrap();
     let encoded = encode_model_proto(&Model::new(&graph)).unwrap();
     let function = &encoded.functions[0];
 
@@ -211,7 +215,9 @@ fn duplicate_function_identity_is_rejected() {
         "same",
     )
     .encode_to_vec();
-    let error = load_model_ir_bytes(&bytes).unwrap_err().to_string();
+    let error = load_model_ir_bytes(&bytes, &Default::default())
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("declared more than once"), "{error}");
     assert!(error.contains("same"), "{error}");
 }
@@ -225,9 +231,12 @@ fn unresolved_nested_formal_ref_is_rejected() {
         r#type: AttributeType::Float as i32,
         ..Default::default()
     });
-    let error = load_model_ir_bytes(&model(vec![function], "").encode_to_vec())
-        .unwrap_err()
-        .to_string();
+    let error = load_model_ir_bytes(
+        &model(vec![function], "").encode_to_vec(),
+        &Default::default(),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(error.contains("undeclared formal attribute"), "{error}");
     assert!(error.contains("missing"), "{error}");
 }
@@ -247,7 +256,11 @@ fn ir_function_binding_uses_declared_default() {
         r#type: AttributeType::Float as i32,
         ..Default::default()
     }];
-    let graph = load_model_ir_bytes(&model(vec![function], "").encode_to_vec()).unwrap();
+    let graph = load_model_ir_bytes(
+        &model(vec![function], "").encode_to_vec(),
+        &Default::default(),
+    )
+    .unwrap();
     let call = graph.nodes.values().next().unwrap().clone();
     let function = graph
         .model_functions
@@ -255,8 +268,13 @@ fn ir_function_binding_uses_declared_default() {
         .unwrap();
     let mut body = function.body.clone();
 
-    onnx_runtime_loader::function_inline::bind_ir_function_attributes(&call, function, &mut body)
-        .unwrap();
+    onnx_runtime_loader::function_inline::bind_ir_function_attributes(
+        &call,
+        function,
+        &mut body,
+        &Default::default(),
+    )
+    .unwrap();
 
     let body_node = body.nodes.values().next().unwrap();
     assert_eq!(
@@ -277,7 +295,11 @@ fn ir_function_binding_rejects_missing_required_value() {
         r#type: AttributeType::Float as i32,
         ..Default::default()
     }];
-    let graph = load_model_ir_bytes(&model(vec![function], "").encode_to_vec()).unwrap();
+    let graph = load_model_ir_bytes(
+        &model(vec![function], "").encode_to_vec(),
+        &Default::default(),
+    )
+    .unwrap();
     let call = graph.nodes.values().next().unwrap().clone();
     let function = graph
         .model_functions
@@ -286,7 +308,10 @@ fn ir_function_binding_rejects_missing_required_value() {
     let mut body = function.body.clone();
 
     let error = onnx_runtime_loader::function_inline::bind_ir_function_attributes(
-        &call, function, &mut body,
+        &call,
+        function,
+        &mut body,
+        &Default::default(),
     )
     .unwrap_err()
     .to_string();
@@ -321,15 +346,19 @@ fn function_attribute_binding_rejects_call_site_and_default_kind_mismatches() {
         if supplied {
             source.graph.as_mut().unwrap().node[0].attribute.push(wrong);
         }
-        let proto_error = onnx_runtime_loader::function_inline::inline_functions(&source)
-            .unwrap_err()
-            .to_string();
-        let graph = load_model_ir_bytes(&source.encode_to_vec()).unwrap();
+        let proto_error =
+            onnx_runtime_loader::function_inline::inline_functions(&source, &Default::default())
+                .unwrap_err()
+                .to_string();
+        let graph = load_model_ir_bytes(&source.encode_to_vec(), &Default::default()).unwrap();
         let call = graph.nodes.values().next().unwrap();
         let function = &graph.model_functions[&ModelFunctionKey::new("local", "F", "")];
         let mut body = function.body.clone();
         let ir_error = onnx_runtime_loader::function_inline::bind_ir_function_attributes(
-            call, function, &mut body,
+            call,
+            function,
+            &mut body,
+            &Default::default(),
         )
         .unwrap_err()
         .to_string();

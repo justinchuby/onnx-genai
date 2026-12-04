@@ -129,7 +129,7 @@ fn two_nodes_share_one_storage_peak_across_dynamic_channels_empty_batch_and_trim
                 )
                 .unwrap();
                 let mut session = InferenceSession::builder()
-                    .model_bytes(&model(opset, dtype))
+                    .model_bytes(model(opset, dtype))
                     .execution_provider(Arc::new(cpu))
                     .build()
                     .unwrap();

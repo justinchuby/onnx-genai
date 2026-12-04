@@ -112,7 +112,7 @@ fn setup(
     let cpu =
         onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
     let session = InferenceSession::builder()
-        .model_bytes(&model(int32, echo, dtype))
+        .model_bytes(model(int32, echo, dtype))
         .execution_provider(Arc::new(cpu))
         .build()
         .unwrap();

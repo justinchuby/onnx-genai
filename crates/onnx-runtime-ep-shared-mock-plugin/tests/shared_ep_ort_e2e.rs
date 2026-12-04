@@ -1475,7 +1475,7 @@ fn whole_graph_control_flow_executes_through_native_plugin_session() {
             .unwrap();
     let before = f.counter("nxrt_mock_shared_ep_control_flow_executed");
     let mut session = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .execution_provider(Arc::new(provider))
         .build()
         .unwrap();

@@ -100,7 +100,7 @@ fn string_compress_loads_opsets_19_and_28_and_preserves_values() {
             let graph = compress_graph(opset, axis, DataType::Bool, &[mask.len()]);
             let model = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph))
                 .unwrap();
-            let mut session = InferenceSession::load_bytes(&model).unwrap();
+            let mut session = InferenceSession::load_bytes(model.to_vec()).unwrap();
             let mask = Tensor::from_raw(DataType::Bool, vec![mask.len()], mask).unwrap();
             let outputs = session.run(&[("X", &x), ("condition", &mask)]).unwrap();
             assert_strings(&outputs[0], dims, expected);
@@ -113,7 +113,7 @@ fn string_compress_requires_a_rank_one_bool_condition() {
     let graph = compress_graph(19, None, DataType::Bool, &[1, 2]);
     let model =
         onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
-    let error = InferenceSession::load_bytes(&model)
+    let error = InferenceSession::load_bytes(model.to_vec())
         .err()
         .expect("ONNX loading must reject a declared rank-two condition");
     let detail = error.to_string();
@@ -486,7 +486,7 @@ fn text_split_reads_onnx_string_initializer_and_declines_raw_binding() {
     );
     let bytes =
         onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
-    let mut session = InferenceSession::load_bytes(&bytes).unwrap();
+    let mut session = InferenceSession::load_bytes(bytes.to_vec()).unwrap();
     let output = session.run(&[]).unwrap();
     assert_strings(&output[0], &[2, 2], &["abc", "com", "\0", "net"]);
     assert_eq!(output[1].to_vec_i64(), [2, 2]);

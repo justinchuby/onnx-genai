@@ -48,7 +48,7 @@ fn exported_anonymous_edges_and_index_only_branches_execute_through_native_sessi
     let bytes =
         onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph)).unwrap();
     let mut session = InferenceSession::builder()
-        .model_bytes(&bytes)
+        .model_bytes(bytes.to_vec())
         .device(DevicePreference::Cpu)
         .build()
         .unwrap();

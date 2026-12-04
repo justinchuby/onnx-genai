@@ -76,7 +76,7 @@ fn inputs(dtype: DataType) -> [(&'static str, Tensor); 3] {
 fn run_golden(opset: u64, dtype: DataType, device: DevicePreference, expected_device: DeviceId) {
     let label = format!("InstanceNormalization-{opset} {dtype:?} on {expected_device:?}");
     let mut session = InferenceSession::builder()
-        .model_bytes(&model(opset, dtype))
+        .model_bytes(model(opset, dtype))
         .device(device)
         .option("optimization", "none")
         .build()
@@ -114,7 +114,7 @@ fn run_golden(opset: u64, dtype: DataType, device: DevicePreference, expected_de
 #[test]
 fn instance_normalization_v21_rejects_bf16() {
     let result = InferenceSession::builder()
-        .model_bytes(&model(21, DataType::BFloat16))
+        .model_bytes(model(21, DataType::BFloat16))
         .device(DevicePreference::Cpu)
         .option("optimization", "none")
         .build();
