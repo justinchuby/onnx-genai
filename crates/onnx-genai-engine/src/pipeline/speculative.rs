@@ -470,39 +470,56 @@ fn finalize_candidate_staged_output(
     }))
 }
 
-fn finish_candidate_tree_without_generation(
-    mut staged_output_observer: Option<&mut super::ToolCallStagedOutputObserver>,
+fn finish_without_generation(
+    mut observer: Option<&mut super::ToolCallStagedOutputObserver>,
     boundary: &'static str,
     finish_reason: FinishReason,
-    preserved_tokens: &std::collections::BTreeSet<crate::TokenId>,
+    options: &GenerateOptions,
+    scope: &crate::ProcessorAllocationScope,
+    turn_id: super::TurnTransactionId,
 ) -> anyhow::Result<GenerateResult> {
-    if let Some(observer) = staged_output_observer.as_deref_mut() {
+    let mut turn = super::TurnTransaction::admit_runtime_participant(turn_id);
+    if let Some(observer) = observer.as_deref_mut() {
         observer.begin_turn();
     }
-    let stop =
-        match finalize_candidate_staged_output(staged_output_observer.as_deref_mut(), boundary) {
-            Ok(stop) => stop,
-            Err(error) => {
-                if let Some(observer) = staged_output_observer.as_deref_mut() {
-                    observer.abort_turn();
-                }
-                return Err(error);
+    let prepared = (|| -> anyhow::Result<_> {
+        let stop = finalize_candidate_staged_output(observer.as_deref_mut(), boundary)?;
+        let (channels, channel_fragments) = crate::text_publication::project_result(
+            options,
+            0,
+            &crate::TokenTextFragments::empty(),
+            "",
+            scope,
+        )?;
+        Ok((stop, channels, channel_fragments))
+    })();
+    let (stop, channels, channel_fragments) = match prepared {
+        Ok(value) => value,
+        Err(error) => {
+            if let Some(observer) = observer.as_deref_mut() {
+                observer.abort_turn();
             }
-        };
-    if let Some(observer) = staged_output_observer.as_deref_mut() {
+            turn.abort(super::TurnAbortReason::ExecutionFailure)?;
+            return Err(error);
+        }
+    };
+    turn.commit_runtime_participant()?;
+    if let Some(observer) = observer.as_deref_mut() {
         observer.commit_turn();
     }
     Ok(GenerateResult {
+        channels,
+        channel_fragments,
         timings: None,
         retained_cache_tokens: 0,
         text_fragments: crate::TokenTextFragments::empty(),
-        preserved_tokens: preserved_tokens.clone(),
+        preserved_tokens: options.effective_preserved_tokens(),
         text: crate::Utf8Text::empty(),
         token_ids: crate::TokenIds::empty(),
         finish_reason: stop
             .as_ref()
             .map_or(finish_reason, |stop| stop.finish_reason()),
-        tool_calls: staged_output_observer
+        tool_calls: observer
             .as_deref()
             .map(super::ToolCallStagedOutputObserver::committed_calls)
             .unwrap_or_default(),
@@ -575,6 +592,8 @@ struct CandidateTreeWorkflowHost<'a> {
     blocks: u64,
     finish_reason: FinishReason,
     text: crate::Utf8Text,
+    channels: Option<crate::ResponseChannels>,
+    channel_fragments: crate::ChannelTextFragments,
     token_text: Option<crate::TokenTextFragments>,
     result_tokens: crate::TokenIds,
     allocation_scope: crate::ProcessorAllocationScope,
@@ -1087,7 +1106,7 @@ impl super::workflow::WorkflowNodeHost for CandidateTreeWorkflowHost<'_> {
             )?,
             None => crate::Utf8Text::empty(),
         };
-        if self.replay_callbacks {
+        if self.replay_callbacks || self.options.response_projection.is_some() {
             self.token_text = Some(crate::canonical_decode_bound::fragments(
                 self.tokenizer,
                 self.result_tokens.clone(),
@@ -1097,6 +1116,17 @@ impl super::workflow::WorkflowNodeHost for CandidateTreeWorkflowHost<'_> {
                     prepared: self.publication_preparation.as_ref(),
                 },
             )?);
+        }
+        if self.options.response_projection.is_some() {
+            (self.channels, self.channel_fragments) = crate::text_publication::project_result(
+                self.options,
+                self.authoritative_tokens.len(),
+                self.token_text
+                    .as_ref()
+                    .context("candidate-tree declared channels require prepared raw fragments")?,
+                self.text.as_str(),
+                &self.allocation_scope,
+            )?;
         }
         self.finalize_staged_output("candidate-tree semantic commit")?;
         match self.control.begin_commit() {
@@ -1772,11 +1802,13 @@ impl WorkflowRuntime {
                 });
         let mut execution = super::WorkflowExecutionPlan::new_candidate_tree_driver(self, request)?;
         if initial_context_exhausted {
-            return finish_candidate_tree_without_generation(
+            return finish_without_generation(
                 staged_output_observer,
                 "candidate-tree initial context-limit boundary",
                 FinishReason::Length,
-                &options.effective_preserved_tokens(),
+                options,
+                &allocation_scope,
+                self.worker.next_turn_transaction_id(),
             );
         }
         let output_observer = if token_policy.is_some() {
@@ -1809,6 +1841,8 @@ impl WorkflowRuntime {
             blocks: 0,
             finish_reason: FinishReason::MaxTokens,
             text: crate::Utf8Text::empty(),
+            channels: None,
+            channel_fragments: crate::ChannelTextFragments::default(),
             token_text: None,
             result_tokens: crate::TokenIds::empty(),
             allocation_scope,
@@ -1822,7 +1856,7 @@ impl WorkflowRuntime {
         };
         {
             let mut hosted: Option<&mut dyn super::workflow::WorkflowNodeHost> = Some(&mut host);
-            execution.execute_retained_with_host(&mut hosted)?;
+            execution.execute_retained_with_host_before_commit(&mut hosted, |_, _, _, _| Ok(()))?;
         }
         let published_tokens = candidate_tree_tokens_from_committed_publications(
             &self.worker.last_output_publications.borrow(),
@@ -1873,6 +1907,7 @@ impl WorkflowRuntime {
         if let Some(callback) = callback.as_mut() {
             for (index, token) in published_tokens.iter().copied().enumerate() {
                 if let Err(error) = callback(crate::config::GenerateToken {
+            channels: host.channel_fragments.get(index).cloned(),
                     timings: None,
                     logprob: None,
                     token_id: token,
@@ -1888,6 +1923,8 @@ impl WorkflowRuntime {
             }
         }
         Ok(GenerateResult {
+            channels: host.channels,
+            channel_fragments: host.channel_fragments,
             timings: None,
             retained_cache_tokens: 0,
             text_fragments: host.token_text.unwrap_or_default(),
@@ -2664,31 +2701,14 @@ impl WorkflowRuntime {
             .max_context
             .is_some_and(|limit| initial_tokens.len() >= limit)
         {
-            if let Some(observer) = staged_output_observer.as_deref_mut() {
-                observer.begin_turn();
-                if let Err(error) = observer.finish("DFlash initial context-limit boundary") {
-                    observer.abort_turn();
-                    return Err(anyhow::Error::new(error)
-                        .context("validate DFlash tool protocol before returning"));
-                }
-                observer.commit_turn();
-            }
-            return Ok(GenerateResult {
-                timings: None,
-                retained_cache_tokens: 0,
-                text_fragments: crate::TokenTextFragments::empty(),
-                preserved_tokens: options.effective_preserved_tokens(),
-                text: crate::Utf8Text::empty(),
-                token_ids: crate::TokenIds::empty(),
-                finish_reason: FinishReason::Length,
-                tool_calls: staged_output_observer
-                    .as_deref()
-                    .map(super::ToolCallStagedOutputObserver::committed_calls)
-                    .unwrap_or_default(),
-                prefix_cache_hit_len: 0,
-                logprobs: None,
-                budget_cap: None,
-            });
+            return finish_without_generation(
+                staged_output_observer.as_deref_mut(),
+                "DFlash initial context-limit boundary",
+                FinishReason::Length,
+                options,
+                &allocation_scope,
+                self.worker.next_turn_transaction_id(),
+            );
         }
         let mut output_observer = if token_policy.is_some() {
             None
@@ -3054,9 +3074,8 @@ impl WorkflowRuntime {
             )?,
             None => crate::Utf8Text::empty(),
         };
-        let fragments = callback
-            .as_ref()
-            .map(|_| {
+        let fragments = (callback.is_some() || options.response_projection.is_some())
+            .then(|| {
                 crate::canonical_decode_bound::fragments(
                     tokenizer,
                     result_tokens.clone(),
@@ -3068,6 +3087,19 @@ impl WorkflowRuntime {
                 )
             })
             .transpose()?;
+        let (channels, channel_fragments) = if options.response_projection.is_some() {
+            crate::text_publication::project_result(
+                options,
+                generated.len(),
+                fragments
+                    .as_ref()
+                    .context("DFlash declared channels require prepared raw fragments")?,
+                text.as_str(),
+                &allocation_scope,
+            )?
+        } else {
+            (None, crate::ChannelTextFragments::default())
+        };
         if let Some(observer) = staged_output_observer.as_deref_mut()
             && matches!(
                 observer.finish("DFlash semantic commit").map_err(|error| {
@@ -3135,6 +3167,7 @@ impl WorkflowRuntime {
                 .context("DFlash callback fragments were not admitted before semantic commit")?;
             for (index, (token, text)) in generated.iter().copied().zip(pieces.iter()).enumerate() {
                 callback(crate::config::GenerateToken {
+                    channels: channel_fragments.get(index).cloned(),
                     timings: None,
                     logprob: None,
                     token_id: token,
@@ -3151,6 +3184,8 @@ impl WorkflowRuntime {
             }
         }
         Ok(GenerateResult {
+            channels,
+            channel_fragments,
             timings: None,
             retained_cache_tokens: 0,
             text_fragments: fragments.unwrap_or_default(),
@@ -6180,152 +6215,13 @@ mod rollback_residency_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-backend"))]
 mod named_version_driver_tests {
     use super::*;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-
-    #[cfg(feature = "native-backend")]
-    #[test]
-    fn dflash_none_policy_final_publication_keeps_actual_text_budget_and_named_retry()
-    -> anyhow::Result<()> {
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/dflash-session-version");
-        let root = tempfile::tempdir()?;
-        for entry in std::fs::read_dir(&fixture)? {
-            let entry = entry?;
-            std::fs::copy(entry.path(), root.path().join(entry.file_name()))?;
-        }
-        let path = root.path().join("inference_metadata.yaml");
-        let mut metadata: serde_json::Value =
-            serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
-        metadata["package"]["tokenizer"]["algorithm"] = serde_json::json!("word_level");
-        metadata["package"]["tokenizer"]["vocab_size"] = serde_json::json!(4);
-        metadata["package"]["tokenizer"]["artifacts"] =
-            serde_json::json!([{"location":"tokenizer.json"}]);
-        std::fs::write(&path, serde_json::to_vec_pretty(&metadata)?)?;
-        std::fs::write(
-            root.path().join("tokenizer.json"),
-            serde_json::to_vec_pretty(
-                &serde_json::json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{"type":"Fuse"},"model":{"type":"WordLevel","vocab":{"zero":0,"one":1,"two":2,"three":3},"unk_token":"zero"}}),
-            )?,
-        )?;
-        let mut engine = crate::Engine::from_dir(
-            root.path(),
-            crate::EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
-                ..Default::default()
-            },
-        )?;
-        let session = engine.create_session()?.to_string();
-        let runtime = engine.workflow_runtime();
-        let tokenizer = runtime
-            .package_tokenizer()
-            .context("DFlash test must use the authored package tokenizer")?;
-        let forwarded = Arc::new(AtomicBool::new(false));
-        let prepare = |work, exhaust_after_verifier| -> anyhow::Result<_> {
-            let mut options = crate::GenerateOptions {
-                max_new_tokens: 4,
-                stop_on_eos: false,
-                max_decoder_work_units: Some(work),
-                ..Default::default()
-            };
-            let scope = engine.processor_allocation_scope()?;
-            let owner = options
-                .prepare_text_execution(
-                    Some(tokenizer),
-                    &scope,
-                    crate::text_execution::TextExecutionDemand::Required,
-                )?
-                .unwrap();
-            assert!(options.response_projection.is_none());
-            let witness = Arc::clone(&forwarded);
-            let budget = owner.budget().clone();
-            let limit = owner.resources().work_units();
-            let control = super::super::GenerationControl::new().with_checkpoint(move |boundary| {
-                if boundary == super::super::GenerationBoundary::AfterVerifier {
-                    let first = !witness.swap(true, Ordering::SeqCst);
-                    if exhaust_after_verifier && first {
-                        budget.charge_work(limit - budget.snapshot().charged_work)?;
-                    }
-                }
-                Ok(())
-            });
-            let request = crate::PipelineGenerateRequest::new(crate::GenerateRequest {
-                prompt: crate::GeneratePrompt::TokenIds(vec![1, 2]),
-                options,
-            })
-            .with_session_id(session.clone())
-            .with_generation_control(control);
-            Ok((request, scope, owner))
-        };
-        let (request, scope, owner) = prepare(1_000_000, true)?;
-        let mut delivered = 0;
-        let error = runtime
-            .run_dflash_generation(
-                request,
-                Some(tokenizer),
-                None,
-                Some(&mut |_| {
-                    delivered += 1;
-                    Ok(())
-                }),
-                scope,
-                None,
-                Some(owner.clone()),
-            )
-            .unwrap_err();
-        assert!(
-            crate::decoded_text_control::decoded_text_resource_limit(&error),
-            "late DFlash publication must retain the actual exhausted owner: {error:#}"
-        );
-        assert_eq!(delivered, 0);
-        assert_eq!(
-            runtime.session_turn_version(&session),
-            0,
-            "failed final materialization must not publish the named version"
-        );
-        assert!(
-            forwarded.load(Ordering::SeqCst),
-            "refusal must follow the actual successful verifier invocation"
-        );
-        assert_eq!(
-            owner.budget().snapshot().charged_work,
-            owner.resources().work_units()
-        );
-        forwarded.store(false, Ordering::SeqCst);
-        let (request, scope, renewed) = prepare(2_000_000, false)?;
-        assert!(!Arc::ptr_eq(&owner, &renewed));
-        let before = renewed.budget().snapshot().charged_work;
-        let result = runtime.run_dflash_generation(
-            request,
-            Some(tokenizer),
-            None,
-            Some(&mut |_| {
-                delivered += 1;
-                Ok(())
-            }),
-            scope,
-            None,
-            Some(renewed.clone()),
-        )?;
-        assert_eq!(
-            result.token_ids.as_slice(),
-            [2, 2, 2, 2],
-            "real published target/proposer fixture oracle"
-        );
-        assert_eq!(result.text.as_str(), "twotwotwotwo");
-        assert_eq!(delivered, 4);
-        assert_eq!(runtime.session_turn_version(&session), 1);
-        assert!(
-            renewed.budget().snapshot().charged_work > before,
-            "actual final text/replay must consume the same request counter"
-        );
-        Ok(())
-    }
 
     #[test]
     fn dflash_named_versions_are_admitted_before_forward_and_publish_only_on_commit()
@@ -6335,7 +6231,8 @@ mod named_version_driver_tests {
         let mut engine = crate::Engine::from_dir(
             &root,
             crate::EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Ort,
+                decode_backend: crate::EngineDecodeBackend::Native,
+                native_device: Some(crate::NativeDecodeDevice::Cpu),
                 ..Default::default()
             },
         )?;
@@ -6379,7 +6276,11 @@ mod named_version_driver_tests {
             );
             assert_eq!(runtime.session_turn_version(&name), 0);
             drop(lease);
+            let native_runs = runtime
+                .native_component_run_count()
+                .expect("Native components");
             let first = run(super::super::GenerationControl::new())?;
+            assert!(runtime.native_component_run_count().unwrap() > native_runs);
             assert_eq!(
                 &*first.token_ids,
                 &[2, 2, 2, 2],
@@ -6483,19 +6384,12 @@ fn prepare_speculative_publication(
     policy: Option<&super::token_policy::PreparedTokenPolicy>,
 ) -> anyhow::Result<Option<std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>>>
 {
-    if let Some(owner) = &execution {
-        owner.validate_scope(scope)?;
-        owner.validate_resources(options.text_resources()?)?;
-    }
     if let Some(policy) = policy {
-        anyhow::ensure!(
-            match (policy.text_execution(), execution.as_ref()) {
-                (None, None) => true,
-                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-                _ => false,
-            },
-            "speculative sampler and publication carry different request text authorities; propagate the existing admitted owner instead of issuing or omitting a budget"
-        );
+        if let Some(projection) = &options.response_projection {
+            if let Some(plan) = policy.text_execution() {
+                plan.validate_template(projection.template())?;
+            }
+        }
         if let Some(prepared) = policy.publication_preparation() {
             anyhow::ensure!(
                 prepared.allocation_scope().same_scope(scope),

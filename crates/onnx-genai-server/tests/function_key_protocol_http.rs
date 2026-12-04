@@ -10,6 +10,8 @@ use onnx_genai_server::{AppState, ServerConfig, app};
 use serde_json::{Value, json};
 use std::path::Path;
 use tower::ServiceExt;
+// Shared fixture module also exposes constructors used by other test binaries.
+#[allow(dead_code)]
 mod decoder {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),

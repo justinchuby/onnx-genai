@@ -2196,7 +2196,7 @@ impl Constraint for ContentConstraint {
                 preparation
                     .contextual()
                     .context("contextual mask lost its compiled plan")?
-                    .operation_budget(crate::decoded_text_control::probe(), &scope),
+                    .operation_budget(crate::decoded_text_control::probe()),
             ),
             _ => None,
         };
@@ -5226,7 +5226,7 @@ mod tests {
             assert_eq!(
                 plan.decode(
                     &complete,
-                    &plan.operation_budget(crate::decoded_text_control::probe(), &scope)
+                    &plan.operation_budget(crate::decoded_text_control::probe())
                 )
                 .unwrap(),
                 expected

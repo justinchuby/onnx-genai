@@ -194,7 +194,7 @@ impl Engine {
                 .native_execution(width)?),
             None => None,
         };
-        let output_scope = chain.allocation_scope().clone();
+        let history_scope = chain.allocation_scope().clone();
         let mut next_version = self.next_native_commit_version(id)?;
         let scheduled = self.admit_generate_request_with_scheduler(
             id,
@@ -218,13 +218,6 @@ impl Engine {
         };
         self.last_speculative_stats = SpeculativeStats::default();
         let result = (|| -> anyhow::Result<GenerateResult> {
-            let mut output_binding = Some(
-                turn.as_mut()
-                    .context("Native stream lost its initial output participant")?
-                    .turn
-                    .output_preparation()
-                    .bind(&output_scope)?,
-            );
             {
                 let native = self
                     .native_session
@@ -322,7 +315,7 @@ impl Engine {
                 // Materialize the complete replacement while physical rollback
                 // remains possible. Previous immutable history stays funded.
                 let history = self.admit_native_token_history(
-                    output_scope.clone(),
+                    history_scope.clone(),
                     pending.prompt_tokens(),
                     pending.generated_tokens(),
                 )?;
@@ -334,7 +327,6 @@ impl Engine {
                     .context("Native streaming lost its admitted physical quantum")?
                     .commit()
                     .context("commit Native streaming physical state")?;
-                drop(output_binding.take());
                 self.native_sessions
                     .get_mut(&id)
                     .expect("exclusive Native quantum retains its owner")
@@ -423,13 +415,6 @@ impl Engine {
                     NativeSessionTarget::Conversation(id),
                     &context,
                 )?);
-                output_binding = Some(
-                    turn.as_mut()
-                        .context("Native stream lost its next output participant")?
-                        .turn
-                        .output_preparation()
-                        .bind(&output_scope)?,
-                );
             }
         })();
         let result = match result {

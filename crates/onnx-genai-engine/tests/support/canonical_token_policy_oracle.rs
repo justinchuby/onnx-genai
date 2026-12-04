@@ -125,6 +125,11 @@ graph {{ name: "ordinary_canonical_selection_oracle"
     let engine = Engine::from_dir(
         root.path(),
         EngineConfig {
+            #[cfg(feature = "native-backend")]
+            decode_backend: EngineDecodeBackend::Native,
+            #[cfg(feature = "native-backend")]
+            native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+            #[cfg(not(feature = "native-backend"))]
             decode_backend: EngineDecodeBackend::Ort,
             ..Default::default()
         },

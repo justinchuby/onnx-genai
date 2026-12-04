@@ -550,17 +550,13 @@ impl ResponseProjection {
         &mut self,
         tokenizer: Option<&onnx_genai_ort::Tokenizer>,
         resources: crate::TextResources,
-        scope: &crate::ProcessorAllocationScope,
         prepared: std::sync::Arc<crate::text_execution::PreparedTextExecution>,
     ) -> anyhow::Result<()> {
-        prepared.validate_scope(scope)?;
-        prepared.validate_resources(resources)?;
         prepared.validate_template(&self.template)?;
-        let _binding = prepared.enter();
         let framing = match tokenizer {
             Some(tokenizer) => TokenFraming::Model(
                 self.template
-                    .framing_tokens_owned(tokenizer, prepared.budget())?,
+                    .framing_tokens_owned(tokenizer, &prepared.budget())?,
             ),
             None => TokenFraming::Text,
         };
@@ -601,7 +597,6 @@ impl ResponseProjection {
             !matches!(self.framing, TokenFraming::PendingModel),
             "response tokenizer binding is pending actual Engine request admission; prepare its current scope before consuming model framing"
         );
-        let _binding = self.prepared.as_ref().map(|prepared| prepared.enter());
         let TokenFraming::Model(preserved) = &self.framing else {
             anyhow::bail!(
                 "response_projection has a text-only binding; resolve it with Some(model_tokenizer) before token generation"
@@ -612,7 +607,7 @@ impl ResponseProjection {
                 == match &self.prepared {
                     Some(prepared) => self
                         .template
-                        .framing_tokens_owned(tokenizer, prepared.budget())?,
+                        .framing_tokens_owned(tokenizer, &prepared.budget())?,
                     None => self.template.framing_tokens(tokenizer)?,
                 },
             "response_projection was resolved for another tokenizer; resolve it using the selected model tokenizer before generation"
@@ -768,6 +763,8 @@ impl ResponseTemplate {
         tokenizer: &onnx_genai_ort::Tokenizer,
         budget: Option<&std::sync::Arc<fancy_regex::budget::ExecutionBudget>>,
     ) -> anyhow::Result<std::collections::BTreeSet<u32>> {
+        // Tokenizers' synchronous API accepts no explicit local regex limit.
+        let _binding = budget.map(|budget| budget.enter());
         let encode = |text: &str| {
             tokenizer.encode_with_options(
                 text,
@@ -1334,9 +1331,8 @@ impl ResponseParser {
             matcher.is_some() || !spec.requires_request_capability(),
             "nonregular response parsing needs the Engine-issued request matcher; use Engine generation with TextResources instead of an unowned terminal parser"
         );
-        let _binding = matcher.as_ref().map(|matcher| matcher.enter());
         let start = match &matcher {
-            Some(matcher) => spec.generation_start_owned(prefix, matcher.budget())?,
+            Some(matcher) => spec.generation_start_owned(prefix, &matcher.budget())?,
             None => spec.generation_start(prefix),
         };
         let anchor_seen = start.is_some();
@@ -1422,7 +1418,7 @@ impl ResponseParser {
                         self.utf8_tail.bytes(),
                         self.pos,
                         final_chunk,
-                        matcher.budget(),
+                        &matcher.budget(),
                     )?,
                     None => boundary.scan_pending(
                         &self.buffer,
@@ -1759,7 +1755,7 @@ impl ResponseParser {
             let held = match &self.matcher {
                 Some(matcher) => {
                     boundary
-                        .scan_owned(&self.buffer, pending, self.pos, false, matcher.budget())?
+                        .scan_owned(&self.buffer, pending, self.pos, false, &matcher.budget())?
                         .hold_from
                         < self.buffer.len() + pending.len()
                 }
@@ -1887,7 +1883,6 @@ mod tests {
             owned_resources(20_000_000),
             &scope,
         )?;
-        let initial = plan.budget().snapshot().charged_work;
         let mut parser = ResponseParser::new(
             Some(plan.clone()),
             spec,
@@ -1910,7 +1905,6 @@ mod tests {
                 content: "終answer".into()
             }
         );
-        assert!(plan.budget().snapshot().charged_work > initial);
         assert_eq!(parser.finish()?, ChatText::default());
         for suffix in ["", "X"] {
             let spec = owned_nonregular_spec(r"</(tag)>\1\z");
@@ -1934,35 +1928,33 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn owned_response_work_refusal_restores_prior_prefix_and_same_scope_larger_request_retries()
-    -> anyhow::Result<()> {
+    fn local_regex_refusal_and_cancellation_do_not_poison_response_semantics() -> anyhow::Result<()>
+    {
         let scope = crate::ProcessorAllocationScope::standalone(8 * 1024 * 1024);
         let spec = owned_nonregular_spec(r"</(tag)>\1(?=終)");
-        let probe = crate::text_execution::PreparedTextExecution::prepare(
+        let low = crate::text_execution::PreparedTextExecution::prepare(
+            Some(spec.clone()),
+            None,
+            owned_resources(1),
+            &scope,
+        )?;
+        let denied = (|| -> anyhow::Result<_> {
+            let mut parser =
+                ResponseParser::new(Some(low), spec.clone(), "A<r>", PrefixOutput::Include, 1024)?;
+            parser.feed("hidden</tag>tag終answer")
+        })()
+        .unwrap_err();
+        assert!(crate::decoded_text_resource_limit(&denied), "{denied:#}");
+        let control = crate::GenerationControl::new();
+        let binding = crate::decoded_text_control::bind(Some(&control));
+        let plan = crate::text_execution::PreparedTextExecution::prepare(
             Some(spec.clone()),
             None,
             owned_resources(20_000_000),
             &scope,
         )?;
-        let mut observed = ResponseParser::new(
-            Some(probe.clone()),
-            spec.clone(),
-            "A<r>",
-            PrefixOutput::Include,
-            1024,
-        )?;
-        let body = "hidden</tag>tag終answer";
-        let expected = observed.feed(body)?;
-        let sufficient = probe.budget().snapshot().charged_work;
-        assert!(sufficient > 1);
-        let tight = crate::text_execution::PreparedTextExecution::prepare(
-            Some(spec.clone()),
-            None,
-            owned_resources(sufficient - 1),
-            &scope,
-        )?;
         let mut parser = ResponseParser::new(
-            Some(tight.clone()),
+            Some(plan),
             spec.clone(),
             "A<r>",
             PrefixOutput::Include,
@@ -1974,9 +1966,10 @@ mod tests {
             parser.current,
             parser.sent.clone(),
         );
-        let live = tight.budget().snapshot().reserved_live_bytes;
-        let error = parser.feed(body).unwrap_err();
-        assert!(crate::decoded_text_resource_limit(&error));
+        drop(binding);
+        control.cancel();
+        let error = parser.feed("hidden</tag>tag終answer").unwrap_err();
+        assert!(crate::decoded_text_control::classify(error).is::<crate::GenerationCancelled>());
         assert_eq!(
             (
                 parser.buffer.clone(),
@@ -1986,27 +1979,22 @@ mod tests {
             ),
             before
         );
-        assert_eq!(tight.budget().snapshot().reserved_live_bytes, live);
-        assert_eq!(tight.budget().snapshot().pending_backing_bytes, 0);
-        let larger = crate::text_execution::PreparedTextExecution::prepare(
+        let healthy = crate::text_execution::PreparedTextExecution::prepare(
             Some(spec.clone()),
             None,
-            owned_resources(sufficient * 4),
+            owned_resources(20_000_000),
             &scope,
         )?;
         let mut retry =
-            ResponseParser::new(Some(larger), spec, "A<r>", PrefixOutput::Include, 1024)?;
-        assert_eq!(retry.feed(body)?, expected);
-        assert_eq!(retry.finish()?, ChatText::default());
+            ResponseParser::new(Some(healthy), spec, "A<r>", PrefixOutput::Include, 1024)?;
         assert_eq!(
-            (
-                parser.buffer.clone(),
-                parser.pos,
-                parser.current,
-                parser.sent.clone()
-            ),
-            before
+            retry.feed("hidden</tag>tag終answer")?,
+            ChatText {
+                reasoning: "hidden".into(),
+                content: "終answer".into()
+            }
         );
+        assert_eq!(retry.finish()?, ChatText::default());
         Ok(())
     }
 

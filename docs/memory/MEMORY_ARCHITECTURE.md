@@ -46,6 +46,14 @@ development box is not evidence at all — identical configurations have ranged
 
 ## Current source contracts and cleanup boundary
 
+Resource limits follow [RULES.md §11](../../RULES.md#11-keep-resource-limits-proportional-to-their-purpose)
+and [Resource limits](../architecture/RESOURCE_LIMITS.md). Admission and major
+allocations use coarse capacity guardrails; ordinary views and small host
+objects do not require individual credits. Exact buffer geometry, actual backing
+ownership and asynchronous retirement remain correctness contracts. Allocator
+accounting and phase estimates cover their stated domains and do not establish
+a complete process RSS or CPU ceiling.
+
 The current built-in CUDA allocator is `CudaVmmAllocator`. Disabling dynamic
 KV/weight lending changes policy; it does not select the removed eager allocator.
 A caller can supply another mechanism through `CudaProviderConfig::memory`.

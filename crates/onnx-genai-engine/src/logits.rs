@@ -339,6 +339,7 @@ pub struct PreparedProcessorChain {
 /// Ordered chain of logit processors.
 struct ProcessorChainIdentity;
 pub struct ProcessorChain {
+    channel_delivery: crate::text_publication::ChannelDelivery,
     identity: std::sync::Arc<ProcessorChainIdentity>,
     vocabulary: Option<crate::pipeline::token_policy::SelectionVocabulary>,
     defined_token_ids: Option<onnx_genai_ort::TokenIdInventory>,
@@ -355,6 +356,17 @@ pub struct ProcessorChain {
 }
 
 impl ProcessorChain {
+    pub(crate) fn with_channel_delivery(
+        mut self,
+        delivery: crate::text_publication::ChannelDelivery,
+    ) -> Self {
+        self.channel_delivery = delivery;
+        self
+    }
+    pub(crate) fn channel_delivery(&self) -> crate::text_publication::ChannelDelivery {
+        self.channel_delivery
+    }
+
     pub(crate) fn with_sampling_vocabulary(
         mut self,
         vocabulary: Option<crate::pipeline::token_policy::SelectionVocabulary>,
@@ -400,17 +412,6 @@ impl ProcessorChain {
         &mut self,
         execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
     ) -> anyhow::Result<()> {
-        if let Some(execution) = &execution {
-            execution.validate_scope(&self.allocation_scope)?;
-        }
-        if let Some(actual) = &self.text_execution {
-            anyhow::ensure!(
-                execution
-                    .as_ref()
-                    .is_some_and(|next| std::sync::Arc::ptr_eq(actual, next)),
-                "processor chain already carries another request text authority; share its actual admitted owner instead of resetting/removing the budget"
-            );
-        }
         self.text_execution = execution;
         Ok(())
     }
@@ -441,6 +442,7 @@ impl ProcessorChain {
     }
     pub fn new(allocation_scope: ProcessorAllocationScope) -> Self {
         Self {
+            channel_delivery: Default::default(),
             identity: std::sync::Arc::new(ProcessorChainIdentity),
             vocabulary: None,
             defined_token_ids: None,

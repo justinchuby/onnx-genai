@@ -213,10 +213,6 @@ pub(crate) fn build_constraint(
     text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
 ) -> anyhow::Result<CompiledConstraint> {
     let text_execution = request_text_execution(text_execution, decoder.as_ref())?;
-    if let Some(owner) = &text_execution {
-        owner.validate_scope(scope)?;
-    }
-    let _execution = text_execution.as_ref().map(|owner| owner.enter());
     let vocabulary = vocabulary.map_or_else(
         || crate::pipeline::token_policy::SelectionVocabulary::for_tokenizer(tokenizer),
         Ok,
@@ -291,7 +287,7 @@ pub(crate) fn build_constraint(
     let grammar: Box<dyn crate::logits::Constraint> = match constraint {
         GenerateConstraint::Gbnf { grammar, .. } | GenerateConstraint::RawLark { grammar } => {
             let contract = if let Some(plan) = decoder.as_ref().and_then(|prepared| prepared.contextual()) {
-                crate::byte_stream::ByteStreamContract::resolve_raw_contextual(tokenizer, plan,scope)
+                crate::byte_stream::ByteStreamContract::resolve_raw_contextual(tokenizer, plan)
             } else {
                 crate::byte_stream::ByteStreamContract::resolve(tokenizer, crate::tokenization::SpecialTokenHandling::Preserve)
             }.context("resolve tokenizer.decoder byte contract for raw grammar")?.context("raw grammar requires a resolved lossless tokenizer.decoder byte contract; use a tokenizer with supported byte decoding instead of contextual decoded-token guesses")?.restrict_output_vocabulary(vocabulary)?;
@@ -343,7 +339,7 @@ pub(crate) fn build_constraint(
 
         GenerateConstraint::LazyJsonSchema { schema, activation } => {
             let contract = if let Some(plan) = decoder.as_ref().and_then(|prepared| prepared.contextual()) {
-                crate::byte_stream::ByteStreamContract::resolve_raw_contextual(tokenizer, plan,scope)
+                crate::byte_stream::ByteStreamContract::resolve_raw_contextual(tokenizer, plan)
             } else {
                 crate::byte_stream::ByteStreamContract::resolve(tokenizer, crate::tokenization::SpecialTokenHandling::Preserve)
             }.context("resolve tokenizer.decoder byte contract for lazy JSON")?

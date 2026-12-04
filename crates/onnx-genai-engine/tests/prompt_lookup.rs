@@ -15,6 +15,11 @@ fn deterministic_engine(
     Engine::from_dir_with_session_options(
         fixture,
         EngineConfig {
+            #[cfg(feature = "native-backend")]
+            decode_backend: onnx_genai_engine::EngineDecodeBackend::Native,
+            #[cfg(feature = "native-backend")]
+            native_device: Some(onnx_genai_engine::NativeDecodeDevice::Cpu),
+            #[cfg(not(feature = "native-backend"))]
             decode_backend: onnx_genai_engine::EngineDecodeBackend::Ort,
             speculative_mode,
             ..Default::default()
@@ -119,5 +124,41 @@ fn adaptive_p_feedback_survives_speculative_rejection_and_retry() -> anyhow::Res
         stats.accepted_tokens < stats.proposed_tokens,
         "fixture must reject a proposal: {stats:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn prompt_lookup_processed_target_and_model_logprobs_match_plain() -> anyhow::Result<()> {
+    let fixture = tiny_llm()?;
+    let mut plain = deterministic_engine(&fixture, SpeculativeMode::None)?;
+    let mut lookup = deterministic_engine(
+        &fixture,
+        SpeculativeMode::PromptLookup {
+            ngram: 1,
+            max_tokens: 4,
+        },
+    )?;
+    let mut request = greedy_request(GeneratePrompt::TokenIds(vec![4, 4, 4, 4]), 6);
+    request.options.top_logprobs = Some(3);
+    // The committed distribution, not raw argmax, controls both acceptance
+    // and the correction token. Repeated forced IDs guarantee a real draft.
+    request
+        .options
+        .logit_bias
+        .insert(4, onnx_genai_engine::logits::LogitBias::Add(1000.0));
+    let expected = plain.generate(request.clone())?;
+    let actual = lookup.generate(request.clone())?;
+    let stats = lookup.last_speculative_stats();
+    assert_eq!(actual.token_ids.as_slice(), [4, 4, 4, 4, 4, 4]);
+    assert_eq!(actual.token_ids, expected.token_ids);
+    assert_eq!(actual.logprobs, expected.logprobs);
+    assert_eq!(actual.finish_reason, expected.finish_reason);
+    assert!(
+        stats.proposed_tokens > 0 && stats.accepted_tokens > 0,
+        "{stats:?}"
+    );
+    let retry = lookup.generate(request)?;
+    assert_eq!(retry.token_ids, expected.token_ids);
+    assert_eq!(retry.logprobs, expected.logprobs);
     Ok(())
 }

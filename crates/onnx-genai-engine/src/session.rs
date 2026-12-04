@@ -47,6 +47,7 @@ pub(crate) struct ActiveGenerate {
     pub(crate) generated_tokens: Vec<TokenId>,
     pub(crate) generated_text: String,
     pub(crate) text_decoder: crate::tokenization::TokenTextDecoder,
+    pub(crate) publication: crate::text_publication::PublicationState,
     pub(crate) logprobs: Option<Vec<TokenLogprob>>,
     pub(crate) budget_cap: Option<GenerationBudgetCap>,
     pub(crate) step: usize,

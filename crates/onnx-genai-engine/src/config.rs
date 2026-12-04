@@ -1856,11 +1856,12 @@ pub struct GenerateOptions {
     /// None uses the existing eight-times-response workspace policy. Refusal
     /// is an unknown resource error, never a rejected grammar language branch.
     pub max_decoder_workspace_bytes: Option<usize>,
-    /// Maximum unique requested layouts borrowed from actual model-load Regex
-    /// programs, including cached profile storage. None uses 32 MiB independently
-    /// of final output length and mutable decoder working space.
+    /// Coarse compiled-size guard for each model regex program. None uses
+    /// 32 MiB; shared programs are not billed again for each request/view.
     pub max_decoder_program_bytes: Option<usize>,
-    /// Shared actual matcher instruction/byte-work allowance. None keeps 256 Mi units.
+    /// Native regex fuel per dangerous decoder/matcher operation. None keeps
+    /// 256 Mi units. This is not a whole-request CPU/fuel allowance; ordinary
+    /// tokens and unrelated parser/template work are not converted into it.
     pub max_decoder_work_units: Option<u64>,
     /// Declared response framing shared by grammar constraints and tool observation.
     pub response_projection: Option<crate::response_template::ResponseProjection>,
@@ -2506,7 +2507,7 @@ impl GenerateOptions {
             template, tokenizer, resources, scope,
         )?;
         if let Some(projection) = &mut self.response_projection {
-            projection.prepare_request(tokenizer, resources, scope, execution.clone())?;
+            projection.prepare_request(tokenizer, resources, execution.clone())?;
         }
         Ok(Some(execution))
     }
@@ -2555,7 +2556,7 @@ impl GenerateOptions {
         );
         anyhow::ensure!(
             self.max_decoder_work_units != Some(0),
-            "max_decoder_work_units must be positive when supplied; increase the shared matcher work allowance or leave the default"
+            "max_decoder_work_units must be positive when supplied; increase the local regex operation limit or leave the default"
         );
         anyhow::ensure!(
             self.max_decoder_workspace_bytes != Some(0),
@@ -3027,6 +3028,10 @@ pub struct GenerationBudgetCap {
 /// Final generation output.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerateResult {
+    /// Canonical declared channels, prepared inside the output transaction.
+    pub channels: Option<crate::ResponseChannels>,
+    /// Token-aligned declared channel deltas, read without matching again.
+    pub channel_fragments: crate::ChannelTextFragments,
     /// Measured decoder work, absent when the executor has no timing contract.
     pub timings: Option<GenerationTimings>,
     /// Detokenized generated text with retained Host/process allocation ownership.
@@ -3075,21 +3080,6 @@ struct TokenProbabilityValues {
     ids: crate::ProcessorArray<TokenId>,
     scores: crate::ProcessorArray<f32>,
     top_len: usize,
-    #[cfg(feature = "native-backend")]
-    output: Option<crate::output_transaction::OutputReadLease>,
-}
-#[cfg(feature = "native-backend")]
-impl Drop for TokenProbabilityValues {
-    fn drop(&mut self) {
-        if self
-            .output
-            .as_ref()
-            .is_some_and(crate::output_transaction::OutputReadLease::is_pending)
-        {
-            self.ids.require_backing_release();
-            self.scores.require_backing_release();
-        }
-    }
 }
 impl PartialEq for TokenProbabilityValues {
     fn eq(&self, other: &Self) -> bool {
@@ -3105,8 +3095,6 @@ impl PartialEq for TokenProbabilityValues {
 pub struct TokenLogprob {
     numeric: std::sync::Arc<TokenProbabilityValues>,
     pub(crate) prepared_top: Option<crate::canonical_decode_bound::PreparedAlternativeText>,
-    // The actual numeric Arc deallocates before its original metadata credit.
-    _metadata: Option<std::sync::Arc<crate::ProcessorExternalAdmission>>,
 }
 impl PartialEq for TokenLogprob {
     fn eq(&self, other: &Self) -> bool {
@@ -3195,34 +3183,13 @@ impl TokenLogprob {
             ids.len(),
             scores.len()
         );
-        let scope = ids.allocation_scope();
-        anyhow::ensure!(
-            scope.same_scope(scores.allocation_scope()),
-            "probability IDs and scores belong to different request processor scopes; prepare both numeric arrays through the same original output authority"
-        );
-        #[cfg(feature = "native-backend")]
-        let output = crate::output_transaction::current(scope)?;
-        #[cfg(feature = "native-backend")]
-        let metadata = if output.is_some() {
-            Some(std::sync::Arc::new(scope.reserve_external(
-            crate::shared_owner::arc_allocation_bytes::<TokenProbabilityValues>()?,
-            crate::ProcessorAllocationRole::Probabilities,
-        ).map_err(|error| error.context("admit actual probability record owner before publishing numeric candidates; release retained results or increase Host/process metadata headroom"))?))
-        } else {
-            None
-        };
-        #[cfg(not(feature = "native-backend"))]
-        let metadata = None;
         Ok(Self {
             numeric: std::sync::Arc::new(TokenProbabilityValues {
                 ids: ids.publish(),
                 scores: scores.publish(),
                 top_len,
-                #[cfg(feature = "native-backend")]
-                output,
             }),
             prepared_top: None,
-            _metadata: metadata,
         })
     }
     pub fn token_id(&self) -> TokenId {
@@ -3273,6 +3240,8 @@ pub struct GenerationTimings {
 /// Per-token streaming event shape for future callback/iterator APIs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerateToken {
+    /// Canonical incremental declared channels; None denotes plain raw text.
+    pub channels: Option<crate::ResponseChannels>,
     /// Cumulative measurements taken before external publication of this token.
     pub timings: Option<GenerationTimings>,
     /// Probability for this committed token, when requested.
@@ -3618,224 +3587,33 @@ mod processor_admission_tests {
     }
 }
 
-#[cfg(all(test, feature = "native-backend"))]
-mod probability_output_transaction_tests {
+#[cfg(test)]
+mod probability_output_ownership_tests {
     use super::*;
-    use crate::pipeline::{TurnTransaction, TurnTransactionId};
-    use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
-    use onnx_runtime_memory_api::{DeviceKey, Tier};
-    use onnx_runtime_memory_governor::{
-        LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
-    };
-    use std::sync::Arc;
-    const ROLE: ProcessorAllocationRole = ProcessorAllocationRole::Probabilities;
     #[test]
-    fn probability_factory_second_array_refusal_keeps_original_ids_and_both_ledgers()
-    -> anyhow::Result<()> {
-        let manager = ProcessMemoryManager::new()?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
-            DeviceKey::HOST,
-            0,
-            1 << 20,
-            0,
-        )));
-        let memory = onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone())?;
-        let scope = ProcessorAllocationScope::host(
-            books.clone(),
-            &manager,
-            crate::processor_memory::tests::allocator_in_memory(memory.clone()),
-        )?;
-        let mut old = scope.allocate::<u32>(1, ROLE)?;
-        old.as_mut_slice()[0] = 11;
-        let pointer = old.as_slice().as_ptr();
-        let original = manager
-            .snapshot()?
-            .allocations
-            .iter()
-            .map(|a| a.identity)
-            .collect::<Vec<_>>();
-        let pressure =
-            scope.reserve_external(books.available(Tier::Host).checked_sub(4).unwrap(), ROLE)?;
-        let governor = books.used(Tier::Host);
-        let process = manager.process_used(Tier::Host);
-        let identities = manager
-            .snapshot()?
-            .allocations
-            .iter()
-            .map(|a| a.identity)
-            .collect::<Vec<_>>();
-        let error = TokenLogprob::new(&scope, 7, -0.5, &[]).unwrap_err();
-        assert!(
-            error
-                .chain()
-                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>())
-        );
-        assert!(format!("{error:#}").contains("probability score array"));
-        assert_eq!(books.used(Tier::Host), governor);
-        assert_eq!(manager.process_used(Tier::Host), process);
-        assert_eq!(memory.retained_bytes(), 0);
-        assert_eq!(
-            manager
-                .snapshot()?
-                .allocations
-                .iter()
-                .map(|a| a.identity)
-                .collect::<Vec<_>>(),
-            identities
-        );
-        assert_eq!(old.as_slice(), [11]);
-        assert_eq!(old.as_slice().as_ptr(), pointer);
-        drop(pressure);
-        // Refusal before an aggregate record exists is still not published idle.
-        let retry = TokenLogprob::new(&scope, 7, -0.5, &[])?;
-        assert_eq!(retry.token_id(), 7);
-        assert_eq!(retry.logprob(), -0.5);
-        drop(retry);
-        assert!(memory.retained_bytes() >= 8);
-        memory.trim_idle(u64::MAX)?;
-        assert_eq!(books.used(Tier::Host), 4);
-        assert_eq!(manager.process_used(Tier::Host), 4);
-        assert_eq!(
-            manager
-                .snapshot()?
-                .allocations
-                .iter()
-                .map(|a| a.identity)
-                .collect::<Vec<_>>(),
-            original
-        );
+    fn probability_numeric_aliases_retain_values_after_original_drop() -> anyhow::Result<()> {
+        let scope = crate::ProcessorAllocationScope::standalone(4096);
+        let original = TokenLogprob::new(&scope, 7, -0.5, &[(9, -1.5)])?;
+        let alias = original.clone();
+        drop(original);
+        assert_eq!(alias.token_id(), 7);
+        assert_eq!(alias.logprob(), -0.5);
+        assert_eq!(alias.top().get(0), Some((9, -1.5)));
         Ok(())
     }
     #[test]
-    fn probability_numeric_aliases_follow_actual_turn_refusal_metadata_admission_and_commit()
+    fn probability_major_array_refusal_allows_healthy_retry_and_preserves_old_values()
     -> anyhow::Result<()> {
-        let manager = ProcessMemoryManager::new()?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
-            DeviceKey::HOST,
-            0,
-            1 << 20,
-            0,
-        )));
-        let memory = onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone())?;
-        let scope = ProcessorAllocationScope::host(
-            books.clone(),
-            &manager,
-            crate::processor_memory::tests::allocator_in_memory(memory.clone()),
-        )?;
-        let mut old = scope.allocate::<u32>(1, ROLE)?;
-        old.as_mut_slice()[0] = 11;
-        let pointer = old.as_slice().as_ptr();
-        let identities = manager
-            .snapshot()?
-            .allocations
-            .iter()
-            .map(|a| a.identity)
-            .collect::<Vec<_>>();
-        let baseline = || -> anyhow::Result<()> {
-            assert_eq!(old.as_slice(), [11]);
-            assert_eq!(old.as_slice().as_ptr(), pointer);
-            assert_eq!(books.used(Tier::Host), 4);
-            assert_eq!(manager.process_used(Tier::Host), 4);
-            assert_eq!(memory.retained_bytes(), 0);
-            assert_eq!(
-                manager
-                    .snapshot()?
-                    .allocations
-                    .iter()
-                    .map(|a| a.identity)
-                    .collect::<Vec<_>>(),
-                identities
-            );
-            Ok(())
-        };
-        for panic in [false, true] {
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<()> {
-                    let mut turn =
-                        TurnTransaction::admit_runtime_participant(TurnTransactionId(61));
-                    let _binding = turn.output_preparation().bind(&scope)?;
-                    let value = TokenLogprob::new(&scope, 7, -0.5, &[(9, -1.5)])?;
-                    let alias = value.clone();
-                    let address = value.numeric.ids.as_slice().as_ptr();
-                    drop(value);
-                    assert_eq!(alias.numeric.ids.as_slice().as_ptr(), address);
-                    assert_eq!(alias.top().get(0), Some((9, -1.5)));
-                    if panic {
-                        panic!("late scored-output refusal panic");
-                    }
-                    let requested = books.available(Tier::Host).checked_add(1).unwrap();
-                    let error = scope
-                        .reserve_external(requested, ROLE)
-                        .expect_err("real remaining Host capacity must reject the late allocation");
-                    assert!(
-                        error
-                            .chain()
-                            .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>())
-                    );
-                    Err(error.context("actual late scored-output materialization refused"))
-                }));
-            if panic {
-                assert!(result.is_err());
-            } else {
-                assert!(result.unwrap().is_err());
-            }
-            baseline()?;
-        }
-        {
-            let mut turn = TurnTransaction::admit_runtime_participant(TurnTransactionId(62));
-            let _binding = turn.output_preparation().bind(&scope)?;
-            let pressure = scope
-                .reserve_external(books.available(Tier::Host).checked_sub(16).unwrap(), ROLE)?;
-            let governor = books.used(Tier::Host);
-            let process = manager.process_used(Tier::Host);
-            let snapshot = manager
-                .snapshot()?
-                .allocations
-                .iter()
-                .map(|a| a.identity)
-                .collect::<Vec<_>>();
-            let error = TokenLogprob::new(&scope, 7, -0.5, &[(9, -1.5)]).unwrap_err();
-            assert!(format!("{error:#}").contains("probability record owner"));
-            assert_eq!(books.used(Tier::Host), governor);
-            assert_eq!(manager.process_used(Tier::Host), process);
-            assert_eq!(
-                manager
-                    .snapshot()?
-                    .allocations
-                    .iter()
-                    .map(|a| a.identity)
-                    .collect::<Vec<_>>(),
-                snapshot
-            );
-            assert_eq!(memory.retained_bytes(), 0);
-            drop(pressure);
-            let retry = TokenLogprob::new(&scope, 7, -0.5, &[(9, -1.5)])?;
-            assert_eq!(retry.top().get(0), Some((9, -1.5)));
-        }
-        baseline()?;
-        let mut turn = TurnTransaction::admit_runtime_participant(TurnTransactionId(63));
-        let binding = turn.output_preparation().bind(&scope)?;
-        let published = TokenLogprob::new(&scope, 7, -0.5, &[(9, -1.5)])?;
-        let alias = published.clone();
-        turn.commit_runtime_participant()?;
-        let governor = books.used(Tier::Host);
-        let process = manager.process_used(Tier::Host);
-        let error = TokenLogprob::new(&scope, 7, -0.5, &[]).unwrap_err();
-        assert!(format!("{error:#}").contains("already committed"));
-        assert_eq!(books.used(Tier::Host), governor);
-        assert_eq!(manager.process_used(Tier::Host), process);
-        assert_eq!(memory.retained_bytes(), 0);
-        drop(binding);
-        drop(turn);
-        drop(published);
-        assert_eq!(alias.top().get(0), Some((9, -1.5)));
-        drop(alias);
-        assert!(
-            memory.retained_bytes() >= 16,
-            "genuinely committed scores retain normal funded idle policy"
-        );
-        memory.trim_idle(u64::MAX)?;
-        baseline()?;
+        let scope = crate::ProcessorAllocationScope::standalone(64);
+        let old = TokenLogprob::new(&scope, 7, -0.5, &[])?;
+        let pressure = scope.reserve_external(52, crate::ProcessorAllocationRole::Probabilities)?;
+        assert!(TokenLogprob::new(&scope, 9, -1.0, &[]).is_err());
+        assert_eq!(old.token_id(), 7);
+        assert_eq!(old.logprob(), -0.5);
+        drop(pressure);
+        let retry = TokenLogprob::new(&scope, 9, -1.0, &[])?;
+        assert_eq!(retry.token_id(), 9);
+        assert_eq!(old.token_id(), 7);
         Ok(())
     }
 }

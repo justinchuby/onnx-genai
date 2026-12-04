@@ -671,9 +671,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
     /// Drive greedy speculative generation, streaming committed tokens to
     /// `callback` and accumulating verification diagnostics into `stats`.
     ///
-    /// The caller guarantees a greedy request with no processor chain and no
-    /// logprobs (see `native_speculation_plan` in `engine.rs`); that is the only
-    /// regime in which host-argmax acceptance reproduces greedy selection.
+    /// Admission selects deterministic verification. Prompt lookup uses the
+    /// canonical sequential processor/reporting path when needed; other modes
+    /// retain the raw-greedy proof required by their proposer/acceptance path.
     /// Drive greedy speculative generation through the package's loop
     /// re-authored as a proposal block.
     ///
@@ -685,9 +685,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
     /// the two are different *implementations* of one declared step, not two
     /// loops.
     ///
-    /// The caller guarantees a greedy request with no processor chain and no
-    /// logprobs (see `native_speculation_plan` in `engine.rs`); that is the only
-    /// regime in which host-argmax acceptance reproduces greedy selection.
+    /// Admission selects deterministic verification. Prompt lookup uses the
+    /// canonical sequential processor/reporting path when needed; other modes
+    /// retain the raw-greedy proof required by their proposer/acceptance path.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn generate(
         self,
@@ -931,6 +931,54 @@ impl<'a> NativeSpeculativeDriver<'a> {
         Ok(())
     }
 
+    /// Select a prompt-lookup target from its actual canonical row. Each call
+    /// commits feedback exactly once for the token that will be emitted; no
+    /// processor or RNG is advanced along an unaccepted proposal suffix.
+    fn select_target_token(
+        &self,
+        logits: &mut crate::logits_batch::LogitsRow,
+        state: &mut DecodeLoopState,
+        prompt_tokens: &[TokenId],
+        options: &GenerateOptions,
+        chain: &ProcessorChain,
+    ) -> anyhow::Result<TokenId> {
+        if !matches!(&self.execution.proposer, NativeProposer::PromptLookup(_)) {
+            return Ok(sample_greedy(logits));
+        }
+        let context = if chain.is_empty() {
+            crate::ProcessorContext::default()
+        } else {
+            crate::ProcessorContext {
+                prompt_tokens,
+                generated_tokens: &state.generated_tokens,
+                generated_text: &state.generated_text,
+                step: state.step,
+            }
+        };
+        let probabilities = crate::decode_loop::ProbabilitySnapshot::capture(
+            options,
+            logits,
+            &state.allocation_scope,
+            chain.defined_token_ids(),
+        )?;
+        // Match plain selection ordering: admit all processors and a writable
+        // row before consuming the RNG/feedback or mutating any processor.
+        let mut prepared = chain.prepare(logits.len(), &context)?;
+        let writable = logits.try_mut()?;
+        let token = crate::processors::select_next_token_prepared(
+            writable,
+            &context,
+            options,
+            chain,
+            state.rng.value_for(options),
+            &mut prepared,
+        )?;
+        if let (Some(probabilities), Some(records)) = (probabilities, state.logprobs.as_mut()) {
+            records.push(probabilities.for_token(logits, token)?);
+        }
+        Ok(token)
+    }
+
     /// No unselected token enters the target. After each accepted token the
     /// next real one-token forward supplies the next comparison. The final
     /// selected token stays pending, including full accept and stop/max paths.
@@ -996,7 +1044,8 @@ impl<'a> NativeSpeculativeDriver<'a> {
         let mut matched = 0;
         let mut terminal = None;
         for (index, &candidate) in draft.iter().enumerate() {
-            let token = sample_greedy(&logits);
+            let token =
+                self.select_target_token(&mut logits, state, prompt_tokens, options, chain)?;
             let accepted = token == candidate;
             if accepted {
                 matched += 1;
@@ -1187,7 +1236,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         } else {
             crate::execution_metrics::ExecutionClass::Speculative
         });
-        let base_logits = self
+        let mut base_logits = self
             .session
             .decode(pending, past)?
             .pop()
@@ -1479,7 +1528,8 @@ impl<'a> NativeSpeculativeDriver<'a> {
         if draft.is_empty() {
             // No proposal: fall back to a single plain greedy step. Worst case
             // is "no regression", never a slowdown (design §10).
-            let token = sample_greedy(&base_logits);
+            let token =
+                self.select_target_token(&mut base_logits, state, prompt_tokens, options, chain)?;
             state.clock.resume_work();
             if let Some(reason) = commit_selected_token(
                 crate::decode_loop::SelectionObservation::Immediate,
@@ -1509,7 +1559,13 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // Independent graph state has no generic prefix projection. Keep
         // exact one-token target verification even when the target permits a
         // faster prefix-equivalent batch; existing proposers keep that path.
-        if independent.is_some() || !self.session.batch_verification_is_admitted()? {
+        let canonical_prompt_lookup =
+            matches!(&self.execution.proposer, NativeProposer::PromptLookup(_))
+                && (!chain.supports_raw_greedy_speculation() || options.top_logprobs.is_some());
+        if independent.is_some()
+            || canonical_prompt_lookup
+            || !self.session.batch_verification_is_admitted()?
+        {
             return self.verify_sequential(draft, base_logits, block, independent);
         }
         stats.verification_steps += 1;

@@ -394,7 +394,6 @@ pub(crate) trait GenerationCore: WorkflowNodeHost {
     /// Prompt tokens served from an already-populated cache.
     fn prefix_cache_hit_len(&self) -> usize;
     /// Per-token logprobs, when the request asked for them.
-    fn logprobs(&self) -> Option<Vec<crate::config::TokenLogprob>>;
     fn has_probability_reporting(&self) -> bool;
     fn publication_preparation(
         &self,
@@ -624,6 +623,10 @@ fn bool_row(value: bool) -> anyhow::Result<Value> {
 }
 
 impl<B: DecodeLoopBackend + ?Sized> WorkflowNodeHost for GenerationNodeHost<'_, '_, B> {
+    fn logprobs(&self) -> Option<Vec<crate::config::TokenLogprob>> {
+        self.state.logprobs.clone()
+    }
+
     fn generation_execution_coverage(&self) -> super::workflow::GenerationExecutionCoverage {
         super::workflow::GenerationExecutionCoverage::ExecutionSide
     }
@@ -733,9 +736,6 @@ impl<B: DecodeLoopBackend + ?Sized> GenerationCore for GenerationNodeHost<'_, '_
         self.state.prefix_cache_hit_len
     }
 
-    fn logprobs(&self) -> Option<Vec<crate::config::TokenLogprob>> {
-        self.state.logprobs.clone()
-    }
     fn has_probability_reporting(&self) -> bool {
         self.state.logprobs.is_some()
     }
@@ -1213,6 +1213,8 @@ pub(crate) fn run_declared_generation(
     let prepare_probability_text = core
         .as_deref()
         .is_some_and(GenerationCore::has_probability_reporting);
+    let publication_options = request.request.options.clone();
+    let project_channels = publication_options.response_projection.is_some();
     let mut plan = WorkflowExecutionPlan::new_hosted(runtime, request, hosted)?;
     plan.ensure_single_stream_generation()?;
     let output_name = runtime
@@ -1225,6 +1227,9 @@ pub(crate) fn run_declared_generation(
     let mut prepared_token_ids = None;
     let mut prepared_text = None;
     let mut prepared_fragments = None;
+    let mut prepared_channels = None;
+    let mut prepared_channel_fragments = crate::ChannelTextFragments::default();
+    let mut prepared_logprobs = None;
     let replay_callbacks =
         callback.is_some() && !core.as_deref().is_some_and(GenerationCore::streams_tokens);
     let (outputs, host_stop_reason) = {
@@ -1255,8 +1260,7 @@ pub(crate) fn run_declared_generation(
         };
         let (values, row_outputs) = plan.execute_retained_with_host_before_commit(
             &mut host,
-            |values, row_outputs, _ended_by_predicate, host, output| {
-                let output_binding = output.bind(&scope)?;
+            |values, row_outputs, _ended_by_predicate, host| {
                 let tokens = prepare_generation_token_output(runtime, values, row_outputs, &scope)?;
                 if let Some(host) = host {
                     host.validate_generation_tokens(output_name, &tokens)?;
@@ -1283,7 +1287,7 @@ pub(crate) fn run_declared_generation(
                     },
                     None => crate::Utf8Text::empty(),
                 });
-                if replay_callbacks || prepare_probability_text {
+                if replay_callbacks || prepare_probability_text || project_channels {
                     prepared_fragments = Some(crate::canonical_decode_bound::fragments(
                         tokenizer,
                         tokens.clone(),
@@ -1294,8 +1298,17 @@ pub(crate) fn run_declared_generation(
                         },
                     )?);
                 }
+                let records=host.and_then(WorkflowNodeHost::logprobs);
+                anyhow::ensure!(!prepare_probability_text || records.is_some(),"probability reporting lost its request's numeric records before semantic commit; retain the actual selection host");
+                prepared_logprobs=records.map(|entries|crate::GenerationLogprobs::prepare(entries,prepared_fragments.clone().unwrap_or_default(),&tokens)).transpose()?;
+                if project_channels {
+                    (prepared_channels,prepared_channel_fragments)=crate::text_publication::project_result(
+                        &publication_options,tokens.len(),
+                        prepared_fragments.as_ref().context("declared response requires admitted token-aligned raw fragments before commit")?,
+                        prepared_text.as_ref().context("declared response requires admitted canonical raw text before commit")?.as_str(),&scope)?;
+                }
                 prepared_token_ids = Some(tokens);
-                Ok(Some(output_binding))
+                Ok(())
             },
         )?;
         let host_stop_reason = match host.as_deref().map(WorkflowNodeHost::loop_host_outcome) {
@@ -1345,17 +1358,7 @@ pub(crate) fn run_declared_generation(
 
     // A core that scored each token already delivered it. Replaying the stream
     // here would double every token a server streamed.
-    let logprobs = core
-        .as_deref()
-        .and_then(GenerationCore::logprobs)
-        .map(|entries| {
-            crate::GenerationLogprobs::prepare(
-                entries,
-                prepared_fragments.clone().unwrap_or_default(),
-                &token_ids,
-            )
-        })
-        .transpose()?;
+    let logprobs = prepared_logprobs;
     let already_streamed = core.as_deref().is_some_and(GenerationCore::streams_tokens);
     if let (Some(callback), false) = (callback.as_mut(), already_streamed) {
         let pieces=prepared_fragments.as_ref().context("generation callback replay was not prepared before semantic commit; stage fragment owners in the retained-turn precommit boundary")?;
@@ -1363,6 +1366,7 @@ pub(crate) fn run_declared_generation(
             token_ids.iter().copied().zip(pieces.iter()).enumerate()
         {
             callback(crate::config::GenerateToken {
+                channels: prepared_channel_fragments.get(index).cloned(),
                 timings: None,
                 logprob: logprobs
                     .as_ref()
@@ -1382,6 +1386,8 @@ pub(crate) fn run_declared_generation(
     }
 
     Ok(GenerateResult {
+        channels: prepared_channels,
+        channel_fragments: prepared_channel_fragments,
         timings: core.as_deref().and_then(GenerationCore::timings),
         retained_cache_tokens: 0,
         text_fragments: prepared_fragments.unwrap_or_default(),

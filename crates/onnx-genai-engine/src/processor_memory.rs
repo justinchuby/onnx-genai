@@ -468,13 +468,6 @@ pub(crate) struct PendingProcessorArray<T: ProcessorElement> {
     array: Option<ProcessorArray<T>>,
 }
 impl<T: ProcessorElement> PendingProcessorArray<T> {
-    pub(crate) fn allocation_scope(&self) -> &ProcessorAllocationScope {
-        &self
-            .array
-            .as_ref()
-            .expect("pending processor array is owned")
-            .scope
-    }
     pub(crate) fn new(array: ProcessorArray<T>) -> Self {
         Self { array: Some(array) }
     }
@@ -500,15 +493,6 @@ impl<T: ProcessorElement> PendingProcessorArray<T> {
         self.array
             .take()
             .expect("pending processor array publishes once")
-    }
-}
-impl fancy_regex::budget::ExternalArray for PendingProcessorArray<usize> {
-    type Element = usize;
-    fn as_slice(&self) -> &[usize] {
-        PendingProcessorArray::as_slice(self)
-    }
-    fn as_mut_slice(&mut self) -> &mut [usize] {
-        PendingProcessorArray::as_mut_slice(self)
     }
 }
 

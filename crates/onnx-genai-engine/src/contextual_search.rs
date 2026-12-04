@@ -351,84 +351,37 @@ mod tests {
         assert_eq!(scope.memory_governor().used(Tier::Host), 0);
     }
     #[test]
-    fn shared_operation_backing_counts_once_and_last_owner_release_enables_growth_retry() {
-        struct Shared {
-            bytes: Vec<u8>,
-            _owner: fancy_regex::budget::BackingReservation,
-        }
+    fn shared_rows_keep_original_payload_after_source_alias_drops() {
         struct SharedRow {
             value: u32,
-            shared: Arc<Shared>,
-            _payload: ProcessorExternalAdmission,
+            shared: Arc<Vec<u8>>,
         }
         impl RetainedRow for SharedRow {
             fn retained_payload_bytes(&self) -> u64 {
-                self._payload.bytes()
+                0
             }
         }
         let scope = ProcessorAllocationScope::standalone(1024 * 1024);
-        let budget = ExecutionBudget::owned(
-            1_000_000_000,
-            1_000_000_000,
-            1024,
-            Arc::new(|| false),
-            crate::regex_memory::authority(&scope),
-        );
-        let shared = |byte| {
-            let owner = budget.reserve_backing(64).unwrap();
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(64).unwrap();
-            assert_eq!(bytes.capacity(), 64);
-            bytes.resize(64, byte);
-            Arc::new(Shared {
-                bytes,
-                _owner: owner,
-            })
-        };
-        let payload = shared(b'a');
-        let blocker = shared(b'b');
-        assert_eq!(budget.snapshot().reserved_live_bytes, 128);
-        let cap = OwnedIndexArena::<SharedRow>::backing_bytes(16).unwrap() + 64;
-        let mut arena = OwnedIndexArena::<SharedRow>::new(&scope, cap);
-        let row = |value| SharedRow {
-            value,
-            shared: payload.clone(),
-            _payload: scope
-                .reserve_external(0, ProcessorAllocationRole::Scratch)
-                .unwrap(),
-        };
-        for value in 0..8 {
-            arena.push_unique(0, row(value), &budget).unwrap();
+        let budget = ExecutionBudget::precompiled(1_000_000, 1024 * 1024, Arc::new(|| false));
+        let payload = Arc::new(vec![b'a'; 64]);
+        let mut arena = OwnedIndexArena::<SharedRow>::new(&scope, 1024 * 1024);
+        for value in 0..9 {
+            arena
+                .push_unique(
+                    0,
+                    SharedRow {
+                        value,
+                        shared: payload.clone(),
+                    },
+                    &budget,
+                )
+                .unwrap();
         }
-        let before = scope.memory_governor().used(Tier::Host);
-        let error = arena.push_unique(0, row(8), &budget).unwrap_err();
-        assert!(
-            error.downcast_ref::<SearchResourceExceeded>().is_some(),
-            "{error:#}"
-        );
-        assert_eq!(arena.len(), 8);
-        assert_eq!(scope.memory_governor().used(Tier::Host), before);
-        assert_eq!(
-            budget.snapshot().reserved_live_bytes,
-            128,
-            "nine references must not manufacture nine physical payload owners"
-        );
-        drop(blocker);
-        assert_eq!(budget.snapshot().reserved_live_bytes, 64);
-        arena.push_unique(0, row(8), &budget).unwrap();
+        drop(payload);
         let index = arena
             .find(0, |row| Ok(row.value == 8), &budget)
             .unwrap()
             .unwrap();
-        assert_eq!(arena.get(index).unwrap().shared.bytes, [b'a'; 64]);
-        drop(payload);
-        assert_eq!(
-            budget.snapshot().reserved_live_bytes,
-            64,
-            "rows must keep the original shared payload alive"
-        );
-        drop(arena);
-        assert_eq!(budget.snapshot().reserved_live_bytes, 0);
-        assert_eq!(scope.memory_governor().used(Tier::Host), 0);
+        assert_eq!(arena.get(index).unwrap().shared.as_slice(), &[b'a'; 64]);
     }
 }

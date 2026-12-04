@@ -148,7 +148,6 @@ pub struct StagedOutputCheckpoint {
 pub struct ToolCallStagedOutputObserver {
     protocol: ToolProtocol,
     policy: ToolCallPolicy,
-    text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
     argument_cursors: Option<std::sync::Arc<crate::tool_catalog::PreparedToolArgumentCatalog>>,
     tokens: Vec<TokenId>,
     text: String,
@@ -172,7 +171,6 @@ impl ToolCallStagedOutputObserver {
         Self {
             protocol,
             policy,
-            text_execution: None,
             argument_cursors: None,
             tokens: Vec::new(),
             text: String::new(),
@@ -198,7 +196,6 @@ impl ToolCallStagedOutputObserver {
             catalog.validate_requirement(&self.policy)?;
             self.argument_cursors = Some(catalog);
         }
-        self.text_execution = execution.cloned();
         Ok(self)
     }
 
@@ -229,7 +226,6 @@ impl ToolCallStagedOutputObserver {
         projection: crate::response_template::ResponseProjection,
         tokenizer: Option<&Tokenizer>,
     ) -> Result<Self, StagedOutputObservationError> {
-        let _execution = self.text_execution.as_ref().map(|owner| owner.enter());
         self.require_parameter_admission()?;
         if !self.raw.is_empty()
             || !self.tokens.is_empty()
@@ -358,7 +354,6 @@ impl ToolCallStagedOutputObserver {
         &mut self,
         chunk: &str,
     ) -> Result<StagedOutputObservation, StagedOutputObservationError> {
-        let _execution = self.text_execution.as_ref().map(|owner| owner.enter());
         self.require_parameter_admission()?;
         if self.projection.is_some() && matches!(self.input, ProjectedInput::Tokens) {
             return Err(self.projection_error(anyhow::anyhow!("cannot mix text and token observation in one projected turn; use one input representation")));
@@ -387,7 +382,6 @@ impl ToolCallStagedOutputObserver {
         tokenizer: &Tokenizer,
         tokens: &[TokenId],
     ) -> Result<StagedOutputObservation, StagedOutputObservationError> {
-        let _execution = self.text_execution.as_ref().map(|owner| owner.enter());
         self.require_parameter_admission()?;
         if self.projection.is_some() && matches!(self.input, ProjectedInput::Text) {
             return Err(self.projection_error(anyhow::anyhow!("cannot mix text and token observation in one projected turn; use one input representation")));
@@ -419,7 +413,6 @@ impl ToolCallStagedOutputObserver {
         &mut self,
         boundary: &'static str,
     ) -> Result<StagedOutputObservation, StagedOutputObservationError> {
-        let _execution = self.text_execution.as_ref().map(|owner| owner.enter());
         self.require_parameter_admission()?;
         if matches!(self.input, ProjectedInput::Tokens) && self.projection.is_some() {
             self.raw = self
@@ -705,7 +698,7 @@ mod tests {
             resources,
             &scope,
         )?;
-        projection.prepare_request(tokenizer, resources, &scope, execution.clone())?;
+        projection.prepare_request(tokenizer, resources, execution.clone())?;
         Ok((projection, execution))
     }
 

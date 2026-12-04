@@ -71,7 +71,6 @@ struct RealtimeGrammar {
     endings: Vec<u32>,
     text_ended: bool,
     _decoder_workspace: Option<crate::ProcessorExternalAdmission>,
-    text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
 }
 enum RealtimeConstraint {
     Logical(Box<crate::response_constraint::ContentConstraint>),
@@ -83,7 +82,6 @@ struct PreparedRealtimeFinish {
 }
 impl RealtimeGrammar {
     fn mask(&self) -> anyhow::Result<RealtimeMask> {
-        let _execution = self.text_execution.as_ref().map(|owner| owner.enter());
         if self.text_ended {
             return self.terminal_mask.try_clone();
         }
@@ -136,7 +134,6 @@ impl RealtimeGrammar {
         RealtimeMask::finish(allowed, bytes)
     }
     fn prepare_finish(&self) -> anyhow::Result<PreparedRealtimeFinish> {
-        let _execution = self.text_execution.as_ref().map(|owner| owner.enter());
         use crate::logits::Constraint as _;
         let context = self.history.view(&[], self.history.tokens().len());
         match &self.constraint {
@@ -157,7 +154,6 @@ impl RealtimeGrammar {
         }
     }
     fn finish_prepared(&self, prepared: &mut PreparedRealtimeFinish) -> anyhow::Result<bool> {
-        let _execution = self.text_execution.as_ref().map(|owner| owner.enter());
         if self.text_ended {
             return Ok(true);
         }
@@ -335,7 +331,6 @@ impl RealtimeSession<'_> {
                     .prepare_tool_catalog(&options, &crate::ToolCallPolicy::Disabled)
                     .map_err(crate::ProcessorConfigurationError::classify)?;
             }
-            let _execution = text_execution.as_ref().map(|owner| owner.enter());
             let decoder = crate::publication_decoder::PreparedPublicationDecoder::prepare(
                 tokenizer,
                 &options,
@@ -449,7 +444,6 @@ impl RealtimeSession<'_> {
                 allocation_scope: allocation_scope.clone(),
                 terminal_mask,
                 _decoder_workspace: decoder_workspace,
-                text_execution: text_execution.clone(),
                 constraint,
                 history: crate::processor_history::ProcessorHistory::new(
                     allocation_scope,
@@ -482,11 +476,6 @@ impl RealtimeSession<'_> {
         budget: RealtimeTokenBudget,
         control: crate::GenerationControl,
     ) -> anyhow::Result<RealtimeOutput> {
-        let _execution = self
-            .grammar
-            .as_ref()
-            .and_then(|grammar| grammar.text_execution.as_ref())
-            .map(|owner| owner.enter());
         let (operation, audio, tokens) = match input {
             RealtimeInput::Audio(audio) => {
                 ensure!(

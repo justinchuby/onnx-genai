@@ -1638,7 +1638,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
         &mut self,
         host: &mut Option<&mut dyn WorkflowNodeHost>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
-        self.execute_retained_with_host_before_commit(host, |_, _, _, _, _| Ok(None))
+        self.execute_retained_with_host_before_commit(host, |_, _, _, _| Ok(()))
     }
 
     /// Execute a pass and run its fallible consumer validation while its
@@ -1653,9 +1653,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             &BTreeMap<String, Vec<String>>,
             bool,
             Option<&dyn WorkflowNodeHost>,
-            super::turn_transaction::TurnOutputPreparation<'_>,
-        )
-            -> anyhow::Result<Option<super::turn_transaction::TurnOutputBinding>>,
+        ) -> anyhow::Result<()>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
         let control = self.generation_control.clone();
         let _decoded_text_control = crate::decoded_text_control::bind(control.as_ref());
@@ -1678,9 +1676,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             &BTreeMap<String, Vec<String>>,
             bool,
             Option<&dyn WorkflowNodeHost>,
-            super::turn_transaction::TurnOutputPreparation<'_>,
-        )
-            -> anyhow::Result<Option<super::turn_transaction::TurnOutputBinding>>,
+        ) -> anyhow::Result<()>,
     ) -> anyhow::Result<(PipelineTensors, BTreeMap<String, Vec<String>>)> {
         #[cfg(not(feature = "native-backend"))]
         {
@@ -1711,9 +1707,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             &BTreeMap<String, Vec<String>>,
             bool,
             Option<&dyn WorkflowNodeHost>,
-            super::turn_transaction::TurnOutputPreparation<'_>,
-        )
-            -> anyhow::Result<Option<super::turn_transaction::TurnOutputBinding>>,
+        ) -> anyhow::Result<()>,
         #[cfg(feature = "native-backend")] component_turn: &mut Option<
             super::native_component::ComponentTurn<'a>,
         >,
@@ -2057,12 +2051,11 @@ impl<'a> WorkflowExecutionPlan<'a> {
                     engine.materialize_workflow_value(&mut values, &name)?;
                 }
             }
-            let _output_binding = before_commit(
+            before_commit(
                 &values,
                 &pass.telemetry.row_outputs,
                 pass.telemetry.loop_ended_by_predicate,
                 host.as_deref(),
-                transaction.output_preparation(),
             )?;
             if let Some(host) = host.as_deref_mut() {
                 host.before_turn_commit(&transaction)?;
@@ -2335,6 +2328,11 @@ pub(crate) enum GenerationExecutionCoverage {
 /// host that owned the loop instead would be a second runtime, which is exactly
 /// what this replaces.
 pub(crate) trait WorkflowNodeHost {
+    /// Read the actual selection records while its semantic turn is still open.
+    fn logprobs(&self) -> Option<Vec<crate::TokenLogprob>> {
+        None
+    }
+
     /// Contracts this host implements.
     ///
     /// Declared rather than discovered so the interpreter can hand a node to
@@ -2451,6 +2449,10 @@ struct ControlledWorkflowHost<'a, 'b> {
 }
 
 impl WorkflowNodeHost for ControlledWorkflowHost<'_, '_> {
+    fn logprobs(&self) -> Option<Vec<crate::TokenLogprob>> {
+        self.inner.as_deref().and_then(WorkflowNodeHost::logprobs)
+    }
+
     fn generation_execution_coverage(&self) -> GenerationExecutionCoverage {
         self.inner.as_deref().map_or(
             GenerationExecutionCoverage::Unknown,

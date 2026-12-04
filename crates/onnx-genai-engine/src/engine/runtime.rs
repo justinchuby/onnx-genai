@@ -104,6 +104,17 @@ impl CommitOnlyTokenStager {
         Ok(())
     }
 
+    /// Finish all fallible validation before changing any staged event. The
+    /// complete table is built while the Native turn can still abort.
+    fn prepare_channels(&mut self, result: &GenerateResult) -> anyhow::Result<()> {
+        self.validate(result)?;
+        crate::text_publication::validate_channel_fragments(result)?;
+        for (index, token) in self.tokens.iter_mut().enumerate() {
+            token.channels = result.channel_fragments.get(index).cloned();
+        }
+        Ok(())
+    }
+
     /// Deliver a committed, immutable journal in original token order.
     ///
     /// A receiver failure here is a post-commit delivery failure, matching the
@@ -265,6 +276,7 @@ impl DecoderTurnParticipant {
             .enumerate()
         {
             callback(crate::config::GenerateToken {
+                channels: result.channel_fragments.get(index).cloned(),
                 timings: token_timings.get(index).and_then(|(_, sample)| *sample),
                 logprob: result
                     .logprobs
@@ -1592,12 +1604,14 @@ impl Engine {
             anyhow::bail!("prompt must contain at least one token");
         }
         options.max_context = self.max_context_for_request(&options);
-        let chain = self.build_governed_processor_chain(
-            &mut options,
-            false,
-            crate::text_execution::TextExecutionDemand::IfProjected,
-            &tool_call_policy,
-        )?;
+        let chain = self
+            .build_governed_processor_chain(
+                &mut options,
+                false,
+                crate::text_execution::TextExecutionDemand::IfProjected,
+                &tool_call_policy,
+            )?
+            .with_channel_delivery(crate::text_publication::ChannelDelivery::CommitOnly);
         let mut tool_observer =
             self.tool_call_observer(&tool_call_policy, &options, chain.text_execution())?;
         // Speculation is an optimization. Until its accepted-token callback can
@@ -1644,7 +1658,7 @@ impl Engine {
         options.max_new_tokens = scheduled.max_tokens;
         let mut staged_output =
             CommitOnlyTokenStager::new(native_output_stage_limit(options.max_new_tokens));
-        let mut turn = match NativeDecoderTurnParticipant::admit(
+        let turn = match NativeDecoderTurnParticipant::admit(
             self,
             NativeSessionTarget::CachedRequest(scheduler_session_id),
             &prompt_tokens,
@@ -1655,20 +1669,7 @@ impl Engine {
                 return Err(error);
             }
         };
-        let output_binding = match turn
-            .turn
-            .output_preparation()
-            .bind(chain.allocation_scope())
-        {
-            Ok(binding) => binding,
-            Err(error) => {
-                self.scheduler.complete(scheduler_session_id);
-                return match turn.abort(self, crate::pipeline::TurnAbortReason::ExecutionFailure) {
-                    Ok(_) => Err(error),
-                    Err(rollback) => Err(error.context(format!("output publication admission refused and Native baseline restoration failed: {rollback:#}; reload this worker"))),
-                };
-            }
-        };
+
         // The prior cache remains active through read-only admission. Detach
         // only when this cold participant is about to replace physical state.
         self.native_active_session = None;
@@ -1841,7 +1842,7 @@ impl Engine {
         // Runtime quota/publication errors retain their actionable cause.
         let result = result.and_then(|mut result| {
             result.budget_cap = budget_cap;
-            staged_output.validate(&result)?;
+            staged_output.prepare_channels(&result)?;
             if let Some(control) = control {
                 control.require_commit()?;
             }
@@ -1906,7 +1907,6 @@ impl Engine {
                 }
             }
         };
-        drop(output_binding);
         self.scheduler.complete(scheduler_session_id);
         result.and_then(|result| {
             staged_output.flush(callback)?;
@@ -3274,12 +3274,14 @@ impl Engine {
         }
 
         let max_context = self.max_context_for_request(&options);
-        let chain = self.build_governed_processor_chain(
-            &mut options,
-            custom_sampler.is_some(),
-            crate::text_execution::TextExecutionDemand::IfProjected,
-            &tool_call_policy,
-        )?;
+        let chain = self
+            .build_governed_processor_chain(
+                &mut options,
+                custom_sampler.is_some(),
+                crate::text_execution::TextExecutionDemand::IfProjected,
+                &tool_call_policy,
+            )?
+            .with_channel_delivery(crate::text_publication::ChannelDelivery::CommitOnly);
         let mut tool_observer =
             self.tool_call_observer(&tool_call_policy, &options, chain.text_execution())?;
 
@@ -3356,6 +3358,7 @@ impl Engine {
                     generated_tokens: &mut loop_state.generated_tokens,
                     generated_text: &mut loop_state.generated_text,
                     text_decoder: &mut loop_state.text_decoder,
+                    publication: &mut loop_state.publication,
                     generated_logprobs: &mut loop_state.logprobs,
                     rng: &mut loop_state.rng,
                     callback: None,
@@ -3425,6 +3428,9 @@ impl Engine {
             Ok(result)
         });
         let result = result.and_then(|result| {
+            // This public path delivers only after the outer decoder turn
+            // commits, including requests with a timing-only inner callback.
+            crate::text_publication::validate_channel_fragments(&result)?;
             let fragments = callback
                 .as_ref()
                 .map(|_| {
@@ -4602,6 +4608,7 @@ impl Engine {
             generated_tokens: loop_state.generated_tokens,
             generated_text: loop_state.generated_text,
             text_decoder: loop_state.text_decoder,
+            publication: loop_state.publication,
             logprobs: loop_state.logprobs,
             budget_cap: None,
             step: loop_state.step,
@@ -4620,6 +4627,7 @@ impl Engine {
             generated_tokens: std::mem::take(&mut active.generated_tokens),
             generated_text: std::mem::take(&mut active.generated_text),
             text_decoder: std::mem::take(&mut active.text_decoder),
+            publication: std::mem::take(&mut active.publication),
             logprobs: active.logprobs.take(),
             step: active.step,
             prefix_cache_hit_len: active.prefix_cache_hit_len,
@@ -4712,6 +4720,7 @@ impl Engine {
         active.generated_tokens = loop_state.generated_tokens;
         active.generated_text = loop_state.generated_text;
         active.text_decoder = loop_state.text_decoder;
+        active.publication = loop_state.publication;
         active.logprobs = loop_state.logprobs;
         active.step = loop_state.step;
         active.rng = loop_state.rng;
@@ -5539,12 +5548,14 @@ impl Engine {
             anyhow::bail!("prompt must contain at least one token");
         }
         options.max_context = self.max_context_for_request(&options);
-        let chain = self.build_governed_processor_chain(
-            &mut options,
-            false,
-            crate::text_execution::TextExecutionDemand::IfProjected,
-            &tool_call_policy,
-        )?;
+        let chain = self
+            .build_governed_processor_chain(
+                &mut options,
+                false,
+                crate::text_execution::TextExecutionDemand::IfProjected,
+                &tool_call_policy,
+            )?
+            .with_channel_delivery(crate::text_publication::ChannelDelivery::CommitOnly);
         let mut tool_observer =
             self.tool_call_observer(&tool_call_policy, &options, chain.text_execution())?;
         let speculation = tool_observer
@@ -5596,27 +5607,14 @@ impl Engine {
         options.max_new_tokens = scheduled.max_tokens;
         let mut staged_output =
             CommitOnlyTokenStager::new(native_output_stage_limit(options.max_new_tokens));
-        let mut turn = match NativeDecoderTurnParticipant::admit(self, target, &prompt_tokens) {
+        let turn = match NativeDecoderTurnParticipant::admit(self, target, &prompt_tokens) {
             Ok(turn) => turn,
             Err(error) => {
                 self.scheduler.complete(session_id);
                 return Err(error);
             }
         };
-        let output_binding = match turn
-            .turn
-            .output_preparation()
-            .bind(chain.allocation_scope())
-        {
-            Ok(binding) => binding,
-            Err(error) => {
-                self.scheduler.complete(session_id);
-                return match turn.abort(self, crate::pipeline::TurnAbortReason::ExecutionFailure) {
-                    Ok(_) => Err(error),
-                    Err(rollback) => Err(error.context(format!("output publication admission refused and Native baseline restoration failed: {rollback:#}; reload this worker"))),
-                };
-            }
-        };
+
         self.last_speculative_stats = SpeculativeStats::default();
         let workspace = {
             let native = self
@@ -5745,7 +5743,7 @@ impl Engine {
             Ok(result)
         })();
         let result = result.and_then(|result| {
-            staged_output.validate(&result)?;
+            staged_output.prepare_channels(&result)?;
             if let Some(control) = control {
                 control.require_commit()?;
             }
@@ -5817,7 +5815,6 @@ impl Engine {
                 }
             }
         };
-        drop(output_binding);
         self.scheduler.complete(session_id);
         result.and_then(|result| {
             staged_output.flush(callback)?;
@@ -10094,130 +10091,111 @@ mod native_owner_pressure_tests {
 }
 
 #[cfg(all(test, feature = "native-backend"))]
-mod catalog_text_execution_tests {
+mod channel_delivery_stager_tests {
     use super::*;
-    use crate::text_execution::TextExecutionDemand;
-    use std::sync::Arc;
-    fn engine() -> anyhow::Result<Engine> {
-        Engine::from_dir(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine"),
-            EngineConfig {
-                decode_backend: crate::EngineDecodeBackend::Native,
-                native_device: Some(crate::NativeDecodeDevice::Cpu),
-                ..Default::default()
-            },
-        )
+    fn text(
+        scope: &crate::ProcessorAllocationScope,
+        value: &str,
+    ) -> anyhow::Result<crate::Utf8Text> {
+        crate::Utf8Text::copy_from(scope.clone(), value, crate::ProcessorAllocationRole::Output)
+    }
+    fn result(scope: &crate::ProcessorAllocationScope) -> anyhow::Result<GenerateResult> {
+        Ok(GenerateResult {
+            channels: None,
+            channel_fragments: Default::default(),
+            timings: None,
+            text: text(scope, "raw")?,
+            preserved_tokens: Default::default(),
+            token_ids: crate::TokenIds::copy_from(
+                scope.clone(),
+                &[4, 5],
+                crate::ProcessorAllocationRole::Output,
+            )?,
+            text_fragments: Default::default(),
+            finish_reason: crate::FinishReason::Length,
+            tool_calls: Vec::new(),
+            prefix_cache_hit_len: 0,
+            retained_cache_tokens: 0,
+            logprobs: None,
+            budget_cap: None,
+        })
     }
     #[test]
-    fn engine_issued_catalog_only_text_owner_shares_one_work_counter_with_decoder_and_clones()
+    fn channel_delivery_is_explicit_and_live_by_default() {
+        let chain = crate::ProcessorChain::new(crate::ProcessorAllocationScope::standalone(4096));
+        assert!(chain.channel_delivery() == crate::text_publication::ChannelDelivery::Live);
+        let staged =
+            chain.with_channel_delivery(crate::text_publication::ChannelDelivery::CommitOnly);
+        assert!(staged.channel_delivery() == crate::text_publication::ChannelDelivery::CommitOnly);
+    }
+    fn stager() -> anyhow::Result<CommitOnlyTokenStager> {
+        let mut staged = CommitOnlyTokenStager::new(2);
+        for token_id in [4, 5] {
+            staged.stage(crate::GenerateToken {
+                channels: None,
+                timings: None,
+                logprob: None,
+                token_id,
+                text: Default::default(),
+                finish_reason: None,
+            })?;
+        }
+        Ok(staged)
+    }
+    #[test]
+    fn commit_only_channel_rows_validate_atomically_and_flush_unicode_without_matching()
     -> anyhow::Result<()> {
-        let engine = engine()?;
-        let mut options = GenerateOptions {
-            max_decoder_work_units: Some(1_000_000),
-            ..Default::default()
-        };
-        assert!(options.response_projection.is_none());
-        let chain = engine.build_governed_processor_chain(
-            &mut options,
-            false,
-            TextExecutionDemand::Required,
-            &ToolCallPolicy::Disabled,
-        )?;
-        let execution = chain
-            .text_execution()
-            .context("catalog-only request must carry its real Engine-issued owner")?;
-        execution.validate_scope(chain.allocation_scope())?;
-        assert!(
-            execution
-                .validate_template(&crate::response_template::ResponseTemplate::compile(
-                    &serde_json::json!({"start_anchor":"A","fields":{"content":{}}})
-                )?)
-                .is_err()
-        );
-        let contextual = chain
-            .publication_preparation()
-            .and_then(|publication| publication.contextual())
-            .context("supported literal decoder participates in the same catalog request")?;
-        let catalogue = contextual.catalogue_budget(chain.allocation_scope());
-        let operation = contextual.operation_budget(Arc::new(|| false), chain.allocation_scope());
-        assert!(Arc::ptr_eq(execution.budget(), &catalogue));
-        assert!(Arc::ptr_eq(execution.budget(), &operation));
-        let clone = operation.clone();
-        let remaining = options
-            .text_resources()?
-            .work_units()
-            .checked_sub(operation.snapshot().charged_work)
-            .context("preparation exceeded the actual request allowance")?;
-        assert!(remaining > 1);
-        catalogue.charge_work(remaining - 1)?;
-        clone.charge_work(1)?;
-        let error = operation
-            .charge_work(1)
-            .expect_err("candidate/replay clones may not reset the actual shared counter");
-        assert!(matches!(
-            error,
-            fancy_regex::Error::Budget(fancy_regex::budget::BudgetError::WorkExceeded { .. })
-        ));
-        assert_eq!(
-            catalogue.snapshot().charged_work,
-            options.text_resources()?.work_units()
-        );
-        assert!(
-            options.response_projection.is_none(),
-            "no fabricated response template is attached for catalog-only work"
-        );
+        let scope = crate::ProcessorAllocationScope::standalone(4096);
+        let mut result = result(&scope)?;
+        let mut staged = stager()?;
+        staged.prepare_channels(&result)?;
+        assert!(staged.tokens.iter().all(|token| token.channels.is_none()));
+        result.channels = Some(crate::ResponseChannels {
+            content: text(&scope, "é新")?,
+            reasoning: Default::default(),
+        });
+        result.channel_fragments =
+            crate::ChannelTextFragments::produce(1, |_| Ok(crate::ResponseChannels::default()))?;
+        assert!(staged.prepare_channels(&result).is_err());
+        assert!(staged.tokens.iter().all(|token| token.channels.is_none()));
+        result.channel_fragments = crate::ChannelTextFragments::produce(2, |i| {
+            Ok(crate::ResponseChannels {
+                content: text(&scope, if i == 0 { "" } else { "é新" })?,
+                reasoning: Default::default(),
+            })
+        })?;
+        staged.prepare_channels(&result)?;
+        let mut seen = Vec::new();
+        staged.flush(Some(&mut |token| {
+            seen.push(token.channels.unwrap().content.as_str().to_owned());
+            Ok(())
+        }))?;
+        assert_eq!(seen, ["", "é新"]);
         Ok(())
     }
     #[test]
-    fn catalog_only_decoder_keeps_original_request_cancel_probe_and_fresh_larger_retry()
-    -> anyhow::Result<()> {
-        let engine = engine()?;
-        let control = crate::GenerationControl::new();
-        let binding = crate::decoded_text_control::bind(Some(&control));
-        let mut options = GenerateOptions {
-            max_decoder_work_units: Some(1_000_000),
-            ..Default::default()
-        };
-        let chain = engine.build_governed_processor_chain(
-            &mut options,
-            false,
-            TextExecutionDemand::Required,
-            &ToolCallPolicy::Disabled,
-        )?;
-        let execution = chain.text_execution().unwrap();
-        let contextual = chain
-            .publication_preparation()
-            .and_then(|publication| publication.contextual())
-            .unwrap();
-        control.cancel();
-        let operation = contextual.operation_budget(Arc::new(|| false), chain.allocation_scope());
-        assert!(Arc::ptr_eq(execution.budget(), &operation));
-        assert!(matches!(
-            operation.charge_work(0),
-            Err(fancy_regex::Error::Budget(
-                fancy_regex::budget::BudgetError::Cancelled
-            ))
-        ));
-        drop(binding);
-        let mut larger = GenerateOptions {
-            max_decoder_work_units: Some(2_000_000),
-            ..Default::default()
-        };
-        let retried = engine.build_governed_processor_chain(
-            &mut larger,
-            false,
-            TextExecutionDemand::Required,
-            &ToolCallPolicy::Disabled,
-        )?;
-        let renewed = retried.text_execution().unwrap();
-        assert!(!Arc::ptr_eq(execution, renewed));
-        assert!(
-            execution
-                .validate_scope(retried.allocation_scope())
-                .is_err()
-        );
-        renewed.budget().charge_work(0)?;
-        assert!(larger.response_projection.is_none());
+    fn commit_only_channel_summary_error_does_not_replace_any_staged_rows() -> anyhow::Result<()> {
+        let scope = crate::ProcessorAllocationScope::standalone(4096);
+        let mut result = result(&scope)?;
+        let mut staged = stager()?;
+        result.channels = Some(crate::ResponseChannels::default());
+        result.channel_fragments = crate::ChannelTextFragments::produce(2, |_| {
+            Ok(crate::ResponseChannels {
+                content: text(&scope, "unexpected")?,
+                reasoning: Default::default(),
+            })
+        })?;
+        assert!(staged.prepare_channels(&result).is_err());
+        assert!(staged.tokens.iter().all(|token| token.channels.is_none()));
+        result.channel_fragments =
+            crate::ChannelTextFragments::produce(2, |_| Ok(Default::default()))?;
+        staged.prepare_channels(&result)?;
+        assert!(staged.tokens.iter().all(|token| {
+            token
+                .channels
+                .as_ref()
+                .is_some_and(|row| row.content.is_empty())
+        }));
         Ok(())
     }
 }

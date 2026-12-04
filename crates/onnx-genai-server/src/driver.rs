@@ -5284,6 +5284,7 @@ mod driver_delivery_tests {
 
     fn token(id: u32) -> GenerateToken {
         GenerateToken {
+            channels: None,
             timings: None,
             logprob: None,
             token_id: id,
@@ -5294,6 +5295,8 @@ mod driver_delivery_tests {
 
     fn result(tokens: usize) -> GenerateResult {
         GenerateResult {
+            channels: None,
+            channel_fragments: Default::default(),
             timings: None,
             retained_cache_tokens: 0,
             text_fragments: onnx_genai_engine::TokenTextFragments::empty(),

@@ -239,7 +239,7 @@ pub(crate) struct ContextualDecoderPlan {
     preserved: BTreeSet<u32>,
     limits: DecoderLimits,
     _preparation: Arc<ProcessorExternalAdmission>,
-    _program_imports: Arc<crate::regex_program::ProgramImports>,
+    regex_workspace_limit: u64,
     text_execution: Option<Arc<crate::text_execution::PreparedTextExecution>>,
     terminal_publication: bool,
     streaming_contract: OnceLock<Arc<crate::byte_stream::ByteStreamContract>>,
@@ -305,12 +305,7 @@ impl ContextualDecoderPlan {
                 .and_then(|projection| projection.prepared())
                 .cloned()
         });
-        if let Some(execution) = &text_execution {
-            execution.validate_scope(scope)?;
-            execution.validate_resources(options.text_resources()?)?;
-        }
-        // A catalog/cache owner does not change the tokenizer's decoding
-        // semantics or require speculative contextual completion search.
+        // A catalog owner does not change actual decoder/projection capabilities.
         if !Self::required(tokenizer)?
             && !options
                 .response_projection
@@ -326,33 +321,15 @@ impl ContextualDecoderPlan {
         let preparation_bytes = Self::preparation_bytes(tokenizer)?;
         let preparation=Arc::new(scope.reserve_external(preparation_bytes,ProcessorAllocationRole::Scratch)
             .context("admit contextual decoder descriptors before allocating them; release host/process memory or reduce tokenizer/response size")?);
-
-        if let Some(matcher) = &text_execution {
-            matcher.validate_scope(scope)?;
-        }
-        let preparation_budget = match &text_execution {
-            Some(matcher) => matcher.budget().clone(),
-            None => ExecutionBudget::owned_precompiled(
-                limits.work,
-                preparation_bytes,
-                None,
-                crate::decoded_text_control::probe(),
-                crate::regex_memory::authority(scope),
-            ),
-        };
+        let preparation_budget = ExecutionBudget::precompiled(
+            limits.work,
+            u64::try_from(options.text_resources()?.workspace_bytes()?)?,
+            crate::decoded_text_control::probe(),
+        );
         let _budget = preparation_budget.enter();
-        let program_imports = match &text_execution {
-            Some(matcher) => matcher.imports().clone(),
-            None => Arc::new(crate::regex_program::ProgramImports::prepare(
-                tokenizer
-                    .inner()
-                    .get_decoder()
-                    .context("contextual Regex plan lost tokenizer.decoder")?,
-                limits.immutable_program_bytes,
-                scope,
-                &preparation_budget,
-            )?),
-        };
+        if let Some(decoder) = tokenizer.inner().get_decoder() {
+            crate::regex_program::check_decoder(decoder, limits.immutable_program_bytes)?;
+        }
         let mut source = Vec::new();
         if let Some(decoder) = tokenizer.inner().get_decoder() {
             flatten(decoder, "tokenizer.decoder".into(), &mut source);
@@ -402,7 +379,7 @@ impl ContextualDecoderPlan {
             preserved: options.effective_preserved_tokens(),
             limits,
             _preparation: preparation,
-            _program_imports: program_imports,
+            regex_workspace_limit: u64::try_from(options.text_resources()?.workspace_bytes()?)?,
             text_execution,
             terminal_publication: Self::required(tokenizer)?,
             streaming_contract: OnceLock::new(),
@@ -527,39 +504,14 @@ impl ContextualDecoderPlan {
     ) -> Option<&Arc<crate::text_execution::PreparedTextExecution>> {
         self.text_execution.as_ref()
     }
-    pub(crate) fn catalogue_budget(
-        &self,
-        scope: &ProcessorAllocationScope,
-    ) -> Arc<ExecutionBudget> {
-        if let Some(matcher) = &self.text_execution {
-            return matcher.budget().clone();
-        }
-        ExecutionBudget::owned_precompiled(
-            self.limits.work,
-            self.limits.work.saturating_mul(32),
-            None,
-            crate::decoded_text_control::probe(),
-            crate::regex_memory::authority(scope),
-        )
+    pub(crate) fn catalogue_budget(&self) -> Arc<ExecutionBudget> {
+        self.operation_budget(crate::decoded_text_control::probe())
     }
     pub(crate) fn operation_budget(
         &self,
         cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
-        scope: &ProcessorAllocationScope,
     ) -> Arc<ExecutionBudget> {
-        if let Some(matcher) = &self.text_execution {
-            return matcher.budget().clone();
-        }
-        ExecutionBudget::owned_precompiled(
-            self.limits.work,
-            // This counter bounds cumulative allocation traffic, not live
-            // bytes. Repeated vocabulary previews reuse a separately admitted
-            // physical workspace and must not consume it as lifetime traffic.
-            self.limits.work.saturating_mul(32),
-            None,
-            cancelled,
-            crate::regex_memory::authority(scope),
-        )
+        ExecutionBudget::precompiled(self.limits.work, self.regex_workspace_limit, cancelled)
     }
     fn replacement_count(tokenizer: &Tokenizer) -> anyhow::Result<u64> {
         fn count(decoder: &DecoderWrapper) -> Option<u64> {
@@ -957,7 +909,7 @@ impl ContextualTextState {
         }
         let budget = self
             .plan
-            .operation_budget(crate::decoded_text_control::probe(), &self.scope);
+            .operation_budget(crate::decoded_text_control::probe());
         let text = self.plan.decode(self.ids.tokens(), &budget)?;
         self.ended = true;
         Ok(text)
@@ -1011,6 +963,111 @@ mod tests {
             None,
         )?
         .context("actual Regex decoder requires shared plan")
+    }
+
+    #[test]
+    fn catalog_plan_does_not_select_contextual_search_for_no_decoder_and_plain_grammar()
+    -> anyhow::Result<()> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained/tokenizer.json");
+        let tokenizer = Tokenizer::from_file(&path)?;
+        assert!(tokenizer.inner().get_decoder().is_none());
+        let scope = ProcessorAllocationScope::standalone(128 * 1024 * 1024);
+        let options = crate::GenerateOptions {
+            max_new_tokens: usize::MAX,
+            max_constraint_bytes: 4096,
+            eos_token_id: Some(3),
+            constraint: Some(crate::GenerateConstraint::Regex {
+                pattern: "hello".into(),
+                prefix: String::new(),
+            }),
+            ..Default::default()
+        };
+        let plan = crate::text_execution::PreparedTextExecution::prepare(
+            None,
+            Some(&tokenizer),
+            options.text_resources()?,
+            &scope,
+        )?;
+        assert!(
+            ContextualDecoderPlan::prepare(&tokenizer, &options, &scope, Some(plan.clone()))?
+                .is_none()
+        );
+        let prepared = crate::publication_decoder::PreparedPublicationDecoder::prepare(
+            &tokenizer,
+            &options,
+            &scope,
+            Some(plan.clone()),
+        )?;
+        assert!(
+            prepared
+                .as_ref()
+                .is_none_or(|value| value.contextual().is_none())
+        );
+        let chain = crate::processors::build_processor_chain(
+            &options,
+            Some(&tokenizer),
+            false,
+            prepared,
+            scope,
+            Some(crate::pipeline::token_policy::SelectionVocabulary::fixed(
+                32,
+            )?),
+            Some(plan),
+        )?;
+        let mut logits = vec![0.0; 32];
+        chain.process(&mut logits, &crate::ProcessorContext::default())?;
+        assert!(logits[4].is_finite());
+        assert!(!logits[7].is_finite());
+        assert!(!logits[3].is_finite());
+        let mut ended = vec![0.0; 32];
+        chain.process(
+            &mut ended,
+            &crate::ProcessorContext {
+                prompt_tokens: &[],
+                generated_tokens: &[4],
+                generated_text: "hello",
+                step: 1,
+            },
+        )?;
+        assert!(ended[3].is_finite());
+        let original =
+            upstream_tokenizers::Tokenizer::from_file(path).map_err(anyhow::Error::from_boxed)?;
+        for ids in [vec![4], vec![4, 7], vec![3, 4], vec![4, 3]] {
+            assert_eq!(
+                tokenizer.decode(&ids)?,
+                original
+                    .decode(&ids, true)
+                    .map_err(anyhow::Error::from_boxed)?
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn declared_nonregular_projection_keeps_its_actual_contextual_prefix_requirement()
+    -> anyhow::Result<()> {
+        let tokenizer = tokenizer(Value::Null)?;
+        let scope = ProcessorAllocationScope::standalone(128 * 1024 * 1024);
+        let template = crate::response_template::ResponseTemplate::compile(
+            &json!({"start_anchor":"A","fields":{"reasoning_content":{"open":"<r>","close_pattern":r"</(tag)>\1(?=終)"},"content":{}}}),
+        )?;
+        let mut options = options();
+        options.response_projection = Some(crate::response_template::ResponseProjection::resolve(
+            template.clone(),
+            "A<r>".into(),
+            4096,
+            Some(&tokenizer),
+        )?);
+        let plan = crate::text_execution::PreparedTextExecution::prepare(
+            Some(template),
+            Some(&tokenizer),
+            options.text_resources()?,
+            &scope,
+        )?;
+        assert!(
+            ContextualDecoderPlan::prepare(&tokenizer, &options, &scope, Some(plan))?.is_some()
+        );
+        Ok(())
     }
 
     #[test]
@@ -1076,7 +1133,7 @@ mod tests {
                                 Ok(result) => Some(result.map_err(anyhow::Error::from_boxed)?),
                                 Err(_) => None,
                             };
-                        let budget = plan.operation_budget(Arc::new(|| false), &scope);
+                        let budget = plan.operation_budget(crate::decoded_text_control::probe());
                         let terminal = plan.decode(&ids, &budget);
                         let partitioned = (|| -> anyhow::Result<String> {
                             let mut state = contract.new_state();
@@ -1178,10 +1235,7 @@ mod tests {
                             .original
                             .decode(&ids, true)
                             .map_err(anyhow::Error::from_boxed)?;
-                        let budget = plan.operation_budget(
-                            Arc::new(|| false),
-                            &ProcessorAllocationScope::standalone(128 * 1024 * 1024),
-                        );
+                        let budget = plan.operation_budget(crate::decoded_text_control::probe());
                         assert_eq!(
                             plan.decode(&ids, &budget)?,
                             expected,
@@ -1200,20 +1254,14 @@ mod tests {
         assert_eq!(
             plan(&before)?.decode(
                 &[1, 1],
-                &plan(&before)?.operation_budget(
-                    Arc::new(|| false),
-                    &ProcessorAllocationScope::standalone(128 * 1024 * 1024)
-                )
+                &plan(&before)?.operation_budget(crate::decoded_text_control::probe())
             )?,
             "aa"
         );
         assert_eq!(
             plan(&after)?.decode(
                 &[1, 1],
-                &plan(&after)?.operation_budget(
-                    Arc::new(|| false),
-                    &ProcessorAllocationScope::standalone(128 * 1024 * 1024)
-                )
+                &plan(&after)?.operation_budget(crate::decoded_text_control::probe())
             )?,
             "X"
         );
@@ -1452,15 +1500,9 @@ mod tests {
                 .map_err(anyhow::Error::from_boxed)?,
             "X"
         );
-        let cancelled = plan.operation_budget(
-            Arc::new(|| true),
-            &ProcessorAllocationScope::standalone(128 * 1024 * 1024),
-        );
+        let cancelled = plan.operation_budget(Arc::new(|| true));
         assert!(plan.decode(&[1, 1], &cancelled).is_err());
-        let funded = plan.operation_budget(
-            Arc::new(|| false),
-            &ProcessorAllocationScope::standalone(128 * 1024 * 1024),
-        );
+        let funded = plan.operation_budget(crate::decoded_text_control::probe());
         assert_eq!(plan.decode(&[1, 1], &funded)?, "X");
         Ok(())
     }

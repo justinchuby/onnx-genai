@@ -1,18 +1,16 @@
 # Maintained contextual-decoder matcher
 
-This private GenAI-stack package preserves Fancy Regex0.17.0 successful matching
-semantics (including captures, backreferences, assertions and ordered alternatives)
-while exposing one request-owned work/allocation/cancellation authority to the
-contextual tokenizer decoder and its exact grammar continuation search.
+This private GenAI-stack package preserves Fancy Regex 0.17.0 matching semantics,
+including captures, backreferences, assertions and ordered alternatives. Runtime
+operations use local fuel, scratch-capacity limits and the real cancellation probe.
+These guardrails are not a shared Engine work currency or Host/process credits.
 
-It is an engine dependency, not a tokenizer/model identity heuristic. Use
-`ExecutionBudget::new_with_probe(...).enter()` with the real generation-control
-probe and construct budgeted builders with `RegexBuilder::new_bounded` before any
-pattern copy. Share immutable compiled programs through Arc across request-local
-execution budgets. See RESOURCE_BOUNDARY.md for exact VM versus delegated work,
-the indivisible cancellation quantum, and the still-open delegated compiler
-physical-peak proof. No Cargo/runtime or real wheel artifact acceptance has yet
-been performed for this maintained revision.
+Compile immutable programs before execution with `Regex::new_reusable`. Enter
+`ExecutionBudget::precompiled(fuel, scratch_bytes, probe)` for a bounded operation;
+its prepared-only policy rejects new runtime compilation. Thread-affine bindings
+serve the synchronous matcher adapter, and iterators retain their construction
+control. `ExecutionBudget::accounting*` remains a standalone compiler/test traffic
+policy. See RESOURCE_BOUNDARY.md for limits and validation scope.
 
 The original MIT license and archive provenance are retained in LICENSE,
 NOTICE.md and UPSTREAM.json. The upstream documentation below describes the

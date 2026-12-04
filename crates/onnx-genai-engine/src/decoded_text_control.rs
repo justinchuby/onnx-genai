@@ -38,7 +38,6 @@ pub fn decoded_text_resource_limit(error: &anyhow::Error) -> bool {
         source.is::<crate::contextual_decoder::DecoderResourceExceeded>()
             || source.is::<crate::response_template::ResponseBufferExceeded>()
             || source.is::<crate::contextual_decoder::DecoderHistoryResourceExceeded>()
-            || source.is::<crate::regex_program::ImportAllocationError>()
             || source.is::<crate::regex_program::ProgramPolicyExceeded>()
             || source.is::<crate::contextual_search::SearchResourceExceeded>()
             || source.is::<crate::response_constraint::FrontierResourceExceeded>()
@@ -200,14 +199,18 @@ mod tests {
     }
 }
 
-/// Immutable text-resource policy shared by generation, response framing and
-/// realtime. These operator/API limits do not add llama.cpp wire fields.
+/// Text size and local decoder safeguards used by generation and realtime.
+/// Bytes, tokens and native regex fuel are separate. These are coarse guards,
+/// not aggregate request CPU or process RSS guarantees, and add no llama.cpp wire fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextResources {
     pub output_bytes: std::num::NonZeroUsize,
+    /// Capacity guard for major decoder stages and local regex scratch,
+    /// not the sum of every allocation made during a request.
     pub decoder_workspace_bytes: Option<std::num::NonZeroUsize>,
+    /// Approximate compiled size of one regex, not borrowed-memory credits.
     pub decoder_program_bytes: Option<std::num::NonZeroUsize>,
-    /// Actual instruction/byte-work allowance, independent of output language.
+    /// Native regex-operation fuel, independent of output language and other VM units.
     pub decoder_work_units: Option<std::num::NonZeroU64>,
 }
 pub(crate) const DEFAULT_DECODER_PROGRAM_BYTES: usize = 32 * 1024 * 1024;
@@ -262,7 +265,7 @@ impl crate::GenerateOptions {
             output_bytes: capacity(self.max_constraint_bytes, "max_constraint_bytes")?,
             decoder_workspace_bytes: self.max_decoder_workspace_bytes.map(|value| capacity(value, "max_decoder_workspace_bytes")).transpose()?,
             decoder_program_bytes: self.max_decoder_program_bytes.map(|value| capacity(value, "max_decoder_program_bytes")).transpose()?,
-            decoder_work_units: self.max_decoder_work_units.map(|value| std::num::NonZeroU64::new(value).context("max_decoder_work_units must be positive; configure a shared matcher instruction/byte-work allowance")).transpose()?,
+            decoder_work_units: self.max_decoder_work_units.map(|value| std::num::NonZeroU64::new(value).context("max_decoder_work_units must be positive; configure a positive native regex-operation fuel limit")).transpose()?,
         })
     }
 }
@@ -270,8 +273,7 @@ impl crate::GenerateOptions {
 mod resource_tests {
     use super::*;
     #[test]
-    fn shared_text_resources_preserve_defaults_and_resolve_one_explicit_work_policy()
-    -> anyhow::Result<()> {
+    fn text_limits_preserve_defaults_and_keep_native_regex_fuel_local() -> anyhow::Result<()> {
         let defaults = crate::GenerateOptions::default().text_resources()?;
         assert_eq!(defaults, TextResources::default());
         assert_eq!(defaults.workspace_bytes()?, 32 * 1024 * 1024);

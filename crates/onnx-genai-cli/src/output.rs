@@ -656,6 +656,7 @@ mod tests {
         let owned_tokens: Vec<_> = tokens
             .into_iter()
             .map(|(token_id, text)| GenerateToken {
+                channels: None,
                 timings: None,
                 logprob: None,
                 token_id,
@@ -748,6 +749,7 @@ mod tests {
         let owned_tokens: Vec<_> = tokens
             .into_iter()
             .map(|(token_id, text)| GenerateToken {
+                channels: None,
                 timings: None,
                 logprob: None,
                 token_id,
@@ -854,6 +856,7 @@ mod tests {
         };
         config.set_marker_token_ids(Some(151667), Some(151668));
         let token = GenerateToken {
+            channels: None,
             timings: None,
             logprob: None,
             token_id: 151667,
@@ -879,6 +882,7 @@ mod tests {
         };
         config.set_marker_token_ids(Some(151667), Some(151668));
         let eos = GenerateToken {
+            channels: None,
             timings: None,
             logprob: None,
             token_id: 151645,

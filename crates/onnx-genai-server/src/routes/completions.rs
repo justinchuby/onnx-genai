@@ -4696,6 +4696,8 @@ mod channel_gate_tests {
             stop_sequences: Vec::new(),
         };
         let result = GenerateResult {
+            channels: None,
+            channel_fragments: Default::default(),
             timings: None,
             retained_cache_tokens: 0,
             text_fragments: onnx_genai_engine::TokenTextFragments::empty(),

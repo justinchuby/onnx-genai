@@ -1182,7 +1182,6 @@ impl ByteStreamContract {
                 SpecialTokenHandling::Preserve,
                 None,
                 false,
-                None,
                 Some(preserved),
             );
         }
@@ -1209,22 +1208,15 @@ impl ByteStreamContract {
         tokenizer: &Tokenizer,
         policy: SpecialTokenHandling,
     ) -> anyhow::Result<Option<Self>> {
-        Self::resolve_plan(tokenizer, policy, None, false, None, None)
+        Self::resolve_plan(tokenizer, policy, None, false, None)
     }
     pub(crate) fn resolve_contextual(
         tokenizer: &Tokenizer,
         policy: SpecialTokenHandling,
         plan: &Arc<crate::contextual_decoder::ContextualDecoderPlan>,
-        scope: &crate::ProcessorAllocationScope,
     ) -> anyhow::Result<Option<Self>> {
-        let Some(mut contract) = Self::resolve_plan(
-            tokenizer,
-            policy,
-            Some(plan),
-            false,
-            Some(scope),
-            Some(plan.preserved()),
-        )?
+        let Some(mut contract) =
+            Self::resolve_plan(tokenizer, policy, Some(plan), false, Some(plan.preserved()))?
         else {
             return Ok(None);
         };
@@ -1251,14 +1243,12 @@ impl ByteStreamContract {
     pub(crate) fn resolve_raw_contextual(
         tokenizer: &Tokenizer,
         plan: &Arc<crate::contextual_decoder::ContextualDecoderPlan>,
-        scope: &crate::ProcessorAllocationScope,
     ) -> anyhow::Result<Option<Self>> {
         Self::resolve_plan(
             tokenizer,
             SpecialTokenHandling::Preserve,
             Some(plan),
             true,
-            Some(scope),
             None,
         )
     }
@@ -1267,7 +1257,6 @@ impl ByteStreamContract {
         policy: SpecialTokenHandling,
         contextual: Option<&Arc<crate::contextual_decoder::ContextualDecoderPlan>>,
         raw: bool,
-        scope: Option<&crate::ProcessorAllocationScope>,
         selected: Option<&std::collections::BTreeSet<u32>>,
     ) -> anyhow::Result<Option<Self>> {
         if let Some(codec) = tokenizer.inner().token_event_decode_contract() {
@@ -1615,11 +1604,7 @@ impl ByteStreamContract {
             None
         };
         let catalogue_budget = contextual
-            .map(|plan| {
-                Ok::<_, anyhow::Error>(plan.catalogue_budget(
-                    scope.context("contextual catalogue has no actual allocation authority")?,
-                ))
-            })
+            .map(|plan| Ok::<_, anyhow::Error>(plan.catalogue_budget()))
             .transpose()?;
         let mapping = byte_level.then(byte_level_alphabet).transpose()?;
         let size = tokenizer.token_id_inventory().len();
@@ -2908,13 +2893,8 @@ mod tests {
         let scope = crate::ProcessorAllocationScope::standalone(1024 * 1024);
         let funding =
             Arc::new(scope.reserve_external(128, crate::ProcessorAllocationRole::Scratch)?);
-        let budget = fancy_regex::budget::ExecutionBudget::owned(
-            1_000_000,
-            1_000_000,
-            4096,
-            Arc::new(|| false),
-            crate::regex_memory::authority(&scope),
-        );
+        let budget =
+            fancy_regex::budget::ExecutionBudget::precompiled(1_000_000, 4096, Arc::new(|| false));
         let work = StreamWork::with_matcher_budget(1_000_000, budget.clone());
         let held = FallbackRun::default().appended(b"a", 128, &work)?;
         let prepared = fancy_regex::Regex::new_reusable(r"(a+)\1")?;
@@ -3017,41 +2997,23 @@ mod tests {
     }
 
     #[test]
-    fn shared_fallback_payload_keeps_original_capacity_until_last_clone_and_refusal_is_retryable() {
-        let scope = crate::ProcessorAllocationScope::standalone(96);
-        let budget = fancy_regex::budget::ExecutionBudget::owned(
-            1_000_000,
-            1_000_000,
-            1024,
-            Arc::new(|| false),
-            crate::regex_memory::authority(&scope),
-        );
-        let work = StreamWork::with_matcher_budget(1_000_000, budget.clone());
+    fn shared_fallback_payload_keeps_alias_values_and_local_refusal_is_retryable() {
+        let budget =
+            fancy_regex::budget::ExecutionBudget::precompiled(1_000_000, 96, Arc::new(|| false));
+        let work = StreamWork::with_matcher_budget(1_000_000, budget);
         let source = FallbackRun::default();
         let first = source.appended(&[b'a'; 64], 128, &work).unwrap();
-        assert_eq!(budget.snapshot().reserved_live_bytes, 64);
         let shared = first.clone();
         drop(first);
-        assert_eq!(budget.snapshot().reserved_live_bytes, 64);
-        // Growth would need 64 old + 65 new bytes simultaneously. Refusal
-        // precedes the allocation and leaves both original bytes/owner intact.
         let refused = shared
             .appended(b"b", 128, &work)
             .err()
-            .expect("old+new ByteFallback payload cannot fit the actual Host quota");
-        assert!(
-            crate::decoded_text_resource_limit(&refused),
-            "Host capacity refusal must remain a typed resource error: {refused:#}"
-        );
+            .expect("simultaneously live fallback scratch exceeds local capacity");
+        assert!(crate::decoded_text_resource_limit(&refused), "{refused:#}");
         assert_eq!(shared.output_length().unwrap(), 64);
-        assert_eq!(budget.snapshot().reserved_live_bytes, 64);
         drop(shared);
-        assert_eq!(budget.snapshot().reserved_live_bytes, 0);
         let retry = source.appended(&[b'a'; 65], 128, &work).unwrap();
         assert_eq!(retry.output_length().unwrap(), 65);
-        assert_eq!(budget.snapshot().reserved_live_bytes, 65);
-        drop(retry);
-        assert_eq!(budget.snapshot().live_owners, 0);
     }
 
     fn tokenizer(decoder: Value, overrides: &[(u32, &str)]) -> Tokenizer {

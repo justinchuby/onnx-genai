@@ -13,6 +13,10 @@ comparisons: use `--backend ort` or `EngineDecodeBackend::Ort`. Native failures
 remain visible instead of automatically switching production requests to ORT.
 The opt-in auto selector is also a reference/testing mode.
 
+Ordinary engine and server tests select Native by default; explicit ORT reference
+tests are kept separate. Native acceptance runs set ORT library paths to missing
+locations so successful execution cannot depend on an installed ORT runtime.
+
 Native workflow tensor construction, host access and no-copy aliases do not load
 ORT. A missing-library subprocess covers default Native CPU binary generation;
 ORT sessions/bindings resolve tensor views explicitly. Metadata-declared MTP
@@ -1454,3 +1458,16 @@ for the b12864 comparison and position-sensitive Native Engine/multipart JSON/SS
 source definitions. Those fixtures establish authored layout propagation and
 waveform-dependent inference, not external model ASR/language-recognition quality
 or an unexecuted general-format/device cross-product.
+
+
+### Text resource safeguards
+
+The nxrt operator options `max_decoder_work_units`, `max_decoder_workspace_bytes`
+and `max_decoder_program_bytes` are not llama.cpp protocol fields. Work units
+limit one potentially expensive native regex operation; they do not promise a
+whole-request CPU/fuel total or combine tokenizer, grammar and template units.
+Workspace bytes guard major decoder stages/local matcher scratch; program bytes
+check one compiled pattern. Neither setting is a hard process RSS ceiling.
+Ordinary text, token counts and output byte limits retain their own semantics.
+A library operation that exhausts its guard fails with a resource error; it does
+not turn a candidate into invalid language, truncate history, or fabricate EOF.

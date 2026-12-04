@@ -348,7 +348,7 @@ pub(crate) fn decode(
         let _workspace = plan.reserve_workspace(scope)?;
         plan.decode(
             ids,
-            &plan.operation_budget(crate::decoded_text_control::probe(), scope),
+            &plan.operation_budget(crate::decoded_text_control::probe()),
         )
         .map_err(crate::decoded_text_control::classify)?
     } else {

@@ -107,12 +107,6 @@ impl StopBoundaryBuffer {
         pending.drain(..emit_len);
         safe
     }
-
-    pub fn discard_pending(&mut self) {
-        if let StopBoundaryState::Holding(pending) = &mut self.state {
-            pending.clear();
-        }
-    }
 }
 
 pub fn text_before_stop<'a>(text: &'a str, stops: &[String]) -> &'a str {
@@ -131,6 +125,13 @@ pub fn text_before_stop<'a>(text: &'a str, stops: &[String]) -> &'a str {
 /// Request-local mutable publication state. Native cursor errors consume this
 /// owner before the existing physical turn abort; no provisional channel text
 /// is handed to a transport. Every parser view borrows the same matcher Arc.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ChannelDelivery {
+    #[default]
+    Live,
+    CommitOnly,
+}
+
 pub(crate) struct ResponsePublication {
     parser: crate::response_template::ResponseParser,
     filter: StopBoundaryBuffer,
@@ -149,8 +150,7 @@ impl ResponsePublication {
             return Ok(None);
         };
         let matcher=projection.prepared().context("declared output has no Engine-issued matcher; bind the actual request scope before publication")?.clone();
-        matcher.validate_scope(scope)?;
-        matcher.validate_resources(options.text_resources()?)?;
+
         let scope = scope.clone();
         let limit = projection
             .max_bytes()
@@ -181,7 +181,14 @@ impl ResponsePublication {
             ended: false,
         }))
     }
-    fn observe(&mut self, safe: &str, terminal: bool) -> anyhow::Result<crate::ResponseChannels> {
+    // Only complete-result materialization may revise these private snapshots.
+    // Live publication continues to check every already delivered prefix.
+    fn observe_mode(
+        &mut self,
+        safe: &str,
+        terminal: bool,
+        private: bool,
+    ) -> anyhow::Result<crate::ResponseChannels> {
         let previous = &self.published;
         let scope = &self.scope;
         let limit = self.limit;
@@ -189,6 +196,9 @@ impl ResponsePublication {
             .parser
             .commit_observed(safe.as_bytes(), terminal, |parser| {
                 let next = parser.snapshot_owned(terminal, scope, limit)?;
+                if private {
+                    return Ok((next.clone(), next));
+                }
                 let one = |now: crate::Utf8Text,
                            old: &crate::Utf8Text,
                            field|
@@ -237,6 +247,14 @@ impl ResponsePublication {
         raw: Option<&str>,
         final_raw: Option<&str>,
     ) -> anyhow::Result<crate::ResponseChannels> {
+        self.advance_mode(raw, final_raw, false)
+    }
+    fn advance_mode(
+        &mut self,
+        raw: Option<&str>,
+        final_raw: Option<&str>,
+        private: bool,
+    ) -> anyhow::Result<crate::ResponseChannels> {
         ensure!(
             !self.ended,
             "response channel publication already finalized; start a fresh request instead of appending after EOF"
@@ -251,9 +269,9 @@ impl ResponsePublication {
         // One Parser transaction includes both the last token and real EOF.
         // Never publish feed() first and discover a resource failure in finish().
         let delta = if tail.is_empty() {
-            self.observe(&safe, terminal)?
+            self.observe_mode(&safe, terminal, private)?
         } else if safe.is_empty() {
-            self.observe(&tail, terminal)?
+            self.observe_mode(&tail, terminal, private)?
         } else {
             let bytes = safe
                 .len()
@@ -272,21 +290,52 @@ impl ResponsePublication {
                     Ok(text)
                 },
             )?;
-            self.observe(combined.as_str(), terminal)?
+            self.observe_mode(combined.as_str(), terminal, private)?
         };
         self.filter = filter;
         self.ended = terminal;
         Ok(delta)
     }
-    pub(crate) fn feed(&mut self, raw: &str) -> anyhow::Result<crate::ResponseChannels> {
-        self.advance(Some(raw), None)
-    }
-    pub(crate) fn finish(&mut self, raw: &str) -> anyhow::Result<crate::ResponseChannels> {
-        self.advance(None, Some(raw))
-    }
     pub(crate) fn channels(&self) -> &crate::ResponseChannels {
         &self.published
     }
+}
+
+/// Validate token-aligned typed output while the actual turn may still abort.
+/// Shared by both ordinary Reference delivery and staged Native delivery.
+pub(crate) fn validate_channel_fragments(result: &crate::GenerateResult) -> anyhow::Result<()> {
+    if let Some(channels) = &result.channels {
+        ensure!(
+            result.channel_fragments.len() == result.token_ids.len(),
+            "declared result has {} channel rows for {} generated tokens; refuse before committing output",
+            result.channel_fragments.len(),
+            result.token_ids.len()
+        );
+        // An empty generation can expose an authoritative assistant prefill
+        // without inventing a token row or an unearned logprob position.
+        if !result.token_ids.is_empty() {
+            let mut content = channels.content.as_str();
+            let mut reasoning = channels.reasoning.as_str();
+            for row in result.channel_fragments.iter() {
+                content = content
+                    .strip_prefix(row.content.as_str())
+                    .context("channel rows do not reproduce final content before commit")?;
+                reasoning = reasoning
+                    .strip_prefix(row.reasoning.as_str())
+                    .context("channel rows do not reproduce final reasoning before commit")?;
+            }
+            ensure!(
+                content.is_empty() && reasoning.is_empty(),
+                "channel rows omit final channel text; refuse before committing output"
+            );
+        }
+    } else {
+        ensure!(
+            result.channel_fragments.is_empty(),
+            "plain result unexpectedly contains declared channel rows; refuse before committing output"
+        );
+    }
+    Ok(())
 }
 
 /// Prepare the complete immutable channel result inside the existing semantic
@@ -307,20 +356,85 @@ pub(crate) fn project_result(
         "declared response publication needs {token_count} token-aligned raw fragments before semantic commit; prepared {} instead",
         raw_fragments.len()
     );
-    let fragments = crate::ChannelTextFragments::produce(scope, token_count, |index| {
+    // These rows are not transport observations. A later scalar field may
+    // replace an earlier value, so remove its superseded suffix from private
+    // rows before freezing the complete table. Never reuse this for live data.
+    let mut content = Vec::new();
+    let mut reasoning = Vec::new();
+    content.try_reserve_exact(token_count)?;
+    reasoning.try_reserve_exact(token_count)?;
+    let mut previous = crate::ResponseChannels::default();
+    for index in 0..token_count {
         let raw = raw_fragments
             .get(index)
             .context("channel materialization lost its admitted raw fragment")?;
-        if index + 1 == token_count {
-            publication.advance(Some(raw.as_str()), Some(authoritative_raw))
-        } else {
-            publication.feed(raw.as_str())
-        }
-    })?;
-    if token_count == 0 {
-        publication.finish(authoritative_raw)?;
+        let snapshot = publication.advance_mode(
+            Some(raw.as_str()),
+            (index + 1 == token_count).then_some(authoritative_raw),
+            true,
+        )?;
+        rebase_private_rows(
+            &mut content,
+            previous.content.as_str(),
+            snapshot.content.as_str(),
+        )?;
+        rebase_private_rows(
+            &mut reasoning,
+            previous.reasoning.as_str(),
+            snapshot.reasoning.as_str(),
+        )?;
+        previous = snapshot;
     }
+    if token_count == 0 {
+        publication.advance_mode(None, Some(authoritative_raw), true)?;
+    }
+    let fragments = crate::ChannelTextFragments::produce(token_count, |index| {
+        Ok(crate::ResponseChannels {
+            content: crate::Utf8Text::copy_from(
+                scope.clone(),
+                &content[index],
+                crate::ProcessorAllocationRole::Output,
+            )?,
+            reasoning: crate::Utf8Text::copy_from(
+                scope.clone(),
+                &reasoning[index],
+                crate::ProcessorAllocationRole::Output,
+            )?,
+        })
+    })?;
     Ok((Some(publication.channels().clone()), fragments))
+}
+
+/// Keep attribution for the unchanged prefix and assign replacement text to
+/// the token that first resolved it. All indices stay token aligned, including
+/// entries emptied by a later scalar replacement.
+fn rebase_private_rows(rows: &mut Vec<String>, previous: &str, next: &str) -> anyhow::Result<()> {
+    let mut common = previous
+        .bytes()
+        .zip(next.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !next.is_char_boundary(common) {
+        common -= 1;
+    }
+    let mut remove = previous.len() - common;
+    for row in rows.iter_mut().rev() {
+        let count = remove.min(row.len());
+        row.truncate(row.len() - count);
+        remove -= count;
+        if remove == 0 {
+            break;
+        }
+    }
+    ensure!(
+        remove == 0,
+        "private response channel rows do not reproduce their preceding snapshot"
+    );
+    let mut tail = String::new();
+    tail.try_reserve_exact(next.len() - common)?;
+    tail.push_str(&next[common..]);
+    rows.push(tail);
+    Ok(())
 }
 
 pub(crate) struct FundedPublication {
@@ -380,21 +494,77 @@ impl PublicationState {
                     owner.state.scope.same_scope(scope),
                     "channel publication belongs to another processor scope; start a fresh Engine request instead of reusing a foreign output owner"
                 );
-                let current = options
+                let projection = options
                     .response_projection
                     .as_ref()
-                    .and_then(|projection| projection.prepared())
-                    .context(
-                        "declared channel state cannot be reused for an unprepared/plain request",
-                    )?;
-                ensure!(
-                    std::sync::Arc::ptr_eq(current, &owner.state.matcher),
-                    "channel publication belongs to another request matcher; retain its exact admitted options while advancing this cursor"
-                );
-                current.validate_resources(options.text_resources()?)?;
+                    .context("declared channel state cannot be reused for a plain request")?;
+                owner
+                    .state
+                    .matcher
+                    .validate_template(projection.template())?;
                 Ok(Some(owner.state.advance(Some(raw), final_raw)?))
             }
             Self::Unprepared => unreachable!("publication state was established above"),
         }
+    }
+}
+
+#[cfg(test)]
+mod private_channel_rebase_tests {
+    use super::*;
+    fn options(scope: &crate::ProcessorAllocationScope) -> anyhow::Result<crate::GenerateOptions> {
+        let template = crate::response_template::ResponseTemplate::compile(
+            &serde_json::json!({"start_anchor":"[a]", "fields":{
+                "content":{"open_pattern":"<c>\\s*","close":"</c>"}
+            }}),
+        )?;
+        let mut options = crate::GenerateOptions {
+            response_projection: Some(crate::response_template::ResponseProjection::resolve(
+                template,
+                "[a]<c>old".into(),
+                1024,
+                None,
+            )?),
+            max_constraint_bytes: 1024,
+            ..Default::default()
+        };
+        options.prepare_text_execution(
+            None,
+            scope,
+            crate::text_execution::TextExecutionDemand::IfProjected,
+        )?;
+        Ok(options)
+    }
+    #[test]
+    fn private_scalar_replacement_rebases_prior_rows_but_live_retraction_is_rejected()
+    -> anyhow::Result<()> {
+        let scope = crate::ProcessorAllocationScope::standalone(128 * 1024 * 1024);
+        let options = options(&scope)?;
+        let mut private = ResponsePublication::new(&options, &scope)?.unwrap();
+        let mut rows = Vec::new();
+        let first = private.advance_mode(Some("</c>"), None, true)?;
+        rebase_private_rows(&mut rows, "", first.content.as_str())?;
+        let last = private.advance_mode(Some("<c>"), Some("</c><c>"), true)?;
+        rebase_private_rows(&mut rows, first.content.as_str(), last.content.as_str())?;
+        assert_eq!(rows, ["", ""]);
+        assert_eq!(private.channels().content.as_str(), "");
+
+        let mut live = ResponsePublication::new(&options, &scope)?.unwrap();
+        assert_eq!(live.advance(Some("</c>"), None)?.content.as_str(), "old");
+        assert!(live.advance(Some("<c>"), Some("</c><c>")).is_err());
+        assert_eq!(live.channels().content.as_str(), "old");
+        Ok(())
+    }
+    #[test]
+    fn private_rebase_keeps_unicode_prefix_and_empty_token_positions() -> anyhow::Result<()> {
+        let mut rows = Vec::new();
+        rebase_private_rows(&mut rows, "", "é旧")?;
+        rebase_private_rows(&mut rows, "é旧", "é旧")?;
+        rebase_private_rows(&mut rows, "é旧", "é新")?;
+        assert_eq!(rows, ["é", "", "新"]);
+        assert_eq!(rows.concat(), "é新");
+        rebase_private_rows(&mut rows, "é新", "")?;
+        assert_eq!(rows, ["", "", "", ""]);
+        Ok(())
     }
 }

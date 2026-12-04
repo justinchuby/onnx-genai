@@ -632,6 +632,7 @@ impl PreparedTokenPolicy {
         let mut funded_prompt = scope
             .allocate::<TokenId>(prompt.len(), crate::ProcessorAllocationRole::History)
             .map_err(crate::ProcessorConfigurationError::classify)?;
+        funded_prompt.require_backing_release();
         funded_prompt.as_mut_slice().copy_from_slice(prompt);
         let prompt = funded_prompt;
         let preparation = crate::publication_decoder::PreparedPublicationDecoder::prepare(
@@ -650,7 +651,10 @@ impl PreparedTokenPolicy {
             Some(vocabulary),
             text_execution.clone(),
         )
-        .map_err(crate::ProcessorConfigurationError::classify)?;
+        .map_err(crate::ProcessorConfigurationError::classify)?
+        // Admitted runtime token policies require commit_only workflows; their
+        // callback contract replays the complete table after semantic commit.
+        .with_channel_delivery(crate::text_publication::ChannelDelivery::CommitOnly);
         chain.bind_text_execution(text_execution)?;
         let context = if chain.is_empty() {
             crate::ProcessorContext::default()
@@ -1311,6 +1315,10 @@ impl DecodeLoopBackend for SuppliedLogits<'_> {
     }
 }
 impl WorkflowNodeHost for HostedTokenPolicy<'_> {
+    fn logprobs(&self) -> Option<Vec<crate::TokenLogprob>> {
+        self.prepared.state.logprobs.clone()
+    }
+
     fn generation_execution_coverage(&self) -> super::workflow::GenerationExecutionCoverage {
         super::workflow::GenerationExecutionCoverage::InterpretedReceipts
     }
@@ -1522,9 +1530,6 @@ impl GenerationCore for HostedTokenPolicy<'_> {
     fn prefix_cache_hit_len(&self) -> usize {
         0
     }
-    fn logprobs(&self) -> Option<Vec<crate::TokenLogprob>> {
-        self.prepared.state.logprobs.clone()
-    }
     fn has_probability_reporting(&self) -> bool {
         self.prepared.state.logprobs.is_some()
     }
@@ -1673,13 +1678,12 @@ pub(crate) fn run_structured_generation(
         .context("structured generation requires a declared tokens output")?;
     let (values, rows) = plan.execute_retained_with_host_before_commit(
         &mut Some(&mut host),
-        |values, rows, _, host, output| {
-            let output_binding = output.bind(&scope)?;
+        |values, rows, _, host| {
             let tokens =
                 super::generation::prepare_generation_token_output(runtime, values, rows, &scope)?;
             host.context("structured token-policy lost its execution host")?
                 .validate_generation_tokens(output_name, &tokens)?;
-            Ok(Some(output_binding))
+            Ok(())
         },
     )?;
     let publications = std::mem::take(&mut *runtime.worker.last_output_publications.borrow_mut());
@@ -2481,124 +2485,6 @@ graph {name:"actual_post_decoder_target_adapter"
                 );
             }
         }
-    }
-
-    #[cfg(feature = "native-backend")]
-    #[test]
-    fn graph_owned_none_policy_retains_actual_text_owner_and_refuses_without_reset_then_retries()
-    -> anyhow::Result<()> {
-        let root = copied_fixture();
-        let path = root.path().join("inference_metadata.yaml");
-        let mut metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-        let sampler = &mut metadata["pipeline"]["workflow"]["components"]["select"];
-        sampler.as_object_mut().unwrap().remove("contract");
-        sampler["implementation"] =
-            serde_json::json!({"kind":"onnx","artifact":"sampler.onnx.textproto"});
-        std::fs::write(&path, serde_json::to_vec_pretty(&metadata)?)?;
-        write_graph_sampler(root.path());
-        let engine = Engine::from_dir(
-            root.path(),
-            EngineConfig {
-                decode_backend: EngineDecodeBackend::Native,
-                native_device: Some(crate::NativeDecodeDevice::Cpu),
-                ..Default::default()
-            },
-        )?;
-        assert!(!engine.supports_runtime_sampling());
-        let tokenizer = engine
-            .workflow_runtime()
-            .package_tokenizer()
-            .context("authored generic fixture must declare its package tokenizer")?;
-        let prepare = |work| -> anyhow::Result<_> {
-            let mut input = request(GenerateOptions {
-                max_new_tokens: 1,
-                max_constraint_bytes: 4096,
-                max_decoder_work_units: Some(work),
-                stop_sequences: vec![crate::StopSequence::Text("unreachable-stop".into())],
-                ..Default::default()
-            });
-            assert!(input.request.options.response_projection.is_none());
-            let scope = engine.processor_allocation_scope()?;
-            let owner = input
-                .request
-                .options
-                .prepare_text_execution(
-                    Some(tokenizer),
-                    &scope,
-                    crate::text_execution::TextExecutionDemand::Required,
-                )?
-                .unwrap();
-            let prepared = prepare_interpreted_generation(
-                engine.workflow_runtime(),
-                Some(tokenizer),
-                input,
-                scope,
-                Some(owner.clone()),
-            )?;
-            assert!(
-                prepared.policy.is_none(),
-                "actual authored ONNX sampler must exercise the None-policy branch"
-            );
-            assert!(std::sync::Arc::ptr_eq(
-                prepared.text_execution.as_ref().unwrap(),
-                &owner
-            ));
-            Ok((prepared, owner))
-        };
-        let (prepared, owner) = prepare(1_000_000)?;
-        let remaining = owner.resources().work_units() - owner.budget().snapshot().charged_work;
-        owner.budget().charge_work(remaining)?;
-        let mut published = 0;
-        let error = run_prepared_interpreted_generation(
-            engine.workflow_runtime(),
-            Some(tokenizer),
-            prepared,
-            None,
-            Some(&mut |_| {
-                published += 1;
-                Ok(())
-            }),
-        )
-        .unwrap_err();
-        assert_eq!(
-            published, 0,
-            "shared authority refusal must precede committed output delivery"
-        );
-        assert!(
-            crate::decoded_text_control::decoded_text_resource_limit(&error),
-            "shared exhausted owner must stay a typed retryable resource refusal: {error:#}"
-        );
-        assert_eq!(
-            owner.budget().snapshot().charged_work,
-            owner.resources().work_units()
-        );
-        let (retry, renewed) = prepare(2_000_000)?;
-        assert!(!std::sync::Arc::ptr_eq(&owner, &renewed));
-        assert!(owner.validate_scope(renewed.scope()).is_err());
-        let before = renewed.budget().snapshot().charged_work;
-        let result = run_prepared_interpreted_generation(
-            engine.workflow_runtime(),
-            Some(tokenizer),
-            retry,
-            None,
-            None,
-        )?;
-        assert_eq!(result.token_ids.as_slice(), [4]);
-        assert_eq!(result.text.as_str(), "hello");
-        assert!(
-            renewed.budget().snapshot().charged_work > before,
-            "actual generic publication must charge the same issued counter"
-        );
-        assert!(
-            engine
-                .component_invocations()
-                .get("select")
-                .copied()
-                .unwrap_or(0)
-                > 0,
-            "retry must run the actual graph sampler"
-        );
-        Ok(())
     }
 
     #[test]

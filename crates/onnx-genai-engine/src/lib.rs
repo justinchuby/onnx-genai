@@ -43,17 +43,19 @@ pub mod processor_workspace;
 mod state_identity;
 pub use logits::PreparedProcessorChain;
 mod canonical_decode_bound;
+#[cfg(test)]
+mod channel_delivery_tests;
 pub use canonical_decode_bound::TokenTextFragments;
 mod generation_probabilities;
 pub use generation_probabilities::GenerationLogprobs;
 mod generation_payload;
 mod response_channels;
+#[cfg(feature = "native-backend")]
 mod shared_owner;
 pub use response_channels::{ChannelTextFragments, ResponseChannels};
 #[cfg(feature = "native-backend")]
 mod native_file_publication;
-#[cfg(feature = "native-backend")]
-mod output_transaction;
+
 mod processor_history;
 mod publication_decoder;
 mod text_publication;
@@ -281,6 +283,8 @@ pub(crate) fn fixture_engine_config() -> EngineConfig {
     EngineConfig {
         #[cfg(feature = "native-backend")]
         decode_backend: EngineDecodeBackend::Native,
+        #[cfg(feature = "native-backend")]
+        native_device: Some(NativeDecodeDevice::Cpu),
         #[cfg(not(feature = "native-backend"))]
         decode_backend: EngineDecodeBackend::Ort,
         ..EngineConfig::default()
@@ -315,6 +319,5 @@ mod contextual_search;
 mod regex_stream;
 mod strip_domain;
 
-mod regex_memory;
 mod regex_program;
 mod regex_replace;

@@ -166,10 +166,11 @@ impl WorkflowExecutionAdmission {
                 version, structure, ..
             } if version == DFLASH_FLAT_BLOCK_V1.version
                 && matches!(structure.as_ref(), DFlashStructure::Base)
-                && matches!(
+                && (matches!(
                     backend,
                     EngineDecodeBackend::Auto | EngineDecodeBackend::Ort
-                ) =>
+                ) || (cfg!(feature = "native-backend")
+                    && backend == EngineDecodeBackend::Native)) =>
             {
                 Self::Admitted
             }
@@ -1574,7 +1575,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_implemented_dflash_v1_ort_pair_is_admitted() {
+    fn only_implemented_dflash_v1_component_backends_are_admitted() {
         let dflash = onnx_genai_metadata::parse_metadata(
             include_str!("../../tests/fixtures/dflash-admission/inference_metadata.yaml"),
             Some("yaml"),
@@ -1586,8 +1587,12 @@ mod tests {
         );
         assert_eq!(
             WorkflowExecutionAdmission::from_metadata(&dflash, EngineDecodeBackend::Native),
-            WorkflowExecutionAdmission::DFlashUnavailable {
-                version: "1".to_string(),
+            if cfg!(feature = "native-backend") {
+                WorkflowExecutionAdmission::Admitted
+            } else {
+                WorkflowExecutionAdmission::DFlashUnavailable {
+                    version: "1".to_string(),
+                }
             }
         );
 

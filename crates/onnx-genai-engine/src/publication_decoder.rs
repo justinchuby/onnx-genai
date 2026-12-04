@@ -49,13 +49,6 @@ impl PreparedPublicationDecoder {
         scope: &ProcessorAllocationScope,
         execution: Option<Arc<crate::text_execution::PreparedTextExecution>>,
     ) -> anyhow::Result<Option<Arc<Self>>> {
-        if let Some(matcher) = options
-            .response_projection
-            .as_ref()
-            .and_then(|projection| projection.prepared())
-        {
-            matcher.validate_scope(scope)?;
-        }
         if let Some(contextual) = crate::contextual_decoder::ContextualDecoderPlan::prepare(
             tokenizer, options, scope, execution,
         )? {
@@ -68,7 +61,6 @@ impl PreparedPublicationDecoder {
                     tokenizer,
                     crate::tokenization::SpecialTokenHandling::Preserve,
                     &contextual,
-                    scope,
                 )?
                 .context("proved contextual streaming shape did not resolve a byte contract")?;
                 let contract = Arc::new(contract);
@@ -125,7 +117,7 @@ impl PreparedPublicationDecoder {
         if let Some(plan) = self.contextual() {
             crate::byte_stream::StreamWork::with_matcher_budget(
                 usize::try_from(plan.limits().work).unwrap_or(usize::MAX),
-                plan.operation_budget(crate::decoded_text_control::probe(), &self.scope),
+                plan.operation_budget(crate::decoded_text_control::probe()),
             )
         } else {
             crate::byte_stream::StreamWork::new(self.limit.get().saturating_mul(64).max(4096))
