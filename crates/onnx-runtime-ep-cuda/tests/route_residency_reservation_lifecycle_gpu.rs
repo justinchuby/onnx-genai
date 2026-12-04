@@ -198,6 +198,7 @@ fn qmoe_graph_and_bank(mapping_id: usize) -> (Graph, NodeId, FinalizedExpertBank
             };
             let layout = ExpertTensorLayout {
                 version: 1,
+                source_shape: vec![EXPERTS, 1, shape[2]],
                 experts: EXPERTS,
                 rows_per_expert: 1,
                 storage_elements_per_row: shape[2],

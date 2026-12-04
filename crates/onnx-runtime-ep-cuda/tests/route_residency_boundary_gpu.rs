@@ -265,6 +265,7 @@ fn make_aligned_catalog(n_experts: usize, gran: usize, file_offset: usize) -> We
     let cols = gran / rows;
     let layout = ExpertTensorLayout {
         version: 1,
+        source_shape: vec![n_experts, rows, cols],
         experts: n_experts,
         rows_per_expert: rows,
         storage_elements_per_row: cols,

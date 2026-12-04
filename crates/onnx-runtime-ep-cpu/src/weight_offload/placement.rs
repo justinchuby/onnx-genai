@@ -404,6 +404,7 @@ mod tests {
             tensor_bytes,
             ExpertTensorLayout {
                 version: 1,
+                source_shape: vec![experts, 1, bytes_per_expert],
                 experts,
                 rows_per_expert: 1,
                 storage_elements_per_row: bytes_per_expert,
@@ -506,6 +507,7 @@ mod tests {
             64,
             ExpertTensorLayout {
                 version: 1,
+                source_shape: vec![1, 1, 64],
                 experts: 1,
                 rows_per_expert: 1,
                 storage_elements_per_row: 64,

@@ -9395,6 +9395,7 @@ mod tests {
         };
         let layout = onnx_runtime_loader::ExpertTensorLayout {
             version: 1,
+            source_shape: vec![3, 2, 4],
             experts: 3,
             rows_per_expert: 2,
             storage_elements_per_row: 4,
@@ -9656,6 +9657,7 @@ mod tests {
     fn expert_catalog(pageable: bool) -> onnx_runtime_loader::WeightRegionCatalog {
         let mut layout = onnx_runtime_loader::ExpertTensorLayout {
             version: 1,
+            source_shape: vec![3, 2, 4],
             experts: 3,
             rows_per_expert: 2,
             storage_elements_per_row: 4,

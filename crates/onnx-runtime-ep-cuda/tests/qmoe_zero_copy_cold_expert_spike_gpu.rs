@@ -1512,6 +1512,7 @@ fn crate_residency_for_stress(
 fn qmoe_style_catalog() -> onnx_runtime_loader::WeightRegionCatalog {
     let layout = onnx_runtime_loader::ExpertTensorLayout {
         version: 1,
+        source_shape: vec![QWEN15_MOE_A27B.experts, 2, 4],
         experts: QWEN15_MOE_A27B.experts,
         rows_per_expert: 2,
         storage_elements_per_row: 4,

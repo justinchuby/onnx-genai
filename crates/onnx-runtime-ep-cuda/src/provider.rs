@@ -4736,6 +4736,20 @@ impl ExecutionProvider for CudaExecutionProvider {
         }
     }
 
+    fn expert_bank_metadata(
+        &self,
+        graph: &onnx_runtime_ir::Graph,
+        node: &Node,
+    ) -> Result<Vec<onnx_runtime_ep_api::ExpertBankMetadata>> {
+        let Some(opset) = graph.effective_opset(node) else {
+            return Ok(Vec::new());
+        };
+        let Some(factory) = self.registry.lookup(&node.op_type, &node.domain, opset) else {
+            return Ok(Vec::new());
+        };
+        factory.expert_bank_metadata(graph, node)
+    }
+
     fn get_kernel(&self, op: &Node, shapes: &[Vec<usize>], opset: u64) -> Result<Box<dyn Kernel>> {
         if self.executor_kernel_scope(op) == ExecutorKernelScope::Required {
             return Err(EpError::KernelFailed(format!(

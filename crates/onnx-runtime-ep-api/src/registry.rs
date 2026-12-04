@@ -54,6 +54,16 @@ pub trait ExpertProgramBuilder: Send {
 
 /// Creates kernels for a specific op.
 pub trait KernelFactory: Send + Sync {
+    /// Cold source geometry only. The caller separately validates immutable
+    /// initializer ownership/backing; this does not enable paging or compile a body.
+    fn expert_bank_metadata(
+        &self,
+        _graph: &onnx_runtime_ir::Graph,
+        _node: &Node,
+    ) -> Result<Vec<crate::ExpertBankMetadata>> {
+        Ok(Vec::new())
+    }
+
     /// Cold metadata-only capability. No source weight materialization, target
     /// compilation or resource admission occurs during discovery.
     fn expert_program(

@@ -1105,6 +1105,24 @@ impl ExecutionProvider for CpuExecutionProvider {
         }
     }
 
+    fn expert_bank_metadata(
+        &self,
+        graph: &onnx_runtime_ir::Graph,
+        node: &Node,
+    ) -> Result<Vec<onnx_runtime_ep_api::ExpertBankMetadata>> {
+        let Some(opset) = graph.effective_opset(node) else {
+            return Ok(Vec::new());
+        };
+        let Some(factory) = self
+            .context
+            .registry
+            .lookup(&node.op_type, &node.domain, opset)
+        else {
+            return Ok(Vec::new());
+        };
+        factory.expert_bank_metadata(graph, node)
+    }
+
     fn get_kernel(&self, op: &Node, shapes: &[Vec<usize>], opset: u64) -> Result<Box<dyn Kernel>> {
         // Select the highest registered `since_version` that is <= the graph's
         // effective opset for this op's domain. Ops with a single registration
@@ -1635,6 +1653,113 @@ mod host_copy_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expert_metadata_forwarding_selects_effective_registry_revision_without_compilation() {
+        use onnx_runtime_ep_api::{ExpertBankMetadata, KernelFactory, OpKey, WorkspacePlanning};
+        use onnx_runtime_loader::{ExpertQuantization, ExpertStorageOrder, ExpertTensorLayout};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct Factory {
+            block: usize,
+            creates: Arc<AtomicUsize>,
+        }
+        impl KernelFactory for Factory {
+            fn expert_bank_metadata(
+                &self,
+                _: &onnx_runtime_ir::Graph,
+                node: &Node,
+            ) -> Result<Vec<ExpertBankMetadata>> {
+                Ok(vec![ExpertBankMetadata {
+                    value: node.inputs[0].unwrap(),
+                    layout: ExpertTensorLayout {
+                        version: 1,
+                        source_shape: vec![1],
+                        experts: 1,
+                        rows_per_expert: 1,
+                        storage_elements_per_row: 1,
+                        order: ExpertStorageOrder::ExpertMajor,
+                        quantization: Some(ExpertQuantization {
+                            bits: 4,
+                            block_size: self.block,
+                            blocks_per_row: 1,
+                        }),
+                    },
+                }])
+            }
+            fn create(&self, _: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+                self.creates.fetch_add(1, Ordering::Relaxed);
+                Err(EpError::KernelFailed(
+                    "metadata query must not compile a kernel".into(),
+                ))
+            }
+        }
+        let creates = Arc::new(AtomicUsize::new(0));
+        let mut provider = CpuExecutionProvider::new().unwrap();
+        let registry = &mut Arc::get_mut(&mut provider.context).unwrap().registry;
+        for (since, end) in [(1, 4), (5, 7)] {
+            registry.register_through(
+                OpKey::new("MetadataProbe", "test.expert", since),
+                end,
+                WorkspacePlanning::None,
+                Box::new(Factory {
+                    block: since as usize,
+                    creates: creates.clone(),
+                }),
+            );
+        }
+        let mut graph = onnx_runtime_ir::Graph::new();
+        let value = graph.create_value(DataType::Uint8, onnx_runtime_ir::static_shape([1]));
+        let mut node = Node::new(
+            onnx_runtime_ir::NodeId(0),
+            "MetadataProbe",
+            vec![Some(value)],
+            vec![],
+        );
+        node.domain = "test.expert".into();
+        assert!(
+            provider
+                .expert_bank_metadata(&graph, &node)
+                .unwrap()
+                .is_empty()
+        );
+        for (opset, expected) in [
+            (1, Some(1)),
+            (4, Some(1)),
+            (5, Some(5)),
+            (7, Some(5)),
+            (8, None),
+        ] {
+            graph.opset_imports.insert(node.domain.clone(), opset);
+            let facts = provider.expert_bank_metadata(&graph, &node).unwrap();
+            assert_eq!(
+                facts
+                    .first()
+                    .map(|f| f.layout.quantization.unwrap().block_size),
+                expected
+            );
+        }
+        // A real per-node source revision takes precedence over graph imports.
+        node.version = Some(1);
+        assert_eq!(
+            provider.expert_bank_metadata(&graph, &node).unwrap()[0]
+                .layout
+                .quantization
+                .unwrap()
+                .block_size,
+            1
+        );
+        node.op_type = "UnregisteredProbe".into();
+        assert!(
+            provider
+                .expert_bank_metadata(&graph, &node)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(creates.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     #[cfg_attr(

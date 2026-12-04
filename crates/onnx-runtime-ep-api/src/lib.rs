@@ -40,6 +40,8 @@ pub mod bit_cast;
 pub mod bitshift;
 pub mod det;
 pub mod epcontext;
+pub mod expert_banks;
+pub use expert_banks::ExpertBankMetadata;
 pub mod float8_cast;
 pub mod gemm;
 mod host_output;

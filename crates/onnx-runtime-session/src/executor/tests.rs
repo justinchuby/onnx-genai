@@ -5694,6 +5694,8 @@ impl Kernel for WorkspaceOnlyKernel {
 struct WeightDeliveryEp {
     cpu: CpuExecutionProvider,
     lazy: bool,
+    // Some runs real CPU kernels; bool controls only cold metadata observation.
+    native_metadata_observer: Option<bool>,
     optional_input_contract: bool,
     host_mapping_slots: Vec<(NodeId, usize)>,
     deliveries: Arc<std::sync::Mutex<Vec<&'static str>>>,
@@ -5749,6 +5751,7 @@ impl WeightDeliveryEp {
         Self {
             cpu,
             lazy,
+            native_metadata_observer: None,
             optional_input_contract: false,
             host_mapping_slots: Vec::new(),
             deliveries,
@@ -5780,6 +5783,27 @@ impl WeightDeliveryEp {
 }
 
 impl ExecutionProvider for WeightDeliveryEp {
+    fn expert_bank_metadata(
+        &self,
+        graph: &Graph,
+        node: &Node,
+    ) -> onnx_runtime_ep_api::Result<Vec<onnx_runtime_ep_api::ExpertBankMetadata>> {
+        if let Some(enabled) = self.native_metadata_observer {
+            return if enabled {
+                self.cpu.expert_bank_metadata(graph, node)
+            } else {
+                Ok(Vec::new())
+            };
+        }
+        if node.op_type == "QMoE" && node.domain == "com.microsoft" {
+            Ok(onnx_runtime_ep_api::expert_banks::qmoe_metadata(
+                graph, node,
+            ))
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     fn lazy_weight_delivery(
         &self,
         node: &Node,
@@ -5833,6 +5857,11 @@ impl ExecutionProvider for WeightDeliveryEp {
         input_dtypes: &[DataType],
         _layouts: &[TensorLayout],
     ) -> KernelMatch {
+        if self.native_metadata_observer.is_some() {
+            return self
+                .cpu
+                .supports_op(op, opset, _shapes, input_dtypes, _layouts);
+        }
         if self.optional_input_contract && op.op_type == "OptionalContract" {
             let expected: Vec<_> = op
                 .inputs
@@ -5899,6 +5928,9 @@ impl ExecutionProvider for WeightDeliveryEp {
         _shapes: &[Vec<usize>],
         _opset: u64,
     ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
+        if self.native_metadata_observer.is_some() {
+            return self.cpu.get_kernel(op, _shapes, _opset);
+        }
         if self.optional_input_contract && op.op_type == "OptionalContract" {
             assert_eq!(
                 _shapes.len(),
@@ -6041,6 +6073,11 @@ impl ExecutionProvider for WeightDeliveryEp {
     ) -> onnx_runtime_ep_api::Result<Option<Box<dyn onnx_runtime_ep_api::RoutedResidencyGuardHandle>>>
     {
         self.routed_residency_calls.fetch_add(1, Ordering::Relaxed);
+        if self.native_metadata_observer.is_some() {
+            return Err(EpError::KernelFailed(
+                "metadata-only CPU execution must not request residency".into(),
+            ));
+        }
         let proof = onnx_runtime_ep_api::prove_routed_residency(requirement, catalog);
         struct TestGuardHandle(onnx_runtime_ep_api::RoutedResidencyProof);
         impl onnx_runtime_ep_api::RoutedResidencyGuardHandle for TestGuardHandle {
@@ -6692,6 +6729,181 @@ fn qmoe_expert_region_fixture() -> (Graph, Arc<WeightStore>, std::path::PathBuf)
     let mut store = WeightStore::new();
     store.map_external(&path).unwrap();
     (graph, Arc::new(store), path)
+}
+
+#[test]
+fn routed_factory_catalogs_real_fused_external_banks_without_paging_or_body_compile() {
+    use onnx_runtime_ir::dequantize_packed::Format;
+    use onnx_runtime_optimizer::{OptimizationPass, PassContext};
+    for formats in [[None, None], [Some(Format::Q4_0), Some(Format::Q8_0)]] {
+        let mut graph =
+            onnx_runtime_ort_testkit::routed_moe::fixture_banks(3, 32, 32, formats).graph;
+        onnx_runtime_optimizer::quantized_grouped::QuantizedGroupedFusion
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        onnx_runtime_optimizer::routed_moe::RoutedMoeFusion
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        let node = graph
+            .nodes
+            .values()
+            .find(|node| node.op_type == onnx_runtime_ir::routed_moe::OP)
+            .expect("real standard grouped source must fuse")
+            .clone();
+        let banks: Vec<_> = node.inputs[2..].iter().copied().flatten().collect();
+        let path = std::env::temp_dir().join(format!(
+            "cold-expert-metadata-{}-{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut payload = vec![0u8; 17];
+        for &value in &banks {
+            let metadata = graph.value(value);
+            let shape = onnx_runtime_ir::as_static_shape(&metadata.shape).unwrap();
+            let bytes = metadata
+                .dtype
+                .checked_storage_bytes(shape.iter().product())
+                .unwrap();
+            let weight = WeightRef::External {
+                path: path.clone(),
+                offset: payload.len(),
+                length: bytes,
+                dtype: metadata.dtype,
+                dims: shape,
+            };
+            let name = metadata.name.as_deref().unwrap_or("");
+            if metadata.dtype == DataType::Float32 {
+                for _ in 0..bytes / 4 {
+                    payload.extend_from_slice(&0.125f32.to_ne_bytes());
+                }
+            } else {
+                payload.resize(
+                    payload.len() + bytes,
+                    if name.starts_with('z') { 0x77 } else { 0x88 },
+                );
+            }
+            graph.inputs.retain(|&input| input != value);
+            graph.set_initializer(value, weight);
+        }
+        std::fs::write(&path, payload).unwrap();
+        let mut weights = WeightStore::new();
+        weights.map_external(&path).unwrap();
+        let weights = Arc::new(weights);
+        let cpu = CpuExecutionProvider::new().unwrap();
+        let (handles, catalogs) =
+            super::build::build_lazy_weight_handles_and_candidates(&graph, &weights, &cpu).unwrap();
+        assert!(handles.is_empty());
+        assert_eq!(catalogs.len(), banks.len());
+        for &value in &banks {
+            let weight = &graph.initializers[&value];
+            let catalog = &catalogs[&value];
+            assert!(catalog.is_pageable(), "{:?}", catalog.pageability());
+            assert_eq!(catalog.layout().source_shape, weight.dims());
+            let WeightRef::External { offset, length, .. } = weight else {
+                panic!("real external source required");
+            };
+            assert_eq!(catalog.tensor_offset(), *offset);
+            assert_eq!(catalog.tensor_len(), *length);
+            for expert in 0..3 {
+                let absolute = catalog.region(expert).unwrap();
+                assert_eq!(absolute.offset, offset + expert * length / 3);
+                assert_eq!(absolute.len, length / 3);
+                let range = catalog.relative_range(expert).unwrap();
+                assert_eq!(
+                    range,
+                    (expert * catalog.tensor_len() / 3)..((expert + 1) * catalog.tensor_len() / 3)
+                );
+            }
+        }
+        if formats == [None, None] {
+            // Same actual CPU graph with/without discovery: metadata must not
+            // activate callbacks, requests or alter successful/failing execution.
+            let mut observations = Vec::new();
+            for enabled in [false, true] {
+                let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let mut observer = WeightDeliveryEp::new(false, deliveries.clone());
+                observer.native_metadata_observer = Some(enabled);
+                let observer = Arc::new(observer);
+                let mut exec = Executor::build(
+                    graph.clone(),
+                    weights.clone(),
+                    observer.clone(),
+                    None,
+                    None,
+                    &Default::default(),
+                )
+                .unwrap();
+                assert_eq!(
+                    exec.expert_region_candidates().len(),
+                    if enabled { banks.len() } else { 0 }
+                );
+                assert!(exec.weight_handles.is_empty());
+                let x = Tensor::from_f32(&[1, 3, 32], &vec![0.25; 96]).unwrap();
+                let router =
+                    Tensor::from_f32(&[3, 3], &[2., 1., 0., 2., 1., 0., 2., 1., 0.]).unwrap();
+                let output = exec.run(&[("x", &x), ("router", &router)]).unwrap()[0].to_vec_f32();
+                assert!(output.iter().all(|v| v.is_finite()));
+                assert!(output.iter().any(|v| *v != 0.));
+                let invalid = Tensor::from_f32(&[1, 3, 31], &vec![0.25; 93]).unwrap();
+                assert!(exec.run(&[("x", &invalid), ("router", &router)]).is_err());
+                assert_eq!(
+                    exec.run(&[("x", &x), ("router", &router)]).unwrap()[0].to_vec_f32(),
+                    output
+                );
+                assert_eq!(observer.routed_residency_calls.load(Ordering::Relaxed), 0);
+                observations.push((
+                    output,
+                    observer.allocations.load(Ordering::Relaxed),
+                    observer.host_uploads.load(Ordering::Relaxed),
+                    deliveries.lock().unwrap().clone(),
+                ));
+            }
+            assert_eq!(observations[0], observations[1]);
+        }
+        // Ordinary unknown/mutable banks remain legal graph operands, not source proofs.
+        graph.add_input(banks[0]);
+        let (_, filtered) =
+            super::build::build_lazy_weight_handles_and_candidates(&graph, &weights, &cpu).unwrap();
+        assert_eq!(filtered.len(), banks.len() - 1);
+        drop(weights);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn expert_metadata_discovery_without_paging_keeps_lazy_delivery_disabled() {
+    let (mut graph, weights, _path) = qmoe_expert_region_fixture();
+    let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let allocations = Arc::new(AtomicUsize::new(0));
+    let uploads = Arc::new(AtomicUsize::new(0));
+    let ep = WeightDeliveryEp::non_host(
+        false,
+        deliveries.clone(),
+        allocations.clone(),
+        uploads.clone(),
+    );
+    let (handles, candidates) =
+        super::build::build_lazy_weight_handles_and_candidates(&graph, &weights, &ep).unwrap();
+    assert!(handles.is_empty());
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates.values().all(|catalog| catalog.is_pageable()));
+    let value = *graph.initializers.keys().next().unwrap();
+    graph.add_input(value);
+    let (_, filtered) =
+        super::build::build_lazy_weight_handles_and_candidates(&graph, &weights, &ep).unwrap();
+    assert_eq!(
+        filtered.len(),
+        1,
+        "overridable defaults are not immutable bank sources"
+    );
+    assert!(!filtered.contains_key(&value));
+    assert!(deliveries.lock().unwrap().is_empty());
+    assert_eq!(allocations.load(Ordering::Relaxed), 0);
+    assert_eq!(uploads.load(Ordering::Relaxed), 0);
+    assert_eq!(ep.routed_residency_calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]
