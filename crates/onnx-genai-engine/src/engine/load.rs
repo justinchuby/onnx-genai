@@ -1418,11 +1418,18 @@ impl Engine {
         };
         let graph_files = graph_weights.for_graph(&model_directory.model_path)?;
         let keyed_weight_files = graph_files.map_or(&[][..], |files| files.containers.as_slice());
-        // No external decoder payload may be opened by CPU planning before
-        // its final Engine Host authority and process manager exist.
+        // CPU and explicitly scoped plugins admit original external decoder
+        // backing before planning under their final Engine Host domain.
         let host_planning = if let Some(imported) = prepared.import() {
             Some(imported.planning.clone())
-        } else if matches!(native_device, crate::native_decode::NativeDecodeDevice::Cpu) {
+        } else if matches!(
+            native_device,
+            crate::native_decode::NativeDecodeDevice::Cpu
+                | crate::native_decode::NativeDecodeDevice::Plugin {
+                    host_arenas: Some(_),
+                    ..
+                }
+        ) {
             Some(
                 super::governor::HostPlanningDomain::resolve(
                     &config.limits,
