@@ -20,7 +20,7 @@ impl StartupSourceArgs {
     fn augment(command: clap::Command, required: bool) -> clap::Command {
         use clap::{Arg, ArgGroup, value_parser};
         command
-            .arg(Arg::new("model").value_name("MODEL").env(required.then_some("ONNX_GENAI_MODEL")).value_parser(value_parser!(PathBuf)).help("Single-model directory containing an authored ONNX model and tokenizer"))
+            .arg(Arg::new("model").value_name("MODEL").env(required.then_some("ONNX_GENAI_MODEL")).value_parser(value_parser!(PathBuf)).help("Original GGUF file (including complete split sources) or authored model directory"))
             .arg(Arg::new("models_dir").long("models-dir").value_name("MODELS_DIR").env(required.then_some("ONNX_GENAI_MODELS_DIR")).value_parser(value_parser!(PathBuf)).help("Parent directory whose immediate subdirectories are model packages"))
             .arg(Arg::new("models_config").long("models-config").value_name("MODELS_CONFIG").env(required.then_some("ONNX_GENAI_MODELS_CONFIG")).value_parser(value_parser!(PathBuf)).help("TOML or JSON model catalog"))
             .arg(Arg::new("hf_repo").long("hf-repo").value_name("HF_REPO").env(required.then_some("LLAMA_ARG_HF_REPO")).help("Download a pinned Hub source before binding HTTP; requires --model-cache-dir"))

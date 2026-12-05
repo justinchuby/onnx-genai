@@ -394,8 +394,10 @@ fn lower(
     let mut values = output_states(outputs);
     values.push(("logits", logits));
     let names = values.iter().map(|x| x.0).collect();
+    // Carried inputs and task outputs have distinct ABI names. Numerical
+    // observation aliases below remain stable and independent of that wiring.
     for (name, value) in values {
-        g.output(name, &value).unwrap();
+        g.output(&format!("next_{name}"), &value).unwrap();
     }
     (g.finish().unwrap(), names)
 }

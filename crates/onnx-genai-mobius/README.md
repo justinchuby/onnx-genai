@@ -30,9 +30,10 @@ GQA, per-layer geometry and declared F32/F16/BF16 KV storage.
 Packed weights retain their physical encoding for Native operators. Unsupported
 architecture, source fields and tensor semantics fail explicitly. Other GGUF architectures,
 additional input frontends and full companion-component coverage remain work.
-Shared CLIP + two-affine MLP and embedding modules have Native primitive
-coverage; paired decoder/projector products and Server/Hub wiring have not yet
-completed their integrated acceptance.
+Shared CLIP + two-affine MLP and embedding modules also execute through paired
+Engine and HTTP/Hub paths. Complete source groups preserve a metadata-only first
+shard and original per-file tensor storage; read-only sources need no generated
+ONNX or metadata artifact.
 
 The previous `graph_recipe` implementation is a transitional regression oracle.
 Engine direct GGUF loading uses typed builders and the admitted source; it needs
@@ -90,7 +91,7 @@ causal decoder. Packed banks preserve original encoded storage. Modeling uses st
 selects optimized kernels from those structural operations. Shared experts and unconsumed topology facts reject
 explicitly. This is a bounded routed profile, not all MoE families.
 
-The current source-primitive cohort passed all 86 Native crate tests with ORT
+An earlier source-primitive cohort passed all 86 Native crate tests with ORT
 unavailable and no ignored tests. This includes actual parameter geometry,
 standard-op routed MoE, grouped residual F16/BF16 stage rounding, stateful n-gram
 lookup, causal convolution and grouped selection, as well as the earlier dense,
@@ -110,10 +111,25 @@ Default graph construction targets ONNX opset 29. `nn` modeling authors standard
 operators and explicit original-storage decoding, rather than provider-fused
 operators; optimized selection belongs to execution-provider structural fusion.
 
-These primitive results do not establish a complete Qwen4 frontend or model.
-Gated-delta mixer, conditioned n-gram composition, QSA pooling/physical lookup,
-hybrid state, Qwen4 vision and MTP remain unaccepted product work. Later source
-packets do not inherit the 86-test result. Shared generation/decision entries,
-paired image product/Hub/HTTP acceptance,
-other architectures (including the source-only StarCoder2 candidate), arbitrary
-real checkpoints, multimedia and device coverage remain open.
+Qwen4's `qwen4exp` frontend builds the dense-valid B1/F32 text trunk using
+shared conditioned n-gram, gated-delta, QSA indexer/selection, routed/shared FFN
+and hyper-connection modules. Actual Native backbone and public GGUF Task
+exports were independently compared to NumPy on the same original synthetic
+GGUF: 50 complete arrays per export across whole prefill and four cached
+chunks, including all eight state tensors. See
+[the reproducible reference](tests/fixtures/qwen4/PROVENANCE.md). The Task test
+also checks the committed independent arrays on ordinary Cargo runs.
+
+Canonical state carries actual I64/nonzero seeds and bounded whole replacement;
+Native Engine tests cover cached execution, original-mapping ownership and
+cancellation after a real forward with healthy retry. Hub tests cover a missing
+shard followed by complete download, load and buffered/SSE generation. The IQ4
+ngram test validates selected-row fusion under a limit that rejects a genuinely
+observable full decoded table; this is not a process RSS ceiling.
+
+Qwen4 vision, MTP, task-level padding/packing, full checkpoints and GPU acceptance
+remain open. Other GGUF architectures (including the source-only StarCoder2
+candidate), arbitrary companion formats and multimedia also remain work. The
+earlier 86-test receipt is scoped historical evidence; later code requires its
+own tests. No architecture aliases or unsupported-declaration fallback imply
+support.

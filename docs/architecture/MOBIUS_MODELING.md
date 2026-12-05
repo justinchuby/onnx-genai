@@ -133,13 +133,21 @@ The shared primitives follow pinned
 [Qwen4 modeling equations](https://github.com/huggingface/transformers/blob/08641c5b43aff7e606734299c606e3a62171bc5f/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py)
 and explicit source transforms; the
 [GGUF converter](https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/qwen4exp.py)
-is a separate source contract. These references do not establish a complete
-Qwen4 frontend. Gated-delta mixer, conditioned n-gram composition, QSA pooling
-and physical lookup, hybrid state, Qwen4 vision and MTP still require their own
-acceptance; later source packets do not inherit the 86-test result.
+is a separate source contract. The dense-valid B1/F32 `qwen4exp` text Task now
+composes these modules with canonical I64/nonzero state seeds and bounded
+replacement. Separate actual Native backbone and GGUF Task exports compare all
+50 whole/chunk output arrays each against the same-source independent NumPy
+reference. The committed Task golden checks dtype, full shape and every value;
+see [provenance](../../crates/onnx-genai-mobius/tests/fixtures/qwen4/PROVENANCE.md).
 
-Paired image products, shared generation/decision entries and Hub/HTTP wiring
-still require their final integrated product acceptance. StarCoder2 remains a
-source-only candidate outside this accepted cohort. Full GGUF architectures,
-companion components, multimedia and device coverage remain open; a small
-no-tokenizer authored MoE fixture is not a complete checkpoint/package.
+Builder facts retain partially known shape vectors, integer truncating division
+and unchanged Pad axes. Query shape relations use real graph operations; no
+module supplies invented type annotations or weakens dimension guards. Original
+merged and grouped parameter geometry is retained and reshaped only as a read
+view during computation.
+
+Paired CLIP/embedding, named generation/decision and complete GGUF source groups
+have separate Engine/HTTP/Hub acceptance. Qwen4 vision/MTP, full checkpoints,
+task padding/packing, GPU execution and remaining architectures/components stay
+outside this accepted text scope. StarCoder2 is still source-only. Historical
+86-test results do not transfer to later code.

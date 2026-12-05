@@ -49,9 +49,9 @@ standard or a limit on the port's scope.
 | Qwen3 dense decoder | Bounded full-causal split-half profile with actual per-head Q/K RMS scales before RoPE, GQA and explicit field/tensor closure; full Native outputs, same-GGUF Python/NumPy comparison and separate Engine cancellation/read-only/no-Disk acceptance |
 | Gemma dense decoder | Bounded full-causal split-half profile: tanh GeGLU, effective GGUF RMS scales without a second offset, exact sqrt(hidden) on lookup only and raw tied embedding logits; Native scalar/Q4, same-source hidden64 Python/NumPy and separate Engine acceptance |
 | Qwen3MoE routed decoder | Shared causal/QK-RMS/split-half path with original expert-major gate/up/down banks, full-softmax TopK and selected normalization; standard-op routed construction, four Native primitive tests and executed same-original-GGUF Native/Python/NumPy tensor reference; no tokenizer/checkpoint or public product acceptance implied |
-| Qwen4-related shared primitives | Grouped effective/offset RMS and gated residual, stateful n-gram lookup, causal convolution and grouped causal selection have scoped Native acceptance; no complete Qwen4 frontend, hybrid model/state, vision or MTP acceptance |
-| CLIP + MLP / embedding components | Value/Module-based reusable primitives with Native tests; paired decoder/projector product and Server/Hub acceptance remain pending |
-| Shared generation/decision entries | Independent source candidate; integrated product acceptance remains pending |
+| Qwen4 experimental text trunk | Dense-valid B1/F32 `qwen4exp` frontend, conditioned n-gram, GDN/QSA and routed/shared FFN with canonical mixed state; same-original-GGUF Native/NumPy full-output reference, public Engine and split Hub text paths; no full checkpoint, vision, MTP, task padding/packing or GPU acceptance |
+| CLIP + MLP / embedding components | Reusable Native modules plus paired original-source Engine/HTTP/Hub paths; source ownership, image-dependent scores, physical context and cancellation/retry are exercised |
+| Shared generation/decision entries | Actual loaded backbone/head sources shared across named entries, with separate mutable state and RNG; Engine and HTTP acceptance |
 | Other companion components | Remaining work; primitive CLIP/embedding coverage is not arbitrary mmproj/any-resolution/audio/video support |
 | Other architectures/variants | Remaining work; no LLAMA fallback or family-name alias constitutes support |
 
@@ -125,13 +125,13 @@ keyed loader and Native session. See the
 [modeling contract](../architecture/MOBIUS_MODELING.md) and
 [actual module tests](../../crates/onnx-genai-mobius/tests/nn_modules_native.rs).
 
-The current source-primitive cohort passed all 86 Native crate tests with ORT
+An earlier source-primitive cohort passed all 86 Native crate tests with ORT
 unavailable and no ignored tests, including four tests in
 [`qwen3moe_native.rs`](../../crates/onnx-genai-mobius/tests/qwen3moe_native.rs),
 its same-GGUF Native golden, parameter-geometry controls, standard-op routed
 MoE, grouped residual half-stage rounding, stateful n-gram lookup, causal
 convolution and grouped selection. Separately scoped results passed 567 metadata
-and 94 preprocessing tests. Engine/HTTP product acceptance is still pending.
+and 94 preprocessing tests. These historical counts predate the Engine/HTTP acceptance described below.
 
 Historical canonical inference evidence remains 397 tests and one compiled
 doctest, excluding the newly proposed dynamic ConstantOfShape fallback. Two
@@ -154,7 +154,7 @@ Removing selected-weight normalization differs by `0.025756001472473145` in logi
 and the new case in
 [`python_dense_native.rs`](../../crates/onnx-genai-mobius/tests/python_dense_native.rs)
 provide reproducible repository inputs. The same-original-GGUF Native case
-also passed in the current 86-test cohort, checking every committed reference
+also passed in that earlier 86-test cohort, checking every committed reference
 array; this is a distinct actual Native result alongside the Python comparison.
 The source contains no tokenizer metadata and Python explicitly omitted its
 tokenizer export, so this is not full checkpoint/tokenizer/package support.
@@ -163,13 +163,22 @@ Qwen4 work is anchored to the pinned
 [official model config](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/config.json),
 [Transformers implementation](https://github.com/huggingface/transformers/blob/08641c5b43aff7e606734299c606e3a62171bc5f/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py)
 and [GGUF converter](https://github.com/ggml-org/llama.cpp/blob/230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d/conversion/qwen4exp.py).
-The GGUF route is `qwen4exp`; source inspection and accepted shared primitives
-do not make that architecture executable. Complete frontend, gated-delta mixer,
-conditioned n-gram composition, QSA pooling/physical mapping and hybrid state
-still require their own acceptance. Qwen4 vision and MTP are also unfinished.
-Later source packets must not borrow the earlier 86-test result.
+The GGUF route is `qwen4exp`. The current text trunk is a dense-valid B1/F32
+profile. Shared backbone and public Task execute the same original synthetic
+GGUF against an independent NumPy reference: 50 full arrays each across whole
+and four cached steps, including all eight state tensors. See
+[provenance and reproduction](../../crates/onnx-genai-mobius/tests/fixtures/qwen4/PROVENANCE.md).
+Public Engine tests exercise actual cached decode, source mapping lifetime and
+post-forward cancellation/retry; Hub HTTP tests exercise metadata-only shard
+zero, missing-member recovery and real Native buffered/SSE generation.
 
-StarCoder2 is a separate source-only candidate, not an integrated/accepted
-profile. Paired image products, shared entries, Hub and HTTP acceptance remain
-pending. The full architecture/mmproj/multimedia/device goal is unchanged;
-a new bounded routed profile does not close that goal.
+A seven-token synthetic tokenizer is explicitly embedded HF BPE, not a claim to
+be the full public Qwen4 vocabulary. The original 248k Native vocabulary/profile
+proof is a separate artifact. Quantized source geometry, selected IQ4 table rows
+and actual full-table allocation refusal have separate tests. These scoped
+results do not claim a full public checkpoint, every precision/device, vision,
+MTP, or task-level padding/packing support.
+
+StarCoder2 remains a separate source-only candidate. Full GGUF architecture,
+companion-component and multimedia coverage stays an active goal; this text
+profile and paired CLIP product do not close it.

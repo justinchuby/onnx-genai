@@ -313,6 +313,7 @@ fn qwen4exp_original_gguf_causal_task_native_canonical_seeds_and_multistep_outpu
     {
         assert!((a - b).abs() <= 2e-4 * (1. + b.abs()), "{a} != {b}");
     }
+    check_independent_reference(&bytes, &whole, &chunked);
     // Whole/chunk is a causal consistency control, not independent math proof.
     // The separate NumPy oracle compares every full table for EACH schedule.
     if let Some(directory) = std::env::var_os("NXRT_QWEN4_TASK_ORACLE_EXPORT_DIR") {
@@ -351,4 +352,65 @@ fn qwen4exp_task_refuses_unbound_media_and_changed_state_precision_then_healthy_
     assert!(error.to_string().contains("F32"), "{error}");
     options.cache_dtype = DataType::Float32;
     assert!(gguf::build(&index, options).is_ok());
+}
+
+fn check_independent_reference(
+    bytes: &[u8],
+    whole: &[serde_json::Value],
+    chunked: &[serde_json::Value],
+) {
+    assert_eq!(
+        bytes,
+        include_bytes!("fixtures/qwen4/synthetic-qwen4exp.gguf"),
+        "the independent reference must use these exact original GGUF bytes"
+    );
+    let reference: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/qwen4/expected.json")).unwrap();
+    for (schedule, actual) in [("whole", whole), ("chunked", chunked)] {
+        let expected = reference[schedule].as_array().unwrap();
+        assert_eq!(actual.len(), expected.len(), "{schedule} step count");
+        for (step, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(actual["query_start"], expected["query_start"]);
+            assert_eq!(actual["query_length"], expected["query_length"]);
+            let actual = actual["outputs"].as_object().unwrap();
+            let expected = expected["outputs"].as_object().unwrap();
+            assert_eq!(
+                actual.keys().collect::<BTreeSet<_>>(),
+                expected.keys().collect::<BTreeSet<_>>(),
+                "{schedule}/{step} complete output inventory"
+            );
+            for (name, expected) in expected {
+                let actual = &actual[name];
+                assert_eq!(
+                    actual["dtype"], expected["dtype"],
+                    "{schedule}/{step}/{name} dtype"
+                );
+                assert_eq!(
+                    actual["shape"], expected["shape"],
+                    "{schedule}/{step}/{name} shape"
+                );
+                let a = actual["values"].as_array().unwrap();
+                let b = expected["values"].as_array().unwrap();
+                assert_eq!(
+                    a.len(),
+                    b.len(),
+                    "{schedule}/{step}/{name} complete array length"
+                );
+                if expected["dtype"] == "I64" {
+                    assert_eq!(a, b, "{schedule}/{step}/{name} exact integer history");
+                } else {
+                    assert_eq!(expected["dtype"], "F32");
+                    for (index, (a, b)) in a.iter().zip(b).enumerate() {
+                        let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+                        assert!(
+                            a.is_finite()
+                                && b.is_finite()
+                                && (a - b).abs() <= 2e-4 * (1. + b.abs()),
+                            "{schedule}/{step}/{name}[{index}] actual {a}, independent NumPy {b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
