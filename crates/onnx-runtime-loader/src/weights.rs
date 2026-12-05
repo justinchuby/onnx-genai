@@ -2105,7 +2105,7 @@ mod tests {
     /// this module's own tests was classified from, so the test can clean up
     /// after itself without threading the path through every assertion.
     fn weight_path_for_test(catalog: &WeightRegionCatalog) -> PathBuf {
-        catalog.path.clone().unwrap_or_default()
+        catalog.path().map(Path::to_path_buf).unwrap_or_default()
     }
 
     #[test]
