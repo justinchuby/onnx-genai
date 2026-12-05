@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use onnx_genai_metadata::{InferenceMetadata, PipelineSpec, PreprocessingSpec, load_metadata};
 use onnx_model_package::{ModelPackage, SelectionRequest, is_model_package_directory};
 
-use crate::{DataType, GraphIo, GraphIoMetadata, ModelIoError, Result, TensorInfo, TokenizerAsset};
+use crate::{DataType, GraphIoMetadata, ModelIoError, Result, TensorInfo, TokenizerAsset};
 
 /// The canonical error for a model-load entry point invoked on a path that is
 /// not an existing directory. Hoisted to a single definition so the message is

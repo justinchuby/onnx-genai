@@ -2794,6 +2794,7 @@ dependencies = [
  "serde_yaml",
  "tempfile",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -3347,10 +3348,10 @@ dependencies = [
 name = "onnx-runtime-loader"
 version = "0.1.0-dev.6"
 dependencies = [
- "onnx-runtime-memory-api",
  "memmap2",
  "onnx-runtime-einsum-conformance",
  "onnx-runtime-ir",
+ "onnx-runtime-memory-api",
  "onnx-runtime-shape-inference",
  "onnx-runtime-tracer",
  "prost",
