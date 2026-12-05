@@ -378,6 +378,10 @@ impl NativeGraphCompiler {
             return Err(EpError::KernelFailed("native graph compilation changed execution providers; decline this claim instead of switching resource contexts".into()));
         }
         Ok(Box::new(NativeGraphKernel {
+            // Nested construction derives a source catalog without changing the
+            // caller's prepared scopes. Keep the actual compile envelope as the
+            // runtime identity contract, rather than its derived child wrapper.
+            caller_resources: execution_resources.cloned(),
             executor: std::sync::Mutex::new(executor),
             inputs,
             input_slots: input_boundary.len(),
@@ -394,6 +398,7 @@ impl AsRef<[u8]> for OwnedHostOutput {
 }
 
 pub(super) struct NativeGraphKernel {
+    caller_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     pub(super) executor: std::sync::Mutex<Executor>,
     inputs: Vec<(String, usize)>,
     input_slots: usize,
@@ -456,7 +461,7 @@ impl Kernel for NativeGraphKernel {
             ));
         }
         let mut executor = self.executor.lock().map_err(|_| EpError::KernelFailed("native graph execution was poisoned by an earlier panic; rebuild the session before executing it again".into()))?;
-        match (executor.execution_resources.as_deref(), kernel_execution_context.resources()) {
+        match (self.caller_resources.as_deref(), kernel_execution_context.resources()) {
             (None, None) => {},
             (Some(prepared), Some(actual)) if std::ptr::eq(prepared, actual) => {},
             _ => return Err(EpError::KernelFailed("native graph resource envelope differs from its compilation configuration; compile the complete nested graph with the enclosing session's prepared resources".into())),

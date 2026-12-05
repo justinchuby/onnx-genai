@@ -5911,6 +5911,17 @@ impl ExecutionProvider for WeightDeliveryEp {
             }
             return declaration;
         }
+        // A transport-only mock has one independent weight operand. It does
+        // not advertise an incomplete expert bank as an atomic MoE operation.
+        if node.domain == "test.weight_delivery" && node.op_type == "CopyWeight" {
+            return onnx_runtime_ep_api::NodeWeightDelivery::Independent(vec![(
+                0,
+                onnx_runtime_ep_api::LazyWeightDelivery::PageBeforeExecution {
+                    boundary: LazyWeightBoundary::MatMulNBits,
+                    prefetch: true,
+                },
+            )]);
+        }
         let Some(boundary) = LazyWeightBoundary::for_op(&node.domain, &node.op_type) else {
             return onnx_runtime_ep_api::NodeWeightDelivery::Resident;
         };
@@ -6032,7 +6043,8 @@ impl ExecutionProvider for WeightDeliveryEp {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
-        if LazyWeightBoundary::BlockQuantizedMoe.matches(&op.domain, &op.op_type)
+        if (op.domain == "test.weight_delivery" && op.op_type == "CopyWeight")
+            || LazyWeightBoundary::BlockQuantizedMoe.matches(&op.domain, &op.op_type)
             || LazyWeightBoundary::MatMulNBits.matches(&op.domain, &op.op_type)
             || LazyWeightBoundary::QMoe.matches(&op.domain, &op.op_type)
             || (op.is_default_domain() && op.op_type == "Identity")
@@ -6331,13 +6343,13 @@ fn weight_delivery_fixture() -> (Graph, Arc<WeightStore>, std::path::PathBuf) {
     std::fs::create_dir_all(&root).unwrap();
     let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
     let path = root.join(format!(
-        "block-quantized-moe-{}-{id}.bin",
+        "independent-weight-copy-{}-{id}.bin",
         std::process::id()
     ));
     std::fs::write(&path, [1u8, 2, 3, 4]).unwrap();
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert("pkg.nxrt._private".into(), 1);
+    graph.opset_imports.insert("test.weight_delivery".into(), 1);
     let weight = graph.create_named_value("weight", DataType::Uint8, static_shape([4]));
     graph.set_initializer(
         weight,
@@ -6350,13 +6362,8 @@ fn weight_delivery_fixture() -> (Graph, Arc<WeightStore>, std::path::PathBuf) {
         },
     );
     let output = graph.create_named_value("output", DataType::Uint8, static_shape([4]));
-    let mut node = Node::new(
-        NodeId(0),
-        "BlockQuantizedMoE",
-        vec![Some(weight)],
-        vec![output],
-    );
-    node.domain = "pkg.nxrt._private".into();
+    let mut node = Node::new(NodeId(0), "CopyWeight", vec![Some(weight)], vec![output]);
+    node.domain = "test.weight_delivery".into();
     graph.insert_node(node);
     graph.add_output(output);
 
@@ -8236,7 +8243,7 @@ fn executor_opens_per_op_span_only_when_tracing_enabled() {
         std::fs::remove_file(path).unwrap();
         let spans = events.events();
         assert_eq!(spans.len(), 1, "one op span per executed node");
-        assert_eq!(spans[0].name, "BlockQuantizedMoE");
+        assert_eq!(spans[0].name, "CopyWeight");
         assert_eq!(spans[0].cat, "op");
     }
 }
