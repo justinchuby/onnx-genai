@@ -1,10 +1,12 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 //! GGUF dense-profile fact resolution and source-key to semantic-role binding.
 //! No graph operation construction lives in this input frontend.
+use crate::component::{LinearWeights, TensorBinding};
 use crate::models::dense::{
-    self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights, GatedActivation,
-    LinearWeights, QueryKeyNorm, ResolvedDenseModel, RotaryLayout, TensorBinding,
+    self, DenseDefinition, DenseLayerDefinition, DenseLayerWeights, DenseWeights,
+    FeedForwardWeights, QueryKeyNorm, ResolvedDenseModel, RotaryLayout, RoutedWeights,
 };
+use crate::nn::{Routing, SelectedNormalization};
 use crate::{MobiusError, Result};
 use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
@@ -122,13 +124,15 @@ const DENSE_FACT_SUFFIXES: &[&str] = &[
     "rope.scaling.factor",
     "rope.scale_linear",
 ];
-fn validate_dense_fact_closure(index: &GgufIndex<'_>, namespace: &str) -> Result<()> {
-    let prefix = format!("{namespace}.");
+fn validate_dense_fact_closure(index: &GgufIndex<'_>, profile: DenseProfile) -> Result<()> {
+    let prefix = format!("{}.", profile.namespace());
     for key in index.metadata.keys() {
         if let Some(suffix) = key.strip_prefix(&prefix) {
             require(
                 key,
-                DENSE_FACT_SUFFIXES.contains(&suffix),
+                DENSE_FACT_SUFFIXES.contains(&suffix)
+                    || (matches!(profile, DenseProfile::Qwen3Moe)
+                        && matches!(suffix, "expert_used_count" | "expert_feed_forward_length")),
                 "architecture metadata is not consumed by this dense topology; implement its declared semantics in the architecture frontend or select a matching builder, rather than dropping the field",
             )?;
         }
@@ -140,6 +144,7 @@ pub(super) enum DenseProfile {
     Llama,
     Qwen2,
     Qwen3,
+    Qwen3Moe,
     Gemma,
 }
 impl DenseProfile {
@@ -148,13 +153,14 @@ impl DenseProfile {
             Self::Llama => "llama",
             Self::Qwen2 => "qwen2",
             Self::Qwen3 => "qwen3",
+            Self::Qwen3Moe => "qwen3moe",
             Self::Gemma => "gemma",
         }
     }
     fn rotary_layout(self) -> RotaryLayout {
         match self {
             Self::Llama => RotaryLayout::AdjacentPairs,
-            Self::Qwen2 | Self::Qwen3 | Self::Gemma => RotaryLayout::SplitHalves,
+            Self::Qwen2 | Self::Qwen3 | Self::Qwen3Moe | Self::Gemma => RotaryLayout::SplitHalves,
         }
     }
 }
@@ -216,7 +222,7 @@ pub(super) fn resolve_dense(
         ),
         "noncausal topology requires its actual structural builder",
     )?;
-    validate_dense_fact_closure(index, profile.namespace())?;
+    validate_dense_fact_closure(index, profile)?;
     let count = scalar(index, &key("block_count"))?;
     require(
         &key("block_count"),
@@ -230,6 +236,9 @@ pub(super) fn resolve_dense(
     ] {
         let field = key(suffix);
         if let Some(value) = index.metadata.get(field.as_str()) {
+            if suffix == "expert_count" && matches!(profile, DenseProfile::Qwen3Moe) {
+                continue;
+            }
             require(
                 &field,
                 integer(*value, &field)? == 0,
@@ -283,15 +292,27 @@ pub(super) fn resolve_dense(
                 i,
                 count,
             )?,
-            declared_feed_forward: optional_layer_integer(
-                index,
-                &key("feed_forward_length"),
-                i,
-                count,
-            )?,
+            declared_feed_forward: if matches!(profile, DenseProfile::Qwen3Moe) {
+                let selected = scalar(index, &key("expert_used_count"))?;
+                let explicit =
+                    optional_layer_integer(index, &key("expert_feed_forward_length"), i, count)?;
+                Some(match explicit.filter(|&n| n != 0) {
+                    Some(n) => n,
+                    None => layer_integer(index, &key("feed_forward_length"), i, count, None)?
+                        .checked_div(selected)
+                        .ok_or_else(|| {
+                            invalid(
+                                &key("expert_used_count"),
+                                "selected expert count must be positive",
+                            )
+                        })?,
+                })
+            } else {
+                optional_layer_integer(index, &key("feed_forward_length"), i, count)?
+            },
             weights: DenseLayerWeights {
                 query_key_norm: match profile {
-                    DenseProfile::Qwen3 => QueryKeyNorm::PerHeadRms {
+                    DenseProfile::Qwen3 | DenseProfile::Qwen3Moe => QueryKeyNorm::PerHeadRms {
                         query: format!("{stem}.attn_q_norm.weight"),
                         key: format!("{stem}.attn_k_norm.weight"),
                         epsilon: number(index, &key("attention.layer_norm_rms_epsilon"), None)?
@@ -307,9 +328,28 @@ pub(super) fn resolve_dense(
                 key: projection(&tensors, &format!("{stem}.attn_k")),
                 value: projection(&tensors, &format!("{stem}.attn_v")),
                 attention_output: projection(&tensors, &format!("{stem}.attn_output")),
-                gate: projection(&tensors, &format!("{stem}.ffn_gate")),
-                up: projection(&tensors, &format!("{stem}.ffn_up")),
-                down: projection(&tensors, &format!("{stem}.ffn_down")),
+                feed_forward: if matches!(profile, DenseProfile::Qwen3Moe) {
+                    FeedForwardWeights::Routed(RoutedWeights {
+                        router: projection(&tensors, &format!("{stem}.ffn_gate_inp")),
+                        gate: format!("{stem}.ffn_gate_exps.weight"),
+                        up: format!("{stem}.ffn_up_exps.weight"),
+                        down: format!("{stem}.ffn_down_exps.weight"),
+                        experts: scalar(index, &key("expert_count"))?,
+                        routing: Routing {
+                            selected: scalar(index, &key("expert_used_count"))?,
+                            normalization: SelectedNormalization::Sum {
+                                floor: 6.103_515_6e-5,
+                            },
+                            output_scale: 1.,
+                        },
+                    })
+                } else {
+                    FeedForwardWeights::Gated {
+                        gate: projection(&tensors, &format!("{stem}.ffn_gate")),
+                        up: projection(&tensors, &format!("{stem}.ffn_up")),
+                        down: projection(&tensors, &format!("{stem}.ffn_down")),
+                    }
+                },
             },
         });
     }
@@ -349,9 +389,9 @@ pub(super) fn resolve_dense(
             1.
         },
         gated_activation: if matches!(profile, DenseProfile::Gemma) {
-            GatedActivation::GeluTanh
+            crate::nn::Activation::GeluTanh
         } else {
-            GatedActivation::Silu
+            crate::nn::Activation::Silu
         },
         hidden,
         max_sequence_length: scalar(index, &key("context_length"))?,
@@ -441,14 +481,28 @@ mod tests {
             ]),
         }
     }
+    fn lower(
+        config: &dense::ResolvedDenseModel,
+        max_nodes: usize,
+        max_inline_bytes: usize,
+    ) -> Result<crate::models::decoder::BuiltModel> {
+        let module = dense::DenseDecoder::new(config.clone(), max_inline_bytes)?;
+        dense::CausalLMTask::default().build(
+            &module,
+            crate::builder::Limits {
+                max_nodes,
+                max_inline_bytes,
+            },
+        )
+    }
     #[test]
     fn direct_dense_builds_real_gqa_cache_bias_and_output_vocabulary_contracts() -> Result<()> {
         for cache in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
             let index = fixture(false, true);
             let config = resolve_dense(&index, DenseProfile::Llama, cache, 4, 64)?;
-            let model = dense::build(&config, 1024, 4096)?;
+            let model = lower(&config, 1024, 4096)?;
             assert_eq!((model.input_vocab, model.output_vocab), (13, 7));
-            assert_eq!(model.cache_bindings.len(), 2);
+            assert_eq!(model.decoder.kv_inputs.as_ref().unwrap().len(), 2);
             assert!(
                 model
                     .graph
@@ -474,7 +528,13 @@ mod tests {
                 Attribute::Int(2)
             ));
             assert_eq!(attention.inputs[3], None);
-            for (past, present) in model.cache_bindings {
+            for (past, present) in model
+                .decoder
+                .kv_inputs
+                .unwrap()
+                .into_iter()
+                .zip(model.decoder.kv_outputs.unwrap())
+            {
                 for name in [past, present] {
                     let value = model
                         .graph
@@ -495,7 +555,7 @@ mod tests {
     fn direct_dense_tied_output_keeps_single_original_embedding_source() -> Result<()> {
         let index = fixture(true, false);
         let config = resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64)?;
-        let model = dense::build(&config, 1024, 4096)?;
+        let model = lower(&config, 1024, 4096)?;
         assert_eq!(model.output_vocab, 13);
         assert_eq!(
             model
@@ -552,7 +612,7 @@ mod tests {
             );
             index.metadata.remove(field);
             let config = resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64)?;
-            let model = dense::build(&config, 1024, 4096)?;
+            let model = lower(&config, 1024, 4096)?;
             assert!(
                 model
                     .graph
@@ -567,8 +627,8 @@ mod tests {
     fn direct_dense_expansion_is_bounded_before_graph_construction() {
         let index = fixture(false, false);
         let config = resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 64).unwrap();
-        assert!(dense::build(&config, 1, 4096).is_err());
-        assert!(dense::build(&config, 1024, 4).is_err());
+        assert!(lower(&config, 1, 4096).is_err());
+        assert!(lower(&config, 1024, 4).is_err());
         assert!(resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 0, 64).is_err());
         assert!(resolve_dense(&index, DenseProfile::Llama, DataType::Float32, 4, 1).is_err());
     }
@@ -584,7 +644,7 @@ mod tests {
             ("qwen2.attention.head_count_kv", M::Uint32(2)),
             ("qwen2.attention.layer_norm_rms_epsilon", M::Float32(1e-5)),
         ]);
-        let model = dense::build(
+        let model = lower(
             &resolve_dense(&index, DenseProfile::Qwen2, DataType::Float32, 4, 64)?,
             1024,
             4096,
@@ -663,7 +723,7 @@ mod tests {
         index
             .tensors
             .insert("blk.0.attn_k_norm.weight".into(), scale());
-        let model = dense::build(
+        let model = lower(
             &resolve_dense(&index, DenseProfile::Qwen3, DataType::Float32, 4, 64)?,
             1024,
             4096,
@@ -678,17 +738,34 @@ mod tests {
             .filter(|n| n.op_type == "RotaryEmbedding")
         {
             let input = node.inputs[0].unwrap();
-            assert!(
-                model
-                    .graph
-                    .values
-                    .get(input)
-                    .unwrap()
-                    .name
-                    .as_deref()
-                    .unwrap()
-                    .ends_with(".head_norm_flat")
-            );
+            let reshape = model
+                .graph
+                .nodes
+                .values()
+                .find(|producer| {
+                    producer.op_type == "Reshape" && producer.outputs.contains(&Some(input))
+                })
+                .expect("RoPE receives flattened normalized heads");
+            let normalized = reshape.inputs[0].unwrap();
+            let rms = model
+                .graph
+                .nodes
+                .values()
+                .find(|producer| {
+                    producer.op_type == "RMSNormalization"
+                        && producer.outputs.contains(&Some(normalized))
+                })
+                .expect("head flatten follows actual per-head RMS");
+            let scale = model
+                .graph
+                .value(rms.inputs[1].unwrap())
+                .name
+                .as_deref()
+                .unwrap();
+            assert!(matches!(
+                scale,
+                "blk.0.attn_q_norm.weight" | "blk.0.attn_k_norm.weight"
+            ));
             assert!(matches!(node.attributes["interleaved"], Attribute::Int(0)));
         }
         index
@@ -732,7 +809,7 @@ mod tests {
             ("gemma.rope.freq_base", M::Float32(10000.)),
         ]);
         let config = resolve_dense(&index, DenseProfile::Gemma, DataType::Float32, 4, 64)?;
-        let model = dense::build(&config, 1024, 4096)?;
+        let model = lower(&config, 1024, 4096)?;
         assert_eq!(model.output_vocab, 13);
         assert!(model.graph.nodes.values().any(|n| n.op_type == "Gelu"
             && matches!(&n.attributes["approximate"], Attribute::String(v) if v == b"tanh")));

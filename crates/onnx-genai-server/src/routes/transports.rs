@@ -226,7 +226,35 @@ fn response_request(
     neutral(&mut body, "store", &json!(false))?;
     neutral(&mut body, "background", &json!(false))?;
     neutral(&mut body, "truncation", &json!("disabled"))?;
-    neutral(&mut body, "include", &json!([]))?;
+    let include_logprobs = match body.remove("include") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(items)) => {
+            for item in &items {
+                if item.as_str() != Some("message.output_text.logprobs") {
+                    return Err(ApiError::invalid_request(
+                        "Responses include currently supports message.output_text.logprobs only; tool results and encrypted reasoning require their own declared executor",
+                    ));
+                }
+            }
+            !items.is_empty()
+        }
+        Some(_) => {
+            return Err(ApiError::invalid_request(
+                "Responses include must be an array of supported field names",
+            ));
+        }
+    };
+    let has_top = body
+        .get("top_logprobs")
+        .is_some_and(|value| !value.is_null());
+    if include_logprobs || has_top {
+        if body.get("logprobs") == Some(&Value::Bool(false)) {
+            return Err(ApiError::invalid_request(
+                "Responses include/top_logprobs conflicts with logprobs=false",
+            ));
+        }
+        body.insert("logprobs".into(), Value::Bool(true));
+    }
     neutral(&mut body, "previous_response_id", &Value::Null)?;
     chat(body, default)
 }
@@ -519,6 +547,25 @@ fn text_blocks(value: &Value, field: &str) -> Result<String, ApiError> {
     Ok(result)
 }
 
+// Disabled FunctionKey/ordinary tool declarations do not project plain text.
+// ChannelXml still owns analysis/final framing even when its tools are disabled.
+fn responses_probability_projection_required(
+    request: &ChatCompletionRequest,
+    response_template: bool,
+    protocol: Option<&crate::tool_protocol::ToolProtocol>,
+) -> Result<bool, ApiError> {
+    let policy = crate::tool_protocol::request_policy(request, protocol)
+        .map_err(|error| ApiError::invalid_request(error.to_string()))?;
+    Ok(response_template
+        || protocol.is_some_and(|p| p.parsed() == onnx_genai_metadata::ToolProtocol::ChannelXmlV1)
+        || policy.observes_output()
+        || request
+            .stop
+            .as_ref()
+            .is_some_and(|stop| !stop.clone().into_sequences().is_empty())
+        || request.minimum_indent > 0)
+}
+
 async fn serve(
     state: AppState,
     headers: HeaderMap,
@@ -526,6 +573,18 @@ async fn serve(
     handle: Arc<ModelHandle>,
     protocol: Protocol,
 ) -> Result<Response, ApiError> {
+    if matches!(protocol, Protocol::Responses) && request.logprobs {
+        let transformed = responses_probability_projection_required(
+            &request,
+            handle.response_template.is_some(),
+            handle.tool_protocol.as_ref(),
+        )?;
+        if transformed {
+            return Err(ApiError::invalid_request(
+                "Responses output-text logprobs need canonical per-token final-domain receipts for response templates, tool protocols/tools, stop or indentation projection; this executor has raw token probabilities only, so omit logprobs or use a plain text request until that declared projection is supported",
+            ));
+        }
+    }
     let streaming = request.stream;
     let ping = crate::SsePingInterval::resolve(&request, state.config.sse_ping_interval)?;
     request.stream_options.include_usage = true;
@@ -541,6 +600,46 @@ async fn serve(
     }
     Ok(stream_response(response, protocol, ping))
 }
+fn response_full_logprobs(value: &Value) -> Result<Option<Vec<Value>>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let records = value
+        .as_array()
+        .ok_or("chat token logprobs must be an array")?;
+    for record in records {
+        let selected = record["logprob"].as_f64().filter(|v| v.is_finite());
+        if record["token"].as_str().is_none()
+            || selected.is_none()
+            || record["bytes"].as_array().is_none()
+            || record["top_logprobs"].as_array().is_none()
+        {
+            return Err("chat token probability lacks its actual token/bytes/finite model score/top alternatives".into());
+        }
+        for top in record["top_logprobs"].as_array().expect("validated") {
+            if top["token"].as_str().is_none()
+                || top["bytes"].as_array().is_none()
+                || top["logprob"].as_f64().is_none_or(|v| !v.is_finite())
+            {
+                return Err(
+                    "chat top probability lacks its actual token/bytes/finite model score".into(),
+                );
+            }
+        }
+    }
+    Ok(Some(records.clone()))
+}
+fn response_event_logprobs(records: &[Value]) -> Vec<Value> {
+    records
+        .iter()
+        .map(|record| {
+            json!({"token":record["token"],"logprob":record["logprob"],
+        "top_logprobs":record["top_logprobs"].as_array().expect("validated full scores").iter()
+            .map(|top|json!({"token":top["token"],"logprob":top["logprob"]})).collect::<Vec<_>>() })
+        })
+        .collect()
+}
+
 fn buffered(
     chat: &Value,
     protocol: Protocol,
@@ -556,13 +655,22 @@ fn buffered(
     let mut output = Vec::new();
     match protocol {
         Protocol::Responses => {
+            let logprobs = response_full_logprobs(&chat["choices"][0]["logprobs"]["content"])
+                .map_err(|error| {
+                    ApiError::internal(format!("Responses probability conversion failed: {error}"))
+                })?;
             if let Some(reasoning) = message["reasoning_content"].as_str() {
                 output.push(json!({"id":format!("rs_{}",chat["id"].as_str().unwrap_or_default()),"type":"reasoning","summary":[{"type":"summary_text","text":reasoning}]}));
             }
             if let Some(text) = message["content"].as_str()
-                && !text.is_empty()
+                && (!text.is_empty()
+                    || logprobs.as_ref().is_some_and(|records| !records.is_empty()))
             {
-                output.push(json!({"id":format!("msg_{}",chat["id"].as_str().unwrap_or_default()),"type":"message","status":if incomplete{"incomplete"}else{"completed"},"role":"assistant","content":[{"type":"output_text","text":text,"annotations":[]}]}));
+                let mut part = json!({"type":"output_text","text":text,"annotations":[]});
+                if let Some(records) = logprobs {
+                    part["logprobs"] = json!(records);
+                }
+                output.push(json!({"id":format!("msg_{}",chat["id"].as_str().unwrap_or_default()),"type":"message","status":if incomplete{"incomplete"}else{"completed"},"role":"assistant","content":[part]}));
             }
             for (index, call) in calls.into_iter().enumerate() {
                 let committed =
@@ -641,6 +749,7 @@ struct StreamEncoder {
     model: String,
     created: u64,
     text: String,
+    text_logprobs: Option<Vec<Value>>,
     reasoning: String,
     calls: BTreeMap<usize, Value>,
     usage: Value,
@@ -665,6 +774,7 @@ impl StreamEncoder {
             model: String::new(),
             created: 0,
             text: String::new(),
+            text_logprobs: None,
             reasoning: String::new(),
             calls: BTreeMap::new(),
             usage: Value::Null,
@@ -764,8 +874,24 @@ impl StreamEncoder {
                     .cloned();
             }
             let delta = &choice["delta"];
-            if let Some(text) = delta["content"].as_str()
-                && !text.is_empty()
+            let scores = if matches!(self.protocol, Protocol::Responses) {
+                response_full_logprobs(&choice["logprobs"]["content"])?
+            } else {
+                None
+            };
+            let has_scores = scores.as_ref().is_some_and(|records| !records.is_empty());
+            if let Some(records) = &scores {
+                self.retain(
+                    serde_json::to_vec(records)
+                        .map_err(|error| format!("serialize actual token scores: {error}"))?
+                        .len(),
+                )?;
+                self.text_logprobs
+                    .get_or_insert_with(Vec::new)
+                    .extend(records.iter().cloned());
+            }
+            if let Some(text) = delta["content"].as_str().or(has_scores.then_some(""))
+                && (!text.is_empty() || has_scores)
             {
                 let position = self.position("text".into());
                 self.retain(text.len())?;
@@ -785,7 +911,7 @@ impl StreamEncoder {
                 }
                 self.text.push_str(text);
                 match self.protocol {
-                    Protocol::Responses=>events.push(self.event("response.output_text.delta",json!({"output_index":position,"item_id":format!("msg_{}",self.id),"content_index":0,"delta":text}))),
+                    Protocol::Responses=>events.push(self.event("response.output_text.delta",json!({"output_index":position,"item_id":format!("msg_{}",self.id),"content_index":0,"delta":text,"logprobs":response_event_logprobs(scores.as_deref().unwrap_or(&[]))}))),
                     Protocol::Anthropic=>events.push(self.event("content_block_delta",json!({"index":position,"delta":{"type":"text_delta","text":text}}))),
                 }
             }
@@ -872,6 +998,9 @@ impl StreamEncoder {
             return Err("chat stream ended without a committed finish reason and usage".into());
         }
         let mut chat = json!({"id":self.id,"created":self.created,"model":self.model,"usage":self.usage,"choices":[{"finish_reason":self.finish,"stop_sequence":self.stop_sequence,"message":{"content":self.text,"reasoning_content":if self.reasoning.is_empty(){Value::Null}else{json!(self.reasoning)},"tool_calls":self.calls.values().collect::<Vec<_>>()}}]});
+        if let Some(records) = &self.text_logprobs {
+            chat["choices"][0]["logprobs"] = json!({"content":records});
+        }
         if let Some(timings) = &self.final_timings {
             chat["timings"] = timings.clone();
         }
@@ -915,7 +1044,7 @@ impl StreamEncoder {
                     .enumerate()
                 {
                     if item["type"] == "message" {
-                        events.push(self.event("response.output_text.done",json!({"output_index":index,"item_id":item["id"],"content_index":0,"text":self.text})));
+                        events.push(self.event("response.output_text.done",json!({"output_index":index,"item_id":item["id"],"content_index":0,"text":self.text,"logprobs":response_event_logprobs(self.text_logprobs.as_deref().unwrap_or(&[]))})));
                         events.push(self.event("response.content_part.done",json!({"output_index":index,"item_id":item["id"],"content_index":0,"part":item["content"][0]})));
                     } else if item["type"] == "reasoning" {
                         events.push(self.event("response.reasoning_summary_text.done",json!({"output_index":index,"item_id":item["id"],"summary_index":0,"text":self.reasoning})));
@@ -1056,6 +1185,195 @@ fn stream_response(
 #[cfg(test)]
 mod transport_tests {
     use super::*;
+
+    #[test]
+    fn responses_disabled_function_protocol_plain_text_needs_no_projection_receipt() {
+        let protocol = crate::tool_protocol::ToolProtocol::from_declaration(
+            &onnx_genai_metadata::ToolProtocolDeclaration {
+                identity: "function-key-json".into(),
+                version: "v1".into(),
+            },
+        )
+        .unwrap();
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model":"m","messages":[{"role":"user","content":"x"}]
+        }))
+        .unwrap();
+        assert!(
+            !responses_probability_projection_required(&request, false, Some(&protocol)).unwrap()
+        );
+        assert!(
+            responses_probability_projection_required(&request, true, Some(&protocol)).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_multiple_score_deltas_empty_piece_and_final_records_are_not_cumulative() {
+        let mut encoder = StreamEncoder::new(Protocol::Responses, None);
+        let mut events = Vec::new();
+        let samples = [
+            ("one", vec![111, 110, 101], -10.5),
+            ("", vec![], -7.25),
+            ("forty", vec![102, 111, 114, 116, 121], -4.5),
+        ];
+        for (token, bytes, score) in &samples {
+            let records = serde_json::json!([{"token":token,"bytes":bytes,"logprob":score,"top_logprobs":[]}]);
+            events.extend(
+                encoder
+                    .chunk(serde_json::json!({"id":"x","model":"m","choices":[{
+                "delta":{"content":token},"logprobs":{"content":records}}]}))
+                    .unwrap(),
+            );
+        }
+        events.extend(
+            encoder
+                .chunk(
+                    serde_json::json!({"choices":[{"delta":{},"finish_reason":"length"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":3,"total_tokens":4}}),
+                )
+                .unwrap(),
+        );
+        events.extend(encoder.done().unwrap());
+        let text = wire(events).await;
+        let values = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let deltas = values
+            .iter()
+            .filter(|v| v["type"] == "response.output_text.delta")
+            .collect::<Vec<_>>();
+        assert_eq!(deltas.len(), samples.len());
+        for (delta, (token, _, score)) in deltas.iter().zip(&samples) {
+            assert_eq!(delta["delta"], *token);
+            let records = delta["logprobs"].as_array().unwrap();
+            assert_eq!(
+                records.len(),
+                1,
+                "each delta carries only its actual sample"
+            );
+            assert_eq!(records[0]["token"], *token);
+            assert_eq!(records[0]["logprob"].as_f64(), Some(*score));
+        }
+        let done = values
+            .iter()
+            .find(|v| v["type"] == "response.output_text.done")
+            .unwrap();
+        assert_eq!(done["text"], "oneforty");
+        let terminal = values
+            .iter()
+            .find(|v| v["type"] == "response.incomplete")
+            .unwrap();
+        let full = terminal["response"]["output"][0]["content"][0]["logprobs"]
+            .as_array()
+            .unwrap();
+        assert_eq!(full.len(), 3);
+        assert_eq!(done["logprobs"].as_array().unwrap().len(), 3);
+        for (record, (token, bytes, score)) in full.iter().zip(&samples) {
+            assert_eq!(record["token"], *token);
+            assert_eq!(record["bytes"], serde_json::json!(bytes));
+            assert_eq!(record["logprob"].as_f64(), Some(*score));
+        }
+    }
+
+    #[test]
+    fn responses_probability_records_preserve_actual_scores_and_event_schema() {
+        let full = json!([{ "token":"one", "bytes":[111,110,101], "logprob":-10.5,
+            "top_logprobs":[{"token":"forty","bytes":[102,111,114,116,121],"logprob":-4.5}] }]);
+        let records = response_full_logprobs(&full).unwrap().unwrap();
+        assert_eq!(json!(records), full);
+        let event = response_event_logprobs(&records);
+        assert_eq!(
+            json!(event),
+            json!([{"token":"one","logprob":-10.5,
+            "top_logprobs":[{"token":"forty","logprob":-4.5}]}])
+        );
+        let chat = json!({"id":"x","created":1,"model":"m","choices":[{
+            "message":{"content":"one"},"finish_reason":"length","logprobs":{"content":full}}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
+        let result = buffered(&chat, Protocol::Responses, None).unwrap();
+        assert_eq!(result["status"], "incomplete");
+        assert_eq!(result["output"][0]["content"][0]["logprobs"], full);
+        let mut malformed = full.clone();
+        malformed[0]["logprob"] = Value::Null;
+        assert!(response_full_logprobs(&malformed).is_err());
+        assert!(response_full_logprobs(&Value::Null).unwrap().is_none());
+    }
+
+    #[test]
+    fn responses_standard_logprob_include_and_top_count_map_without_extra_client_field() {
+        for body in [
+            json!({"input":"x","include":["message.output_text.logprobs"]}),
+            json!({"input":"x","top_logprobs":0}),
+            json!({"input":"x","top_logprobs":20}),
+        ] {
+            assert!(
+                response_request(body.as_object().unwrap().clone(), None)
+                    .unwrap()
+                    .logprobs
+            );
+        }
+        for include in [
+            json!("message.output_text.logprobs"),
+            json!([false]),
+            json!(["reasoning.encrypted_content"]),
+            json!(["file_search_call.results"]),
+        ] {
+            assert!(
+                response_request(
+                    json!({"input":"x","include":include})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    None
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            response_request(
+                json!({"input":"x","include":["message.output_text.logprobs"],"logprobs":false})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn responses_shared_execution_mapping_keeps_model_logprob_source_at_temperature_zero() {
+        let request = response_request(
+            json!({"input":"hello","max_output_tokens":1,
+            "temperature":0,"include":["message.output_text.logprobs"],"top_logprobs":1,"logit_bias":{"4":1000}})
+            .as_object()
+            .unwrap()
+            .clone(),
+            None,
+        )
+        .unwrap();
+        let tokenizer = Tokenizer::from_json_bytes(
+            include_bytes!(
+                "../../../../tests/fixtures/onnx_genai_workflows/hosted_token_policy/tokenizer.json"
+            ),
+            "shared Responses execution fixture",
+        )
+        .unwrap();
+        let options = super::super::completions::build_generate_options_with_tokenizer(
+            &request, &tokenizer, 1,
+        )
+        .unwrap();
+        assert_eq!(
+            options.logprob_source,
+            onnx_genai_engine::LogprobSource::Model
+        );
+        assert_eq!(options.top_logprobs, Some(1));
+        assert!(options.logit_bias.contains_key(&4));
+        // This verifies the actual normalized request/shared execution leaf,
+        // not currently missing Responses logprob wire serialization/include.
+    }
 
     #[test]
     fn length_keeps_provisional_tool_items_incomplete_and_never_fabricates_anthropic_input() {

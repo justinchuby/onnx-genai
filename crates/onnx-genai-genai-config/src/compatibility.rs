@@ -296,11 +296,15 @@ impl GenAiConfig {
             let abi: onnx_genai_metadata::DecoderAbi = serde_json::from_value(Value::Object(io))?;
             let workflow = onnx_genai_metadata::decoder_workflow::decoder_workflow(
                 &abi,
-                self.model
-                    .decoder
-                    .filename
-                    .as_deref()
-                    .unwrap_or("model.onnx"),
+                onnx_genai_metadata::ComponentImplementation::Onnx {
+                    artifact: (self
+                        .model
+                        .decoder
+                        .filename
+                        .as_deref()
+                        .unwrap_or("model.onnx"))
+                    .into(),
+                },
                 &onnx_genai_metadata::decoder_workflow::DecoderFacts {
                     max_sequence_length: self.max_sequence_length(),
                     // When the caller supplied the decoder's graph, state the
@@ -784,8 +788,6 @@ impl GenAiConfig {
             .map(|pair| LoopStatePair {
                 input: pair.input,
                 output: pair.output,
-                init: Some("zeros".to_owned()),
-                update: Some("replace".to_owned()),
             })
             .collect::<Vec<_>>();
         // A dense decoder has no recurrent state; say so with `None` rather than

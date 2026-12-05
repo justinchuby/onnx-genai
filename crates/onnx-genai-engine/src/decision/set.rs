@@ -421,12 +421,14 @@ impl Engine {
             for (name, value) in prepared.values {
                 execution = execution.with_input(name, value);
             }
-            let outputs = self.run_pipeline_outputs(execution).with_context(|| {
-                format!(
-                    "execute decision '{}' actual set beginning at question {row_offset}",
-                    contract.profile()
-                )
-            })?;
+            let outputs = self
+                .run_decision_program_outputs(&contract, execution)
+                .with_context(|| {
+                    format!(
+                        "execute decision '{}' actual set beginning at question {row_offset}",
+                        contract.profile()
+                    )
+                })?;
             let logits = outputs
                 .aggregate(label_output)
                 .context("decision set workflow omitted its actual label_logits output")?;

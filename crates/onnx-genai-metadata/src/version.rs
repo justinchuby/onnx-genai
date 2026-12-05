@@ -151,7 +151,7 @@ pub enum SchemaVersionError {
 pub const INITIAL_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 0);
 
 /// The newest version this build can read.
-pub const SUPPORTED_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 25);
+pub const SUPPORTED_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 26);
 
 /// Every inference-metadata schema version this build reads.
 pub const SUPPORTED_SCHEMA_VERSIONS: SupportedSchemaVersions = SupportedSchemaVersions {
@@ -256,6 +256,9 @@ pub enum SchemaFeature {
     DecisionAudio,
     DecisionSets,
     PrivateHostWorkflows,
+    NamedWorkflows,
+    PreparedGraphs,
+    BoundedReplacementState,
     AudioFeatureInputs,
     GraphWeights,
     InfillContext,
@@ -283,6 +286,9 @@ impl SchemaFeature {
             Self::DecisionAudio => DECISION_AUDIO_SCHEMA_VERSION,
             Self::DecisionSets => DECISION_SET_SCHEMA_VERSION,
             Self::PrivateHostWorkflows => SchemaVersion::new(1, 25),
+            Self::NamedWorkflows => SchemaVersion::new(1, 26),
+            Self::PreparedGraphs => SchemaVersion::new(1, 26),
+            Self::BoundedReplacementState => SchemaVersion::new(1, 26),
             Self::AudioFeatureInputs => AUDIO_FEATURE_INPUT_SCHEMA_VERSION,
             Self::GraphWeights => GRAPH_WEIGHTS_SCHEMA_VERSION,
             Self::InfillContext => INFILL_CONTEXT_SCHEMA_VERSION,
@@ -313,6 +319,9 @@ impl SchemaFeature {
             Self::DecisionAudio => "typed mixed decision media and spoken instructions",
             Self::DecisionSets => "typed joint/packed decision sets and head bindings",
             Self::PrivateHostWorkflows => "explicit private synchronous Host workflow storage",
+            Self::NamedWorkflows => "named programs with one shared component registry",
+            Self::PreparedGraphs => "admitted in-memory component graph sources",
+            Self::BoundedReplacementState => "bounded-shape whole replacement state",
             Self::InfillContext => "explicit FIM control tokens and caller-supplied file context",
             Self::GgufAdapter => "explicit GGUF LoRA adapter factor bindings",
             Self::GgufFactorStorage => "per-binding GGUF scalar and packed factor storage",
@@ -378,6 +387,15 @@ impl SchemaFeature {
                 "Declare decision v2 image endpoints and prompt_tokens output explicitly"
             }
             Self::DecisionInputPolicies => "Declare decision.input_policy explicitly",
+            Self::BoundedReplacementState => {
+                "Declare a bounded state recurrence and whole replacement; prefix rewind requires an exact snapshot or accepted-token replay"
+            }
+            Self::PreparedGraphs => {
+                "Use actual Graph component declarations only with an admitted prepared product; a file package must retain real ONNX artifact paths"
+            }
+            Self::NamedWorkflows => {
+                "Declare additional_workflows without local components and select them explicitly from decision.workflow"
+            }
             Self::PrivateHostWorkflows => {
                 "Declare pipeline.workflow.storage_policy: private_host and use a synchronous governed Host executor"
             }
@@ -473,6 +491,15 @@ pub fn gate_feature_use(
         )),
         SchemaFeature::AudioFeatureInputs => Err(format!(
             "{path} requires minimum schema version {required}; declare the named external audio feature binding in schema_version '{required}', or use an encoded-input workflow adapter"
+        )),
+        SchemaFeature::BoundedReplacementState => Err(format!(
+            "{path} declares varying whole replacement state and requires minimum schema version {required}; declare schema_version '{required}' and a bounded recurrence, or retain invariant replacement state"
+        )),
+        SchemaFeature::PreparedGraphs => Err(format!(
+            "{path} requires minimum schema version {required}; declare schema_version '{required}' and provide actual admitted prepared graphs, or retain a file-backed component instead of inventing an ONNX path"
+        )),
+        SchemaFeature::NamedWorkflows => Err(format!(
+            "{path} declares named shared-component workflows and requires minimum schema version {required}; declare schema_version '{required}' with explicit additional_workflows and decision.workflow selection, or omit those fields and keep the default workflow"
         )),
         SchemaFeature::PrivateHostWorkflows => Err(format!(
             "{path} requires minimum schema version {required}; declare private Host workflow storage in schema_version '{required}', or keep the ordinary reusable workflow contract"

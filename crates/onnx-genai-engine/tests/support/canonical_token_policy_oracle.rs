@@ -77,8 +77,13 @@ pub fn plain_engine(
             ),
         ]),
     };
-    let mut workflow =
-        serde_json::to_value(decoder_workflow(&abi, "oracle.onnx.textproto", &facts)?)?;
+    let mut workflow = serde_json::to_value(decoder_workflow(
+        &abi,
+        onnx_genai_metadata::ComponentImplementation::Onnx {
+            artifact: "oracle.onnx.textproto".into(),
+        },
+        &facts,
+    )?)?;
     workflow["publication_mode"] = serde_json::json!("commit_only");
     for output in workflow["outputs"]
         .as_object_mut()

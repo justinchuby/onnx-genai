@@ -1,0 +1,7 @@
+ir_version:11
+opset_import {domain:"" version:24}
+graph{name:"decision_head"
+node{input:"features" output:"probabilities" op_type:"Softmax" attribute{name:"axis" i:1 type:INT}}
+input{name:"features" type{tensor_type{elem_type:1 shape{dim{dim_value:1}dim{dim_value:2}}}}}
+output{name:"probabilities" type{tensor_type{elem_type:1 shape{dim{dim_value:1}dim{dim_value:2}}}}}
+}

@@ -61,7 +61,8 @@ pub(crate) mod graph_builder;
 mod keyed_weights;
 mod opened_source;
 pub use opened_source::{
-    AdmittedGgufIndex, AdmittedWeightSource, OpenedWeightSource, SourceCheckError,
+    AdmittedGgufGroup, AdmittedGgufIndex, AdmittedWeightSource, OpenedWeightSource,
+    SourceCheckError,
 };
 pub(crate) mod limits;
 pub use limits::OnnxLoadLimits;
@@ -81,9 +82,10 @@ pub use epcontext::{
 };
 pub use error::LoaderError;
 pub use keyed_weights::{
-    GgufHeaderSource, GgufIndex, GgufMetadataArray, GgufMetadataValue, GgufScalarType,
-    GgufTensorMetadata, GgufViews, KeyedTensorMetadata, KeyedTensorView, KeyedWeightFile,
-    gguf_index, gguf_views, safetensors_index, safetensors_views, scan_gguf_header,
+    GgufGroupIndex, GgufHeaderSource, GgufIndex, GgufMetadataArray, GgufMetadataValue,
+    GgufScalarType, GgufSplitInfo, GgufTensorMetadata, GgufViews, KeyedTensorMetadata,
+    KeyedTensorView, KeyedWeightFile, gguf_group_index, gguf_index, gguf_split_filename,
+    gguf_split_info, gguf_views, safetensors_index, safetensors_views, scan_gguf_header,
 };
 pub use weights::{
     ExpertQuantization, ExpertStorageOrder, ExpertTensorLayout, ExpertWeightRegion,

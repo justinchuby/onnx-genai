@@ -13,6 +13,8 @@ pub struct Fixture {
     pub gelu_tanh: bool,
     /// Independent structural oracle switch. Existing callers have no Q/K norms.
     pub per_head_qk_norm: bool,
+    /// Independent routed FFN oracle: (declared experts, selected experts).
+    pub routed_experts: Option<(usize, usize)>,
     pub weights: BTreeMap<String, Vec<f32>>,
     pub wire: Vec<wire::Tensor>,
 }
@@ -29,6 +31,7 @@ impl Fixture {
             embedding_gain: 1.,
             gelu_tanh: false,
             per_head_qk_norm: false,
+            routed_experts: None,
             weights: BTreeMap::new(),
             wire: vec![],
         };
@@ -89,6 +92,51 @@ impl Fixture {
                 }
             })
             .collect()
+    }
+    fn routed_ffn(&self, x: &[f32], stem: &str, experts: usize, selected: usize) -> Vec<f32> {
+        let router = self.linear(x, &format!("{stem}.ffn_gate_inp.weight"), experts);
+        let max = router.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut probabilities = router.iter().map(|v| (v - max).exp()).collect::<Vec<_>>();
+        let sum = probabilities.iter().sum::<f32>();
+        for p in &mut probabilities {
+            *p /= sum;
+        }
+        let mut ids = (0..experts).collect::<Vec<_>>();
+        ids.sort_by(|&a, &b| {
+            probabilities[b]
+                .total_cmp(&probabilities[a])
+                .then(a.cmp(&b))
+        });
+        ids.truncate(selected);
+        let divisor = ids
+            .iter()
+            .map(|&i| probabilities[i])
+            .sum::<f32>()
+            .max(6.103_515_6e-5);
+        let gates = &self.weights[&format!("{stem}.ffn_gate_exps.weight")];
+        let ups = &self.weights[&format!("{stem}.ffn_up_exps.weight")];
+        let downs = &self.weights[&format!("{stem}.ffn_down_exps.weight")];
+        let width = gates.len() / experts / x.len();
+        let mut output = vec![0.; x.len()];
+        for id in ids {
+            let mut activation = vec![0.; width];
+            for i in 0..width {
+                let gate = (0..x.len())
+                    .map(|j| gates[(id * width + i) * x.len() + j] * x[j])
+                    .sum::<f32>();
+                let up = (0..x.len())
+                    .map(|j| ups[(id * width + i) * x.len() + j] * x[j])
+                    .sum::<f32>();
+                activation[i] = gate / (1. + (-gate).exp()) * up;
+            }
+            for (j, out) in output.iter_mut().enumerate() {
+                let expert = (0..width)
+                    .map(|i| downs[(id * x.len() + j) * width + i] * activation[i])
+                    .sum::<f32>();
+                *out += expert * (probabilities[id] / divisor);
+            }
+        }
+        output
     }
     fn norm(x: &[f32]) -> Vec<f32> {
         let scale = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + 0.00001).sqrt();
@@ -208,26 +256,30 @@ impl Fixture {
                     .map(|(&a, b)| a + b)
                     .collect::<Vec<_>>();
                 let n = self.weighted_norm(&residual, &format!("{stem}.ffn_norm.weight"));
-                let gate = self.linear(&n, &format!("{stem}.ffn_gate.weight"), 2 * h);
-                let up = self.linear(&n, &format!("{stem}.ffn_up.weight"), 2 * h);
-                let product = gate
-                    .iter()
-                    .zip(up)
-                    .map(|(&g, u)| {
-                        let activated = if self.gelu_tanh {
-                            0.5 * g
-                                * (1.
-                                    + (std::f32::consts::FRAC_2_PI.sqrt()
-                                        * g
-                                        * (1. + 0.044715 * g * g))
-                                        .tanh())
-                        } else {
-                            g / (1.0 + (-g).exp())
-                        };
-                        activated * u
-                    })
-                    .collect::<Vec<_>>();
-                let down = self.linear(&product, &format!("{stem}.ffn_down.weight"), h);
+                let down = if let Some((experts, selected)) = self.routed_experts {
+                    self.routed_ffn(&n, &stem, experts, selected)
+                } else {
+                    let gate = self.linear(&n, &format!("{stem}.ffn_gate.weight"), 2 * h);
+                    let up = self.linear(&n, &format!("{stem}.ffn_up.weight"), 2 * h);
+                    let product = gate
+                        .iter()
+                        .zip(up)
+                        .map(|(&g, u)| {
+                            let activated = if self.gelu_tanh {
+                                0.5 * g
+                                    * (1.
+                                        + (std::f32::consts::FRAC_2_PI.sqrt()
+                                            * g
+                                            * (1. + 0.044715 * g * g))
+                                            .tanh())
+                            } else {
+                                g / (1.0 + (-g).exp())
+                            };
+                            activated * u
+                        })
+                        .collect::<Vec<_>>();
+                    self.linear(&product, &format!("{stem}.ffn_down.weight"), h)
+                };
                 xs[t] = residual.iter().zip(down).map(|(&a, b)| a + b).collect();
             }
         }

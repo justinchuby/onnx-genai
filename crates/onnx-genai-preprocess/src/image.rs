@@ -2,6 +2,7 @@
 
 mod config;
 mod decode;
+pub use decode::InvalidEncodedImage;
 mod encoded;
 mod grouped;
 pub mod packed;
@@ -28,6 +29,7 @@ const MAX_ASPECT_RATIOS: usize = 4_096;
 
 mod tiling;
 
+mod pillow;
 mod transform;
 
 mod program;

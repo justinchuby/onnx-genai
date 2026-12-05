@@ -7,12 +7,19 @@ execution-provider selection.
 
 `gguf::build` resolves container facts and tensor names into semantic roles.
 `models::dense::resolve` validates structural geometry once and returns a sealed
-resolved model; `models::dense::build` constructs its complete topology. Shared
+resolved model; `DenseDecoder` implements the reusable module and
+`CausalLMTask` binds its public IO. Shared
 builders accept arbitrary initializer keys and have no GGUF field or filename
 conventions. The canonical runtime loader binds original keyed weight sources;
 conversion does not copy model weights or emit an ONNX file.
 
-The current GGUF routes are bounded full-causal dense profiles: LLAMA uses full
+Modeling uses graph-owned `Value` handles with automatic intermediate names,
+graph-independent `Parameter` descriptors and composable Rust `Module::forward`
+methods. Tasks alone bind external IO names. `nn` supplies Linear, norms,
+activations, non-residual MLPs and routed expert-bank composition; repeated
+calls and cross-graph realization reuse descriptors without stale SSA values.
+
+The current GGUF routes are bounded full-causal profiles: LLAMA uses full
 adjacent-pair RoPE; Qwen2 uses full split-half RoPE and actual optional Q/K/V
 bias tensors. Qwen3 adds actual per-head Q/K RMS normalization before full
 split-half RoPE. LLAMA/Qwen2/Qwen3 use SwiGLU. Gemma uses tanh GeGLU,
@@ -22,7 +29,11 @@ The profiles share explicit norm/gated-activation topology, split projections,
 GQA, per-layer geometry and declared F32/F16/BF16 KV storage.
 Packed weights retain their physical encoding for Native operators. Unsupported
 architecture, source fields and tensor semantics fail explicitly. Other GGUF architectures,
-mmproj components and additional input frontends remain work.
+additional input frontends and full companion-component coverage remain work.
+Shared CLIP + two-affine MLP and embedding modules also execute through paired
+Engine and HTTP/Hub paths. Complete source groups preserve a metadata-only first
+shard and original per-file tensor storage; read-only sources need no generated
+ONNX or metadata artifact.
 
 The previous `graph_recipe` implementation is a transitional regression oracle.
 Engine direct GGUF loading uses typed builders and the admitted source; it needs
@@ -70,3 +81,55 @@ to hidden64 (exact gain8). A separate hidden32 Native/IR control requires the
 unrounded sqrtf32 gain bits rather than Python's rounded5.66. This is not
 Python parity for non-square hidden widths or support for Gemma2/Gemma3 and
 other variants. Full architecture and mmproj coverage remain unfinished.
+
+
+Qwen3MoE adds actual expert-major gate/up/down banks and F32 router computation:
+full softmax, TopK, selected-probability renormalization and weighted expert
+outputs. Its Q/K RMS, split-half RoPE, GQA and KV precision reuse the shared
+causal decoder. Packed banks preserve original encoded storage. Modeling uses standard
+`DequantizePacked` with `GroupedMatMul`/`Gather`; execution-provider fusion
+selects optimized kernels from those structural operations. Shared experts and unconsumed topology facts reject
+explicitly. This is a bounded routed profile, not all MoE families.
+
+An earlier source-primitive cohort passed all 86 Native crate tests with ORT
+unavailable and no ignored tests. This includes actual parameter geometry,
+standard-op routed MoE, grouped residual F16/BF16 stage rounding, stateful n-gram
+lookup, causal convolution and grouped selection, as well as the earlier dense,
+CLIP and embedding primitives and four
+[Qwen3MoE primitive tests](tests/qwen3moe_native.rs). Independent pinned Python
+Mobius checked the same original authored F32 GGUF on 15 logits/full-KV arrays
+(maximum absolute error `1.1920928955078125e-6`); independent NumPy supplies all
+18 arrays including hidden state. The same-original-GGUF
+[Native reference test](tests/python_dense_native.rs) also passed in that
+86-test cohort, comparing the committed logits/hidden/KV arrays. Its
+[provenance](tests/fixtures/QWEN3MOE_PROVENANCE.md) records source/NPZ identities,
+all shapes/chunks and the distinction between Python observations and NumPy
+hidden references. The fixture has four authored experts and no tokenizer;
+it is a tensor/model reference, not an end-to-end checkpoint or HTTP claim.
+
+Default graph construction targets ONNX opset 29. `nn` modeling authors standard
+operators and explicit original-storage decoding, rather than provider-fused
+operators; optimized selection belongs to execution-provider structural fusion.
+
+Qwen4's `qwen4exp` frontend builds the dense-valid B1/F32 text trunk using
+shared conditioned n-gram, gated-delta, QSA indexer/selection, routed/shared FFN
+and hyper-connection modules. Actual Native backbone and public GGUF Task
+exports were independently compared to NumPy on the same original synthetic
+GGUF: 50 complete arrays per export across whole prefill and four cached
+chunks, including all eight state tensors. See
+[the reproducible reference](tests/fixtures/qwen4/PROVENANCE.md). The Task test
+also checks the committed independent arrays on ordinary Cargo runs.
+
+Canonical state carries actual I64/nonzero seeds and bounded whole replacement;
+Native Engine tests cover cached execution, original-mapping ownership and
+cancellation after a real forward with healthy retry. Hub tests cover a missing
+shard followed by complete download, load and buffered/SSE generation. The IQ4
+ngram test validates selected-row fusion under a limit that rejects a genuinely
+observable full decoded table; this is not a process RSS ceiling.
+
+Qwen4 vision, MTP, task-level padding/packing, full checkpoints and GPU acceptance
+remain open. Other GGUF architectures (including the source-only StarCoder2
+candidate), arbitrary companion formats and multimedia also remain work. The
+earlier 86-test receipt is scoped historical evidence; later code requires its
+own tests. No architecture aliases or unsupported-declaration fallback imply
+support.

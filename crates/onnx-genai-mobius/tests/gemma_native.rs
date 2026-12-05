@@ -261,6 +261,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
     let model = gguf::build(
         &index,
         BuildOptions {
+            sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
             cache_dtype: dtype,
             max_layers: 16,
             max_tensors: 1000,
@@ -271,12 +272,55 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
     .unwrap();
     // Inspect the actual compiled parameter, independently of the scalar fixture
     // and output tolerance: round-to-two-decimals is not primary Gemma semantics.
-    let (gain_id, gain) = model
+    // Identify the scalar on the actual token-lookup result, independent of
+    // private SSA spelling. Its source table remains the original tied weight.
+    let gain_nodes = model
         .graph
-        .initializers
+        .nodes
         .iter()
-        .find(|(id, _)| model.graph.value(**id).name.as_deref() == Some("embedding.gain"))
-        .expect("Gemma builder must emit the lookup-only gain constant");
+        .filter(|(_, node)| {
+            node.op_type == "Mul"
+                && node.inputs.first().copied().flatten().is_some_and(|input| {
+                    model.graph.nodes.values().any(|producer| {
+                        producer.op_type == "Gather"
+                            && producer.outputs.contains(&Some(input))
+                            && producer
+                                .inputs
+                                .first()
+                                .copied()
+                                .flatten()
+                                .is_some_and(|table| {
+                                    let source = model.input_embedding.name.as_str();
+                                    model.graph.value(table).name.as_deref() == Some(source)
+                                        || model.graph.value(table).producer.is_some_and(|id| {
+                                            let decode = model.graph.node(id);
+                                            matches!(
+                                                decode.op_type.as_str(),
+                                                "Cast" | "DequantizePacked"
+                                            ) && decode
+                                                .inputs
+                                                .first()
+                                                .copied()
+                                                .flatten()
+                                                .is_some_and(|raw| {
+                                                    model.graph.initializers.contains_key(&raw)
+                                                        && model.graph.value(raw).name.as_deref()
+                                                            == Some(source)
+                                                })
+                                        })
+                                })
+                    })
+                })
+        })
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        gain_nodes.len(),
+        1,
+        "one gain on the actual raw token lookup"
+    );
+    let gain_id = model.graph.node(gain_nodes[0]).inputs[1].unwrap();
+    let gain = &model.graph.initializers[&gain_id];
     let onnx_runtime_ir::WeightRef::Inline(gain) = gain else {
         panic!("lookup gain must be the actual inline F32 graph parameter");
     };
@@ -301,35 +345,22 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
     let io = model.graph_info().unwrap();
     assert_eq!(io.inputs.len(), 2 + 2 * fixture.head_dims.len());
     let mut wrong_graph = model.graph.clone();
-    let gain_nodes = wrong_graph
-        .nodes
-        .iter()
-        .filter(|(_, node)| {
-            node.op_type == "Mul"
-                && node
-                    .outputs
-                    .iter()
-                    .flatten()
-                    .any(|id| wrong_graph.value(*id).name.as_deref() == Some("layer.0.input"))
-        })
-        .map(|(id, _)| id)
-        .collect::<Vec<_>>();
     assert_eq!(
         gain_nodes.len(),
         1,
         "wrong control removes only lookup gain, never raw tied output weights"
     );
     for id in gain_nodes {
-        assert_eq!(wrong_graph.node(id).inputs[1], Some(*gain_id));
+        assert_eq!(wrong_graph.node(id).inputs[1], Some(gain_id));
         // Disconnect through the public graph API before shortening the node,
         // so the gain initializer cannot retain a dangling consumer slot.
-        assert_eq!(wrong_graph.replace_input(id, 1, None), Some(*gain_id));
+        assert_eq!(wrong_graph.replace_input(id, 1, None), Some(gain_id));
         let node = wrong_graph.node_mut(id);
         node.op_type = "Identity".into();
         node.inputs.truncate(1);
         node.attributes.clear();
     }
-    assert!(wrong_graph.value(*gain_id).consumers.is_empty());
+    assert!(wrong_graph.value(gain_id).consumers.is_empty());
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
             model.graph,

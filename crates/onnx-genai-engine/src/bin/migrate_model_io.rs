@@ -188,7 +188,13 @@ fn migrate(
             &onnx_runtime_loader::OnnxLoadLimits::default(),
         )?,
     };
-    let workflow = decoder_workflow(&abi, &artifact, &facts)?;
+    let workflow = decoder_workflow(
+        &abi,
+        onnx_genai_metadata::ComponentImplementation::Onnx {
+            artifact: (&artifact).into(),
+        },
+        &facts,
+    )?;
 
     // Drop the retired block and add the canonical one. Everything else in the
     // document is preserved verbatim: conversion changes how the graph ABI is

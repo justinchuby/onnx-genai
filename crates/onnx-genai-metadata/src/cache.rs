@@ -68,7 +68,7 @@ pub fn cache_dependencies(metadata: &InferenceMetadata) -> CacheDependencies {
 
     if let Some(pipeline) = &metadata.pipeline {
         let workflow = &pipeline.workflow;
-        let graph = match crate::compile_workflow(workflow) {
+        let graph = match crate::compile_workflow((workflow).view()) {
             Ok(compiled) => compiled.graph,
             // A workflow that does not lower has no derivable dependencies; the
             // semantic validator reports the lowering failure separately.
@@ -158,6 +158,7 @@ pub fn cache_dependencies(metadata: &InferenceMetadata) -> CacheDependencies {
 /// Stable implementation identity of one component.
 fn component_identity(name: &str, component: &crate::schema::WorkflowComponent) -> String {
     match &component.implementation {
+        crate::schema::ComponentImplementation::Graph => format!("{name}=prepared_graph"),
         crate::schema::ComponentImplementation::Onnx { artifact } => {
             format!("{name}=onnx:{artifact}")
         }

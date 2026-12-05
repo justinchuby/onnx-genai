@@ -23,7 +23,7 @@ mod decoded_text_control;
 pub use decoded_text_control::{TextResources, decoded_text_resource_limit};
 pub mod embedding;
 pub mod engine;
-pub use engine::{GgufImportPolicy, ImportedKvStorage, PreparedModel};
+pub use engine::{GgufImportPolicy, ImageInputContract, ImportedKvStorage, PreparedModel};
 mod model_load_control;
 pub use model_load_control::{ModelLoadCancelled, ModelLoadControl, ModelLoadPhase};
 pub mod fim;
@@ -74,6 +74,8 @@ mod model_f32_weights;
 #[cfg(feature = "native-backend")]
 pub mod native_decode;
 pub mod native_decode_device;
+#[cfg(feature = "native-backend")]
+mod native_model_source;
 #[cfg(feature = "native-backend")]
 pub(crate) mod native_speculative;
 pub mod pipeline;
@@ -321,3 +323,6 @@ mod strip_domain;
 
 mod regex_program;
 mod regex_replace;
+
+mod gguf_source;
+pub use gguf_source::{GgufSourceFiles, GgufSourceSelection};

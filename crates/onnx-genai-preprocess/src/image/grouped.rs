@@ -228,8 +228,14 @@ impl GroupedVisionPreprocessor {
         } else {
             self.processor
                 .preprocess_encoded(flattened)
-                .map_err(|error| EncoderBatchingError::Preprocessing {
-                    detail: format!("{error:#}"),
+                .map_err(|error| {
+                    if error.is::<super::InvalidEncodedImage>() {
+                        EncoderBatchingError::InvalidMedia { source: error }
+                    } else {
+                        EncoderBatchingError::Preprocessing {
+                            detail: format!("{error:#}"),
+                        }
+                    }
                 })?
         };
         self.finish_bundle(bundle, ownership, &request_physical_counts)

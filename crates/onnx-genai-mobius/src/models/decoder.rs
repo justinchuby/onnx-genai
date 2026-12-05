@@ -1,0 +1,68 @@
+//! Actual task graph and its canonical decoder contract, shared by topology families.
+use crate::{Result, component::TensorBinding};
+use onnx_runtime_ir::Graph;
+pub struct BuiltModel {
+    pub input_embedding: TensorBinding,
+    pub decoder: onnx_genai_metadata::DecoderAbi,
+    pub graph: Graph,
+    pub source_bindings: Vec<TensorBinding>,
+    pub input_vocab: usize,
+    pub output_vocab: usize,
+    pub max_sequence_length: usize,
+}
+impl BuiltModel {
+    /// Actual graph ports are authoritative; no ONNX serialization is involved.
+    pub fn graph_info(&self) -> Result<crate::ModelGraphInfo> {
+        crate::io::model_graph_info(&self.graph)
+    }
+    pub fn decoder_abi(&self) -> onnx_genai_metadata::DecoderAbi {
+        self.decoder.clone()
+    }
+    /// Tokenizer artifacts, actual resolved special tokens and source labels are
+    /// supplied separately by the Engine's prepared tokenizer/source product.
+    pub fn metadata_facts(&self) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::Map::from_iter([
+            (
+                "schema_version".into(),
+                serde_json::json!(onnx_genai_metadata::SUPPORTED_SCHEMA_VERSION.to_string()),
+            ),
+            (
+                "model".into(),
+                serde_json::json!({"max_sequence_length":self.max_sequence_length,"vocab_size":self.output_vocab}),
+            ),
+        ])
+    }
+}
+
+pub(crate) fn head_major_decoder_abi(
+    sequence_source: onnx_genai_metadata::SequenceInputKind,
+    cache_bindings: &[(String, String)],
+) -> onnx_genai_metadata::DecoderAbi {
+    use onnx_genai_metadata::{
+        DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing,
+    };
+    DecoderAbi {
+        sequence_source: Some(sequence_source),
+        token_input: (sequence_source == SequenceInputKind::TokenIds).then(|| "input_ids".into()),
+        inputs_embeds_input: (sequence_source == SequenceInputKind::InputsEmbeds)
+            .then(|| "inputs_embeds".into()),
+        position_ids_input: Some("position_ids".into()),
+        logits_output: Some("logits".into()),
+        hidden_output: Some("last_hidden_state".into()),
+        kv_layout: Some(KvCacheLayout::Named(KvNamedLayout::HeadMajorBnsh)),
+        kv_inputs: Some(
+            cache_bindings
+                .iter()
+                .map(|(input, _)| input.clone())
+                .collect(),
+        ),
+        kv_outputs: Some(
+            cache_bindings
+                .iter()
+                .map(|(_, output)| output.clone())
+                .collect(),
+        ),
+        aliasing: Some(StateAliasing::Forbidden),
+        ..DecoderAbi::default()
+    }
+}

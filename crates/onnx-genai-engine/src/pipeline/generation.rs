@@ -71,7 +71,8 @@ pub(crate) const CONTINUOUS_BATCH_CONTRACTS: &[&str] = &[CONTINUOUS_BATCH_CONTRA
 /// The contract a propose-verify-accept executor implements.
 pub(crate) const SPECULATIVE_BLOCK_CONTRACTS: &[&str] = &[SPECULATIVE_BLOCK_CONTRACT];
 
-/// Every contract a declared generation body may name one iteration step with.
+/// Every hosted iteration algorithm a declared generation body may select.
+/// Valid auxiliary-compute nodes run through the generic component executor.
 ///
 /// One list, so a body naming a step this build has no executor for is refused
 /// with the contract's own name rather than reaching the interpreter and
@@ -184,6 +185,14 @@ pub(crate) fn validate_generation_workflow(workflow: &WorkflowSpec) -> anyhow::R
                     Some(TOKEN_POLICY_CONTRACT) => policy_nodes += 1,
                     Some(CONTINUOUS_BATCH_CONTRACT) => batch_nodes += 1,
                     Some(SPECULATIVE_BLOCK_CONTRACT) => block_nodes += 1,
+                    Some(onnx_genai_metadata::execution_semantics::AUXILIARY_COMPUTE_CONTRACT) => {
+                        onnx_genai_metadata::execution_semantics::auxiliary_compute_contract(workflow,component,declaration)
+                            .map_err(anyhow::Error::msg)?
+                            .with_context(||format!("component '{component}' has no resolved auxiliary-compute purpose; declare its exact non-decoder contract"))?;
+                        // This is real generic Native/ORT component work, not
+                        // another logical decoder or token-selection step.
+                        // Do not add it to ITERATION/DECODE_CORE_CONTRACTS.
+                    }
                     Some(other) => anyhow::bail!(
                         "the generation loop invokes component '{component}' with contract \
                          '{other}', which no registered executor implements"
@@ -488,26 +497,43 @@ impl<'a, 'c, B: DecodeLoopBackend + ?Sized> GenerationNodeHost<'a, 'c, B> {
         self.pending_forward.is_none()
     }
 
-    fn run_decode_node(&mut self) -> anyhow::Result<()> {
+    fn run_decode_node(&mut self, request: &WorkflowNodeRequest<'_>) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.pending_forward.is_none(),
             "the generation loop ran two decoder forward passes without applying its token \
              policy between them; the second pass's scores would replace the first's unread"
         );
+        let uses_producer = self
+            .backend
+            .needs_workflow_inputs(request.inputs, request.values);
+        let context_len = if uses_producer {
+            self.backend
+                .workflow_context_len(request.inputs, request.values)?
+        } else {
+            self.backend.context_len()
+        };
         let first_forward = !self.state.clock.has_finished_prompt();
         if first_forward && let Some(control) = self.control {
             control.report_prompt_progress(
                 self.state
                     .clock
-                    .initial_progress(self.backend.context_len(), self.state.prefix_cache_hit_len),
+                    .initial_progress(context_len, self.state.prefix_cache_hit_len),
             )?;
         }
-        self.pending_forward = Some(forward_step(
-            self.backend,
-            self.state,
-            self.options,
-            self.chain,
-        )?);
+        self.pending_forward = Some(if uses_producer {
+            let mut backend = WorkflowInputBackend {
+                backend: &mut *self.backend,
+                component: request.component,
+                bindings: request.inputs,
+                values: request.values,
+                context_len,
+            };
+            // Device loops cannot reuse the previous producer's embeddings. The ordinary
+            // logits path uses this exact invocation's inputs and canonical token policy.
+            forward_step(&mut backend, self.state, self.options, self.chain)?
+        } else {
+            forward_step(self.backend, self.state, self.options, self.chain)?
+        });
         if let Some(control) = self.control {
             control.check(super::GenerationBoundary::AfterDecoderForward)?;
             if first_forward && let Some(sample) = self.state.clock.snapshot() {
@@ -622,6 +648,30 @@ fn bool_row(value: bool) -> anyhow::Result<Value> {
     Value::from_raw_bytes(vec![u8::from(value)], &[1], DataType::Bool).map_err(Into::into)
 }
 
+/// One invocation owns its producer environment only until this actual forward completes.
+struct WorkflowInputBackend<'a, B: ?Sized> {
+    backend: &'a mut B,
+    component: &'a str,
+    bindings: &'a BTreeMap<String, String>,
+    values: &'a super::PipelineTensors,
+    context_len: usize,
+}
+impl<B: DecodeLoopBackend + ?Sized> DecodeLoopBackend for WorkflowInputBackend<'_, B> {
+    fn context_len(&self) -> usize {
+        self.context_len
+    }
+    fn processor_prompt_tokens(&self) -> &[crate::TokenId] {
+        self.backend.processor_prompt_tokens()
+    }
+    fn next_logits(&mut self) -> anyhow::Result<crate::logits_batch::LogitsRow> {
+        self.backend
+            .next_logits_with_workflow_inputs(self.component, self.bindings, self.values)
+    }
+    fn commit_token(&mut self, token: crate::TokenId) -> anyhow::Result<()> {
+        self.backend.commit_token(token)
+    }
+}
+
 impl<B: DecodeLoopBackend + ?Sized> WorkflowNodeHost for GenerationNodeHost<'_, '_, B> {
     fn logprobs(&self) -> Option<Vec<crate::config::TokenLogprob>> {
         self.state.logprobs.clone()
@@ -726,7 +776,7 @@ impl<B: DecodeLoopBackend + ?Sized> WorkflowNodeHost for GenerationNodeHost<'_, 
     ) -> anyhow::Result<bool> {
         match request.contract {
             AUTOREGRESSIVE_DECODE_CONTRACT => {
-                self.run_decode_node()?;
+                self.run_decode_node(&request)?;
                 *self
                     .executed
                     .entry(AUTOREGRESSIVE_DECODE_CONTRACT)
@@ -1525,6 +1575,7 @@ pub(crate) fn generate_with_decode_core<B: DecodeLoopBackend + ?Sized>(
         request,
         None,
         callback,
+        None,
     )
 }
 
@@ -1533,6 +1584,7 @@ pub(crate) fn generate_with_decode_core<B: DecodeLoopBackend + ?Sized>(
 /// Tool-aware callers receive their ordinary callback events only after the
 /// enclosing transaction commits. The observer itself receives only provisional
 /// output and never invokes that callback.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend + ?Sized>(
     runtime: &WorkflowRuntime,
     backend: &mut B,
@@ -1541,6 +1593,7 @@ pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend
     request: GenerationRequest<'_>,
     mut staged_output_observer: Option<&mut ToolCallStagedOutputObserver>,
     callback: Option<&mut GenerateTokenCallback<'_>>,
+    pipeline_request: Option<PipelineGenerateRequest>,
 ) -> anyhow::Result<GenerateResult> {
     // A prompt that already fills the context cannot take a step. Refusing
     // before the plan binds anything keeps the refusal free of partial state.
@@ -1581,9 +1634,11 @@ pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend
         );
     }
     let tokenizer = request.tokenizer;
-    let pipeline_request = PipelineGenerateRequest::new(crate::GenerateRequest {
-        prompt: crate::GeneratePrompt::TokenIds(prompt_tokens.to_vec()),
-        options: request.options.clone(),
+    let pipeline_request = pipeline_request.unwrap_or_else(|| {
+        PipelineGenerateRequest::new(crate::GenerateRequest {
+            prompt: crate::GeneratePrompt::TokenIds(prompt_tokens.to_vec()),
+            options: request.options.clone(),
+        })
     });
     let allocation_scope = state.allocation_scope.clone();
     match staged_output_observer {
@@ -1887,7 +1942,9 @@ fn test_decoder_runtime_inner(shape: TestSessionShape) -> anyhow::Result<Workflo
     };
     let mut workflow = onnx_genai_metadata::decoder_workflow::decoder_workflow(
         &abi,
-        "model.onnx",
+        onnx_genai_metadata::ComponentImplementation::Onnx {
+            artifact: "model.onnx".into(),
+        },
         &onnx_genai_metadata::decoder_workflow::DecoderFacts::default(),
     )
     .map_err(|error| {
@@ -2010,6 +2067,7 @@ fn test_decoder_runtime_inner(shape: TestSessionShape) -> anyhow::Result<Workflo
         // test about what happens once it is.
         onnx_genai_metadata::validate_pipeline_spec(
             &onnx_genai_metadata::PipelineSpec {
+                additional_workflows: Default::default(),
                 workflow: workflow.clone(),
             },
             // A workflow this crate builds today is a document written today, so
@@ -2023,6 +2081,7 @@ fn test_decoder_runtime_inner(shape: TestSessionShape) -> anyhow::Result<Workflo
         root: std::path::PathBuf::from("."),
         metadata_path: None,
         spec: onnx_genai_metadata::PipelineSpec {
+            additional_workflows: Default::default(),
             workflow: workflow.clone(),
         },
         adapters: None,
@@ -2134,5 +2193,465 @@ mod publication_clock_tests {
         );
         assert_eq!(observer.history.tokens().len(), ids.len());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod hosted_input_tests {
+    use super::*;
+    use crate::logits_batch::LogitsRow;
+    struct ProducerBackend {
+        seen: Vec<f32>,
+    }
+    impl DecodeLoopBackend for ProducerBackend {
+        fn context_len(&self) -> usize {
+            1
+        }
+        fn processor_prompt_tokens(&self) -> &[crate::TokenId] {
+            &[1]
+        }
+        fn next_logits(&mut self) -> anyhow::Result<LogitsRow> {
+            anyhow::bail!("a producer invocation must not use the token-only forward")
+        }
+        fn greedy_fastpath_supported(&self) -> bool {
+            true
+        }
+        fn next_token_greedy(&mut self) -> anyhow::Result<crate::TokenId> {
+            anyhow::bail!("a producer invocation must not use stale greedy inputs")
+        }
+        fn commit_token(&mut self, _: crate::TokenId) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn next_logits_with_workflow_inputs(
+            &mut self,
+            _: &str,
+            bindings: &BTreeMap<String, String>,
+            values: &super::super::PipelineTensors,
+        ) -> anyhow::Result<LogitsRow> {
+            let source = bindings
+                .get("inputs_embeds")
+                .and_then(|key| values.get(key))
+                .context("required embedding producer is unavailable")?;
+            self.seen.extend_from_slice(source.as_slice_f32()?);
+            anyhow::bail!("observed actual producer values")
+        }
+    }
+    #[test]
+    fn hosted_input_forward_uses_current_values_and_never_stale_greedy() {
+        let mut backend = ProducerBackend { seen: Vec::new() };
+        let bindings = BTreeMap::from([("inputs_embeds".to_owned(), "producer".to_owned())]);
+        let mut values = super::super::PipelineTensors::new();
+        {
+            let mut invocation = WorkflowInputBackend {
+                backend: &mut backend,
+                component: "decoder",
+                bindings: &bindings,
+                values: &values,
+                context_len: 1,
+            };
+            assert!(!invocation.greedy_fastpath_supported());
+            assert!(!invocation.sampled_fastpath_supported());
+            assert!(
+                format!(
+                    "{:#}",
+                    invocation
+                        .next_logits()
+                        .expect_err("missing producer must fail")
+                )
+                .contains("unavailable")
+            );
+        }
+        for value in [2.0_f32, 7.0] {
+            values.insert(
+                "producer".to_owned(),
+                Value::from_slice_f32(&[value], &[1]).unwrap(),
+            );
+            let mut invocation = WorkflowInputBackend {
+                backend: &mut backend,
+                component: "decoder",
+                bindings: &bindings,
+                values: &values,
+                context_len: 1,
+            };
+            assert!(
+                format!(
+                    "{:#}",
+                    invocation
+                        .next_logits()
+                        .expect_err("probe stops after reading real values")
+                )
+                .contains("observed actual producer")
+            );
+        }
+        assert_eq!(backend.seen, [2.0, 7.0]);
+    }
+}
+
+#[cfg(test)]
+mod generic_auxiliary_contract_tests {
+    use super::*;
+    use onnx_genai_metadata::{
+        ComponentContract, ComponentImplementation, DecoderAbi, EquivalenceClass, PortRole,
+        ScalarValue,
+    };
+    fn workflow() -> WorkflowSpec {
+        let abi = DecoderAbi {
+            token_input: Some("input_ids".into()),
+            logits_output: Some("logits".into()),
+            kv_inputs: Some(vec!["past.key".into(), "past.value".into()]),
+            kv_outputs: Some(vec!["present.key".into(), "present.value".into()]),
+            ..Default::default()
+        };
+        let mut workflow = onnx_genai_metadata::decoder_workflow::decoder_workflow(
+            &abi,
+            ComponentImplementation::Graph,
+            &Default::default(),
+        )
+        .unwrap();
+        let mut helper =
+            workflow.components[onnx_genai_metadata::decoder_workflow::DECODER_COMPONENT].clone();
+        helper.ports.inputs.clear();
+        helper.ports.outputs.clear();
+        helper.ports.roles.clear();
+        helper.contract = Some(ComponentContract {
+            id: onnx_genai_metadata::execution_semantics::AUXILIARY_COMPUTE_CONTRACT.into(),
+            version: onnx_genai_metadata::extensions::AUXILIARY_COMPUTE_V1
+                .version
+                .into(),
+            equivalence: EquivalenceClass::Semantic,
+            bindings: BTreeMap::new(),
+            parameters: BTreeMap::from([(
+                "purpose".into(),
+                ScalarValue::String("input_preparation".into()),
+            )]),
+        });
+        workflow.components.insert("helper".into(), helper);
+        body(&mut workflow).insert(
+            0,
+            WorkflowStep::Invoke {
+                component: "helper".into(),
+                inputs: BTreeMap::new(),
+                outputs: BTreeMap::new(),
+            },
+        );
+        workflow
+    }
+    fn body(workflow: &mut WorkflowSpec) -> &mut Vec<WorkflowStep> {
+        workflow
+            .steps
+            .iter_mut()
+            .find_map(|step| match step {
+                WorkflowStep::Loop { steps, .. } => Some(steps),
+                _ => None,
+            })
+            .unwrap()
+    }
+    #[test]
+    fn generation_accepts_only_canonical_generic_auxiliary_without_an_extra_decoder() {
+        let mut workflow = workflow();
+        assert!(
+            !DECODE_CORE_CONTRACTS
+                .contains(&onnx_genai_metadata::execution_semantics::AUXILIARY_COMPUTE_CONTRACT)
+        );
+        assert!(
+            !ITERATION_CONTRACTS
+                .contains(&onnx_genai_metadata::execution_semantics::AUXILIARY_COMPUTE_CONTRACT)
+        );
+        for purpose in [
+            "input_preparation",
+            "feature_encoding",
+            "state_initialization",
+        ] {
+            workflow
+                .components
+                .get_mut("helper")
+                .unwrap()
+                .contract
+                .as_mut()
+                .unwrap()
+                .parameters
+                .insert("purpose".into(), ScalarValue::String(purpose.into()));
+            validate_generation_workflow(&workflow).unwrap();
+        }
+        for (key, value) in [
+            ("version", "999"),
+            ("purpose", "guess"),
+            ("id", "unknown.contract"),
+        ] {
+            let mut bad = workflow.clone();
+            let contract = bad
+                .components
+                .get_mut("helper")
+                .unwrap()
+                .contract
+                .as_mut()
+                .unwrap();
+            match key {
+                "version" => contract.version = value.into(),
+                "id" => contract.id = value.into(),
+                _ => {
+                    contract
+                        .parameters
+                        .insert(key.into(), ScalarValue::String(value.into()));
+                }
+            }
+            assert!(
+                validate_generation_workflow(&bad).is_err(),
+                "{key} must refuse"
+            );
+        }
+        let mut bad = workflow.clone();
+        bad.components.get_mut("helper").unwrap().implementation =
+            ComponentImplementation::Adapter {
+                abi: "onnx-genai.image-preprocess".into(),
+                version: "2".into(),
+                artifact: None,
+            };
+        assert!(validate_generation_workflow(&bad).is_err());
+        validate_generation_workflow(&workflow).unwrap();
+    }
+    #[test]
+    fn generation_auxiliary_cannot_claim_causal_state_logits_or_read_hosted_scores() {
+        let workflow = workflow();
+        let decoder = onnx_genai_metadata::decoder_workflow::DECODER_COMPONENT;
+        let mut causal = workflow.clone();
+        let group = causal
+            .serving
+            .as_mut()
+            .unwrap()
+            .state_service
+            .groups
+            .values_mut()
+            .find(|g| g.ports.contains_key(decoder))
+            .unwrap();
+        let ports = group.ports[decoder].clone();
+        group.ports.insert("helper".into(), ports);
+        assert!(
+            validate_generation_workflow(&causal)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("causal decoder state")
+        );
+        let mut logits = workflow.clone();
+        let contract = logits.components[decoder].ports.outputs["logits"].clone();
+        let helper = logits.components.get_mut("helper").unwrap();
+        helper
+            .ports
+            .outputs
+            .insert("scores".into(), contract.clone());
+        helper.ports.roles.insert("scores".into(), PortRole::Logits);
+        assert!(
+            validate_generation_workflow(&logits)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("logits producer")
+        );
+        let mut reader = workflow.clone();
+        let score = body(&mut reader)
+            .iter()
+            .find_map(|step| match step {
+                WorkflowStep::Invoke {
+                    component, outputs, ..
+                } if component == decoder => outputs.get("logits").cloned(),
+                _ => None,
+            })
+            .unwrap();
+        reader
+            .components
+            .get_mut("helper")
+            .unwrap()
+            .ports
+            .inputs
+            .insert("x".into(), contract);
+        let step = body(&mut reader).remove(0);
+        let WorkflowStep::Invoke {
+            component, outputs, ..
+        } = step
+        else {
+            panic!("helper invoke")
+        };
+        body(&mut reader).insert(
+            1,
+            WorkflowStep::Invoke {
+                component,
+                inputs: BTreeMap::from([("x".into(), score)]),
+                outputs,
+            },
+        );
+        assert!(
+            validate_generation_workflow(&reader)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("keeps on the device")
+        );
+        validate_generation_workflow(&workflow).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod canonical_sequence_execution_tests {
+    use super::*;
+    use crate::logits_batch::LogitsRow;
+    struct ObservedInputs {
+        seen: Vec<Vec<i64>>,
+        context: usize,
+        vocabulary: usize,
+    }
+    impl DecodeLoopBackend for ObservedInputs {
+        fn context_len(&self) -> usize {
+            self.context
+        }
+        fn processor_prompt_tokens(&self) -> &[crate::TokenId] {
+            &[2, 3, 4]
+        }
+        fn next_logits(&mut self) -> anyhow::Result<LogitsRow> {
+            anyhow::bail!(
+                "test must observe the actual interpreter invocation, not a token-only bypass"
+            )
+        }
+        fn commit_token(&mut self, _: crate::TokenId) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn needs_workflow_inputs(
+            &self,
+            _: &BTreeMap<String, String>,
+            _: &super::super::PipelineTensors,
+        ) -> bool {
+            true
+        }
+        fn workflow_context_len(
+            &self,
+            bindings: &BTreeMap<String, String>,
+            values: &super::super::PipelineTensors,
+        ) -> anyhow::Result<usize> {
+            let count = values
+                .get(&bindings["input_ids"])
+                .context("actual sequence binding unavailable")?
+                .to_vec_i64()?
+                .len();
+            self.context
+                .checked_add(count)
+                .context("test logical context overflow")
+        }
+        fn next_logits_with_workflow_inputs(
+            &mut self,
+            _: &str,
+            bindings: &BTreeMap<String, String>,
+            values: &super::super::PipelineTensors,
+        ) -> anyhow::Result<LogitsRow> {
+            let ids = values
+                .get(&bindings["input_ids"])
+                .context("carried token sequence is not materialized")?
+                .to_vec_i64()?;
+            self.context += ids.len();
+            self.seen.push(ids);
+            let mut logits = vec![-10.; self.vocabulary];
+            logits[1] = 10.;
+            Ok(LogitsRow::from_host_row(logits))
+        }
+    }
+    fn workflow() -> WorkflowSpec {
+        onnx_genai_metadata::decoder_workflow::decoder_workflow(
+            &onnx_genai_metadata::DecoderAbi {
+                token_input: Some("input_ids".into()),
+                logits_output: Some("logits".into()),
+                ..Default::default()
+            },
+            onnx_genai_metadata::ComponentImplementation::Graph,
+            &Default::default(),
+        )
+        .unwrap()
+    }
+    fn run(workflow: WorkflowSpec) -> anyhow::Result<Vec<Vec<i64>>> {
+        let tokenizer = Tokenizer::from_file(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/tiny-llm/tokenizer.json"),
+        )?;
+        let vocabulary = tokenizer.inner().get_vocab_size(true);
+        assert!(vocabulary > 4);
+        validate_generation_workflow(&workflow)?;
+        let directory = onnx_genai_ort::PipelineModelDirectory {
+            root: ".".into(),
+            metadata_path: None,
+            spec: onnx_genai_metadata::PipelineSpec {
+                workflow: workflow.clone(),
+                additional_workflows: Default::default(),
+            },
+            adapters: None,
+            metadata: None,
+            preprocessing: None,
+            model_paths: BTreeMap::new(),
+            tokenizer_assets: onnx_genai_ort::PipelineTokenizerAssets {
+                shared: None,
+                per_component: BTreeMap::new(),
+            },
+        };
+        let scope = crate::ProcessorAllocationScope::standalone(16 * 1024 * 1024);
+        let runtime = WorkflowRuntime::hosted(
+            ".".into(),
+            workflow,
+            crate::EngineDecodeBackend::Native,
+            crate::MemoryStrategyPlan::unknown(0, None, "actual canonical interpreter carry test"),
+            onnx_genai_ort::PipelineModels::hosted(
+                directory,
+                onnx_genai_ort::SessionOptions::default(),
+                Some(tokenizer.clone()),
+            ),
+            None,
+            scope.clone(),
+        )?;
+        let options = GenerateOptions {
+            max_new_tokens: 3,
+            greedy: true,
+            stop_on_eos: false,
+            ..Default::default()
+        };
+        let chain = ProcessorChain::new(scope.clone());
+        let mut state = DecodeLoopState::new(0, None, None, scope);
+        let mut backend = ObservedInputs {
+            seen: Vec::new(),
+            context: 0,
+            vocabulary,
+        };
+        let result = generate_with_decode_core(
+            &runtime,
+            &mut backend,
+            &mut state,
+            &[2, 3, 4],
+            GenerationRequest {
+                control: None,
+                options: &options,
+                chain: &chain,
+                tokenizer: &tokenizer,
+                max_context: Some(32),
+            },
+            None,
+        )?;
+        assert_eq!(result.token_ids, [1, 1, 1]);
+        assert_eq!(backend.seen.len(), 3);
+        Ok(backend.seen)
+    }
+    #[test]
+    fn actual_canonical_interpreter_prefills_prompt_then_consumes_single_selected_tokens() {
+        let correct = workflow();
+        let observed = run(correct.clone()).unwrap();
+        assert_eq!(observed, [vec![2, 3, 4], vec![1], vec![1]]);
+        // Executable counterfactual: restoring the old request binding must
+        // really replay the original prompt, not merely alter a static map.
+        let mut stale = correct;
+        let initial = stale.state["sequence"].initializer.clone();
+        let WorkflowStep::Loop { steps, .. } = &mut stale.steps[0] else {
+            panic!("canonical loop")
+        };
+        let WorkflowStep::Invoke { inputs, .. } = &mut steps[0] else {
+            panic!("decoder step")
+        };
+        inputs.insert("input_ids".into(), initial);
+        let replayed = run(stale).unwrap();
+        assert_eq!(replayed, [vec![2, 3, 4], vec![2, 3, 4], vec![2, 3, 4]]);
+        assert_ne!(replayed, observed);
     }
 }

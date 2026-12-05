@@ -343,6 +343,11 @@ pub(crate) struct WorkerRuntimeState {
     /// sampling. So a variant interpreter holds no models, no allocators and no
     /// governor, and building one costs a workflow compile rather than a load.
     pub(crate) iteration_runtimes: RefCell<BTreeMap<IterationPolicy, Rc<WorkflowRuntime>>>,
+    /// Independent mutable execution owners for package-authored named programs.
+    /// All entries share only immutable declaration/graph/weight backing.
+    #[cfg(feature = "native-backend")]
+    pub(crate) hosted_program_sources: RefCell<Option<super::NativeProgramSources>>,
+    pub(crate) named_programs: RefCell<BTreeMap<String, Rc<WorkflowRuntime>>>,
     pub(crate) adapter_cache: RefCell<adapters::AdapterCache>,
     pub(crate) active_adapter_context: RefCell<Option<adapters::AdapterRunContext>>,
     pub(crate) counters: WorkerCounters,
@@ -378,6 +383,9 @@ impl WorkerRuntimeState {
             session_leases: RefCell::new(HashSet::new()),
             session_turn_versions: RefCell::new(HashMap::new()),
             session_allocation_scope,
+            #[cfg(feature = "native-backend")]
+            hosted_program_sources: RefCell::new(None),
+            named_programs: RefCell::new(BTreeMap::new()),
             iteration_runtimes: RefCell::new(BTreeMap::new()),
             adapter_cache: RefCell::new(adapters::AdapterCache::default()),
             active_adapter_context: RefCell::new(None),

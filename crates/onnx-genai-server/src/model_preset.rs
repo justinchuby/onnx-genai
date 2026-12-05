@@ -162,10 +162,20 @@ pub(crate) struct ModelPresets {
     pub(crate) models: BTreeMap<String, PresetOptions>,
 }
 
+/// A selected immutable Hub artifact default, distinct from an operator override.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SourceMmproj {
+    Files(onnx_genai_engine::GgufSourceFiles),
+    Unsupported(String),
+}
 /// Resolved per-model runtime policy from a startup preset. Memory budgets stay
 /// process-owned; a preset cannot silently create another resource authority.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelPresetRuntime {
+    pub(crate) mmproj: Option<std::path::PathBuf>,
+    pub(crate) mmproj_auto: Option<bool>,
+    pub(crate) source_mmproj: Option<SourceMmproj>,
+    pub(crate) source_primary: Option<onnx_genai_engine::GgufSourceSelection>,
     pub(crate) origins: BTreeMap<String, OptionOrigin>,
     pub(crate) warmup: bool,
     pub(crate) backend: Option<onnx_genai_engine::EngineDecodeBackend>,
@@ -251,6 +261,30 @@ fn resolve_output_callbacks(
         .transpose()
 }
 impl ModelPresetRuntime {
+    pub(crate) fn resolved_mmproj(
+        &self,
+        explicit_global: Option<&onnx_genai_engine::GgufSourceSelection>,
+    ) -> anyhow::Result<Option<onnx_genai_engine::GgufSourceSelection>> {
+        if let Some(path) = self.mmproj.as_ref() {
+            return Ok(Some(onnx_genai_engine::GgufSourceSelection::Discover(
+                path.clone(),
+            )));
+        }
+        if let Some(source) = explicit_global {
+            return Ok(Some(source.clone()));
+        }
+        if self.mmproj_auto == Some(false) {
+            return Ok(None);
+        }
+        match &self.source_mmproj {
+            None => Ok(None),
+            Some(SourceMmproj::Files(files)) => Ok(Some(
+                onnx_genai_engine::GgufSourceSelection::Exact(files.clone()),
+            )),
+            Some(SourceMmproj::Unsupported(reason)) => anyhow::bail!("{reason}"),
+        }
+    }
+
     pub(crate) fn resolve(options: &PresetOptions) -> anyhow::Result<Self> {
         Self::resolve_at(options, OutputResolutionStage::Model)
     }
@@ -288,6 +322,10 @@ impl ModelPresetRuntime {
         stage: OutputResolutionStage<'_>,
     ) -> anyhow::Result<Self> {
         let get = |key: &str| options.get(key).map(|v| v.value.as_str());
+        let mmproj = get("mmproj").map(|value| {
+            ensure!(!value.is_empty(), "preset mmproj path is empty; specify the original companion file or remove mmproj");
+            Ok::<_, anyhow::Error>(std::path::PathBuf::from(value))
+        }).transpose()?;
         let backend = get("backend")
             .map(crate::runtime_args::parse_decode_backend)
             .transpose()
@@ -335,9 +373,9 @@ impl ModelPresetRuntime {
         if defaults.do_sample.is_none() && (defaults.top_p.is_some() || defaults.top_k.is_some()) {
             defaults.do_sample = Some(true);
         }
-        if let Some(value) = get("mmproj-auto") {
-            parse_bool(value, "mmproj-auto")?;
-        }
+        let mmproj_auto = get("mmproj-auto")
+            .map(|value| parse_bool(value, "mmproj-auto"))
+            .transpose()?;
         if let Some(value) = get("jinja") {
             ensure!(
                 parse_bool(value, "jinja")?,
@@ -381,6 +419,10 @@ impl ModelPresetRuntime {
             }
         };
         Ok(Self {
+            mmproj,
+            mmproj_auto,
+            source_mmproj: None,
+            source_primary: None,
             output_constraint,
             warmup: false,
             origins: options
@@ -404,6 +446,7 @@ fn option_key(key: &str) -> anyhow::Result<&'static str> {
         "m" | "model" | "LLAMA_ARG_MODEL" => "model",
         "hf" | "hfr" | "hf-repo" | "LLAMA_ARG_HF_REPO" => "hf-repo",
         "hff" | "hf-file" | "LLAMA_ARG_HF_FILE" => "hf-file",
+        "mm" | "mmproj" | "LLAMA_ARG_MMPROJ" => "mmproj",
         "mmproj-auto" | "no-mmproj" | "no-mmproj-auto" | "LLAMA_ARG_MMPROJ_AUTO" => "mmproj-auto",
         "load-on-startup" => "load-on-startup",
         "backend" | "ONNX_GENAI_BACKEND" => "backend",
@@ -1165,5 +1208,84 @@ json-schema={"const":"model"}
         assert!(!values.contains_key("model"));
         assert_eq!(values["temperature"].value, "3");
         assert_eq!(values["hf-file"].value, "dir/model.gguf");
+    }
+}
+
+#[cfg(test)]
+mod mmproj_preset_tests {
+    use super::*;
+    #[test]
+    fn upstream_mmproj_aliases_resolve_one_original_companion_path() {
+        for alias in ["mm", "mmproj", "LLAMA_ARG_MMPROJ"] {
+            assert_eq!(option_key(alias).unwrap(), "mmproj");
+        }
+        let options = PresetOptions::from([(
+            "mmproj".into(),
+            PresetValue {
+                value: "companions/mmproj-F16.gguf".into(),
+                origin: OptionOrigin::CommandLine,
+            },
+        )]);
+        let runtime = ModelPresetRuntime::resolve(&options).unwrap();
+        assert_eq!(
+            runtime.mmproj.as_deref(),
+            Some(std::path::Path::new("companions/mmproj-F16.gguf"))
+        );
+        let empty = PresetOptions::from([(
+            "mmproj".into(),
+            PresetValue {
+                value: "".into(),
+                origin: OptionOrigin::CommandLine,
+            },
+        )]);
+        assert!(
+            ModelPresetRuntime::resolve(&empty)
+                .unwrap_err()
+                .to_string()
+                .contains("mmproj")
+        );
+    }
+}
+
+#[cfg(test)]
+mod mmproj_source_policy_tests {
+    use super::*;
+    #[test]
+    fn no_auto_policy_survives_runtime_resolution_and_source_default_injection() {
+        let options = BTreeMap::from([(
+            "mmproj-auto".into(),
+            PresetValue {
+                value: "false".into(),
+                origin: OptionOrigin::Environment,
+            },
+        )]);
+        let mut runtime = ModelPresetRuntime::catalog_defaults(&options).unwrap();
+        assert_eq!(runtime.mmproj_auto, Some(false));
+        runtime.source_mmproj = Some(SourceMmproj::Files(
+            onnx_genai_engine::GgufSourceFiles::new(vec!["actual-cache/mmproj.gguf".into()])
+                .unwrap(),
+        ));
+        assert_eq!(runtime.resolved_mmproj(None).unwrap(), None);
+        assert_eq!(
+            runtime
+                .resolved_mmproj(Some(&onnx_genai_engine::GgufSourceSelection::Discover(
+                    "operator.gguf".into()
+                )))
+                .unwrap(),
+            Some(onnx_genai_engine::GgufSourceSelection::Discover(
+                "operator.gguf".into()
+            ))
+        );
+        runtime.mmproj = Some("per-model.gguf".into());
+        assert_eq!(
+            runtime
+                .resolved_mmproj(Some(&onnx_genai_engine::GgufSourceSelection::Discover(
+                    "operator.gguf".into()
+                )))
+                .unwrap(),
+            Some(onnx_genai_engine::GgufSourceSelection::Discover(
+                "per-model.gguf".into()
+            ))
+        );
     }
 }

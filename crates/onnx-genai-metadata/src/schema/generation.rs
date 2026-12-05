@@ -60,7 +60,7 @@ pub struct GenerationDefaults {
 }
 
 /// Configuration published with a standalone speculative proposer model.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, PartialEq, JsonSchema)]
 pub struct SpeculatorConfig {
     /// Proposal architecture used by the speculator.
     pub proposal_type: ProposalType,

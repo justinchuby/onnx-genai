@@ -1089,8 +1089,9 @@ fn native_verify_then_recurrent_commit_matches_accepted_prefix_replay() {
     // `j` accepted tokens. The committed recurrent state must be byte-identical
     // to a fresh session that decoded only base ++ draft[..j]. Crucially, the
     // pre-#1598 behaviour (a plain `rewind` to base+j after the verify window)
-    // leaves the recurrent state stranded at the K-token value and DIVERGES —
-    // the negative control below proves the commit is load-bearing, not cosmetic.
+    // would leave recurrent state stranded at the K-token value. The current
+    // guard rejects that unsafe request without changing live state; the exact
+    // snapshot/accepted-prefix replay path must still match the oracle below.
     let base_tokens = [5u32, 7, 9];
     let draft_tokens = [2u32, 4, 6]; // k = 3 speculative drafts
     let k = draft_tokens.len();
@@ -1127,9 +1128,9 @@ fn native_verify_then_recurrent_commit_matches_accepted_prefix_replay() {
             "verify advances current_len to base + k"
         );
 
-        // Negative control: a plain rewind (the pre-#1598 accept path) would
-        // leave the destructive recurrent state at its post-verify (k-token)
-        // value, diverging from the j-accepted oracle whenever j < k.
+        // Negative control: fixed-shape destructive state is still whole
+        // replacement, not prefix-sliceable history. Bare partial rewind must
+        // refuse rather than pretend its current K-token state is a j-token one.
         if j < k {
             let mut stale = NativeDecodeSession::from_session(mutating_hybrid_decoder())
                 .expect("stale hybrid decoder loads");
@@ -1137,11 +1138,45 @@ fn native_verify_then_recurrent_commit_matches_accepted_prefix_replay() {
             stale
                 .decode_verify(&draft_tokens, base_len)
                 .expect("stale verify");
-            stale.rewind(base_len + j).expect("stale plain rewind");
+            let all_state_bytes = |decoder: &NativeDecodeSession| {
+                let mut tensors = decoder
+                    .past
+                    .iter()
+                    .map(|(name, tensor)| {
+                        (
+                            name.clone(),
+                            tensor.dtype,
+                            tensor.shape.clone(),
+                            tensor.as_bytes().to_vec(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                tensors.sort_by(|a, b| a.0.cmp(&b.0));
+                tensors
+            };
+            let before = all_state_bytes(&stale);
+            let before_len = stale.current_len();
+            let error = stale
+                .rewind(base_len + j)
+                .expect_err("unsafe bare partial rewind must refuse");
+            assert!(
+                error.to_string().contains("exact state snapshot"),
+                "{error:#}"
+            );
+            assert_eq!(
+                stale.current_len(),
+                before_len,
+                "refusal preserves full verified logical length"
+            );
+            assert_eq!(
+                all_state_bytes(&stale),
+                before,
+                "refusal preserves every live KV and replacement tensor byte/shape/dtype"
+            );
             assert_ne!(
                 recurrent_state_bytes(&stale),
                 oracle_state,
-                "plain rewind must strand the recurrent state (j={j}); commit is load-bearing"
+                "post-verify state cannot be relabeled as accepted-prefix state (j={j}); exact commit remains load-bearing"
             );
         }
 
@@ -1853,8 +1888,6 @@ fn build_cuda_decoder_with_fixed_state(
         io.state_pairs = Some(vec![LoopStatePair {
             input: "past_key_values.0.conv_state".into(),
             output: "present.0.conv_state".into(),
-            init: Some("zeros".into()),
-            update: Some("replace".into()),
         }]);
         NativeDecodeSession::from_session_with_cuda_kv_max_len_and_io(
             session,
@@ -2169,8 +2202,6 @@ fn build_cuda_recurrent_logits_decoder(max_len: usize) -> anyhow::Result<NativeD
             .map(|layer| LoopStatePair {
                 input: format!("past_key_values.{layer}.conv_state"),
                 output: format!("present.{layer}.conv_state"),
-                init: Some("zeros".into()),
-                update: Some("replace".into()),
             })
             .collect(),
     );
@@ -4533,6 +4564,10 @@ fn a_decoder_without_compressed_state_records_zero_state_path_work() -> anyhow::
 
 fn low_rank_carry_plan(carry_shape: &[usize], aliasing: StateAliasing) -> csa::CompressedStatePlan {
     let port = |role, input: &str, output: &str| DecoderStatePort {
+        contract: Default::default(),
+        recurrence: onnx_genai_metadata::ShapeRecurrence::Invariant,
+        maximum_extent: None,
+        initializer: None,
         role: Some(role),
         layer: Some(0),
         batch_axis: Some(0),
@@ -5772,8 +5807,6 @@ fn request_static_recurrent_snapshots_refuse_mixed_conditioning_before_writes() 
             .map(|state| onnx_genai_metadata::LoopStatePair {
                 input: format!("past_key_values.0.{state}"),
                 output: format!("present.0.{state}"),
-                init: Some("zeros".into()),
-                update: Some("replace".into()),
             })
             .collect(),
     );
@@ -7143,7 +7176,7 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
     )?;
     let io = tiny_decoder_io();
     let mut decoder = NativeDecodeSession::load_with_resources(
-        crate::native_decode::NativeDecodeModelSource::File((path).to_path_buf()),
+        crate::native_model_source::NativeModelSource::File((path).to_path_buf()),
         NativeDecodeDevice::Cpu,
         NativeDecodeLoadOptions {
             onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),

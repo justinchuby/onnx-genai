@@ -47,22 +47,6 @@ fn resolve_state_pairs(
     let mut resolved = Vec::with_capacity(declared.len());
 
     for pair in declared {
-        let init = pair.init.as_deref().unwrap_or("zeros");
-        if init != "zeros" {
-            anyhow::bail!(
-                "state pair '{}'=>'{}' declares unsupported init '{init}'; supported initializers: zeros",
-                pair.input,
-                pair.output
-            );
-        }
-        let update = pair.update.as_deref().unwrap_or("replace");
-        if update != "replace" {
-            anyhow::bail!(
-                "state pair '{}'=>'{}' declares unsupported update '{update}'; supported updates: replace",
-                pair.input,
-                pair.output
-            );
-        }
         if !inputs.insert(pair.input.as_str()) {
             anyhow::bail!("state_pairs declares input '{}' more than once", pair.input);
         }
@@ -494,6 +478,7 @@ impl ResolvedIo {
             ),
         };
         let state_pairs = resolve_state_pairs(session, io.state_pairs.as_deref(), &kv_pairs)?;
+        validate_reference_state_initializers(session, io, &state_pairs)?;
         let position_ids_input = resolve_position_program(session, io, positions)?;
 
         Ok(Self {
@@ -521,5 +506,269 @@ impl ResolvedIo {
     /// Whether `name` is the position-ids input for this graph.
     pub(super) fn is_position_ids_input(&self, name: &str) -> bool {
         self.position_ids_input.as_deref() == Some(name)
+    }
+}
+
+// The reference fixed-state executor currently allocates a zero tensor on its
+// first step. Admit only declarations that allocation actually implements;
+// append KV bindings are handled separately and never pass through this check.
+fn validate_reference_state_initializers(
+    session: &dyn GraphIo,
+    io: &onnx_genai_metadata::DecoderAbi,
+    pairs: &[(String, String)],
+) -> anyhow::Result<()> {
+    use onnx_genai_metadata::{LiteralValue, ShapeRecurrence, StateUpdate, TensorDimension};
+    for (input, output) in pairs {
+        let mut declared = io.state_groups.iter().flat_map(|group| {
+            group
+                .ports
+                .iter()
+                .filter(move |port| port.input == *input)
+                .map(move |port| (group, port))
+        });
+        let Some((group, port)) = declared.next() else {
+            continue;
+        };
+        let unsupported = || {
+            format!(
+                "reference decoder fixed state '{input}' only supports invariant whole replacement with a matching all-zero literal initializer; use the Native backend for nonzero, bounded or other typed state semantics"
+            )
+        };
+        anyhow::ensure!(
+            declared.next().is_none(),
+            "state '{input}' belongs to multiple canonical state groups"
+        );
+        anyhow::ensure!(
+            port.output == *output,
+            "state '{input}' output conflicts with its canonical group"
+        );
+        anyhow::ensure!(
+            group
+                .update
+                .as_ref()
+                .is_none_or(|update| matches!(update, StateUpdate::Replace))
+                && group.sequence_axis.is_none()
+                && matches!(port.recurrence, ShapeRecurrence::Invariant),
+            "{}",
+            unsupported()
+        );
+        let initial = port.initializer.as_ref().with_context(unsupported)?;
+        let info = session
+            .inputs()
+            .iter()
+            .find(|info| info.name == *input)
+            .with_context(|| format!("fixed state '{input}' has no actual graph input"))?;
+        anyhow::ensure!(
+            matches!(
+                info.dtype,
+                DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Int64
+            ),
+            "{}",
+            unsupported()
+        );
+        let shape = super::values::concrete_fixed_state_shape(info)?;
+        for contract in [&port.contract, &initial.contract] {
+            anyhow::ensure!(
+                crate::pipeline::workflow_value_dtype(input, &contract.dtype)? == info.dtype
+                    && contract.shape.len() == shape.len(),
+                "{}",
+                unsupported()
+            );
+            for (axis, (dimension, expected)) in contract.shape.iter().zip(&shape).enumerate() {
+                anyhow::ensure!(
+                    match dimension {
+                        TensorDimension::Fixed(actual) => actual == expected,
+                        _ => axis == 0 && info.shape[axis] <= 0,
+                    },
+                    "{}",
+                    unsupported()
+                );
+            }
+        }
+        let count = shape
+            .iter()
+            .try_fold(1usize, |n, &dim| n.checked_mul(usize::try_from(dim).ok()?))
+            .context("fixed state initializer element count overflow")?;
+        let zero = |value| -> anyhow::Result<()> {
+            let (bytes, dtype) =
+                crate::pipeline::literal_element_bytes(value, &initial.contract.dtype)?;
+            anyhow::ensure!(
+                dtype == info.dtype && bytes.iter().all(|&byte| byte == 0),
+                "{}",
+                unsupported()
+            );
+            Ok(())
+        };
+        match &initial.value {
+            LiteralValue::Scalar(value) => zero(value)?,
+            LiteralValue::Elements(values) => {
+                anyhow::ensure!(
+                    values.len() == count,
+                    "fixed state '{input}' initializer does not fill its actual initial shape"
+                );
+                for value in values {
+                    zero(value)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod reference_typed_state_admission_tests {
+    use super::*;
+    use onnx_genai_metadata::{
+        DecoderAbi, DecoderStateGroup, DecoderStateInitializer, DecoderStatePort, LiteralValue,
+        ScalarValue, ShapeRecurrence, StateAliasing, StateKind, StateUpdate, TensorContract,
+        TensorDimension,
+    };
+    fn fixture() -> (onnx_genai_ort::GraphIoMetadata, DecoderAbi) {
+        let tensor = |name: &str, dtype, shape| TensorInfo {
+            name: name.into(),
+            dtype,
+            shape,
+        };
+        let graph = onnx_genai_ort::GraphIoMetadata::new(
+            vec![
+                tensor("ids", DataType::Int64, vec![1, -1]),
+                tensor("state", DataType::Int64, vec![1, 2]),
+            ],
+            vec![
+                tensor("logits", DataType::Float32, vec![1, -1, 7]),
+                tensor("next", DataType::Int64, vec![1, 2]),
+            ],
+        );
+        let contract = TensorContract {
+            dtype: "int64".into(),
+            shape: vec![TensorDimension::Fixed(1), TensorDimension::Fixed(2)],
+            ..Default::default()
+        };
+        let io = DecoderAbi {
+            token_input: Some("ids".into()),
+            logits_output: Some("logits".into()),
+            state_pairs: Some(vec![LoopStatePair {
+                input: "state".into(),
+                output: "next".into(),
+            }]),
+            state_groups: vec![DecoderStateGroup {
+                name: "history".into(),
+                kind: StateKind::Recurrent,
+                properties: None,
+                sequence_axis: None,
+                layout: "explicit".into(),
+                aliasing: StateAliasing::Forbidden,
+                update: Some(StateUpdate::Replace),
+                reuse: Default::default(),
+                capabilities: Default::default(),
+                ports: vec![DecoderStatePort {
+                    contract: contract.clone(),
+                    recurrence: ShapeRecurrence::Invariant,
+                    maximum_extent: None,
+                    initializer: Some(DecoderStateInitializer {
+                        contract,
+                        value: LiteralValue::Scalar(ScalarValue::Integer(0)),
+                    }),
+                    role: None,
+                    layer: None,
+                    batch_axis: Some(0),
+                    input: "state".into(),
+                    output: "next".into(),
+                }],
+            }],
+            ..Default::default()
+        };
+        (graph, io)
+    }
+    fn admit(graph: &dyn GraphIo, io: &DecoderAbi) -> anyhow::Result<ResolvedIo> {
+        ResolvedIo::from_spec(graph, io, None)
+    }
+    #[test]
+    fn reference_typed_nonzero_seed_refuses_before_execution_then_zero_retry_succeeds() {
+        let (graph, mut io) = fixture();
+        admit(&graph, &io).unwrap();
+        io.state_groups[0].ports[0]
+            .initializer
+            .as_mut()
+            .unwrap()
+            .value = LiteralValue::Scalar(ScalarValue::Integer(2));
+        let error = admit(&graph, &io).unwrap_err();
+        assert!(error.to_string().contains("Native backend"), "{error:#}");
+        io.state_groups[0].ports[0]
+            .initializer
+            .as_mut()
+            .unwrap()
+            .value = LiteralValue::Elements(vec![ScalarValue::Integer(0); 2]);
+        assert_eq!(
+            admit(&graph, &io).unwrap().state_pairs,
+            vec![("state".into(), "next".into())]
+        );
+    }
+    #[test]
+    fn reference_typed_bounded_shape_dtype_and_missing_seed_refuse_then_healthy_retry() {
+        let (graph, io) = fixture();
+        let mut invalid = io.clone();
+        invalid.state_groups[0].ports[0].recurrence = ShapeRecurrence::Bounded {
+            axis: 1,
+            max: "limit".into(),
+        };
+        assert!(admit(&graph, &invalid).is_err());
+        let mut invalid = io.clone();
+        invalid.state_groups[0].ports[0].initializer = None;
+        assert!(admit(&graph, &invalid).is_err());
+        let mut invalid = io.clone();
+        invalid.state_groups[0].ports[0]
+            .initializer
+            .as_mut()
+            .unwrap()
+            .contract
+            .dtype = "float32".into();
+        assert!(admit(&graph, &invalid).is_err());
+        let mut invalid = io.clone();
+        invalid.state_groups[0].ports[0]
+            .initializer
+            .as_mut()
+            .unwrap()
+            .contract
+            .shape[1] = TensorDimension::Fixed(3);
+        assert!(admit(&graph, &invalid).is_err());
+        assert!(admit(&graph, &io).is_ok());
+    }
+    #[test]
+    fn reference_legacy_zero_and_unrelated_append_kv_groups_remain_admitted() {
+        let (graph, mut io) = fixture();
+        let mut append = io.state_groups[0].clone();
+        append.name = "kv".into();
+        append.update = Some(StateUpdate::Append);
+        append.sequence_axis = Some(2);
+        append.ports[0].input = "past".into();
+        append.ports[0].output = "present".into();
+        append.ports[0].initializer = None;
+        io.state_groups.push(append);
+        io.kv_inputs = Some(vec!["past".into()]);
+        io.kv_outputs = Some(vec!["present".into()]);
+        let mut inputs = graph.inputs().to_vec();
+        let mut outputs = graph.outputs().to_vec();
+        inputs.push(TensorInfo {
+            name: "past".into(),
+            dtype: DataType::Float32,
+            shape: vec![1, 1, -1, 2],
+        });
+        outputs.push(TensorInfo {
+            name: "present".into(),
+            dtype: DataType::Float32,
+            shape: vec![1, 1, -1, 2],
+        });
+        let graph = onnx_genai_ort::GraphIoMetadata::new(inputs, outputs);
+        assert_eq!(
+            admit(&graph, &io).unwrap().kv_pairs,
+            vec![("past".into(), "present".into())],
+            "append KV must not be treated as fixed replacement"
+        );
+        io.state_groups.clear();
+        assert!(
+            admit(&graph, &io).is_ok(),
+            "legacy directly-declared fixed pairs retain their zero default"
+        );
     }
 }

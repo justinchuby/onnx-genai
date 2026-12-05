@@ -38,6 +38,7 @@ impl ServeInvocation {
             ("chat_template_file", "chat-template-file"),
             ("jinja", "jinja"),
             ("mmproj_auto", "mmproj-auto"),
+            ("mmproj", "mmproj"),
             ("hf_file", "hf-file"),
         ] {
             let Some(mut values) = matches.try_get_raw(id).ok().flatten() else {

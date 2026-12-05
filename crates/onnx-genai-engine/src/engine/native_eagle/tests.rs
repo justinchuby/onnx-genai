@@ -117,7 +117,7 @@ impl Fixture {
         write_target(&path, delta)?;
         let io = io();
         let mut decoder = NativeDecodeSession::load_with_resources(
-            crate::native_decode::NativeDecodeModelSource::File((path).to_path_buf()),
+            crate::native_model_source::NativeModelSource::File((path).to_path_buf()),
             NativeDecodeDevice::Cpu,
             NativeDecodeLoadOptions {
                 onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
@@ -593,7 +593,9 @@ fn package(fixture: &Fixture) -> anyhow::Result<onnx_genai_ort::ModelDirectory> 
     }
     let workflow = onnx_genai_metadata::decoder_workflow::decoder_workflow(
         &io(),
-        "model.onnx.textproto",
+        onnx_genai_metadata::ComponentImplementation::Onnx {
+            artifact: "model.onnx.textproto".into(),
+        },
         &onnx_genai_metadata::decoder_workflow::DecoderFacts {
             max_sequence_length: Some(64),
             port_contracts: ports,

@@ -1065,8 +1065,7 @@ impl<'a> ContinuousBatchManager<'a> {
     }
 
     fn max_context_for_request(&self, options: &GenerateOptions) -> Option<usize> {
-        let configured = self.metadata_max_context.or(options.max_context);
-        Some(configured.map_or(self.static_max_len, |limit| limit.min(self.static_max_len)))
+        options.effective_context_limit(self.metadata_max_context, Some(self.static_max_len))
     }
 
     fn admit_available_rows(&mut self) {

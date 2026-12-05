@@ -483,19 +483,23 @@ impl<'de> Deserialize<'de> for CompletionRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
+    Off,
     Minimal,
     Low,
     Medium,
     High,
+    Xhigh,
 }
 
 impl ReasoningEffort {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Off => "off",
             Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::Xhigh => "xhigh",
         }
     }
 }
@@ -1679,5 +1683,35 @@ mod deferred_tool_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reasoning_effort_value_tests {
+    use super::*;
+    #[test]
+    fn declared_effort_values_roundtrip_without_collapsing_off_into_omission() {
+        for value in ["off", "minimal", "low", "medium", "high", "xhigh"] {
+            let parsed: ReasoningEffort = serde_json::from_value(serde_json::json!(value)).unwrap();
+            assert_eq!(parsed.as_str(), value);
+            assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+            assert_eq!(
+                <ReasoningEffort as clap::ValueEnum>::from_str(value, false)
+                    .unwrap()
+                    .as_str(),
+                value
+            );
+        }
+        assert!(
+            serde_json::from_value::<Option<ReasoningEffort>>(serde_json::Value::Null)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            serde_json::from_value::<Option<ReasoningEffort>>(serde_json::json!("off")).unwrap(),
+            Some(ReasoningEffort::Off)
+        ));
+        assert!(serde_json::from_value::<ReasoningEffort>(serde_json::json!("none")).is_err());
+        assert!(serde_json::from_value::<ReasoningEffort>(serde_json::json!("maximum")).is_err());
     }
 }

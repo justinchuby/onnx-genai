@@ -224,6 +224,31 @@ impl DecodeLoopState {
 }
 
 pub(crate) trait DecodeLoopBackend {
+    /// Whether this executor needs materialized producer values at this invocation.
+    fn needs_workflow_inputs(
+        &self,
+        _bindings: &std::collections::BTreeMap<String, String>,
+        _values: &crate::pipeline::PipelineTensors,
+    ) -> bool {
+        false
+    }
+    fn workflow_context_len(
+        &self,
+        _bindings: &std::collections::BTreeMap<String, String>,
+        _values: &crate::pipeline::PipelineTensors,
+    ) -> anyhow::Result<usize> {
+        Ok(self.context_len())
+    }
+    fn next_logits_with_workflow_inputs(
+        &mut self,
+        component: &str,
+        _bindings: &std::collections::BTreeMap<String, String>,
+        _values: &crate::pipeline::PipelineTensors,
+    ) -> anyhow::Result<LogitsRow> {
+        anyhow::bail!(
+            "decoder executor '{component}' does not support workflow step inputs; select an executor that accepts the declared producer ports"
+        )
+    }
     fn context_len(&self) -> usize;
     fn processor_prompt_tokens(&self) -> &[TokenId];
     /// Produce a fresh working row, never an alias of a retained published capture.
@@ -2361,6 +2386,7 @@ mod tests {
                     },
                     Some(&mut observer),
                     Some(&mut callback),
+                    None,
                 )?;
 
             assert_eq!(
@@ -2434,6 +2460,7 @@ mod tests {
             },
             Some(&mut observer),
             Some(&mut callback),
+            None,
         )
         .expect_err("required no-call output must fail before publication");
         let error = format!("{error:#}");
@@ -2493,6 +2520,7 @@ mod tests {
             },
             Some(&mut observer),
             Some(&mut callback),
+            None,
         )
         .expect_err("post-commit delivery failure remains visible");
 

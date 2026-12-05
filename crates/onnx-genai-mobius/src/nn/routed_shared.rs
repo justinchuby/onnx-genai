@@ -1,0 +1,128 @@
+//! Routed and shared branches remain independent modules with learned gating.
+use super::{GatedMlp, Linear, RoutedMlp, invalid, read_parameter};
+use crate::{
+    Result,
+    builder::{Module, OpBuilder, Parameter, Value},
+};
+use onnx_runtime_ir::DataType;
+/// routed(x) + sigmoid(shared_gate(x)) * shared(x).
+/// The shared MLP is not an additional selected expert and is not normalized
+/// by the routing probabilities. Its scalar gate is learned per token.
+#[derive(Clone)]
+pub struct RoutedWithShared {
+    routed: RoutedMlp,
+    shared: GatedMlp,
+    shared_gate: SharedGate,
+    hidden: usize,
+}
+#[derive(Clone)]
+enum SharedGate {
+    Matrix(Linear),
+    Vector(Parameter),
+}
+impl RoutedWithShared {
+    /// First profile explicitly computes all branches in F32. Original weight
+    /// storage can remain plain half or canonical packed parameters; the
+    /// underlying modules retain their standard Cast/DequantizePacked paths.
+    pub fn new(
+        routed: RoutedMlp,
+        shared: GatedMlp,
+        shared_gate: Linear,
+        dtype: DataType,
+    ) -> Result<Self> {
+        if shared_gate.dtype != dtype
+            || shared_gate.input_width() != routed.hidden_width()
+            || shared_gate.output_width() != 1
+            || shared_gate.bias.is_some()
+        {
+            return Err(invalid(
+                "shared matrix gate must be bias-free original [1,hidden] in declared compute dtype",
+            ));
+        }
+        Self::with_gate(routed, shared, SharedGate::Matrix(shared_gate), dtype)
+    }
+    /// An original source vector [hidden], realized then reshaped for the
+    /// scalar projection. No manufactured matrix Parameter or payload copy.
+    pub fn from_vector_gate(
+        routed: RoutedMlp,
+        shared: GatedMlp,
+        gate: Parameter,
+        dtype: DataType,
+    ) -> Result<Self> {
+        gate.validate_geometry()?;
+        if gate.binding().logical_shape != [routed.hidden_width()] {
+            return Err(invalid(
+                "shared vector gate must retain actual original [hidden] geometry",
+            ));
+        }
+        Self::with_gate(routed, shared, SharedGate::Vector(gate), dtype)
+    }
+    pub fn hidden_width(&self) -> usize {
+        self.hidden
+    }
+    fn with_gate(
+        routed: RoutedMlp,
+        shared: GatedMlp,
+        shared_gate: SharedGate,
+        dtype: DataType,
+    ) -> Result<Self> {
+        let hidden = routed.hidden_width();
+        if dtype != DataType::Float32
+            || shared.gate.dtype != dtype
+            || shared.up.dtype != dtype
+            || shared.down.dtype != dtype
+        {
+            return Err(invalid(
+                "routed-with-shared requires explicitly F32 routed, shared gate/up/down and scalar-gate computation; preserve source storage and deliberately choose F32 before composing",
+            ));
+        }
+        if shared.gate.input_width() != hidden
+            || shared.up.input_width() != hidden
+            || shared.down.output_width() != hidden
+        {
+            return Err(invalid(format!(
+                "routed-with-shared requires shared MLP input/output hidden width {hidden} and a bias-free learned scalar gate [1,{hidden}]; shared intermediate width is independent of routed experts"
+            )));
+        }
+        Ok(Self {
+            routed,
+            shared,
+            shared_gate,
+            hidden,
+        })
+    }
+}
+impl Module for RoutedWithShared {
+    type Inputs = Value;
+    type Outputs = Value;
+    fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
+        // The sole external origin and concrete geometry precede all parameter
+        // registration in either branch; foreign refusal leaves builder usable.
+        let ty = op.type_info(&input)?.ok_or_else(|| {
+            invalid("routed-with-shared requires actual input rank/dtype/hidden contract")
+        })?;
+        if ty.dtype != DataType::Float32
+            || ty.shape.is_empty()
+            || ty.shape.last().and_then(|d| d.as_const()) != Some(self.hidden as i64)
+        {
+            return Err(invalid(format!(
+                "routed-with-shared expects F32 input[...,{}], with its declared actual hidden width",
+                self.hidden
+            )));
+        }
+        let routed = self.routed.forward(op, input.clone())?;
+        let shared = self.shared.forward(op, input.clone())?;
+        let scalar = match &self.shared_gate {
+            SharedGate::Matrix(linear) => linear.forward(op, input)?,
+            SharedGate::Vector(parameter) => {
+                let vector = read_parameter(op, parameter, DataType::Float32)?;
+                let matrix = op.reshape_to(&vector, &[1, self.hidden as i64])?;
+                let matrix = op.transpose(&matrix, &[1, 0])?;
+                op.matmul(&input, &matrix)?
+            }
+        };
+        let scalar = op.unary("Sigmoid", &scalar)?;
+        let shared = op.mul(&shared, &scalar)?;
+        op.add(&routed, &shared)
+    }
+}

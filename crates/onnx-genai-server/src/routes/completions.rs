@@ -770,25 +770,110 @@ async fn prepare_chat_input(
         input_audio.len(),
     )
     .map_err(|err| ApiError::invalid_request(format!("{err:#}")))?;
-    let placeholder = positional_image_placeholder(request, handle);
-    let mut prepared = prepare_generate_request(
-        request,
-        &handle.tokenizer,
-        has_session,
-        &PromptContext {
-            processor_validation: ProcessorValidation::DriverOwnedBeforeSse,
-            reasoning_defaults: Some(&config.reasoning_defaults),
-            chat_template: handle.chat_template.as_deref(),
-            response_template: handle.response_template.as_ref(),
-            tool_protocol: handle.tool_protocol.as_ref(),
-            image_placeholder: placeholder.as_deref(),
-            generation_defaults: handle.generation_defaults.as_ref(),
-            default_reasoning_effort: config.default_reasoning_effort,
-        },
-        output_budget,
-        config.replay_buffer_bytes,
-    )
-    .map_err(|err| ApiError::invalid_request(format!("prompt preparation failed: {err:#}")))?;
+    let span_contract = handle
+        .multimodal
+        .as_ref()
+        .and_then(|m| m.vision.as_ref())
+        .and_then(|v| v.structured_span())
+        .filter(|_| !image_urls.is_empty());
+    if span_contract.is_some() && has_session {
+        return Err(ApiError::invalid_request(
+            "structured image requests currently require the full stateless conversation; omit the persistent session header until media-span continuation is declared",
+        ));
+    }
+    let placeholder = if span_contract.is_some() {
+        None
+    } else {
+        positional_image_placeholder(request, handle)
+    };
+    let context = PromptContext {
+        processor_validation: ProcessorValidation::DriverOwnedBeforeSse,
+        reasoning_defaults: Some(&config.reasoning_defaults),
+        chat_template: handle.chat_template.as_deref(),
+        response_template: handle.response_template.as_ref(),
+        tool_protocol: handle.tool_protocol.as_ref(),
+        image_placeholder: placeholder.as_deref(),
+        generation_defaults: handle.generation_defaults.as_ref(),
+        default_reasoning_effort: config.default_reasoning_effort,
+    };
+    let (mut prepared, insertion) = if let Some(contract) = span_contract {
+        let (before, after) = render_verified_image_chunks(request, &context).map_err(|e| {
+            ApiError::invalid_request(format!("model image template contract: {e:#}"))
+        })?;
+        let mut ids = handle
+            .tokenizer
+            .encode_with_options(
+                &before,
+                onnx_genai_ort::TokenizationOptions {
+                    add_special: handle.chat_template.is_none(),
+                    parse_special: true,
+                },
+            )
+            .map_err(|e| ApiError::invalid_request(format!("tokenize image prefix chunk: {e}")))?;
+        let insertion = ids.len();
+        ids.extend(
+            handle
+                .tokenizer
+                .encode_with_options(
+                    &after,
+                    onnx_genai_ort::TokenizationOptions {
+                        add_special: false,
+                        parse_special: true,
+                    },
+                )
+                .map_err(|e| {
+                    ApiError::invalid_request(format!(
+                        "tokenize image suffix chunk without duplicate BOS: {e}"
+                    ))
+                })?,
+        );
+        let positions = ids
+            .len()
+            .checked_add(contract.feature_positions)
+            .ok_or_else(|| {
+                ApiError::invalid_request("image-expanded prompt position count overflow")
+            })?;
+        let maximum =
+            crate::multimodal::expansion_token_budget(handle.model_max_context, media_reservation)
+                .map_err(|e| {
+                    ApiError::invalid_request(format!("image context admission: {e:#}"))
+                })?;
+        if positions > maximum {
+            return Err(ApiError::invalid_request(format!(
+                "structured image prompt executes {positions} positions, above its {maximum}-position prompt budget; shorten the text or output budget"
+            )));
+        }
+        let textual_prefill = format!("{before}{after}");
+        let mut prepared = prepare_generate_request_with_prompt(
+            request,
+            &handle.tokenizer,
+            &context,
+            output_budget,
+            config.replay_buffer_bytes,
+            textual_prefill,
+            ids,
+        )
+        .map_err(|e| {
+            ApiError::invalid_request(format!("prepare actual structured image chunks: {e:#}"))
+        })?;
+        prepared.prompt_tokens = positions;
+        (prepared, Some(insertion))
+    } else {
+        (
+            prepare_generate_request(
+                request,
+                &handle.tokenizer,
+                has_session,
+                &context,
+                output_budget,
+                config.replay_buffer_bytes,
+            )
+            .map_err(|err| {
+                ApiError::invalid_request(format!("prompt preparation failed: {err:#}"))
+            })?,
+            None,
+        )
+    };
     if !input_audio.is_empty() && handle.chat_template.is_none() {
         prepared = prepare_audio_generate_request(request, handle, config, output_budget)?;
     }
@@ -810,6 +895,7 @@ async fn prepare_chat_input(
                 &mut prepared,
                 handle.model_max_context,
                 media_reservation,
+                insertion,
             )
             .await?,
         )
@@ -1716,6 +1802,7 @@ async fn preprocess_chat_images(
     prepared: &mut PreparedGenerateRequest,
     model_max_context: Option<usize>,
     max_tokens: usize,
+    insertion: Option<usize>,
 ) -> Result<MultimodalInput, ApiError> {
     let max_prompt_tokens =
         crate::multimodal::expansion_token_budget(model_max_context, max_tokens)
@@ -1723,6 +1810,24 @@ async fn preprocess_chat_images(
     let images = crate::media_input::fetch_images(image_urls)
         .await
         .map_err(|err| ApiError::invalid_request(format!("invalid image input: {err:#}")))?;
+    if spec.structured_span().is_some() {
+        let insertion = insertion.ok_or_else(|| {
+            ApiError::invalid_request(
+                "prepared image input lost its verified structured template boundary",
+            )
+        })?;
+        let mut images = images.into_iter();
+        let image = images.next().ok_or_else(|| {
+            ApiError::invalid_request("structured image binding requires one encoded image")
+        })?;
+        if images.next().is_some() {
+            return Err(ApiError::invalid_request(
+                "structured paired image workflow accepts exactly one image per request",
+            ));
+        }
+        return MultimodalInput::from_structured_image(spec, image, insertion)
+            .map_err(|e| ApiError::invalid_request(format!("bind structured image span: {e:#}")));
+    }
     let GeneratePrompt::TokenIds(mut token_ids) = std::mem::replace(
         &mut prepared.request.prompt,
         GeneratePrompt::TokenIds(Vec::new()),
@@ -2527,6 +2632,7 @@ pub(super) fn validate_request_processors(
     }
 }
 
+#[derive(Clone, Copy)]
 struct PromptContext<'a> {
     processor_validation: ProcessorValidation,
     reasoning_defaults: Option<&'a crate::ReasoningDefaults>,
@@ -2574,6 +2680,29 @@ fn prepare_generate_request(
             },
         )
         .map_err(|e| anyhow::anyhow!("Failed to tokenize prompt: {e}"))?;
+    prepare_generate_request_with_prompt(
+        request,
+        tokenizer,
+        context,
+        output_budget,
+        response_buffer_bytes,
+        prompt,
+        token_ids,
+    )
+}
+
+fn prepare_generate_request_with_prompt(
+    request: &ChatCompletionRequest,
+    tokenizer: &Tokenizer,
+    context: &PromptContext<'_>,
+    output_budget: usize,
+    response_buffer_bytes: usize,
+    prompt: String,
+    token_ids: Vec<u32>,
+) -> anyhow::Result<PreparedGenerateRequest> {
+    let channel_xml = context.tool_protocol.is_some_and(|protocol| {
+        protocol.parsed() == onnx_genai_metadata::ToolProtocol::ChannelXmlV1
+    });
     let prompt_tokens = token_ids.len();
     let mut options = build_generate_options_with_tokenizer(request, tokenizer, output_budget)?;
     options.max_constraint_bytes = response_buffer_bytes;
@@ -2712,6 +2841,10 @@ fn build_generate_options(
     // stochastic controls as an explicit request to sample.
     let stochastic_sampling_requested = requests_stochastic_sampling(request);
     let mut options = GenerateOptions {
+        // OpenAI routes report the original model distribution, matching
+        // llama.cpp's default post_sampling_probs=false. Native completion
+        // explicitly overrides this shared mapping from its own post flag.
+        logprob_source: onnx_genai_engine::LogprobSource::Model,
         max_prediction_time: request.prediction_time_limit,
         minimum_indent: request.minimum_indent,
         max_new_tokens: output_budget,
@@ -3817,6 +3950,22 @@ mod finish_reason_tests {
     use super::*;
 
     #[test]
+    fn openai_mapping_reports_model_probs_without_changing_rust_default() {
+        let request:ChatCompletionRequest=serde_json::from_value(serde_json::json!({"model":"mapping-fixture",
+            "messages":[{"role":"user","content":"hello"}],"temperature":0,"logprobs":true,"top_logprobs":5})).unwrap();
+        let options = build_generate_options(&request, 1).unwrap();
+        assert_eq!(
+            options.logprob_source,
+            onnx_genai_engine::LogprobSource::Model
+        );
+        assert_eq!(options.top_logprobs, Some(5));
+        assert_eq!(
+            GenerateOptions::default().logprob_source,
+            onnx_genai_engine::LogprobSource::Processed
+        );
+    }
+
+    #[test]
     fn tool_call_stop_maps_only_to_the_openai_tool_calls_label() {
         assert_eq!(finish_reason_label(&FinishReason::ToolCalls), "tool_calls");
     }
@@ -4337,6 +4486,34 @@ mod prompt_rendering_tests {
         );
     }
 
+    #[test]
+    fn off_and_xhigh_are_exact_template_values_and_override_server_defaults() {
+        let template = ChatTemplate::from_source(
+            "{{ reasoning_effort if reasoning_effort is not none else 'absent' }}|{{ reasoning_strength if reasoning_strength is not none else 'absent' }}",
+        );
+        for (wire, expected) in [
+            ("off", "off|off"),
+            ("xhigh", "xhigh|xhigh"),
+            ("medium", "medium|medium"),
+        ] {
+            let request: ChatCompletionRequest=serde_json::from_value(json!({"model":"m","messages":[{"role":"user","content":"a"}],"reasoning_effort":wire})).unwrap();
+            assert_eq!(
+                render_prompt(&request, &context(&template, Some(ReasoningEffort::High))).unwrap(),
+                expected
+            );
+        }
+        let request: ChatCompletionRequest =
+            serde_json::from_value(json!({"model":"m","messages":[{"role":"user","content":"a"}]}))
+                .unwrap();
+        assert_eq!(
+            render_prompt(&request, &context(&template, Some(ReasoningEffort::Off))).unwrap(),
+            "off|off"
+        );
+        assert_eq!(
+            render_prompt(&request, &context(&template, None)).unwrap(),
+            "absent|absent"
+        );
+    }
     #[test]
     fn reasoning_effort_reaches_the_template() {
         let template = ChatTemplate::from_source(
@@ -5127,4 +5304,187 @@ mod measured_tool_delivery_tests {
             }
         }
     }
+}
+
+fn fresh_media_boundary() -> anyhow::Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e|anyhow::anyhow!("cannot obtain unpredictable media-boundary entropy: {e}; restore OS randomness before rendering media"))?;
+    Ok(format!(
+        "NXRT_MEDIA_{}",
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    ))
+}
+fn verified_media_chunks<'a>(
+    first: &'a str,
+    marker: &str,
+    second: &str,
+    probe: &str,
+) -> anyhow::Result<(&'a str, &'a str)> {
+    anyhow::ensure!(
+        marker != probe,
+        "independent media boundary probes unexpectedly match; regenerate them"
+    );
+    anyhow::ensure!(
+        first.matches(marker).count() == 1 && second.matches(probe).count() == 1,
+        "the model chat template must preserve exactly one structured image content part; it dropped, duplicated or rewrote the media boundary. Supply its actual image-capable template rather than embedding a guessed vocabulary marker"
+    );
+    let (before, after) = first
+        .split_once(marker)
+        .context("verified media marker disappeared")?;
+    let (other_before, other_after) = second
+        .split_once(probe)
+        .context("verified media probe disappeared")?;
+    anyhow::ensure!(
+        before == other_before
+            && after == other_after
+            && !first.contains(probe)
+            && !second.contains(marker),
+        "the model template changed content around the independently identified image boundary; declare a stable media-chunk template rather than scanning user-visible marker text"
+    );
+    Ok((before, after))
+}
+
+#[cfg(test)]
+mod structured_media_span_tests {
+    use super::*;
+    #[test]
+    fn actual_template_preserves_image_origin_amid_literal_marker_text_and_unicode() {
+        let request:ChatCompletionRequest=serde_json::from_value(serde_json::json!({"model":"paired","messages":[{"role":"user","content":[{"type":"text","text":"before <__media__> 雪 "},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"text","text":" after"}]}]})).unwrap();
+        let template=ChatTemplate::builtin_default().with_source_override("{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}{% if add_generation_prompt %}assistant:{% endif %}");
+        let render = |marker: &str| {
+            render_prompt(
+                &request,
+                &PromptContext {
+                    processor_validation: ProcessorValidation::Standalone,
+                    reasoning_defaults: None,
+                    chat_template: Some(&template),
+                    response_template: None,
+                    tool_protocol: None,
+                    image_placeholder: Some(marker),
+                    generation_defaults: None,
+                    default_reasoning_effort: None,
+                },
+            )
+            .unwrap()
+        };
+        let first = fresh_media_boundary().unwrap();
+        let probe = fresh_media_boundary().unwrap();
+        let a = render(&first);
+        let b = render(&probe);
+        let (before, after) = verified_media_chunks(&a, &first, &b, &probe).unwrap();
+        assert_eq!(before, "user:before <__media__> 雪 ");
+        assert_eq!(after, " afterassistant:");
+        assert!(verified_media_chunks("dropped", &first, &b, &probe).is_err());
+        assert!(verified_media_chunks(&format!("{first}{first}"), &first, &b, &probe).is_err());
+        assert!(
+            verified_media_chunks(&a, &first, &format!("changed{probe}suffix"), &probe).is_err()
+        );
+    }
+}
+
+fn render_verified_image_chunks(
+    request: &ChatCompletionRequest,
+    context: &PromptContext<'_>,
+) -> anyhow::Result<(String, String)> {
+    let marker = fresh_media_boundary()?;
+    let probe = fresh_media_boundary()?;
+    let first = render_prompt(
+        request,
+        &PromptContext {
+            image_placeholder: Some(&marker),
+            ..*context
+        },
+    )?;
+    let second = render_prompt(
+        request,
+        &PromptContext {
+            image_placeholder: Some(&probe),
+            ..*context
+        },
+    )?;
+    let (before, after) = verified_media_chunks(&first, &marker, &second, &probe)?;
+    Ok((before.into(), after.into()))
+}
+/// Stable public display marker from pinned mtmd.h's media chunk contract.
+/// It is neither a tokenizer ID nor the private boundary used for rendering.
+const MEDIA_PREVIEW_MARKER: &str = "<__media__>";
+#[derive(serde::Serialize)]
+pub(super) struct MediaPromptPreview {
+    prompt: String,
+    media_spans: Vec<MediaPromptSpan>,
+    text_tokens: usize,
+    prompt_positions: usize,
+}
+#[derive(serde::Serialize)]
+struct MediaPromptSpan {
+    kind: &'static str,
+    image_index: usize,
+    byte_offset: usize,
+    marker_bytes: usize,
+    token_boundary: usize,
+    feature_positions: usize,
+}
+pub(super) fn render_model_media_preview(
+    request: &ChatCompletionRequest,
+    handle: &ModelHandle,
+    default_reasoning_effort: Option<ReasoningEffort>,
+) -> anyhow::Result<Option<MediaPromptPreview>> {
+    let Some(contract) = handle
+        .multimodal
+        .as_ref()
+        .and_then(|m| m.vision.as_ref())
+        .and_then(|v| v.structured_span())
+        .filter(|_| !request.image_urls().is_empty())
+    else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        request.image_urls().len() == 1,
+        "prepared image preview currently accepts one structured image span; provide exactly one image content part"
+    );
+    let context = PromptContext {
+        processor_validation: ProcessorValidation::Standalone,
+        reasoning_defaults: None,
+        chat_template: handle.chat_template.as_deref(),
+        response_template: handle.response_template.as_ref(),
+        tool_protocol: handle.tool_protocol.as_ref(),
+        image_placeholder: None,
+        generation_defaults: handle.generation_defaults.as_ref(),
+        default_reasoning_effort,
+    };
+    let (before, after) = render_verified_image_chunks(request, &context)?;
+    let prefix = handle.tokenizer.encode_with_options(
+        &before,
+        onnx_genai_ort::TokenizationOptions {
+            add_special: handle.chat_template.is_none(),
+            parse_special: true,
+        },
+    )?;
+    let suffix = handle.tokenizer.encode_with_options(
+        &after,
+        onnx_genai_ort::TokenizationOptions {
+            add_special: false,
+            parse_special: true,
+        },
+    )?;
+    let text_tokens = prefix
+        .len()
+        .checked_add(suffix.len())
+        .context("preview text token count overflow")?;
+    let prompt_positions = text_tokens
+        .checked_add(contract.feature_positions)
+        .context("preview expanded image position count overflow")?;
+    Ok(Some(MediaPromptPreview {
+        prompt: format!("{before}{MEDIA_PREVIEW_MARKER}{after}"),
+        media_spans: vec![MediaPromptSpan {
+            kind: "image",
+            image_index: 0,
+            byte_offset: before.len(),
+            marker_bytes: MEDIA_PREVIEW_MARKER.len(),
+            token_boundary: prefix.len(),
+            feature_positions: contract.feature_positions,
+        }],
+        text_tokens,
+        prompt_positions,
+    }))
 }

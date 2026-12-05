@@ -17,7 +17,7 @@ mod oracle {
             kind: u32,
             value: Vec<u8>,
         ) -> Vec<u8> {
-            let mut facts = self.bare_facts();
+            let mut facts = self.bare_facts(128);
             let row = facts.iter_mut().find(|row| row.0 == key).unwrap();
             *row = (key.into(), kind, value);
             wire::container(&facts, &self.wire)

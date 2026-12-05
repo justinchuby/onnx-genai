@@ -533,6 +533,13 @@ impl NativeDecodeSession {
                 expected.remove(pair.1.as_str());
             }
         }
+        if layout.len == 0 {
+            expected.retain(|name| {
+                !self.state_bindings.get(name).is_some_and(|binding| {
+                    matches!(binding.update, onnx_genai_metadata::StateUpdate::Append)
+                }) || layout.past.iter().any(|tensor| tensor.name == *name)
+            });
+        }
         let empty = layout.len == 0 && layout.past.is_empty() && layout.hidden.is_none();
         anyhow::ensure!(
             empty || expected.len() == layout.past.len(),
@@ -575,6 +582,8 @@ impl NativeDecodeSession {
                 .find(|s| s.input == spec.name)
             {
                 csa::validate_carry_transition(carry, facts, facts, 1)?;
+            } else if let Some(binding) = self.state_bindings.get(&spec.name) {
+                binding.validate_shape(&spec.name, kind, &spec.shape, layout.len)?;
             } else {
                 let axis =
                     meta.shape.len().checked_sub(2).context(

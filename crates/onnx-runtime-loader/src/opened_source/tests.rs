@@ -339,3 +339,138 @@ fn opened_source_linux_non_utf8_physical_member_preserves_logical_identity() {
         <[u8; 32]>::from(Sha256::digest(&non_utf8_bytes))
     );
 }
+
+#[test]
+fn admitted_gguf_split_group_binds_both_original_maps_after_source_paths_removed() {
+    let directory = Directory::new();
+    let facts = |no: u16| {
+        vec![
+            ("split.no".into(), 2, no.to_le_bytes().to_vec()),
+            ("split.count".into(), 2, 3u16.to_le_bytes().to_vec()),
+            ("split.tensors.count".into(), 5, 2i32.to_le_bytes().to_vec()),
+        ]
+    };
+    let mut sources = Vec::new();
+    let admission: Arc<dyn ExternalMappingAdmission> = policy(4096);
+    for (no, name, data) in [
+        (0, None, vec![]),
+        (1, Some("a"), vec![1f32, 2.]),
+        (2, Some("b"), vec![3f32, 4.]),
+    ] {
+        let tensors = name
+            .map(|name| {
+                (
+                    name.into(),
+                    0,
+                    vec![2],
+                    data.into_iter().flat_map(f32::to_le_bytes).collect(),
+                )
+            })
+            .into_iter()
+            .collect::<Vec<_>>();
+        let bytes = wire::container(&facts(no), &tensors);
+        let file = format!("part-{no}.gguf");
+        std::fs::write(directory.0.join(&file), bytes).unwrap();
+        let source = OpenedWeightSource::open_confined(&directory.0, &file, &file)
+            .unwrap()
+            .admit_and_map(admission.clone(), || Ok(()))
+            .unwrap();
+        sources.push(source);
+    }
+    sources.swap(0, 2);
+    let group = AdmittedGgufGroup::from_sources(&sources, 3, 4096, || Ok(())).unwrap();
+    assert_eq!(group.index().source_order, [2, 1, 0]);
+    assert_eq!(group.index().index.tensors.len(), 2);
+    let ids = sources
+        .iter()
+        .map(|s| s.mapping().identity())
+        .collect::<Vec<_>>();
+    let files = group.keyed_files();
+    drop(group);
+    for no in 0..3 {
+        std::fs::remove_file(directory.0.join(format!("part-{no}.gguf"))).unwrap()
+    }
+    drop(sources);
+    let bytes = crate::proto::textproto_to_binary(
+        r#"
+        ir_version: 10
+        opset_import { version: 29 }
+        graph {
+            name: "split"
+            initializer {
+                name: "a" data_type: 1 dims: 2 data_location: EXTERNAL
+                external_data { key: "length" value: "8" }
+            }
+            initializer {
+                name: "b" data_type: 1 dims: 2 data_location: EXTERNAL
+                external_data { key: "length" value: "8" }
+            }
+            output {
+                name: "a"
+                type { tensor_type { elem_type: 1 shape { dim { dim_value: 2 } } } }
+            }
+        }
+        "#,
+        &Default::default(),
+    )
+    .unwrap();
+    let (_graph, store) = crate::load_model_bytes_with_keyed_weights(
+        &bytes,
+        &directory.0,
+        &files,
+        &Default::default(),
+    )
+    .unwrap();
+    drop(files);
+    assert_eq!(
+        store.named_initializer("a").unwrap().bytes().unwrap(),
+        [1f32, 2.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        store.named_initializer("b").unwrap().bytes().unwrap(),
+        [3f32, 4.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+    let retained = store
+        .retained_external_mappings()
+        .map(|m| m.identity())
+        .collect::<Vec<_>>();
+    assert_eq!(retained.len(), 3);
+    for identity in ids {
+        assert!(retained.contains(&identity))
+    }
+}
+#[test]
+fn admitted_gguf_split_group_limits_cancel_and_healthy_retry() {
+    let directory = Directory::new();
+    let bytes = wire::container(
+        &[],
+        &[("w".into(), 0, vec![1], 1f32.to_le_bytes().to_vec())],
+    );
+    std::fs::write(directory.0.join("w.gguf"), &bytes).unwrap();
+    let source = OpenedWeightSource::open_confined(&directory.0, "w.gguf", "w.gguf")
+        .unwrap()
+        .admit_and_map(policy(4096), || Ok(()))
+        .unwrap();
+    let sources = [source];
+    assert!(AdmittedGgufGroup::from_sources(&sources, 0, 4096, || Ok(())).is_err());
+    assert!(AdmittedGgufGroup::from_sources(&sources, 1, 1, || Ok(())).is_err());
+    assert!(matches!(
+        AdmittedGgufGroup::from_sources(&sources, 1, 4096, || Err(Box::new(Cancelled))),
+        Err(LoaderError::OpenedSourceControl { .. })
+    ));
+    assert_eq!(
+        AdmittedGgufGroup::from_sources(&sources, 1, 4096, || Ok(()))
+            .unwrap()
+            .index()
+            .index
+            .tensors
+            .len(),
+        1
+    );
+}

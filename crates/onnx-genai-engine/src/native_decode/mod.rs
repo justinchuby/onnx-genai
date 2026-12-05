@@ -29,6 +29,9 @@ mod csa;
 mod cuda;
 mod hidden;
 mod io;
+#[cfg(test)]
+mod state_binding_tests;
+mod state_bindings;
 use hidden::NativeConditioningOutputs;
 mod kv_commit;
 mod load;
@@ -81,7 +84,7 @@ pub(crate) fn configured_cuda_kv_max_len() -> anyhow::Result<Option<usize>> {
     cuda::cuda_kv_max_len_from_env()
 }
 use io::*;
-pub(crate) use load::{NativeDecodeLoadOptions, NativeDecodeModelSource};
+pub(crate) use load::NativeDecodeLoadOptions;
 pub use load::{NativeDecodeMetadataRefusal, native_cuda_provider_construction_attempts};
 pub use paged_gqa::{
     GQA_PRESENT_ALLOCATIONS, PagedGqaConfig, flat_gqa_decode_step, gqa_present_allocations,
@@ -139,6 +142,7 @@ pub struct NativeDecodeCudaOptions {
 
 /// Stateful decoder-with-past adapter over the pure-Rust native runtime.
 pub struct NativeDecodeSession {
+    program_context: Option<crate::native_model_source::NativeExecutorContext>,
     target_verification: onnx_genai_metadata::TargetVerification,
     physical_output_origin: Arc<()>,
     cpu_owner_isolation: bool,
@@ -156,6 +160,7 @@ pub struct NativeDecodeSession {
     conditioning_outputs: Arc<[String]>,
     kv_inputs: Vec<String>,
     present_to_past: HashMap<String, String>,
+    state_bindings: state_bindings::NativeStateBindings,
     /// Resolved CSA/HCA record transitions whose growth axis is a
     /// backend-owned compressed-record cursor, not the token count.
     ///
@@ -1013,18 +1018,7 @@ impl NativeDecodeSession {
     }
 
     fn recurrent_past_names(&self) -> HashSet<String> {
-        let declared = self
-            .present_to_past
-            .values()
-            .map(String::as_str)
-            .collect::<HashSet<_>>();
-        self.session
-            .inputs()
-            .iter()
-            .filter(|meta| declared.contains(meta.name.as_str()))
-            .filter(|meta| is_recurrent_state_shape(&meta.shape))
-            .map(|meta| meta.name.clone())
-            .collect()
+        self.state_bindings.replacements().cloned().collect()
     }
 
     fn compressed_state_refusal(
@@ -1190,12 +1184,9 @@ impl NativeDecodeSession {
         // Validate against borrowed factory metadata without temporary cloned
         // name sets before descriptor admission.
         let complete_recurrent = self
-            .session
-            .inputs()
+            .recurrent_past_names()
             .iter()
-            .filter(|meta| self.present_to_past.values().any(|name| name == &meta.name))
-            .filter(|meta| is_recurrent_state_shape(&meta.shape))
-            .all(|meta| self.past.contains_key(&meta.name));
+            .all(|name| self.past.contains_key(name));
         if self.current_len > 0 && !complete_recurrent {
             bail!("cannot snapshot recurrent prefix before all recurrent tensors are materialized");
         }
@@ -1245,6 +1236,11 @@ impl NativeDecodeSession {
             "complete native state snapshots require host-owned state; this decoder keeps state on the device"
         );
         self.validate_conditioning_snapshot(snapshot)?;
+        for (name, tensor) in &snapshot.past {
+            if let Some(binding) = self.state_bindings.get(name) {
+                binding.validate_shape(name, tensor.dtype, &tensor.shape, snapshot.len)?;
+            }
+        }
         self.validate_node_states(&snapshot.node_states)?;
         match (self.cpu_kv.as_ref(), snapshot.cpu_kv.as_ref()) {
             (Some(state), Some(saved)) => {
@@ -1375,13 +1371,15 @@ impl NativeDecodeSession {
     /// recurrent/conv state and typed compressed-attention records/carries. See
     /// [`Self::commit_recurrent_state_to_accepted`].
     ///
-    /// The recurrent/conv bindings are identified through the existing structural
-    /// detectors ([`is_recurrent_state_shape`] over the declared present→past
-    /// pairs on the host path; `fixed_state_binding_range` on the CUDA path) —
-    /// never a hardcoded layer or dim count. Attention KV is *not* captured here:
+    /// Host whole-replacement bindings come from the once-resolved canonical
+    /// state update declarations; CUDA uses its fixed-state binding range.
+    /// No model name or penultimate-shape guess selects these participants. Attention KV is *not* captured here:
     /// it is a prefix-sliceable append-only cache the ordinary rewind already
     /// handles.
     pub(crate) fn snapshot_recurrent_state(&mut self) -> anyhow::Result<RecurrentStateSnapshot> {
+        if self.cuda.is_none() && self.current_len == 0 && self.past.is_empty() {
+            self.past = self.initial_replacement_map()?;
+        }
         if !self.has_recurrent_state() {
             bail!("snapshot_recurrent_state requires a decoder that carries recurrent state");
         }
@@ -1524,11 +1522,14 @@ impl NativeDecodeSession {
             dense_names.sort();
             for name in dense_names {
                 let tensor = &self.past[&name];
-                let axis = tensor
-                    .shape
-                    .len()
-                    .checked_sub(2)
-                    .with_context(|| format!("native KV tensor '{name}' rank is below 2"))?;
+                let axis = self
+                    .state_bindings
+                    .get(&name)
+                    .and_then(|binding| binding.sequence_axis)
+                    .or_else(|| tensor.shape.len().checked_sub(2))
+                    .with_context(|| {
+                        format!("native append state '{name}' has no declared sequence axis")
+                    })?;
                 let tensor = prefix_slice(
                     &tensor::host_tensors_for_session(&self.session)?,
                     tensor,
@@ -2070,10 +2071,18 @@ impl NativeDecodeSession {
     pub fn recurrent_state_reservation(
         &self,
     ) -> anyhow::Result<(u64, onnx_runtime_memory_api::Tier)> {
-        let per_row = crate::native_decode::tensor::recurrent_state_bytes_per_sequence(
-            &self.session,
-            &self.present_to_past,
-        )?;
+        let specialized = self
+            .present_to_past
+            .iter()
+            .filter(|(_, past)| self.state_bindings.get(past).is_none())
+            .map(|(a, b)| (a.clone(), b.clone()))
+            .collect();
+        let per_row = self.state_bindings.payload_bytes(false, 0)?.saturating_add(
+            crate::native_decode::tensor::recurrent_state_bytes_per_sequence(
+                &self.session,
+                &specialized,
+            )?,
+        );
         let bytes = per_row.saturating_mul(self.concurrent_state_rows() as u64);
         let tier = if self.session.device_id().is_host_accessible() {
             onnx_runtime_memory_api::Tier::Host
@@ -2105,12 +2114,21 @@ impl NativeDecodeSession {
         &self,
         max_context: usize,
     ) -> anyhow::Result<(u64, onnx_runtime_memory_api::Tier)> {
-        let bytes = crate::native_decode::tensor::kv_cache_bytes_per_sequence(
-            &self.session,
-            &self.present_to_past,
-            &self.compressed_state,
-            max_context,
-        )?;
+        let specialized = self
+            .present_to_past
+            .iter()
+            .filter(|(_, past)| self.state_bindings.get(past).is_none())
+            .map(|(a, b)| (a.clone(), b.clone()))
+            .collect();
+        let bytes = self
+            .state_bindings
+            .payload_bytes(true, max_context)?
+            .saturating_add(crate::native_decode::tensor::kv_cache_bytes_per_sequence(
+                &self.session,
+                &specialized,
+                &self.compressed_state,
+                max_context,
+            )?);
         // Same reasoning as `recurrent_state_reservation`: where these live is a
         // fact about the running system, not about the holder. A CPU EP session
         // holds them in host memory.
@@ -2473,7 +2491,11 @@ impl NativeDecodeSession {
         if let Some(cuda) = &self.cuda {
             cuda.ensure_state_restore_healthy()?;
         }
-        if token_ids.is_empty() {
+        if token_ids.is_empty()
+            && self
+                .step_input_name(NativeStepInputSource::InputsEmbeds)
+                .is_none()
+        {
             bail!("native decode requires at least one token");
         }
         if past_len != self.current_len {
@@ -2632,6 +2654,14 @@ impl NativeDecodeSession {
         {
             return Err(error);
         }
+        if target_len > 0
+            && target_len < self.current_len
+            && self.state_bindings.replacements().next().is_some()
+        {
+            bail!(
+                "nonzero partial rewind cannot reconstruct whole replacement state; restore an exact state snapshot at that prefix or replay accepted tokens from a saved boundary"
+            );
+        }
         self.rewind_inner(target_len)
     }
 
@@ -2685,6 +2715,7 @@ impl NativeDecodeSession {
             None,
             None,
             callback,
+            None,
         )
     }
 
@@ -2699,8 +2730,14 @@ impl NativeDecodeSession {
         control: Option<&crate::pipeline::GenerationControl>,
         staged_output_observer: Option<&mut crate::pipeline::ToolCallStagedOutputObserver>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
+        pipeline_request: Option<crate::pipeline::PipelineGenerateRequest>,
     ) -> anyhow::Result<GenerateResult> {
-        if prompt_tokens.is_empty() {
+        if prompt_tokens.is_empty()
+            && !(pipeline_request.is_some()
+                && self
+                    .step_input_name(NativeStepInputSource::InputsEmbeds)
+                    .is_some())
+        {
             bail!("native generation requires at least one prompt token");
         }
         self.reset()?;
@@ -2735,6 +2772,7 @@ impl NativeDecodeSession {
             },
             staged_output_observer,
             callback,
+            pipeline_request,
         )
     }
 
@@ -2843,6 +2881,7 @@ impl NativeDecodeSession {
                 control,
                 staged_output_observer,
                 callback,
+                None,
             );
         }
         // Rewind KV to resume_from if we've advanced beyond it (e.g. diverged prefix).
@@ -2889,10 +2928,16 @@ impl NativeDecodeSession {
             },
             staged_output_observer,
             callback,
+            None,
         )
     }
 
     fn make_empty_past(&self, name: &str) -> anyhow::Result<Tensor> {
+        if let Some(binding) = self.state_bindings.get(name) {
+            return binding
+                .seed(&self.session, 1)
+                .with_context(|| format!("materialize actual initial Native state '{name}'"));
+        }
         make_empty_input_tensor(&self.session, name)
     }
 
@@ -3137,5 +3182,29 @@ impl NativeDecodeSession {
         self.validate_conditioning_checkpoint(&checkpoint)?;
         self.last_conditioning = checkpoint.outputs;
         Ok(())
+    }
+}
+
+impl NativeDecodeSession {
+    pub(crate) fn named_program_sources(
+        &self,
+        component: &str,
+    ) -> anyhow::Result<crate::pipeline::NativeProgramSources> {
+        let context = self.program_context.clone().context(
+            "this Native decoder has no recorded source load context for an independent program executor; load it through Engine::prepare_model_source and Engine::from_prepared")?;
+        // The generic component constructor currently has the same complete
+        // resource/placement contract for CPU. Other decoder placements have
+        // additional offload/capture configuration and must not be guessed.
+        anyhow::ensure!(
+            matches!(&context.device, NativeDecodeDevice::Cpu),
+            "hosted named-program source cannot reproduce this decoder placement {:?}; an admitted executor sibling must carry its complete device/offload context",
+            context.device
+        );
+        Ok(crate::pipeline::NativeProgramSources::from_loaded_session(
+            component,
+            &self.session,
+            context,
+            self.semantic_payload_scope.clone(),
+        ))
     }
 }

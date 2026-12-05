@@ -156,7 +156,12 @@ impl ModelCache {
                         old_manifest,
                         new_manifest,
                     });
+                    let executable = ExecutableSource::qualify(
+                        &self.0.directory.open_dir(&source.directory)?,
+                        &new,
+                    );
                     published.push(Arc::new(PublishedPackage {
+                        executable,
                         root: Arc::clone(&self.0),
                         directory: source.directory.clone(),
                         plan: Arc::new(new),

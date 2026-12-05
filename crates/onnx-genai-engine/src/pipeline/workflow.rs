@@ -441,12 +441,13 @@ fn validate_component_overrides(
         let replacement = workflow.components.get(replacement_name).with_context(|| {
             format!("replacement component '{replacement_name}' is not declared by the package")
         })?;
-        if !matches!(target.implementation, ComponentImplementation::Onnx { .. })
-            || !matches!(
-                replacement.implementation,
-                ComponentImplementation::Onnx { .. }
-            )
-        {
+        if !matches!(
+            target.implementation,
+            ComponentImplementation::Onnx { .. } | ComponentImplementation::Graph
+        ) || !matches!(
+            replacement.implementation,
+            ComponentImplementation::Onnx { .. } | ComponentImplementation::Graph
+        ) {
             anyhow::bail!(
                 "component override '{target_name}' -> '{replacement_name}' requires ONNX components"
             );
@@ -2819,7 +2820,7 @@ impl WorkflowRuntime {
                     .get(component)
                     .with_context(|| format!("workflow component '{component}' is undeclared"))?;
                 match &declaration.implementation {
-                    ComponentImplementation::Onnx { .. } => {
+                    ComponentImplementation::Onnx { .. } | ComponentImplementation::Graph => {
                         // A component may declare *what step it is* alongside
                         // the graph that implements it. When this runtime holds
                         // a registered executor for that contract — a fused
@@ -3828,7 +3829,7 @@ impl WorkflowRuntime {
         anyhow::ensure!(
             matches!(
                 declaration.implementation,
-                ComponentImplementation::Onnx { .. }
+                ComponentImplementation::Onnx { .. } | ComponentImplementation::Graph
             ),
             "workflow component '{component}' is not an ONNX component"
         );
@@ -5380,7 +5381,10 @@ fn workflow_request_value(
     }
 }
 
-fn literal_element_bytes(scalar: &ScalarValue, dtype: &str) -> anyhow::Result<(Vec<u8>, DataType)> {
+pub(crate) fn literal_element_bytes(
+    scalar: &ScalarValue,
+    dtype: &str,
+) -> anyhow::Result<(Vec<u8>, DataType)> {
     match scalar {
         ScalarValue::Integer(value) => match dtype {
             "int64" => Ok((value.to_le_bytes().to_vec(), DataType::Int64)),
@@ -5491,15 +5495,15 @@ pub(crate) fn workflow_literal_value_with_shape(
                 );
             }
             let mut bytes = Vec::new();
-            let mut element_dtype = None;
+            let dtype = workflow_value_dtype("literal", contract.dtype.as_str())?;
             for element in elements {
-                let (encoded, dtype) = literal_element_bytes(element, contract.dtype.as_str())?;
-                if *element_dtype.get_or_insert(dtype) != dtype {
+                let (encoded, element_dtype) =
+                    literal_element_bytes(element, contract.dtype.as_str())?;
+                if element_dtype != dtype {
                     anyhow::bail!("workflow literal mixes element types");
                 }
                 bytes.extend_from_slice(&encoded);
             }
-            let dtype = element_dtype.context("workflow literal element list must not be empty")?;
             Value::from_raw_bytes(bytes, &shape, dtype).map_err(Into::into)
         }
     }
@@ -7597,6 +7601,28 @@ service_group: decoder_cache
     }
 
     #[test]
+    fn empty_element_literals_preserve_declared_dtype_and_zero_extent() {
+        for (name, dtype) in [
+            ("float16", DataType::Float16),
+            ("int64", DataType::Int64),
+            ("bool", DataType::Bool),
+        ] {
+            let contract: TensorContract =
+                serde_yaml::from_str(&format!("{{ dtype: {name}, shape: [1, 1, 0, 2] }}")).unwrap();
+            let literal = LiteralValue::Elements(Vec::new());
+            let value = workflow_literal_value(&literal, &contract).unwrap();
+            assert_eq!(value.dtype(), dtype);
+            assert_eq!(value.shape(), &[1, 1, 0, 2]);
+            let nonempty: TensorContract =
+                serde_yaml::from_str(&format!("{{ dtype: {name}, shape: [1] }}")).unwrap();
+            let Err(error) = workflow_literal_value(&literal, &nonempty) else {
+                panic!("empty elements must refuse a nonempty contract");
+            };
+            assert!(error.to_string().contains("contract holds 1"));
+        }
+    }
+
+    #[test]
     fn element_literals_carry_per_position_constants() {
         // Interleaved full-duplex models publish a per-stream delay pattern; it
         // is a tensor constant, not a broadcast scalar.
@@ -8083,6 +8109,7 @@ steps:
             root: std::path::PathBuf::from("."),
             metadata_path: None,
             spec: onnx_genai_metadata::PipelineSpec {
+                additional_workflows: Default::default(),
                 workflow: workflow.clone(),
             },
             adapters: None,

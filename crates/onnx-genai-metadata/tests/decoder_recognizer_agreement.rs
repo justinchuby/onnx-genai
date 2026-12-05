@@ -66,6 +66,14 @@ use GraphCardinality::{Composite, NoGraph, SingleGraph};
 /// Every workflow this repository maintains, and how it classifies.
 const MATRIX: &[Row] = &[
     row(
+        "tests/fixtures/onnx_genai_workflows/shared_generation_decision/inference_metadata.yaml",
+        3,
+        Composite,
+        None,
+        false,
+        None,
+    ),
+    row(
         "crates/onnx-genai-engine/tests/fixtures/dflash-session-version/inference_metadata.yaml",
         2,
         Composite,

@@ -86,11 +86,142 @@ struct CacheRoot {
 }
 #[derive(Clone)]
 pub(crate) struct ModelCache(Arc<CacheRoot>);
+/// Cold qualification is retained with the immutable publication. It frames
+/// headers only: architecture/tensor/tokenizer execution admission remains in
+/// PreparedModel, under the actual model owner and configured backend.
+#[derive(Debug)]
+enum ExecutableSource {
+    Package,
+    Gguf {
+        primary: Vec<String>,
+        mmproj: Option<crate::model_preset::SourceMmproj>,
+    },
+    CacheOnly,
+    RejectedHeader(String),
+}
+impl ExecutableSource {
+    fn qualify(directory: &Dir, plan: &DownloadPlan) -> Self {
+        if plan.is_executable() {
+            return Self::Package;
+        }
+        let Some(roles) = plan.artifacts() else {
+            return Self::CacheOnly;
+        };
+        if roles.primary.is_empty() {
+            return Self::CacheOnly;
+        }
+        let primary = &roles.primary[0];
+        if plan.is_file_artifact() {
+            // Explicit arbitrary downloads remain cache-only unless their
+            // actual bytes identify a GGUF container. All format validation
+            // still belongs to the canonical loader, including FUGG rejection.
+            let prefix = (|| -> anyhow::Result<bool> {
+                let mut file = directory.open(primary).with_context(|| {
+                    format!("open explicit cached artifact {primary:?} for format classification")
+                })?;
+                let mut prefix = [0; 4];
+                match file.read_exact(&mut prefix) {
+                    Ok(()) => Ok(matches!(&prefix, b"GGUF" | b"FUGG")),
+                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+                    Err(error) => Err(error).with_context(|| {
+                        format!("read explicit cached artifact {primary:?} format prefix")
+                    }),
+                }
+            })();
+            match prefix {
+                Ok(false) => return Self::CacheOnly,
+                Ok(true) => {}
+                Err(error) => return Self::RejectedHeader(format!("{error:#}")),
+            }
+        }
+        let primary = match frame_gguf_group(directory, &roles.primary) {
+            Ok(primary) => primary,
+            Err(error) => return Self::RejectedHeader(format!("{error:#}")),
+        };
+        let mmproj=roles.sidecars.iter().find(|role|role.kind==crate::model_hub::SidecarKind::Mmproj).map(|role|match frame_gguf_group(directory,&role.files){
+            Ok(files)=>crate::model_preset::SourceMmproj::Files(onnx_genai_engine::GgufSourceFiles::new(files.into_iter().map(PathBuf::from).collect()).expect("validated nonempty unique role")),
+            Err(error)=>crate::model_preset::SourceMmproj::Unsupported(format!("selected mmproj role contains {} files {:?}, but its complete GGUF source group is invalid: {error:#}; restore that companion role, supply --mmproj explicitly, or disable automatic mmproj selection",role.files.len(),role.files)),
+        });
+        Self::Gguf { primary, mmproj }
+    }
+}
+/// One bounded reader implements storage only; the loader owns all wire grammar.
+struct CachedGgufHeader<R> {
+    reader: R,
+    bytes: Vec<u8>,
+    limit: usize,
+}
+impl<R: Read> onnx_runtime_loader::GgufHeaderSource for CachedGgufHeader<R> {
+    fn read_exact_bytes(&mut self, length: usize) -> std::io::Result<&[u8]> {
+        let start = self.bytes.len();
+        let end = start.checked_add(length).filter(|&n| n <= self.limit)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData,
+                format!("GGUF header exceeds bounded {}-byte cache qualification; select a smaller supported header", self.limit)))?;
+        self.bytes
+            .try_reserve(length)
+            .map_err(std::io::Error::other)?;
+        self.bytes.resize(end, 0);
+        self.reader.read_exact(&mut self.bytes[start..end])?;
+        Ok(&self.bytes[start..end])
+    }
+    fn position(&self) -> usize {
+        self.bytes.len()
+    }
+}
+fn frame_gguf_group(directory: &Dir, names: &[String]) -> anyhow::Result<Vec<String>> {
+    let policy = onnx_genai_engine::GgufImportPolicy::default();
+    ensure!(
+        !names.is_empty() && names.len() <= policy.max_shards.get(),
+        "GGUF role contains {} members outside 1..={}; supply one complete bounded primary role",
+        names.len(),
+        policy.max_shards
+    );
+    let mut headers = Vec::with_capacity(names.len());
+    let mut lengths = Vec::with_capacity(names.len());
+    for name in names {
+        let file = directory
+            .open(name)
+            .with_context(|| format!("open cached GGUF {name:?} for group qualification"))?;
+        lengths.push(file.metadata()?.len());
+        let mut header = CachedGgufHeader {
+            reader: file,
+            bytes: Vec::new(),
+            limit: policy.header_bytes.get(),
+        };
+        onnx_runtime_loader::scan_gguf_header(&mut header).with_context(||format!("invalid cached GGUF header {name:?}; restore the complete original little-endian source group"))?;
+        headers.push(header.bytes);
+    }
+    let indices = headers
+        .iter()
+        .zip(lengths)
+        .map(|(header, len)| onnx_runtime_loader::gguf_index(header, len))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (name, index) in names.iter().zip(&indices) {
+        let info = onnx_runtime_loader::gguf_split_info(index)?;
+        let normalized = format!("{name}.gguf");
+        if let Some((_, number, count)) = onnx_runtime_loader::gguf_split_filename(name)
+            .or_else(|| onnx_runtime_loader::gguf_split_filename(&normalized))
+        {
+            ensure!(
+                info.is_some_and(|info| info.number == number && info.count == count),
+                "cached GGUF {name:?} has split filename index/count {number}/{count} inconsistent with its actual header; restore the declared complete original role"
+            );
+        }
+    }
+    let group = onnx_runtime_loader::gguf_group_index(indices)?;
+    Ok(group
+        .source_order
+        .iter()
+        .map(|&ordinal| names[ordinal].clone())
+        .collect())
+}
+
 pub(crate) struct PublishedPackage {
     root: Arc<CacheRoot>,
     directory: String,
     plan: Arc<DownloadPlan>,
     usage: Usage,
+    executable: ExecutableSource,
 }
 impl PublishedPackage {
     pub(crate) fn request(&self) -> &crate::model_hub::HubModel {
@@ -133,10 +264,55 @@ impl PublishedPackage {
         Ok(bytes)
     }
     pub(crate) fn is_executable(&self) -> bool {
-        self.plan.is_executable()
+        matches!(
+            &self.executable,
+            ExecutableSource::Package | ExecutableSource::Gguf { .. }
+        )
+    }
+    /// Inject only the immutable artifact default after runtime policy has been
+    /// selected. Explicit options and auto=false retain their own precedence.
+    pub(crate) fn apply_source_defaults(&self, spec: &mut ModelSpec) {
+        if let ExecutableSource::Gguf { primary, mmproj } = &self.executable {
+            let runtime = spec.preset.get_or_insert_with(Default::default);
+            runtime.source_primary = Some(
+                onnx_genai_engine::GgufSourceSelection::exact(
+                    primary
+                        .iter()
+                        .map(|path| self.root.path.join(&self.directory).join(path))
+                        .collect(),
+                )
+                .expect("qualified complete role"),
+            );
+            runtime.source_mmproj = mmproj.as_ref().map(|source| match source {
+                crate::model_preset::SourceMmproj::Files(files) => {
+                    crate::model_preset::SourceMmproj::Files(
+                        onnx_genai_engine::GgufSourceFiles::new(
+                            files
+                                .members()
+                                .iter()
+                                .map(|path| self.root.path.join(&self.directory).join(path))
+                                .collect(),
+                        )
+                        .expect("qualified complete companion"),
+                    )
+                }
+                crate::model_preset::SourceMmproj::Unsupported(reason) => {
+                    crate::model_preset::SourceMmproj::Unsupported(reason.clone())
+                }
+            });
+        }
     }
     pub(crate) fn executable_spec(&self) -> anyhow::Result<ModelSpec> {
-        if !self.plan.is_executable() {
+        if let ExecutableSource::RejectedHeader(reason) = &self.executable {
+            return Err(anyhow::Error::new(
+                crate::routes::ApiError::invalid_request(format!(
+                    "model {:?} cannot execute cached GGUF {}: {reason}",
+                    self.id(),
+                    self.root.path.join(&self.directory).display()
+                )),
+            ));
+        }
+        if !self.is_executable() {
             let (kind, remedy) = if self.plan.is_preset() {
                 (
                     "preset configuration",
@@ -145,12 +321,12 @@ impl PublishedPackage {
             } else if self.plan.is_file_artifact() {
                 (
                     "explicit file artifact set",
-                    "a filename is not an executable graph contract; download an authored nxrt ONNX package before loading it",
+                    "select one complete supported GGUF primary or an authored nxrt package; arbitrary files are downloadable but have no executable model contract",
                 )
             } else {
                 (
                     "GGUF artifact set",
-                    "GGUF execution requires an explicitly imported ONNX graph and tensor bindings; publish and download an nxrt executable package before loading it",
+                    "select one complete GGUF primary role including every declared split; draft-only and companion roles are not standalone decoders",
                 )
             };
             return Err(CacheOnlyArtifacts {
@@ -170,9 +346,20 @@ impl PublishedPackage {
     fn make_spec(&self) -> ModelSpec {
         ModelSpec {
             preset: None,
-            package_variant: self.plan.model().variant().map(str::to_owned),
+            package_variant: match &self.executable {
+                ExecutableSource::Package => self.plan.model().variant().map(str::to_owned),
+                _ => None, // Hub quant selection is not an authored Nxrt variant.
+            },
             id: self.id().into(),
-            path: self.root.path.join(&self.directory).into(),
+            path: match &self.executable {
+                ExecutableSource::Gguf { primary, .. } => self
+                    .root
+                    .path
+                    .join(&self.directory)
+                    .join(&primary[0])
+                    .into(),
+                _ => self.root.path.join(&self.directory).into(),
+            },
             eager: false,
             warmup: false,
         }
@@ -513,7 +700,9 @@ impl ModelCache {
                     },
                 });
             } else {
+                let executable = ExecutableSource::qualify(&dir, &plan);
                 packages.push(Arc::new(PublishedPackage {
+                    executable,
                     root: Arc::clone(&cache.0),
                     directory: name,
                     plan,
@@ -629,7 +818,9 @@ impl ModelCache {
         let manifest_bytes = usize::try_from(dir.symlink_metadata(MANIFEST)?.len())
             .context("existing manifest byte count does not fit cache accounting")?;
         let usage = usage_for(&plan, manifest_bytes)?;
+        let executable = ExecutableSource::qualify(&dir, &plan);
         Ok(Some(Arc::new(PublishedPackage {
+            executable,
             root: Arc::clone(&self.0),
             directory,
             plan,
@@ -923,7 +1114,7 @@ fn verify_files(directory: &Dir, plan: &DownloadPlan, partial: bool) -> anyhow::
 }
 impl Stage {
     fn publish(self) -> Result<Arc<PublishedPackage>, TransferFailure> {
-        let result = (|| -> anyhow::Result<()> {
+        let result = (|| -> anyhow::Result<ExecutableSource> {
             let _mutation = self.root.mutation.lock().map_err(|_| {
                 anyhow::anyhow!("cache mutation lock poisoned; restart to recover durable records")
             })?;
@@ -944,13 +1135,15 @@ impl Stage {
             }
             let dir = self.root.directory.open_dir(&self.directory)?;
             verify_files(&dir, &self.plan, false)?;
+            let executable = ExecutableSource::qualify(&dir, &self.plan);
             // Windows refuses to rename a directory while this verification
             // handle is still open. Publication no longer needs it.
             drop(dir);
             if self.plan.artifacts().is_some() {
                 return self
                     .root
-                    .commit_artifact_stages(&[self.plan.id().to_owned()], &[]);
+                    .commit_artifact_stages(&[self.plan.id().to_owned()], &[])
+                    .map(|()| executable);
             }
             let _usage = self
                 .root
@@ -967,10 +1160,11 @@ impl Stage {
                 .directory
                 .rename(&self.directory, &self.root.directory, name)
                 .context("atomically publish verified model package")?;
-            Ok(())
+            Ok(executable)
         })();
         match result {
-            Ok(()) => Ok(Arc::new(PublishedPackage {
+            Ok(executable) => Ok(Arc::new(PublishedPackage {
+                executable,
                 directory: package_name(self.plan.id()),
                 root: self.root,
                 plan: self.plan,
@@ -1406,5 +1600,438 @@ pub(crate) mod tests {
         );
         transfer.cancel().unwrap();
         task.abort();
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod gguf_execution_tests {
+    use super::*;
+    use crate::model_preset::{ModelPresetRuntime, SourceMmproj};
+    pub(crate) const MODEL: &[u8] =
+        include_bytes!("../tests/fixtures/cache_execution/python_llama_f32.gguf");
+    const PROJECTOR: &[u8] =
+        include_bytes!("../tests/fixtures/cache_execution/clip_mlp_legacy_f32.gguf");
+    pub(crate) fn limits() -> CacheLimits {
+        CacheLimits {
+            bytes: 4 * 1024 * 1024,
+            files: 32,
+            models: 8,
+        }
+    }
+    pub(crate) fn plan(
+        primary: &[&str],
+        mmproj: &[&str],
+        draft: &[&str],
+        files: &[(&str, &[u8])],
+    ) -> DownloadPlan {
+        let mut sidecars = Vec::new();
+        if !mmproj.is_empty() {
+            sidecars.push(serde_json::json!({"kind":"mmproj","files":mmproj}));
+        }
+        if !draft.is_empty() {
+            sidecars.push(serde_json::json!({"kind":"mtp","files":draft}));
+        }
+        let manifest = serde_json::json!({
+            "version":4,"repository":"owner/model","revision":"main","variant":"Q8_0",
+            "sha":"a".repeat(40),"file":null,"sidecars":null,
+            "purpose":{"kind":"gguf_artifacts","artifacts":{
+                "primary":primary,"sidecars":sidecars,"resolved_sidecars":if draft.is_empty() { vec!["mmproj"] } else { vec!["mmproj", "mtp"] }}},
+            "siblings":files.iter().map(|(name,bytes)| serde_json::json!({
+                "rfilename":name,"size":bytes.len(),"lfs":{"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}
+            })).collect::<Vec<_>>()
+        });
+        DownloadPlan::decode(
+            &serde_json::to_vec(&manifest).unwrap(),
+            HubLimits {
+                bytes: 4 * 1024 * 1024,
+                files: 32,
+            },
+        )
+        .unwrap()
+    }
+    pub(crate) fn publish(
+        cache: &ModelCache,
+        plan: DownloadPlan,
+        files: &[(&str, &[u8])],
+    ) -> Arc<PublishedPackage> {
+        let transfer = cache.begin_seeded(plan, &[]).unwrap();
+        for (name, bytes) in files {
+            let path = transfer.stage.path.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        transfer.stage.publish().unwrap()
+    }
+    fn explicit_file_plan(name: &str, bytes: &[u8]) -> DownloadPlan {
+        let original = plan(&[name], &[], &[], &[(name, bytes)]);
+        let mut wire: serde_json::Value =
+            serde_json::from_slice(&original.encode().unwrap()).unwrap();
+        wire["file"] = name.into();
+        wire["purpose"]["kind"] = "file_artifact".into();
+        DownloadPlan::decode(
+            &serde_json::to_vec(&wire).unwrap(),
+            HubLimits {
+                bytes: 4 * 1024 * 1024,
+                files: 32,
+            },
+        )
+        .unwrap()
+    }
+    #[test]
+    fn explicit_extensionless_real_gguf_executes_but_plain_files_and_known_shards_do_not() {
+        let root = tempfile::tempdir().unwrap();
+        let (cache, _, _) = ModelCache::open(root.path(), limits()).unwrap();
+        let name = "nested/decoder";
+        let package = publish(&cache, explicit_file_plan(name, MODEL), &[(name, MODEL)]);
+        assert!(package.is_executable());
+        let spec = package.executable_spec().unwrap();
+        assert!(spec.path.ends_with(name));
+        assert_eq!(spec.package_variant, None);
+        drop(spec);
+        cache.remove(package).unwrap();
+        let bytes = &b"ordinary data file, not a GGUF container"[..];
+        let package = publish(
+            &cache,
+            explicit_file_plan("data.bin", bytes),
+            &[("data.bin", bytes)],
+        );
+        assert!(!package.is_executable());
+        assert!(
+            package
+                .executable_spec()
+                .unwrap_err()
+                .is::<CacheOnlyArtifacts>()
+        );
+        cache.remove(package).unwrap();
+        let name = "model-00001-of-00002";
+        let package = publish(&cache, explicit_file_plan(name, MODEL), &[(name, MODEL)]);
+        assert!(
+            !package.is_executable(),
+            "extensionless known first shard is not a complete primary"
+        );
+        cache.remove(package).unwrap();
+        let mut broken = MODEL.to_vec();
+        broken[4..8].copy_from_slice(&99u32.to_le_bytes());
+        let package = publish(
+            &cache,
+            explicit_file_plan("decoder", &broken),
+            &[("decoder", &broken)],
+        );
+        assert!(!package.is_executable());
+        let error = format!("{:#}", package.executable_spec().unwrap_err());
+        assert!(
+            error.contains("decoder") && error.contains("unsupported GGUF version 99"),
+            "{error}"
+        );
+    }
+    #[test]
+    fn cached_real_single_gguf_has_original_path_not_quant_variant_and_cold_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let (cache, _, _) = ModelCache::open(root.path(), limits()).unwrap();
+        let files = [
+            ("nested/model-Q8_0.gguf", MODEL),
+            ("nested/mmproj-F16.gguf", PROJECTOR),
+        ];
+        let package = publish(
+            &cache,
+            plan(&[files[0].0], &[files[1].0], &[], &files),
+            &files,
+        );
+        assert!(package.is_executable());
+        let mut spec = package.executable_spec().unwrap();
+        assert!(spec.path.ends_with(files[0].0));
+        assert!(spec.path.is_file());
+        assert_eq!(
+            spec.package_variant, None,
+            "Hub quant is not an Nxrt package variant"
+        );
+        // Startup/remote runtime policy is already selected; package supplies
+        // only its actual declared companion source, not a directory guess.
+        spec.preset = Some(ModelPresetRuntime {
+            mmproj_auto: Some(false),
+            ..Default::default()
+        });
+        package.apply_source_defaults(&mut spec);
+        assert_eq!(
+            spec.preset.as_ref().unwrap().resolved_mmproj(None).unwrap(),
+            None
+        );
+        spec.preset.as_mut().unwrap().mmproj_auto = Some(true);
+        let chosen = spec
+            .preset
+            .as_ref()
+            .unwrap()
+            .resolved_mmproj(None)
+            .unwrap()
+            .unwrap();
+        assert!(chosen.anchor().ends_with(files[1].0));
+        assert_eq!(std::fs::read(chosen.anchor()).unwrap(), PROJECTOR);
+        // Repeated catalog/spec requests use the retained qualification rather
+        // than scanning/reopening the header. Engine admission still reopens
+        // and verifies its actual source when loading.
+        let saved = spec.path.with_extension("saved");
+        std::fs::rename(spec.path.as_ref(), &saved).unwrap();
+        for _ in 0..3 {
+            assert!(package.is_executable());
+            assert!(package.executable_spec().is_ok());
+        }
+        std::fs::rename(&saved, spec.path.as_ref()).unwrap();
+        let id = package.id().to_owned();
+        drop(spec);
+        drop(package);
+        drop(cache);
+        let (cache, packages, pending) = ModelCache::open(root.path(), limits()).unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(packages.len(), 1);
+        assert!(packages[0].is_executable());
+        assert!(
+            cache
+                .published(&id)
+                .unwrap()
+                .unwrap()
+                .executable_spec()
+                .unwrap()
+                .path
+                .ends_with(files[0].0)
+        );
+    }
+    #[test]
+    fn split_and_draft_roles_never_pick_first_gguf_and_bad_header_preserves_cause() {
+        let root = tempfile::tempdir().unwrap();
+        let (cache, _, _) = ModelCache::open(root.path(), limits()).unwrap();
+        let files = [
+            ("model-Q8_0-00001-of-00002.gguf", MODEL),
+            ("model-Q8_0-00002-of-00002.gguf", MODEL),
+        ];
+        let package = publish(
+            &cache,
+            plan(&[files[0].0, files[1].0], &[], &[], &files),
+            &files,
+        );
+        assert!(!package.is_executable());
+        assert!(
+            package
+                .executable_spec()
+                .unwrap_err()
+                .to_string()
+                .contains("inconsistent with its actual header")
+        );
+        cache.remove(package).unwrap();
+        // A malformed/handwritten manifest listing only one shard must not
+        // turn that shard into a complete model either.
+        let files = [("model-Q8_0-00001-of-00002.gguf", MODEL)];
+        let package = publish(&cache, plan(&[files[0].0], &[], &[], &files), &files);
+        assert!(!package.is_executable());
+        cache.remove(package).unwrap();
+        let files = [("mtp-Q8_0.gguf", MODEL)];
+        let package = publish(&cache, plan(&[], &[], &[files[0].0], &files), &files);
+        assert!(!package.is_executable());
+        cache.remove(package).unwrap();
+        // Start from a real authored fixture, then corrupt a concrete wire
+        // field; magic-only stubs are never the success control.
+        let mut broken = MODEL.to_vec();
+        broken[4..8].copy_from_slice(&99u32.to_le_bytes());
+        let files = [("model-Q8_0.gguf", broken.as_slice())];
+        let package = publish(&cache, plan(&[files[0].0], &[], &[], &files), &files);
+        assert!(!package.is_executable());
+        let error = format!("{:#}", package.executable_spec().unwrap_err());
+        assert!(
+            error.contains("model-Q8_0.gguf") && error.contains("unsupported GGUF version 99"),
+            "{error}"
+        );
+        assert!(!error.contains("explicitly imported ONNX"));
+    }
+    #[test]
+    fn canonical_header_reader_is_bounded_and_never_needs_tensor_payload() {
+        use onnx_runtime_loader::GgufHeaderSource;
+        let mut reader = CachedGgufHeader {
+            reader: std::io::Cursor::new(MODEL),
+            bytes: vec![],
+            limit: MODEL.len(),
+        };
+        let length = onnx_runtime_loader::scan_gguf_header(&mut reader).unwrap();
+        assert!(length < MODEL.len());
+        assert_eq!(reader.position(), length);
+        let mut header_only = CachedGgufHeader {
+            reader: std::io::Cursor::new(&MODEL[..length]),
+            bytes: vec![],
+            limit: length,
+        };
+        assert_eq!(
+            onnx_runtime_loader::scan_gguf_header(&mut header_only).unwrap(),
+            length
+        );
+        let mut short = CachedGgufHeader {
+            reader: std::io::Cursor::new(MODEL),
+            bytes: vec![],
+            limit: length - 1,
+        };
+        let error = onnx_runtime_loader::scan_gguf_header(&mut short).unwrap_err();
+        assert!(error.to_string().contains("bounded"));
+    }
+    #[test]
+    fn selected_split_projector_default_never_blocks_override_or_no_auto() {
+        let root = tempfile::tempdir().unwrap();
+        let (cache, _, _) = ModelCache::open(root.path(), limits()).unwrap();
+        let files = [
+            ("model-Q8_0.gguf", MODEL),
+            ("mmproj-00001-of-00002.gguf", PROJECTOR),
+            ("mmproj-00002-of-00002.gguf", PROJECTOR),
+        ];
+        let package = publish(
+            &cache,
+            plan(&[files[0].0], &[files[1].0, files[2].0], &[], &files),
+            &files,
+        );
+        assert!(
+            package.is_executable(),
+            "an unsupported automatic companion does not invalidate the primary"
+        );
+        let mut spec = package.executable_spec().unwrap();
+        package.apply_source_defaults(&mut spec);
+        let mut runtime = spec.preset.unwrap();
+        assert!(matches!(
+            &runtime.source_mmproj,
+            Some(SourceMmproj::Unsupported(_))
+        ));
+        assert!(
+            runtime
+                .resolved_mmproj(None)
+                .unwrap_err()
+                .to_string()
+                .contains("contains 2 files")
+        );
+        runtime.mmproj_auto = Some(false);
+        assert_eq!(runtime.resolved_mmproj(None).unwrap(), None);
+        assert_eq!(
+            runtime
+                .resolved_mmproj(Some(&onnx_genai_engine::GgufSourceSelection::Discover(
+                    "global.gguf".into()
+                )))
+                .unwrap(),
+            Some(onnx_genai_engine::GgufSourceSelection::Discover(
+                "global.gguf".into()
+            ))
+        );
+        runtime.mmproj = Some("explicit.gguf".into());
+        assert_eq!(
+            runtime
+                .resolved_mmproj(Some(&onnx_genai_engine::GgufSourceSelection::Discover(
+                    "global.gguf".into()
+                )))
+                .unwrap(),
+            Some(onnx_genai_engine::GgufSourceSelection::Discover(
+                "explicit.gguf".into()
+            ))
+        );
+    }
+}
+
+#[cfg(test)]
+mod split_gguf_role_tests {
+    use super::*;
+    mod wire {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../onnx-genai-mobius/tests/support/build_gguf_lora.rs"
+        ));
+    }
+    fn members() -> [Vec<u8>; 3] {
+        let facts = |n: u16| {
+            vec![
+                ("split.no".into(), 2, n.to_le_bytes().to_vec()),
+                ("split.count".into(), 2, 3u16.to_le_bytes().to_vec()),
+                ("split.tensors.count".into(), 5, 2i32.to_le_bytes().to_vec()),
+            ]
+        };
+        [
+            wire::container(&facts(0), &[]),
+            wire::container(
+                &facts(1),
+                &[("a".into(), 0, vec![1], 1f32.to_le_bytes().to_vec())],
+            ),
+            wire::container(
+                &facts(2),
+                &[("b".into(), 0, vec![1], 2f32.to_le_bytes().to_vec())],
+            ),
+        ]
+    }
+    #[test]
+    fn cached_complete_split_role_keeps_metadata_zero_and_exact_members_without_catalog_rescan() {
+        use gguf_execution_tests::{limits, plan, publish};
+        let root = tempfile::tempdir().unwrap();
+        let (cache, _, _) = ModelCache::open(root.path(), limits()).unwrap();
+        let bytes = members();
+        let files = [
+            ("model-Q8_0-00001-of-00003.gguf", bytes[0].as_slice()),
+            ("model-Q8_0-00002-of-00003.gguf", bytes[1].as_slice()),
+            ("model-Q8_0-00003-of-00003.gguf", bytes[2].as_slice()),
+        ];
+        let package = publish(
+            &cache,
+            plan(&[files[2].0, files[0].0, files[1].0], &[], &[], &files),
+            &files,
+        );
+        assert!(package.is_executable());
+        let mut spec = package.executable_spec().unwrap();
+        package.apply_source_defaults(&mut spec);
+        assert!(spec.path.ends_with(files[0].0));
+        let source = spec
+            .preset
+            .as_ref()
+            .unwrap()
+            .source_primary
+            .as_ref()
+            .unwrap();
+        let onnx_genai_engine::GgufSourceSelection::Exact(members) = source else {
+            panic!("exact selected role required")
+        };
+        assert_eq!(members.members().len(), 3);
+        assert!(members.members()[0].ends_with(files[0].0));
+        let saved = spec.path.with_extension("saved");
+        std::fs::rename(spec.path.as_ref(), &saved).unwrap();
+        assert!(
+            package.executable_spec().is_ok(),
+            "catalog/spec consumes retained cold qualification"
+        );
+        std::fs::rename(&saved, spec.path.as_ref()).unwrap();
+    }
+    #[test]
+    fn cached_split_companion_exact_role_preserves_explicit_override_and_auto_false() {
+        use gguf_execution_tests::{MODEL, limits, plan, publish};
+        let root = tempfile::tempdir().unwrap();
+        let (cache, _, _) = ModelCache::open(root.path(), limits()).unwrap();
+        let bytes = members();
+        let files = [
+            ("model-Q8_0.gguf", MODEL),
+            ("mmproj-Q8_0-00001-of-00003.gguf", bytes[0].as_slice()),
+            ("mmproj-Q8_0-00002-of-00003.gguf", bytes[1].as_slice()),
+            ("mmproj-Q8_0-00003-of-00003.gguf", bytes[2].as_slice()),
+        ];
+        let package = publish(
+            &cache,
+            plan(
+                &[files[0].0],
+                &[files[1].0, files[2].0, files[3].0],
+                &[],
+                &files,
+            ),
+            &files,
+        );
+        let mut spec = package.executable_spec().unwrap();
+        package.apply_source_defaults(&mut spec);
+        let runtime = spec.preset.as_mut().unwrap();
+        let source = runtime.resolved_mmproj(None).unwrap().unwrap();
+        let onnx_genai_engine::GgufSourceSelection::Exact(members) = source else {
+            panic!("complete companion role required")
+        };
+        assert_eq!(members.members().len(), 3);
+        runtime.mmproj_auto = Some(false);
+        assert_eq!(runtime.resolved_mmproj(None).unwrap(), None);
+        let explicit = onnx_genai_engine::GgufSourceSelection::Discover("operator.gguf".into());
+        assert_eq!(
+            runtime.resolved_mmproj(Some(&explicit)).unwrap(),
+            Some(explicit)
+        );
     }
 }

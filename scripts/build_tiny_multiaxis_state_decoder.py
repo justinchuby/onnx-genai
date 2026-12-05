@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Build the deterministic multi-axis position + loop-state decoder fixture."""
+"""Build deterministic multi-axis decoder graphs and their tokenizer.
+
+Workflow metadata is authored by the canonical Rust metadata builders; this
+script does not emit the retired pipeline.models/io package format.
+"""
 
 from __future__ import annotations
 
@@ -346,55 +350,6 @@ def validate_decoder(path: Path) -> None:
         assert value.shape == (1, 1, 5, 1)
 
 
-METADATA = """\
-schema_version: v1
-pipeline:
-  models:
-    embedding:
-      filename: embedding.onnx.textproto
-      type: encoder
-    decoder:
-      filename: decoder.onnx.textproto
-      type: decoder
-      tokenizer: tokenizer.json
-      io:
-        token_input: input_ids
-        inputs_embeds_input: routed_sequence
-        attention_mask_input: attention_mask
-        position_ids_input: position_ids
-        logits_output: logits
-        kv_inputs: [past.3.key, past.3.value, past.11.key, past.11.value]
-        kv_outputs: [present.3.key, present.3.value, present.11.key, present.11.value]
-        kv_update: append
-        state_pairs:
-          - input: state_a.in
-            output: state_a.out
-            init: zeros
-            update: replace
-          - input: state_b.in
-            output: state_b.out
-            init: zeros
-            update: replace
-  dataflow:
-    - from: embedding.routed_sequence
-      to: decoder.routed_sequence
-      dtype: fp32
-  strategy:
-    kind: autoregressive
-    decoder: decoder
-    max_tokens: 3
-  phases:
-    embedding:
-      run_on: prompt_only
-  positions:
-    input: position_ids
-    rank: 3
-    axes: [first, second, third]
-    sections: [2, 3, 5]
-    dtype: int64
-    continuation: carry_max
-"""
-
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -409,7 +364,6 @@ def main() -> None:
     build_decoder(args.output / "decoder.onnx.textproto")
     validate_decoder(args.output / "decoder.onnx.textproto")
     write_tokenizer(args.output / "tokenizer.json")
-    (args.output / "inference_metadata.yaml").write_text(METADATA)
     print(f"wrote fixture to {args.output}")
 
 

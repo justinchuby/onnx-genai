@@ -20,6 +20,29 @@ mod oracle {
         env!("CARGO_MANIFEST_DIR"),
         "/../onnx-genai-mobius/tests/support/gguf_decoder_q4_source.rs"
     ));
+    impl Fixture {
+        pub fn bare_split_containers(&self) -> [Vec<u8>; 3] {
+            let split = |number: u16| {
+                vec![
+                    ("split.no".into(), 2, number.to_le_bytes().to_vec()),
+                    ("split.count".into(), 2, 3u16.to_le_bytes().to_vec()),
+                    (
+                        "split.tensors.count".into(),
+                        5,
+                        (self.wire.len() as i32).to_le_bytes().to_vec(),
+                    ),
+                ]
+            };
+            let mut facts = self.bare_facts(128);
+            facts.extend(split(0));
+            let middle = self.wire.len() / 2;
+            [
+                wire::container(&facts, &[]),
+                wire::container(&split(1), &self.wire[..middle]),
+                wire::container(&split(2), &self.wire[middle..]),
+            ]
+        }
+    }
 }
 
 fn config() -> EngineConfig {
@@ -115,6 +138,59 @@ fn cache_oracle(engine: &mut Engine, expected: &std::collections::BTreeMap<Strin
     }
 }
 
+fn assert_prepared_tokenizer_is_owned_not_a_fake_artifact(
+    engine: &Engine,
+    path: &std::path::Path,
+    format: onnx_genai_metadata::TokenizerArtifactFormat,
+) {
+    let prepared = engine._prepared_model.as_ref().unwrap();
+    let facts = prepared
+        .inference_metadata()
+        .unwrap()
+        .package
+        .as_ref()
+        .unwrap()
+        .tokenizer
+        .as_ref()
+        .unwrap();
+    assert!(
+        facts.artifacts.is_empty(),
+        "sealed tokenizer has no external package artifact"
+    );
+    assert!(
+        serde_json::to_value(facts)
+            .unwrap()
+            .get("artifacts")
+            .is_none(),
+        "omit the field rather than emitting [] under schema minItems=1"
+    );
+    assert!(facts.vocab_size.is_some());
+    assert!(
+        !facts
+            .special_tokens
+            .as_ref()
+            .unwrap()
+            .eos_token_id
+            .is_empty()
+    );
+    assert_eq!(
+        prepared.model_directory().tokenizer_asset.path,
+        path.canonicalize().unwrap(),
+        "the retained asset identifies the actual canonical source, including filesystem aliases"
+    );
+    assert_eq!(
+        prepared.model_directory().tokenizer_asset.format,
+        format,
+        "the actual asset's explicit representation must not be erased"
+    );
+    if path.file_name().is_some_and(|name| name != "source.gguf") {
+        assert!(
+            !path.parent().unwrap().join("source.gguf").exists(),
+            "no phantom relative tokenizer file"
+        );
+    }
+}
+
 #[test]
 fn bare_gguf_engine_frontdoor_matches_scalar_logits_full_and_incremental_kv() {
     for (storage, dtype) in [
@@ -131,6 +207,11 @@ fn bare_gguf_engine_frontdoor_matches_scalar_logits_full_and_incremental_kv() {
         let mut policy = config();
         policy.gguf_import.kv_storage = storage;
         let mut engine = Engine::from_dir(&path, policy).unwrap();
+        assert_prepared_tokenizer_is_owned_not_a_fake_artifact(
+            &engine,
+            &path,
+            onnx_genai_metadata::TokenizerArtifactFormat::GgufHuggingFaceJson,
+        );
         let tokenizer = engine
             ._prepared_model
             .as_ref()
@@ -257,7 +338,7 @@ fn bare_gguf_pinned_original_source_survives_path_replacement_and_changed_payloa
     let prepared =
         Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())
             .unwrap();
-    let old_digest = prepared.import().unwrap().source.digest();
+    let old_digest = prepared.import().unwrap().sources[0].digest();
     let mut changed = oracle::Fixture::new(12, vec![2, 4, 6]);
     let values = changed.weights.get_mut("output.weight").unwrap();
     for value in &mut *values {
@@ -277,6 +358,11 @@ fn bare_gguf_pinned_original_source_survives_path_replacement_and_changed_payloa
     std::fs::write(&replacement, changed.bare_container()).unwrap();
     std::fs::rename(&replacement, &path).unwrap();
     let mut old = Engine::from_prepared(prepared.clone(), policy.clone()).unwrap();
+    assert_prepared_tokenizer_is_owned_not_a_fake_artifact(
+        &old,
+        &path,
+        onnx_genai_metadata::TokenizerArtifactFormat::GgufHuggingFaceJson,
+    );
     let expected = original.reference(&[1, 3, 2], 1.0, 1);
     let rows = old
         .native_decode_session_mut()
@@ -291,7 +377,7 @@ fn bare_gguf_pinned_original_source_survives_path_replacement_and_changed_payloa
     drop(rows);
     let fresh = Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())
         .unwrap();
-    assert_ne!(old_digest, fresh.import().unwrap().source.digest());
+    assert_ne!(old_digest, fresh.import().unwrap().sources[0].digest());
     assert_ne!(
         prepared.import().unwrap().identity,
         fresh.import().unwrap().identity
@@ -419,8 +505,8 @@ fn bare_gguf_concurrent_in_memory_preparation_uses_no_disk_and_keeps_real_source
         models[1].import().unwrap().identity
     );
     assert_eq!(
-        models[0].import().unwrap().source.digest(),
-        models[1].import().unwrap().source.digest()
+        models[0].import().unwrap().sources[0].digest(),
+        models[1].import().unwrap().sources[0].digest()
     );
     assert_eq!(authority.host.governor().used(Tier::Disk), 0);
     for prepared in models {
@@ -720,6 +806,11 @@ fn bare_gguf_sparse_input_only_id_is_valid_even_above_tokenizer_entry_count() {
     )
     .unwrap();
     let mut engine = Engine::from_dir(&path, config()).unwrap();
+    assert_prepared_tokenizer_is_owned_not_a_fake_artifact(
+        &engine,
+        &path,
+        onnx_genai_metadata::TokenizerArtifactFormat::GgufHuggingFaceJson,
+    );
     let tokenizer = engine
         ._prepared_model
         .as_ref()
@@ -730,6 +821,7 @@ fn bare_gguf_sparse_input_only_id_is_valid_even_above_tokenizer_entry_count() {
     assert_eq!(tokenizer.contiguous_token_id_prefix_len(), 7);
     assert_eq!(tokenizer.maximum_token_id(), Some(12));
     assert_eq!(tokenizer.encode("only").unwrap(), [12]);
+    assert_eq!(tokenizer.decode(&[12]).unwrap(), "only");
     let expected = fixture.reference(&[12, 1, 3], 1.0, 1);
     let logits = engine
         .native_decode_session_mut()
@@ -776,7 +868,7 @@ fn bare_gguf_non_utf8_physical_filename_does_not_become_logical_state_identity()
         second.import().unwrap().identity
     );
     assert_eq!(
-        first.import().unwrap().source.source().logical_label(),
+        first.import().unwrap().sources[0].source().logical_label(),
         "source.gguf"
     );
 }
@@ -932,7 +1024,7 @@ fn bare_gguf_primary_and_factory_worker_share_original_mapping_until_last_backin
     )
     .unwrap();
     // This clone owns the actual admitted map, not an invented identity witness.
-    let last_backing = prepared.import().unwrap().source.mapping().clone();
+    let last_backing = prepared.import().unwrap().sources[0].mapping().clone();
     let original_id = last_backing.identity();
     let original_ptr = last_backing.bytes().as_ptr();
     let original_len = last_backing.bytes().len();
@@ -1013,4 +1105,1088 @@ fn bare_gguf_compiler_identity_normalizes_only_source_line_endings() {
     assert_eq!(digest(b"\n\n"), digest(b"\r\n\r\n"));
     assert_ne!(digest(b"one\rtwo"), digest(b"one\ntwo"));
     assert_ne!(digest(b"one\ntwo"), digest(b"one\nthree"));
+}
+
+#[test]
+fn paired_gguf_factory_components_retain_both_original_mappings_until_last_backing_drop() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("decoder");
+    let clip = root.path().join("vision");
+    std::fs::write(&path, oracle::Fixture::new(4, vec![4, 4]).bare_container()).unwrap();
+    std::fs::write(
+        &clip,
+        include_bytes!("../../../onnx-genai-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
+    )
+    .unwrap();
+    let provider: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
+    let mut policy = config();
+    policy.mmproj = Some(crate::GgufSourceSelection::Discover(clip.clone()));
+    let prepared = Engine::prepare_model_source(
+        &path,
+        &policy,
+        Some(provider.clone()),
+        ModelLoadControl::uncancelled(),
+    )
+    .unwrap();
+    let original = prepared.import().unwrap();
+    let workflow = original
+        .paired_workflow
+        .as_ref()
+        .expect("paired workflow must be sealed at prepare completion");
+    assert_eq!(workflow.hosted_decoder().unwrap(), "decoder");
+    assert!(
+        onnx_genai_metadata::classify_workflow(&workflow.directory.spec.workflow)
+            .contracted_single_decoder()
+            .is_none(),
+        "a real auxiliary graph does not become a single-decoder shortcut"
+    );
+    assert!(
+        workflow.directory.model_paths.is_empty(),
+        "actual Graph declarations must not invent ONNX paths"
+    );
+    assert!(matches!(
+        workflow.directory.spec.workflow.components["decoder"].implementation,
+        onnx_genai_metadata::ComponentImplementation::Graph
+    ));
+    let decoder_inputs = original
+        .graph
+        .inputs
+        .iter()
+        .map(|&id| original.graph.value(id).name.as_deref().unwrap())
+        .collect::<Vec<_>>();
+    assert!(decoder_inputs.contains(&"inputs_embeds"));
+    assert!(!decoder_inputs.contains(&"input_ids"));
+    let embedding = &workflow.graphs["embedding"].graph;
+    assert!(
+        embedding
+            .inputs
+            .iter()
+            .any(|&id| embedding.value(id).name.as_deref() == Some("token_ids"))
+    );
+    let decoder = original.sources[0].mapping().clone();
+    let vision = original
+        .companion_sources
+        .first()
+        .unwrap()
+        .mapping()
+        .clone();
+    assert_ne!(decoder.identity(), vision.identity());
+    assert!(Arc::ptr_eq(
+        decoder.admission().unwrap(),
+        vision.admission().unwrap()
+    ));
+    let admission = Arc::downgrade(decoder.admission().unwrap());
+    std::fs::remove_file(&clip).unwrap();
+    assert!(
+        !clip.exists(),
+        "workers must use the already admitted vision mapping"
+    );
+    let mut primary = Engine::from_prepared_with_memory_authority_provider(
+        prepared.clone(),
+        policy.clone(),
+        provider.clone(),
+    )
+    .unwrap();
+    let factory = primary
+        .native_cpu_worker_factory(path, policy, provider.clone())
+        .unwrap();
+    let mut worker = factory.build_worker().unwrap();
+    for engine in [&mut primary, &mut worker] {
+        let core = engine
+            .native_session
+            .as_ref()
+            .expect("prepared composite owns its actual Native decoder core");
+        let mappings = core
+            .inference_session()
+            .initializer_store()
+            .retained_external_mappings()
+            .collect::<Vec<_>>();
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings[0].identity(), decoder.identity());
+        assert_eq!(mappings[0].bytes().as_ptr(), decoder.bytes().as_ptr());
+        let mut seen = std::collections::BTreeSet::new();
+        engine
+            .workflow
+            .inspect_native_component_sessions(&mut |name, session| {
+                seen.insert(name.to_owned());
+                let mappings = session
+                    .initializer_store()
+                    .retained_external_mappings()
+                    .collect::<Vec<_>>();
+                if name == "empty_features" {
+                    assert!(mappings.is_empty());
+                    return;
+                }
+                let expected = if name == "vision" {
+                    &vision
+                } else {
+                    assert_eq!(name, "embedding");
+                    &decoder
+                };
+                assert_eq!(
+                    mappings.len(),
+                    1,
+                    "no source was independently mapped for component {name}"
+                );
+                assert_eq!(mappings[0].identity(), expected.identity());
+                assert_eq!(mappings[0].bytes().as_ptr(), expected.bytes().as_ptr());
+                let mut actual_external = 0;
+                for value in session.initializer_store().weights.values() {
+                    if let Some((identity, offset, len)) =
+                        session.initializer_store().external_mmap_provenance(value)
+                    {
+                        actual_external += 1;
+                        assert_eq!(identity, expected.identity());
+                        assert!(offset.checked_add(len).unwrap() <= expected.bytes().len());
+                    }
+                }
+                assert!(
+                    actual_external > 0,
+                    "actual original initializers must bind the component's admitted backing"
+                );
+            });
+        assert_eq!(
+            seen,
+            std::collections::BTreeSet::from([
+                "embedding".into(),
+                "vision".into(),
+                "empty_features".into()
+            ])
+        );
+    }
+    drop(prepared);
+    drop(factory);
+    let image =
+        include_bytes!("../../../onnx-genai-preprocess/tests/fixtures/clip_pillow/wide_odd.png");
+    let options = crate::GenerateOptions {
+        max_new_tokens: 2,
+        greedy: true,
+        stop_on_eos: false,
+        top_logprobs: Some(7),
+        ..Default::default()
+    };
+    let other_image =
+        include_bytes!("../../../onnx-genai-preprocess/tests/fixtures/clip_pillow/tall_odd.png");
+    let mut expected = None;
+    for engine in [&mut primary, &mut worker] {
+        let before = engine.native_session.as_ref().unwrap().current_len();
+        let forwards = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&forwards);
+        let control = crate::pipeline::GenerationControl::new().with_checkpoint(move |boundary| {
+            if boundary == crate::pipeline::GenerationBoundary::AfterDecoderForward {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("injected paired failure after actual Native forward");
+            }
+            Ok(())
+        });
+        let request = engine
+            .image_request("a ", " b", image, options.clone())
+            .unwrap()
+            .with_generation_control(control);
+        let error = engine
+            .generate_with_pipeline_request(request)
+            .expect_err("real decoder failure must abort the paired request");
+        assert!(
+            format!("{error:#}").contains("injected paired failure after actual Native forward")
+        );
+        assert_eq!(forwards.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            engine.native_session.as_ref().unwrap().current_len(),
+            before,
+            "failed paired generation must restore original decoder cursor"
+        );
+        let request = engine
+            .image_request("a ", " b", image, options.clone())
+            .unwrap();
+        let text_positions = match &request.request.prompt {
+            crate::GeneratePrompt::TokenIds(ids) => ids.len(),
+            _ => panic!("image_request retains actual text token IDs"),
+        };
+        let feature_positions = engine
+            ._prepared_model
+            .as_ref()
+            .unwrap()
+            .image_input_contract()
+            .unwrap()
+            .feature_positions;
+        let result = engine.generate_with_pipeline_request(request).unwrap();
+        assert_eq!(result.token_ids.len(), 2);
+        let physical = engine.native_session.as_ref().unwrap().current_len();
+        assert_eq!(
+            physical,
+            text_positions + feature_positions + 1,
+            "prefill includes real media positions and cached decode advances once; the final selected token is not evaluated yet"
+        );
+        assert!(physical > text_positions + 1);
+        let control = crate::pipeline::GenerationControl::new().with_checkpoint(|boundary| {
+            if boundary == crate::pipeline::GenerationBoundary::AfterDecoderForward {
+                anyhow::bail!("injected replacement-image forward failure");
+            }
+            Ok(())
+        });
+        let request = engine
+            .image_request("a ", " b", other_image, options.clone())
+            .unwrap()
+            .with_generation_control(control);
+        let error = engine
+            .generate_with_pipeline_request(request)
+            .expect_err("replacement image must roll back its actual expanded baseline");
+        assert!(format!("{error:#}").contains("injected replacement-image forward failure"));
+        assert_eq!(
+            engine.native_session.as_ref().unwrap().current_len(),
+            physical,
+            "cold replacement restores actual expanded cursor without pretending media are token IDs"
+        );
+        let retry = engine
+            .image_request("a ", " b", image, options.clone())
+            .unwrap();
+        assert_eq!(
+            engine
+                .generate_with_pipeline_request(retry)
+                .unwrap()
+                .token_ids,
+            result.token_ids
+        );
+        let first_probabilities = result
+            .logprobs
+            .as_ref()
+            .unwrap()
+            .first()
+            .unwrap()
+            .top()
+            .iter()
+            .collect::<Vec<_>>();
+        assert!(
+            first_probabilities
+                .iter()
+                .all(|(_, probability)| probability.is_finite())
+        );
+        let second = engine
+            .image_request("a ", " b", other_image, options.clone())
+            .unwrap();
+        let second = engine.generate_with_pipeline_request(second).unwrap();
+        let second_probabilities = second
+            .logprobs
+            .as_ref()
+            .unwrap()
+            .first()
+            .unwrap()
+            .top()
+            .iter()
+            .collect::<Vec<_>>();
+        assert!(
+            second_probabilities
+                .iter()
+                .all(|(_, probability)| probability.is_finite())
+        );
+        assert_ne!(
+            first_probabilities, second_probabilities,
+            "same text with different actual images must evaluate fresh producer inputs, never reuse a text-ID KV prefix"
+        );
+        assert_eq!(
+            engine.native_session.as_ref().unwrap().current_len(),
+            physical
+        );
+        assert_eq!(
+            second.timings.as_ref().unwrap().prompt_tokens,
+            text_positions + feature_positions,
+            "execution prompt usage counts real physical positions without fabricating text IDs"
+        );
+        if let Some(tokens) = &expected {
+            assert_eq!(&result.token_ids, tokens);
+        } else {
+            expected = Some(result.token_ids);
+        }
+        assert!(
+            engine.workflow.native_component_run_count().unwrap() > 0,
+            "the image request must run real auxiliary graphs beside its decoder core"
+        );
+    }
+    drop(primary);
+    drop(worker);
+    drop(provider);
+    assert!(admission.upgrade().is_some());
+    drop(decoder);
+    assert!(
+        admission.upgrade().is_some(),
+        "vision's actual backing still owns the common admission domain"
+    );
+    drop(vision);
+    assert!(
+        admission.upgrade().is_none(),
+        "final original mapping releases the admission owner, without a source/store cycle"
+    );
+}
+
+#[test]
+fn bare_gguf_prepared_metadata_declares_real_graph_without_fake_file_weights() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original-no-extension");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
+    )
+    .unwrap();
+    let prepared =
+        Engine::prepare_model_source(&path, &config(), None, ModelLoadControl::uncancelled())
+            .unwrap();
+    let metadata = prepared.inference_metadata().unwrap();
+    assert_eq!(metadata.schema_version.as_deref(), Some("v1.26"));
+    let workflow = &metadata.pipeline.as_ref().unwrap().workflow;
+    assert_eq!(
+        workflow.components[onnx_genai_metadata::decoder_workflow::DECODER_COMPONENT]
+            .implementation,
+        onnx_genai_metadata::ComponentImplementation::Graph
+    );
+    assert!(workflow.components.values().all(|component| !matches!(
+        component.implementation,
+        onnx_genai_metadata::ComponentImplementation::Onnx { .. }
+    )));
+    assert!(
+        metadata.graph_weights.is_empty(),
+        "actual admitted source is not a relative graph_weights artifact"
+    );
+    let engine = Engine::from_prepared(prepared, config()).unwrap();
+    assert!(engine.metadata().graph_weights.is_empty());
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        1,
+        "metadata construction must not materialize the fake artifact"
+    );
+}
+
+#[test]
+fn paired_native_context_uses_model_authority_and_real_media_positions_at_length_boundary()
+-> anyhow::Result<()> {
+    let image =
+        include_bytes!("../../../onnx-genai-preprocess/tests/fixtures/clip_pillow/wide_odd.png");
+    let other_image =
+        include_bytes!("../../../onnx-genai-preprocess/tests/fixtures/clip_pillow/tall_odd.png");
+    for model_max in [7_u32, 32] {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("decoder");
+        let clip = root.path().join("vision");
+        std::fs::write(
+            &path,
+            oracle::Fixture::new(4, vec![4, 4]).bare_container_with_context(model_max),
+        )?;
+        std::fs::write(
+            &clip,
+            include_bytes!("../../../onnx-genai-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
+        )?;
+        let mut policy = config();
+        policy.mmproj = Some(crate::GgufSourceSelection::Discover(clip));
+        let prepared =
+            Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
+        assert_eq!(
+            prepared.image_input_contract().unwrap().feature_positions,
+            4
+        );
+        let mut engine = Engine::from_prepared(prepared, policy)?;
+        let options = crate::GenerateOptions {
+            max_context: Some(8),
+            max_new_tokens: 3,
+            greedy: true,
+            stop_on_eos: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            engine.effective_max_context(&options),
+            Some(usize::try_from(model_max)?)
+        );
+        if model_max == 7 {
+            let before = engine.workflow.native_component_run_count();
+            let error = match engine.image_request("a c ", " b", image, options.clone()) {
+                Ok(_) => anyhow::bail!(
+                    "physical prompt filling model context must reject before execution"
+                ),
+                Err(error) => error,
+            };
+            assert!(format!("{error:#}").contains("leaving no generation room"));
+            assert_eq!(engine.workflow.native_component_run_count(), before);
+            assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 0);
+            let first = engine.image_request("a ", " b", image, options.clone())?;
+            let first = engine.generate_with_pipeline_request(first)?;
+            assert_eq!(first.token_ids.len(), 1);
+            assert_eq!(first.finish_reason, crate::FinishReason::Length);
+            assert_eq!(first.timings.as_ref().unwrap().prompt_tokens, 6);
+            assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 6);
+            let baseline = engine.native_session.as_mut().unwrap().snapshot_past()?;
+            let control = crate::pipeline::GenerationControl::new().with_checkpoint(|boundary| {
+                if boundary == crate::pipeline::GenerationBoundary::AfterDecoderForward {
+                    anyhow::bail!("cancel bounded replacement image after real forward");
+                }
+                Ok(())
+            });
+            let request = engine
+                .image_request("a ", " b", other_image, options.clone())?
+                .with_generation_control(control);
+            let error = engine
+                .generate_with_pipeline_request(request)
+                .expect_err("cancel must abort the new image turn");
+            assert!(format!("{error:#}").contains("cancel bounded replacement image"));
+            let actual = engine.native_session.as_mut().unwrap().snapshot_past()?;
+            assert_eq!(actual.len(), baseline.len());
+            assert_eq!(actual.host_contents(), baseline.host_contents());
+            assert_eq!(actual.cpu_kv_snapshot(), baseline.cpu_kv_snapshot());
+            assert_eq!(actual.semantic_contents(), baseline.semantic_contents());
+            let retry = engine.image_request("a ", " b", image, options.clone())?;
+            let retry = engine.generate_with_pipeline_request(retry)?;
+            assert_eq!(retry.token_ids, first.token_ids);
+            assert_eq!(retry.finish_reason, crate::FinishReason::Length);
+            assert_eq!(retry.prefix_cache_hit_len, 0);
+        } else {
+            // Ten physical positions exceed fallback8, but metadata32 is the
+            // authoritative context exactly as it is for ordinary text requests.
+            let request = engine.image_request("a a a a a ", " b", image, options)?;
+            let result = engine.generate_with_pipeline_request(request)?;
+            assert_eq!(result.token_ids.len(), 3);
+            assert_eq!(result.timings.as_ref().unwrap().prompt_tokens, 10);
+            assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 12);
+            assert_eq!(result.prefix_cache_hit_len, 0);
+        }
+        assert_eq!(
+            std::fs::read_dir(root.path())?.count(),
+            2,
+            "direct graph load must not materialize ONNX/cache artifacts"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn paired_host_admits_full_preprocessing_but_bare_core_still_refuses_its_extension() {
+    let root = tempfile::tempdir().unwrap();
+    let decoder = root.path().join("decoder");
+    let vision = root.path().join("vision");
+    std::fs::write(
+        &decoder,
+        oracle::Fixture::new(4, vec![4, 4]).bare_container(),
+    )
+    .unwrap();
+    std::fs::write(
+        &vision,
+        include_bytes!("../../../onnx-genai-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
+    )
+    .unwrap();
+    let mut policy = config();
+    policy.mmproj = Some(crate::GgufSourceSelection::Discover(vision));
+    let prepared =
+        Engine::prepare_model_source(&decoder, &policy, None, ModelLoadControl::uncancelled())
+            .unwrap();
+    let imported = prepared.import().unwrap();
+    let product = imported.paired_workflow.as_ref().unwrap();
+    let public_facts = || {
+        let pipeline = imported.metadata.pipeline.as_ref().unwrap();
+        (
+            pipeline.workflow.clone(),
+            pipeline.additional_workflows.clone(),
+            imported.metadata.preprocessing.clone(),
+            imported.metadata.schema_version.clone(),
+        )
+    };
+    let before = public_facts();
+    let bare = super::super::load::admit_inference_metadata(&imported.metadata).unwrap_err();
+    assert!(format!("{bare:#}").contains("onnx-genai.image-preprocess@2"));
+    let projected = product.admit_hosted_decoder_io().unwrap();
+    assert_eq!(&projected, imported.metadata.decoder_io().unwrap());
+    assert_eq!(
+        public_facts(),
+        before,
+        "projection must not erase declared workflow, named programs, preprocessing or schema facts"
+    );
+    fn candidate(
+        original: &crate::pipeline::PreparedWorkflow,
+        directory: onnx_genai_ort::PipelineModelDirectory,
+    ) -> crate::pipeline::PreparedWorkflow {
+        crate::pipeline::PreparedWorkflow {
+            directory,
+            graphs: original
+                .graphs
+                .iter()
+                .map(|(key, model)| {
+                    (
+                        key.clone(),
+                        crate::pipeline::NativeComponentGraph {
+                            graph: model.graph.clone(),
+                            weights: model.weights.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            tokenizer: original.tokenizer.clone(),
+            mapping: original.mapping.clone(),
+            source_bytes: original.source_bytes,
+        }
+    }
+    let mut unsupported = product.directory.clone();
+    let declaration = unsupported
+        .spec
+        .workflow
+        .components
+        .get_mut("image_preprocess")
+        .unwrap();
+    let onnx_genai_metadata::ComponentImplementation::Adapter { version, .. } =
+        &mut declaration.implementation
+    else {
+        panic!("actual preprocessing adapter")
+    };
+    *version = "999".into();
+    assert!(
+        declaration.contract.is_none(),
+        "image adapter ABI/version is declared by its implementation"
+    );
+    unsupported.metadata.as_mut().unwrap().pipeline = Some(unsupported.spec.clone());
+    let Err(error) = candidate(product, unsupported).admit_hosted_decoder_io() else {
+        panic!("unregistered auxiliary semantic extension cannot be skipped by core projection");
+    };
+    assert!(format!("{error:#}").contains("999"), "{error:#}");
+    let mut missing = product.directory.clone();
+    missing.preprocessing = None;
+    missing.metadata.as_mut().unwrap().preprocessing = None;
+    assert!(
+        candidate(product, missing)
+            .admit_hosted_decoder_io()
+            .is_err(),
+        "required image program must be really admitted"
+    );
+    assert!(
+        product.admit_hosted_decoder_io().is_ok(),
+        "bad candidate must not poison original prepared source"
+    );
+}
+
+#[test]
+fn paired_native_auxiliary_graphs_execute_generically_without_extra_logical_decoder_steps() {
+    let root = tempfile::tempdir().unwrap();
+    let decoder = root.path().join("decoder");
+    let vision = root.path().join("vision");
+    std::fs::write(
+        &decoder,
+        oracle::Fixture::new(4, vec![4, 4]).bare_container(),
+    )
+    .unwrap();
+    std::fs::write(
+        &vision,
+        include_bytes!("../../../onnx-genai-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf"),
+    )
+    .unwrap();
+    let mut policy = config();
+    policy.mmproj = Some(crate::GgufSourceSelection::Discover(vision));
+    let mut engine = Engine::from_dir(&decoder, policy).unwrap();
+    let before = engine.workflow.native_component_run_count().unwrap();
+    let image =
+        include_bytes!("../../../onnx-genai-preprocess/tests/fixtures/clip_pillow/wide_odd.png");
+    let request = engine
+        .image_request(
+            "a ",
+            " b",
+            image,
+            crate::GenerateOptions {
+                max_new_tokens: 2,
+                greedy: true,
+                stop_on_eos: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let result = engine.generate_with_pipeline_request(request).unwrap();
+    assert_eq!(result.token_ids.len(), 2);
+    let contracts = engine.workflow.contract_executions();
+    assert_eq!(
+        contracts[onnx_genai_metadata::decoder_workflow::AUTOREGRESSIVE_DECODE_CONTRACT],
+        2
+    );
+    assert_eq!(
+        contracts[onnx_genai_metadata::decoder_workflow::TOKEN_POLICY_CONTRACT],
+        2
+    );
+    assert!(
+        engine.workflow.native_component_run_count().unwrap() > before + 2,
+        "vision/embedding are real Native component forwards in addition to the core"
+    );
+}
+
+#[allow(dead_code)] // Shared canonical fixture also includes split/wire controls.
+mod qwen4_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/qwen4exp_fixture.rs"
+    ));
+}
+
+#[test]
+fn qwen4_prepared_native_original_mapping_survives_front_doors_until_last_backing_drop() {
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("synthetic-qwen4-original.gguf");
+    std::fs::write(
+        &path,
+        qwen4_fixture::SyntheticQwen4Fixture::new().single_file(),
+    )
+    .unwrap();
+    let provider: Arc<dyn crate::MemoryAuthorityProvider> = SharedImportAuthority::new();
+    let mut policy = config();
+    policy.limits.disk_spill_limit = Some(ResourceLimit::Bytes(0));
+    let prepared = Engine::prepare_model_source(
+        &path,
+        &policy,
+        Some(provider.clone()),
+        ModelLoadControl::uncancelled(),
+    )
+    .unwrap();
+    let backing = prepared.import().unwrap().sources[0].mapping().clone();
+    let id = backing.identity();
+    let pointer = backing.bytes().as_ptr();
+    let length = backing.bytes().len();
+    let admission = Arc::downgrade(backing.admission().unwrap());
+    let mut first = Engine::from_prepared_with_memory_authority_provider(
+        prepared.clone(),
+        policy.clone(),
+        provider.clone(),
+    )
+    .unwrap();
+    let mut second = Engine::from_prepared_with_memory_authority_provider(
+        prepared.clone(),
+        policy,
+        provider.clone(),
+    )
+    .unwrap();
+    for engine in [&mut first, &mut second] {
+        let store = engine
+            .native_decode_session_mut()
+            .unwrap()
+            .inference_session()
+            .initializer_store();
+        let mappings = store.retained_external_mappings().collect::<Vec<_>>();
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings[0].identity(), id);
+        assert_eq!(mappings[0].bytes().as_ptr(), pointer);
+        assert_eq!(mappings[0].bytes().len(), length);
+        let mut original_weights = 0;
+        for weight in store.weights.values() {
+            if let Some((origin, offset, len)) = store.external_mmap_provenance(weight) {
+                original_weights += 1;
+                assert_eq!(origin, id);
+                assert!(offset.checked_add(len).unwrap() <= length);
+            }
+        }
+        assert!(original_weights > 0);
+    }
+    let expected = {
+        let rows = first
+            .native_decode_session_mut()
+            .unwrap()
+            .decode(&[0, 1, 3], 0)
+            .unwrap();
+        rows.iter().flatten().copied().collect::<Vec<_>>()
+    };
+    drop(prepared);
+    drop(first);
+    // No front-door source capability remains; actual bound initializers keep
+    // the original admitted map alive, including after the file is unlinked.
+    std::fs::remove_file(&path).unwrap();
+    let actual = {
+        let rows = second
+            .native_decode_session_mut()
+            .unwrap()
+            .decode(&[0, 1, 3], 0)
+            .unwrap();
+        rows.iter().flatten().copied().collect::<Vec<_>>()
+    };
+    near(
+        &actual,
+        &expected,
+        "remaining original-source owner executes hybrid decoder",
+    );
+    drop(second);
+    drop(provider);
+    assert!(admission.upgrade().is_some());
+    assert_eq!(backing.bytes().as_ptr(), pointer);
+    drop(backing);
+    assert!(
+        admission.upgrade().is_none(),
+        "actual last backing releases its admission owner"
+    );
+}
+
+#[test]
+fn split_gguf_metadata_only_zero_exact_and_discovered_engine_worker_use_original_maps() {
+    let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
+    let bytes = fixture.bare_split_containers();
+    let root = tempfile::tempdir().unwrap();
+    let paths = (0..3)
+        .map(|i| {
+            root.path()
+                .join(format!("decoder-{:05}-of-00003.gguf", i + 1))
+        })
+        .collect::<Vec<_>>();
+    for (path, bytes) in paths.iter().zip(&bytes) {
+        std::fs::write(path, bytes).unwrap()
+    }
+    let expected = fixture.reference(&[1, 3, 2], 1., 1);
+    let policy = config();
+    let exact = crate::GgufSourceSelection::exact(vec![
+        paths[2].clone(),
+        paths[0].clone(),
+        paths[1].clone(),
+    ])
+    .unwrap();
+    let prepared =
+        Engine::prepare_gguf_source(&exact, &policy, None, ModelLoadControl::uncancelled())
+            .unwrap();
+    assert_eq!(prepared.import().unwrap().sources.len(), 3);
+    assert!(
+        prepared.import().unwrap().sources[0]
+            .gguf_index()
+            .unwrap()
+            .tensors
+            .is_empty()
+    );
+    assert_eq!(
+        prepared.tokenizer().unwrap().encode("a c b").unwrap(),
+        [1, 3, 2]
+    );
+    let identities = prepared
+        .import()
+        .unwrap()
+        .sources
+        .iter()
+        .map(|s| s.mapping().identity())
+        .collect::<Vec<_>>();
+    // Canonical entry discovery can start at a weight shard; metadata remains no0.
+    let discovered =
+        Engine::prepare_model_source(&paths[1], &policy, None, ModelLoadControl::uncancelled())
+            .unwrap();
+    assert_eq!(
+        prepared.import().unwrap().identity,
+        discovered.import().unwrap().identity
+    );
+    drop(discovered);
+    for path in &paths {
+        std::fs::remove_file(path).unwrap()
+    }
+    let mut primary = Engine::from_prepared(prepared.clone(), policy.clone()).unwrap();
+    let mut worker = Engine::from_prepared(prepared.clone(), policy).unwrap();
+    drop(prepared);
+    for engine in [&mut primary, &mut worker] {
+        let actual = engine
+            .native_decode_session_mut()
+            .unwrap()
+            .decode(&[1, 3, 2], 0)
+            .unwrap();
+        near(
+            &actual.iter().flatten().copied().collect::<Vec<_>>(),
+            &expected["logits"],
+            "split original logits",
+        );
+        drop(actual);
+        cache_oracle(engine, &expected);
+        let mapped = engine
+            .native_session
+            .as_ref()
+            .unwrap()
+            .inference_session()
+            .initializer_store()
+            .retained_external_mappings()
+            .map(|m| m.identity())
+            .collect::<Vec<_>>();
+        assert_eq!(mapped.len(), 3);
+        for identity in &identities {
+            assert!(mapped.contains(identity))
+        }
+    }
+}
+#[test]
+fn split_gguf_discovery_missing_mismatch_cancel_and_exact_renamed_healthy_retry() {
+    let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
+    let bytes = fixture.bare_split_containers();
+    let root = tempfile::tempdir().unwrap();
+    let paths = (0..3)
+        .map(|i| {
+            root.path()
+                .join(format!("model-{:05}-of-00003.gguf", i + 1))
+        })
+        .collect::<Vec<_>>();
+    std::fs::write(&paths[0], &bytes[0]).unwrap();
+    assert!(
+        Engine::prepare_model_source(&paths[0], &config(), None, ModelLoadControl::uncancelled())
+            .is_err()
+    );
+    for i in 1..3 {
+        std::fs::write(&paths[i], &bytes[i]).unwrap()
+    }
+    std::fs::write(&paths[1], &bytes[2]).unwrap();
+    std::fs::write(&paths[2], &bytes[1]).unwrap();
+    let error =
+        Engine::prepare_model_source(&paths[0], &config(), None, ModelLoadControl::uncancelled())
+            .err()
+            .unwrap();
+    assert!(format!("{error:#}").contains("canonical filename"));
+    std::fs::write(&paths[1], &bytes[1]).unwrap();
+    std::fs::write(&paths[2], &bytes[2]).unwrap();
+    let control = ModelLoadControl::uncancelled();
+    control.cancel();
+    assert!(Engine::prepare_model_source(&paths[0], &config(), None, control).is_err());
+    let mut renamed = Vec::new();
+    for (i, path) in paths.iter().enumerate() {
+        let next = root.path().join(format!("member{i}"));
+        std::fs::rename(path, &next).unwrap();
+        renamed.push(next)
+    }
+    assert!(
+        Engine::prepare_model_source(
+            &renamed[0],
+            &config(),
+            None,
+            ModelLoadControl::uncancelled()
+        )
+        .is_err()
+    );
+    let selection = crate::GgufSourceSelection::exact(renamed).unwrap();
+    let prepared =
+        Engine::prepare_gguf_source(&selection, &config(), None, ModelLoadControl::uncancelled())
+            .unwrap();
+    Engine::from_prepared(prepared, config()).unwrap();
+}
+
+// Test-only physical split writer: preserve original wire types, dimensions,
+// payload bytes and metadata. No decode, cast or numeric reference.
+fn split_existing_fixture(original: &[u8]) -> [Vec<u8>; 3] {
+    use onnx_runtime_loader::GgufMetadataValue as V;
+    fn value(v: V<'_>) -> Vec<u8> {
+        match v {
+            V::Uint8(n) => n.to_le_bytes().to_vec(),
+            V::Int8(n) => n.to_le_bytes().to_vec(),
+            V::Uint16(n) => n.to_le_bytes().to_vec(),
+            V::Int16(n) => n.to_le_bytes().to_vec(),
+            V::Uint32(n) => n.to_le_bytes().to_vec(),
+            V::Int32(n) => n.to_le_bytes().to_vec(),
+            V::Uint64(n) => n.to_le_bytes().to_vec(),
+            V::Int64(n) => n.to_le_bytes().to_vec(),
+            V::Float32(n) => n.to_le_bytes().to_vec(),
+            V::Float64(n) => n.to_le_bytes().to_vec(),
+            V::Bool(n) => vec![u8::from(n)],
+            V::String(s) => split_wire::string(s),
+            V::Array(a) => {
+                let mut bytes = a.element_type().wire_type().to_le_bytes().to_vec();
+                bytes.extend((a.len() as u64).to_le_bytes());
+                for item in a.iter() {
+                    bytes.extend(value(item.unwrap()))
+                }
+                bytes
+            }
+        }
+    }
+    let views = onnx_runtime_loader::gguf_views(original).unwrap();
+    let index = onnx_runtime_loader::gguf_index(original, original.len() as u64).unwrap();
+    // Canonical metadata parsing supplies validated exact scalar/array lengths.
+    // Only tensor descriptor wire codes must be retained separately: dtype or
+    // packed-format inference must not replace the actual original GGML code.
+    assert_eq!(
+        u64::from_le_bytes(original[16..24].try_into().unwrap()) as usize,
+        views.metadata.len()
+    );
+    let mut cursor = 24
+        + views
+            .metadata
+            .iter()
+            .map(|(key, fact)| 8 + key.len() + 4 + value(*fact).len())
+            .sum::<usize>();
+    fn read<const N: usize>(bytes: &[u8], cursor: &mut usize) -> [u8; N] {
+        let end = cursor.checked_add(N).unwrap();
+        let data = bytes.get(*cursor..end).unwrap().try_into().unwrap();
+        *cursor = end;
+        data
+    }
+    let mut tensors = Vec::with_capacity(index.tensors.len());
+    for _ in 0..index.tensors.len() {
+        let length = usize::try_from(u64::from_le_bytes(read(original, &mut cursor))).unwrap();
+        let end = cursor.checked_add(length).unwrap();
+        let name = std::str::from_utf8(&original[cursor..end])
+            .unwrap()
+            .to_owned();
+        cursor = end;
+        let rank = u32::from_le_bytes(read(original, &mut cursor));
+        let mut shape = (0..rank)
+            .map(|_| u64::from_le_bytes(read(original, &mut cursor)))
+            .collect::<Vec<_>>();
+        shape.reverse(); // Canonical fixture writer accepts row-major dimensions.
+        let code = u32::from_le_bytes(read(original, &mut cursor));
+        let _original_relative_offset = u64::from_le_bytes(read(original, &mut cursor));
+        let descriptor = &index.tensors[&name];
+        let storage = &descriptor.storage;
+        let bytes = original[storage.offset..storage.offset + storage.bytes].to_vec();
+        assert_eq!(
+            bytes, views.tensors[&name].data,
+            "original payload byte authority"
+        );
+        tensors.push((name, code, shape, bytes));
+    }
+    let split = |n: u16| {
+        vec![
+            ("split.no".into(), 2, n.to_le_bytes().to_vec()),
+            ("split.count".into(), 2, 3u16.to_le_bytes().to_vec()),
+            (
+                "split.tensors.count".into(),
+                5,
+                (tensors.len() as i32).to_le_bytes().to_vec(),
+            ),
+        ]
+    };
+    let mut facts = views
+        .metadata
+        .into_iter()
+        .map(|(key, v)| (key.into(), v.wire_type(), value(v)))
+        .collect::<Vec<_>>();
+    facts.extend(split(0));
+    let middle = tensors.len() / 2;
+    let members = [
+        split_wire::container(&facts, &[]),
+        split_wire::container(&split(1), &tensors[..middle]),
+        split_wire::container(&split(2), &tensors[middle..]),
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    for bytes in &members {
+        let split_views = onnx_runtime_loader::gguf_views(bytes).unwrap();
+        let split_index = onnx_runtime_loader::gguf_index(bytes, bytes.len() as u64).unwrap();
+        for (name, tensor) in split_views.tensors {
+            assert!(
+                seen.insert(name.clone()),
+                "one original tensor belongs to one shard"
+            );
+            let source = &views.tensors[&name];
+            assert_eq!(tensor.dtype, source.dtype, "original dtype {name}");
+            assert_eq!(tensor.shape, source.shape, "original physical shape {name}");
+            assert_eq!(
+                tensor.packed_format, source.packed_format,
+                "original packed encoding {name}"
+            );
+            assert_eq!(tensor.data, source.data, "original raw payload {name}");
+            assert_eq!(
+                split_index.tensors[&name].decoded_shape, index.tensors[&name].decoded_shape,
+                "original logical shape {name}"
+            );
+        }
+    }
+    assert_eq!(seen.len(), index.tensors.len());
+    members
+}
+#[test]
+fn paired_split_decoder_and_companion_are_separate_original_groups_and_image_path_matches_unsplit()
+{
+    let root = tempfile::tempdir().unwrap();
+    let decoder = oracle::Fixture::new(4, vec![4, 4]).bare_container();
+    let vision =
+        include_bytes!("../../../onnx-genai-mobius/tests/fixtures/clip_mlp_legacy_f32.gguf");
+    let decoder_file = root.path().join("decoder");
+    let vision_file = root.path().join("vision");
+    std::fs::write(&decoder_file, &decoder).unwrap();
+    std::fs::write(&vision_file, vision).unwrap();
+    let mut plain_config = config();
+    plain_config.mmproj = Some(crate::GgufSourceSelection::Discover(vision_file));
+    let mut plain = Engine::from_dir(&decoder_file, plain_config).unwrap();
+    let mut roles = Vec::new();
+    for (label, original) in [
+        ("decoder", decoder.as_slice()),
+        ("vision", vision.as_slice()),
+    ] {
+        let bytes = split_existing_fixture(original);
+        let paths = (0..3)
+            .map(|i| {
+                root.path()
+                    .join(format!("{label}-{:05}-of-00003.gguf", i + 1))
+            })
+            .collect::<Vec<_>>();
+        for (path, bytes) in paths.iter().zip(bytes) {
+            std::fs::write(path, bytes).unwrap()
+        }
+        roles.push(paths)
+    }
+    let mut policy = config();
+    policy.mmproj = Some(crate::GgufSourceSelection::exact(roles[1].clone()).unwrap());
+    let selected = crate::GgufSourceSelection::exact(roles[0].clone()).unwrap();
+    let prepared =
+        Engine::prepare_gguf_source(&selected, &policy, None, ModelLoadControl::uncancelled())
+            .unwrap();
+    assert_eq!(prepared.import().unwrap().sources.len(), 3);
+    assert_eq!(prepared.import().unwrap().companion_sources.len(), 3);
+    let ids = prepared
+        .import()
+        .unwrap()
+        .sources
+        .iter()
+        .chain(prepared.import().unwrap().companion_sources.iter())
+        .map(|s| s.mapping().identity())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids.len(), 6);
+    for path in roles.iter().flatten() {
+        std::fs::remove_file(path).unwrap()
+    }
+    let decoder_ids = prepared
+        .import()
+        .unwrap()
+        .sources
+        .iter()
+        .map(|source| source.mapping().identity())
+        .collect::<std::collections::BTreeSet<_>>();
+    let companion_ids = prepared
+        .import()
+        .unwrap()
+        .companion_sources
+        .iter()
+        .map(|source| source.mapping().identity())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut split = Engine::from_prepared(prepared, policy).unwrap();
+    let core_ids = split
+        .native_session
+        .as_ref()
+        .unwrap()
+        .inference_session()
+        .initializer_store()
+        .retained_external_mappings()
+        .map(|mapping| mapping.identity())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(core_ids, decoder_ids);
+    split
+        .workflow
+        .inspect_native_component_sessions(&mut |name, session| {
+            let actual = session
+                .initializer_store()
+                .retained_external_mappings()
+                .map(|mapping| mapping.identity())
+                .collect::<std::collections::BTreeSet<_>>();
+            match name {
+                "vision" => assert_eq!(actual, companion_ids),
+                "embedding" => assert_eq!(actual, decoder_ids),
+                "empty_features" => assert!(actual.is_empty()),
+                _ => panic!("unexpected component {name}"),
+            }
+        });
+    let image =
+        include_bytes!("../../../onnx-genai-preprocess/tests/fixtures/clip_pillow/wide_odd.png");
+    let options = crate::GenerateOptions {
+        max_new_tokens: 2,
+        greedy: true,
+        stop_on_eos: false,
+        ..Default::default()
+    };
+    let plain_request = plain
+        .image_request("a ", " b", image, options.clone())
+        .unwrap();
+    let expected = plain.generate_with_pipeline_request(plain_request).unwrap();
+    let split_request = split.image_request("a ", " b", image, options).unwrap();
+    let actual = split.generate_with_pipeline_request(split_request).unwrap();
+    assert_eq!(actual.token_ids, expected.token_ids);
+    assert_eq!(actual.finish_reason, expected.finish_reason);
+    assert_eq!(
+        split.native_session.as_ref().unwrap().current_len(),
+        plain.native_session.as_ref().unwrap().current_len()
+    );
+}
+
+mod split_wire {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../onnx-genai-mobius/tests/support/build_gguf_lora.rs"
+    ));
 }

@@ -260,7 +260,9 @@ fn rebuilding_each_package_reproduces_its_abi() {
 
         let rebuilt = decoder_workflow(
             &abi,
-            "model.onnx",
+            onnx_genai_metadata::ComponentImplementation::Onnx {
+                artifact: "model.onnx".into(),
+            },
             &DecoderFacts {
                 max_sequence_length: None,
                 port_contracts,
@@ -283,6 +285,7 @@ fn rebuilding_each_package_reproduces_its_abi() {
             rebuilt_metadata.package = metadata.package.clone();
         }
         rebuilt_metadata.pipeline = Some(onnx_genai_metadata::schema::PipelineSpec {
+            additional_workflows: Default::default(),
             workflow: reemitted,
         });
         onnx_genai_metadata::validation::validate_metadata(&rebuilt_metadata).unwrap_or_else(
@@ -373,7 +376,9 @@ fn rebuilding_preserves_each_state_groups_alias_contract() {
 
     let rebuilt = decoder_workflow(
         &abi,
-        "model.onnx",
+        onnx_genai_metadata::ComponentImplementation::Onnx {
+            artifact: "model.onnx".into(),
+        },
         &DecoderFacts {
             max_sequence_length: None,
             port_contracts,

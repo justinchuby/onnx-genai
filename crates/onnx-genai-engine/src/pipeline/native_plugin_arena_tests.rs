@@ -51,8 +51,10 @@ fn component_loader_keeps_plugin_arenas_across_real_warm_invocations() -> anyhow
         }),
     };
     let mut components = NativeComponentSet::load(
-        &BTreeMap::from([("projection".into(), path)]),
-        &crate::keyed_weights::GraphWeightFiles::default(),
+        crate::pipeline::native_component::NativeComponentSources::Files {
+            models: &BTreeMap::from([("projection".into(), path)]),
+            weights: &crate::keyed_weights::GraphWeightFiles::default(),
+        },
         &device,
         governor.managed_cpu_memory_resources(Default::default())?,
         Some(governor.mapping_admission()),

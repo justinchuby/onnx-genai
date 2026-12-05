@@ -75,8 +75,12 @@ mod ids;
 mod import_policy;
 mod load;
 pub use import_policy::{GgufImportPolicy, ImportedKvStorage};
+#[cfg(feature = "native-backend")]
+mod gguf_sources;
+#[cfg(feature = "native-backend")]
+mod prepared_image;
 pub(crate) mod prepared_import;
-pub use prepared_import::PreparedModel;
+pub use prepared_import::{ImageInputContract, PreparedModel};
 pub(crate) mod memory_plan;
 mod memory_strategy;
 mod metadata;

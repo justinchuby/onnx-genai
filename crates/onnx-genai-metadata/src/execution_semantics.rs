@@ -65,7 +65,7 @@ pub fn auxiliary_compute_contract(
     }
     if !matches!(
         component.implementation,
-        ComponentImplementation::Onnx { .. }
+        ComponentImplementation::Onnx { .. } | ComponentImplementation::Graph
     ) {
         return Err(fail("requires an actual ONNX implementation"));
     }

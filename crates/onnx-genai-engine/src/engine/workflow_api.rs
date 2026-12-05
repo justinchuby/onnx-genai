@@ -361,6 +361,12 @@ impl Engine {
         mut on_admitted: Option<&mut dyn FnMut()>,
         callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
+        #[cfg(feature = "native-backend")]
+        let mut request = request;
+        #[cfg(feature = "native-backend")]
+        if let Some(prepared) = &self._prepared_model {
+            prepared.admit_image_request(&mut request)?;
+        }
         self.require_workflow_execution_admitted()?;
         self.validate_adapter_request(&request.request.options)?;
         self.admit_stateful_ngram_request(&request.request.options)?;
@@ -386,6 +392,16 @@ impl Engine {
             return self.with_native_request_inputs(&values, |engine| {
                 engine.generate_with_pipeline_tool_policy_callbacks(request, on_admitted, callback)
             });
+        }
+        #[cfg(feature = "native-backend")]
+        if self.native_session.is_some()
+            && self
+                ._prepared_model
+                .as_ref()
+                .and_then(|model| model.import())
+                .is_some_and(|imported| imported.paired_workflow.is_some())
+        {
+            return self.generate_native_pipeline_with_callbacks(request, on_admitted, callback);
         }
         let prompt_only = request.inputs.is_empty() && request.component_overrides.is_empty();
         if prompt_only && self.holds_decode_core() {
@@ -616,6 +632,10 @@ impl Engine {
         &self,
         mut request: PipelineGenerateRequest,
     ) -> anyhow::Result<PipelineGenerateRequest> {
+        #[cfg(feature = "native-backend")]
+        if let Some(prepared) = &self._prepared_model {
+            prepared.admit_image_request(&mut request)?;
+        }
         self.apply_eos_defaults(&mut request.request.options)?;
         Ok(request)
     }
@@ -1185,5 +1205,22 @@ mod audio_kv_detector_tests {
             ),
             id("hello")
         );
+    }
+}
+
+impl Engine {
+    pub(crate) fn run_decision_program_outputs(
+        &mut self,
+        contract: &onnx_genai_metadata::decision::DecisionContract,
+        request: PipelineGenerateRequest,
+    ) -> anyhow::Result<PipelineOutputs> {
+        let Some(name) = contract.workflow() else {
+            return self.run_pipeline_outputs(request);
+        };
+        self.reject_candidate_tree_raw_workflow_api("decision named workflow")?;
+        self.reject_dflash_raw_workflow_api("decision named workflow")?;
+        let request = self.apply_pipeline_request_defaults(request)?;
+        crate::execution_metrics::uncovered_operation();
+        self.workflow.run_named_program_outputs(name, request)
     }
 }

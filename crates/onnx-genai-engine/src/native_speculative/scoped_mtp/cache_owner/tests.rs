@@ -769,7 +769,7 @@ node {op_type:"Add" input:"logits.pre_rng" input:"target.noise" output:"logits"}
             ..Default::default()
         };
         let mut target = NativeDecodeSession::load_with_resources(
-            crate::native_decode::NativeDecodeModelSource::File((path).to_path_buf()),
+            crate::native_model_source::NativeModelSource::File((path).to_path_buf()),
             NativeDecodeDevice::Cpu,
             NativeDecodeLoadOptions {
                 onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),

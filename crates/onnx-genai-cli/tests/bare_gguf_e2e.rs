@@ -15,7 +15,7 @@ mod oracle {
 
     pub fn custom_source(fixture: &Fixture) -> Vec<u8> {
         let tokenizer = serde_json::json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":6,"content":"[EOS]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"a":1,"b":2,"c":3,"d":4,"e":5,"[EOS]":6,"only":12},"unk_token":"[UNK]"}}).to_string();
-        let mut facts = fixture.bare_facts();
+        let mut facts = fixture.bare_facts(128);
         for (key, text) in [
             ("tokenizer.huggingface.json", tokenizer.as_str()),
             ("tokenizer.chat_template", "a c only"),

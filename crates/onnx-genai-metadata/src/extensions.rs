@@ -656,6 +656,10 @@ pub const CORE_CONFORMANCE: &[(SchemaVersion, &str)] = &[
         crate::version::DECISION_SET_SCHEMA_VERSION,
         "Decision v4 decision.set declares joint or packed question sets, independently tokenized recipe pieces, typed spans/roles, attention scopes, actual output-label groups and atomic results; generic workflow storage_policy private_host requires supported synchronous governed Host execution. Existing decision v1-v3 contracts retain their semantics.",
     ),
+    (
+        SchemaVersion::new(1, 26),
+        "Named workflows share one canonical component and adapter registry, select their actual interfaces explicitly, and retain independent mutable execution state. Prepared Graph components require admitted graph and original weight capabilities rather than fabricated ONNX files; ordinary file packages retain actual artifacts.",
+    ),
 ];
 
 /// Look up a built-in extension by its exact declared identity and version.

@@ -507,7 +507,7 @@ fn package_satisfies_remote(
     request: &crate::model_hub::HubModel,
 ) -> bool {
     package.plan().covers_request(request)
-        || (package.is_executable()
+        || (package.plan().is_executable()
             && package.request().revision_identity() == request.revision_identity())
 }
 
@@ -664,25 +664,47 @@ impl ModelRegistry {
             .download_for_preset(Arc::clone(&source))
             .await
             .with_context(|| format!("resolve remote preset '{id}' before loading"))?;
+        self.publish_remote_preset_source(id, &source, package)
+    }
+
+    fn publish_remote_preset_source(
+        &self,
+        id: &str,
+        source: &Arc<RemotePresetSource>,
+        package: Arc<crate::model_cache::PublishedPackage>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             package_satisfies_remote(&package, &source.request),
             "remote preset '{id}' resolved a different immutable source selection; keep its original source or delete the conflicting cache entry"
         );
         let mut inner = self.write()?;
+        // Concurrent resolvers may finish after the first caller has started
+        // construction. Publication of this unchanged declaration is idempotent;
+        // do not take a mutable registration borrow that cancels its load ticket.
+        match inner.available.get(id) {
+            Some(Registration::RemotePreset {
+                source: current,
+                publication,
+                ..
+            }) if Arc::ptr_eq(current, source) => {
+                if matches!(publication, RemotePublication::Published(_)) {
+                    return Ok(());
+                }
+            }
+            _ => anyhow::bail!(
+                "remote preset '{id}' changed while its download completed; retry against the current catalog"
+            ),
+        }
         let Some(Registration::RemotePreset {
-            source: current,
             publication,
             cached_source,
+            ..
         }) = inner.available.get_mut(id)
         else {
             anyhow::bail!(
                 "remote preset '{id}' changed while its download completed; retry against the current catalog"
             )
         };
-        anyhow::ensure!(
-            Arc::ptr_eq(current, &source),
-            "remote preset '{id}' changed source while downloading; retry against the current catalog"
-        );
         if package.id() == id {
             *cached_source = Some(Arc::clone(&package));
         }
@@ -1000,7 +1022,7 @@ impl ModelRegistry {
         };
         let request = defaults.apply(package.request().clone())?;
         if request == *package.request()
-            || (package.is_executable() && request.file() == package.request().file())
+            || (package.plan().is_executable() && request.file() == package.request().file())
             || (request.id() == package.id() && package.plan().covers_request(&request))
         {
             return Ok(());
@@ -1372,6 +1394,9 @@ impl ModelRegistry {
                 .or_else(|| inner.startup_defaults.clone());
         }
 
+        if let Some(package) = registration.package() {
+            package.apply_source_defaults(&mut spec);
+        }
         let config = self.config_for_load()?;
         let authority_provider = Arc::clone(&self.authority_provider);
         let spec_for_build = spec.clone();
@@ -2209,6 +2234,108 @@ mod tests {
         );
     }
 
+    #[test]
+    fn repeated_remote_source_publication_preserves_active_load_but_replacement_cancels_it() {
+        use crate::model_cache::gguf_execution_tests as fixture;
+        let root = tempfile::tempdir().unwrap();
+        let (cache, _, _) =
+            crate::model_cache::ModelCache::open(root.path(), fixture::limits()).unwrap();
+        let files = [("model.gguf", fixture::MODEL)];
+        let package = fixture::publish(
+            &cache,
+            fixture::plan(&["model.gguf"], &[], &[], &files),
+            &files,
+        );
+        let registry = ModelRegistry::new_for_test();
+        let id = "remote-publication";
+        registry
+            .register_remote_preset(
+                id.into(),
+                package.request().clone(),
+                Default::default(),
+                false,
+            )
+            .unwrap();
+        let source = match registry.registration_for(id).unwrap().unwrap() {
+            Registration::RemotePreset { source, .. } => source,
+            _ => panic!("remote declaration was replaced"),
+        };
+        registry
+            .publish_remote_preset_source(id, &source, Arc::clone(&package))
+            .unwrap();
+        let control = onnx_genai_engine::ModelLoadControl::uncancelled();
+        registry
+            .write()
+            .unwrap()
+            .available
+            .begin_load(id, control.clone())
+            .unwrap();
+        registry
+            .publish_remote_preset_source(id, &source, Arc::clone(&package))
+            .unwrap();
+        control
+            .check(onnx_genai_engine::ModelLoadPhase::LoadSession)
+            .unwrap();
+        assert!(
+            registry
+                .read()
+                .unwrap()
+                .available
+                .loading
+                .get(id)
+                .unwrap()
+                .is_same_load(&control)
+        );
+        assert!(Arc::ptr_eq(
+            &registry
+                .registration_for(id)
+                .unwrap()
+                .unwrap()
+                .package()
+                .unwrap(),
+            &package
+        ));
+        registry.write().unwrap().available.insert(
+            id.into(),
+            Registration::Configured(ModelSpec {
+                preset: None,
+                package_variant: None,
+                id: id.into(),
+                path: PathBuf::from("replacement-source").into(),
+                eager: false,
+                warmup: false,
+            }),
+        );
+        assert!(
+            control
+                .check(onnx_genai_engine::ModelLoadPhase::LoadSession)
+                .is_err()
+        );
+        let replacement_control = onnx_genai_engine::ModelLoadControl::uncancelled();
+        registry
+            .write()
+            .unwrap()
+            .available
+            .begin_load(id, replacement_control.clone())
+            .unwrap();
+        let error = registry
+            .publish_remote_preset_source(id, &source, package)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed while its download completed"),
+            "{error:#}"
+        );
+        replacement_control
+            .check(onnx_genai_engine::ModelLoadPhase::LoadSession)
+            .unwrap();
+        assert!(matches!(
+            registry.registration_for(id).unwrap(),
+            Some(Registration::Configured(_))
+        ));
+    }
+
     #[tokio::test]
     async fn lazy_load_rechecks_registration_after_waiting_for_its_guard() {
         let registry = ModelRegistry::new_for_test();
@@ -2231,6 +2358,13 @@ mod tests {
             std::task::Poll::Ready(())
         })
         .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while Arc::strong_count(&guard) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("supervised load must reach the held per-id guard before removal");
         registry.write().unwrap().available.remove("removed");
         drop(held);
         let error = load
@@ -3094,5 +3228,32 @@ mod detached_exit_tests {
             .unwrap();
         assert!(witness.is_complete());
         drop(generation); // Original event consumer stayed alive throughout cancellation/exit.
+    }
+}
+
+#[cfg(test)]
+mod gguf_role_execution_tests {
+    use super::*;
+    use crate::model_cache::{
+        ModelCache,
+        gguf_execution_tests::{MODEL, limits, plan, publish},
+    };
+    #[test]
+    fn executable_gguf_still_requires_coverage_of_new_sidecar_roles() {
+        let root = tempfile::tempdir().unwrap();
+        let (cache, _, _) = ModelCache::open(root.path(), limits()).unwrap();
+        let files = [("model-Q8_0.gguf", MODEL)];
+        let package = publish(&cache, plan(&[files[0].0], &[], &[], &files), &files);
+        assert!(package.is_executable());
+        let request = package
+            .request()
+            .clone()
+            .with_sidecars(Some(vec!["eagle3".into()]))
+            .unwrap();
+        assert!(!package.plan().covers_request(&request));
+        assert!(
+            !package_satisfies_remote(&package, &request),
+            "executable GGUF must still augment its actual requested artifact roles"
+        );
     }
 }
