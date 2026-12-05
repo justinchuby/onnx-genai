@@ -2521,6 +2521,7 @@ dependencies = [
  "onnx-genai-engine",
  "onnx-genai-kv",
  "onnx-genai-metadata",
+ "onnx-genai-model-io",
  "onnx-genai-ort",
  "onnx-genai-runtime-config",
  "onnx-genai-tokenizers",
@@ -2568,6 +2569,7 @@ dependencies = [
  "onnx-genai",
  "onnx-genai-engine",
  "onnx-genai-metadata",
+ "onnx-genai-model-io",
  "onnx-genai-server",
  "onnx-runtime-ep-cuda",
  "pyo3",
@@ -2609,6 +2611,7 @@ dependencies = [
  "onnx-genai-llguidance",
  "onnx-genai-metadata",
  "onnx-genai-mobius",
+ "onnx-genai-model-io",
  "onnx-genai-ort",
  "onnx-genai-preprocess",
  "onnx-genai-regex-automata",
@@ -2770,6 +2773,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "onnx-genai-model-io"
+version = "0.1.0-dev.6"
+dependencies = [
+ "onnx-genai-metadata",
+ "onnx-genai-minijinja",
+ "onnx-genai-minijinja-contrib",
+ "onnx-genai-tokenizers",
+ "onnx-runtime-loader",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "onnx-genai-ort"
 version = "0.1.0-dev.6"
 dependencies = [
@@ -2780,11 +2798,9 @@ dependencies = [
  "onnx-genai-genai-config",
  "onnx-genai-kv",
  "onnx-genai-metadata",
- "onnx-genai-minijinja",
- "onnx-genai-minijinja-contrib",
+ "onnx-genai-model-io",
  "onnx-genai-ort-sys",
  "onnx-genai-runtime-config",
- "onnx-genai-tokenizers",
  "onnx-model-package",
  "onnx-runtime-cuda-memory",
  "onnx-runtime-ep-cuda",
@@ -2811,13 +2827,6 @@ dependencies = [
  "onnx-genai-runtime-config",
  "sha2",
  "zip",
-]
-
-[[package]]
-name = "onnx-runtime-paged-attention-conformance"
-version = "0.1.0-dev.6"
-dependencies = [
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2926,6 +2935,7 @@ dependencies = [
  "onnx-genai-engine",
  "onnx-genai-fancy-regex",
  "onnx-genai-metadata",
+ "onnx-genai-model-io",
  "onnx-genai-ort",
  "onnx-genai-preprocess",
  "onnx-model-package",
@@ -3204,7 +3214,6 @@ dependencies = [
  "half",
  "libloading 0.8.9",
  "onnx-genai-cuda-version-guard",
- "onnx-runtime-paged-attention-conformance",
  "onnx-runtime-cuda-memory",
  "onnx-runtime-einsum-conformance",
  "onnx-runtime-ep-api",
@@ -3214,6 +3223,7 @@ dependencies = [
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",
  "onnx-runtime-optimizer",
+ "onnx-runtime-paged-attention-conformance",
  "onnx-runtime-quantization",
  "onnx-runtime-shape-inference",
  "onnx-runtime-virtual-memory",
@@ -3405,6 +3415,13 @@ dependencies = [
  "libloading 0.8.9",
  "onnx-genai-ort-sys",
  "onnx-runtime-ir",
+]
+
+[[package]]
+name = "onnx-runtime-paged-attention-conformance"
+version = "0.1.0-dev.6"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]
