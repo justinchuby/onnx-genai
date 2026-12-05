@@ -923,18 +923,7 @@ pub fn validate_prepared_graph_admission<'a>(
             ports
                 .iter()
                 .map(|port| {
-                    let element_type = i32::try_from(port.dtype.to_onnx()).map_err(|_| {
-                        ModelIoError::InvalidArgument(format!(
-                            "prepared graph {name:?} port {:?} has an unrepresentable ONNX element type; use a supported tensor dtype",
-                            port.name
-                        ))
-                    })?;
-                    let dtype = DataType::from_onnx(element_type).ok_or_else(|| {
-                        ModelIoError::InvalidArgument(format!(
-                            "prepared graph {name:?} port {:?} has unknown ONNX element type {element_type}; use a declared tensor dtype",
-                            port.name
-                        ))
-                    })?;
+                    let dtype = port.dtype;
                     Ok((
                         port.name.clone(),
                         PortSignature {

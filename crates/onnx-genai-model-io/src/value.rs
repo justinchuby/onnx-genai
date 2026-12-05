@@ -286,17 +286,7 @@ impl Value {
         }
     }
 
-    /// Create an uninitialized tensor value on the memory owned by `allocator`.
-    ///
-    /// When `allocator` is a device allocator (e.g. CUDA or the WebGPU EP's
-    /// `WebGPU_Buffer` allocator from the selected backend allocator),
-    /// the tensor is device-resident: binding it as both a `past_key_values.*`
-    /// input and `present.*` output keeps the KV cache on-device across decode
-    /// steps and eliminates the per-step host<->device copies that the default
-    /// CPU allocator would incur under an accelerator EP. The contents are
-    /// uninitialized; callers must ensure unwritten regions are masked out.
-
-    /// Create a tensor from a slice (CPU, zero-copy if possible).
+    /// Create an owned CPU tensor by copying a Float32 slice.
     pub fn from_slice_f32(data: &[f32], shape: &[i64]) -> Result<Self> {
         Self::from_vec_f32(data.to_vec(), shape)
     }
@@ -1775,13 +1765,6 @@ fn validate_shape(shape: &[i64], actual_len: Option<usize>) -> Result<usize> {
     }
     Ok(expected_len)
 }
-
-/// Wrap `data` as a tensor living where `memory_info` says it does.
-///
-/// Split from [`create_tensor_with_data`] so a caller can hand ORT memory it
-/// allocated itself. The memory info is what tells ORT whether the pointer is
-/// host or device; getting it wrong makes ORT read device memory as host
-/// addresses, so it is a parameter rather than an assumption.
 
 /// Read-only view of `len` elements of `T` at a raw ORT tensor data pointer.
 ///
