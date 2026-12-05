@@ -890,7 +890,7 @@ fn empty_past_value(info: &TensorInfo) -> onnx_genai_ort::Result<Value> {
     let mut shape = info.shape.clone();
     shape[0] = 1;
     shape[seq_axis] = 0;
-    Value::empty(&shape, info.dtype)
+    Value::empty(&shape, info.dtype).map_err(Into::into)
 }
 
 fn is_kv_input(name: &str) -> bool {

@@ -2503,6 +2503,7 @@ dependencies = [
  "onnx-genai-engine",
  "onnx-genai-kv",
  "onnx-genai-metadata",
+ "onnx-genai-model-io",
  "onnx-genai-ort",
  "onnx-genai-preprocess",
  "onnx-genai-scheduler",
