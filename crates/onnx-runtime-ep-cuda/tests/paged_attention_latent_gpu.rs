@@ -24,9 +24,6 @@
 //!   cargo test -p onnx-runtime-ep-cuda --features gpu-tests --test paged_attention_latent_gpu
 
 use half::{bf16, f16};
-use onnx_runtime_paged_attention_conformance::oracle::{PagedAttentionData, paged_attention_reference};
-use onnx_runtime_paged_attention_conformance::params::PagedAttentionParameters;
-use onnx_runtime_paged_attention_conformance::types::KvQuantType;
 use onnx_runtime_ep_api::{
     DevicePtr, DevicePtrMut, ExecutionProvider, Kernel, KernelFactory as _, TensorMut, TensorView,
 };
@@ -34,6 +31,11 @@ use onnx_runtime_ep_cuda::CudaExecutionProvider;
 use onnx_runtime_ep_cuda::kernels::paged_attention::PagedAttentionFactory;
 use onnx_runtime_ep_cuda::runtime::cuptr;
 use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node, NodeId, compute_contiguous_strides};
+use onnx_runtime_paged_attention_conformance::oracle::{
+    PagedAttentionData, paged_attention_reference,
+};
+use onnx_runtime_paged_attention_conformance::params::PagedAttentionParameters;
+use onnx_runtime_paged_attention_conformance::types::KvQuantType;
 use std::sync::Arc;
 
 // ---------------------------------------------------------------- byte helpers

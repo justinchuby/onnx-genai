@@ -17,9 +17,9 @@ use std::time::Instant;
 
 use onnx_genai::engine::PipelineGenerateRequest;
 use onnx_genai::engine::pipeline::{PipelineOutputs, WorkflowOutputRole};
-use onnx_genai_model_io::Value;
 use onnx_genai::{Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest};
 use onnx_genai_comfyui_config::{ComponentLayout, ConvertOptions, convert_file, to_yaml};
+use onnx_genai_model_io::Value;
 
 const USAGE: &str = "usage: run_comfyui --package <dir> [options] <workflow.json>\n\n\
      Converts a ComfyUI API-format workflow into canonical inference metadata and executes it \

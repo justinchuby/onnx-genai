@@ -17,8 +17,12 @@
 #![allow(clippy::too_many_arguments)]
 
 use onnx_runtime_paged_attention_conformance::backend::{NativeSubset, check_backend_support};
-use onnx_runtime_paged_attention_conformance::oracle::{PagedAttentionData, paged_attention_reference};
-use onnx_runtime_paged_attention_conformance::params::{PagedAttentionAttributes, PagedAttentionInputs, Shape};
+use onnx_runtime_paged_attention_conformance::oracle::{
+    PagedAttentionData, paged_attention_reference,
+};
+use onnx_runtime_paged_attention_conformance::params::{
+    PagedAttentionAttributes, PagedAttentionInputs, Shape,
+};
 use onnx_runtime_paged_attention_conformance::types::{KvCacheDtype, KvCacheLayout, KvQuantType};
 use onnx_runtime_paged_attention_conformance::validate::check_inputs;
 
