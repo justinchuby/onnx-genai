@@ -33,6 +33,10 @@ pub trait ExternalMappingAdmission: std::fmt::Debug + Send + Sync {
 /// `bytes` must describe the same complete immutable backing as `identity` and
 /// `admission_lease`; the handle must retain that backing AND original receipt
 /// through its final drop. The receipt may not be transplanted onto other bytes.
+/// `identity` is process-unique for one actual backing and must not be recycled
+/// during the process lifetime. Repeated identities must retain the identical
+/// complete backing (same address and length) AND original admission receipt;
+/// another allocation, remap, or replacement receipt requires a new identity.
 pub unsafe trait ImmutableSourceMapping: std::fmt::Debug + Send + Sync {
     fn identity(&self) -> usize;
     fn bytes(&self) -> &[u8];
