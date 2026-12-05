@@ -377,7 +377,7 @@ fn check_loaded_sources(q4: bool) {
         owner.upgrade().is_some(),
         "loaded store/catalog retain the actual mapped owner policy"
     );
-    let mut previous = None;
+    let mut previous: Option<Vec<f32>> = None;
     let routes = [0, 1, 2, 3, 0, 1, 2, 3, 0];
     for (run, route) in routes.into_iter().enumerate() {
         let mut inputs = inputs_for(route, 0);
